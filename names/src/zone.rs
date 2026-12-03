@@ -209,7 +209,7 @@ impl Zone {
                 let data = match kind {
                     RecordType::TXT => values
                         .into_iter()
-                        .map(|value| RData::TXT(TXT::new(vec![value])))
+                        .filter_map(|value| TXT::try_from(value).ok().map(RData::TXT))
                         .collect(),
                     _ => Vec::new(),
                 };
