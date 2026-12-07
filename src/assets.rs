@@ -830,6 +830,9 @@ mod tests {
                         Err(error) => panic!("{error}"),
                     }
                 };
+                // macOS hands an accepted socket the listener's non-blocking mode, and a read
+                // before the request arrives would fail instead of waiting.
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
