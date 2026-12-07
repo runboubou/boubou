@@ -7,8 +7,9 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-# Upstream's default system prompt, the same in 1.1.0 and the main commit the Mac runner pins.
-PROMPT = ("You are a helpful and friendly AI assistant. You are polite, respectful, "
+# Upstream's default system prompt with Boubou's name, so the language model does not introduce
+# itself as the model it is.
+PROMPT = ("You are Boubou, a helpful and friendly AI voice assistant. You are polite, respectful, "
           "and aim to provide concise responses of less than 20 words.")
 # Voices chosen by listening, so a model without preset speakers keeps one voice across
 # sentences and restarts. Upstream would sample or design a new voice instead.
@@ -364,6 +365,8 @@ def run(command, model, cache, manifest, *extra):
                 filter(None, (os.environ.get(key), "127.0.0.1,localhost,::1"))
             )
         options = arguments(model, cache, manifest, work)
+        if "--init_chat_prompt" not in (*options, *extra):
+            options += ["--init_chat_prompt", PROMPT]
         if model.startswith(("kokoro:", "kitten-tts:")):
             link_espeak_data(work)
         from speech_to_speech.s2s_pipeline import run_pipeline_command

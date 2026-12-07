@@ -1158,6 +1158,10 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
     try:
         def run_pipeline(command, argv):
             assert command == "serve"
+            # A model told no language still gets Boubou's name instead of upstream's prompt.
+            prompt = argv[argv.index("--init_chat_prompt") + 1]
+            assert prompt.startswith("You are Boubou, "), prompt
+            assert argv.count("--init_chat_prompt") == 1, argv
             messages = []
             for text in ("Tell me a long story.", "Stop. What is the capital of France?"):
                 chat._append_user_message(messages, text)

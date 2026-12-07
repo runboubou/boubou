@@ -877,9 +877,10 @@ pub fn run(
     result
 }
 
-/// Upstream's default system prompt, which the runner's `voice.py` extends the same way.
-const PROMPT: &str = "You are a helpful and friendly AI assistant. You are polite, respectful, \
-                      and aim to provide concise responses of less than 20 words.";
+/// The runner's system prompt, upstream's default with Boubou's name, which `voice.py` extends
+/// the same way.
+const PROMPT: &str = "You are Boubou, a helpful and friendly AI voice assistant. You are polite, \
+                      respectful, and aim to provide concise responses of less than 20 words.";
 
 /// The pipeline options that make `voice` speak for `id` in its language. The runner finds a
 /// cloned voice by its name instead of a speaker option.
