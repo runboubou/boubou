@@ -12,6 +12,28 @@ cargo fetch --locked
 python3 -B packaging/build-macos.py --qwen "$candidate"
 ```
 
+The Mac runner pins speech-to-speech at upstream `main` commit
+`358dbfe225c5d91e6887987d781054fe9070146d`, which PyPI does not publish. Its
+wheel is built from that commit with only the version changed, so the build
+is reproducible, and is hosted beside the Linux runner on Hugging Face:
+
+```sh
+work="$(mktemp -d)"
+git -C "$work" clone -q https://github.com/huggingface/speech-to-speech.git src
+git -C "$work/src" checkout -q 358dbfe225c5d91e6887987d781054fe9070146d
+sed -i '' 's/^version = "1.1.0"$/version = "1.1.0+g358dbfe"/' "$work/src/pyproject.toml"
+python3 -m venv "$work/tools"
+"$work/tools/bin/pip" install -q setuptools==80.9.0 wheel==0.45.1
+(cd "$work/src" && SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+  "$work/tools/bin/pip" wheel . --no-deps --no-build-isolation -w "$work/dist")
+shasum -a 256 "$work"/dist/*.whl # 88be44a9…, as requirements-macos.lock pins
+huggingface-cli upload runboubou/runtimes "$work"/dist/*.whl qwen/wheels/speech_to_speech-1.1.0+g358dbfe-py3-none-any.whl
+```
+
+`requirements-macos.lock` names the wheel by the URL of the commit that upload
+created. Never replace an uploaded wheel. The Linux runner keeps
+speech-to-speech 1.1.0 from PyPI.
+
 The runner archive holds the interpreter, native wheels, Silero, NLTK and
 phonemizer data. It is too large for npm, so the Release workflow publishes it
 at that URL and the Mac npm package, `boubou-darwin-arm64`, carries its manifest. Boubou's own scripts,

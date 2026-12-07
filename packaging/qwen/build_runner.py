@@ -35,8 +35,12 @@ TARGETS = {
         "imports": "kittenml.kittentts_legacy.onnx_model, mlx.core, omnivoice, pocket_tts, sounddevice, speech_to_speech.cli",
         "device": "mlx.core.default_device()",
         # Kokoro reads Mandarin with jieba and pypinyin, and Japanese with fugashi and unidic-lite.
+        # An interrupted Chinese reply keeps the half sentence heard in its history.
         "check": "entries[0]['read_japanese']()\nfrom misaki import ja, zh\n"
-                 "assert zh.ZHG2P()('你好')[0] and ja.JAG2P()('こんにちは')[0]",
+                 "assert zh.ZHG2P()('你好')[0] and ja.JAG2P()('こんにちは')[0]\n"
+                 "runner['keep_heard_wide_text']()\n"
+                 "from speech_to_speech.api.openai_realtime.handlers import response\n"
+                 "assert response._heard_transcript([['你好，我是小猫。', 100, 100]], 50) == '你好，我'",
         "host": {"min_macos": "15.0"},
     },
     ("Linux", "x86_64"): {

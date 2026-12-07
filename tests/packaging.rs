@@ -1173,6 +1173,11 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                 assert urllib.request.proxy_bypass(host), host
             # The pipeline builds its server with the request for speech from text added.
             assert realtime.server.create_app.__name__ == "with_speech"
+            # An interrupted Chinese reply keeps the half of its sentence that was heard.
+            assert replies._split_transcript([["你好世界", 4, 4]], 2) == ("你好", [("世界", 0, 0)])
+            assert replies._split_transcript([["Hello big world", 3, 3]], 2) == (
+                "Hello big", [("world", 0, 0)]
+            )
 
         package = types.ModuleType("speech_to_speech")
         package.__path__ = []
@@ -1200,6 +1205,19 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         sys.modules["speech_to_speech.LLM.chat"] = chat
         realtime = MagicMock()
         sys.modules["speech_to_speech.api.openai_realtime"] = realtime
+        handlers = types.ModuleType("speech_to_speech.api.openai_realtime.handlers")
+        handlers.__path__ = []
+        replies = types.ModuleType("speech_to_speech.api.openai_realtime.handlers.response")
+        def split_transcript(segments, played_samples):
+            # The pinned main commit keeps the heard share of a segment's words between spaces.
+            (text, _, duration), = segments
+            words = text.split()
+            kept = len(words) * played_samples // duration
+            return " ".join(words[:kept]), [(" ".join(words[kept:]), 0, 0)]
+        replies._split_transcript = split_transcript
+        handlers.response = replies
+        sys.modules["speech_to_speech.api.openai_realtime.handlers"] = handlers
+        sys.modules["speech_to_speech.api.openai_realtime.handlers.response"] = replies
         # What that request needs once the server runs, which this stand-in never does.
         for name in ("fastapi", "fastapi.responses", "nltk", "numpy", "scipy", "scipy.signal",
                      "soundfile", "speech_to_speech.api", "speech_to_speech.pipeline",
