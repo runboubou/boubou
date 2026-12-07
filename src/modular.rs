@@ -877,7 +877,7 @@ pub fn run(
     result
 }
 
-/// The system prompt of upstream v1.1.0, which the runner's `voice.py` extends the same way.
+/// Upstream's default system prompt, which the runner's `voice.py` extends the same way.
 const PROMPT: &str = "You are a helpful and friendly AI assistant. You are polite, respectful, \
                       and aim to provide concise responses of less than 20 words.";
 

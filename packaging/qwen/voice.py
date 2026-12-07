@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-# The upstream v1.1.0 default system prompt.
+# Upstream's default system prompt, the same in 1.1.0 and the main commit the Mac runner pins.
 PROMPT = ("You are a helpful and friendly AI assistant. You are polite, respectful, "
           "and aim to provide concise responses of less than 20 words.")
 # Voices chosen by listening, so a model without preset speakers keeps one voice across
@@ -170,7 +170,7 @@ def link_espeak_data(work):
 
 
 def preserve_qwen_user_turns():
-    # SDK 1.1.0 merges unanswered user turns for strict alternating-role templates.
+    # Upstream merges unanswered user turns for strict alternating-role templates.
     # Our fixed Qwen LLM accepts separate turns and needs that boundary after barge-in.
     from speech_to_speech.LLM import chat
 
@@ -178,6 +178,34 @@ def preserve_qwen_user_turns():
         messages.append(chat.TransformersUserMessage(content=content))
 
     chat._append_user_message = append_user_message
+
+
+# Chinese and Japanese characters, kana and their punctuation, written without spaces between words.
+WIDE = "\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
+BETWEEN_WIDE = re.compile(f"(?<=[{WIDE}])(?=[{WIDE}])")
+SPACE_BETWEEN_WIDE = re.compile(f"(?<=[{WIDE}]) (?=[{WIDE}])")
+
+
+def keep_heard_wide_text():
+    """Keep the heard start of a half-played Chinese or Japanese sentence in the reply's history.
+
+    After an interruption upstream keeps only the words heard, counted between spaces, so a sentence
+    without spaces was dropped whole and the model forgot what it had just begun to say. Upstream
+    1.1.0, which the Linux runner pins, keeps every reply whole and has nothing to change.
+    """
+    from speech_to_speech.api.openai_realtime.handlers import response
+
+    split = getattr(response, "_split_transcript", None)
+    if split is None:
+        return
+
+    def by_character(segments, played_samples):
+        spaced = [[BETWEEN_WIDE.sub(" ", text), *rest] for text, *rest in segments]
+        heard, unheard = split(spaced, played_samples)
+        return (SPACE_BETWEEN_WIDE.sub("", heard),
+                [(SPACE_BETWEEN_WIDE.sub("", text), start, end) for text, start, end in unheard])
+
+    response._split_transcript = by_character
 
 
 def read_aloud():
@@ -340,8 +368,9 @@ def run(command, model, cache, manifest, *extra):
             link_espeak_data(work)
         from speech_to_speech.s2s_pipeline import run_pipeline_command
         preserve_qwen_user_turns()
+        keep_heard_wide_text()
         read_aloud()
-        # Upstream v1.1.0 sets this to its package directory during import.
+        # Upstream sets this to its package directory during import.
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
         run_pipeline_command(command, [*options, *extra])
 
