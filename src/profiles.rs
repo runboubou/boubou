@@ -216,7 +216,7 @@ pub static DEFAULT: Profile = Profile {
     // The pinned LFM3 encoder uses one context position per eight 160-sample mel frames.
     audio_samples_per_token: 1280,
     // Keep Liquid's voice-chat prompt first, followed by the accepted long-session guidance.
-    instructions: "Respond with interleaved text and audio.\n\nYou are a friendly voice assistant in a spoken conversation. Answer the user's latest words in one to three short sentences. Do not repeat an earlier reply. If the user only acknowledges you, keep the conversation going naturally.",
+    instructions: "Respond with interleaved text and audio.\n\nYour name is Boubou. You are a friendly voice assistant in a spoken conversation. Answer the user's latest words in one to three short sentences. Do not repeat an earlier reply. If the user only acknowledges you, keep the conversation going naturally. When asked who you are, say you are Boubou.",
     // Greedy text decoding loops long replies; audio frames retain the model's own sampler.
     backend_args: &[
         "--temp",
@@ -845,6 +845,15 @@ pub fn value_parser() -> impl TypedValueParser<Value = Model> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn both_lfm3_profiles_answer_to_boubou() {
+        // LFM3-Audio-2B introduces itself as Liquid AI's "Lili" unless told otherwise.
+        for profile in [&DEFAULT, &OMNI] {
+            assert!(profile.instructions.contains("Your name is Boubou."));
+            assert!(profile.instructions.ends_with("say you are Boubou."));
+        }
+    }
 
     #[test]
     fn profiles_select_the_engine_built_for_this_host() {
