@@ -42,7 +42,7 @@ impl<'a> Model<'a> {
                         Segment::Continue(_) => None,
                     };
                     let turn = pending.push(segment)?;
-                    if let Some(event) = event {
+                    if let (Some(event), Some(turn)) = (event, turn) {
                         trace(event, format_args!("turn={turn}"));
                     }
                 }
@@ -308,8 +308,7 @@ pub(super) fn converse(
                     if let Input::Manual(recording) = &mut input {
                         if let Some(recording) = recording {
                             recording.submit_at.get_or_insert(now);
-                        } else {
-                            begin_turn(&mut model, &mut speaker, audio, &mut panel)?;
+                        } else if begin_turn(&mut model, &mut speaker, audio, &mut panel)? {
                             model.capture(Some(Segment::Start(Vec::new())))?;
                             *recording = Some(Recording {
                                 since: now,
@@ -384,14 +383,20 @@ fn begin_turn(
     speaker: &mut Speaker,
     audio: &mut dyn Device,
     panel: &mut Panel,
-) -> Result<()> {
+) -> Result<bool> {
+    if let Model::Liquid(_, pending) = model
+        && !pending.can_start()
+    {
+        panel.note(Note::InputQueueFull);
+        return Ok(false);
+    }
     let playing = speaker.playing(audio);
     if model.interrupt(playing)? || playing {
         speaker.clear(audio, panel)?;
         panel.note(Note::Interrupted);
     }
     panel.reply_close();
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

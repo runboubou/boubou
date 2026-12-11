@@ -28,6 +28,7 @@ pub enum Note {
     /// Manual mode: recording until Enter.
     Recording,
     NoAudioYet,
+    InputQueueFull,
     ContextCleared,
     Thinking,
 }
@@ -113,6 +114,7 @@ impl Panel {
                 Note::NoAudioYet => {
                     "\r\nNo audio received yet. Keep recording, then press Enter to send.\r\n"
                 }
+                Note::InputQueueFull => "\r\nInput queue full. Try again after a reply.\r\n",
                 Note::ContextCleared => "\r\n[Earlier conversation context cleared.]\r\n",
                 Note::Thinking => "\r\nThinking…\r\n",
             };
@@ -145,6 +147,9 @@ impl Panel {
             Note::NoAudioYet => live.commit(&format!(
                 "{DIM}No audio yet. Keep talking, then press ↵ to send."
             )),
+            Note::InputQueueFull => {
+                live.commit(&format!("{DIM}Input queue full. Try again after a reply."))
+            }
             Note::ContextCleared => {
                 live.end_line();
                 live.commit(&format!("{DIM}[Earlier conversation context cleared]"));

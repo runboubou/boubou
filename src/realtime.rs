@@ -1040,7 +1040,7 @@ mod tests {
             arrived.send(()).unwrap();
             resumed.recv_timeout(Duration::from_secs(3)).unwrap();
             context_session_ready(&mut ws, &DEFAULT);
-            for (id, expected) in [(1, vec![1_i16, 2]), (2, vec![3_i16, 4])] {
+            for (id, expected) in [(1, vec![1_i16; MAX_TURN_SAMPLES]), (2, vec![3_i16, 4])] {
                 let input = context_event(&mut ws, "input_audio_buffer.append");
                 let bytes: Vec<u8> = expected
                     .iter()
@@ -1057,8 +1057,10 @@ mod tests {
         });
         let mut client = Realtime::connect(&addr, &DEFAULT, &AtomicBool::new(false)).unwrap();
         let mut pending = crate::voice::PendingAudio::default();
-        pending.push(crate::voice::Segment::Start(vec![1])).unwrap();
-        pending.push(crate::voice::Segment::End(vec![2])).unwrap();
+        pending
+            .push(crate::voice::Segment::Start(vec![1; MAX_TURN_SAMPLES - 1]))
+            .unwrap();
+        pending.push(crate::voice::Segment::End(vec![1])).unwrap();
         client.context_tokens = DEFAULT.context_tokens;
         crate::live::send_pending(&mut pending, &mut client, true).unwrap();
         assert!(client.busy());
