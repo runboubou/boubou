@@ -277,19 +277,28 @@ impl Session {
         self.interrupt().map(drop)
     }
 
-    pub(crate) fn send(&mut self, pcm: &[i16]) -> Result<()> {
+    fn send(&mut self, pcm: &[i16]) -> Result<()> {
         self.outgoing.extend_from_slice(pcm);
         while self.outgoing.len() >= APPEND_SAMPLES {
-            let bytes: Vec<u8> = self
-                .outgoing
-                .drain(..APPEND_SAMPLES)
-                .flat_map(i16::to_le_bytes)
-                .collect();
-            self.send_event(
-                json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(bytes)}),
-            )?;
+            self.append(APPEND_SAMPLES)?;
         }
         Ok(())
+    }
+
+    fn append(&mut self, samples: usize) -> Result<()> {
+        let bytes: Vec<u8> = self
+            .outgoing
+            .drain(..samples)
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        self.send_event(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(bytes)}))
+    }
+
+    pub(crate) fn end_input_route(&mut self) -> Result<()> {
+        if !self.outgoing.is_empty() {
+            self.append(self.outgoing.len())?;
+        }
+        self.send_event(json!({"type":"boubou.input_audio_boundary"}))
     }
 
     /// Cancels the reply being generated, if any. Playback is cleared by the caller.
@@ -725,6 +734,27 @@ time.sleep(20)
                 .capture(voice.push(vec![9; FRAME], true).unwrap())
                 .unwrap();
         }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_route_boundary_flushes_the_old_microphone_before_the_new_one() {
+        let (mut session, server) = session(|socket| {
+            let pcm = |socket: &mut WebSocket<TcpStream>| {
+                let event = receive(socket);
+                assert_eq!(event["type"], "input_audio_buffer.append");
+                STANDARD.decode(event["audio"].as_str().unwrap()).unwrap()
+            };
+            assert_eq!(pcm(socket), [1, 0, 2, 0]);
+            for _ in 0..2 {
+                assert_eq!(receive(socket)["type"], "boubou.input_audio_boundary");
+            }
+            assert_eq!(pcm(socket), [3, 0].repeat(APPEND_SAMPLES));
+        });
+        session.capture(Some(Segment::End(vec![1, 2]))).unwrap();
+        session.end_input_route().unwrap();
+        session.end_input_route().unwrap();
+        session.send(&[3; APPEND_SAMPLES]).unwrap();
         server.join().unwrap();
     }
 

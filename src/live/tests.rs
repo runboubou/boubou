@@ -1,4 +1,5 @@
 use super::*;
+use crate::voice::FRAME;
 
 #[derive(Default)]
 struct DeviceQueue(VecDeque<i16>);

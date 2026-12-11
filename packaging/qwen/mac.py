@@ -180,8 +180,8 @@ def arguments(model_id, cache, manifest, work):
     return options
 
 
-def read_aloud():
-    """Let a text to read aloud name who reads it: `voice`, one of Qwen3-TTS's speakers or a voice
+def configure_server():
+    """Separate microphone routes and let a text name who reads it: `voice`, a Qwen3-TTS speaker or a voice
     cloned on this Mac, which Qwen3-TTS's Base weights, VoxCPM2 or OmniVoice read, by its language.
 
     Any other name, such as OpenAI's own, keeps the voice Boubou started with, as every other
@@ -192,6 +192,7 @@ def read_aloud():
     from mlx_audio.tts.utils import load_model
     from speech_to_speech.api.openai_realtime import server
 
+    separate_input_routes()
     one_voice()
     create_app = server.create_app
 
@@ -248,8 +249,69 @@ def read_aloud():
     server.create_app = with_voices
 
 
+def separate_input_routes():
+    """Keep the conversation, but never let server VAD stitch two microphones into one input."""
+    from speech_to_speech.api.openai_realtime import websocket_router as router
+    from speech_to_speech.api.openai_realtime.handlers.audio import CHUNK_SIZE_BYTES, PIPELINE_SAMPLE_RATE
+    from speech_to_speech.pipeline.speculative_turns import TurnPhase
+    from speech_to_speech.VAD.vad_handler import VADHandler
+
+    boundary = object()
+    dispatch, process = router._dispatch_client_event, VADHandler.process
+
+    async def dispatch_route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        if raw.get("type") != "boubou.input_audio_boundary" or transport_kind != "websocket":
+            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        service = unit.service
+        state = service._state(session_id)
+        config = state.runtime_config
+        # Upstream commit only flushes the resampler. Finish even a sub-chunk on the old
+        # route, then put the boundary in the same FIFO as PCM, not on the socket thread's clock.
+        if state.input_audio_resampler is not None:
+            tail = state.input_audio_resampler.flush()
+            for chunk in service.append_pcm(session_id, tail, PIPELINE_SAMPLE_RATE):
+                unit.input_queue.put((chunk, config))
+            state.input_audio_resampler = state.input_audio_resampler_rate = None
+        if state.audio_remainder:
+            unit.input_queue.put((state.audio_remainder.ljust(CHUNK_SIZE_BYTES, b"\0"), config))
+            state.audio_remainder = b""
+        state.audio_buffer_has_data = False
+        unit.input_queue.put((boundary, config))
+
+    def finish(vad, config):
+        iterator, turns = vad.iterator, vad.speculative_turns
+        if iterator.triggered:
+            if vad.vad == "silero":
+                iterator.last_utterance_confident_speech_samples = iterator.confident_speech_samples
+            # Use normal acceptance, STT and diarization, including for a short rejected sound.
+            yield from vad._process_realtime(iterator._end_utterance(), config)
+        vad._discard_pending_short_segment("microphone changed")
+        # A soft end can reopen even after silence. Commit it before the next onset so late
+        # transcription stays attached to the old item. Don't recommit a concurrently closed reply.
+        with turns._condition:
+            turns.speech_candidate_cancelled()
+            if vad._speculative_audio_prefix is not None and turns.phase is TurnPhase.SOFT_ENDED:
+                turns.gate(*turns.current_turn(), hold_for_grace=False, commit=True)
+        vad._speculative_audio_prefix = vad._speculative_raw_audio_prefix = vad._speculative_speaker_prefix = None
+        vad._last_window_snapshot_samples = vad._window_check_after_samples = 0
+        vad._streaming_pre_speech.clear()
+        iterator.reset_states()
+        # Reset detector history and preroll, not the session's timestamp origin.
+        if vad.vad == "silero":
+            iterator.current_sample = vad._total_samples
+        else:
+            iterator._input_samples = vad._total_samples  # FireRed
+
+    def process_route(vad, item):
+        if isinstance(item, tuple) and item[0] is boundary:
+            return finish(vad, item[1])
+        return process(vad, item)
+
+    router._dispatch_client_event, VADHandler.process = dispatch_route, process_route
+
+
 # run() builds the pipeline from voice.py's module-level names.
-voice.arguments, voice.read_aloud = arguments, read_aloud
+voice.arguments, voice.read_aloud = arguments, configure_server
 run = voice.run
 
 

@@ -17,3 +17,7 @@
 - Do not create or update Specs. Explain material behavior, interface, asset and privacy changes in the pull request description.
 - Test changed behavior and important failures with ordinary Rust tests. CI does not establish real microphone/model acceptance.
 - Run the checks in [.github/workflows/quality.yml](.github/workflows/quality.yml). Review the final diff and current checks before merging; self-review is sufficient unless GitHub requires approval.
+
+## Lessons
+
+- Check Realtime behavior against the packaged runner revision. A successful socket write does not establish that the server committed a conversation item; assert on the server's item IDs.

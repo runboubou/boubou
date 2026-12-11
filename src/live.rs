@@ -8,7 +8,7 @@ use crate::{
     next_event, progress,
     talk::{Note, Panel},
     trace,
-    voice::{FRAME, MAX_TURN_SAMPLES, PendingAudio, QUIET_FRAMES, Segment, Voice},
+    voice::{MAX_TURN_SAMPLES, PendingAudio, Segment, Voice},
 };
 use anyhow::{Result, bail, ensure};
 use crossterm::event::{Event, KeyCode, KeyModifiers};
@@ -52,10 +52,11 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn end_at_device_change(&mut self) -> Result<()> {
+    fn end_at_device_change(&mut self, active: bool) -> Result<()> {
         match self {
-            Self::Liquid(..) => self.capture(Some(Segment::End(Vec::new()))),
-            Self::Modular(_, session) => session.send(&[0; QUIET_FRAMES * FRAME]),
+            Self::Liquid(..) if active => self.capture(Some(Segment::End(Vec::new()))),
+            Self::Liquid(..) => Ok(()),
+            Self::Modular(_, session) => session.end_input_route(),
         }
     }
 
@@ -333,8 +334,9 @@ pub(super) fn converse(
                 }
                 Ok(CaptureFrame::Samples(_)) => None,
                 Ok(CaptureFrame::Discontinuity) => {
-                    if input.device_changed() {
-                        model.end_at_device_change()?;
+                    let ended = input.device_changed();
+                    model.end_at_device_change(ended)?;
+                    if ended {
                         model.submit(true, !speaker.playing(audio), &mut panel)?;
                     }
                     continue;
