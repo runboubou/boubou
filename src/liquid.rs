@@ -1,4 +1,4 @@
-use crate::{Conversation, assets::Assets, backend::Backend, realtime::Output};
+use crate::{Conversation, Output, assets::Assets, backend::Backend, voice::MAX_TURN_SAMPLES};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -14,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-const MAX_TURN_SAMPLES: usize = 30 * 16_000;
 const SESSION_TOKENS: usize = 512;
 const TURN_TOKENS: usize = 256;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
@@ -680,10 +679,10 @@ http.server.HTTPServer(('127.0.0.1',port),Handler).serve_forever()
             pending
                 .push(crate::voice::Segment::End(vec![3; 320]))
                 .unwrap();
-            crate::send_pending(&mut pending, &mut chat, true).unwrap();
+            crate::live::send_pending(&mut pending, &mut chat, true).unwrap();
             let outputs = drain(&mut chat).unwrap();
             assert_eq!(outputs, vec![Output::ContextCleared, Output::Interrupted]);
-            crate::send_pending(&mut pending, &mut chat, true).unwrap();
+            crate::live::send_pending(&mut pending, &mut chat, true).unwrap();
             assert!(drain(&mut chat).unwrap().contains(&Output::Done));
             assert_eq!(fixture.requests().last().unwrap(), &json!([true, 2]));
         }

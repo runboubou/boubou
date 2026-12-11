@@ -1,4 +1,5 @@
-// Exercise real playback cancellation with silence. No input node or microphone is opened.
+// Exercise cancellation and graph recovery with silence and synthetic capture.
+// The output device is real; no input node or microphone is opened.
 #define main boubouAudioEntry
 #include "audio.m"
 #undef main
@@ -11,14 +12,80 @@ static void require(AudioHost *host, BOOL condition, const char *message) {
     }
 }
 
+@interface OutputHost : AudioHost
+@property NSUInteger starts;
+@end
+
+@implementation OutputHost
+- (BOOL)start:(NSError **)error {
+    self.starts++;
+    if (self.starts == 2) {
+        *error = audioError(@"Route temporarily unavailable");
+        return NO;
+    }
+    [self.engine attachNode:self.player];
+    [self.engine connect:self.player to:self.engine.mainMixerNode format:self.playFormat];
+    if (![self.engine startAndReturnError:error]) return NO;
+    [self startVoiceDetectionOnDevice:kAudioObjectUnknown];
+    [self activateGraph];
+    return YES;
+}
+@end
+
+static void checkRecovery(OutputHost *host, NSData *payload) {
+    NSError *error = nil;
+    require(host, [host captureFlags] == SPEECH_UNAVAILABLE, "automatic capture did not select fallback without system VAD");
+    [host.player pause]; // Keep the entire old-route queue pending until the notification.
+    for (int i = 0; i < 400; i++) {
+        require(host, [host playback:payload error:&error], "could not queue old-route playback");
+    }
+    AVAudioEngine *oldEngine = host.engine;
+    NSUInteger discarded = host.queuedSamples;
+    uint8_t bytes[649] = {0};
+    bytes[8] = [host captureFlags];
+    NSData *capture = [NSData dataWithBytes:bytes length:sizeof bytes];
+    [host emitCapture:capture from:oldEngine];
+    [[NSNotificationCenter defaultCenter] postNotificationName:AVAudioEngineConfigurationChangeNotification object:oldEngine];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        require(host, host.engine != oldEngine && host.queuedSamples == 0, "old graph was not retired");
+        [host emitCapture:capture from:oldEngine];
+        [host afterRecovery:^{
+            require(host, host.starts == 3 && host.engine.isRunning, "command ran before the replacement graph started");
+            require(host, [host captureFlags] == SPEECH_UNAVAILABLE, "fallback was lost after replacing the graph");
+            [host emitCapture:capture from:oldEngine];
+            [host emitCapture:capture from:host.engine];
+            NSError *playError = nil;
+            require(host, [host playback:payload error:&playError], "same-epoch playback failed on the new graph");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                [host.lock lock];
+                NSArray<NSData *> *events = [host.events copy];
+                BOOL failed = host.failure != nil;
+                [host.lock unlock];
+                require(host, !failed && events.count == 4 && host.queuedSamples == 0, "obsolete callbacks leaked or new playback did not complete");
+                const uint8_t kinds[] = {2, 6, 2, 3};
+                for (NSUInteger i = 0; i < 4; i++) {
+                    require(host, ((const uint8_t *)events[i].bytes)[0] == kinds[i], "capture, route and playback events arrived out of order");
+                }
+                require(host, events[1].length == 21 && readU64(events[1], 5) == host.epoch &&
+                        readU64(events[1], 13) == discarded, "route event did not retire the old queue");
+                require(host, events[3].length == 21 && readU64(events[3], 5) == host.epoch &&
+                        readU64(events[3], 13) == 480, "new playback was not acknowledged normally");
+                fprintf(stderr, "NATIVE_ROUTE attempts=2 dropped_samples=%lu obsolete_acks=0 fallback=1\n", (unsigned long)discarded);
+                [host stop];
+                exit(0);
+            });
+        }];
+    });
+}
+
 int main(void) {
     @autoreleasepool {
-        AudioHost *host = [AudioHost new];
+        OutputHost *host = [OutputHost new];
         NSError *error = nil;
-        [host.engine attachNode:host.player];
-        [host.engine connect:host.player to:host.engine.mainMixerNode format:host.playFormat];
-        require(host, [host.engine startAndReturnError:&error], "output device did not start");
-        [host.player play];
+        require(host, [host start:&error], "output device did not start");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            require(host, NO, "timed out waiting for cancellation and recovery");
+        });
         uint64_t epoch = 0;
         NSMutableData *payload = [NSMutableData dataWithBytes:&epoch length:sizeof epoch];
         [payload increaseLengthBy:480 * 2];
@@ -56,12 +123,12 @@ int main(void) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
                     [host.lock lock];
                     NSUInteger completed = host.events.count;
+                    [host.events removeAllObjects];
                     BOOL failed = host.failure != nil;
                     [host.lock unlock];
                     require(host, !failed && completed == 5 && host.queuedSamples == 0, "next playback did not complete normally");
                     fprintf(stderr, "NATIVE_CANCEL buffers=400 clear_applied=1 obsolete_acks=0 overflow=0 next_epoch_completed=5 pending_samples=0\n");
-                    [host stop];
-                    exit(0);
+                    checkRecovery(host, nextPayload);
                 });
             });
         });

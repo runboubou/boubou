@@ -231,6 +231,7 @@ mod tests {
         until("two frames", || {
             frames.extend(captured.try_iter().map(|frame| match frame {
                 CaptureFrame::Samples(frame) => frame,
+                CaptureFrame::Discontinuity => panic!("unexpected local audio route change"),
                 CaptureFrame::Error(error) => panic!("{error}"),
             }));
             frames.len() == 2
@@ -257,6 +258,7 @@ mod tests {
         until("the waiting frames", || {
             firsts.extend(captured.try_iter().map(|frame| match frame {
                 CaptureFrame::Samples(frame) => frame.samples[0],
+                CaptureFrame::Discontinuity => panic!("unexpected local audio route change"),
                 CaptureFrame::Error(error) => panic!("{error}"),
             }));
             firsts.len() == 100

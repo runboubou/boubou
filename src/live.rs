@@ -1,0 +1,398 @@
+//! The live conversation shared by microphones and browsers. Liquid submits local turns;
+//! the modular runner endpoints a continuous stream of gated microphone audio itself.
+
+use crate::{
+    Conversation, Output, Terminal,
+    audio::{Audio, CaptureFrame, CapturedAudio, Device},
+    modular::{Server, Session},
+    next_event, progress,
+    talk::{Note, Panel},
+    trace,
+    voice::{FRAME, MAX_TURN_SAMPLES, PendingAudio, QUIET_FRAMES, Segment, Voice},
+};
+use anyhow::{Result, bail, ensure};
+use crossterm::event::{Event, KeyCode, KeyModifiers};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, TryRecvError},
+    },
+    time::{Duration, Instant},
+};
+
+pub(super) enum Model<'a> {
+    Liquid(&'a mut dyn Conversation, PendingAudio),
+    Modular(&'a mut Server, &'a mut Session),
+}
+
+impl<'a> Model<'a> {
+    pub fn liquid(chat: &'a mut dyn Conversation) -> Self {
+        Self::Liquid(chat, PendingAudio::default())
+    }
+
+    fn capture(&mut self, segment: Option<Segment>) -> Result<()> {
+        match self {
+            Self::Liquid(_, pending) => {
+                if let Some(segment) = segment {
+                    let event = match &segment {
+                        Segment::Start(_) => Some("input.start"),
+                        Segment::End(_) => Some("input.end"),
+                        Segment::Continue(_) => None,
+                    };
+                    let turn = pending.push(segment)?;
+                    if let Some(event) = event {
+                        trace(event, format_args!("turn={turn}"));
+                    }
+                }
+                Ok(())
+            }
+            Self::Modular(_, session) => session.capture(segment),
+        }
+    }
+
+    fn end_at_device_change(&mut self) -> Result<()> {
+        match self {
+            Self::Liquid(..) => self.capture(Some(Segment::End(Vec::new()))),
+            Self::Modular(_, session) => session.send(&[0; QUIET_FRAMES * FRAME]),
+        }
+    }
+
+    fn interrupt(&mut self, playing: bool) -> Result<bool> {
+        match self {
+            Self::Liquid(chat, _) if chat.busy() || playing => chat.interrupt(),
+            Self::Liquid(..) => Ok(false),
+            Self::Modular(_, session) => session.interrupt(),
+        }
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        match self {
+            Self::Liquid(chat, pending) => {
+                pending.clear();
+                chat.interrupt()?;
+                chat.end_input_without_response()
+            }
+            Self::Modular(_, session) => session.pause(),
+        }
+    }
+
+    fn poll(&mut self) -> Result<Option<Output>> {
+        match self {
+            Self::Liquid(chat, _) => chat.poll(),
+            Self::Modular(_, session) => session.poll(),
+        }
+    }
+
+    fn submit(&mut self, allow_finish: bool, speaker_idle: bool, panel: &mut Panel) -> Result<()> {
+        if let Self::Liquid(chat, pending) = self
+            && speaker_idle
+            && send_pending(pending, *chat, allow_finish)?
+        {
+            panel.note(Note::Thinking);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn send_pending(
+    pending: &mut PendingAudio,
+    chat: &mut dyn Conversation,
+    allow_finish: bool,
+) -> Result<bool> {
+    if chat.ready_for_audio()?
+        && let Some((turn, pcm, end)) = pending.take(allow_finish)
+    {
+        chat.append_audio(&pcm)?;
+        if end {
+            trace("input.submit", format_args!("turn={turn}"));
+            chat.finish_audio()?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+struct Recording {
+    since: Instant,
+    submit_at: Option<Instant>,
+    samples: usize,
+}
+
+enum Input {
+    Automatic(Voice),
+    Manual(Option<Recording>),
+}
+
+impl Input {
+    fn new(manual: bool) -> Self {
+        if manual {
+            Self::Manual(None)
+        } else {
+            Self::Automatic(Voice::new())
+        }
+    }
+
+    fn active(&self) -> bool {
+        match self {
+            Self::Automatic(voice) => voice.is_active(),
+            Self::Manual(recording) => recording.is_some(),
+        }
+    }
+
+    fn frame(&mut self, frame: CapturedAudio, panel: &mut Panel) -> Result<Option<Segment>> {
+        match self {
+            Self::Automatic(voice) => voice.push(frame.samples, frame.near_end_speech),
+            Self::Manual(Some(recording)) if frame.captured_at >= recording.since => {
+                if recording
+                    .submit_at
+                    .is_some_and(|end| frame.captured_at > end)
+                {
+                    // Frames arrive in order: only now do we have everything before Enter.
+                    if recording.samples == 0 {
+                        recording.submit_at = None;
+                        panel.note(Note::NoAudioYet);
+                        return Ok(None);
+                    }
+                    *self = Self::Manual(None);
+                    return Ok(Some(Segment::End(Vec::new())));
+                }
+                recording.samples += frame.samples.len();
+                if recording.samples == MAX_TURN_SAMPLES {
+                    *self = Self::Manual(None);
+                    return Ok(Some(Segment::End(frame.samples)));
+                }
+                Ok(Some(Segment::Continue(frame.samples)))
+            }
+            Self::Manual(_) => Ok(None),
+        }
+    }
+
+    /// Reset preroll as well as open turns. An empty manual recording can keep waiting.
+    fn device_changed(&mut self) -> bool {
+        match self {
+            Self::Automatic(voice) => std::mem::replace(voice, Voice::new()).is_active(),
+            Self::Manual(recording) => recording.take_if(|r| r.samples > 0).is_some(),
+        }
+    }
+}
+
+/// The device holds at most five seconds. Keep the rest in the chunks the model delivered.
+const PLAYBACK_AHEAD: usize = 5 * 24_000;
+/// Native playback is acknowledged per buffer. Refill before the speaker runs dry.
+const PLAYBACK_CHUNK: usize = 2_400;
+
+struct Speaker {
+    chunks: VecDeque<Vec<i16>>,
+    offset: usize,
+    scheduled: usize,
+    last_progress: Instant,
+}
+
+impl Speaker {
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            offset: 0,
+            scheduled: 0,
+            last_progress: Instant::now(),
+        }
+    }
+
+    fn playing(&self, audio: &dyn Device) -> bool {
+        !self.chunks.is_empty() || audio.pending_samples() > 0
+    }
+
+    fn clear(&mut self, audio: &mut dyn Device, panel: &mut Panel) -> Result<()> {
+        self.chunks.clear();
+        self.offset = 0;
+        audio.clear()?;
+        panel.silenced();
+        Ok(())
+    }
+
+    fn refill(&mut self, audio: &mut dyn Device, panel: &mut Panel, now: Instant) -> Result<()> {
+        let pending = audio.pending_samples();
+        if pending == 0 || pending < self.scheduled {
+            self.last_progress = now;
+        }
+        ensure!(
+            now - self.last_progress < Duration::from_secs(120),
+            "Audio playback stopped making progress. Check the output device and restart."
+        );
+        self.scheduled = pending;
+        while self.scheduled < PLAYBACK_AHEAD
+            && let Some(chunk) = self.chunks.front()
+        {
+            let room = (PLAYBACK_AHEAD - self.scheduled).min(PLAYBACK_CHUNK);
+            let end = (self.offset + room).min(chunk.len());
+            let pcm = &chunk[self.offset..end];
+            audio.enqueue(pcm)?;
+            panel.played(pcm);
+            self.scheduled += pcm.len();
+            if end == chunk.len() {
+                self.chunks.pop_front();
+                self.offset = 0;
+            } else {
+                self.offset = end;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn microphone(
+    cache: &Path,
+    model: Model<'_>,
+    stopped: &AtomicBool,
+    manual: bool,
+    language: &str,
+) -> Result<()> {
+    let (mut audio, captured) = {
+        let _progress = progress::opening_audio();
+        Audio::start(cache, !manual, stopped)?
+    };
+    if !progress::finish(&progress::ready(language)) {
+        eprintln!("Ready. Speak {language}.");
+    }
+    converse(model, &mut audio, &captured, stopped, manual)
+}
+
+pub(super) fn converse(
+    mut model: Model<'_>,
+    audio: &mut dyn Device,
+    captured: &Receiver<CaptureFrame>,
+    stopped: &AtomicBool,
+    manual: bool,
+) -> Result<()> {
+    let _terminal = Terminal::enter()?;
+    let mut panel = Panel::new(manual);
+    panel.note(Note::Intro);
+    let mut input = Input::new(manual);
+    let mut listening = Some(Instant::now());
+    let mut speaker = Speaker::new();
+    let label = match model {
+        Model::Liquid(..) => "Liquid",
+        Model::Modular(..) => "Qwen",
+    };
+    while !stopped.load(Ordering::SeqCst) {
+        audio.check_error()?;
+        if let Model::Modular(server, _) = &mut model {
+            server.check()?;
+        }
+        if let Some(Event::Key(key)) = next_event(Duration::ZERO)? {
+            match key.code {
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    stopped.store(true, Ordering::SeqCst);
+                    break;
+                }
+                KeyCode::Esc if listening.take().is_some() => {
+                    trace(
+                        "pause.key",
+                        format_args!("queued_samples={}", audio.pending_samples()),
+                    );
+                    speaker.clear(audio, &mut panel)?;
+                    model.pause()?;
+                    input = Input::new(manual);
+                    trace("pause.latched", format_args!(""));
+                    panel.note(Note::Paused);
+                }
+                KeyCode::Enter => {
+                    let now = Instant::now();
+                    if listening.is_none() {
+                        listening = Some(now);
+                        trace("resume.key", format_args!(""));
+                        panel.note(Note::Resumed);
+                    }
+                    if let Input::Manual(recording) = &mut input {
+                        if let Some(recording) = recording {
+                            recording.submit_at.get_or_insert(now);
+                        } else {
+                            begin_turn(&mut model, &mut speaker, audio, &mut panel)?;
+                            model.capture(Some(Segment::Start(Vec::new())))?;
+                            *recording = Some(Recording {
+                                since: now,
+                                submit_at: None,
+                                samples: 0,
+                            });
+                            panel.note(Note::Recording);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Bound both sides: neither a hot microphone nor a burst of output can starve keys.
+        for _ in 0..64 {
+            let segment = match captured.try_recv() {
+                Ok(CaptureFrame::Samples(frame))
+                    if listening.is_some_and(|t| frame.captured_at >= t) =>
+                {
+                    panel.mic(&frame.samples);
+                    input.frame(frame, &mut panel)?
+                }
+                Ok(CaptureFrame::Samples(_)) => None,
+                Ok(CaptureFrame::Discontinuity) => {
+                    if input.device_changed() {
+                        model.end_at_device_change()?;
+                        model.submit(true, !speaker.playing(audio), &mut panel)?;
+                    }
+                    continue;
+                }
+                Ok(CaptureFrame::Error(error)) => bail!("Audio: {error}"),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => bail!(
+                    "The audio device disconnected. Restart after checking the selected devices."
+                ),
+            };
+            if matches!(segment, Some(Segment::Start(_))) {
+                begin_turn(&mut model, &mut speaker, audio, &mut panel)?;
+            }
+            let end = matches!(segment, Some(Segment::End(_)));
+            model.capture(segment)?;
+            if end {
+                model.submit(true, !speaker.playing(audio), &mut panel)?;
+            }
+        }
+        for _ in 0..64 {
+            let Some(output) = model.poll()? else { break };
+            match output {
+                Output::ContextCleared => panel.note(Note::ContextCleared),
+                _ if listening.is_none() => {
+                    model.interrupt(false)?;
+                }
+                Output::Heard(text) => panel.heard(&text),
+                Output::Text(text) => panel.reply(label, &text),
+                Output::Audio(pcm) => speaker.chunks.push_back(pcm),
+                Output::SpeechStarted if speaker.playing(audio) => {
+                    speaker.clear(audio, &mut panel)?
+                }
+                Output::Done => panel.reply_done(),
+                Output::SpeechStarted | Output::Interrupted => {}
+            }
+        }
+        speaker.refill(audio, &mut panel, Instant::now())?;
+        model.submit(!input.active(), !speaker.playing(audio), &mut panel)?;
+        panel.tick(audio.pending_samples());
+    }
+    audio.clear()
+}
+
+fn begin_turn(
+    model: &mut Model<'_>,
+    speaker: &mut Speaker,
+    audio: &mut dyn Device,
+    panel: &mut Panel,
+) -> Result<()> {
+    let playing = speaker.playing(audio);
+    if model.interrupt(playing)? || playing {
+        speaker.clear(audio, panel)?;
+        panel.note(Note::Interrupted);
+    }
+    panel.reply_close();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -10,8 +10,29 @@
 
 // Private pipe protocol: byte kind, UInt32 LE payload length, then payload.
 // Commands: 1 playback (UInt64 epoch + PCM16/24k), 2 clear (epoch), 3 quit.
-// Events: 1 ready, 2 capture (UInt64 host ticks + byte near-end speech + PCM16/16k),
-// 3 played (epoch + count), 4 error, 5 clear applied (epoch).
+// Events: 1 ready, 2 capture (UInt64 host ticks + flags + PCM16/16k),
+// 3 played (epoch + count), 4 error, 5 clear applied (epoch),
+// 6 route discontinuity (epoch + discarded playback count).
+enum { SPEECH_PRESENT = 1, SPEECH_UNAVAILABLE = 2, PLAYBACK_QUEUED = 4 };
+
+typedef struct {
+    int16_t samples[320];
+    size_t count;
+    uint64_t hostTime;
+    uint8_t flags;
+} CaptureChunk;
+
+static const AudioObjectPropertyAddress defaultInputAddress = {
+    kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+};
+static const AudioObjectPropertyAddress voiceEnableAddress = {
+    kAudioDevicePropertyVoiceActivityDetectionEnable, kAudioDevicePropertyScopeInput, kAudioObjectPropertyElementMain
+};
+static const AudioObjectPropertyAddress voiceStateAddress = {
+    kAudioDevicePropertyVoiceActivityDetectionState, kAudioDevicePropertyScopeInput, kAudioObjectPropertyElementMain
+};
+static const NSUInteger recoveryAttempts = 8;
+
 static NSData *packet(uint8_t kind, NSData *payload) {
     NSMutableData *data = [NSMutableData dataWithBytes:&kind length:1];
     uint32_t length = CFSwapInt32HostToLittle((uint32_t)payload.length);
@@ -59,18 +80,18 @@ static NSError *audioError(NSString *description) {
 }
 
 @interface AudioHost : NSObject {
-    int16_t _capture[320];
-    size_t _captured;
-    uint64_t _captureHostTime;
-    uint8_t _captureNearEnd;
+    AVAudioEngine *_captureEngine; // protected by lock; only this graph may emit capture
     _Atomic(uint32_t) _nearEndSpeech;
+    _Atomic(BOOL) _playbackQueued;
     double _hostTicksPerSecond;
     AudioDeviceID _voiceDevice;
     UInt32 _originalVoiceDetection;
     BOOL _voiceDetectionChanged;
-    BOOL _voiceListenerRegistered;
+    uint64_t _voiceGeneration;
     BOOL _tapInstalled;
     BOOL _stopped;
+    BOOL _recovering;
+    dispatch_block_t _deferredCommand;
     dispatch_queue_t _voiceQueue;
     AudioObjectPropertyListenerBlock _voiceListener;
 }
@@ -86,8 +107,13 @@ static NSError *audioError(NSString *description) {
 @property NSUInteger queuedSamples;
 @property BOOL manualRecording;
 - (BOOL)start:(NSError **)error;
-- (BOOL)startVoiceDetection:(NSError **)error;
-- (void)updateVoiceDetection;
+- (void)activateGraph;
+- (void)startVoiceDetectionOnDevice:(AudioDeviceID)device;
+- (void)stopVoiceDetection;
+- (void)removeGraph;
+- (void)recoverGraph:(AVAudioEngine *)engine;
+- (void)retryGraph:(NSUInteger)attempts;
+- (void)afterRecovery:(dispatch_block_t)command;
 - (void)startWriter;
 - (void)fail:(NSString *)message;
 - (void)finishWithStatus:(int)status;
@@ -109,6 +135,7 @@ static NSError *audioError(NSString *description) {
         mach_timebase_info(&timebase);
         _hostTicksPerSecond = 1e9 * timebase.denom / timebase.numer;
         atomic_init(&_nearEndSpeech, 0);
+        atomic_init(&_playbackQueued, NO);
     }
     return self;
 }
@@ -119,91 +146,81 @@ static NSError *audioError(NSString *description) {
     [self.lock unlock];
 }
 
-- (void)emit:(uint8_t)kind payload:(NSData *)payload {
-    [self.lock lock];
+- (void)appendEvent:(uint8_t)kind payload:(NSData *)payload {
     if (self.events.count < 128) {
         [self.events addObject:packet(kind, payload)];
     } else if (!self.failure) {
         self.failure = @"Audio event delivery fell behind. Please restart Boubou.";
     }
+}
+
+- (void)emit:(uint8_t)kind payload:(NSData *)payload {
+    [self.lock lock];
+    [self appendEvent:kind payload:payload];
     [self.lock unlock];
 }
 
-- (void)updateVoiceDetection {
-    AudioObjectPropertyAddress stateAddress = {
-        kAudioDevicePropertyVoiceActivityDetectionState,
-        kAudioDevicePropertyScopeInput,
-        kAudioObjectPropertyElementMain
-    };
-    UInt32 state = 0;
-    UInt32 size = sizeof state;
-    OSStatus status = AudioObjectGetPropertyData(_voiceDevice, &stateAddress, 0, NULL, &size, &state);
-    if (status != noErr || size != sizeof state) {
-        atomic_store_explicit(&_nearEndSpeech, 0, memory_order_relaxed);
-        [self fail:[NSString stringWithFormat:@"Could not read echo-aware voice activity (CoreAudio %d).", (int)status]];
-        return;
-    }
-    atomic_store_explicit(&_nearEndSpeech, state != 0, memory_order_relaxed);
+- (void)emitCapture:(NSData *)payload from:(AVAudioEngine *)engine {
+    [self.lock lock];
+    // Keep this check and the event append under the route-boundary lock.
+    if (engine && engine == _captureEngine) [self appendEvent:2 payload:payload];
+    [self.lock unlock];
 }
 
-- (BOOL)startVoiceDetection:(NSError **)error {
-    AudioObjectPropertyAddress deviceAddress = {
-        kAudioHardwarePropertyDefaultInputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    UInt32 size = sizeof _voiceDevice;
-    OSStatus status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &deviceAddress, 0, NULL, &size, &_voiceDevice);
-    if (status != noErr || _voiceDevice == kAudioObjectUnknown) {
-        *error = audioError([NSString stringWithFormat:@"Could not identify the microphone for echo-aware voice detection (CoreAudio %d).", (int)status]);
-        return NO;
-    }
-    AudioObjectPropertyAddress enableAddress = {
-        kAudioDevicePropertyVoiceActivityDetectionEnable,
-        kAudioDevicePropertyScopeInput,
-        kAudioObjectPropertyElementMain
-    };
-    AudioObjectPropertyAddress stateAddress = {
-        kAudioDevicePropertyVoiceActivityDetectionState,
-        kAudioDevicePropertyScopeInput,
-        kAudioObjectPropertyElementMain
-    };
-    if (!AudioObjectHasProperty(_voiceDevice, &enableAddress) || !AudioObjectHasProperty(_voiceDevice, &stateAddress)) {
-        *error = audioError(@"This microphone does not support macOS echo-aware voice detection. Boubou cannot safely enable voice interruption on this device.");
-        return NO;
-    }
-    size = sizeof _originalVoiceDetection;
-    status = AudioObjectGetPropertyData(_voiceDevice, &enableAddress, 0, NULL, &size, &_originalVoiceDetection);
-    if (status != noErr || size != sizeof _originalVoiceDetection) {
-        *error = audioError([NSString stringWithFormat:@"Could not read the microphone's voice detection setting (CoreAudio %d).", (int)status]);
-        return NO;
-    }
-    _voiceQueue = dispatch_queue_create("ai.entropy.boubou.audio.voice-activity", DISPATCH_QUEUE_SERIAL);
-    __weak AudioHost *weakSelf = self;
-    _voiceListener = ^(UInt32 count, const AudioObjectPropertyAddress *addresses) {
-        [weakSelf updateVoiceDetection];
-    };
-    status = AudioObjectAddPropertyListenerBlock(_voiceDevice, &stateAddress, _voiceQueue, _voiceListener);
-    if (status != noErr) {
-        *error = audioError([NSString stringWithFormat:@"Could not listen for echo-aware voice activity (CoreAudio %d).", (int)status]);
-        return NO;
-    }
-    _voiceListenerRegistered = YES;
+- (void)failCapture:(NSString *)message from:(AVAudioEngine *)engine {
+    [self.lock lock];
+    if (engine && engine == _captureEngine && !self.failure) self.failure = message;
+    [self.lock unlock];
+}
+
+- (BOOL)acceptsCaptureFrom:(AVAudioEngine *)engine {
+    [self.lock lock];
+    BOOL active = engine && engine == _captureEngine;
+    [self.lock unlock];
+    return active;
+}
+
+- (uint8_t)captureFlags {
+    return (uint8_t)atomic_load_explicit(&_nearEndSpeech, memory_order_relaxed) |
+        (atomic_load_explicit(&_playbackQueued, memory_order_relaxed) ? PLAYBACK_QUEUED : 0);
+}
+
+- (void)updateVoiceDetectionOnDevice:(AudioDeviceID)device generation:(uint64_t)generation {
+    if (generation != _voiceGeneration) return;
+    UInt32 state = 0;
+    UInt32 size = sizeof state;
+    OSStatus status = AudioObjectGetPropertyData(device, &voiceStateAddress, 0, NULL, &size, &state);
+    uint32_t flags = status == noErr && size == sizeof state ? (state ? SPEECH_PRESENT : 0) : SPEECH_UNAVAILABLE;
+    atomic_store_explicit(&_nearEndSpeech, flags, memory_order_relaxed);
+}
+
+- (void)startVoiceDetectionOnDevice:(AudioDeviceID)device {
+    atomic_store_explicit(&_nearEndSpeech, self.manualRecording ? 0 : SPEECH_UNAVAILABLE, memory_order_relaxed);
+    if (self.manualRecording || device == kAudioObjectUnknown) return;
+    _voiceDevice = device;
+    if (!AudioObjectHasProperty(device, &voiceEnableAddress) || !AudioObjectHasProperty(device, &voiceStateAddress)) return;
+    UInt32 size = sizeof _originalVoiceDetection;
+    OSStatus status = AudioObjectGetPropertyData(device, &voiceEnableAddress, 0, NULL, &size, &_originalVoiceDetection);
+    if (status != noErr || size != sizeof _originalVoiceDetection) return;
     if (_originalVoiceDetection == 0) {
         UInt32 enabled = 1;
-        status = AudioObjectSetPropertyData(_voiceDevice, &enableAddress, 0, NULL, sizeof enabled, &enabled);
-        if (status != noErr) {
-            *error = audioError([NSString stringWithFormat:@"Could not enable echo-aware voice activity (CoreAudio %d).", (int)status]);
-            return NO;
-        }
+        status = AudioObjectSetPropertyData(device, &voiceEnableAddress, 0, NULL, sizeof enabled, &enabled);
+        if (status != noErr) return;
         _voiceDetectionChanged = YES;
     }
-    dispatch_sync(_voiceQueue, ^{ [self updateVoiceDetection]; });
-    if (self.failure) {
-        *error = audioError(self.failure);
-        return NO;
+    if (!_voiceQueue) _voiceQueue = dispatch_queue_create("ai.entropy.boubou.audio.voice-activity", DISPATCH_QUEUE_SERIAL);
+    uint64_t generation = _voiceGeneration;
+    __weak AudioHost *weakSelf = self;
+    _voiceListener = ^(UInt32 count, const AudioObjectPropertyAddress *addresses) {
+        [weakSelf updateVoiceDetectionOnDevice:device generation:generation];
+    };
+    status = AudioObjectAddPropertyListenerBlock(device, &voiceStateAddress, _voiceQueue, _voiceListener);
+    if (status != noErr) {
+        _voiceListener = nil;
+        [self stopVoiceDetection];
+        return;
     }
-    return YES;
+    dispatch_sync(_voiceQueue, ^{ [self updateVoiceDetectionOnDevice:device generation:generation]; });
 }
 
 - (BOOL)start:(NSError **)error {
@@ -232,20 +249,23 @@ static NSError *audioError(NSString *description) {
     // Let the mixer convert model speech (24 kHz) to the negotiated duplex format;
     // otherwise the implicit mixer connection adopts 24 kHz and fails with -10875.
     [self.engine connect:self.engine.mainMixerNode to:self.engine.outputNode format:inputFormat];
-    if (!self.manualRecording && ![self startVoiceDetection:error]) return NO;
     __weak AudioHost *weakSelf = self;
+    __weak AVAudioEngine *weakEngine = self.engine;
+    __block CaptureChunk chunk = {0};
     // nil lets the voice-processing node negotiate its own hardware format.
     [input installTapOnBus:0 bufferSize:1024 format:nil block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
         @autoreleasepool {
             AudioHost *host = weakSelf;
-            if (!host) return;
+            AVAudioEngine *engine = weakEngine;
+            if (![host acceptsCaptureFrom:engine]) return;
+            uint8_t flags = [host captureFlags];
             if (!when.isHostTimeValid) {
-                [host fail:@"The microphone did not provide a capture timestamp."];
+                [host failCapture:@"The microphone did not provide a capture timestamp." from:engine];
                 return;
             }
             AVAudioFrameCount capacity = (AVAudioFrameCount)ceil(buffer.frameLength * 16000.0 / inputFormat.sampleRate) + 32;
             AVAudioPCMBuffer *converted = [[AVAudioPCMBuffer alloc] initWithPCMFormat:target frameCapacity:capacity];
-            if (!converted) { [host fail:@"Could not allocate the microphone conversion buffer."]; return; }
+            if (!converted) { [host failCapture:@"Could not allocate the microphone conversion buffer." from:engine]; return; }
             __block BOOL supplied = NO;
             NSError *conversionError = nil;
             AVAudioConverterOutputStatus status = [converter convertToBuffer:converted error:&conversionError withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount requested, AVAudioConverterInputStatus *state) {
@@ -255,29 +275,28 @@ static NSError *audioError(NSString *description) {
                 return buffer;
             }];
             if (status == AVAudioConverterOutputStatus_Error || !converted.floatChannelData) {
-                [host fail:[NSString stringWithFormat:@"Microphone conversion failed: %@", conversionError.localizedDescription ?: @"unknown error"]];
+                [host failCapture:[NSString stringWithFormat:@"Microphone conversion failed: %@", conversionError.localizedDescription ?: @"unknown error"] from:engine];
                 return;
             }
             float *samples = converted.floatChannelData[0];
-            uint8_t nearEnd = atomic_load_explicit(&host->_nearEndSpeech, memory_order_relaxed) != 0;
             for (AVAudioFrameCount index = 0; index < converted.frameLength; index++) {
-                if (host->_captured == 0) {
-                    host->_captureHostTime = when.hostTime + (uint64_t)llround(index * host->_hostTicksPerSecond / 16000.0);
-                    host->_captureNearEnd = nearEnd;
+                if (chunk.count == 0) {
+                    chunk.hostTime = when.hostTime + (uint64_t)llround(index * host->_hostTicksPerSecond / 16000.0);
+                    chunk.flags = flags;
                 } else {
-                    host->_captureNearEnd |= nearEnd;
+                    chunk.flags |= flags;
                 }
                 float value = isfinite(samples[index]) ? samples[index] : 0;
                 int16_t pcm = (int16_t)fmaxf(-32768, fminf(32767, roundf(value * 32768)));
-                host->_capture[host->_captured++] = CFSwapInt16HostToLittle(pcm);
-                if (host->_captured == 320) {
-                    uint64_t timestamp = CFSwapInt64HostToLittle(host->_captureHostTime);
-                    NSMutableData *frame = [NSMutableData dataWithCapacity:8 + 1 + sizeof host->_capture];
+                chunk.samples[chunk.count++] = CFSwapInt16HostToLittle(pcm);
+                if (chunk.count == 320) {
+                    uint64_t timestamp = CFSwapInt64HostToLittle(chunk.hostTime);
+                    NSMutableData *frame = [NSMutableData dataWithCapacity:8 + 1 + sizeof chunk.samples];
                     [frame appendBytes:&timestamp length:sizeof timestamp];
-                    [frame appendBytes:&host->_captureNearEnd length:1];
-                    [frame appendBytes:host->_capture length:sizeof host->_capture];
-                    [host emit:2 payload:frame];
-                    host->_captured = 0;
+                    [frame appendBytes:&chunk.flags length:1];
+                    [frame appendBytes:chunk.samples length:sizeof chunk.samples];
+                    [host emitCapture:frame from:engine];
+                    chunk.count = 0;
                 }
             }
         }
@@ -289,11 +308,77 @@ static NSError *audioError(NSString *description) {
         *error = audioError([NSString stringWithFormat:@"Could not start microphone and speaker (input %@, output %@): %@", inputFormat, [self.engine.outputNode inputFormatForBus:0], startError.localizedDescription]);
         return NO;
     }
-    [self.player play];
-    self.observer = [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioEngineConfigurationChangeNotification object:self.engine queue:nil usingBlock:^(NSNotification *notification) {
-        [weakSelf fail:@"The audio device changed. Restart Boubou to use the new microphone and speaker."];
-    }];
+    AudioDeviceID device = kAudioObjectUnknown;
+    UInt32 size = sizeof device;
+    if (!self.manualRecording &&
+        (AudioObjectGetPropertyData(kAudioObjectSystemObject, &defaultInputAddress, 0, NULL, &size, &device) != noErr ||
+         size != sizeof device)) {
+        device = kAudioObjectUnknown;
+    }
+    [self startVoiceDetectionOnDevice:device];
+    if (!self.engine.isRunning) {
+        *error = audioError(@"The audio devices changed while they were starting.");
+        return NO;
+    }
+    [self activateGraph];
     return YES;
+}
+
+- (void)activateGraph {
+    [self.player play];
+    __weak AudioHost *weakSelf = self;
+    self.observer = [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioEngineConfigurationChangeNotification object:self.engine queue:nil usingBlock:^(NSNotification *notification) {
+        // Never tear down an engine on its notification callback queue.
+        AVAudioEngine *engine = notification.object;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf recoverGraph:engine]; });
+    }];
+    [self.lock lock];
+    _captureEngine = self.engine;
+    [self.lock unlock];
+}
+
+- (void)afterRecovery:(dispatch_block_t)command {
+    if (!_recovering && !self.engine.isRunning) [self recoverGraph:self.engine];
+    // The stdin reader waits for the command to run before submitting another.
+    if (_recovering) _deferredCommand = [command copy];
+    else command();
+}
+
+- (void)recoverGraph:(AVAudioEngine *)engine {
+    if (_stopped || _recovering || !engine || engine != self.engine) return;
+    _recovering = YES;
+    // No old PCM may follow the boundary, and freshly captured PCM may only follow it.
+    uint64_t discarded[] = {CFSwapInt64HostToLittle(self.epoch), CFSwapInt64HostToLittle(self.queuedSamples)};
+    [self.lock lock];
+    _captureEngine = nil;
+    [self appendEvent:6 payload:[NSData dataWithBytes:discarded length:sizeof discarded]];
+    [self.lock unlock];
+    [self removeGraph];
+    // Yield to the route notifications and release the old graph before opening a new one.
+    dispatch_async(dispatch_get_main_queue(), ^{ [self retryGraph:recoveryAttempts]; });
+}
+
+- (void)retryGraph:(NSUInteger)attempts {
+    if (_stopped) return;
+    self.engine = [AVAudioEngine new];
+    self.player = [AVAudioPlayerNode new];
+    NSError *error = nil;
+    if ([self start:&error]) {
+        _recovering = NO;
+        dispatch_block_t command = _deferredCommand;
+        _deferredCommand = nil;
+        if (command) command();
+        return;
+    }
+    [self removeGraph];
+    if (attempts == 1) {
+        _deferredCommand = nil;
+        [self fail:[NSString stringWithFormat:@"Could not recover the microphone and speaker after the audio route changed: %@", error.localizedDescription]];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        [self retryGraph:attempts - 1];
+    });
 }
 
 - (void)startWriter {
@@ -353,17 +438,21 @@ static NSError *audioError(NSString *description) {
         buffer.floatChannelData[0][index] = (int16_t)CFSwapInt16LittleToHost(value) / 32768.0f;
     }
     self.queuedSamples += count;
+    atomic_store_explicit(&_playbackQueued, YES, memory_order_relaxed);
+    __weak AVAudioEngine *weakEngine = self.engine;
     __weak AudioHost *weakSelf = self;
     [self.player scheduleBuffer:buffer completionCallbackType:AVAudioPlayerNodeCompletionDataPlayedBack completionHandler:^(AVAudioPlayerNodeCompletionCallbackType type) {
         AudioHost *host = weakSelf;
         if (!host) return;
         dispatch_async(dispatch_get_main_queue(), ^{
-            // stop() completes every cancelled buffer. Filter on the same queue as clear()
-            // before these obsolete acknowledgments can fill the capture event queue.
-            if (incomingEpoch != host.epoch) return;
-            host.queuedSamples -= MIN(host.queuedSamples, count);
+            // Stopping a player can complete buffers without playing them. A route
+            // change can stop the engine before its notification reaches this queue.
+            AVAudioEngine *engine = weakEngine;
+            if (incomingEpoch != host.epoch || engine != host.engine || !engine.isRunning) return;
+            host.queuedSamples -= count;
             uint64_t acknowledgment[] = {CFSwapInt64HostToLittle(incomingEpoch), CFSwapInt64HostToLittle(count)};
             [host emit:3 payload:[NSData dataWithBytes:acknowledgment length:sizeof acknowledgment]];
+            atomic_store_explicit(&host->_playbackQueued, host.queuedSamples != 0, memory_order_relaxed);
         });
     }];
     return YES;
@@ -375,47 +464,55 @@ static NSError *audioError(NSString *description) {
     // stop discards scheduled audio and the currently rendered buffer.
     [self.player stop];
     self.queuedSamples = 0;
-    [self.player play];
+    atomic_store_explicit(&_playbackQueued, NO, memory_order_relaxed);
+    if (self.engine.isRunning) [self.player play];
     [self emit:5 payload:payload];
     return YES;
 }
 
-- (void)stop {
-    if (_stopped) return;
-    _stopped = YES;
-    if (self.observer) {
-        [[NSNotificationCenter defaultCenter] removeObserver:self.observer];
-        self.observer = nil;
-    }
-    AudioObjectPropertyAddress stateAddress = {
-        kAudioDevicePropertyVoiceActivityDetectionState,
-        kAudioDevicePropertyScopeInput,
-        kAudioObjectPropertyElementMain
-    };
-    if (_voiceListenerRegistered) {
-        AudioObjectRemovePropertyListenerBlock(_voiceDevice, &stateAddress, _voiceQueue, _voiceListener);
-        _voiceListenerRegistered = NO;
-        dispatch_sync(_voiceQueue, ^{});
+- (void)stopVoiceDetection {
+    if (_voiceListener) {
+        AudioObjectRemovePropertyListenerBlock(_voiceDevice, &voiceStateAddress, _voiceQueue, _voiceListener);
+        // A removed device can still have an old callback queued. Invalidate it on
+        // the listener queue before any replacement graph can select system VAD.
+        dispatch_sync(_voiceQueue, ^{ self->_voiceGeneration++; });
+        _voiceListener = nil;
     }
     if (_voiceDetectionChanged) {
-        AudioObjectPropertyAddress enableAddress = {
-            kAudioDevicePropertyVoiceActivityDetectionEnable,
-            kAudioDevicePropertyScopeInput,
-            kAudioObjectPropertyElementMain
-        };
-        OSStatus status = AudioObjectSetPropertyData(_voiceDevice, &enableAddress, 0, NULL, sizeof _originalVoiceDetection, &_originalVoiceDetection);
+        OSStatus status = AudioObjectSetPropertyData(_voiceDevice, &voiceEnableAddress, 0, NULL, sizeof _originalVoiceDetection, &_originalVoiceDetection);
         if (status != noErr) {
             fprintf(stderr, "Boubou could not restore the microphone voice detection setting (CoreAudio %d).\n", (int)status);
         }
         _voiceDetectionChanged = NO;
     }
-    atomic_store_explicit(&_nearEndSpeech, 0, memory_order_relaxed);
+}
+
+- (void)removeGraph {
+    [self.lock lock];
+    _captureEngine = nil;
+    [self.lock unlock];
+    if (self.observer) {
+        [[NSNotificationCenter defaultCenter] removeObserver:self.observer];
+        self.observer = nil;
+    }
+    [self stopVoiceDetection];
+    self.queuedSamples = 0;
+    atomic_store_explicit(&_playbackQueued, NO, memory_order_relaxed);
     [self.player stop];
     [self.engine stop];
     if (_tapInstalled) {
         [self.engine.inputNode removeTapOnBus:0];
         _tapInstalled = NO;
     }
+    self.player = nil;
+    self.engine = nil;
+}
+
+- (void)stop {
+    if (_stopped) return;
+    _stopped = YES;
+    _deferredCommand = nil;
+    [self removeGraph];
     if (self.writer) dispatch_source_cancel(self.writer);
 }
 @end
@@ -470,12 +567,17 @@ int main(int argc, const char *argv[]) {
                     if (!payload) { [host fail:failure ?: @"Audio command has no payload"]; return; }
                     uint8_t kind = ((const uint8_t *)header.bytes)[0];
                     if (kind == 3) break;
+                    dispatch_semaphore_t applied = dispatch_semaphore_create(0);
                     __block NSError *commandError = nil;
-                    dispatch_sync(dispatch_get_main_queue(), ^{
-                        if (kind == 1) [host playback:payload error:&commandError];
-                        else if (kind == 2) [host clear:payload error:&commandError];
-                        else commandError = audioError(@"Unknown audio command");
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [host afterRecovery:^{
+                            if (kind == 1) [host playback:payload error:&commandError];
+                            else if (kind == 2) [host clear:payload error:&commandError];
+                            else commandError = audioError(@"Unknown audio command");
+                            dispatch_semaphore_signal(applied);
+                        }];
                     });
+                    dispatch_semaphore_wait(applied, DISPATCH_TIME_FOREVER);
                     if (commandError) { [host fail:commandError.localizedDescription]; return; }
                 }
                 dispatch_async(dispatch_get_main_queue(), ^{ [host stop]; exit(0); });

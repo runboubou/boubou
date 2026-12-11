@@ -4,6 +4,8 @@ mod chat;
 mod incremental;
 mod integrity;
 
+pub(crate) use chat::{Server, Session};
+
 use crate::{
     assets, library,
     profiles::{self, Download},
@@ -812,7 +814,7 @@ pub fn run(
     let flag = stopped.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
     let cloned = clones(cache);
-    let mut command = Command::new(installed.join("bin/python3"));
+    let mut command = chat::Server::command(installed.join("bin/python3"));
     command
         .args(["-I", "-B"])
         .arg(entry)
@@ -865,12 +867,14 @@ pub fn run(
                 &stopped,
             )
         }
-        None => chat::microphone(
-            &mut server,
-            &mut session,
+        None => crate::live::microphone(
             cache,
+            crate::live::Model::Modular(&mut server, &mut session),
             &stopped,
-            &voice.map_or_else(|| language(id), |(_, language)| (*language).into()),
+            false,
+            voice
+                .map_or_else(|| language(id), |(_, language)| (*language).into())
+                .trim_end_matches(" (Whisper)"),
         ),
     };
     crate::check_cancel(&stopped)?;
@@ -964,7 +968,7 @@ pub fn clone(cache: &Path, voices: &Path) -> Result<()> {
     let mut key = [0; 16];
     fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
     let key = assets::hex(&key);
-    let mut command = Command::new(installed.join("bin/python3"));
+    let mut command = chat::Server::command(installed.join("bin/python3"));
     command
         .args(["-I", "-B"])
         .arg(release_dir()?.join("mac.py"))
