@@ -579,6 +579,7 @@ time.sleep(20)
                 loop {
                     match observer.accept() {
                         Ok((socket, _)) => {
+                            socket.set_nonblocking(false).unwrap();
                             socket.set_read_timeout(Some(TIMEOUT)).unwrap();
                             return socket;
                         }
