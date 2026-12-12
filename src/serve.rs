@@ -578,6 +578,18 @@ impl Door {
         stopped: &AtomicBool,
         mut idle: impl FnMut() -> Result<()>,
     ) -> Result<Option<Guest>> {
+        self.next_guest(stopped, || {
+            // A window can close between visits too. Don't consume a permission answer here.
+            crate::terminal_input(Duration::ZERO)?;
+            idle()
+        })
+    }
+
+    fn next_guest(
+        &self,
+        stopped: &AtomicBool,
+        mut idle: impl FnMut() -> Result<()>,
+    ) -> Result<Option<Guest>> {
         if self.returning.replace(true) {
             let gone = "The browser disconnected. Open the link again to continue.";
             eprintln!("{}", Ink::detect().event('○', gone));
@@ -679,13 +691,11 @@ impl Door {
 /// other key turns it away, as does stopping Boubou: by Ctrl+C here, or by a signal from
 /// elsewhere, without waiting for a key. Keeps the model's session alive.
 fn pressed(stopped: &AtomicBool, idle: &mut impl FnMut() -> Result<()>) -> Result<Option<bool>> {
-    use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+    use crossterm::event::{Event, KeyCode, KeyModifiers};
     if stopped.load(Ordering::SeqCst) {
         return Ok(Some(false));
     }
-    if event::poll(Duration::from_millis(20))?
-        && let Event::Key(key) = event::read()?
-    {
+    if let Some(Event::Key(key)) = crate::next_event(Duration::from_millis(20))? {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             stopped.store(true, Ordering::SeqCst);
             return Ok(Some(false));
@@ -1340,7 +1350,7 @@ mod tests {
     }
 
     fn wait(door: &Door) -> Remote {
-        door.wait(&AtomicBool::new(false), || Ok(()))
+        door.next_guest(&AtomicBool::new(false), || Ok(()))
             .unwrap()
             .unwrap()
             .start()
@@ -1473,7 +1483,7 @@ mod tests {
         for _ in 0..100 {
             page.send(frame(1)).unwrap();
         }
-        let guest = door.wait(&AtomicBool::new(false), || Ok(()));
+        let guest = door.next_guest(&AtomicBool::new(false), || Ok(()));
         thread::sleep(Duration::from_millis(50));
         let (remote, captured) = guest.unwrap().unwrap().start();
         page.send(frame(2)).unwrap();
@@ -1492,7 +1502,7 @@ mod tests {
             stopped.store(ticks == 3, Ordering::SeqCst);
             Ok(())
         };
-        assert!(door.wait(&stopped, idle).unwrap().is_none());
+        assert!(door.next_guest(&stopped, idle).unwrap().is_none());
         assert_eq!(ticks, 3);
     }
 
@@ -1521,7 +1531,7 @@ mod tests {
         let stream = StreamOwned::new(session, TcpStream::connect(address(&link)).unwrap());
         let mut page = talk(&link, key(&link), stream).unwrap();
         let (mut remote, captured) = door
-            .wait(&AtomicBool::new(false), || Ok(()))
+            .next_guest(&AtomicBool::new(false), || Ok(()))
             .unwrap()
             .unwrap()
             .start();
@@ -1752,7 +1762,7 @@ mod tests {
             stopped.store(true, Ordering::SeqCst);
             Ok(())
         };
-        assert!(door.wait(&stopped, idle).unwrap().is_none());
+        assert!(door.next_guest(&stopped, idle).unwrap().is_none());
     }
 
     #[test]
@@ -1890,6 +1900,49 @@ mod tests {
         assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
         assert_eq!(status(plain(&later.here, "")), 404);
         fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn closing_the_terminal_ends_an_admission_prompt() {
+        crate::tests::hang_up(
+            "serve::tests::closing_the_terminal_ends_an_admission_prompt",
+            "waiting for a key",
+            || {
+                let _terminal = crate::Terminal::enter()?;
+                let stopped = AtomicBool::new(false);
+                let mut ready = false;
+                while pressed(&stopped, &mut || {
+                    if !ready {
+                        eprintln!("waiting for a key");
+                        ready = true;
+                    }
+                    Ok(())
+                })?
+                .is_none()
+                {}
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn closing_the_terminal_ends_an_idle_server() {
+        crate::tests::hang_up(
+            "serve::tests::closing_the_terminal_ends_an_idle_server",
+            "waiting for a visitor",
+            || {
+                let (door, _) = local();
+                let mut ready = false;
+                door.wait(&AtomicBool::new(false), || {
+                    if !ready {
+                        eprintln!("waiting for a visitor");
+                        ready = true;
+                    }
+                    Ok(())
+                })
+                .map(drop)
+            },
+        );
     }
 
     #[test]

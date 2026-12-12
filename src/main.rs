@@ -10,6 +10,7 @@ mod audio;
 mod backend;
 mod library;
 mod liquid;
+mod live;
 mod media;
 mod modular;
 mod onboarding;
@@ -26,17 +27,16 @@ mod voice;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyModifiers},
+    event::{self, Event},
     terminal,
 };
-use realtime::{Output, Realtime};
+use realtime::Realtime;
 use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc::{Receiver, TryRecvError},
     },
     time::{Duration, Instant},
 };
@@ -69,7 +69,7 @@ enum Action {
         /// Use cached assets only. Never download or check for updates.
         #[arg(long)]
         offline: bool,
-        /// Press Enter to start and submit recording, or interrupt a reply.
+        /// Press Enter to start and submit recording, or interrupt a reply. Turns auto-submit at 30 seconds.
         #[arg(long, conflicts_with = "input")]
         manual: bool,
         /// Speak from PCM16 mono 16 kHz WAV files instead of the microphone.
@@ -223,6 +223,18 @@ fn check_cancel(stopped: &AtomicBool) -> Result<()> {
         return Err(Cancelled.into());
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum Output {
+    Heard(String),
+    Text(String),
+    Audio(Vec<i16>),
+    /// The modular runner detected speech and cancelled its reply.
+    SpeechStarted,
+    Done,
+    Interrupted,
+    ContextCleared,
 }
 
 trait Conversation {
@@ -501,7 +513,13 @@ fn run() -> Result<()> {
             let turns: Vec<Vec<i16>> = input.iter().map(|p| read_wav(p)).collect::<Result<_>>()?;
             with_liquid(model, &cache, offline, |chat, stopped| {
                 if turns.is_empty() {
-                    microphone(&cache, chat, stopped, manual, model.voice_chat_language)
+                    live::microphone(
+                        &cache,
+                        live::Model::liquid(chat),
+                        stopped,
+                        manual,
+                        model.voice_chat_language,
+                    )
                 } else {
                     from_files(turns, output.as_deref(), chat, stopped)
                 }
@@ -628,7 +646,7 @@ fn read_wav(path: &Path) -> Result<Vec<i16>> {
         path.display()
     );
     ensure!(
-        wav.duration() > 0 && wav.duration() <= 30 * 16_000,
+        wav.duration() > 0 && wav.duration() as usize <= voice::MAX_TURN_SAMPLES,
         "Input WAV must be between 0 and 30 seconds"
     );
     wav.samples()
@@ -806,23 +824,6 @@ impl Drop for Terminal {
     }
 }
 
-fn microphone(
-    cache: &Path,
-    chat: &mut dyn Conversation,
-    stopped: &AtomicBool,
-    manual: bool,
-    language: &str,
-) -> Result<()> {
-    let (mut audio, captured) = {
-        let _progress = progress::opening_audio();
-        audio::Audio::start(cache, !manual, stopped)?
-    };
-    if !progress::finish(&crate::progress::ready(language)) {
-        eprintln!("Ready. Speak {language}.");
-    }
-    converse(&mut audio, &captured, chat, stopped, manual)
-}
-
 /// Lends the conversation to one browser page at a time, until Ctrl+C.
 fn from_browser(
     door: &serve::Options,
@@ -834,7 +835,13 @@ fn from_browser(
     let door = serve::Door::open(door, cache, None)?;
     while let Some(guest) = door.wait(stopped, || chat.poll().map(drop))? {
         let (mut browser, captured) = guest.start();
-        let result = converse(&mut browser, &captured, chat, stopped, false);
+        let result = live::converse(
+            live::Model::liquid(chat),
+            &mut browser,
+            &captured,
+            stopped,
+            false,
+        );
         if !browser.left() {
             return result;
         }
@@ -845,223 +852,85 @@ fn from_browser(
     Ok(())
 }
 
-/// One conversation through an audio device, until it is stopped or the device fails.
-fn converse(
-    audio: &mut dyn audio::Device,
-    captured: &Receiver<audio::CaptureFrame>,
-    chat: &mut dyn Conversation,
-    stopped: &AtomicBool,
-    manual: bool,
-) -> Result<()> {
-    let _terminal = Terminal::enter()?;
-    let mut panel = talk::Panel::new(manual);
-    panel.note(talk::Note::Intro);
-    let mut voice = voice::Voice::new();
-    let mut pending = voice::PendingAudio::default();
-    let mut recording_since: Option<Instant> = None;
-    let mut recording_samples = 0usize;
-    let mut submit_at = None;
-    let mut last_output = Instant::now();
-    let mut listening_since = Some(Instant::now());
-
-    while !stopped.load(Ordering::SeqCst) {
-        audio.check_error()?;
-        if let Some(since) = recording_since {
-            ensure!(
-                since.elapsed() < Duration::from_secs(30),
-                "Manual recording reached 30 seconds. Restart and submit shorter turns with Enter."
-            );
-        }
-        if let Some(Event::Key(key)) = next_event(Duration::ZERO)? {
-            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                stopped.store(true, Ordering::SeqCst);
-                break;
-            }
-            if key.code == KeyCode::Esc {
-                trace(
-                    "pause.key",
-                    format_args!("queued_samples={}", audio.pending_samples()),
-                );
-                audio.clear()?;
-                panel.silenced();
-                chat.interrupt()?;
-                chat.end_input_without_response()?;
-                pending.clear();
-                voice = voice::Voice::new();
-                recording_since = None;
-                recording_samples = 0;
-                submit_at = None;
-                listening_since = None;
-                trace("pause.latched", format_args!(""));
-                panel.note(talk::Note::Paused);
-            }
-            if key.code == KeyCode::Enter && listening_since.is_none() {
-                listening_since = Some(Instant::now());
-                trace("resume.key", format_args!(""));
-                panel.note(talk::Note::Resumed);
-            }
-            if manual && key.code == KeyCode::Enter {
-                if recording_since.is_some() {
-                    // Keep the cutoff across ticks: earlier frames may still be in the pipe.
-                    submit_at.get_or_insert_with(Instant::now);
-                } else {
-                    if chat.busy() || audio.pending_samples() > 0 {
-                        audio.clear()?;
-                        panel.silenced();
-                        if chat.interrupt()? {
-                            panel.note(talk::Note::Interrupted);
-                        }
-                    }
-                    let turn = pending.push(voice::Segment::Start(Vec::new()))?;
-                    trace("input.start", format_args!("turn={turn} manual=true"));
-                    recording_since = Some(Instant::now());
-                    recording_samples = 0;
-                    panel.note(talk::Note::Recording);
-                }
-            }
-        }
-        // Bound each tick so a continuous microphone cannot starve backend events.
-        for _ in 0..64 {
-            let frame = match captured.try_recv() {
-                Ok(audio::CaptureFrame::Samples(frame)) => frame,
-                Ok(audio::CaptureFrame::Error(error)) => bail!("Audio: {error}"),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => bail!(
-                    "The audio device disconnected. Restart after checking the selected devices."
-                ),
-            };
-            let Some(since) = listening_since else {
-                continue;
-            };
-            if frame.captured_at < since {
-                continue;
-            }
-            panel.mic(&frame.samples);
-            let segment = if manual {
-                let Some(since) = recording_since else {
-                    continue;
-                };
-                if frame.captured_at < since {
-                    continue;
-                }
-                if submit_at.is_some_and(|until| frame.captured_at > until) {
-                    // Capture is ordered. Crossing the cutoff proves all earlier frames arrived.
-                    submit_at = None;
-                    if recording_samples == 0 {
-                        panel.note(talk::Note::NoAudioYet);
-                    } else {
-                        let turn = pending.push(voice::Segment::End(Vec::new()))?;
-                        trace("input.end", format_args!("turn={turn} manual=true"));
-                        recording_since = None;
-                    }
-                    continue;
-                }
-                recording_samples += frame.samples.len();
-                ensure!(
-                    recording_samples <= 16_000 * 30,
-                    "Manual recording exceeded 30 seconds. Restart and submit shorter turns with Enter."
-                );
-                voice::Segment::Continue(frame.samples)
-            } else {
-                let Some(segment) = voice.push(frame.samples, frame.near_end_speech)? else {
-                    continue;
-                };
-                segment
-            };
-            let starting = matches!(segment, voice::Segment::Start(_));
-            let ending = matches!(segment, voice::Segment::End(_));
-            let turn = pending.push(segment)?;
-            if starting {
-                trace(
-                    "input.start",
-                    format_args!(
-                        "turn={turn} manual=false backend_busy={} queued_samples={}",
-                        chat.busy(),
-                        audio.pending_samples()
-                    ),
-                );
-                if chat.busy() || audio.pending_samples() > 0 {
-                    audio.clear()?;
-                    panel.silenced();
-                    if chat.interrupt()? {
-                        panel.note(talk::Note::Interrupted);
-                    }
-                }
-                panel.reply_close();
-            }
-            if ending {
-                trace("input.end", format_args!("turn={turn} manual=false"));
-            }
-            if !chat.busy()
-                && audio.pending_samples() == 0
-                && send_pending(
-                    &mut pending,
-                    chat,
-                    !voice.is_active() && recording_since.is_none(),
-                )?
-            {
-                panel.note(talk::Note::Thinking);
-            }
-        }
-        if let Some(output) = chat.poll()? {
-            last_output = Instant::now();
-            match output {
-                Output::Text(text) => panel.reply("Liquid", &text),
-                Output::Audio(pcm) => {
-                    audio.enqueue(&pcm)?;
-                    panel.played(&pcm);
-                }
-                Output::Done => panel.reply_done(),
-                Output::Interrupted => {}
-                Output::ContextCleared => panel.note(talk::Note::ContextCleared),
-            }
-        }
-        if !chat.busy()
-            && audio.pending_samples() == 0
-            && send_pending(
-                &mut pending,
-                chat,
-                !voice.is_active() && recording_since.is_none(),
-            )?
-        {
-            panel.note(talk::Note::Thinking);
-        }
-        panel.tick(audio.pending_samples());
-        // poll() already waits briefly on the local socket. Detect a stalled player
-        // instead of allowing queued speech to hold the device indefinitely.
-        ensure!(
-            audio.pending_samples() == 0 || last_output.elapsed() < Duration::from_secs(120),
-            "Audio playback stopped making progress. Check the output device and restart."
-        );
-    }
-    audio.clear()?;
-    Ok(())
-}
-
-/// Sends queued speech when the conversation can take it. True when a turn was submitted.
-fn send_pending(
-    pending: &mut voice::PendingAudio,
-    chat: &mut dyn Conversation,
-    allow_finish: bool,
-) -> Result<bool> {
-    if !chat.ready_for_audio()? {
-        return Ok(false);
-    }
-    if let Some((turn, pcm, end)) = pending.take(allow_finish) {
-        chat.append_audio(&pcm)?;
-        if end {
-            trace("input.submit", format_args!("turn={turn}"));
-            chat.finish_audio()?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{collections::VecDeque, fs, sync::atomic::AtomicU64};
+
+    /// Close a real terminal under a separate process, without a controlling-terminal SIGHUP
+    /// to hide a stuck reader. The child must leave through the hang-up error, not a signal.
+    pub(super) fn hang_up(test: &str, ready: &str, run: impl FnOnce() -> Result<()>) {
+        use std::{
+            io::{BufRead, BufReader, Read},
+            os::{
+                fd::{AsRawFd, FromRawFd, OwnedFd},
+                unix::net::UnixStream,
+            },
+            process::{Command, Stdio},
+        };
+        const CHILD: &str = "BOUBOU_TEST_HANGUP";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            let error = run().unwrap_err();
+            assert!(
+                error.to_string().contains("The terminal closed"),
+                "{error:#}"
+            );
+            return;
+        }
+        let (mut master, mut slave) = (-1, -1);
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        for fd in [&master, &slave] {
+            assert_eq!(
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        let (capture, log) = UnixStream::pair().unwrap();
+        capture
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut lines = BufReader::new(capture);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, test)
+            .stdin(slave)
+            .stdout(Stdio::null())
+            .stderr(OwnedFd::from(log))
+            .spawn()
+            .unwrap();
+        let mut output = String::new();
+        let result = (|| -> io::Result<()> {
+            while !output.contains(ready) {
+                if lines.read_line(&mut output)? == 0 {
+                    return Err(io::Error::other("child exited before reading keys"));
+                }
+            }
+            drop(master);
+            lines.read_to_string(&mut output)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        assert!(
+            result.is_ok() && status.success(),
+            "{test}: {result:?}, {status}\n{output}"
+        );
+    }
 
     struct ScriptedChat {
         responses: VecDeque<Vec<Output>>,

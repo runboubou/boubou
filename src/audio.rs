@@ -37,6 +37,9 @@ pub struct CapturedAudio {
 pub enum CaptureFrame {
     /// 20 ms of mono PCM16 at 16 kHz, echo-cancelled on macOS.
     Samples(CapturedAudio),
+    /// The local audio graph was replaced. Samples on either side are not contiguous.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    Discontinuity,
     Error(String),
 }
 
@@ -151,6 +154,66 @@ impl Playback {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct NativeCapture {
+    speech: Option<Speech>,
+    gate: Gate,
+    played_remainder: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl NativeCapture {
+    // Only completed playback contributes to convergence. Queued audio suppresses
+    // the quiet path even before it starts playing or while output drains.
+    fn played(&mut self, count: u64) {
+        let samples = self.played_remainder + count;
+        self.played_remainder = samples % 240;
+        self.gate.audible = self.gate.audible.saturating_add((samples / 240) as u32);
+    }
+
+    fn near_end(&mut self, flags: u8, pcm: &[i16]) -> bool {
+        const SPEECH_PRESENT: u8 = 1;
+        const SPEECH_UNAVAILABLE: u8 = 2;
+        const PLAYBACK_QUEUED: u8 = 4;
+        if flags & PLAYBACK_QUEUED != 0 {
+            self.gate.quiet = 0;
+        } else {
+            self.gate.render(false);
+            self.gate.render(false);
+        }
+        if flags & SPEECH_UNAVAILABLE == 0 {
+            self.speech = None;
+            return flags & SPEECH_PRESENT != 0;
+        }
+        let score = self.speech.get_or_insert_with(Speech::default).push(pcm);
+        self.gate.near_end(score)
+    }
+
+    fn route_changed(&mut self, payload: &[u8], playback: &mut Playback) -> Result<CaptureFrame> {
+        let (epoch, count) = playback_event(payload)?;
+        playback.acknowledge(epoch, count as usize);
+        *self = Self::default();
+        Ok(CaptureFrame::Discontinuity)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn playback_event(payload: &[u8]) -> Result<(u64, u64)> {
+    let &[epoch, count] = payload.as_chunks::<8>().0 else {
+        return Err(anyhow!(
+            "The audio helper returned an invalid playback event"
+        ));
+    };
+    let count = u64::from_le_bytes(count);
+    if payload.len() != 16 || count > 24_000 * 30 {
+        return Err(anyhow!(
+            "The audio helper returned an invalid playback event"
+        ));
+    }
+    Ok((u64::from_le_bytes(epoch), count))
+}
+
 #[cfg(target_os = "macos")]
 impl Audio {
     #[cfg(target_os = "macos")]
@@ -236,11 +299,18 @@ impl Audio {
                 ready_sender
                     .send(())
                     .map_err(|_| anyhow!("Audio startup cancelled"))?;
+                let mut capture = NativeCapture::default();
                 loop {
                     let (kind, payload) = read_packet(&mut output)?;
                     match kind {
-                        2 => {
-                            match sender.try_send(CaptureFrame::Samples(clock.decode(&payload)?)) {
+                        2 | 6 => {
+                            let frame = if kind == 2 {
+                                CaptureFrame::Samples(clock.decode(&payload, &mut capture)?)
+                            } else {
+                                let mut state = progress.lock().expect("audio playback lock");
+                                capture.route_changed(&payload, &mut state)?
+                            };
+                            match sender.try_send(frame) {
                                 Ok(()) => {}
                                 Err(TrySendError::Disconnected(_)) => return Ok(()),
                                 Err(TrySendError::Full(_)) => bail!(
@@ -249,18 +319,10 @@ impl Audio {
                             }
                         }
                         3 => {
-                            if payload.len() != 16 {
-                                bail!(
-                                    "The audio helper returned an invalid playback acknowledgment"
-                                );
-                            }
-                            let acknowledged_epoch =
-                                u64::from_le_bytes(payload[..8].try_into().expect("eight bytes"));
-                            let count =
-                                u64::from_le_bytes(payload[8..].try_into().expect("eight bytes"))
-                                    as usize;
+                            let (epoch, count) = playback_event(&payload)?;
                             let mut state = progress.lock().expect("audio playback lock");
-                            state.acknowledge(acknowledged_epoch, count);
+                            state.acknowledge(epoch, count as usize);
+                            capture.played(count);
                         }
                         4 => bail!("{}", String::from_utf8_lossy(&payload)),
                         5 => {
@@ -416,8 +478,8 @@ impl HostClock {
         Ok(clock)
     }
 
-    fn decode(&self, payload: &[u8]) -> Result<CapturedAudio> {
-        if payload.len() != 649 || payload[8] > 1 {
+    fn decode(&self, payload: &[u8], capture: &mut NativeCapture) -> Result<CapturedAudio> {
+        if payload.len() != 649 || payload[8] > 7 {
             bail!("The audio helper returned an invalid timestamped capture frame");
         }
         let ticks = u64::from_le_bytes(payload[..8].try_into().expect("eight bytes"));
@@ -427,16 +489,18 @@ impl HostClock {
         let captured_at = Instant::now()
             .checked_sub(Duration::from_nanos(nanos))
             .context("Invalid microphone timestamp")?;
+        let samples: Vec<_> = payload[9..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
+            .collect();
+        let near_end_speech = capture.near_end(payload[8], &samples);
         Ok(CapturedAudio {
-            samples: payload[9..]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .copied()
-                .map(i16::from_le_bytes)
-                .collect(),
+            samples,
             captured_at,
-            near_end_speech: payload[8] != 0,
+            near_end_speech,
         })
     }
 }
@@ -582,6 +646,7 @@ mod tests {
                         starts += 1;
                     }
                 }
+                Ok(CaptureFrame::Discontinuity) => panic!("Audio route changed during probe"),
                 Ok(CaptureFrame::Error(e)) => panic!("{e}"),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => panic!("Microphone disconnected"),
@@ -648,6 +713,71 @@ mod tests {
             gate.near_end(0.9),
             "after convergence, clear speech interrupts playback"
         );
+    }
+
+    #[test]
+    fn unavailable_system_vad_uses_echo_gated_pcm_instead() {
+        let mut capture = NativeCapture::default();
+        let silence = [0; 320];
+        assert!(
+            capture.near_end(1, &silence),
+            "a system decision takes precedence"
+        );
+        assert!(
+            !capture.near_end(3, &silence),
+            "a stale system speech flag must not turn silent fallback PCM into speech"
+        );
+        for _ in 0..100 {
+            assert!(!capture.near_end(6, &silence));
+        }
+        assert!(
+            !capture.gate.near_end(0.99),
+            "queued playback alone cannot establish convergence"
+        );
+        capture.played(47_999);
+        assert!(!capture.gate.near_end(0.99), "not yet two seconds played");
+        capture.played(1);
+        assert!(capture.gate.near_end(0.99));
+        assert!(
+            !capture.gate.near_end(0.75),
+            "echo is below the overlap threshold"
+        );
+    }
+
+    #[test]
+    fn a_route_boundary_retires_only_discarded_samples_and_resets_the_gate() {
+        let mut capture = NativeCapture::default();
+        capture.played(48_000);
+        assert!(!capture.near_end(6, &[0; 320]));
+        assert!(capture.gate.near_end(0.9));
+
+        let mut playback = Playback {
+            epoch: 7,
+            pending: 960,
+        };
+        let mut event = [0; 16];
+        event[..8].copy_from_slice(&7_u64.to_le_bytes());
+        event[8..].copy_from_slice(&480_u64.to_le_bytes());
+        assert!(matches!(
+            capture.route_changed(&event, &mut playback).unwrap(),
+            CaptureFrame::Discontinuity
+        ));
+        assert_eq!(playback.pending, 480, "new playback must remain pending");
+        capture.near_end(6, &[0; 320]);
+        assert!(
+            !capture.gate.near_end(0.9),
+            "the new echo path has not converged"
+        );
+
+        let epoch = playback.clear();
+        playback.pending = 240;
+        capture.route_changed(&event, &mut playback).unwrap();
+        assert_eq!(
+            playback.pending, 240,
+            "a late route event cannot retire a newer epoch"
+        );
+        playback.acknowledge(epoch, 240);
+        assert_eq!(playback.pending, 0);
     }
 
     #[test]

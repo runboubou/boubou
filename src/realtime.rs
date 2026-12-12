@@ -1,4 +1,4 @@
-use crate::profiles::Profile;
+use crate::{Output, profiles::Profile, voice::MAX_TURN_SAMPLES};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -14,7 +14,6 @@ use std::{
 };
 use tungstenite::{Message, WebSocket};
 
-const MAX_TURN_SAMPLES: usize = 16_000 * 30;
 // Conservative allowances for the fixed prompt, turn delimiters and playback notice.
 const SESSION_OVERHEAD_TOKENS: usize = 512;
 const TURN_OVERHEAD_TOKENS: usize = 256;
@@ -24,14 +23,6 @@ const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 // Short answers, such as a name, and a reply the user asks to hear again may legitimately repeat.
 const MAX_IDENTICAL_REPLIES: usize = 4;
 const MIN_LOOP_WORDS: usize = 4;
-#[derive(Debug, PartialEq)]
-pub enum Output {
-    Text(String),
-    Audio(Vec<i16>),
-    Done,
-    Interrupted,
-    ContextCleared,
-}
 
 #[derive(Debug)]
 enum Phase {
@@ -1049,7 +1040,7 @@ mod tests {
             arrived.send(()).unwrap();
             resumed.recv_timeout(Duration::from_secs(3)).unwrap();
             context_session_ready(&mut ws, &DEFAULT);
-            for (id, expected) in [(1, vec![1_i16, 2]), (2, vec![3_i16, 4])] {
+            for (id, expected) in [(1, vec![1_i16; MAX_TURN_SAMPLES]), (2, vec![3_i16, 4])] {
                 let input = context_event(&mut ws, "input_audio_buffer.append");
                 let bytes: Vec<u8> = expected
                     .iter()
@@ -1066,29 +1057,31 @@ mod tests {
         });
         let mut client = Realtime::connect(&addr, &DEFAULT, &AtomicBool::new(false)).unwrap();
         let mut pending = crate::voice::PendingAudio::default();
-        pending.push(crate::voice::Segment::Start(vec![1])).unwrap();
-        pending.push(crate::voice::Segment::End(vec![2])).unwrap();
+        pending
+            .push(crate::voice::Segment::Start(vec![1; MAX_TURN_SAMPLES - 1]))
+            .unwrap();
+        pending.push(crate::voice::Segment::End(vec![1])).unwrap();
         client.context_tokens = DEFAULT.context_tokens;
-        crate::send_pending(&mut pending, &mut client, true).unwrap();
+        crate::live::send_pending(&mut pending, &mut client, true).unwrap();
         assert!(client.busy());
         waiting.recv_timeout(Duration::from_secs(3)).unwrap();
         pending.push(crate::voice::Segment::Start(vec![3])).unwrap();
         assert!(!client.interrupt().unwrap());
         assert!(!client.interrupted, "Renewal is not an interrupted reply");
         assert!(!client.ready_for_audio().unwrap());
-        crate::send_pending(&mut pending, &mut client, false).unwrap();
+        crate::live::send_pending(&mut pending, &mut client, false).unwrap();
         // The server cannot initialize until this call has returned to capture processing.
         assert_eq!(client.poll().unwrap(), None);
         resume.send(()).unwrap();
         assert_eq!(next_context_output(&mut client), Output::ContextCleared);
-        crate::send_pending(&mut pending, &mut client, false).unwrap();
+        crate::live::send_pending(&mut pending, &mut client, false).unwrap();
         assert!(
             !client.busy(),
             "Do not reply while the next utterance is active"
         );
         pending.push(crate::voice::Segment::End(vec![4])).unwrap();
         for _ in 0..2 {
-            crate::send_pending(&mut pending, &mut client, true).unwrap();
+            crate::live::send_pending(&mut pending, &mut client, true).unwrap();
             assert!(client.busy());
             assert_eq!(next_context_output(&mut client), Output::Done);
         }

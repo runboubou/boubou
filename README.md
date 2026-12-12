@@ -54,6 +54,8 @@ Apple Silicon Mac with macOS 13.3+ and Node.js 18+. Allow microphone access, the
   <kbd>Esc</kbd> pause · <kbd>Enter</kbd> resume · <kbd>Ctrl+C</kbd> quit
 </p>
 
+Pause to send a turn. After 30 seconds of continuous speech, Boubou sends the turn automatically and listens for the next one after a brief pause.
+
 <details>
 <summary>Linux and building from source</summary>
 

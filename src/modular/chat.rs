@@ -1,7 +1,10 @@
 //! Conversations with the modular Python runtime. The upstream pipeline serves the Realtime API
 //! on loopback and owns turn-taking. Boubou owns the microphone, speakers and echo cancellation.
 
-use crate::voice::{Segment, Voice};
+use crate::{
+    Output, live,
+    voice::{FRAME, Segment},
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -17,16 +20,12 @@ use std::{
 };
 use tungstenite::{Message, WebSocket};
 
-/// Boubou captures 20 ms frames of echo-cancelled 16 kHz PCM16, the server's default input.
-const FRAME: usize = 320;
 /// One append per 100 ms bounds the message rate without noticeably delaying turns.
 const APPEND_SAMPLES: usize = 1_600;
-/// Replies arrive faster than real time. Feed the 30-second native queue a few seconds ahead.
-const PLAYBACK_AHEAD: usize = 24_000 * 5;
 const OUTPUT_LINES: usize = 40;
 
 /// The runner logs conversation text, so its output is kept only in memory for failures.
-pub(super) struct Server {
+pub(crate) struct Server {
     pub(super) address: SocketAddr,
     child: Child,
     output: Arc<Mutex<VecDeque<String>>>,
@@ -34,6 +33,32 @@ pub(super) struct Server {
 }
 
 impl Server {
+    pub(super) fn command(executable: impl AsRef<std::ffi::OsStr>) -> Command {
+        // Watch from a separate process, even while Python is loading or stuck in native code.
+        // The shell execs Python as group leader. Only the watcher reads the lifetime pipe;
+        // Python still gets /dev/null, and the watcher cannot hold its log pipes open.
+        // The watcher survives SIGTERM in case Rust dies while waiting for graceful shutdown.
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"
+exec 3<&0
+trap '' TERM
+(
+    while IFS= read -r line; do :; done
+    kill -KILL "-$$"
+) <&3 >/dev/null 2>&1 &
+trap - TERM
+exec 3<&-
+exec "$@" </dev/null
+"#,
+                "boubou-runner",
+            ])
+            .arg(executable);
+        command
+    }
+
     pub(super) fn start(
         command: Command,
         patience: Duration,
@@ -56,7 +81,7 @@ impl Server {
             .args(["--host", "127.0.0.1", "--port", &address.port().to_string()])
             .env("PYTHONUNBUFFERED", "1")
             .process_group(0)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -134,7 +159,7 @@ impl Server {
         }
     }
 
-    pub(super) fn check(&mut self) -> Result<()> {
+    pub(crate) fn check(&mut self) -> Result<()> {
         if let Some(status) = self.child.try_wait()? {
             // Collect its final lines, unless a descendant still holds the pipes.
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -163,8 +188,8 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Stop the runner's whole process group, including descendants left behind
-        // if the Python process failed at startup.
+        // Keep the lifetime pipe open during orderly shutdown so the EOF watcher
+        // does not bypass SIGTERM. Stop descendants even if the group leader exited.
         let group = -(self.child.id() as libc::pid_t);
         unsafe { libc::kill(group, libc::SIGTERM) };
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -180,17 +205,7 @@ impl Drop for Server {
     }
 }
 
-#[derive(Debug, PartialEq)]
-pub(super) enum Event {
-    Heard(String),
-    Text(String),
-    Audio(Vec<i16>),
-    /// The server heard speech and cancels its reply; drop whatever is still queued.
-    SpeechStarted,
-    Done,
-}
-
-pub(super) struct Session {
+pub(crate) struct Session {
     socket: WebSocket<TcpStream>,
     outgoing: Vec<i16>,
     response: Option<String>,
@@ -249,23 +264,45 @@ impl Session {
         Ok(session)
     }
 
-    pub(super) fn send(&mut self, pcm: &[i16]) -> Result<()> {
+    /// Keep server VAD clocked with silence when the local speech gate is shut.
+    pub(crate) fn capture(&mut self, segment: Option<Segment>) -> Result<()> {
+        self.send(match &segment {
+            Some(Segment::Start(pcm) | Segment::Continue(pcm) | Segment::End(pcm)) => pcm,
+            None => &[0; FRAME],
+        })
+    }
+
+    pub(crate) fn pause(&mut self) -> Result<()> {
+        self.outgoing.clear();
+        self.interrupt().map(drop)
+    }
+
+    fn send(&mut self, pcm: &[i16]) -> Result<()> {
         self.outgoing.extend_from_slice(pcm);
         while self.outgoing.len() >= APPEND_SAMPLES {
-            let bytes: Vec<u8> = self
-                .outgoing
-                .drain(..APPEND_SAMPLES)
-                .flat_map(i16::to_le_bytes)
-                .collect();
-            self.send_event(
-                json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(bytes)}),
-            )?;
+            self.append(APPEND_SAMPLES)?;
         }
         Ok(())
     }
 
+    fn append(&mut self, samples: usize) -> Result<()> {
+        let bytes: Vec<u8> = self
+            .outgoing
+            .drain(..samples)
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        self.send_event(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(bytes)}))
+    }
+
+    pub(crate) fn end_input_route(&mut self) -> Result<()> {
+        if !self.outgoing.is_empty() {
+            self.append(self.outgoing.len())?;
+        }
+        self.send_event(json!({"type":"boubou.input_audio_boundary"}))
+    }
+
     /// Cancels the reply being generated, if any. Playback is cleared by the caller.
-    pub(super) fn interrupt(&mut self) -> Result<bool> {
+    pub(crate) fn interrupt(&mut self) -> Result<bool> {
         let Some(id) = self.response.clone() else {
             return Ok(false);
         };
@@ -277,16 +314,14 @@ impl Session {
         Ok(true)
     }
 
-    pub(super) fn poll(&mut self) -> Result<Option<Event>> {
-        while let Some(event) = self.read()? {
-            if let Some(event) = self.process(&event)? {
-                return Ok(Some(event));
-            }
-        }
-        Ok(None)
+    pub(crate) fn poll(&mut self) -> Result<Option<Output>> {
+        let Some(event) = self.read()? else {
+            return Ok(None);
+        };
+        self.process(&event)
     }
 
-    fn process(&mut self, event: &Value) -> Result<Option<Event>> {
+    fn process(&mut self, event: &Value) -> Result<Option<Output>> {
         let id = event["response_id"]
             .as_str()
             .or_else(|| event["response"]["id"].as_str());
@@ -297,20 +332,20 @@ impl Session {
                 if self.response.is_some() {
                     self.muted = self.response.clone();
                 }
-                Some(Event::SpeechStarted)
+                Some(Output::SpeechStarted)
             }
             "conversation.item.input_audio_transcription.completed" => event["transcript"]
                 .as_str()
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
-                .map(|text| Event::Heard(text.to_owned())),
+                .map(|text| Output::Heard(text.to_owned())),
             "response.created" => {
                 self.response = id.map(str::to_owned);
                 None
             }
             "response.output_audio_transcript.delta" if !muted => event["delta"]
                 .as_str()
-                .map(|text| Event::Text(text.to_owned())),
+                .map(|text| Output::Text(text.to_owned())),
             "response.output_audio.delta" if !muted => {
                 let bytes =
                     STANDARD.decode(event["delta"].as_str().context("Invalid audio delta")?)?;
@@ -319,7 +354,7 @@ impl Session {
                     "The modular runtime returned an incomplete PCM16 sample"
                 );
                 let pcm = bytes.as_chunks::<2>().0.iter().copied();
-                Some(Event::Audio(pcm.map(i16::from_le_bytes).collect()))
+                Some(Output::Audio(pcm.map(i16::from_le_bytes).collect()))
             }
             "response.done" => {
                 let status = event["response"]["status"].as_str().unwrap_or_default();
@@ -334,7 +369,7 @@ impl Session {
                     self.muted = None;
                     None
                 } else {
-                    Some(Event::Done)
+                    Some(Output::Done)
                 }
             }
             _ => None,
@@ -382,40 +417,6 @@ impl Session {
     }
 }
 
-/// Only speech the audio backend attributes to the local talker reaches the server. Everything
-/// else, including the assistant's own voice, is sent as silence so it cannot start a turn.
-fn gate(voice: &mut Voice, pcm: Vec<i16>, near_end_speech: bool) -> Result<(Vec<i16>, bool)> {
-    Ok(match voice.push(pcm, near_end_speech)? {
-        Some(Segment::Start(pcm)) => (pcm, true),
-        Some(Segment::Continue(pcm) | Segment::End(pcm)) => (pcm, false),
-        None => (vec![0; FRAME], false),
-    })
-}
-
-fn refill(backlog: &mut VecDeque<i16>, queued: usize) -> Option<Vec<i16>> {
-    let room = PLAYBACK_AHEAD.saturating_sub(queued).min(backlog.len());
-    (room > 0).then(|| backlog.drain(..room).collect())
-}
-
-/// A conversation through this computer's microphone and speakers.
-pub(super) fn microphone(
-    server: &mut Server,
-    session: &mut Session,
-    cache: &std::path::Path,
-    stopped: &AtomicBool,
-    language: &str,
-) -> Result<()> {
-    let (mut audio, captured) = {
-        let _progress = crate::progress::opening_audio();
-        crate::audio::Audio::start(cache, true, stopped)?
-    };
-    let language = language.trim_end_matches(" (Whisper)");
-    if !crate::progress::finish(&crate::progress::ready(language)) {
-        eprintln!("Ready. Speak {language}.");
-    }
-    converse(server, session, &mut audio, &captured, stopped)
-}
-
 /// Serves one visitor at a time until Ctrl+C: a browser page, which gets a conversation of its
 /// own here, or a robot or program, which the door connects to the runner's own Realtime API.
 pub(super) fn from_browser(
@@ -441,109 +442,17 @@ pub(super) fn from_browser(
             }
         };
         let (mut browser, captured) = guest.start();
-        let result = converse(server, &mut session, &mut browser, &captured, stopped);
+        let result = live::converse(
+            live::Model::Modular(server, &mut session),
+            &mut browser,
+            &captured,
+            stopped,
+            false,
+        );
         if !browser.left() {
             return result;
         }
     }
-    Ok(())
-}
-
-fn converse(
-    server: &mut Server,
-    session: &mut Session,
-    audio: &mut dyn crate::audio::Device,
-    captured: &std::sync::mpsc::Receiver<crate::audio::CaptureFrame>,
-    stopped: &AtomicBool,
-) -> Result<()> {
-    use crate::{audio::CaptureFrame, talk::Note};
-    use crossterm::event::{self as keys, Event as Input, KeyCode, KeyModifiers};
-    use std::sync::{atomic::Ordering, mpsc::TryRecvError};
-
-    let _terminal = crate::Terminal::enter()?;
-    let mut panel = crate::talk::Panel::new(false);
-    panel.note(Note::Intro);
-    let mut voice = Voice::new();
-    let mut backlog = VecDeque::new();
-    let mut listening = true;
-
-    while !stopped.load(Ordering::SeqCst) {
-        audio.check_error()?;
-        server.check()?;
-        if keys::poll(Duration::ZERO)?
-            && let Input::Key(key) = keys::read()?
-        {
-            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                stopped.store(true, Ordering::SeqCst);
-                break;
-            }
-            if key.code == KeyCode::Esc && listening {
-                listening = false;
-                voice = Voice::new();
-                audio.clear()?;
-                panel.silenced();
-                backlog.clear();
-                session.interrupt()?;
-                panel.note(Note::Paused);
-            }
-            if key.code == KeyCode::Enter && !listening {
-                listening = true;
-                panel.note(Note::Resumed);
-            }
-        }
-        // Bound each tick so a continuous microphone cannot starve server events.
-        for _ in 0..64 {
-            let frame = match captured.try_recv() {
-                Ok(CaptureFrame::Samples(frame)) => frame,
-                Ok(CaptureFrame::Error(error)) => bail!("Audio: {error}"),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => bail!(
-                    "The audio device disconnected. Restart after checking the selected devices."
-                ),
-            };
-            if listening {
-                panel.mic(&frame.samples);
-            }
-            let (pcm, started) = if listening {
-                gate(&mut voice, frame.samples, frame.near_end_speech)?
-            } else {
-                (vec![0; FRAME], false)
-            };
-            if started
-                && (session.interrupt()? || audio.pending_samples() > 0 || !backlog.is_empty())
-            {
-                audio.clear()?;
-                panel.silenced();
-                backlog.clear();
-                panel.note(Note::Interrupted);
-            }
-            session.send(&pcm)?;
-        }
-        for _ in 0..64 {
-            let Some(event) = session.poll()? else {
-                break;
-            };
-            match event {
-                Event::Heard(text) => panel.heard(&text),
-                Event::Text(text) => panel.reply("Qwen", &text),
-                Event::Audio(pcm) => backlog.extend(pcm),
-                Event::SpeechStarted => {
-                    if audio.pending_samples() > 0 || !backlog.is_empty() {
-                        audio.clear()?;
-                        panel.silenced();
-                        backlog.clear();
-                    }
-                }
-                Event::Done => panel.reply_close(),
-            }
-        }
-        if let Some(pcm) = refill(&mut backlog, audio.pending_samples()) {
-            audio.enqueue(&pcm)?;
-            panel.played(&pcm);
-        }
-        panel.tick(audio.pending_samples());
-    }
-    audio.clear()?;
     Ok(())
 }
 
@@ -555,15 +464,14 @@ mod tests {
     #[test]
     fn failed_runner_does_not_leave_its_native_child_running() {
         let mut child = Command::new("sh")
-            .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!; exit 7"])
+            .args(["-c", "sleep 60 & echo $!; exit 7"])
             .process_group(0)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        let mut pipe = BufReader::new(child.stdout.take().unwrap());
+        pipe.read_line(&mut line).unwrap();
         let descendant: libc::pid_t = line.trim().parse().unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(7));
         drop(Server {
@@ -572,15 +480,156 @@ mod tests {
             output: Arc::default(),
             readers: Vec::new(),
         });
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while unsafe { libc::kill(descendant, 0) } == 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        let stopped = unsafe { libc::kill(descendant, 0) } < 0;
-        if !stopped {
+        // EOF proves the descendant stopped running even under a PID 1 that never reaps it.
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            send.send(pipe.read(&mut [0])).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(3));
+        if result.is_err() {
             unsafe { libc::kill(descendant, libc::SIGKILL) };
         }
-        assert!(stopped, "The failed runner left its native child running");
+        assert_eq!(result.unwrap().unwrap(), 0);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn runner_lifetime_follows_its_rust_parent() {
+        const MODE: &str = "BOUBOU_TEST_RUNNER_LIFETIME";
+        const OBSERVER: &str = "BOUBOU_TEST_RUNNER_OBSERVER";
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        if let Ok(mode) = std::env::var(MODE) {
+            let mut command = Server::command("python3");
+            command.args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+import os, signal, socket, subprocess, sys, time
+
+observer, mode, _, host, _, port = sys.argv[1:]
+address, observer_port = observer.split(":")
+observer = (address, int(observer_port))
+assert sys.stdin.read() == ""  # The runner itself should still see /dev/null.
+runner = socket.create_connection(observer)
+def terminate(*_):
+    runner.sendall(b"term")
+    if mode != "dropping":
+        sys.exit(0)
+
+signal.signal(signal.SIGTERM, terminate)
+runner.sendall(f"{os.getpid()}\n".encode())
+with socket.create_connection(observer) as descendant:
+    fd = descendant.fileno()
+    subprocess.Popen([sys.executable, "-c", """
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.write(int(sys.argv[1]), b"child")
+time.sleep(20)
+""", str(fd)], pass_fds=(fd,))
+if mode != "loading":
+    listener = socket.create_server((host, int(port)))
+time.sleep(20)
+"#,
+                &std::env::var(OBSERVER).unwrap(),
+                &mode,
+            ]);
+            let (_server, _probe) =
+                Server::launch(command, TIMEOUT * 2, &AtomicBool::new(false)).unwrap();
+            let _ready = TcpStream::connect(std::env::var(OBSERVER).unwrap()).unwrap();
+            // Release the parent explicitly when testing orderly shutdown or interruption of it.
+            std::io::stdin().read_exact(&mut [0]).unwrap();
+            return;
+        }
+
+        struct Parent {
+            child: Child,
+            group: Option<libc::pid_t>,
+        }
+        impl Drop for Parent {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                if let Some(group) = self.group {
+                    unsafe { libc::kill(group, libc::SIGKILL) };
+                }
+            }
+        }
+
+        for mode in ["loading", "ready", "orderly", "dropping"] {
+            let observer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            observer.set_nonblocking(true).unwrap();
+            let mut parent = Parent {
+                child: Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "modular::chat::tests::runner_lifetime_follows_its_rust_parent",
+                    ])
+                    .env(MODE, mode)
+                    .env(OBSERVER, observer.local_addr().unwrap().to_string())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+                group: None,
+            };
+            let accept = || {
+                let deadline = Instant::now() + TIMEOUT;
+                loop {
+                    match observer.accept() {
+                        Ok((socket, _)) => {
+                            socket.set_nonblocking(false).unwrap();
+                            socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+                            return socket;
+                        }
+                        Err(error)
+                            if error.kind() == ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("{mode}: no connection from runner fixture: {error}"),
+                    }
+                }
+            };
+            let mut runner = BufReader::new(accept());
+            let mut pid = String::new();
+            runner.read_line(&mut pid).unwrap();
+            parent.group = Some(-pid.trim().parse::<libc::pid_t>().unwrap());
+            let mut descendant = accept();
+            let mut marker = [0; 5];
+            descendant.read_exact(&mut marker).unwrap();
+            assert_eq!(&marker, b"child");
+            if mode != "loading" {
+                let _ready = accept();
+            }
+            if matches!(mode, "orderly" | "dropping") {
+                use std::io::Write;
+                let stdin = parent.child.stdin.as_mut().unwrap();
+                stdin.write_all(b"x").unwrap();
+                let mut marker = [0; 4];
+                runner.read_exact(&mut marker).unwrap();
+                assert_eq!(&marker, b"term");
+            }
+            if mode != "orderly" {
+                parent.child.kill().unwrap();
+            }
+            assert_eq!(runner.read(&mut [0]).unwrap(), 0, "{mode}: Python survived");
+            assert_eq!(
+                descendant.read(&mut [0]).unwrap(),
+                0,
+                "{mode}: child survived"
+            );
+            let status = parent.child.wait().unwrap();
+            parent.group = None;
+            if mode == "orderly" {
+                assert!(status.success(), "{status}");
+            } else {
+                use std::os::unix::process::ExitStatusExt;
+                assert_eq!(status.signal(), Some(libc::SIGKILL));
+            }
+        }
     }
 
     fn send(socket: &mut WebSocket<TcpStream>, value: Value) {
@@ -639,7 +688,7 @@ mod tests {
         (session, server)
     }
 
-    fn next(session: &mut Session) -> Event {
+    fn next(session: &mut Session) -> Output {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(event) = session.poll().unwrap() {
@@ -650,50 +699,99 @@ mod tests {
     }
 
     #[test]
-    fn only_near_end_speech_leaves_the_gate() {
+    fn local_gate_streams_preroll_then_silence_after_thirty_seconds_of_speech() {
+        use crate::voice::{MAX_TURN_SAMPLES, Voice};
+        let (mut session, server) = session(|socket| {
+            // Four held onset frames, the complete turn, then six frames of continuing noise.
+            let mut heard = Vec::new();
+            for _ in 0..(MAX_TURN_SAMPLES + 10 * FRAME) / APPEND_SAMPLES {
+                let append = receive(socket);
+                let bytes = STANDARD.decode(append["audio"].as_str().unwrap()).unwrap();
+                heard.extend(
+                    bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(i16::from_le_bytes),
+                );
+            }
+            assert_eq!(heard.len(), MAX_TURN_SAMPLES + 10 * FRAME);
+            assert!(heard[..4 * FRAME].iter().all(|&s| s == 0));
+            assert!(
+                heard[4 * FRAME..4 * FRAME + MAX_TURN_SAMPLES]
+                    .iter()
+                    .all(|&s| s == 9)
+            );
+            assert!(
+                heard[4 * FRAME + MAX_TURN_SAMPLES..]
+                    .iter()
+                    .all(|&s| s == 0)
+            );
+        });
         let mut voice = Voice::new();
-        // Echo that macOS does not attribute to the local talker becomes silence.
-        for _ in 0..20 {
-            assert_eq!(
-                gate(&mut voice, vec![7; FRAME], false).unwrap(),
-                (vec![0; FRAME], false)
-            );
+        for _ in 0..MAX_TURN_SAMPLES / FRAME + 6 {
+            session
+                .capture(voice.push(vec![9; FRAME], true).unwrap())
+                .unwrap();
         }
-        for _ in 0..4 {
-            assert_eq!(
-                gate(&mut voice, vec![9; FRAME], true).unwrap(),
-                (vec![0; FRAME], false)
-            );
-        }
-        // The onset is released with its preroll, so the server hears the first word.
-        let (onset, started) = gate(&mut voice, vec![9; FRAME], true).unwrap();
-        assert!(started);
-        assert_eq!(onset.len(), 10 * FRAME);
-        assert_eq!(&onset[onset.len() - 5 * FRAME..], &[9; 5 * FRAME][..]);
-        for _ in 0..29 {
-            assert_eq!(
-                gate(&mut voice, vec![3; FRAME], false).unwrap(),
-                (vec![3; FRAME], false)
-            );
-        }
-        assert_eq!(
-            gate(&mut voice, vec![3; FRAME], false).unwrap(),
-            (vec![3; FRAME], false)
-        );
-        assert_eq!(
-            gate(&mut voice, vec![7; FRAME], false).unwrap(),
-            (vec![0; FRAME], false)
-        );
+        server.join().unwrap();
     }
 
     #[test]
-    fn playback_is_fed_ahead_without_overfilling_the_native_queue() {
-        let mut backlog: VecDeque<i16> = std::iter::repeat_n(1, PLAYBACK_AHEAD * 2).collect();
-        assert_eq!(refill(&mut backlog, 0).unwrap().len(), PLAYBACK_AHEAD);
-        assert!(refill(&mut backlog, PLAYBACK_AHEAD).is_none());
-        assert_eq!(refill(&mut backlog, PLAYBACK_AHEAD - 10).unwrap().len(), 10);
-        backlog.clear();
-        assert!(refill(&mut backlog, 0).is_none());
+    fn a_route_boundary_flushes_the_old_microphone_before_the_new_one() {
+        let (mut session, server) = session(|socket| {
+            let pcm = |socket: &mut WebSocket<TcpStream>| {
+                let event = receive(socket);
+                assert_eq!(event["type"], "input_audio_buffer.append");
+                STANDARD.decode(event["audio"].as_str().unwrap()).unwrap()
+            };
+            assert_eq!(pcm(socket), [1, 0, 2, 0]);
+            for _ in 0..2 {
+                assert_eq!(receive(socket)["type"], "boubou.input_audio_boundary");
+            }
+            assert_eq!(pcm(socket), [3, 0].repeat(APPEND_SAMPLES));
+        });
+        session.capture(Some(Segment::End(vec![1, 2]))).unwrap();
+        session.end_input_route().unwrap();
+        session.end_input_route().unwrap();
+        session.send(&[3; APPEND_SAMPLES]).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn closing_the_terminal_ends_a_modular_conversation() {
+        use std::os::unix::net::UnixStream;
+        crate::tests::hang_up(
+            "modular::chat::tests::closing_the_terminal_ends_a_modular_conversation",
+            "Ctrl+C exits",
+            || {
+                let (mut session, runner) = session(|socket| {
+                    let _ = socket.read();
+                });
+                let mut server = Server {
+                    address: session.socket.get_ref().peer_addr()?,
+                    child: Command::new("sleep").arg("15").process_group(0).spawn()?,
+                    output: Arc::default(),
+                    readers: Vec::new(),
+                };
+                let (wire, _page) = UnixStream::pair()?;
+                wire.set_read_timeout(Some(Duration::from_millis(10)))?;
+                let socket =
+                    WebSocket::from_raw_socket(wire, tungstenite::protocol::Role::Server, None);
+                let (mut audio, captured) = crate::audio::Remote::start(socket, ());
+                let result = live::converse(
+                    live::Model::Modular(&mut server, &mut session),
+                    &mut audio,
+                    &captured,
+                    &AtomicBool::new(false),
+                    false,
+                );
+                drop(session);
+                runner.join().unwrap();
+                result
+            },
+        );
     }
 
     #[test]
@@ -751,11 +849,11 @@ mod tests {
         assert_eq!(session.outgoing.len(), 10);
         assert_eq!(
             next(&mut session),
-            Event::Heard("What is two plus two?".into())
+            Output::Heard("What is two plus two?".into())
         );
-        assert_eq!(next(&mut session), Event::Text("Four.".into()));
-        assert_eq!(next(&mut session), Event::Audio(vec![1, -2]));
-        assert_eq!(next(&mut session), Event::Done);
+        assert_eq!(next(&mut session), Output::Text("Four.".into()));
+        assert_eq!(next(&mut session), Output::Audio(vec![1, -2]));
+        assert_eq!(next(&mut session), Output::Done);
         assert!(
             !session.interrupt().unwrap(),
             "A finished reply cannot be cancelled"
@@ -782,13 +880,13 @@ mod tests {
                 send(socket, event);
             }
         });
-        assert_eq!(next(&mut session), Event::Audio(vec![1]));
+        assert_eq!(next(&mut session), Output::Audio(vec![1]));
         assert!(session.interrupt().unwrap());
         assert!(
             !session.interrupt().unwrap(),
             "Cancel is sent once per reply"
         );
-        assert_eq!(next(&mut session), Event::Audio(vec![3]));
+        assert_eq!(next(&mut session), Output::Audio(vec![3]));
         server.join().unwrap();
     }
 
@@ -805,8 +903,8 @@ mod tests {
                 send(socket, event);
             }
         });
-        assert_eq!(next(&mut session), Event::SpeechStarted);
-        assert_eq!(next(&mut session), Event::Heard("Stop.".into()));
+        assert_eq!(next(&mut session), Output::SpeechStarted);
+        assert_eq!(next(&mut session), Output::Heard("Stop.".into()));
         server.join().unwrap();
     }
 
@@ -837,7 +935,7 @@ mod tests {
 
     #[test]
     fn startup_reports_a_runner_that_exits_before_it_is_ready() {
-        let mut command = Command::new("/bin/sh");
+        let mut command = Server::command("/bin/sh");
         command.args(["-c", "echo loading; echo 'missing weights' >&2; exit 3"]);
         let error = Server::start(command, Duration::from_secs(30), &AtomicBool::new(false))
             .err()
@@ -859,7 +957,7 @@ mod tests {
             thread::sleep(Duration::from_millis(200));
             signal.store(true, Ordering::SeqCst);
         });
-        let mut command = Command::new("/bin/sh");
+        let mut command = Server::command("/bin/sh");
         command.args(["-c", "exec sleep 30"]);
         let began = Instant::now();
         let error = Server::start(command, Duration::from_secs(30), &stopped)

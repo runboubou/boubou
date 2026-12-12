@@ -1,5 +1,11 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::collections::VecDeque;
+
+/// Mono PCM16 at 16 kHz, captured in 20 ms frames.
+pub const FRAME: usize = 320;
+pub const MAX_TURN_SAMPLES: usize = 16_000 * 30;
+pub const QUIET_FRAMES: usize = 30;
+const MAX_PENDING_SAMPLES: usize = 16_000 * 120;
 
 pub enum Segment {
     Start(Vec<i16>),
@@ -12,36 +18,49 @@ pub struct PendingAudio {
     turns: VecDeque<(u64, Vec<i16>, bool)>,
     samples: usize,
     next_id: u64,
+    skipping: bool,
 }
 
 impl PendingAudio {
     pub fn clear(&mut self) {
         self.turns.clear();
         self.samples = 0;
+        self.skipping = false;
     }
 
-    pub fn push(&mut self, segment: Segment) -> Result<u64> {
+    /// Reserve room for a whole turn at onset. A slow backend must never truncate a turn.
+    pub fn can_start(&self) -> bool {
+        self.samples <= MAX_PENDING_SAMPLES - MAX_TURN_SAMPLES
+    }
+
+    pub fn push(&mut self, segment: Segment) -> Result<Option<u64>> {
         let (pcm, end) = match segment {
             Segment::Start(pcm) => {
-                self.next_id += 1;
-                self.turns.push_back((self.next_id, Vec::new(), false));
+                self.skipping = !self.can_start();
+                if !self.skipping {
+                    self.next_id += 1;
+                    self.turns.push_back((self.next_id, Vec::new(), false));
+                }
                 (pcm, false)
             }
             Segment::Continue(pcm) => (pcm, false),
             Segment::End(pcm) => (pcm, true),
         };
-        ensure!(
-            self.samples + pcm.len() <= 16_000 * 30,
-            "Too much audio accumulated while Liquid was stopping"
-        );
+        if self.skipping {
+            return Ok(None);
+        }
         let (id, buffer, complete) = self
             .turns
             .back_mut()
             .context("Audio arrived without a user turn")?;
         self.samples += pcm.len();
-        buffer.extend(pcm);
+        if buffer.is_empty() {
+            *buffer = pcm;
+        } else {
+            buffer.extend(pcm);
+        }
         *complete = end;
-        Ok(*id)
+        Ok(Some(*id))
     }
 
     pub fn take(&mut self, allow_finish: bool) -> Option<(u64, Vec<i16>, bool)> {
@@ -64,6 +83,8 @@ impl PendingAudio {
 pub struct Voice {
     preroll: VecDeque<Vec<i16>>,
     active: bool,
+    /// After submitting at the limit, the same sound must not interrupt its own reply.
+    awaiting_pause: bool,
     speech: usize,
     silence: usize,
     frames: usize,
@@ -74,6 +95,7 @@ impl Voice {
         Self {
             preroll: VecDeque::new(),
             active: false,
+            awaiting_pause: false,
             speech: 0,
             silence: 0,
             frames: 0,
@@ -86,10 +108,21 @@ impl Voice {
 
     pub fn push(&mut self, pcm: Vec<i16>, near_end_speech: bool) -> Result<Option<Segment>> {
         ensure!(
-            pcm.len() == 320,
+            pcm.len() == FRAME,
             "Audio capture did not produce a 20 ms frame"
         );
         let voiced = near_end_speech;
+        self.silence = if voiced {
+            0
+        } else {
+            self.silence.saturating_add(1)
+        };
+        if self.awaiting_pause {
+            if self.silence < QUIET_FRAMES {
+                return Ok(None);
+            }
+            self.awaiting_pause = false;
+        }
         if !self.active {
             self.preroll.push_back(pcm);
             if self.preroll.len() > 10 {
@@ -107,11 +140,8 @@ impl Voice {
             )));
         }
         self.frames += 1;
-        if self.frames >= 1500 {
-            bail!("A voice turn reached 30 seconds. Please pause between shorter turns.");
-        }
-        self.silence = if voiced { 0 } else { self.silence + 1 };
-        if self.silence >= 30 {
+        if self.silence >= QUIET_FRAMES || self.frames == MAX_TURN_SAMPLES / FRAME {
+            self.awaiting_pause = self.silence < QUIET_FRAMES;
             self.active = false;
             self.speech = 0;
             return Ok(Some(Segment::End(pcm)));
@@ -164,6 +194,36 @@ mod tests {
     }
 
     #[test]
+    fn continuous_speech_submits_exactly_thirty_seconds_and_rearms_after_quiet() {
+        let mut voice = Voice::new();
+        let mut pending = PendingAudio::default();
+        for index in 0..MAX_TURN_SAMPLES / FRAME {
+            let segment = voice.push(vec![index as i16; FRAME], true).unwrap();
+            if let Some(segment) = segment {
+                pending.push(segment).unwrap();
+            }
+        }
+        let (id, pcm, finished) = pending.take(!voice.is_active()).unwrap();
+        assert_eq!((id, pcm.len(), finished), (1, MAX_TURN_SAMPLES, true));
+        for (index, frame) in pcm.as_chunks::<FRAME>().0.iter().enumerate() {
+            assert_eq!(frame, &[index as i16; FRAME]);
+        }
+        for _ in 0..100 {
+            assert!(voice.push(vec![9; FRAME], true).unwrap().is_none());
+        }
+        for _ in 0..QUIET_FRAMES {
+            assert!(voice.push(vec![0; FRAME], false).unwrap().is_none());
+        }
+        for _ in 0..4 {
+            assert!(voice.push(vec![2; FRAME], true).unwrap().is_none());
+        }
+        assert!(matches!(
+            voice.push(vec![2; FRAME], true).unwrap(),
+            Some(Segment::Start(_))
+        ));
+    }
+
+    #[test]
     fn pauses_during_cancellation_keep_separate_turn_boundaries() {
         let mut pending = PendingAudio::default();
         pending.push(Segment::Start(vec![1; 320])).unwrap();
@@ -212,14 +272,40 @@ mod tests {
     }
 
     #[test]
+    fn a_full_queue_skips_a_whole_turn_even_if_space_opens_midway() {
+        let mut pending = PendingAudio::default();
+        let full_turns = MAX_PENDING_SAMPLES / MAX_TURN_SAMPLES;
+        for id in 1..=full_turns {
+            pending
+                .push(Segment::Start(vec![id as i16; MAX_TURN_SAMPLES]))
+                .unwrap();
+            pending.push(Segment::End(vec![])).unwrap();
+        }
+        assert_eq!(pending.push(Segment::Start(vec![9])).unwrap(), None);
+        for id in 1..=full_turns {
+            let (turn, pcm, end) = pending.take(true).unwrap();
+            assert_eq!((turn, pcm.len(), end), (id as u64, MAX_TURN_SAMPLES, true));
+            assert!(pcm.iter().all(|&s| s == id as i16));
+        }
+        assert_eq!(pending.push(Segment::End(vec![10])).unwrap(), None);
+        pending.push(Segment::Start(vec![11])).unwrap();
+        pending.push(Segment::End(vec![12])).unwrap();
+        assert_eq!(
+            pending.take(true),
+            Some((full_turns as u64 + 1, vec![11, 12], true))
+        );
+        assert_eq!(pending.take(true), None);
+    }
+
+    #[test]
     fn pause_discards_queued_input_without_reusing_its_identity() {
         let mut pending = PendingAudio::default();
-        assert_eq!(pending.push(Segment::Start(vec![1; 320])).unwrap(), 1);
+        assert_eq!(pending.push(Segment::Start(vec![1; 320])).unwrap(), Some(1));
         pending.push(Segment::End(vec![2; 320])).unwrap();
         pending.clear();
         assert_eq!(pending.take(true), None);
         assert_eq!(pending.samples, 0);
-        assert_eq!(pending.push(Segment::Start(vec![3; 320])).unwrap(), 2);
+        assert_eq!(pending.push(Segment::Start(vec![3; 320])).unwrap(), Some(2));
         pending.push(Segment::End(vec![4; 320])).unwrap();
         assert_eq!(
             pending.take(true),
