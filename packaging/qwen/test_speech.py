@@ -1,0 +1,152 @@
+"""Drive the packaged HTTP handler and the pipeline's real queues without loading weights."""
+
+import asyncio
+import io
+import json
+import os
+import runpy
+import sys
+import wave
+from pathlib import Path
+from queue import Queue
+from threading import Event
+from types import SimpleNamespace
+
+os.environ.setdefault("NLTK_DATA", str(Path(sys.executable).resolve().parents[1] / "nltk_data"))
+
+import numpy as np
+from speech_to_speech.api.openai_realtime import server
+from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
+from speech_to_speech.baseHandler import BaseHandler
+from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse
+from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+
+
+class Voice(BaseHandler):
+    _initial_speaker, language, model, ref_text = "Aiden", "english", None, None
+
+    def _supported_speakers(self):
+        return ("Aiden", "Vivian")
+
+    def _model_type(self):
+        return "custom_voice"
+
+    def process(self, sentence):
+        return self.speaker
+
+
+async def check(named_voices):
+    voice = Voice(Event(), Queue(), Queue())
+    voice.cancel_scope = CancelScope()
+    unit = SimpleNamespace(handlers=[voice, BaseSTTHandler(Event(), Queue(), Queue())],
+                           output_queue=voice.queue_out, session=None, cancel_scope=voice.cancel_scope)
+    app = server.create_app(pool=[unit], stop_event=Event())
+
+    def post(**fields):
+        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+        scope = {"type": "http", "method": "POST", "path": "/v1/audio/speech", "query_string": b"",
+                 "headers": [(b"content-type", b"application/json")], "asgi": {"spec_version": "2.3"}}
+        incoming.put_nowait({"type": "http.request", "body": json.dumps(fields).encode()})
+        return asyncio.create_task(app(scope, incoming.get, outgoing.put)), incoming, outgoing
+
+    async def take():
+        return await asyncio.to_thread(voice.queue_in.get, timeout=3)
+
+    def emit(sentence, block):
+        voice.queue_out.put(voice.output_for_queue(block, sentence))
+
+    task, client, _ = post(input="Already skipped.", stream=True)
+    client.put_nowait({"type": "http.disconnect"})
+    await task
+    assert voice.queue_in.empty()
+
+    first, last = np.arange(161, dtype="<i2"), np.arange(-162, 0, dtype="<i2").tobytes()
+    converter = StreamingPcm16Resampler(16000, 24000)
+    expected = converter.push(first.tobytes() + last) + converter.flush()
+    for fields in ({"stream": True, "response_format": "pcm"}, {"stream": True},
+                   {"stream": False, "response_format": "pcm"}, {}):
+        task, _, received = post(input="Hello.", voice="vivian", **fields)
+        sentence, end = await take(), await take()
+        assert isinstance(end, EndOfResponse)
+        if named_voices:
+            assert voice.process(sentence) == "Vivian"
+        emit(sentence, first)
+        streaming = fields.get("stream")
+        if streaming:
+            # The rest of the audio does not exist when the client starts playing.
+            head = await received.get()
+            body = (await received.get())["body"]
+            assert len(body) > 44 and b"content-length" not in dict(head["headers"])
+        emit(sentence, last)
+        emit(end, AUDIO_RESPONSE_DONE)
+        await task
+        if not streaming:
+            head, body = await received.get(), b""
+        while not received.empty():
+            body += received.get_nowait()["body"]
+        headers = dict(head["headers"])
+        if not streaming:
+            assert int(headers[b"content-length"]) == len(body)
+        if fields.get("response_format") == "pcm":
+            assert headers[b"content-type"] == b"audio/pcm" and body == expected
+        else:
+            assert headers[b"content-type"] == b"audio/wav"
+            with wave.open(io.BytesIO(body)) as wav:
+                assert wav.getparams()[:3] == (1, 2, 24000)
+                assert wav.readframes(wav.getnframes()) == expected
+
+    for stream, started in ((False, False), (True, False), (True, True)):
+        task, client, received = post(input="One. Two.", stream=stream)
+        sentence, waiting, end = await take(), await take(), await take()
+        if started:
+            emit(sentence, first)
+            assert (await received.get())["status"] == 200
+            assert (await received.get())["body"].startswith(b"RIFF")
+        client.put_nowait({"type": "http.disconnect"})
+        await task
+        assert unit.cancel_scope.is_stale(sentence.cancel_generation)
+        assert not voice.should_process_input(waiting)
+        # A late block and end marker must neither leak to Realtime nor end the next reading.
+        task, _, received = post(input="Next.", response_format="pcm")
+        next_sentence, next_end = await take(), await take()
+        assert voice.should_process_input(next_sentence)
+        if named_voices:
+            assert voice.process(next_sentence) == "Aiden"
+        emit(sentence, first)
+        emit(end, AUDIO_RESPONSE_DONE)
+        emit(next_sentence, first)
+        emit(next_sentence, last)
+        emit(next_end, AUDIO_RESPONSE_DONE)
+        await task
+        assert (await received.get())["status"] == 200
+        assert (await received.get())["body"] == expected
+        assert unit.output_queue.empty()
+
+    # A Realtime session can claim the pipeline before the old HTTP connection finishes closing.
+    task, client, _ = post(input="Skipped.", stream=True)
+    await take()
+    end = await take()
+    unit.session = object()
+    unit.cancel_scope.cancel()
+    unit.cancel_scope.reset()
+    current = unit.cancel_scope.generation
+    client.put_nowait({"type": "http.disconnect"})
+    await task
+    emit(end, AUDIO_RESPONSE_DONE)
+    assert unit.cancel_scope.generation == current and unit.output_queue.empty()
+    unit.session = None
+
+    task, _, received = post(input="Empty.", stream=True)
+    await take()
+    emit(await take(), AUDIO_RESPONSE_DONE)
+    await task
+    assert (await received.get())["status"] == 500
+    task, _, received = post(input="Hello.", stream="false")
+    await task
+    assert (await received.get())["status"] == 400 and voice.queue_in.empty()
+
+
+if __name__ == "__main__":
+    entry = runpy.run_path(sys.argv[1])
+    entry["voice"].read_aloud()
+    asyncio.run(asyncio.wait_for(check("configure_server" in entry), timeout=20))

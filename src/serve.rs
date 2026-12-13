@@ -2064,6 +2064,47 @@ mod tests {
     }
 
     #[test]
+    fn speech_reaches_the_program_before_completion_and_skipping_closes_the_upstream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = listener.local_addr().unwrap();
+        let cache = cache();
+        let (_door, links) = Door::bind(0, &cache, None, offers(api), None).unwrap();
+        fs::remove_dir_all(cache).unwrap();
+        let link = &links.here;
+        let body = r#"{"input":"Hello.","response_format":"pcm","stream":true}"#;
+        let post = format!(
+            "POST /v1/audio/speech HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let first = b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n\x01\x00\x02\x00\r\n";
+        let wait = Some(Duration::from_secs(5));
+        let model = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(wait).unwrap();
+            let mut sent = Vec::new();
+            while !sent.ends_with(b"}") {
+                let mut chunk = [0; 1024];
+                let read = stream.read(&mut chunk).unwrap();
+                assert_ne!(read, 0);
+                sent.extend_from_slice(&chunk[..read]);
+            }
+            assert!(sent.ends_with(body.as_bytes()));
+            stream.write_all(first).unwrap();
+            // No more audio or final chunk. Only the program leaving can end the reading.
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        let mut program = TcpStream::connect(address(link)).unwrap();
+        program.set_read_timeout(wait).unwrap();
+        program.write_all(post.as_bytes()).unwrap();
+        let mut heard = vec![0; first.len()];
+        program.read_exact(&mut heard).unwrap();
+        assert_eq!(heard, first);
+        drop(program);
+        model.join().unwrap();
+        once_free(|| plain(link, key(link)));
+    }
+
+    #[test]
     fn a_web_app_from_another_site_asks_first_then_reads_what_it_is_answered() {
         // A stand-in for the model server: it answers every text with the same sound, and every
         // recording with the same words.

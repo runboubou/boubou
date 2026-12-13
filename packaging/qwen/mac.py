@@ -187,10 +187,9 @@ def configure_server():
     Any other name, such as OpenAI's own, keeps the voice Boubou started with, as every other
     model does. voice.py reads in that voice only.
     """
-    import threading
-
     from mlx_audio.tts.utils import load_model
     from speech_to_speech.api.openai_realtime import server
+    from speech_to_speech.pipeline.messages import EndOfResponse
 
     separate_input_routes()
     one_voice()
@@ -205,32 +204,25 @@ def configure_server():
         # Base weights, which a cloned voice starts with, have no speakers of their own.
         speakers = {name.lower(): name for name in reader._supported_speakers() or (CLONER and SPEAKERS) or ()}
         speaker = OWN if cloned(OWN) else reader._initial_speaker
-        own, process, turn = (speaker, reader.language), reader.process, threading.Lock()
+        own, process = (speaker, reader.language), reader.process
         # A named speaker reads a text in the text's language, as the Whisper entries speak, unless
         # --language named one other than English: Qwen3-TTS's own guess garbles German, for one.
         reading = "auto" if str(reader.language).lower() in ("english", "auto") else reader.language
         weights[reader._model_type()] = reader.model
-        asked = None
-        route = next(route for route in app.routes if getattr(route, "path", None) == "/v1/audio/speech")
-        app.router.routes.remove(route)
-
-        @app.post(route.path)
-        def speech(request: dict):
-            nonlocal asked
-            with turn:
-                name = str(request.get("voice") or "").lower()
-                # A cloned voice speaks when Boubou passed the weights that read it.
-                clone = cloned(name)
-                asked = speakers.get(name) or (name if clone and kind(clone) in weights else None)
-                try:
-                    return route.endpoint(request)
-                finally:
-                    asked = None
 
         def named(sentence):
+            if isinstance(sentence, EndOfResponse):
+                return process(sentence)
+            # A streamed response outlives its HTTP endpoint. Each queued sentence carries the name.
+            name = getattr(sentence, "speaker", "")
+            clone = cloned(name)
+            asked = speakers.get(name) or (name if clone and kind(clone) in weights else None)
             # Upstream keeps a speaker until a conversation ends, and a reading is none.
-            reader.speaker, reader.language = (asked, reading) if asked else own
-            clone = cloned(reader.speaker)
+            if asked:
+                reader.speaker, reader.language = asked, reading
+            else:
+                reader.speaker, reader.language = own
+                clone = cloned(reader.speaker)
             if CLONER or VOXCPM or OMNIVOICE:
                 which = kind(clone)
                 if isinstance(weights[which], str):

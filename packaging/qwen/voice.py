@@ -217,17 +217,19 @@ def read_aloud():
     a text to the pipeline's voice as the language model would and collects what the voice says,
     and hands a recording to the pipeline's speech recognition as the voice detector would.
     """
-    import io
+    import asyncio
     import math
     import queue
+    import struct
     import threading
     import time
-    import wave
+    from contextlib import aclosing
+    from itertools import count
 
     import numpy as np
     import soundfile
-    from fastapi import File, Form, HTTPException, Response, UploadFile
-    from fastapi.responses import PlainTextResponse
+    from fastapi import File, Form, HTTPException, UploadFile
+    from fastapi.responses import PlainTextResponse, StreamingResponse
     from nltk import sent_tokenize
     from scipy.signal import resample_poly
     from speech_to_speech.api.openai_realtime import server
@@ -239,15 +241,25 @@ def read_aloud():
     create_app = server.create_app
     turn = threading.Lock()
 
-    def take_turn(unit):
-        # A conversation that just ended holds the pipeline for a moment longer.
+    def wait_for_idle(unit):
+        # A conversation or reading that just disconnected can still be releasing the pipeline.
         patience = time.monotonic() + 10
-        while unit.session is not None and time.monotonic() < patience:
+        while (unit.session is not None or turn.locked()) and time.monotonic() < patience:
             time.sleep(0.05)
+
+    def take_turn(unit):
         if unit.session is not None or not turn.acquire(blocking=False):
             raise HTTPException(409, "The voice is busy with a conversation or another request.")
 
+    def wav_header(size):
+        # A live WAV has no final length yet. Readers play it through the end of the HTTP body.
+        riff, data = (0xffffffff, 0xffffffff) if size is None else (36 + size, size)
+        return struct.pack("<4sI8sIHHIIHH4sI", b"RIFF", riff, b"WAVEfmt ", 16, 1, 1,
+                           24000, 48000, 2, 16, b"data", data)
+
     def with_speech(pool, **options):
+        from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
+
         app = create_app(pool=pool, **options)
         unit = pool[0]
         # The voice is the handler that fills the queue of audio for the client.
@@ -255,58 +267,115 @@ def read_aloud():
                      if getattr(handler, "queue_out", None) is unit.output_queue)
         ears = next(handler for handler in unit.handlers if isinstance(handler, BaseSTTHandler))
 
+        readings = count()
+
+        class Sentence(TTSInput):
+            speaker: str
+
         class Mouth:
-            """Where the voice puts what it says: the client's queue, or a reading's until its end."""
+            """The pipeline tags both audio and the end marker with the input's response key."""
 
             reading = None
 
             def put(self, item):
-                heard = self.reading or unit.output_queue
-                # The voice ends a reading itself, so nothing it says next can go astray.
-                if isinstance(item, bytes) and item == AUDIO_RESPONSE_DONE:
-                    self.reading = None
-                heard.put(item)
+                key = getattr(item, "response_key", None)
+                if not key or not key.startswith("speech-"):
+                    unit.output_queue.put(item)
+                    return
+                # Bound how far the voice can get ahead of a slow reader. A cancelled reading's
+                # last blocks and end marker belong to neither the next text nor a conversation.
+                while (reading := self.reading) and reading[0] == key:
+                    try:
+                        reading[1].put(item, timeout=0.05)
+                        return
+                    except queue.Full:
+                        pass
 
         voice.queue_out = mouth = Mouth()
+
+        async def pcm(text, speaker):
+            # A client can leave while the tokenizer is working, before we give the voice any work.
+            sentences = await asyncio.to_thread(sent_tokenize, text)
+            scope = unit.cancel_scope
+            key, spoken = f"speech-{next(readings)}", queue.Queue(maxsize=32)
+            # Keep one filter across blocks, including the samples held back until flush().
+            resampler = StreamingPcm16Resampler(16000, 24000)
+            take_turn(unit)
+            generation, done = scope.generation, False
+            mouth.reading = key, spoken
+            try:
+                for sentence in sentences:
+                    voice.queue_in.put(Sentence(text=sentence, speaker=speaker, cancel_generation=generation,
+                                                response_key=key))
+                voice.queue_in.put(EndOfResponse(cancel_generation=generation, response_key=key))
+                deadline = time.monotonic() + 300
+                while not done:
+                    try:
+                        chunk = await asyncio.to_thread(spoken.get, timeout=0.1)
+                    except queue.Empty:
+                        if scope.is_stale(generation) or time.monotonic() >= deadline:
+                            raise HTTPException(500, "The voice did not finish.") from None
+                        continue
+                    deadline = time.monotonic() + 300
+                    audio = getattr(chunk, "audio", None)
+                    if audio is None or scope.is_stale(generation):
+                        raise HTTPException(500, "The voice did not finish.")
+                    if isinstance(audio, bytes) and audio == AUDIO_RESPONSE_DONE:
+                        done = True
+                        block = resampler.flush()
+                    else:
+                        block = resampler.push(audio if isinstance(audio, bytes) else audio.tobytes())
+                    if block:
+                        yield block
+            finally:
+                mouth.reading = None
+                # Only interrupt this reading. A new Realtime session cancels it itself.
+                if not done and unit.session is None and not scope.is_stale(generation):
+                    scope.cancel()
+                    scope.reset()
+                turn.release()
+
+        class Speech(StreamingResponse):
+            def __init__(self, chunks, wanted, stream):
+                super().__init__(chunks, media_type=f"audio/{wanted}")
+                self.streaming = stream
+
+            # Starlette cancels this task on disconnect, even before the first sound.
+            # Wait for audio before committing a 200, and close the generator on a failed send.
+            async def stream_response(self, send):
+                async with aclosing(self.body_iterator) as chunks:
+                    if self.streaming:
+                        first = await anext(chunks, b"")
+                    else:
+                        first = b"".join([part async for part in chunks])
+                    if not first:
+                        raise HTTPException(500, "The voice said nothing.")
+                    if self.media_type == "audio/wav":
+                        first = wav_header(None if self.streaming else len(first)) + first
+                    if not self.streaming:
+                        self.headers["content-length"] = str(len(first))
+
+                    async def body():
+                        yield first
+                        async for part in chunks:
+                            yield part
+
+                    self.body_iterator = body()
+                    await super().stream_response(send)
 
         @app.post("/v1/audio/speech")
         def speech(request: dict):
             text, wanted = request.get("input"), request.get("response_format", "wav")
+            stream = request.get("stream", False)
             if not isinstance(text, str) or not text.strip():
                 raise HTTPException(400, "Put the text to read in `input`.")
             if wanted not in ("wav", "pcm"):
                 raise HTTPException(400, "Set `response_format` to `wav` or `pcm`.")
-            take_turn(unit)
-            mouth.reading = spoken = queue.Queue()
-            try:
-                # Sentence by sentence, as the language model's reply arrives, and in the pipeline's
-                # current generation: a conversation that starts cancels it, which stops a reading
-                # that nobody is waiting for any more.
-                generation = unit.cancel_scope.generation
-                for sentence in sent_tokenize(text):
-                    voice.queue_in.put(TTSInput(text=sentence, cancel_generation=generation))
-                voice.queue_in.put(EndOfResponse())
-                chunks = []
-                while not isinstance(chunk := spoken.get(timeout=300), bytes) or chunk != AUDIO_RESPONSE_DONE:
-                    audio = getattr(chunk, "audio", chunk)
-                    chunks.append(np.frombuffer(audio, np.int16) if isinstance(audio, bytes) else audio)
-            except queue.Empty:
-                raise HTTPException(500, "The voice did not finish.") from None
-            finally:
-                mouth.reading = None
-                turn.release()
-            if not chunks:
-                raise HTTPException(500, "The voice said nothing.")
-            # The pipeline speaks at 16 kHz; OpenAI's WAV and PCM are 24 kHz.
-            samples = resample_poly(np.concatenate(chunks).astype(np.float32), 3, 2)
-            pcm = np.clip(samples, -32768, 32767).astype("<i2").tobytes()
-            if wanted == "pcm":
-                return Response(pcm, media_type="audio/pcm")
-            file = io.BytesIO()
-            with wave.open(file, "wb") as wav:
-                wav.setparams((1, 2, 24000, 0, "NONE", "NONE"))
-                wav.writeframes(pcm)
-            return Response(file.getvalue(), media_type="audio/wav")
+            if not isinstance(stream, bool):
+                raise HTTPException(400, "Set `stream` to true or false.")
+
+            wait_for_idle(unit)
+            return Speech(pcm(text, str(request.get("voice") or "").lower()), wanted, stream)
 
         @app.post("/v1/audio/transcriptions")
         def transcriptions(file: UploadFile = File(...), response_format: str = Form("json")):
@@ -323,6 +392,7 @@ def read_aloud():
             if rate != 16000:
                 common = math.gcd(16000, rate)
                 samples = resample_poly(samples, 16000 // common, rate // common).astype(np.float32)
+            wait_for_idle(unit)
             take_turn(unit)
             try:
                 heard = [said for said in ears.process(VADAudio(audio=samples, mode="final"))
