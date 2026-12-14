@@ -36,10 +36,10 @@ Describe what changed and why, any change to commands, downloads or privacy,
 and how you tested it. Say which device checks you ran and which you did not.
 Write in English. More conventions are in [AGENTS.md](AGENTS.md).
 
-A core maintainer must approve the latest commit of your pull request before it
-can merge. A new push needs a new approval. Pull requests that
-[@runboubou/core-maintainers](https://github.com/orgs/runboubou/teams/core-maintainers)
-open from this repository need only passing checks.
+A [trusted BouBou maintainer](.github/scripts/trusted_review_gate.py#L13-L18)
+must approve your latest commit after each push. Trusted maintainers can merge
+their own pull requests without another approval when the branch is in this
+repository. Required checks still apply.
 
 ## Releases
 

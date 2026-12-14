@@ -31,23 +31,21 @@ class ReviewPolicyTests(unittest.TestCase):
     def check(self, pr, reviews=(), expected="pending"):
         self.assertEqual(gate.decide(pr, list(reviews))[0], expected)
 
-    def test_named_maintainers_can_merge_their_own_internal_pr_without_review(self):
-        for user in (70309026, 191080179):
+    def test_trusted_maintainers_can_approve_others_and_skip_review_on_internal_prs(self):
+        for user in (70309026, 191080179, 267954785):
             with self.subTest(user=user):
                 self.check(pull(user), expected="success")
+                self.check(pull(user, head_repo=FORK), expected="pending")
+                self.check(pull(), [review(user)], expected="success")
 
-    def test_external_author_requires_core_approval(self):
+    def test_external_author_requires_trusted_approval(self):
         self.check(pull(), expected="pending")
         self.check(pull(), [review(567890)], expected="pending")
-        self.check(pull(), [review(191080179)], expected="success")
-        self.check(pull(), [review(70309026)], expected="success")
 
-    def test_maintainer_named_as_author_of_a_fork_does_not_bypass(self):
-        self.check(pull(70309026, head_repo=FORK))
-        self.check(pull(191080179, head_repo=FORK))
+    def test_fork_from_maintainer_can_merge_with_approval(self):
         self.check(pull(191080179, head_repo=FORK), [review()], "success")
 
-    def test_non_core_approvals_cannot_substitute_for_trusted_reviewer(self):
+    def test_untrusted_approvals_cannot_substitute_for_trusted_reviewer(self):
         self.check(pull(), [review(80000), review(90000)], "pending")
 
     def test_new_push_invalidates_prior_approval(self):

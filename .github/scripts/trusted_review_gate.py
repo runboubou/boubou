@@ -10,9 +10,12 @@ from urllib.error import HTTPError, URLError
 
 REPO = "runboubou/boubou"
 REPO_ID = 1442506533
-# Mirrors @runboubou/core-maintainers (LuozhuZhang, bella-chai); GITHUB_TOKEN
-# cannot read team membership, so update both together.
-MAINTAINERS = {70309026, 191080179}
+# BouBou trusts these GitHub account IDs independently of organization teams.
+MAINTAINERS = {
+    70309026,   # LuozhuZhang
+    191080179,  # bella-chai
+    267954785,  # EveGoodEvening
+}
 CONTEXT = "boubou/trusted-review-gate"
 SIGNAL_WORKFLOW_ID = 410210475  # Immutable ID of review-policy-signal
 SHA = re.compile(r"[0-9a-f]{40}\Z")
