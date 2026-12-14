@@ -5,7 +5,8 @@ use super::*;
 
 const ALL: &[&str] = &["follow", "wait", "go_to_marker", "rest", "give_item"];
 
-/// Protocol v1's test vectors, unchanged from the protocol's commit 0878436.
+/// Protocol v1's test vectors, copied unchanged; source commit
+/// 08784361c545e4bdd04626433b089ce3c5e37efa.
 fn vectors(name: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/link/vectors")
