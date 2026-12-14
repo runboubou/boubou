@@ -118,7 +118,13 @@ async def push_to_talk():
 
 
 if __name__ == "__main__":
-    runpy.run_path(sys.argv[1])["end_input_on_request"]()
+    voice = runpy.run_path(sys.argv[1])
+    voice["end_input_on_request"]()
+    voice["leave_tool_use_to_the_client"]()
+    from speech_to_speech.LLM.voice_prompt import build_voice_system_prompt
+
+    rules = build_voice_system_prompt("Persona.")
+    assert "Keep replies brief" in rules and "Speech is the default" not in rules, rules
     for soft_ended in (False, True):
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())

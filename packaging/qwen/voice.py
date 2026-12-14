@@ -209,6 +209,22 @@ def keep_heard_wide_text():
     response._split_transcript = by_character
 
 
+def leave_tool_use_to_the_client():
+    """Keep upstream's speaking rules and drop its tool-use rules. Those make speech the default and
+    physical actions sparing, so with a game's actions as tools Qwen3.5-4B agreed to wait in words and
+    called nothing, about half the time. The game link's own instructions say when to call a tool.
+    """
+    from speech_to_speech.LLM import voice_prompt
+
+    voice_prompt.VOICE_SYSTEM_PROMPT_TAIL = """\
+## Voice Rules
+- Keep replies brief by default: usually one spoken sentence, two if needed. Go longer only when asked.
+- Speak naturally. No markdown, bullets, headings, visual formatting, or action/emote text like *laughs*.
+- Treat transcripts as noisy. Correct likely mishearings only if asked or meaning depends on it.
+- Never mention tools or their function names in spoken output.
+"""
+
+
 def end_input_on_request():
     """End the input when Boubou sends `boubou.input_audio_boundary`: at a microphone change, and when
     push to talk is released. The speech heard so far becomes one turn at once, never stitched to
@@ -510,6 +526,7 @@ def run(command, model, cache, manifest, *extra):
         from speech_to_speech.s2s_pipeline import run_pipeline_command
         preserve_qwen_user_turns()
         keep_heard_wide_text()
+        leave_tool_use_to_the_client()
         end_input_on_request()
         read_aloud()
         # Upstream sets this to its package directory during import.
