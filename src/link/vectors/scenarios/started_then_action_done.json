@@ -7,7 +7,7 @@
       "file": "to_boubou.txt",
       "why": "Epoch k3h9x0qa starts: the game empties the file and appends hello.",
       "rewrite": [
-        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example-game-1", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "Survival/Valleyton", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "wait", "description": "Wait here until told otherwise.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "rest", "description": "Sit down and rest.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "give_item", "description": "Give the player an item from her own bag.", "args": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "wait", "description": "Wait here until told otherwise.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "rest", "description": "Sit down and rest.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "give_item", "description": "Give the player an item from her own bag.", "args": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
       ]
     },
     {
@@ -39,7 +39,7 @@
       "file": "to_boubou.txt",
       "why": "Heartbeat: the game has handled BouBou's s 1.",
       "append": [
-        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
       ]
     },
     {
@@ -55,7 +55,7 @@
       "file": "to_boubou.txt",
       "why": "The player types: gen 1.",
       "append": [
-        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Meet me at the marker.", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Meet me at the marker.", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
       ]
     },
     {
@@ -104,7 +104,7 @@
       "file": "to_boubou.txt",
       "why": "Heartbeat.",
       "append": [
-        {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "status", "ack": 3, "gen": 1, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+        {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "status", "ack": 3, "gen": 1, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
       ]
     },
     {

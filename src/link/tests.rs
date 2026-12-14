@@ -5,8 +5,7 @@ use super::*;
 
 const ALL: &[&str] = &["follow", "wait", "go_to_marker", "rest", "give_item"];
 
-/// Protocol v1's test vectors from its commit d365b4f, with the example game data replaced by
-/// neutral words of the same length.
+/// Protocol v1's test vectors, unchanged from the protocol's commit 0878436.
 fn vectors(name: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/link/vectors")
@@ -210,7 +209,7 @@ fn script(name: &str) -> Script {
                     ALL,
                     "",
                     &[
-                        ("c1", "give_item", r#"{"item":"item.bandage"}"#),
+                        ("c1", "give_item", r#"{"item":"bandage"}"#),
                         ("c2", "follow", "{}"),
                     ],
                 ),

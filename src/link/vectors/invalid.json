@@ -1,27 +1,27 @@
 [
   {
     "why": "no v",
-    "message": {"e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+    "message": {"e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
   },
   {
     "why": "v below 1",
-    "message": {"v": 0, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+    "message": {"v": 0, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
   },
   {
     "why": "a turn is always v 1 in this protocol",
-    "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+    "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
   },
   {
     "why": "e has capitals",
-    "message": {"v": 1, "e": "K3H9X0QA", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+    "message": {"v": 1, "e": "K3H9X0QA", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
   },
   {
     "why": "e is shorter than 8 characters",
-    "message": {"v": 1, "e": "k3h9", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+    "message": {"v": 1, "e": "k3h9", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
   },
   {
     "why": "s starts at 1",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 0, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 0, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
   },
   {
     "why": "unknown type",
@@ -29,11 +29,11 @@
   },
   {
     "why": "npc is not a field of turn",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"], "npc": "grace"}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"], "npc": "grace"}
   },
   {
     "why": "a game turn id starts with g",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "b1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "b1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
   },
   {
     "why": "state is flat",
@@ -41,7 +41,7 @@
   },
   {
     "why": "at most 8 offered actions",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]}
   },
   {
     "why": "say needs final",
@@ -81,11 +81,11 @@
   },
   {
     "why": "a status is BouBou's or the game's, not both",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"], "b": "m2p7r4tz", "mode": "idle"}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"], "b": "m2p7r4tz", "mode": "idle"}
   },
   {
     "why": "the game's status carries offered",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}}
   },
   {
     "why": "unknown welcome error code",
@@ -97,31 +97,31 @@
   },
   {
     "why": "a card has fallback lines",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example-game-1", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "Survival/Valleyton", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked."}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "wait", "description": "Wait here until told otherwise.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "rest", "description": "Sit down and rest.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "give_item", "description": "Give the player an item from her own bag.", "args": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked."}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "wait", "description": "Wait here until told otherwise.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "rest", "description": "Sit down and rest.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "give_item", "description": "Give the player an item from her own bag.", "args": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
   },
   {
     "why": "actions are tier 2",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example-game-1", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "Survival/Valleyton", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 3}], "memory": {"summary": "", "facts": []}}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 3}], "memory": {"summary": "", "facts": []}}
   },
   {
     "why": "an action's description is one line",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example-game-1", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "Survival/Valleyton", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow.\nClosely.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow.\nClosely.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
   },
   {
     "why": "an action's args is an object schema",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example-game-1", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "Survival/Valleyton", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "array"}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "array"}, "tier": 2}], "memory": {"summary": "", "facts": []}}
   },
   {
     "why": "an action's args is a valid JSON Schema",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example-game-1", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "Survival/Valleyton", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "required": "item"}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "required": "item"}, "tier": 2}], "memory": {"summary": "", "facts": []}}
   },
   {
     "why": "hello is always s 1",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "hello", "game": "example-game-1", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "Survival/Valleyton", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "wait", "description": "Wait here until told otherwise.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "rest", "description": "Sit down and rest.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "give_item", "description": "Give the player an item from her own bag.", "args": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "wait", "description": "Wait here until told otherwise.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "rest", "description": "Sit down and rest.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "give_item", "description": "Give the player an item from her own bag.", "args": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
   },
   {
     "why": "a turn raises gen, so it is at least 1",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 0, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 0, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
   },
   {
     "why": "a successful welcome is in the epoch's v",
