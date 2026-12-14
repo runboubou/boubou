@@ -255,7 +255,8 @@ fn script(name: &str) -> Script {
         "started_then_action_done.json" => (
             vec![
                 reply(ALL, "See you there.", &[("c1", "go_to_marker", "{}")]),
-                reply(ALL, "I'm at the marker.", &[]),
+                // An event's reply offers no actions.
+                reply(&[], "I'm at the marker.", &[]),
             ],
             &[("c1", "started")],
             &["Meet me at the marker."],

@@ -896,8 +896,8 @@ impl Epoch {
         }
         while let Some(next) = self.next.pop_front() {
             let (turn, tools) = match next {
+                // The player asked for nothing, so the reply is words.
                 Next::Event(event) if event.r#gen >= self.r#gen => {
-                    let offered = self.game.as_ref().map_or(&[][..], |game| &game.offered);
                     let facts = serde_json::to_string(&event.facts).expect("facts serialize");
                     let kind = serde_json::to_value(event.kind).expect("kinds serialize");
                     let mut item =
@@ -906,7 +906,7 @@ impl Epoch {
                         item += &format!(" (call {call})");
                     }
                     out.item(&item);
-                    (event.id, self.offered(offered))
+                    (event.id, Vec::new())
                 }
                 Next::Reply { turn, r#gen, tools } if r#gen >= self.r#gen => (turn, tools),
                 Next::Event(Event { id: turn, .. }) | Next::Reply { turn, .. } => {
@@ -1263,7 +1263,10 @@ fn instructions(hello: &Hello) -> String {
     }
     text + &format!(
         "Messages that start with {STATE_MARK} or {EVENT_MARK} come from the game: use them, \
-         never read them out. Call a tool when you agree to do what it does, and only then."
+         never read them out. Call a tool when you agree to do what it does, and only then. \
+         coming_home means the player came back to you after that many game hours away: welcome \
+         them back, in other words than last_line. action_done tells how an action you started \
+         ended."
     )
 }
 
