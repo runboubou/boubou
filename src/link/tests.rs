@@ -1,0 +1,832 @@
+//! Replays the protocol's vectors against BouBou's side, with a fake runner in place of the
+//! speech-to-speech server.
+
+use super::*;
+
+const ALL: &[&str] = &["follow", "wait", "go_to_marker", "rest", "give_item"];
+
+/// Protocol v1's test vectors from its commit d365b4f, with the example game data replaced by
+/// neutral words of the same length.
+fn vectors(name: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/link/vectors")
+        .join(name);
+    let text = fs::read_to_string(path).expect("the vectors are pinned");
+    serde_json::from_str(&text).expect("the vectors are JSON")
+}
+
+fn talk() -> Ready {
+    Ready::Talk {
+        model: "qwen3.5-9b".into(),
+        tier: Tier::T3,
+        engine: "kokoro".into(),
+    }
+}
+
+#[test]
+fn valid_messages_parse_and_write_back_the_same() {
+    for value in vectors("valid.json").as_array().unwrap() {
+        let line = value.to_string();
+        let message = Message::parse(&line).unwrap_or_else(|rule| panic!("{rule}: {line}"));
+        let written = ascii(&message);
+        assert!(written.is_ascii());
+        let written: Value = serde_json::from_str(&written).unwrap();
+        // A hello of a later version may carry fields this side ignores.
+        let mut expected = value.clone();
+        if value["t"] == "hello" {
+            expected
+                .as_object_mut()
+                .unwrap()
+                .retain(|key, _| written.get(key).is_some());
+        }
+        assert_eq!(written, expected);
+    }
+}
+
+#[test]
+fn invalid_messages_break_a_rule() {
+    for case in vectors("invalid.json").as_array().unwrap() {
+        let line = case["message"].to_string();
+        assert!(Message::parse(&line).is_err(), "{}: {line}", case["why"]);
+    }
+}
+
+/// One response of the model: the tools it must be offered, its text and its calls.
+struct Reply {
+    tools: &'static [&'static str],
+    text: &'static str,
+    calls: &'static [(&'static str, &'static str, &'static str)],
+}
+
+/// Stands in for the speech-to-speech server, and fails the test on what the server refuses.
+#[derive(Default)]
+struct Runner {
+    replies: VecDeque<Reply>,
+    tools: Vec<String>,
+    /// Events the link has not received yet.
+    events: VecDeque<Value>,
+    active: Option<String>,
+    responses: u32,
+    /// Calls the model made that have no output yet.
+    pending: Vec<String>,
+    outputs: Vec<(String, String)>,
+    inputs: Vec<String>,
+    /// The out-of-band requests, as sent.
+    asides: Vec<Value>,
+    sessions: Vec<Value>,
+}
+
+impl Runner {
+    /// A new session: what the last one held is gone.
+    fn restart(&mut self) {
+        (self.tools, self.events, self.active) = Default::default();
+        self.pending.clear();
+    }
+
+    /// Takes what the link sent to the session.
+    fn take(&mut self, link: &mut Link) {
+        for event in std::mem::take(&mut link.out.runner) {
+            match event["type"].as_str().unwrap() {
+                "session.update" => {
+                    self.sessions.push(event["session"].clone());
+                    if let Some(tools) = event["session"]["tools"].as_array() {
+                        let name = |tool: &Value| tool["name"].as_str().unwrap().to_owned();
+                        self.tools = tools.iter().map(name).collect();
+                    }
+                }
+                "conversation.item.create" if event["item"]["type"] == "function_call_output" => {
+                    let item = &event["item"];
+                    let call = item["call_id"].as_str().unwrap();
+                    let waiting = self.pending.iter().position(|c| c == call);
+                    let waiting = waiting.unwrap_or_else(|| panic!("{call} has its output"));
+                    self.pending.remove(waiting);
+                    let output = item["output"].as_str().unwrap();
+                    self.outputs.push((call.into(), output.into()));
+                }
+                "conversation.item.create" => {
+                    let text = &event["item"]["content"][0]["text"];
+                    self.inputs.push(text.as_str().unwrap().into());
+                }
+                "response.create" => self.create(&event),
+                "response.cancel" => {
+                    // The server ends the response at once and sends nothing more of it.
+                    if let Some(id) = self.active.take() {
+                        self.events.retain(|e| e["response_id"] != id.as_str());
+                        self.events.retain(|e| {
+                            e["type"] == "response.created" || e["response"]["id"] != id.as_str()
+                        });
+                        self.events.push_back(json!({"type": "response.done", "response": {"id": id, "status": "cancelled"}}));
+                    }
+                }
+                other => panic!("the server takes no {other}"),
+            }
+        }
+    }
+
+    fn create(&mut self, event: &Value) {
+        let aside = event["response"]["conversation"] == "none";
+        assert!(self.active.is_none(), "a response while another is active");
+        assert!(
+            aside || self.pending.is_empty(),
+            "a response while a call waits"
+        );
+        let reply = self.replies.pop_front().expect("a scripted reply");
+        // Like the runner, a response's own tools replace the session's.
+        let tools = match event["response"]["tools"].as_array() {
+            Some(tools) => tools.iter().map(|t| t["name"].to_string()).collect(),
+            None => self.tools.clone(),
+        };
+        assert_eq!(tools, reply.tools, "the tools offered");
+        if aside {
+            self.asides.push(event["response"].clone());
+        }
+        self.responses += 1;
+        let id = format!("resp_{}", self.responses);
+        let response = |status| json!({"id": id, "status": status});
+        let created = json!({"type": "response.created", "response": response("in_progress")});
+        self.events.push_back(created);
+        let delta = match aside {
+            true => "response.output_text.delta",
+            false => "response.output_audio_transcript.delta",
+        };
+        // Two deltas, which the link puts together.
+        let text = reply.text;
+        let half = text.char_indices().nth(text.chars().count() / 2);
+        let (first, second) = text.split_at(half.map_or(0, |(at, _)| at));
+        for delta_text in [first, second].into_iter().filter(|part| !part.is_empty()) {
+            let event = json!({"type": delta, "response_id": id, "delta": delta_text});
+            self.events.push_back(event);
+        }
+        for (call, name, arguments) in reply.calls {
+            self.events.push_back(json!({
+                "type": "response.function_call_arguments.done",
+                "response_id": id, "call_id": call, "name": name, "arguments": arguments,
+            }));
+        }
+        let done = json!({"type": "response.done", "response": response("completed")});
+        self.events.push_back(done);
+        self.active = Some(id);
+    }
+
+    /// Hands the link what the server sent, and takes its answers.
+    fn deliver(&mut self, link: &mut Link, now: Instant) {
+        while let Some(event) = self.events.pop_front() {
+            match event["type"].as_str().unwrap() {
+                "response.function_call_arguments.done" => {
+                    self.pending.push(event["call_id"].as_str().unwrap().into());
+                }
+                "response.done" => self.active = None,
+                _ => {}
+            }
+            link.runner_event(&event, now);
+            self.take(link);
+        }
+    }
+}
+
+/// What the model does in each scenario, the outputs its calls must get, and the player's
+/// words it must receive.
+struct Script {
+    replies: Vec<Reply>,
+    outputs: &'static [(&'static str, &'static str)],
+    inputs: &'static [&'static str],
+}
+
+fn script(name: &str) -> Script {
+    let reply = |tools, text, calls| Reply { tools, text, calls };
+    let (replies, outputs, inputs): (_, &[_], &[_]) = match name {
+        "ack_trimming.json"
+        | "new_epoch_after_boubou_restart.json"
+        | "new_epoch_after_load.json" => (vec![], &[], &[]),
+        "non_ascii_round_trip.json" => (
+            vec![reply(ALL, "Ça va. Café? 你好 😀", &[])],
+            &[],
+            &["Ça va? 你好 😀"],
+        ),
+        "rewrite_past_16kb.json" => (vec![reply(ALL, "Staying.", &[])], &[], &["Wait here."]),
+        "second_call_refused.json" => (
+            vec![
+                reply(
+                    ALL,
+                    "",
+                    &[
+                        ("c1", "give_item", r#"{"item":"item.bandage"}"#),
+                        ("c2", "follow", "{}"),
+                    ],
+                ),
+                reply(&[], "Here. Now lead the way.", &[]),
+            ],
+            &[("c2", "refused: one action at a time"), ("c1", "done")],
+            &["Give me a bandage, then follow me."],
+        ),
+        "stale_act_cancelled.json" => (
+            vec![reply(
+                ALL,
+                "Heading to the marker.",
+                &[("c1", "go_to_marker", "{}")],
+            )],
+            &[("c1", "cancelled: The player gave a new order.")],
+            &["Go to the marker."],
+        ),
+        "started_then_action_done.json" => (
+            vec![
+                reply(ALL, "See you there.", &[("c1", "go_to_marker", "{}")]),
+                reply(ALL, "I'm at the marker.", &[]),
+            ],
+            &[("c1", "started")],
+            &["Meet me at the marker."],
+        ),
+        _ => panic!("{name} has no script"),
+    };
+    Script {
+        replies,
+        outputs,
+        inputs,
+    }
+}
+
+/// BouBou's messages in a step that shows `to_game.json`.
+fn shown(step: &Value) -> Vec<Value> {
+    match step["raw"].as_str() {
+        Some(raw) => serde_json::from_str(raw).unwrap(),
+        None => step["replace"].as_array().cloned().unwrap_or_default(),
+    }
+}
+
+#[test]
+fn scenarios_replay() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/link/vectors/scenarios");
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 8);
+    for name in names {
+        replay(&name, &vectors(&format!("scenarios/{name}")));
+    }
+}
+
+/// Plays the game's steps as input and checks BouBou's. BouBou's heartbeat goes out where a
+/// step shows a new status of BouBou's.
+fn replay(name: &str, scenario: &Value) {
+    let steps = scenario["steps"].as_array().unwrap();
+    // BouBou starts, with the b its messages show, at its last read before a new b appears.
+    let mut starts: Vec<(usize, String)> = Vec::new();
+    let mut last_read = 0;
+    for (index, step) in steps.iter().enumerate() {
+        if step["side"] == "boubou" && step["file"] == "to_boubou.txt" {
+            last_read = index;
+        }
+        if step["side"] == "game" || step["file"] == "to_boubou.txt" {
+            continue;
+        }
+        for message in shown(step) {
+            if let Some(b) = message["b"].as_str()
+                && starts.last().is_none_or(|(_, last)| last != b)
+            {
+                starts.push((last_read, b.into()));
+            }
+        }
+    }
+    let script = script(name);
+    let mut runner = Runner {
+        replies: script.replies.into(),
+        ..Runner::default()
+    };
+    let start = Instant::now();
+    let mut link = None;
+    let mut session = None;
+    let mut to_boubou = String::new();
+    let mut written: Vec<Value> = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        let now = start + Duration::from_millis(step["ms"].as_u64().unwrap());
+        let why = format!("{name} at {} ms: {}", step["ms"], step["why"]);
+        match (
+            step["side"].as_str().unwrap(),
+            step["file"].as_str().unwrap(),
+        ) {
+            ("game", "to_boubou.txt") => {
+                if let Some(lines) = step["rewrite"].as_array() {
+                    to_boubou = lines.iter().map(|line| format!("{line}\n")).collect();
+                }
+                for line in step["append"].as_array().into_iter().flatten() {
+                    to_boubou += &format!("{line}\n");
+                }
+                to_boubou += step["raw"].as_str().unwrap_or_default();
+            }
+            ("game", _) => {}
+            (_, file) => {
+                if let Some((_, b)) = starts.iter().find(|(at, _)| *at == index) {
+                    link = Some(Link::new(b.clone(), talk()));
+                    session = None;
+                    runner.restart();
+                }
+                let link = link.as_mut().expect("BouBou has started");
+                runner.deliver(link, now);
+                if file == "to_boubou.txt" {
+                    let acted = link.read(&to_boubou, now);
+                    assert_eq!(json!(acted), step["handle"], "{why}");
+                }
+                link.tick(now);
+                if link.session() != session.as_deref() {
+                    session = link.session().map(str::to_owned);
+                    runner.restart();
+                }
+                runner.take(link);
+                if file == "to_game.json" {
+                    let expected = shown(step);
+                    let statuses = |messages: &[Value]| {
+                        let status = |m: &&Value| m["t"] == "status";
+                        messages
+                            .iter()
+                            .filter(status)
+                            .map(|m| m["s"].clone())
+                            .collect::<Vec<_>>()
+                    };
+                    if statuses(&expected)
+                        .iter()
+                        .any(|s| !statuses(&written).contains(s))
+                    {
+                        link.heartbeat(false);
+                    }
+                    let contents = link.file(now);
+                    assert!(contents.is_ascii(), "{why}");
+                    if let Some(raw) = step["raw"].as_str() {
+                        assert_eq!(contents, raw, "{why}");
+                    }
+                    let mut actual: Vec<Value> = serde_json::from_str(&contents).unwrap();
+                    for (actual, expected) in actual.iter_mut().zip(&expected) {
+                        if actual["t"] == "welcome" {
+                            actual["boubou"] = expected["boubou"].clone();
+                        }
+                    }
+                    assert_eq!(actual, expected, "{why}");
+                    written = actual;
+                }
+            }
+        }
+    }
+    assert!(
+        runner.replies.is_empty(),
+        "{name}: a scripted reply was never asked for"
+    );
+    assert!(runner.pending.is_empty(), "{name}: a call got no output");
+    let outputs: Vec<(&str, &str)> = runner.outputs.iter().map(|(c, o)| (&**c, &**o)).collect();
+    assert_eq!(outputs, script.outputs, "{name}");
+    let marked = |input: &&String| input.starts_with(STATE_MARK) || input.starts_with(EVENT_MARK);
+    let said: Vec<&String> = runner
+        .inputs
+        .iter()
+        .filter(|input| !marked(input))
+        .collect();
+    assert_eq!(said, script.inputs, "{name}");
+}
+
+/// A game linked with BouBou, for the rules the scenarios do not show.
+struct Game {
+    link: Link,
+    runner: Runner,
+    file: String,
+    s: u64,
+    now: Instant,
+}
+
+impl Game {
+    fn new(ready: Ready, replies: Vec<Reply>) -> Self {
+        Self::with_hello(ready, replies, vectors("valid.json")[0].clone())
+    }
+
+    fn with_hello(ready: Ready, replies: Vec<Reply>, hello: Value) -> Self {
+        let mut game = Self {
+            link: Link::new("m2p7r4tz".into(), ready),
+            runner: Runner {
+                replies: replies.into(),
+                ..Runner::default()
+            },
+            file: format!("{hello}\n"),
+            s: 1,
+            now: Instant::now(),
+        };
+        game.step(0);
+        game
+    }
+
+    /// Appends a message of the game's and lets BouBou handle it.
+    fn send(&mut self, mut message: Value) {
+        self.s += 1;
+        (message["v"], message["e"], message["s"]) = (json!(1), json!("k3h9x0qa"), json!(self.s));
+        self.file += &format!("{message}\n");
+        self.step(0);
+    }
+
+    fn status(&mut self, r#gen: u64, paused: bool) {
+        let offered = ALL;
+        self.send(json!({"t": "status", "ack": 0, "gen": r#gen, "paused": paused, "state": {}, "offered": offered}));
+    }
+
+    fn turn(&mut self, id: &str, r#gen: u64, input: &str) {
+        self.send(json!({"t": "turn", "id": id, "gen": r#gen, "input": input, "state": {"health": 100}, "offered": ALL}));
+    }
+
+    /// Lets `ms` pass, then runs one round of BouBou's loop.
+    fn step(&mut self, ms: u64) {
+        self.now += Duration::from_millis(ms);
+        self.runner.deliver(&mut self.link, self.now);
+        self.link.read(&self.file, self.now);
+        self.link.tick(self.now);
+        self.runner.take(&mut self.link);
+        self.link.file(self.now);
+    }
+
+    /// The messages in `to_game.json`.
+    fn mail(&mut self) -> Vec<Value> {
+        serde_json::from_str(&self.link.file(self.now)).unwrap()
+    }
+
+    fn says(&mut self) -> Vec<String> {
+        let mail = self.mail();
+        let say = |m: &Value| {
+            (m["t"] == "say" && m["final"] == true).then(|| m["text"].as_str().unwrap().to_owned())
+        };
+        mail.iter().filter_map(say).collect()
+    }
+}
+
+#[test]
+fn hello_opens_a_session_with_the_card_world_and_memory() {
+    let mut hello = vectors("valid.json")[0].clone();
+    hello["world"] = json!("Rain all week.");
+    hello["memory"] =
+        json!({"summary": "They met at the gas station.", "facts": ["Sam hates rain."]});
+    let mut game = Game::with_hello(talk(), vec![], hello);
+    let welcome = &game.mail()[0];
+    let ready = (&welcome["tier"], &welcome["model"], &welcome["voice"]);
+    assert_eq!(ready, (&json!("T3"), &json!("qwen3.5-9b"), &json!(true)));
+    let session = &game.runner.sessions[0];
+    let instructions = session["instructions"].as_str().unwrap();
+    for part in [
+        "You are Grace.",
+        "Rain all week.",
+        "gas station",
+        "- Sam hates rain.",
+    ] {
+        assert!(instructions.contains(part), "{part} in {instructions}");
+    }
+    assert_eq!(session["audio"]["output"]["voice"], "af_heart");
+}
+
+#[test]
+fn liquid_models_and_newer_games_are_refused() {
+    let mut game = Game::new(Ready::liquid(), vec![]);
+    assert_eq!(game.mail()[0]["error"]["code"], "unsupported_model");
+    assert!(game.link.session().is_none());
+    game.turn("g1", 1, "Hi");
+    assert!(game.runner.inputs.is_empty());
+
+    let mut hello = vectors("valid.json")[0].clone();
+    hello["v"] = json!(2);
+    let mut game = Game::with_hello(talk(), vec![], hello.clone());
+    let welcome = &game.mail()[0];
+    assert_eq!(
+        (&welcome["v"], &welcome["voice"]),
+        (&json!(1), &json!(true))
+    );
+    hello["v"] = json!(3);
+    let mut game = Game::with_hello(talk(), vec![], hello);
+    let welcome = &game.mail()[0];
+    assert_eq!(
+        (&welcome["v"], &welcome["error"]["code"]),
+        (&json!(1), &json!("update_boubou"))
+    );
+}
+
+#[test]
+fn a_runner_error_fails_one_turn_not_the_link() {
+    let replies = vec![
+        Reply {
+            tools: ALL,
+            text: "Hello.",
+            calls: &[],
+        },
+        Reply {
+            tools: ALL,
+            text: "Hi, Sam.",
+            calls: &[],
+        },
+    ];
+    let mut game = Game::new(talk(), replies);
+    game.status(0, false);
+    game.turn("g1", 1, "Hi");
+    // The runner refuses that response.create instead of answering it.
+    (game.runner.events, game.runner.active) = Default::default();
+    let error =
+        json!({"type": "error", "error": {"message": "busy", "event_id": "boubou_response_1"}});
+    game.link.runner_event(&error, game.now);
+    assert_eq!(game.says(), ["Say that again?"]);
+    assert!(game.link.session().is_some());
+    game.turn("g2", 2, "Hello?");
+    game.step(100);
+    assert_eq!(game.says(), ["Say that again?", "Hi, Sam."]);
+}
+
+#[test]
+fn a_second_refusal_ends_the_turn_with_a_refused_line() {
+    let give = &[("c1", "give_item", r#"{"item":"axe"}"#)];
+    let again = &[("c2", "give_item", r#"{"item":"axe"}"#)];
+    let replies = vec![
+        Reply {
+            tools: ALL,
+            text: "",
+            calls: give,
+        },
+        Reply {
+            tools: ALL,
+            text: "",
+            calls: again,
+        },
+    ];
+    let mut game = Game::new(talk(), replies);
+    game.status(0, false);
+    game.turn("g1", 1, "Give me the axe.");
+    game.step(100);
+    game.send(
+        json!({"t": "result", "call": "c1", "status": "refused", "reason": "She has no axe."}),
+    );
+    game.step(100);
+    game.send(
+        json!({"t": "result", "call": "c2", "status": "refused", "reason": "She has no axe."}),
+    );
+    assert_eq!(game.says(), ["I can't do that right now."]);
+    let outputs = [
+        ("c1", "refused: She has no axe."),
+        ("c2", "refused: She has no axe."),
+    ];
+    assert_eq!(
+        game.runner.outputs,
+        outputs.map(|(c, o)| (c.to_owned(), o.to_owned()))
+    );
+}
+
+#[test]
+fn a_turn_waits_for_the_result_of_an_action() {
+    let replies = vec![
+        Reply {
+            tools: ALL,
+            text: "Coming.",
+            calls: &[("c1", "follow", "{}")],
+        },
+        Reply {
+            tools: ALL,
+            text: "Fine, I'll stay.",
+            calls: &[],
+        },
+    ];
+    let mut game = Game::new(talk(), replies);
+    game.status(0, false);
+    game.turn("g1", 1, "Follow me.");
+    game.step(100);
+    game.turn("g2", 2, "No, wait here.");
+    assert_eq!(
+        game.runner.replies.len(),
+        1,
+        "no response while c1 waits for its result"
+    );
+    game.send(json!({"t": "result", "call": "c1", "status": "cancelled", "reason": "The player gave a new order."}));
+    game.step(100);
+    assert_eq!(game.says(), ["Coming.", "Fine, I'll stay."]);
+}
+
+#[test]
+fn only_status_goes_out_while_paused_stale_or_full() {
+    let long = "a".repeat(9_000).leak();
+    let replies = vec![
+        Reply {
+            tools: ALL,
+            text: long,
+            calls: &[],
+        },
+        Reply {
+            tools: ALL,
+            text: "Short.",
+            calls: &[],
+        },
+        Reply {
+            tools: ALL,
+            text: "Later.",
+            calls: &[],
+        },
+    ];
+    let mut game = Game::new(talk(), replies);
+    game.status(0, true);
+    game.turn("g1", 1, "Tell me everything.");
+    game.step(100);
+    game.link.heartbeat(false);
+    let kinds = |mail: Vec<Value>| {
+        mail.iter()
+            .map(|m| m["t"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(game.mail()), ["welcome", "status"]);
+    // Unpaused, the long say goes out; the file is then full, and the next say waits.
+    game.status(1, false);
+    assert_eq!(kinds(game.mail()), ["welcome", "status", "say"]);
+    game.turn("g2", 2, "And?");
+    game.step(100);
+    assert_eq!(kinds(game.mail()), ["welcome", "status", "say"]);
+    // Acknowledged, the long say leaves and the next goes out.
+    game.send(
+        json!({"t": "status", "ack": 3, "gen": 2, "paused": false, "state": {}, "offered": ALL}),
+    );
+    assert_eq!(game.says(), ["Short."]);
+    // A game status older than 2 s holds everything but status too.
+    game.now += STALE;
+    game.turn("g3", 3, "Hello?");
+    game.step(100);
+    game.link.heartbeat(false);
+    assert_eq!(kinds(game.mail()), ["say", "status"]);
+    assert_eq!(game.says(), ["Short."]);
+}
+
+#[test]
+fn the_link_closes_after_five_seconds_without_the_game_status() {
+    let mut game = Game::new(talk(), vec![]);
+    game.status(0, false);
+    game.step(5_000);
+    assert!(game.link.session().is_some());
+    game.step(1);
+    assert!(game.link.session().is_none() && game.link.out.silence);
+    assert_eq!(game.link.file(game.now), "[]\n");
+}
+
+#[test]
+fn a_closed_epoch_does_not_open_again_from_its_hello() {
+    let mut game = Game::new(talk(), vec![]);
+    game.status(0, false);
+    game.step(5_001);
+    assert!(game.link.session().is_none());
+    // The game writes on, and its hello is still the file's first line.
+    game.status(0, false);
+    assert!(game.link.session().is_none());
+    assert_eq!(game.link.file(game.now), "[]\n");
+}
+
+#[test]
+fn a_game_that_missed_the_welcome_opens_the_epoch_again() {
+    let mut game = Game::new(talk(), vec![]);
+    // The game reads no welcome within 5 s, so it sends its hello again.
+    game.step(5_001);
+    assert!(game.link.session().is_none());
+    let hello = game.file.clone();
+    game.file += &hello;
+    game.step(0);
+    assert!(game.link.session().is_some());
+    assert_eq!(game.mail()[0]["t"], "welcome");
+}
+
+#[test]
+fn a_reply_that_stops_or_never_comes_fails_its_turn() {
+    let reply = |text| Reply {
+        tools: ALL,
+        text,
+        calls: &[],
+    };
+    let mut game = Game::new(talk(), vec![reply("Hi."), reply("Hello.")]);
+    let wait = |game: &mut Game| {
+        for _ in 0..8 {
+            game.status(1, false);
+            game.step(4_000);
+        }
+        game.status(1, false);
+    };
+    game.status(0, false);
+    game.turn("g1", 1, "Hello?");
+    // The runner starts the first reply and stops after its first words.
+    game.runner.events.truncate(2);
+    wait(&mut game);
+    game.turn("g2", 1, "Still there?");
+    // It never starts the second.
+    game.runner.events.clear();
+    wait(&mut game);
+    assert_eq!(game.says(), ["Say that again?", "Say that again?"]);
+}
+
+#[test]
+fn memory_is_kept_while_the_player_is_quiet() {
+    let summary = "s".repeat(600).leak();
+    let reply = format!(r#"{{"summary": "{summary}", "facts": ["Sam likes tea.", ""]}}"#).leak();
+    let replies = vec![
+        Reply {
+            tools: ALL,
+            text: "Hi.",
+            calls: &[],
+        },
+        Reply {
+            tools: &[],
+            text: reply,
+            calls: &[],
+        },
+    ];
+    let mut game = Game::new(talk(), replies);
+    game.status(0, false);
+    game.turn("g1", 1, "I like tea.");
+    game.step(100);
+    for _ in 0..21 {
+        game.status(1, false);
+        game.step(1_000);
+    }
+    let aside = &game.runner.asides[0];
+    let request = aside["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        request.contains("I like tea.") && request.contains("Hi."),
+        "{request}"
+    );
+    assert_eq!(
+        (
+            &aside["conversation"],
+            &aside["output_modalities"],
+            &aside["tools"]
+        ),
+        (&json!("none"), &json!(["text"]), &json!([]))
+    );
+    game.step(100);
+    let mail = game.mail();
+    let memory = mail
+        .iter()
+        .find(|m| m["t"] == "memory")
+        .expect("a memory message");
+    assert_eq!(memory["summary"].as_str().unwrap().len(), 500);
+    assert_eq!(memory["facts"], json!(["Sam likes tea."]));
+}
+
+#[test]
+fn a_report_bundles_the_turns_without_the_user_name() {
+    let mut game = Game::new(
+        talk(),
+        vec![Reply {
+            tools: ALL,
+            text: "Hi.",
+            calls: &[],
+        }],
+    );
+    game.status(0, false);
+    game.turn("g1", 1, "Hello.");
+    game.step(100);
+    let home = dirs::home_dir().unwrap();
+    let user = home.file_name().unwrap().to_string_lossy();
+    let note = format!(
+        "She froze; {} here, my files are in {}",
+        user.to_uppercase(),
+        home.join("Games").display()
+    );
+    game.send(json!({"t": "report", "note": note, "turns": ["g1"]}));
+    let bundle = game.link.out.report.take().expect("a bundle");
+    for part in [
+        "She froze; <user> here, my files are in ~/Games",
+        "qwen3.5-9b",
+        "Hello.",
+        "Hi.",
+    ] {
+        assert!(bundle.contains(part), "{part} in {bundle}");
+    }
+    assert!(!bundle.contains(&*home.to_string_lossy()));
+}
+
+#[test]
+fn a_new_load_keeps_no_turn_of_the_last() {
+    let reply = Reply {
+        tools: ALL,
+        text: "Hi.",
+        calls: &[],
+    };
+    let mut game = Game::new(talk(), vec![reply]);
+    game.status(0, false);
+    game.turn("g1", 1, "I like tea.");
+    game.step(100);
+    // The player loads a save: a new epoch empties the file and starts with its hello.
+    let mut hello = vectors("valid.json")[0].clone();
+    hello["e"] = json!("p8d2w6mf");
+    let report =
+        json!({"v": 1, "e": "p8d2w6mf", "s": 2, "t": "report", "note": "Odd.", "turns": []});
+    game.file = format!("{hello}\n{report}\n");
+    game.step(0);
+    let bundle = game.link.out.report.take().expect("a bundle");
+    assert!(!bundle.contains("I like tea."), "{bundle}");
+}
+
+#[test]
+fn a_restart_counts_the_lines_already_read_as_handled() {
+    let mut game = Game::new(talk(), vec![]);
+    let turn = json!({"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {}, "offered": []});
+    game.file += &format!("{turn}\n");
+    // BouBou starts again: it answers the hello and leaves the turn, which it may have answered.
+    game.link = Link::new("q5n1c8vy".into(), talk());
+    game.runner.restart();
+    game.step(0);
+    game.link.heartbeat(false);
+    let mail = game.mail();
+    assert_eq!(
+        (&mail[0]["b"], &mail[1]["ack"]),
+        (&json!("q5n1c8vy"), &json!(2))
+    );
+}

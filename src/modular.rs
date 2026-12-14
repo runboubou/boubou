@@ -800,6 +800,7 @@ pub fn run(
     manual: bool,
     voice: Option<&crate::profiles::Voice>,
     pipeline: &[String],
+    mailboxes: &[PathBuf],
 ) -> Result<()> {
     use std::sync::{
         Arc,
@@ -868,6 +869,11 @@ pub fn run(
                 cache,
                 &stopped,
             )
+        }
+        None if !mailboxes.is_empty() => {
+            drop(session);
+            let ready = crate::link::Ready::modular(id);
+            crate::link::run(mailboxes, ready, Some((cache, &mut server)), &stopped)
         }
         None => crate::live::microphone(
             cache,

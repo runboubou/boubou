@@ -203,15 +203,15 @@ const PLAYBACK_AHEAD: usize = 5 * 24_000;
 /// Native playback is acknowledged per buffer. Refill before the speaker runs dry.
 const PLAYBACK_CHUNK: usize = 2_400;
 
-struct Speaker {
-    chunks: VecDeque<Vec<i16>>,
+pub(crate) struct Speaker {
+    pub(crate) chunks: VecDeque<Vec<i16>>,
     offset: usize,
     scheduled: usize,
     last_progress: Instant,
 }
 
 impl Speaker {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             chunks: VecDeque::new(),
             offset: 0,
@@ -220,11 +220,11 @@ impl Speaker {
         }
     }
 
-    fn playing(&self, audio: &dyn Device) -> bool {
+    pub(crate) fn playing(&self, audio: &dyn Device) -> bool {
         !self.chunks.is_empty() || audio.pending_samples() > 0
     }
 
-    fn clear(&mut self, audio: &mut dyn Device, panel: &mut Panel) -> Result<()> {
+    pub(crate) fn clear(&mut self, audio: &mut dyn Device, panel: &mut Panel) -> Result<()> {
         self.chunks.clear();
         self.offset = 0;
         audio.clear()?;
@@ -232,7 +232,12 @@ impl Speaker {
         Ok(())
     }
 
-    fn refill(&mut self, audio: &mut dyn Device, panel: &mut Panel, now: Instant) -> Result<()> {
+    pub(crate) fn refill(
+        &mut self,
+        audio: &mut dyn Device,
+        panel: &mut Panel,
+        now: Instant,
+    ) -> Result<()> {
         let pending = audio.pending_samples();
         if pending == 0 || pending < self.scheduled {
             self.last_progress = now;

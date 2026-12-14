@@ -9,6 +9,7 @@ mod assets;
 mod audio;
 mod backend;
 mod library;
+mod link;
 mod liquid;
 mod live;
 mod media;
@@ -92,6 +93,10 @@ enum Action {
         /// fr, ru, pt, es and it.
         #[arg(long)]
         language: Option<String>,
+        /// Link a game through the mailbox files in this folder: she answers what the player
+        /// types there and does what she agrees to. Repeat for several folders.
+        #[arg(long, value_name = "FOLDER", conflicts_with_all = ["manual", "input"])]
+        mailbox: Vec<PathBuf>,
         /// Speech-to-speech options that replace a modular model's own, such as
         /// `--stt mlx-audio-whisper`. Put them after Boubou's options.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -319,6 +324,7 @@ fn run() -> Result<()> {
                         output: None,
                         voice: selected.voice,
                         language: selected.language,
+                        mailbox: Vec::new(),
                         pipeline: Vec::new(),
                     }
                 }
@@ -479,8 +485,15 @@ fn run() -> Result<()> {
             output,
             voice,
             language,
+            mailbox,
             pipeline,
         } => {
+            if let (profiles::Model::Liquid(_), false) = (model, mailbox.is_empty()) {
+                let stopped = Arc::new(AtomicBool::new(false));
+                let flag = stopped.clone();
+                ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
+                return link::run(&mailbox, link::Ready::liquid(), None, &stopped);
+            }
             let command = format!(
                 "{program} run {}{}{}",
                 model.id(),
@@ -508,6 +521,7 @@ fn run() -> Result<()> {
                         manual,
                         voice.as_ref(),
                         &pipeline,
+                        &mailbox,
                     );
                 }
             };
@@ -564,6 +578,7 @@ fn run() -> Result<()> {
                     false,
                     voice.as_ref(),
                     &pipeline,
+                    &[],
                 ),
             }
         }

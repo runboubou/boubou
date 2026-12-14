@@ -145,7 +145,7 @@ exec "$@" </dev/null
 
     /// A new conversation. The runner holds one at a time and takes a moment to let go of the
     /// last one, so this keeps trying for a while.
-    fn session(&mut self, stopped: &AtomicBool) -> Result<Session> {
+    pub(crate) fn session(&mut self, stopped: &AtomicBool) -> Result<Session> {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             self.check()?;
@@ -434,7 +434,7 @@ impl Session {
         }
     }
 
-    fn read(&mut self) -> Result<Option<Value>> {
+    pub(crate) fn read(&mut self) -> Result<Option<Value>> {
         match self.socket.read() {
             Ok(Message::Text(text)) => Ok(Some(serde_json::from_str(&text)?)),
             Ok(Message::Ping(_)) => {
@@ -452,7 +452,7 @@ impl Session {
         }
     }
 
-    fn send_event(&mut self, value: Value) -> Result<()> {
+    pub(crate) fn send_event(&mut self, value: Value) -> Result<()> {
         self.socket
             .send(Message::Text(value.to_string().into()))
             .context("Cannot send to the modular voice runner")

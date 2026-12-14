@@ -1,0 +1,102 @@
+{
+  "about": "Each side forgets its messages once the other acknowledges them, and keeps only its latest status.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Epoch k3h9x0qa starts: the game empties the file and appends hello.",
+      "rewrite": [
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example-game-1", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "Survival/Valleyton", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "wait", "description": "Wait here until told otherwise.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "rest", "description": "Sit down and rest.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "give_item", "description": "Give the player an item from her own bag.", "args": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "A hello of a new epoch: BouBou opens it.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "BouBou answers.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b"}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The epoch's b is m2p7r4tz. The game stops repeating hello and starts its heartbeat.",
+      "handle": [1]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "BouBou's heartbeat. The game has not acknowledged the welcome yet, so it stays.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b"},
+        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "b": "m2p7r4tz", "mode": "idle"}
+      ]
+    },
+    {
+      "ms": 1200,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The game's heartbeat: it has handled BouBou's s 1.",
+      "append": [
+        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+      ]
+    },
+    {
+      "ms": 1250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "ack 1: the game forgets hello, which stays in the file until its next rewrite.",
+      "handle": [2]
+    },
+    {
+      "ms": 1300,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "ack 1: BouBou forgets the welcome.",
+      "handle": [2]
+    },
+    {
+      "ms": 2100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The welcome is gone. Status s 3 replaces s 2, which the game has handled but not yet acknowledged: only the latest status stays.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "status", "ack": 2, "b": "m2p7r4tz", "mode": "idle"}
+      ]
+    },
+    {
+      "ms": 2200,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Status s 3 replaces the game's s 2, and acknowledges BouBou's s 2.",
+      "append": [
+        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "status", "ack": 2, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+      ]
+    },
+    {
+      "ms": 2250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "ack 2: the game has nothing left to forget but its latest status.",
+      "handle": [3]
+    },
+    {
+      "ms": 2300,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "ack 2: BouBou's latest status stays until the game acknowledges it.",
+      "handle": [3]
+    }
+  ]
+}

@@ -1,0 +1,137 @@
+{
+  "about": "The player presses Stop before the game reads an act. The game drops the act by gen and answers it with cancelled.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Epoch k3h9x0qa starts: the game empties the file and appends hello.",
+      "rewrite": [
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example-game-1", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "Survival/Valleyton", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "wait", "description": "Wait here until told otherwise.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "rest", "description": "Sit down and rest.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "give_item", "description": "Give the player an item from her own bag.", "args": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "A hello of a new epoch: BouBou opens it.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "BouBou answers.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b"}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The epoch's b is m2p7r4tz. The game stops repeating hello and starts its heartbeat.",
+      "handle": [1]
+    },
+    {
+      "ms": 1000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Heartbeat: the game has handled BouBou's s 1.",
+      "append": [
+        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+      ]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "ack 1: BouBou forgets the welcome.",
+      "handle": [2]
+    },
+    {
+      "ms": 1200,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The player types: gen 1.",
+      "append": [
+        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Go to the marker.", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+      ]
+    },
+    {
+      "ms": 1250,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts a response with gen 1.",
+      "handle": [3]
+    },
+    {
+      "ms": 1800,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The response speaks, then proposes go_to_marker.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "say", "turn": "g1", "gen": 1, "text": "Heading to the marker.", "final": true},
+        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "act", "call": "c1", "turn": "g1", "gen": 1, "name": "go_to_marker", "args": {}}
+      ]
+    },
+    {
+      "ms": 1900,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The player presses Stop before the game's next poll: gen 2.",
+      "append": [
+        {"v": 1, "e": "k3h9x0qa", "s": 4, "t": "cancel", "gen": 2}
+      ]
+    },
+    {
+      "ms": 2000,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The say and the act carry gen 1, lower than the game's 2: both dropped.",
+      "handle": [],
+      "drop": [2, 3]
+    },
+    {
+      "ms": 2000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The dropped act is answered, because the runner keeps a call until it gets an output.",
+      "append": [
+        {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "cancelled", "reason": "The player gave a new order."}
+      ]
+    },
+    {
+      "ms": 2050,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "cancel with gen 2: BouBou cancels the response and stops playback. result cancelled: c1 gets its output, and BouBou asks for nothing more.",
+      "handle": [4, 5]
+    },
+    {
+      "ms": 2100,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Heartbeat.",
+      "append": [
+        {"v": 1, "e": "k3h9x0qa", "s": 6, "t": "status", "ack": 3, "gen": 2, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "item.bandage,item.bottle_of_water"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+      ]
+    },
+    {
+      "ms": 2150,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "ack 3: BouBou forgets the say and the act.",
+      "handle": [6]
+    },
+    {
+      "ms": 2200,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "Heartbeat. No say follows for g1: a cancelled response sends nothing more.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 6, "b": "m2p7r4tz", "mode": "idle"}
+      ]
+    }
+  ]
+}
