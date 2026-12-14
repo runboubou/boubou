@@ -792,6 +792,7 @@ fn model_assets(id: &str, root: &Path, dir: &Path, prepare: Option<bool>) -> Res
 }
 
 /// Talks through this computer's audio devices, or through a browser page served at `door`.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     id: &str,
     cache: &Path,
@@ -800,6 +801,7 @@ pub fn run(
     manual: bool,
     voice: Option<&crate::profiles::Voice>,
     pipeline: &[String],
+    mailboxes: Vec<PathBuf>,
 ) -> Result<()> {
     use std::sync::{
         Arc,
@@ -877,6 +879,10 @@ pub fn run(
             voice
                 .map_or_else(|| language(id), |(_, language)| (*language).into())
                 .trim_end_matches(" (Whisper)"),
+            Some(&mut crate::link::Game::new(
+                mailboxes,
+                crate::link::Ready::modular(id),
+            )?),
         ),
     };
     crate::check_cancel(&stopped)?;

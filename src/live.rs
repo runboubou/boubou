@@ -5,6 +5,7 @@
 use crate::{
     Conversation, Output, Terminal,
     audio::{Audio, CaptureFrame, CapturedAudio, Device},
+    link::Game,
     modular::{Server, Session},
     next_event, progress,
     talk::{Note, Panel},
@@ -203,15 +204,15 @@ const PLAYBACK_AHEAD: usize = 5 * 24_000;
 /// Native playback is acknowledged per buffer. Refill before the speaker runs dry.
 const PLAYBACK_CHUNK: usize = 2_400;
 
-struct Speaker {
-    chunks: VecDeque<Vec<i16>>,
+pub(crate) struct Speaker {
+    pub(crate) chunks: VecDeque<Vec<i16>>,
     offset: usize,
     scheduled: usize,
     last_progress: Instant,
 }
 
 impl Speaker {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             chunks: VecDeque::new(),
             offset: 0,
@@ -220,11 +221,11 @@ impl Speaker {
         }
     }
 
-    fn playing(&self, audio: &dyn Device) -> bool {
+    pub(crate) fn playing(&self, audio: &dyn Device) -> bool {
         !self.chunks.is_empty() || audio.pending_samples() > 0
     }
 
-    fn clear(&mut self, audio: &mut dyn Device, panel: &mut Panel) -> Result<()> {
+    pub(crate) fn clear(&mut self, audio: &mut dyn Device, panel: &mut Panel) -> Result<()> {
         self.chunks.clear();
         self.offset = 0;
         audio.clear()?;
@@ -232,7 +233,12 @@ impl Speaker {
         Ok(())
     }
 
-    fn refill(&mut self, audio: &mut dyn Device, panel: &mut Panel, now: Instant) -> Result<()> {
+    pub(crate) fn refill(
+        &mut self,
+        audio: &mut dyn Device,
+        panel: &mut Panel,
+        now: Instant,
+    ) -> Result<()> {
         let pending = audio.pending_samples();
         if pending == 0 || pending < self.scheduled {
             self.last_progress = now;
@@ -262,12 +268,15 @@ impl Speaker {
     }
 }
 
+/// The conversation at the microphone. With `game`, a game that links through its mailbox takes
+/// the runner while it is linked; push to talk is then how the player speaks to it.
 pub(super) fn microphone(
     cache: &Path,
     model: Model<'_>,
     stopped: &AtomicBool,
     manual: bool,
     language: &str,
+    game: Option<&mut Game>,
 ) -> Result<()> {
     let (mut audio, captured) = {
         let _progress = progress::opening_audio();
@@ -276,7 +285,7 @@ pub(super) fn microphone(
     if !progress::finish(&progress::ready(language)) {
         eprintln!("Ready. Speak {language}.");
     }
-    converse(model, &mut audio, &captured, stopped, manual)
+    converse(model, &mut audio, &captured, stopped, manual, game)
 }
 
 pub(super) fn converse(
@@ -285,6 +294,7 @@ pub(super) fn converse(
     captured: &Receiver<CaptureFrame>,
     stopped: &AtomicBool,
     manual: bool,
+    mut game: Option<&mut Game>,
 ) -> Result<()> {
     let _terminal = Terminal::enter()?;
     let mut panel = Panel::new(manual);
@@ -301,13 +311,33 @@ pub(super) fn converse(
         if let Model::Modular(server, _) = &mut model {
             server.check()?;
         }
+        if let Some(game) = &mut game {
+            let talk = match &mut model {
+                Model::Modular(server, session) => Some((&mut **server, &mut **session)),
+                Model::Liquid(..) => None,
+            };
+            let held = matches!(input, Input::Manual(Some(_)));
+            if game.tick(talk, manual, held, &mut speaker, audio, &mut panel, stopped)? {
+                input = Input::new(game.linked() || manual);
+                // While paused, the microphone stays paused until Enter.
+                if listening.is_some() {
+                    panel.note(if game.linked() {
+                        Note::Sent
+                    } else {
+                        Note::Resumed
+                    });
+                }
+            }
+        }
+        let linked = game.as_ref().is_some_and(|game| game.linked());
         if let Some(Event::Key(key)) = next_event(Duration::ZERO)? {
             match key.code {
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     stopped.store(true, Ordering::SeqCst);
                     break;
                 }
-                KeyCode::Esc if listening.take().is_some() => {
+                // A linked game pauses the conversation itself.
+                KeyCode::Esc if !linked && listening.take().is_some() => {
                     trace(
                         "pause.key",
                         format_args!("queued_samples={}", audio.pending_samples()),
@@ -331,6 +361,9 @@ pub(super) fn converse(
                         } else {
                             Key::Down
                         };
+                        if let (Key::Down, Some(game)) = (&key, &mut game) {
+                            game.speech(now);
+                        }
                         push_to_talk(
                             key,
                             now,
@@ -360,6 +393,9 @@ pub(super) fn converse(
                     model.end_at_device_change(ended)?;
                     if ended {
                         model.turn_ended(!speaker.playing(audio), &mut panel)?;
+                        if let Some(game) = &mut game {
+                            game.spoken(Instant::now());
+                        }
                     }
                     continue;
                 }
@@ -376,9 +412,16 @@ pub(super) fn converse(
             model.capture(segment)?;
             if end {
                 model.turn_ended(!speaker.playing(audio), &mut panel)?;
+                if let Some(game) = &mut game {
+                    game.spoken(Instant::now());
+                }
             }
         }
+        // While a game is linked, it reads the runner's events itself.
         for _ in 0..64 {
+            if linked {
+                break;
+            }
             let Some(output) = model.poll()? else { break };
             match output {
                 Output::ContextCleared => panel.note(Note::ContextCleared),

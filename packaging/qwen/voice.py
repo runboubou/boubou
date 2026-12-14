@@ -209,6 +209,36 @@ def keep_heard_wide_text():
     response._split_transcript = by_character
 
 
+# Upstream's voice rules on tool use. They make speech the default and physical actions sparing,
+# so with a game's actions as tools Qwen3.5-4B agreed to an action in words and called nothing,
+# about half the time. The game link's own instructions say when to call a tool.
+TOOL_RULES = (
+    "- Speech is the default. Use tools when they help fulfill the request or fit the moment.\n",
+    "- For information tools, act immediately rather than merely offering. You may give one brief "
+    "acknowledgement before the first call. After tool results, make further calls without speaking. "
+    "Once you have enough results, give one final answer; do not narrate individual calls.\n",
+    "- For expression/background tools, speak first. If asked to show an expression, use a short "
+    "pattern like \"Sure, here's my best <emotion>.\" Otherwise use a fitting empathetic sentence.\n",
+    "- After completed expression/background/physical-action tools, do not add a second spoken "
+    "comment unless the result has user-facing information.\n",
+    "- Use motion, dance, emotion, and similar tools sparingly when they add empathy, celebration, "
+    "playfulness, or a requested physical action.\n",
+    "- If unsure whether a tool is needed, just speak.\n",
+)
+
+
+def leave_tool_use_to_the_client():
+    """Drop upstream's tool-use rules and keep its speaking rules. A change upstream stops the start."""
+    from speech_to_speech.LLM import voice_prompt
+
+    rules = voice_prompt.VOICE_SYSTEM_PROMPT_TAIL
+    for rule in TOOL_RULES:
+        if rule not in rules:
+            raise RuntimeError(f"The runner's voice rules changed and no longer hold: {rule.strip()}")
+        rules = rules.replace(rule, "")
+    voice_prompt.VOICE_SYSTEM_PROMPT_TAIL = rules
+
+
 def end_input_on_request():
     """End the input when Boubou sends `boubou.input_audio_boundary`: at a microphone change, and when
     push to talk is released. The speech heard so far becomes one turn at once, never stitched to
@@ -510,6 +540,7 @@ def run(command, model, cache, manifest, *extra):
         from speech_to_speech.s2s_pipeline import run_pipeline_command
         preserve_qwen_user_turns()
         keep_heard_wide_text()
+        leave_tool_use_to_the_client()
         end_input_on_request()
         read_aloud()
         # Upstream sets this to its package directory during import.

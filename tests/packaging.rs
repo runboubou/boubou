@@ -1132,7 +1132,7 @@ fn qwen_runner_preserves_user_turns_and_reaches_loopback_with_a_proxy() {
     let output = Command::new("python3")
         .args(["-I", "-B", "-c"])
         .arg(
-            r#"import json, os, runpy, sys, types, urllib.request
+            r###"import json, os, runpy, sys, types, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1184,6 +1184,10 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             assert replies._split_transcript([["Hello big world", 3, 3]], 2) == (
                 "Hello big", [("world", 0, 0)]
             )
+            # A game's tools are called as its instructions say, not sparingly; speaking rules stay.
+            assert voice_prompt.VOICE_SYSTEM_PROMPT_TAIL == (
+                "## Voice Rules\n- Keep replies brief.\n- Never mention tools.\n"
+            ), voice_prompt.VOICE_SYSTEM_PROMPT_TAIL
 
         package = types.ModuleType("speech_to_speech")
         package.__path__ = []
@@ -1205,6 +1209,21 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         chat.TransformersUserMessage = UserMessage
         chat._append_user_message = append_user_message
         llm.chat = chat
+        voice_prompt = types.ModuleType("speech_to_speech.LLM.voice_prompt")
+        # The pinned SDK's rules, shortened where Boubou keeps them.
+        voice_prompt.VOICE_SYSTEM_PROMPT_TAIL = """\
+## Voice Rules
+- Keep replies brief.
+- Speech is the default. Use tools when they help fulfill the request or fit the moment.
+- Never mention tools.
+- For information tools, act immediately rather than merely offering. You may give one brief acknowledgement before the first call. After tool results, make further calls without speaking. Once you have enough results, give one final answer; do not narrate individual calls.
+- For expression/background tools, speak first. If asked to show an expression, use a short pattern like "Sure, here's my best <emotion>." Otherwise use a fitting empathetic sentence.
+- After completed expression/background/physical-action tools, do not add a second spoken comment unless the result has user-facing information.
+- Use motion, dance, emotion, and similar tools sparingly when they add empathy, celebration, playfulness, or a requested physical action.
+- If unsure whether a tool is needed, just speak.
+"""
+        llm.voice_prompt = voice_prompt
+        sys.modules["speech_to_speech.LLM.voice_prompt"] = voice_prompt
         sys.modules["speech_to_speech"] = package
         sys.modules["speech_to_speech.s2s_pipeline"] = pipeline
         sys.modules["speech_to_speech.LLM"] = llm
@@ -1244,13 +1263,19 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                 "path": "hub/models--mlx-community--Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit/snapshots/pinned/config.json",
                 "profile": "qwen3-tts:1.7b-customvoice",
             }]))
-            runpy.run_path(sys.argv[1])["run"](
-                "serve", "qwen3-tts:1.7b-customvoice", cache, manifest
-            )
+            voice = runpy.run_path(sys.argv[1])
+            voice["run"]("serve", "qwen3-tts:1.7b-customvoice", cache, manifest)
+        # Rules the runner no longer has stop the start rather than leave the game's tools unused.
+        try:
+            voice["leave_tool_use_to_the_client"]()
+        except RuntimeError as error:
+            assert "voice rules changed" in str(error), error
+        else:
+            raise AssertionError("changed voice rules went unnoticed")
     finally:
         server.shutdown()
         thread.join()
-"#,
+"###,
         )
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
