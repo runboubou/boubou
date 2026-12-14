@@ -192,9 +192,9 @@ impl Names {
             .collect::<Result<Vec<_>, _>>()?;
         ensure!(!chain.is_empty(), "Not a certificate");
         let key = PrivatePkcs8KeyDer::from(self.key.serialize_der());
-        let provider = rustls::crypto::ring::default_provider();
+        let builder = rustls::ServerConfig::builder();
         // Checks that the certificate is for this computer's key.
-        let key = CertifiedKey::from_der(chain, key.into(), &provider)?;
+        let key = CertifiedKey::from_der(chain, key.into(), builder.crypto_provider())?;
         Ok(Certified {
             key: Arc::new(key),
             renew: answer.renew,

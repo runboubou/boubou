@@ -823,15 +823,18 @@ fn identity(
         fs::write(&certificate, made.der())?;
     }
     let key = PrivatePkcs8KeyDer::from(fs::read(key)?);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ServerConfig::builder();
     // Checks that the stored key belongs to the stored certificate.
-    let own = CertifiedKey::from_der(vec![fs::read(certificate)?.into()], key.into(), &provider)?;
+    let own = CertifiedKey::from_der(
+        vec![fs::read(certificate)?.into()],
+        key.into(),
+        builder.crypto_provider(),
+    )?;
     let certificates = Certificates {
         own: Arc::new(own),
         names,
     };
-    let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
+    let config = builder
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(certificates));
     Ok(Arc::new(config))
@@ -1518,17 +1521,8 @@ mod tests {
         // A client that trusts only this certificate checks its address, dates and purpose.
         let stored = cache.join("serve/127.0.0.1/certificate.der");
         let certificate = fs::read(&stored).unwrap();
-        let mut trusted = rustls::RootCertStore::empty();
-        trusted.add(certificate.clone().into()).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(trusted)
-            .with_no_client_auth();
-        let session =
-            rustls::ClientConnection::new(Arc::new(config), IpAddr::from(network).into()).unwrap();
-        let stream = StreamOwned::new(session, TcpStream::connect(address(&link)).unwrap());
+        let port = address(&link).parse::<SocketAddr>().unwrap().port();
+        let stream = client(&certificate, IpAddr::from(network).into(), port);
         let mut page = talk(&link, key(&link), stream).unwrap();
         let (mut remote, captured) = door
             .next_guest(&AtomicBool::new(false), || Ok(()))
@@ -1579,6 +1573,9 @@ mod tests {
         assert!(keys.iter().all(|key| *key == keys[0]), "{keys:?}");
         // Loading checks that the stored key belongs to the stored certificate.
         identity(&cache, address, None).unwrap();
+        let other = rcgen::KeyPair::generate().unwrap();
+        fs::write(cache.join("serve/127.0.0.1/key.der"), other.serialize_der()).unwrap();
+        assert!(identity(&cache, address, None).is_err());
         fs::remove_dir_all(cache).unwrap();
     }
 
@@ -1637,10 +1634,7 @@ mod tests {
     fn client(root: &[u8], name: rustls::pki_types::ServerName<'static>, port: u16) -> impl Stream {
         let mut trusted = rustls::RootCertStore::empty();
         trusted.add(root.to_vec().into()).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
+        let config = rustls::ClientConfig::builder()
             .with_root_certificates(trusted)
             .with_no_client_auth();
         let session = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
