@@ -843,3 +843,13 @@ fn a_restart_counts_the_lines_already_read_as_handled() {
         (&json!("q5n1c8vy"), &json!(2))
     );
 }
+
+#[test]
+fn the_shipped_mailbox_folders_are_under_home_and_given_ones_follow() {
+    let given = std::env::temp_dir().join("mailbox");
+    let folders = folders(vec![given.clone()]);
+    let (shipped, rest) = folders.split_at(folders.len() - 1);
+    assert_eq!(rest, [given]);
+    let home = dirs::home_dir().unwrap();
+    assert!(!shipped.is_empty() && shipped.iter().all(|f| f.starts_with(&home)));
+}

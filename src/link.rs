@@ -1127,6 +1127,17 @@ fn token() -> Result<String> {
     Ok(crate::assets::hex(&bytes))
 }
 
+/// The mailbox folders shipped in `mailboxes.json`, under the home folder, then `given`.
+pub(crate) fn folders(given: Vec<PathBuf>) -> Vec<PathBuf> {
+    let shipped: Vec<String> =
+        serde_json::from_str(include_str!("link/mailboxes.json")).expect("valid mailbox list");
+    let home = dirs::home_dir();
+    let shipped = shipped
+        .iter()
+        .filter_map(|folder| Some(home.as_ref()?.join(folder.trim_start_matches("~/"))));
+    shipped.chain(given).collect()
+}
+
 /// Links the game whose mailbox is in one of `folders` with the runner's conversation, or, with
 /// no runner, answers its `hello` with `ready`'s refusal. Runs until Ctrl+C.
 pub(crate) fn run(

@@ -93,8 +93,12 @@ enum Action {
         /// fr, ru, pt, es and it.
         #[arg(long)]
         language: Option<String>,
-        /// Link a game through the mailbox files in this folder: she answers what the player
-        /// types there and does what she agrees to. Repeat for several folders.
+        /// Link a game through the mailbox folders Boubou knows: she answers what the player
+        /// types there and does what she agrees to.
+        #[arg(long, conflicts_with_all = ["manual", "input"])]
+        game: bool,
+        /// Also link a game through the mailbox files in this folder; implies --game. Repeat for
+        /// several folders.
         #[arg(long, value_name = "FOLDER", conflicts_with_all = ["manual", "input"])]
         mailbox: Vec<PathBuf>,
         /// Speech-to-speech options that replace a modular model's own, such as
@@ -324,6 +328,7 @@ fn run() -> Result<()> {
                         output: None,
                         voice: selected.voice,
                         language: selected.language,
+                        game: false,
                         mailbox: Vec::new(),
                         pipeline: Vec::new(),
                     }
@@ -485,9 +490,15 @@ fn run() -> Result<()> {
             output,
             voice,
             language,
+            game,
             mailbox,
             pipeline,
         } => {
+            let mailbox = if game || !mailbox.is_empty() {
+                link::folders(mailbox)
+            } else {
+                mailbox
+            };
             if let (profiles::Model::Liquid(_), false) = (model, mailbox.is_empty()) {
                 let stopped = Arc::new(AtomicBool::new(false));
                 let flag = stopped.clone();
