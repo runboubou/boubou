@@ -2,6 +2,7 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    labels: ["maintenance"]
     schedule:
       interval: monthly
     groups:
@@ -9,6 +10,7 @@ updates:
         patterns: ['*']
   - package-ecosystem: cargo
     directory: /
+    labels: ["maintenance"]
     schedule:
       interval: monthly
     groups:
