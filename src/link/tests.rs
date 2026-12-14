@@ -181,11 +181,15 @@ impl Runner {
 
     /// The held speech ended: the server transcribes it and answers by itself.
     fn hear(&mut self, item: &str, heard: &str) {
+        self.hear_only(item, heard);
+        self.create(&json!({"response": {}}));
+    }
+
+    fn hear_only(&mut self, item: &str, heard: &str) {
         self.events.push_back(json!({
             "type": "conversation.item.input_audio_transcription.completed",
             "item_id": item, "transcript": heard,
         }));
-        self.create(&json!({"response": {}}));
     }
 
     /// Hands the link what the server sent, and takes its answers.
@@ -1013,4 +1017,62 @@ fn a_file_left_by_a_game_that_quit_opens_no_epoch() {
     game.file += &format!("{hello}\n");
     game.step(0);
     assert_eq!(game.link.session(), Some("p8d2w6mf"));
+}
+
+#[test]
+fn a_tap_after_speech_cancels_the_answer_still_coming() {
+    let reply = |text| Reply {
+        tools: ALL,
+        text,
+        calls: &[],
+    };
+    let mut game = Game::new(talk(), vec![reply("Following you.")]);
+    game.status(0, false);
+    game.link.speech(game.now);
+    let item = game.runner.speech_started();
+    game.runner.deliver(&mut game.link, game.now);
+    game.link.spoken(game.now);
+    game.runner.hear_only(&item, "Follow me.");
+    game.step(500);
+    // A tap before the runner's answer to b1 starts.
+    game.link.speech(game.now);
+    let cancels = game
+        .link
+        .out
+        .runner
+        .iter()
+        .filter(|e| e["type"] == "response.cancel")
+        .count();
+    assert_eq!(cancels, 1);
+    game.runner.take(&mut game.link);
+    game.link.spoken(game.now);
+    game.runner.create(&json!({"response": {}}));
+    game.step(500);
+    game.step(0);
+    assert!(
+        game.mail().iter().all(|m| m["t"] != "say"),
+        "{:?}",
+        game.mail()
+    );
+}
+
+#[test]
+fn speech_with_no_words_leaves_the_next_turn_its_reply() {
+    let reply = |text| Reply {
+        tools: ALL,
+        text,
+        calls: &[],
+    };
+    let mut game = Game::new(talk(), vec![reply("Hi there.")]);
+    game.status(0, false);
+    game.link.speech(game.now);
+    let item = game.runner.speech_started();
+    game.runner.deliver(&mut game.link, game.now);
+    game.link.spoken(game.now);
+    // A cough: the runner transcribes nothing and answers nothing.
+    game.runner.hear_only(&item, "");
+    game.step(0);
+    game.turn("g1", 1, "Hello.");
+    game.step(0);
+    assert_eq!(game.says(), ["Hi there."]);
 }

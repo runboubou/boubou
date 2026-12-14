@@ -748,6 +748,10 @@ impl Epoch {
     fn speech(&mut self, out: &mut Out, now: Instant) {
         out.silence = true;
         self.cancel(out, now);
+        // The runner may still be preparing its answer to the last speech, which this one replaces.
+        if self.speaking.as_ref().is_some_and(|s| s.released.is_some()) {
+            out.runner.push(json!({"type": "response.cancel"}));
+        }
         self.speeches += 1;
         let turn = format!("b{}", self.speeches);
         let (state, offered) = self
@@ -1018,9 +1022,18 @@ impl Epoch {
             }
             return None;
         }
-        if kind == "conversation.item.input_audio_transcription.completed" {
+        if let Some(end) = kind.strip_prefix("conversation.item.input_audio_transcription.")
+            && (end == "completed" || end == "failed")
+        {
             let turn = item.and_then(|item| self.items.remove(item))?;
             let heard = event["transcript"].as_str().unwrap_or_default().trim();
+            // The runner answers no speech it could not put into words.
+            if heard.is_empty() {
+                if self.speaking.take_if(|s| s.turn == turn).is_some() {
+                    out.note(format!("Heard nothing in {turn}"));
+                }
+                return None;
+            }
             if let Some(record) = out.turn(&turn) {
                 record.input = heard.into();
             }
@@ -1038,7 +1051,8 @@ impl Epoch {
                 if response.cancelled {
                     out.runner.push(json!({"type": "response.cancel"}));
                 }
-            } else if let Some(speech) = self.speaking.take_if(|s| s.released.is_some()) {
+            } else if let Some(speech) = self.speaking.take_if(|s| s.released.is_some() && s.heard)
+            {
                 if speech.cancelled {
                     out.runner.push(json!({"type": "response.cancel"}));
                 }
