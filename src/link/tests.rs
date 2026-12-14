@@ -438,11 +438,15 @@ impl Game {
     }
 
     /// Appends a message of the game's and lets BouBou handle it.
-    fn send(&mut self, mut message: Value) {
+    fn send(&mut self, message: Value) {
+        self.append(message);
+        self.step(0);
+    }
+
+    fn append(&mut self, mut message: Value) {
         self.s += 1;
         (message["v"], message["e"], message["s"]) = (json!(1), json!("k3h9x0qa"), json!(self.s));
         self.file += &format!("{message}\n");
-        self.step(0);
     }
 
     fn status(&mut self, r#gen: u64, paused: bool) {
@@ -569,6 +573,46 @@ fn a_runner_error_fails_one_turn_not_the_link() {
     game.turn("g2", 2, "Hello?");
     game.step(100);
     assert_eq!(game.says(), ["Say that again?", "Hi, Sam."]);
+}
+
+#[test]
+fn a_runner_error_for_a_cancelled_reply_says_nothing() {
+    let reply = Reply {
+        tools: ALL,
+        text: "Hello.",
+        calls: &[],
+    };
+    let mut game = Game::new(talk(), vec![reply]);
+    game.status(0, false);
+    game.turn("g1", 1, "Hi");
+    // The player holds the key, which cancels the reply, before the runner refuses it.
+    (game.runner.events, game.runner.active) = Default::default();
+    game.link.speech(game.now);
+    game.runner.take(&mut game.link);
+    let error =
+        json!({"type": "error", "error": {"message": "busy", "event_id": "boubou_response_1"}});
+    game.link.runner_event(&error, game.now);
+    assert_eq!(game.says(), Vec::<String>::new());
+}
+
+#[test]
+fn a_reply_cancelled_before_the_runner_reports_it_is_cancelled_once() {
+    let reply = |text| Reply {
+        tools: ALL,
+        text,
+        calls: &[],
+    };
+    let mut game = Game::new(talk(), vec![reply("Once upon a time."), reply("Coming.")]);
+    game.status(0, false);
+    game.turn("g1", 1, "Tell me a story.");
+    // The next turn comes before the runner's response.created for the first reply: BouBou
+    // cancels that reply and asks for the next before it reads that event.
+    game.append(json!({"t": "turn", "id": "g2", "gen": 2, "input": "Follow me.", "state": {}, "offered": ALL}));
+    game.link.read(&game.file, game.now);
+    game.link.tick(game.now);
+    game.runner.take(&mut game.link);
+    game.step(0);
+    assert_eq!(game.says(), ["Coming."]);
 }
 
 #[test]

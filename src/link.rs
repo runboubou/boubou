@@ -1044,13 +1044,12 @@ impl Epoch {
         if kind == "response.created" {
             let id = id.map(str::to_owned);
             // Responses BouBou asked for come first, in order; then the runner's own answer to a
-            // released speech turn.
+            // released speech turn. The runner creates a response as it takes its
+            // response.create, so a cancel sent after that has already reached it; another
+            // would cancel whatever runs now.
             if let Some(response) = self.responses.iter_mut().find(|r| r.id.is_none()) {
                 response.id = id;
                 response.stirred = now;
-                if response.cancelled {
-                    out.runner.push(json!({"type": "response.cancel"}));
-                }
             } else if let Some(speech) = self.speaking.take_if(|s| s.released.is_some() && s.heard)
             {
                 if speech.cancelled {
@@ -1077,7 +1076,8 @@ impl Epoch {
         if kind == "error" {
             let error = &event["error"];
             out.note(format!("Runner error: {}", error["message"]));
-            // A response.create the runner refused gets no reply: it fails its turn.
+            // A response.create the runner refused gets no reply: it fails its turn, unless the
+            // player has moved on.
             let request = error["event_id"].as_str();
             if let Some(index) = self
                 .responses
@@ -1085,7 +1085,9 @@ impl Epoch {
                 .position(|r| r.id.is_none() && Some(r.request.as_str()) == request)
             {
                 let response = self.responses.remove(index);
-                self.fail(response, out);
+                if !response.cancelled {
+                    self.fail(response, out);
+                }
             }
             return None;
         }
