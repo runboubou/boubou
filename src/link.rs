@@ -1393,10 +1393,6 @@ impl Game {
             if let Some(report) = link.out.report.take() {
                 let bundle = link.bundle(&report, folder);
                 match save_report(&bundle) {
-                    Ok(path) if copy(&bundle) => note(
-                        panel,
-                        &format!("Report copied, and saved to {}", path.display()),
-                    ),
                     Ok(path) => note(panel, &format!("Report saved to {}", path.display())),
                     Err(error) => link.out.note(format!("Could not save the report: {error}")),
                 }
@@ -1443,30 +1439,6 @@ fn replace(folder: &Path, contents: &str) -> std::io::Result<()> {
             Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             result => return result,
         }
-    }
-}
-
-/// Puts `text` on the clipboard, where the system has one BouBou can reach.
-fn copy(text: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        use std::{io::Write, process::Stdio};
-        let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy")
-            .stdin(Stdio::piped())
-            .spawn()
-        else {
-            return false;
-        };
-        let written = child
-            .stdin
-            .take()
-            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-        child.wait().is_ok_and(|status| status.success()) && written
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = text;
-        false
     }
 }
 
