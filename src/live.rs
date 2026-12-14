@@ -319,6 +319,14 @@ pub(super) fn converse(
             let held = matches!(input, Input::Manual(Some(_)));
             if game.tick(talk, manual, held, &mut speaker, audio, &mut panel, stopped)? {
                 input = Input::new(game.linked() || manual);
+                // While paused, the microphone stays paused until Enter.
+                if listening.is_some() {
+                    panel.note(if game.linked() {
+                        Note::Sent
+                    } else {
+                        Note::Resumed
+                    });
+                }
             }
         }
         let linked = game.as_ref().is_some_and(|game| game.linked());
@@ -385,6 +393,9 @@ pub(super) fn converse(
                     model.end_at_device_change(ended)?;
                     if ended {
                         model.turn_ended(!speaker.playing(audio), &mut panel)?;
+                        if let Some(game) = &mut game {
+                            game.spoken(Instant::now());
+                        }
                     }
                     continue;
                 }

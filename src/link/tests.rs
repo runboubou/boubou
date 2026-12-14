@@ -74,6 +74,8 @@ struct Runner {
     /// The out-of-band requests, as sent.
     asides: Vec<Value>,
     sessions: Vec<Value>,
+    /// Input audio items, one per held speech.
+    items: u32,
 }
 
 impl Runner {
@@ -168,10 +170,20 @@ impl Runner {
         self.active = Some(id);
     }
 
-    /// The held speech ended: the server hears it and answers by itself.
-    fn hear(&mut self, heard: &str) {
+    /// Speech began in the held audio, which becomes this input item.
+    fn speech_started(&mut self) -> String {
+        self.items += 1;
+        let item = format!("item_{}", self.items);
+        self.events
+            .push_back(json!({"type": "input_audio_buffer.speech_started", "item_id": item}));
+        item
+    }
+
+    /// The held speech ended: the server transcribes it and answers by itself.
+    fn hear(&mut self, item: &str, heard: &str) {
         self.events.push_back(json!({
-            "type": "conversation.item.input_audio_transcription.completed", "transcript": heard,
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": item, "transcript": heard,
         }));
         self.create(&json!({"response": {}}));
     }
@@ -437,12 +449,16 @@ impl Game {
         self.send(json!({"t": "turn", "id": id, "gen": r#gen, "input": input, "state": {"health": 100}, "offered": ALL}));
     }
 
-    /// The player holds the key, says `heard` and lets go.
-    fn speak(&mut self, heard: &str) {
+    /// The player holds the key, says `heard`, if anything, and lets go.
+    fn speak(&mut self, heard: Option<&str>) {
         self.link.speech(self.now);
         self.runner.take(&mut self.link);
+        let item = heard.map(|_| self.runner.speech_started());
+        self.runner.deliver(&mut self.link, self.now);
         self.link.spoken(self.now);
-        self.runner.hear(heard);
+        if let (Some(item), Some(heard)) = (item, heard) {
+            self.runner.hear(&item, heard);
+        }
         self.step(0);
     }
 
@@ -911,7 +927,7 @@ fn a_speech_turn_cancels_the_reply_and_answers_with_what_was_heard() {
     game.turn("g1", 1, "Tell me a story.");
     game.link.heartbeat(false, true);
     assert_eq!(game.mail().last().unwrap()["mode"], "listening");
-    game.speak("Give me a bandage.");
+    game.speak(Some("Give me a bandage."));
     let state = format!("{STATE_MARK} {{\"bag\":\"bandage\"}}");
     assert_eq!(game.runner.inputs.last(), Some(&state));
     let mail = game.mail();
@@ -927,4 +943,74 @@ fn a_speech_turn_cancels_the_reply_and_answers_with_what_was_heard() {
     assert!(says.iter().all(|say| say["turn"] == "b1"), "{says:?}");
     assert!(says.iter().all(|say| say["heard"] == "Give me a bandage."));
     assert_eq!(game.says(), ["Take care with it."]);
+}
+
+#[test]
+fn a_hold_with_nothing_heard_leaves_the_next_turns_their_replies() {
+    let reply = |text| Reply {
+        tools: ALL,
+        text,
+        calls: &[],
+    };
+    let mut game = Game::new(talk(), vec![reply("Coming."), reply("Hi.")]);
+    game.status(0, false);
+    // A tap, then speech, then a typed line: each answer goes to its own turn.
+    game.speak(None);
+    game.speak(Some("Follow me."));
+    game.step(2_100);
+    game.status(0, false);
+    game.turn("g1", 1, "Hello.");
+    game.step(0);
+    let mail = game.mail();
+    let says: Vec<_> = mail.iter().filter(|m| m["t"] == "say").collect();
+    let last = |turn: &str| says.iter().rev().find(|say| say["turn"] == turn).cloned();
+    assert!(last("b1").is_none(), "{says:?}");
+    let b2 = last("b2").expect("b2 answered");
+    assert_eq!(
+        (&b2["text"], &b2["heard"]),
+        (&json!("Coming."), &json!("Follow me."))
+    );
+    assert_eq!(last("g1").expect("g1 answered")["text"], "Hi.");
+}
+
+#[test]
+fn a_spoken_answer_the_player_moved_on_from_is_cancelled() {
+    let reply = |text| Reply {
+        tools: ALL,
+        text,
+        calls: &[],
+    };
+    let mut game = Game::new(talk(), vec![reply("Following."), reply("Stopping.")]);
+    game.status(0, false);
+    game.link.speech(game.now);
+    let item = game.runner.speech_started();
+    game.runner.deliver(&mut game.link, game.now);
+    game.link.spoken(game.now);
+    // The player types before the runner answers what it heard.
+    game.turn("g1", 1, "Stop.");
+    game.runner.hear(&item, "Follow me.");
+    game.step(0);
+    game.step(0);
+    let mail = game.mail();
+    assert!(
+        mail.iter().all(|m| m["t"] != "say" || m["turn"] == "g1"),
+        "{mail:?}"
+    );
+    assert_eq!(game.says(), ["Stopping."]);
+}
+
+#[test]
+fn a_file_left_by_a_game_that_quit_opens_no_epoch() {
+    let mut game = Game::new(talk(), vec![]);
+    game.link = Link::new("q5n1c8vy".into(), talk());
+    game.link.start_closed(&game.file);
+    game.step(0);
+    assert!(game.link.session().is_none());
+    assert_eq!(game.link.file(game.now), "[]\n");
+    // The game starts again with a new epoch.
+    let mut hello = vectors("valid.json")[0].clone();
+    hello["e"] = json!("p8d2w6mf");
+    game.file += &format!("{hello}\n");
+    game.step(0);
+    assert_eq!(game.link.session(), Some("p8d2w6mf"));
 }

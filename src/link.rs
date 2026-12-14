@@ -12,7 +12,7 @@ use crate::{
     audio::Device,
     live::Speaker,
     modular::{Server, Session},
-    talk::{Note, Panel},
+    talk::Panel,
 };
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -37,6 +37,8 @@ const STALE: Duration = Duration::from_secs(2);
 const FULL: usize = 8_192;
 /// A reply that has not finished by then fails its turn.
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
+/// How long after the release the runner may take to report speech it heard in a held turn.
+const NO_SPEECH: Duration = Duration::from_secs(2);
 /// Memory is consolidated once the player has been quiet this long.
 const QUIET: Duration = Duration::from_secs(20);
 const TURNS_KEPT: usize = 20;
@@ -163,11 +165,26 @@ struct Epoch {
     tools: Vec<String>,
     /// The next fallback lines to use: no answer, refused.
     lines: [usize; 2],
-    /// Speech turns so far, and what was heard in each.
+    /// Speech turns so far, the one from key-down until the runner answers it, the runner's
+    /// input item of each, and what was heard in each.
     speeches: u64,
+    speaking: Option<Speech>,
+    items: HashMap<String, String>,
     understood: HashMap<String, String>,
     quiet_since: Instant,
     remembered: bool,
+}
+
+/// A speech turn the runner has not answered yet. It answers by itself once the held speech
+/// ends, if it heard any.
+struct Speech {
+    turn: String,
+    r#gen: u64,
+    tools: Vec<String>,
+    heard: bool,
+    released: Option<Instant>,
+    /// A higher generation came: its answer is cancelled when it starts.
+    cancelled: bool,
 }
 
 struct GameStatus {
@@ -233,18 +250,10 @@ impl Link {
     /// Handles the complete lines of `to_boubou.txt` not handled yet, in file order, and
     /// returns the `s` of each message it acted on.
     pub fn read(&mut self, contents: &str, now: Instant) -> Vec<u64> {
-        let lines: Vec<&str> = contents
-            .split_inclusive('\n')
-            .filter_map(|line| line.strip_suffix('\n'))
-            .map(|line| line.strip_suffix('\r').unwrap_or(line))
-            .collect();
+        let lines = lines(contents);
         if !std::mem::replace(&mut self.started, true) {
             // On start, open the epoch of the last hello and count every line as handled.
-            let Some(hello) = lines.iter().rev().find_map(|line| {
-                Message::parse(line)
-                    .ok()
-                    .filter(|message| matches!(message.body, Body::Hello(_)))
-            }) else {
+            let Some(hello) = last_hello(&lines) else {
                 return Vec::new();
             };
             let e = hello.e.clone();
@@ -296,6 +305,15 @@ impl Link {
             self.handle(message, now);
         }
         acted
+    }
+
+    /// Starts on a file no game has written to lately, left by a game that has quit: the epoch
+    /// of its last hello stays closed.
+    pub fn start_closed(&mut self, contents: &str) {
+        self.started = true;
+        if let Some(hello) = last_hello(&lines(contents)) {
+            self.opened = hello.e;
+        }
     }
 
     fn open(&mut self, message: Message, now: Instant) {
@@ -389,6 +407,8 @@ impl Link {
             tools: Vec::new(),
             lines: [0; 2],
             speeches: 0,
+            speaking: None,
+            items: HashMap::new(),
             understood: HashMap::new(),
             quiet_since: now,
             remembered: true,
@@ -475,12 +495,15 @@ impl Link {
         }
     }
 
-    /// The held speech went to the runner: its answer may take as long as any reply.
+    /// The held speech went to the runner, which answers it if it heard speech.
     pub fn spoken(&mut self, now: Instant) {
-        if let Some(epoch) = &mut self.epoch
-            && let Some(response) = epoch.responses.iter_mut().find(|r| r.request.is_empty())
+        if let (Some(epoch), out) = (&mut self.epoch, &mut self.out)
+            && let Some(speech) = &mut epoch.speaking
+            && speech.released.is_none()
         {
-            response.stirred = now;
+            speech.released = Some(now);
+            out.record(&speech.turn, String::new(), now);
+            epoch.understood.insert(speech.turn.clone(), String::new());
         }
     }
 
@@ -493,7 +516,9 @@ impl Link {
             Mode::Listening
         } else if playing {
             Mode::Speaking
-        } else if epoch.responses.iter().any(|r| !r.cancelled && !r.memory) {
+        } else if epoch.responses.iter().any(|r| !r.cancelled && !r.memory)
+            || (epoch.speaking.as_ref()).is_some_and(|s| s.released.is_some() && !s.cancelled)
+        {
             Mode::Thinking
         } else {
             Mode::Idle
@@ -684,6 +709,9 @@ impl Epoch {
             self.r#gen = r#gen;
             out.silence = true;
             self.cancel(out, now);
+            if let Some(speech) = &mut self.speaking {
+                speech.cancelled = true;
+            }
         }
     }
 
@@ -722,8 +750,6 @@ impl Epoch {
         self.cancel(out, now);
         self.speeches += 1;
         let turn = format!("b{}", self.speeches);
-        out.record(&turn, String::new(), now);
-        self.understood.insert(turn.clone(), String::new());
         let (state, offered) = self
             .game
             .as_ref()
@@ -734,16 +760,12 @@ impl Epoch {
         out.item(&format!("{STATE_MARK} {state}"));
         let tools = self.offered(&offered);
         self.offer(&tools, out);
-        self.responses.push(Response {
-            request: String::new(),
-            id: None,
+        self.speaking = Some(Speech {
             turn,
             r#gen: self.r#gen,
             tools,
-            text: String::new(),
-            calls: Vec::new(),
-            memory: false,
-            stirred: now,
+            heard: false,
+            released: None,
             cancelled: false,
         });
     }
@@ -861,7 +883,11 @@ impl Epoch {
     /// result, so the conversation holds each action's result before the next reply. A reply
     /// whose generation has passed is dropped.
     fn start_next(&mut self, out: &mut Out, now: Instant) {
-        if self.responses.iter().any(|r| !r.cancelled) || !self.calls.is_empty() {
+        // The runner answers a speech turn by itself, so nothing else may start meanwhile.
+        if self.speaking.is_some()
+            || self.responses.iter().any(|r| !r.cancelled)
+            || !self.calls.is_empty()
+        {
             return;
         }
         while let Some(next) = self.next.pop_front() {
@@ -889,8 +915,30 @@ impl Epoch {
         }
     }
 
-    /// A reply that does not come, or stops coming, fails its turn.
+    /// A reply that does not come, or stops coming, fails its turn. A held turn in which the
+    /// runner heard nothing gets no answer.
     fn expire(&mut self, out: &mut Out, now: Instant) {
+        if let Some(Speech {
+            heard,
+            released: Some(released),
+            ..
+        }) = self.speaking
+            && now.duration_since(released) > if heard { REPLY_LIMIT } else { NO_SPEECH }
+        {
+            let Speech {
+                turn,
+                r#gen,
+                cancelled,
+                ..
+            } = self.speaking.take().expect("speaking");
+            if heard && !cancelled {
+                out.note(format!("The reply to {turn} timed out"));
+                let text = self.fallback(0);
+                self.say(turn, r#gen, text, true);
+            } else if !heard {
+                out.note(format!("Heard nothing in {turn}"));
+            }
+        }
         let Some(index) = self
             .responses
             .iter()
@@ -919,6 +967,7 @@ impl Epoch {
     /// While the player is quiet, asks the model out of band for the memory to keep.
     fn consolidate(&mut self, out: &mut Out, now: Instant) {
         if self.remembered
+            || self.speaking.is_some()
             || !self.responses.is_empty()
             || !self.next.is_empty()
             || now.duration_since(self.quiet_since) < QUIET
@@ -961,21 +1010,54 @@ impl Epoch {
             .as_str()
             .or_else(|| event["response"]["id"].as_str());
         let kind = event["type"].as_str().unwrap_or_default();
-        if kind == "response.created" {
-            if let Some(response) = self.responses.iter_mut().find(|r| r.id.is_none()) {
-                response.id = id.map(str::to_owned);
-                response.stirred = now;
+        let item = event["item_id"].as_str();
+        if kind == "input_audio_buffer.speech_started" {
+            if let (Some(speech), Some(item)) = (&mut self.speaking, item) {
+                speech.heard = true;
+                self.items.insert(item.into(), speech.turn.clone());
             }
             return None;
         }
         if kind == "conversation.item.input_audio_transcription.completed" {
+            let turn = item.and_then(|item| self.items.remove(item))?;
             let heard = event["transcript"].as_str().unwrap_or_default().trim();
-            let turn = format!("b{}", self.speeches);
             if let Some(record) = out.turn(&turn) {
                 record.input = heard.into();
             }
             out.shown.push(Shown::Input(heard.into()));
             self.understood.insert(turn, heard.into());
+            return None;
+        }
+        if kind == "response.created" {
+            let id = id.map(str::to_owned);
+            // Responses BouBou asked for come first, in order; then the runner's own answer to a
+            // released speech turn.
+            if let Some(response) = self.responses.iter_mut().find(|r| r.id.is_none()) {
+                response.id = id;
+                response.stirred = now;
+                if response.cancelled {
+                    out.runner.push(json!({"type": "response.cancel"}));
+                }
+            } else if let Some(speech) = self.speaking.take_if(|s| s.released.is_some()) {
+                if speech.cancelled {
+                    out.runner.push(json!({"type": "response.cancel"}));
+                }
+                self.responses.push(Response {
+                    request: String::new(),
+                    id,
+                    turn: speech.turn,
+                    r#gen: speech.r#gen,
+                    tools: speech.tools,
+                    text: String::new(),
+                    calls: Vec::new(),
+                    memory: false,
+                    stirred: now,
+                    cancelled: speech.cancelled,
+                });
+            } else {
+                // An answer to speech the player has moved on from, such as while a key is held.
+                out.runner.push(json!({"type": "response.cancel"}));
+            }
             return None;
         }
         if kind == "error" {
@@ -1172,6 +1254,23 @@ fn instructions(hello: &Hello) -> String {
 }
 
 /// The `e` and `s` of a line, read leniently, so a message that breaks a rule still counts.
+/// The complete lines of `to_boubou.txt`.
+fn lines(contents: &str) -> Vec<&str> {
+    contents
+        .split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n'))
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect()
+}
+
+fn last_hello(lines: &[&str]) -> Option<Message> {
+    lines.iter().rev().find_map(|line| {
+        Message::parse(line)
+            .ok()
+            .filter(|message| matches!(message.body, Body::Hello(_)))
+    })
+}
+
 fn envelope(line: &str) -> Option<(String, u64)> {
     let value: Value = serde_json::from_str(line).ok()?;
     Some((value["e"].as_str()?.to_owned(), value["s"].as_u64()?))
@@ -1343,7 +1442,13 @@ impl Game {
                     && let Ok(contents) = fs::read(&path)
                 {
                     *seen = Some(stamp);
-                    link.read(&String::from_utf8_lossy(&contents), now);
+                    let contents = String::from_utf8_lossy(&contents);
+                    // A running game writes every second, even while paused.
+                    if !link.started && stamp.1.elapsed().is_ok_and(|age| age > SILENT) {
+                        link.start_closed(&contents);
+                    } else {
+                        link.read(&contents, now);
+                    }
                 }
             }
         }
@@ -1361,14 +1466,10 @@ impl Game {
                 self.linked = wanted;
                 speaker.clear(audio, panel)?;
                 if self.linked.is_some() {
-                    // The microphone records while Enter is held down, as with --manual.
-                    panel.note(Note::Sent);
                     note(
                         panel,
                         "Press Enter to talk to the game, and Enter again to send.",
                     );
-                } else {
-                    panel.note(Note::Resumed);
                 }
             }
             if self.linked.is_some() {
@@ -1385,7 +1486,8 @@ impl Game {
         if self.linked.is_none() {
             link.out.runner.clear();
         }
-        if std::mem::take(&mut link.out.silence) {
+        // Only a linked game's replies play; a refused one leaves the conversation alone.
+        if std::mem::take(&mut link.out.silence) && self.linked.is_some() {
             speaker.clear(audio, panel)?;
         }
         show(panel, &mut link.out.shown);
