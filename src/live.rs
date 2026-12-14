@@ -1,5 +1,6 @@
 //! The live conversation shared by microphones and browsers. Liquid submits local turns;
-//! the modular runner endpoints a continuous stream of gated microphone audio itself.
+//! the modular runner endpoints a continuous stream of gated microphone audio itself, except
+//! with push to talk, where key-up ends the turn.
 
 use crate::{
     Conversation, Output, Terminal,
@@ -87,12 +88,12 @@ impl<'a> Model<'a> {
     }
 
     /// A local turn ended. Liquid sends it once the speaker is idle. The runner answers a held
-    /// turn as soon as it ends, and its server VAD ends the others itself.
+    /// turn as soon as it ends, if it heard speech, and its server VAD ends the others itself.
     fn turn_ended(&mut self, speaker_idle: bool, panel: &mut Panel) -> Result<()> {
         if let Self::Modular(_, session) = self
             && session.push_to_talk()
         {
-            panel.note(Note::Thinking);
+            panel.note(Note::Sent);
         }
         self.submit(true, speaker_idle, panel)
     }

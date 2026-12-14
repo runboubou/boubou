@@ -1,5 +1,6 @@
 //! Conversations with the modular Python runtime. The upstream pipeline serves the Realtime API
-//! on loopback and owns turn-taking. Boubou owns the microphone, speakers and echo cancellation.
+//! on loopback and owns turn-taking, except that Boubou ends push-to-talk turns. Boubou owns the
+//! microphone, speakers and echo cancellation.
 
 use crate::{
     Output, live,
@@ -336,6 +337,11 @@ impl Session {
     /// Cancels the reply being generated, if any. Playback is cleared by the caller.
     pub(crate) fn interrupt(&mut self) -> Result<bool> {
         let Some(id) = self.response.clone() else {
+            if self.push_to_talk {
+                // A key-down also cancels the reply to a turn the runner has not started
+                // answering. With nothing to cancel, the runner ignores it.
+                self.send_event(json!({"type":"response.cancel"}))?;
+            }
             return Ok(false);
         };
         if self.muted.as_ref() == Some(&id) {
@@ -810,16 +816,20 @@ time.sleep(20)
             };
             let append = |pcm: Vec<u8>| ("input_audio_buffer.append".to_owned(), Some(pcm));
             let boundary = ("boubou.input_audio_boundary".to_owned(), None);
+            let cancel = ("response.cancel".to_owned(), None);
             assert_eq!(next(), append(vec![0; 2 * APPEND_SAMPLES]));
+            assert_eq!(next(), cancel, "Key-down cancels a reply not started yet");
             assert_eq!(next(), append([7, 0].repeat(FRAME)));
             assert_eq!(next(), boundary, "Release ends the turn");
             assert_eq!(next(), boundary, "Pausing ends a held turn too");
+            assert_eq!(next(), cancel, "and cancels its reply");
         });
         let stream = TcpStream::connect(address).unwrap();
         let mut session = Session::connect(stream, address, true, &AtomicBool::new(false)).unwrap();
         for _ in 0..APPEND_SAMPLES / FRAME {
             session.capture(None).unwrap();
         }
+        assert!(!session.interrupt().unwrap(), "No reply was playing");
         session.capture(Some(Segment::Start(Vec::new()))).unwrap();
         session
             .capture(Some(Segment::Continue(vec![7; FRAME])))

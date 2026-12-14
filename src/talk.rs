@@ -27,6 +27,8 @@ pub enum Note {
     Interrupted,
     /// Manual mode: recording until Enter.
     Recording,
+    /// Manual mode: the recording went to a runner, which answers only speech it heard.
+    Sent,
     NoAudioYet,
     InputQueueFull,
     ContextCleared,
@@ -108,6 +110,7 @@ impl Panel {
                 }
                 Note::Paused => "\r\nPaused · Press Enter to resume · Ctrl+C exits\r\n",
                 Note::Resumed if self.manual => return,
+                Note::Sent => return,
                 Note::Resumed => "\r\nListening…\r\n",
                 Note::Interrupted => "\r\n[Interrupted]\r\n",
                 Note::Recording => "\r\nRecording… Press Enter to send.\r\n",
@@ -142,8 +145,11 @@ impl Panel {
             }
             Note::Recording => {
                 live.mic = Mic::Recording;
+                // A new recording waits for no earlier reply.
+                live.thinking = false;
                 live.end_line();
             }
+            Note::Sent => live.mic = Mic::Idle,
             Note::NoAudioYet => live.commit(&format!(
                 "{DIM}No audio yet. Keep talking, then press ↵ to send."
             )),
