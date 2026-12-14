@@ -421,15 +421,16 @@ fn push_to_talk(
             recording.submit_at.get_or_insert(at);
         }
         (Key::Down, recording @ None) => {
-            if begin_turn(model, speaker, audio, panel)? {
-                model.capture(Some(Segment::Start(Vec::new())))?;
-                *recording = Some(Recording {
-                    since: at,
-                    submit_at: None,
-                    samples: 0,
-                });
-                panel.note(Note::Recording);
+            if !begin_turn(model, speaker, audio, panel)? {
+                return Ok(());
             }
+            model.capture(Some(Segment::Start(Vec::new())))?;
+            *recording = Some(Recording {
+                since: at,
+                submit_at: None,
+                samples: 0,
+            });
+            panel.note(Note::Recording);
         }
         // A press while recording, or a release with nothing held.
         _ => {}

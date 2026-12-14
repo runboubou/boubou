@@ -215,6 +215,8 @@ pub(crate) struct Session {
     muted: Option<String>,
     /// Turns end when the held audio does, not when the runner hears a pause.
     push_to_talk: bool,
+    /// The key is held. A reply created now answers an earlier turn, which key-down cancelled.
+    held: bool,
 }
 
 impl Session {
@@ -258,6 +260,7 @@ impl Session {
             response: None,
             muted: None,
             push_to_talk,
+            held: false,
         };
         session.wait_for("session.created", stopped)?;
         let mut detection = json!({"type":"server_vad","interrupt_response":true});
@@ -288,9 +291,11 @@ impl Session {
                 self.send(&pcm)?;
                 self.end_input()
             }
-            Some(Segment::Start(pcm) | Segment::Continue(pcm) | Segment::End(pcm)) => {
+            Some(Segment::Start(pcm)) => {
+                self.held = self.push_to_talk;
                 self.send(&pcm)
             }
+            Some(Segment::Continue(pcm) | Segment::End(pcm)) => self.send(&pcm),
             None => self.send(&[0; FRAME]),
         }
     }
@@ -328,6 +333,7 @@ impl Session {
     /// Ends the input at a microphone change or a push-to-talk release. The runner makes the
     /// speech it heard one turn at once.
     pub(crate) fn end_input(&mut self) -> Result<()> {
+        self.held = false;
         if !self.outgoing.is_empty() {
             self.append(self.outgoing.len())?;
         }
@@ -337,11 +343,6 @@ impl Session {
     /// Cancels the reply being generated, if any. Playback is cleared by the caller.
     pub(crate) fn interrupt(&mut self) -> Result<bool> {
         let Some(id) = self.response.clone() else {
-            if self.push_to_talk {
-                // A key-down also cancels the reply to a turn the runner has not started
-                // answering. With nothing to cancel, the runner ignores it.
-                self.send_event(json!({"type":"response.cancel"}))?;
-            }
             return Ok(false);
         };
         if self.muted.as_ref() == Some(&id) {
@@ -379,6 +380,9 @@ impl Session {
                 .map(|text| Output::Heard(text.to_owned())),
             "response.created" => {
                 self.response = id.map(str::to_owned);
+                if self.held {
+                    self.interrupt()?;
+                }
                 None
             }
             "response.output_audio_transcript.delta" if !muted => event["delta"]
@@ -807,8 +811,8 @@ time.sleep(20)
             let mut socket = accept(&listener);
             // No pause can end a held turn, which lasts at most 30 s.
             assert_eq!(set_up(&mut socket)["silence_duration_ms"], 30_000);
-            let mut next = || {
-                let event = receive(&mut socket);
+            let next = |socket: &mut WebSocket<TcpStream>| {
+                let event = receive(socket);
                 let pcm = event["audio"]
                     .as_str()
                     .map(|audio| STANDARD.decode(audio).unwrap());
@@ -816,21 +820,27 @@ time.sleep(20)
             };
             let append = |pcm: Vec<u8>| ("input_audio_buffer.append".to_owned(), Some(pcm));
             let boundary = ("boubou.input_audio_boundary".to_owned(), None);
-            let cancel = ("response.cancel".to_owned(), None);
-            assert_eq!(next(), append(vec![0; 2 * APPEND_SAMPLES]));
-            assert_eq!(next(), cancel, "Key-down cancels a reply not started yet");
-            assert_eq!(next(), append([7, 0].repeat(FRAME)));
-            assert_eq!(next(), boundary, "Release ends the turn");
-            assert_eq!(next(), boundary, "Pausing ends a held turn too");
-            assert_eq!(next(), cancel, "and cancels its reply");
+            assert_eq!(next(&mut socket), append(vec![0; 2 * APPEND_SAMPLES]));
+            // The reply to an earlier turn, created after key-down.
+            send(
+                &mut socket,
+                json!({"type":"response.created","response":{"id":"r1"}}),
+            );
+            send(&mut socket, audio("r1", &[1]));
+            assert_eq!(next(&mut socket), ("response.cancel".to_owned(), None));
+            assert_eq!(next(&mut socket), append([7, 0].repeat(FRAME)));
+            assert_eq!(next(&mut socket), boundary, "Release ends the turn");
+            assert_eq!(next(&mut socket), boundary, "Pausing ends a held turn too");
         });
         let stream = TcpStream::connect(address).unwrap();
         let mut session = Session::connect(stream, address, true, &AtomicBool::new(false)).unwrap();
         for _ in 0..APPEND_SAMPLES / FRAME {
             session.capture(None).unwrap();
         }
-        assert!(!session.interrupt().unwrap(), "No reply was playing");
         session.capture(Some(Segment::Start(Vec::new()))).unwrap();
+        for _ in 0..20 {
+            assert!(session.poll().unwrap().is_none(), "Never heard");
+        }
         session
             .capture(Some(Segment::Continue(vec![7; FRAME])))
             .unwrap();
