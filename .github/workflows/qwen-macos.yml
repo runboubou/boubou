@@ -274,6 +274,7 @@ jobs:
           sha=$(jq -r .sha256 "$(find "$RUNNER_TEMP/candidate" -name runtime.json)")
           python="$root/runtimes/$sha/installed/bin/python3"
           "$python" -I -B packaging/qwen/test_input_routes.py "$(dirname "$manifest")/mac.py"
+          "$python" -I -B packaging/qwen/test_speech.py "$(dirname "$manifest")/mac.py"
           sw_vers -productVersion
           sysctl hw.model hw.memsize
           status=0
