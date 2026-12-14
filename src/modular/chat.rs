@@ -1,9 +1,10 @@
 //! Conversations with the modular Python runtime. The upstream pipeline serves the Realtime API
-//! on loopback and owns turn-taking. Boubou owns the microphone, speakers and echo cancellation.
+//! on loopback and owns turn-taking, except that Boubou ends push-to-talk turns. Boubou owns the
+//! microphone, speakers and echo cancellation.
 
 use crate::{
     Output, live,
-    voice::{FRAME, Segment},
+    voice::{FRAME, MAX_TURN_SAMPLES, Segment},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -62,10 +63,11 @@ exec "$@" </dev/null
     pub(super) fn start(
         command: Command,
         patience: Duration,
+        push_to_talk: bool,
         stopped: &AtomicBool,
     ) -> Result<(Self, Session)> {
         let (server, stream) = Self::launch(command, patience, stopped)?;
-        let session = Session::connect(stream, server.address, stopped)?;
+        let session = Session::connect(stream, server.address, push_to_talk, stopped)?;
         Ok((server, session))
     }
 
@@ -149,7 +151,7 @@ exec "$@" </dev/null
             self.check()?;
             let session = TcpStream::connect_timeout(&self.address, Duration::from_secs(1))
                 .map_err(anyhow::Error::from)
-                .and_then(|stream| Session::connect(stream, self.address, stopped));
+                .and_then(|stream| Session::connect(stream, self.address, false, stopped));
             match session {
                 Err(error) if !error.is::<crate::Cancelled>() && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(200));
@@ -211,10 +213,19 @@ pub(crate) struct Session {
     response: Option<String>,
     /// A reply the user talked over. Its late audio and text are discarded.
     muted: Option<String>,
+    /// Turns end when the held audio does, not when the runner hears a pause.
+    push_to_talk: bool,
+    /// The key is held. A reply created now answers an earlier turn, which key-down cancelled.
+    held: bool,
 }
 
 impl Session {
-    fn connect(stream: TcpStream, address: SocketAddr, stopped: &AtomicBool) -> Result<Self> {
+    fn connect(
+        stream: TcpStream,
+        address: SocketAddr,
+        push_to_talk: bool,
+        stopped: &AtomicBool,
+    ) -> Result<Self> {
         stream.set_nonblocking(true)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut handshake = tungstenite::client(format!("ws://{address}/v1/realtime"), stream);
@@ -248,11 +259,19 @@ impl Session {
             outgoing: Vec::new(),
             response: None,
             muted: None,
+            push_to_talk,
+            held: false,
         };
         session.wait_for("session.created", stopped)?;
+        let mut detection = json!({"type":"server_vad","interrupt_response":true});
+        if push_to_talk {
+            // The runner still finds the speech in held audio, but no pause can end a turn: held
+            // turns end by MAX_TURN_SAMPLES, at 16 a millisecond.
+            detection["silence_duration_ms"] = (MAX_TURN_SAMPLES / 16).into();
+        }
         session.send_event(
             json!({"type":"session.update","session":{"type":"realtime","audio":{
-                "input":{"turn_detection":{"type":"server_vad","interrupt_response":true}},
+                "input":{"turn_detection":detection},
                 "output":{"format":{"type":"audio/pcm","rate":24000}}
             }}}),
         )?;
@@ -264,17 +283,34 @@ impl Session {
         Ok(session)
     }
 
-    /// Keep server VAD clocked with silence when the local speech gate is shut.
+    /// Keep server VAD clocked with silence when the local speech gate is shut or no key is held.
+    /// With push to talk, the end of the held audio ends the turn.
     pub(crate) fn capture(&mut self, segment: Option<Segment>) -> Result<()> {
-        self.send(match &segment {
-            Some(Segment::Start(pcm) | Segment::Continue(pcm) | Segment::End(pcm)) => pcm,
-            None => &[0; FRAME],
-        })
+        match segment {
+            Some(Segment::End(pcm)) if self.push_to_talk => {
+                self.send(&pcm)?;
+                self.end_input()
+            }
+            Some(Segment::Start(pcm)) => {
+                self.held = self.push_to_talk;
+                self.send(&pcm)
+            }
+            Some(Segment::Continue(pcm) | Segment::End(pcm)) => self.send(&pcm),
+            None => self.send(&[0; FRAME]),
+        }
     }
 
     pub(crate) fn pause(&mut self) -> Result<()> {
         self.outgoing.clear();
+        if self.push_to_talk {
+            // Speech held before the pause must not join the next turn.
+            self.end_input()?;
+        }
         self.interrupt().map(drop)
+    }
+
+    pub(crate) fn push_to_talk(&self) -> bool {
+        self.push_to_talk
     }
 
     fn send(&mut self, pcm: &[i16]) -> Result<()> {
@@ -294,7 +330,10 @@ impl Session {
         self.send_event(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(bytes)}))
     }
 
-    pub(crate) fn end_input_route(&mut self) -> Result<()> {
+    /// Ends the input at a microphone change or a push-to-talk release. The runner makes the
+    /// speech it heard one turn at once.
+    pub(crate) fn end_input(&mut self) -> Result<()> {
+        self.held = false;
         if !self.outgoing.is_empty() {
             self.append(self.outgoing.len())?;
         }
@@ -341,6 +380,9 @@ impl Session {
                 .map(|text| Output::Heard(text.to_owned())),
             "response.created" => {
                 self.response = id.map(str::to_owned);
+                if self.held {
+                    self.interrupt()?;
+                }
                 None
             }
             "response.output_audio_transcript.delta" if !muted => event["delta"]
@@ -659,8 +701,8 @@ time.sleep(20)
         tungstenite::accept(stream).unwrap()
     }
 
-    /// Completes session setup as the runner does.
-    fn set_up(socket: &mut WebSocket<TcpStream>) {
+    /// Completes session setup as the runner does, and returns the turn detection asked for.
+    fn set_up(socket: &mut WebSocket<TcpStream>) -> Value {
         send(socket, json!({"type":"session.created","session":{}}));
         let update = receive(socket);
         let audio = &update["session"]["audio"];
@@ -670,6 +712,7 @@ time.sleep(20)
             socket,
             json!({"type":"session.updated","session":{"audio":{"output":audio["output"]}}}),
         );
+        audio["input"]["turn_detection"].clone()
     }
 
     /// Accepts one client, completes session setup, then runs `script`.
@@ -680,11 +723,12 @@ time.sleep(20)
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let mut socket = accept(&listener);
-            set_up(&mut socket);
+            // Open-mic turns end at the runner's own pauses.
+            assert!(set_up(&mut socket).get("silence_duration_ms").is_none());
             script(&mut socket);
         });
         let stream = TcpStream::connect(address).unwrap();
-        let session = Session::connect(stream, address, &AtomicBool::new(false)).unwrap();
+        let session = Session::connect(stream, address, false, &AtomicBool::new(false)).unwrap();
         (session, server)
     }
 
@@ -753,10 +797,56 @@ time.sleep(20)
             assert_eq!(pcm(socket), [3, 0].repeat(APPEND_SAMPLES));
         });
         session.capture(Some(Segment::End(vec![1, 2]))).unwrap();
-        session.end_input_route().unwrap();
-        session.end_input_route().unwrap();
+        session.end_input().unwrap();
+        session.end_input().unwrap();
         session.send(&[3; APPEND_SAMPLES]).unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn push_to_talk_sends_silence_until_the_key_is_held_and_ends_the_turn_on_release() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let runner = thread::spawn(move || {
+            let mut socket = accept(&listener);
+            // No pause can end a held turn, which lasts at most 30 s.
+            assert_eq!(set_up(&mut socket)["silence_duration_ms"], 30_000);
+            let next = |socket: &mut WebSocket<TcpStream>| {
+                let event = receive(socket);
+                let pcm = event["audio"]
+                    .as_str()
+                    .map(|audio| STANDARD.decode(audio).unwrap());
+                (event["type"].as_str().unwrap().to_owned(), pcm)
+            };
+            let append = |pcm: Vec<u8>| ("input_audio_buffer.append".to_owned(), Some(pcm));
+            let boundary = ("boubou.input_audio_boundary".to_owned(), None);
+            assert_eq!(next(&mut socket), append(vec![0; 2 * APPEND_SAMPLES]));
+            // The reply to an earlier turn, created after key-down.
+            send(
+                &mut socket,
+                json!({"type":"response.created","response":{"id":"r1"}}),
+            );
+            send(&mut socket, audio("r1", &[1]));
+            assert_eq!(next(&mut socket), ("response.cancel".to_owned(), None));
+            assert_eq!(next(&mut socket), append([7, 0].repeat(FRAME)));
+            assert_eq!(next(&mut socket), boundary, "Release ends the turn");
+            assert_eq!(next(&mut socket), boundary, "Pausing ends a held turn too");
+        });
+        let stream = TcpStream::connect(address).unwrap();
+        let mut session = Session::connect(stream, address, true, &AtomicBool::new(false)).unwrap();
+        for _ in 0..APPEND_SAMPLES / FRAME {
+            session.capture(None).unwrap();
+        }
+        session.capture(Some(Segment::Start(Vec::new()))).unwrap();
+        for _ in 0..20 {
+            assert!(session.poll().unwrap().is_none(), "Never heard");
+        }
+        session
+            .capture(Some(Segment::Continue(vec![7; FRAME])))
+            .unwrap();
+        session.capture(Some(Segment::End(Vec::new()))).unwrap();
+        session.pause().unwrap();
+        runner.join().unwrap();
     }
 
     #[test]
@@ -937,9 +1027,14 @@ time.sleep(20)
     fn startup_reports_a_runner_that_exits_before_it_is_ready() {
         let mut command = Server::command("/bin/sh");
         command.args(["-c", "echo loading; echo 'missing weights' >&2; exit 3"]);
-        let error = Server::start(command, Duration::from_secs(30), &AtomicBool::new(false))
-            .err()
-            .expect("startup must fail");
+        let error = Server::start(
+            command,
+            Duration::from_secs(30),
+            false,
+            &AtomicBool::new(false),
+        )
+        .err()
+        .expect("startup must fail");
         let message = format!("{error:#}");
         assert!(message.contains("exit status: 3"), "{message}");
         assert!(
@@ -960,7 +1055,7 @@ time.sleep(20)
         let mut command = Server::command("/bin/sh");
         command.args(["-c", "exec sleep 30"]);
         let began = Instant::now();
-        let error = Server::start(command, Duration::from_secs(30), &stopped)
+        let error = Server::start(command, Duration::from_secs(30), false, &stopped)
             .err()
             .unwrap();
         cancel.join().unwrap();

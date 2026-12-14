@@ -493,14 +493,22 @@ fn run() -> Result<()> {
                 profiles::Model::Liquid(profile) => profile,
                 profiles::Model::Modular(id) => {
                     ensure!(
-                        !manual && input.is_empty() && output.is_none(),
+                        input.is_empty() && output.is_none(),
                         "The modular runtime supports live microphone turns only."
                     );
                     ensure!(
                         io::stdin().is_terminal(),
                         "The modular runtime needs a terminal."
                     );
-                    return modular::run(id, &cache, offline, None, voice.as_ref(), &pipeline);
+                    return modular::run(
+                        id,
+                        &cache,
+                        offline,
+                        None,
+                        manual,
+                        voice.as_ref(),
+                        &pipeline,
+                    );
                 }
             };
             if input.is_empty() {
@@ -548,9 +556,15 @@ fn run() -> Result<()> {
                         from_browser(&door, &cache, chat, stopped)
                     })
                 }
-                profiles::Model::Modular(id) => {
-                    modular::run(id, &cache, offline, Some(&door), voice.as_ref(), &pipeline)
-                }
+                profiles::Model::Modular(id) => modular::run(
+                    id,
+                    &cache,
+                    offline,
+                    Some(&door),
+                    false,
+                    voice.as_ref(),
+                    &pipeline,
+                ),
             }
         }
     })();
