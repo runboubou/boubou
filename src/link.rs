@@ -1041,17 +1041,19 @@ impl Epoch {
             .find('{')
             .zip(reply.rfind('}'))
             .and_then(|(start, end)| reply.get(start..=end));
-        let Some(Value::Object(memory)) = json.and_then(|json| serde_json::from_str(json).ok())
+        let memory: Value = json
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_default();
+        // A reply without both keeps the memory as it was.
+        let (Some(summary), Some(facts)) = (memory["summary"].as_str(), memory["facts"].as_array())
         else {
-            return out.note("The memory reply was not JSON".into());
+            return out.note("The memory reply had no summary and facts".into());
         };
         let cut = |text: &str, length| text.trim().chars().take(length).collect::<String>();
         let memory = Memory {
-            summary: cut(memory["summary"].as_str().unwrap_or_default(), 500),
-            facts: memory["facts"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            summary: cut(summary, 500),
+            facts: facts
+                .iter()
                 .filter_map(Value::as_str)
                 .map(|fact| cut(fact, 160))
                 .filter(|fact| !fact.is_empty())

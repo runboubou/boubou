@@ -711,10 +711,8 @@ fn a_reply_that_stops_or_never_comes_fails_its_turn() {
     assert_eq!(game.says(), ["Say that again?", "Say that again?"]);
 }
 
-#[test]
-fn memory_is_kept_while_the_player_is_quiet() {
-    let summary = "s".repeat(600).leak();
-    let reply = format!(r#"{{"summary": "{summary}", "facts": ["Sam likes tea.", ""]}}"#).leak();
+/// A game whose player says one thing and is then quiet for 21 s, with the memory reply given.
+fn quiet(reply: &'static str) -> Game {
     let replies = vec![
         Reply {
             tools: ALL,
@@ -735,6 +733,14 @@ fn memory_is_kept_while_the_player_is_quiet() {
         game.status(1, false);
         game.step(1_000);
     }
+    game
+}
+
+#[test]
+fn memory_is_kept_while_the_player_is_quiet() {
+    let summary = "s".repeat(600);
+    let reply = format!(r#"{{"summary": "{summary}", "facts": ["Sam likes tea.", ""]}}"#);
+    let mut game = quiet(reply.leak());
     let aside = &game.runner.asides[0];
     let request = aside["input"][0]["content"][0]["text"].as_str().unwrap();
     assert!(
@@ -757,6 +763,13 @@ fn memory_is_kept_while_the_player_is_quiet() {
         .expect("a memory message");
     assert_eq!(memory["summary"].as_str().unwrap().len(), 500);
     assert_eq!(memory["facts"], json!(["Sam likes tea."]));
+}
+
+#[test]
+fn a_memory_reply_without_summary_and_facts_changes_nothing() {
+    let mut game = quiet(r#"{"summary": "Nothing new"}"#);
+    game.step(100);
+    assert!(game.mail().iter().all(|m| m["t"] != "memory"));
 }
 
 #[test]
