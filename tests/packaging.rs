@@ -1177,6 +1177,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                 assert urllib.request.proxy_bypass(host), host
             # The pipeline builds its server with the request for speech from text added.
             assert realtime.server.create_app.__name__ == "with_speech"
+            # Boubou can end its input on every runner host.
+            assert realtime.websocket_router._dispatch_client_event.__name__ == "dispatch_route"
             # An interrupted Chinese reply keeps the half of its sentence that was heard.
             assert replies._split_transcript([["你好世界", 4, 4]], 2) == ("你好", [("世界", 0, 0)])
             assert replies._split_transcript([["Hello big world", 3, 3]], 2) == (
@@ -1222,11 +1224,15 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         handlers.response = replies
         sys.modules["speech_to_speech.api.openai_realtime.handlers"] = handlers
         sys.modules["speech_to_speech.api.openai_realtime.handlers.response"] = replies
-        # What that request needs once the server runs, which this stand-in never does.
+        # What that request and the end of input need once the server runs, which this stand-in
+        # never does.
         for name in ("fastapi", "fastapi.responses", "nltk", "numpy", "scipy", "scipy.signal",
                      "soundfile", "speech_to_speech.api", "speech_to_speech.pipeline",
                      "speech_to_speech.pipeline.messages", "speech_to_speech.STT",
-                     "speech_to_speech.STT.base_stt_handler"):
+                     "speech_to_speech.STT.base_stt_handler",
+                     "speech_to_speech.api.openai_realtime.handlers.audio",
+                     "speech_to_speech.pipeline.speculative_turns", "speech_to_speech.VAD",
+                     "speech_to_speech.VAD.vad_handler"):
             sys.modules[name] = MagicMock()
         with TemporaryDirectory() as folder:
             cache = Path(folder)

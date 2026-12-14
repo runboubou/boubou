@@ -19,6 +19,8 @@ from speech_to_speech.pipeline.messages import PIPELINE_END
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.VAD.vad_handler import VADHandler
 
+BOUNDARY = {"type": "boubou.input_audio_boundary"}
+
 
 class Detector:
     """Only Silero's probability is synthetic: nonzero PCM is speech."""
@@ -30,51 +32,61 @@ class Detector:
         pass
 
 
-async def check(soft_ended):
-    listen, turns = Event(), SpeculativeTurnTracker()
-    listen.set()
-    service = RealtimeService(speculative_turns=turns, text_prompt_queue=Queue())
-    session = service.register()
-    chat = service._state(session).runtime_config.chat
-    earlier = chat.add_item(make_user_message("Earlier in this conversation.")).id
-    unit = SimpleNamespace(service=service, input_queue=Queue())
-    transport, speech = AsyncMock(), Queue()
-    with patch.object(torch.hub, "load", return_value=(Detector(), None)):
-        vad = VADHandler(Event(), unit.input_queue, Queue(), setup_kwargs=dict(
-            should_listen=listen, speculative_turns=turns, text_output_queue=speech,
-            smart_turn=False, short_segment_merge_ms=7000))
+class Runner:
+    """One session of the runner's Realtime service and VAD, fed through its client events."""
 
-    async def dispatch(event):
-        await websocket_router._dispatch_client_event(unit, session, event, transport)
+    def __init__(self):
+        listen, self.turns = Event(), SpeculativeTurnTracker()
+        listen.set()
+        self.service = RealtimeService(speculative_turns=self.turns, text_prompt_queue=Queue())
+        self.session = self.service.register()
+        self.chat = self.service._state(self.session).runtime_config.chat
+        self.unit = SimpleNamespace(service=self.service, input_queue=Queue())
+        self.transport, self.speech = AsyncMock(), Queue()
+        with patch.object(torch.hub, "load", return_value=(Detector(), None)):
+            self.vad = VADHandler(Event(), self.unit.input_queue, Queue(), setup_kwargs=dict(
+                should_listen=listen, speculative_turns=self.turns, text_output_queue=self.speech,
+                smart_turn=False, short_segment_merge_ms=7000))
 
-    async def append(value, samples):
+    async def dispatch(self, event):
+        await websocket_router._dispatch_client_event(self.unit, self.session, event, self.transport)
+
+    async def append(self, value, samples):
         pcm = np.full(samples, value, dtype="<i2")
-        await dispatch({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm).decode()})
+        await self.dispatch({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm).decode()})
 
-    boundary = {"type": "boubou.input_audio_boundary"}
-    await dispatch(boundary)  # Idle device: no empty turn.
-    await append(100, 4 * 512)  # Too short to submit; must not stitch onto the next device.
-    await dispatch(boundary)
+    def run(self):
+        """Run the VAD over everything sent and return its final turns and the events they produced."""
+        self.unit.input_queue.put(PIPELINE_END)
+        self.vad.run()
+        final = list(iter(self.vad.queue_out.get_nowait, PIPELINE_END))
+        wire = []
+        while not self.speech.empty():
+            wire.extend(self.service.dispatch_pipeline_event(self.session, self.speech.get_nowait()))
+        return final, wire
+
+
+async def check(soft_ended):
+    runner = Runner()
+    earlier = runner.chat.add_item(make_user_message("Earlier in this conversation.")).id
+    await runner.dispatch(BOUNDARY)  # Idle device: no empty turn.
+    await runner.append(100, 4 * 512)  # Too short to submit; must not stitch onto the next device.
+    await runner.dispatch(BOUNDARY)
     samples = 16 * 512 + 37  # Includes PCM still in the server's sub-chunk remainder.
-    await append(1000, samples)
+    await runner.append(1000, samples)
     if soft_ended:
-        await append(0, 9600)  # Local speech gate has already closed; server could still reopen.
-    await dispatch(boundary)
-    await append(-2000, samples)
-    await dispatch(boundary)
-    transport.send_events.assert_not_awaited()  # No protocol errors.
+        await runner.append(0, 9600)  # Local speech gate has already closed; server could still reopen.
+    await runner.dispatch(BOUNDARY)
+    await runner.append(-2000, samples)
+    await runner.dispatch(BOUNDARY)
+    runner.transport.send_events.assert_not_awaited()  # No protocol errors.
 
-    unit.input_queue.put(PIPELINE_END)
-    vad.run()
-    final = list(iter(vad.queue_out.get_nowait, PIPELINE_END))
-    wire = []
-    while not speech.empty():
-        wire.extend(service.dispatch_pipeline_event(session, speech.get_nowait()))
+    final, wire = runner.run()
     assert len(final) == 2, [(audio.turn_id, audio.turn_revision) for audio in final]
     for audio, value, words in zip(final, [1000, -2000], ["Old microphone.", "New microphone."]):
         np.testing.assert_array_equal(audio.audio[audio.audio != 0], np.full(samples, value / 32768))
         # STT finishes only after both routes were captured. Old work must not have gone stale.
-        wire.extend(service.dispatch_pipeline_event(session, TranscriptionCompletedEvent(
+        wire.extend(runner.service.dispatch_pipeline_event(runner.session, TranscriptionCompletedEvent(
             transcript=words, turn_id=audio.turn_id, turn_revision=audio.turn_revision)))
 
     committed = [event.item_id for event in wire if event.type == "input_audio_buffer.committed"]
@@ -82,10 +94,31 @@ async def check(soft_ended):
             if event.type == "conversation.item.input_audio_transcription.completed"]
     assert len(committed) == len(set(committed)) == 2, committed
     assert heard == list(zip(committed, ["Old microphone.", "New microphone."])), heard
-    assert {earlier, *committed} <= chat.item_ids(), chat.item_ids()
+    assert {earlier, *committed} <= runner.chat.item_ids(), runner.chat.item_ids()
+
+
+async def push_to_talk():
+    """As Boubou holds a turn: a 2 s pause does not end it, the release does, at once."""
+    runner = Runner()
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {"input": {
+        "turn_detection": {"type": "server_vad", "interrupt_response": True, "silence_duration_ms": 30000}}}}})
+    await runner.append(1000, 16 * 512)
+    await runner.append(0, 2 * 16000)
+    await runner.append(-1000, 16 * 512)
+    await runner.dispatch(BOUNDARY)
+    sent = [event.type for call in runner.transport.send_events.await_args_list for event in call.args[0]]
+    assert sent == ["session.updated"], sent
+
+    (turn,), _ = runner.run()
+    # Revision 0: the pause never ended the turn, so nothing had to reopen it.
+    assert (turn.turn_revision, runner.turns.is_committed(turn.turn_id, 0)) == (0, True)
+    np.testing.assert_array_equal(turn.audio[turn.audio != 0], np.repeat([1000 / 32768, -1000 / 32768], 16 * 512))
+    # The session's pause length outlives the release.
+    assert runner.vad.iterator.min_silence_samples == 16000 * 30
 
 
 if __name__ == "__main__":
-    runpy.run_path(sys.argv[1])["separate_input_routes"]()
+    runpy.run_path(sys.argv[1])["end_input_on_request"]()
     for soft_ended in (False, True):
         asyncio.run(check(soft_ended))
+    asyncio.run(push_to_talk())

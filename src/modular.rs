@@ -797,6 +797,7 @@ pub fn run(
     cache: &Path,
     offline: bool,
     door: Option<&crate::serve::Options>,
+    manual: bool,
     voice: Option<&crate::profiles::Voice>,
     pipeline: &[String],
 ) -> Result<()> {
@@ -852,6 +853,7 @@ pub fn run(
         chat::Server::start(
             command,
             Duration::from_secs(if hub { 3600 } else { 300 }),
+            manual,
             &stopped,
         )?
     };
@@ -871,7 +873,7 @@ pub fn run(
             cache,
             crate::live::Model::Modular(&mut server, &mut session),
             &stopped,
-            false,
+            manual,
             voice
                 .map_or_else(|| language(id), |(_, language)| (*language).into())
                 .trim_end_matches(" (Whisper)"),

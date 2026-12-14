@@ -209,6 +209,74 @@ def keep_heard_wide_text():
     response._split_transcript = by_character
 
 
+def end_input_on_request():
+    """End the input when Boubou sends `boubou.input_audio_boundary`: at a microphone change, and when
+    push to talk is released. The speech heard so far becomes one turn at once, never stitched to
+    what follows.
+    """
+    from speech_to_speech.api.openai_realtime import websocket_router as router
+    from speech_to_speech.api.openai_realtime.handlers.audio import CHUNK_SIZE_BYTES, PIPELINE_SAMPLE_RATE
+    from speech_to_speech.pipeline.speculative_turns import TurnPhase
+    from speech_to_speech.VAD.vad_handler import VADHandler
+
+    boundary = object()
+    dispatch, process = router._dispatch_client_event, VADHandler.process
+
+    async def dispatch_route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        if raw.get("type") != "boubou.input_audio_boundary" or transport_kind != "websocket":
+            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        service = unit.service
+        state = service._state(session_id)
+        config = state.runtime_config
+        # Upstream commit only flushes the resampler. Finish even a sub-chunk of the input, then
+        # put the boundary in the same FIFO as PCM, not on the socket thread's clock.
+        if state.input_audio_resampler is not None:
+            tail = state.input_audio_resampler.flush()
+            for chunk in service.append_pcm(session_id, tail, PIPELINE_SAMPLE_RATE):
+                unit.input_queue.put((chunk, config))
+            state.input_audio_resampler = state.input_audio_resampler_rate = None
+        if state.audio_remainder:
+            unit.input_queue.put((state.audio_remainder.ljust(CHUNK_SIZE_BYTES, b"\0"), config))
+            state.audio_remainder = b""
+        state.audio_buffer_has_data = False
+        unit.input_queue.put((boundary, config))
+
+    def finish(vad, config):
+        iterator, turns = vad.iterator, vad.speculative_turns
+        if iterator.triggered:
+            # A chunk that counts as silence, with none left to wait for, ends the speech on each
+            # upstream version's own path; the Linux runner pins an older one. The input is over,
+            # so Smart Turn neither delays nor holds it. Apply the session's own settings first,
+            # so they cannot replace these.
+            vad._apply_runtime_turn_detection(config)
+            kept = iterator.threshold, iterator.min_silence_samples, vad.smart_turn_analyzer
+            iterator.threshold, iterator.min_silence_samples, vad.smart_turn_analyzer = 2, 0, None
+            try:
+                yield from process(vad, (bytes(CHUNK_SIZE_BYTES), config))
+            finally:
+                iterator.threshold, iterator.min_silence_samples, vad.smart_turn_analyzer = kept
+        vad._discard_pending_short_segment("input ended")
+        # A soft end can reopen even after silence. Commit it before the next onset so late
+        # transcription stays attached to the old item. Don't recommit a concurrently closed reply.
+        with turns._condition:
+            turns.speech_candidate_cancelled()
+            if vad._speculative_audio_prefix is not None and turns.phase is TurnPhase.SOFT_ENDED:
+                turns.gate(*turns.current_turn(), hold_for_grace=False, commit=True)
+        vad._speculative_audio_prefix = vad._speculative_raw_audio_prefix = vad._speculative_speaker_prefix = None
+        vad._last_window_snapshot_samples = vad._window_check_after_samples = 0
+        vad._streaming_pre_speech.clear()
+        iterator.reset_states()
+        # Reset detector history and preroll, not the session's timestamp origin.
+        iterator.current_sample = vad._total_samples
+
+    def process_route(vad, item):
+        if isinstance(item, tuple) and item[0] is boundary:
+            return finish(vad, item[1])
+        return process(vad, item)
+
+    router._dispatch_client_event, VADHandler.process = dispatch_route, process_route
+
+
 def read_aloud():
     """Add OpenAI's requests for speech from text, POST /v1/audio/speech, and for text from
     speech, POST /v1/audio/transcriptions, to the pipeline's server.
@@ -442,6 +510,7 @@ def run(command, model, cache, manifest, *extra):
         from speech_to_speech.s2s_pipeline import run_pipeline_command
         preserve_qwen_user_turns()
         keep_heard_wide_text()
+        end_input_on_request()
         read_aloud()
         # Upstream sets this to its package directory during import.
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")

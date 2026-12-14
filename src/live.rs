@@ -56,7 +56,7 @@ impl<'a> Model<'a> {
         match self {
             Self::Liquid(..) if active => self.capture(Some(Segment::End(Vec::new()))),
             Self::Liquid(..) => Ok(()),
-            Self::Modular(_, session) => session.end_input_route(),
+            Self::Modular(_, session) => session.end_input(),
         }
     }
 
@@ -86,6 +86,17 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// A local turn ended. Liquid sends it once the speaker is idle. The runner answers a held
+    /// turn as soon as it ends, and its server VAD ends the others itself.
+    fn turn_ended(&mut self, speaker_idle: bool, panel: &mut Panel) -> Result<()> {
+        if let Self::Modular(_, session) = self
+            && session.push_to_talk()
+        {
+            panel.note(Note::Thinking);
+        }
+        self.submit(true, speaker_idle, panel)
+    }
+
     fn submit(&mut self, allow_finish: bool, speaker_idle: bool, panel: &mut Panel) -> Result<()> {
         if let Self::Liquid(chat, pending) = self
             && speaker_idle
@@ -113,6 +124,13 @@ pub(super) fn send_pending(
         }
     }
     Ok(false)
+}
+
+/// Push to talk, in manual mode: each Enter on the terminal is the next of these. A caller that
+/// sees a key's press and release reports each.
+enum Key {
+    Down,
+    Up,
 }
 
 struct Recording {
@@ -306,18 +324,21 @@ pub(super) fn converse(
                         trace("resume.key", format_args!(""));
                         panel.note(Note::Resumed);
                     }
-                    if let Input::Manual(recording) = &mut input {
-                        if let Some(recording) = recording {
-                            recording.submit_at.get_or_insert(now);
-                        } else if begin_turn(&mut model, &mut speaker, audio, &mut panel)? {
-                            model.capture(Some(Segment::Start(Vec::new())))?;
-                            *recording = Some(Recording {
-                                since: now,
-                                submit_at: None,
-                                samples: 0,
-                            });
-                            panel.note(Note::Recording);
-                        }
+                    if let Input::Manual(recording) = &input {
+                        let key = if recording.is_some() {
+                            Key::Up
+                        } else {
+                            Key::Down
+                        };
+                        push_to_talk(
+                            key,
+                            now,
+                            &mut input,
+                            &mut model,
+                            &mut speaker,
+                            audio,
+                            &mut panel,
+                        )?;
                     }
                 }
                 _ => {}
@@ -337,7 +358,7 @@ pub(super) fn converse(
                     let ended = input.device_changed();
                     model.end_at_device_change(ended)?;
                     if ended {
-                        model.submit(true, !speaker.playing(audio), &mut panel)?;
+                        model.turn_ended(!speaker.playing(audio), &mut panel)?;
                     }
                     continue;
                 }
@@ -353,7 +374,7 @@ pub(super) fn converse(
             let end = matches!(segment, Some(Segment::End(_)));
             model.capture(segment)?;
             if end {
-                model.submit(true, !speaker.playing(audio), &mut panel)?;
+                model.turn_ended(!speaker.playing(audio), &mut panel)?;
             }
         }
         for _ in 0..64 {
@@ -378,6 +399,41 @@ pub(super) fn converse(
         panel.tick(audio.pending_samples());
     }
     audio.clear()
+}
+
+/// Key-down cancels the reply and its playback, then records. The recording ends with the first
+/// frame captured after key-up.
+fn push_to_talk(
+    key: Key,
+    at: Instant,
+    input: &mut Input,
+    model: &mut Model<'_>,
+    speaker: &mut Speaker,
+    audio: &mut dyn Device,
+    panel: &mut Panel,
+) -> Result<()> {
+    let Input::Manual(recording) = input else {
+        return Ok(());
+    };
+    match (key, recording) {
+        (Key::Up, Some(recording)) => {
+            recording.submit_at.get_or_insert(at);
+        }
+        (Key::Down, recording @ None) => {
+            if begin_turn(model, speaker, audio, panel)? {
+                model.capture(Some(Segment::Start(Vec::new())))?;
+                *recording = Some(Recording {
+                    since: at,
+                    submit_at: None,
+                    samples: 0,
+                });
+                panel.note(Note::Recording);
+            }
+        }
+        // A press while recording, or a release with nothing held.
+        _ => {}
+    }
+    Ok(())
 }
 
 fn begin_turn(
