@@ -14,6 +14,8 @@
 ## Engineering
 
 - Keep code small, direct and specific to this Rust/macOS runtime. Add no speculative infrastructure.
-- Do not create or update Specs. Explain material behavior, interface, asset and privacy changes in the pull request description.
+- Create and maintain Specs for general BouBou features as public issues here. Start the title with `[SPEC]` and select the `Spec` issue type.
+- Omit internal plans and links to private resources. Follow [SECURITY.md](SECURITY.md) to report vulnerabilities privately.
+- Link the relevant Spec in each implementation pull request. Explain material behavior, interface, asset and privacy changes in the pull request description.
 - Test changed behavior and important failures with ordinary Rust tests. CI does not establish real microphone/model acceptance.
 - Run the checks in [.github/workflows/quality.yml](.github/workflows/quality.yml). Review the final diff and current checks before merging; self-review is sufficient unless GitHub requires approval.
