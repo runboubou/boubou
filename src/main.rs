@@ -93,14 +93,11 @@ enum Action {
         /// fr, ru, pt, es and it.
         #[arg(long)]
         language: Option<String>,
-        /// Link a game through the mailbox folders Boubou knows: she answers what the player
-        /// types there and does what she agrees to.
-        #[arg(long, conflicts_with_all = ["manual", "input"])]
-        game: bool,
-        /// Also link a game through the mailbox files in this folder; implies --game. Repeat for
-        /// several folders.
-        #[arg(long, value_name = "FOLDER", conflicts_with_all = ["manual", "input"])]
-        mailbox: Vec<PathBuf>,
+        /// Also look for a game's mailbox in this game data folder, besides the ones Boubou knows.
+        /// A linked game takes the conversation: she answers what the player types or says there
+        /// and does what she agrees to. Repeat for several folders.
+        #[arg(long, value_name = "FOLDER", conflicts_with = "input")]
+        game_folder: Vec<PathBuf>,
         /// Speech-to-speech options that replace a modular model's own, such as
         /// `--stt mlx-audio-whisper`. Put them after Boubou's options.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -328,8 +325,7 @@ fn run() -> Result<()> {
                         output: None,
                         voice: selected.voice,
                         language: selected.language,
-                        game: false,
-                        mailbox: Vec::new(),
+                        game_folder: Vec::new(),
                         pipeline: Vec::new(),
                     }
                 }
@@ -490,21 +486,10 @@ fn run() -> Result<()> {
             output,
             voice,
             language,
-            game,
-            mailbox,
+            game_folder,
             pipeline,
         } => {
-            let mailbox = if game || !mailbox.is_empty() {
-                link::folders(mailbox)
-            } else {
-                mailbox
-            };
-            if let (profiles::Model::Liquid(_), false) = (model, mailbox.is_empty()) {
-                let stopped = Arc::new(AtomicBool::new(false));
-                let flag = stopped.clone();
-                ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
-                return link::run(&mailbox, link::Ready::liquid(), None, &stopped);
-            }
+            let mailboxes = link::folders(game_folder);
             let command = format!(
                 "{program} run {}{}{}",
                 model.id(),
@@ -532,7 +517,7 @@ fn run() -> Result<()> {
                         manual,
                         voice.as_ref(),
                         &pipeline,
-                        &mailbox,
+                        mailboxes,
                     );
                 }
             };
@@ -552,6 +537,7 @@ fn run() -> Result<()> {
                         stopped,
                         manual,
                         model.voice_chat_language,
+                        Some(&mut link::Game::new(mailboxes, link::Ready::liquid())?),
                     )
                 } else {
                     from_files(turns, output.as_deref(), chat, stopped)
@@ -589,7 +575,7 @@ fn run() -> Result<()> {
                     false,
                     voice.as_ref(),
                     &pipeline,
-                    &[],
+                    Vec::new(),
                 ),
             }
         }
@@ -881,6 +867,7 @@ fn from_browser(
             &captured,
             stopped,
             false,
+            None,
         );
         if !browser.left() {
             return result;

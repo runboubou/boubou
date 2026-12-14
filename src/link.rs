@@ -9,14 +9,13 @@ mod protocol;
 mod tests;
 
 use crate::{
-    audio::{Audio, Device},
+    audio::Device,
     live::Speaker,
     modular::{Server, Session},
-    talk::Panel,
+    talk::{Note, Panel},
 };
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use crossterm::event::{Event as Key, KeyCode, KeyModifiers};
 use protocol::*;
 use serde_json::{Value, json};
 use std::{
@@ -24,7 +23,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -42,6 +41,8 @@ const REPLY_LIMIT: Duration = Duration::from_secs(30);
 const QUIET: Duration = Duration::from_secs(20);
 const TURNS_KEPT: usize = 20;
 const LOG_KEPT: usize = 200;
+/// Characters of the game's log in a report.
+const LOG_TAIL: usize = 4_000;
 
 const STATE_MARK: &str = "[game state, not said by the player]";
 const EVENT_MARK: &str = "[game event, not said by the player]";
@@ -114,7 +115,7 @@ struct Out {
     shown: Vec<Shown>,
     log: VecDeque<String>,
     turns: VecDeque<Record>,
-    report: Option<String>,
+    report: Option<Report>,
 }
 
 enum Shown {
@@ -162,6 +163,9 @@ struct Epoch {
     tools: Vec<String>,
     /// The next fallback lines to use: no answer, refused.
     lines: [usize; 2],
+    /// Speech turns so far, and what was heard in each.
+    speeches: u64,
+    understood: HashMap<String, String>,
     quiet_since: Instant,
     remembered: bool,
 }
@@ -169,6 +173,7 @@ struct Epoch {
 struct GameStatus {
     at: Instant,
     paused: bool,
+    state: Flat,
     offered: Vec<String>,
 }
 
@@ -351,12 +356,20 @@ impl Link {
             hello.game,
             hello.game_version,
             hello.mod_version,
-            refusal.map_or(String::new(), |r| format!(", refused: {}", r.fix)),
+            refusal
+                .as_ref()
+                .map_or(String::new(), |r| format!(", refused: {}", r.fix)),
         ));
-        self.out.shown.push(Shown::Note(format!(
-            "Linked with {} {} · {}",
-            hello.game, hello.game_version, hello.card.name
-        )));
+        self.out.shown.push(Shown::Note(match &refusal {
+            None => format!(
+                "Linked with {} {} · {}",
+                hello.game, hello.game_version, hello.card.name
+            ),
+            Some(refusal) => format!(
+                "Cannot link with {} {}. {}",
+                hello.game, hello.game_version, refusal.fix
+            ),
+        }));
         let mut epoch = Epoch {
             e: message.e,
             talking: welcome.error.is_none(),
@@ -375,6 +388,8 @@ impl Link {
             refusals: HashMap::new(),
             tools: Vec::new(),
             lines: [0; 2],
+            speeches: 0,
+            understood: HashMap::new(),
             quiet_since: now,
             remembered: true,
         };
@@ -409,6 +424,7 @@ impl Link {
                 epoch.game = Some(GameStatus {
                     at: now,
                     paused: status.paused == Some(true),
+                    state: status.state.unwrap_or_default(),
                     offered: status.offered.unwrap_or_default(),
                 });
                 epoch.sent.retain(|message| message.s > status.ack);
@@ -420,14 +436,12 @@ impl Link {
                 let facts = serde_json::to_string(&event.facts).expect("facts serialize");
                 let kind = serde_json::to_value(event.kind).expect("kinds serialize");
                 let input = format!("[{}] {facts}", kind.as_str().unwrap_or_default());
+                out.shown.push(Shown::Input(input.clone()));
                 out.record(&event.id, input, now);
                 epoch.next.push_back(Next::Event(event));
             }
             Body::Result(outcome) if talking => epoch.result(outcome, out),
-            Body::Report(report) => {
-                let bundle = self.bundle(&report);
-                self.out.report = Some(bundle);
-            }
+            Body::Report(report) => self.out.report = Some(report),
             body => out.note(format!(
                 "Ignored the game's s {}: {}",
                 message.s,
@@ -451,12 +465,33 @@ impl Link {
         }
     }
 
+    /// Push to talk began: the reply stops, and the answer to the speech gets the game's latest
+    /// state and actions, as a typed turn does.
+    pub fn speech(&mut self, now: Instant) {
+        if let (Some(epoch), out) = (&mut self.epoch, &mut self.out)
+            && epoch.talking
+        {
+            epoch.speech(out, now);
+        }
+    }
+
+    /// The held speech went to the runner: its answer may take as long as any reply.
+    pub fn spoken(&mut self, now: Instant) {
+        if let Some(epoch) = &mut self.epoch
+            && let Some(response) = epoch.responses.iter_mut().find(|r| r.request.is_empty())
+        {
+            response.stirred = now;
+        }
+    }
+
     /// Adds BouBou's status, which replaces the last one.
-    pub fn heartbeat(&mut self, playing: bool) {
+    pub fn heartbeat(&mut self, playing: bool, listening: bool) {
         let Some(epoch) = &mut self.epoch else {
             return;
         };
-        let mode = if playing {
+        let mode = if listening {
+            Mode::Listening
+        } else if playing {
             Mode::Speaking
         } else if epoch.responses.iter().any(|r| !r.cancelled && !r.memory) {
             Mode::Thinking
@@ -490,9 +525,10 @@ impl Link {
         }
     }
 
-    /// The diagnostics bundle: what the player wrote, this BouBou, the game, the last turns
-    /// and the link's log, without the computer's user name.
-    fn bundle(&self, report: &Report) -> String {
+    /// The diagnostics bundle: what the player wrote, this BouBou, the game and its mods, the
+    /// last turns, the link's log and the end of the game's log, read from the mailbox folder,
+    /// without the computer's home folder and user name.
+    fn bundle(&self, report: &Report, mailbox: &Path) -> String {
         let mut text = format!(
             "Report: {}\nAbout turns: {}\nBouBou {} on {} {}\n",
             report.note,
@@ -516,6 +552,7 @@ impl Link {
                 hello.card.v
             );
         }
+        text += &format!("Mods ({}): {}\n", report.mods.len(), report.mods.join(", "));
         text += "\nLast turns:\n";
         let ms =
             |time: Option<Duration>| time.map_or("-".into(), |t| format!("{} ms", t.as_millis()));
@@ -535,6 +572,10 @@ impl Link {
         for line in &self.out.log {
             text += line;
             text += "\n";
+        }
+        // A game without its log still gets its report.
+        if let Ok(log) = tail(&mailbox.join(&report.log)) {
+            text += &format!("\nGame log {}, end:\n{log}\n", report.log);
         }
         anonymous(&text)
     }
@@ -560,7 +601,6 @@ impl Out {
         if self.turns.len() == TURNS_KEPT {
             self.turns.pop_front();
         }
-        self.shown.push(Shown::Input(input.clone()));
         self.turns.push_back(Record {
             turn: turn.into(),
             input,
@@ -666,6 +706,7 @@ impl Epoch {
 
     fn turn(&mut self, turn: Turn, out: &mut Out, now: Instant) {
         self.see(turn.r#gen, out, now);
+        out.shown.push(Shown::Input(turn.input.clone()));
         out.record(&turn.id, turn.input.clone(), now);
         let state = serde_json::to_string(&turn.state).expect("state serializes");
         out.item(&format!("{STATE_MARK} {state}"));
@@ -673,6 +714,38 @@ impl Epoch {
         let tools = self.offered(&turn.offered);
         let (turn, r#gen) = (turn.id, turn.r#gen);
         self.next.push_back(Next::Reply { turn, r#gen, tools });
+    }
+
+    /// A speech turn: the runner creates its response by itself once the held speech ends.
+    fn speech(&mut self, out: &mut Out, now: Instant) {
+        out.silence = true;
+        self.cancel(out, now);
+        self.speeches += 1;
+        let turn = format!("b{}", self.speeches);
+        out.record(&turn, String::new(), now);
+        self.understood.insert(turn.clone(), String::new());
+        let (state, offered) = self
+            .game
+            .as_ref()
+            .map_or((Flat::new(), Vec::new()), |game| {
+                (game.state.clone(), game.offered.clone())
+            });
+        let state = serde_json::to_string(&state).expect("state serializes");
+        out.item(&format!("{STATE_MARK} {state}"));
+        let tools = self.offered(&offered);
+        self.offer(&tools, out);
+        self.responses.push(Response {
+            request: String::new(),
+            id: None,
+            turn,
+            r#gen: self.r#gen,
+            tools,
+            text: String::new(),
+            calls: Vec::new(),
+            memory: false,
+            stirred: now,
+            cancelled: false,
+        });
     }
 
     fn offer(&mut self, tools: &[String], out: &mut Out) {
@@ -772,13 +845,15 @@ impl Epoch {
         line
     }
 
+    /// A `say` of a speech turn carries what was heard.
     fn say(&mut self, turn: String, r#gen: u64, text: String, done: bool) {
+        let heard = self.understood.get(&turn).cloned();
         self.queue(Body::Say(Say {
             turn,
             r#gen,
             text,
             done,
-            heard: None,
+            heard,
         }));
     }
 
@@ -891,6 +966,16 @@ impl Epoch {
                 response.id = id.map(str::to_owned);
                 response.stirred = now;
             }
+            return None;
+        }
+        if kind == "conversation.item.input_audio_transcription.completed" {
+            let heard = event["transcript"].as_str().unwrap_or_default().trim();
+            let turn = format!("b{}", self.speeches);
+            if let Some(record) = out.turn(&turn) {
+                record.input = heard.into();
+            }
+            out.shown.push(Shown::Input(heard.into()));
+            self.understood.insert(turn, heard.into());
             return None;
         }
         if kind == "error" {
@@ -1092,6 +1177,20 @@ fn envelope(line: &str) -> Option<(String, u64)> {
     Some((value["e"].as_str()?.to_owned(), value["s"].as_u64()?))
 }
 
+/// The last `LOG_TAIL` characters of a file.
+fn tail(path: &Path) -> std::io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    // Four bytes hold any character, so the read covers the tail even if a cut splits one.
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(4 * LOG_TAIL as u64)))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let skip = text.chars().count().saturating_sub(LOG_TAIL);
+    Ok(text.chars().skip(skip).collect())
+}
+
 /// Replaces the home folder and the user name in `text`.
 fn anonymous(text: &str) -> String {
     let Some(home) = dirs::home_dir() else {
@@ -1127,64 +1226,94 @@ fn token() -> Result<String> {
     Ok(crate::assets::hex(&bytes))
 }
 
-/// The mailbox folders shipped in `mailboxes.json`, under the home folder, then `given`.
+/// The places a game keeps its mailbox: each mailbox path of `mailboxes.json` in each of its
+/// game folders, under the home folder, then in each of `given`.
 pub(crate) fn folders(given: Vec<PathBuf>) -> Vec<PathBuf> {
-    let shipped: Vec<String> =
+    #[derive(serde::Deserialize)]
+    struct Shipped {
+        folders: Vec<String>,
+        mailboxes: Vec<String>,
+    }
+    let shipped: Shipped =
         serde_json::from_str(include_str!("link/mailboxes.json")).expect("valid mailbox list");
     let home = dirs::home_dir();
-    let shipped = shipped
+    let games = shipped
+        .folders
         .iter()
-        .filter_map(|folder| Some(home.as_ref()?.join(folder.trim_start_matches("~/"))));
-    shipped.chain(given).collect()
+        .filter_map(|folder| Some(home.as_ref()?.join(folder.trim_start_matches("~/"))))
+        .chain(given);
+    games
+        .flat_map(|game| {
+            shipped
+                .mailboxes
+                .iter()
+                .map(move |mailbox| game.join(mailbox))
+        })
+        .collect()
 }
 
-/// Links the game whose mailbox is in one of `folders` with the runner's conversation, or, with
-/// no runner, answers its `hello` with `ready`'s refusal. Runs until Ctrl+C.
-pub(crate) fn run(
-    folders: &[PathBuf],
-    ready: Ready,
-    mut talk: Option<(&Path, &mut Server)>,
-    stopped: &AtomicBool,
-) -> Result<()> {
-    // The microphone stays unused until push to talk; playback needs the audio helper.
-    let mut audio = match &talk {
-        Some((cache, _)) => {
-            let _progress = crate::progress::opening_audio();
-            Some(Audio::start(cache, false, stopped)?)
-        }
-        None => None,
-    };
-    crate::progress::finish("Ready. Waiting for a game.");
-    let _terminal = crate::Terminal::enter()?;
-    let mut panel = Panel::new(true);
-    let mut speaker = Speaker::new();
-    let mut link = Link::new(token()?, ready);
-    let mut session: Option<(String, Session)> = None;
-    let mut mailbox: Option<(PathBuf, Option<(u64, SystemTime)>)> = None;
-    let mut written = String::new();
-    let mut beat = Instant::now();
-    note(
-        &mut panel,
-        &format!(
-            "Waiting for a game in {}",
-            folders
-                .iter()
-                .map(|f| f.display().to_string())
-                .collect::<Vec<_>>()
-                .join(" or ")
-        ),
-    );
-    while !stopped.load(Ordering::SeqCst) {
-        if let Some(Key::Key(key)) = crate::next_event(Duration::ZERO)?
-            && key.code == KeyCode::Char('c')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-        {
-            stopped.store(true, Ordering::SeqCst);
-            break;
-        }
+/// A game linked through the first of `folders` whose `to_boubou.txt` changed last. While an
+/// epoch talks, it holds the runner's one conversation, with push to talk.
+pub(crate) struct Game {
+    folders: Vec<PathBuf>,
+    link: Link,
+    mailbox: Option<(PathBuf, Option<(u64, SystemTime)>)>,
+    written: String,
+    beat: Instant,
+    /// The epoch whose session holds the runner.
+    linked: Option<String>,
+}
+
+impl Game {
+    pub fn new(folders: Vec<PathBuf>, ready: Ready) -> Result<Self> {
+        let mut link = Link::new(token()?, ready);
+        let names: Vec<_> = folders.iter().map(|f| f.display().to_string()).collect();
+        link.out.shown.push(Shown::Note(format!(
+            "Watching for a game in {}",
+            names.join(" or ")
+        )));
+        Ok(Self {
+            folders,
+            link,
+            mailbox: None,
+            written: String::new(),
+            beat: Instant::now(),
+            linked: None,
+        })
+    }
+
+    pub fn linked(&self) -> bool {
+        self.linked.is_some()
+    }
+
+    /// Push to talk began.
+    pub fn speech(&mut self, now: Instant) {
+        self.link.speech(now);
+    }
+
+    /// The held speech went to the runner, which answers it by itself.
+    pub fn spoken(&mut self, now: Instant) {
+        self.link.spoken(now);
+    }
+
+    /// Reads and writes the mailbox, and hands the runner's conversation to the epoch that talks
+    /// or back to the microphone. Returns whether it changed hands.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick(
+        &mut self,
+        talk: Option<(&mut Server, &mut Session)>,
+        manual: bool,
+        held: bool,
+        speaker: &mut Speaker,
+        audio: &mut dyn Device,
+        panel: &mut Panel,
+        stopped: &AtomicBool,
+    ) -> Result<bool> {
         let now = Instant::now();
+        let (link, mailbox) = (&mut self.link, &mut self.mailbox);
         // The mailbox is the folder whose `to_boubou.txt` changed last.
-        let newest = folders
+        let newest = self
+            .folders
             .iter()
             .filter_map(|folder| {
                 let changed = fs::metadata(folder.join("to_boubou.txt"))
@@ -1201,10 +1330,10 @@ pub(crate) fn run(
         {
             link.close("the game moved to another folder");
             link.started = false;
-            mailbox = Some((folder.clone(), None));
-            written.clear();
+            *mailbox = Some((folder.clone(), None));
+            self.written.clear();
         }
-        if let Some((folder, seen)) = &mut mailbox {
+        if let Some((folder, seen)) = mailbox {
             let path = folder.join("to_boubou.txt");
             if let Ok(meta) = fs::metadata(&path) {
                 let stamp = (meta.len(), meta.modified()?);
@@ -1219,65 +1348,71 @@ pub(crate) fn run(
             }
         }
         link.tick(now);
-        let playing = audio
-            .as_ref()
-            .is_some_and(|(audio, _)| speaker.playing(audio));
-        if now >= beat {
-            link.heartbeat(playing);
-            beat = now + HEARTBEAT;
+        if now >= self.beat {
+            link.heartbeat(speaker.playing(audio), held);
+            self.beat = now + HEARTBEAT;
         }
-        if let Some((_, server)) = &mut talk {
-            server.check()?;
-            let wanted = link.session().map(str::to_owned);
-            if session.as_ref().map(|(e, _)| e) != wanted.as_ref() {
-                session = None;
-                if let Some(e) = wanted {
-                    session = Some((e, server.session(stopped)?));
+        let wanted = link.session().map(str::to_owned);
+        let mut changed = false;
+        if let Some((server, session)) = talk {
+            if wanted != self.linked {
+                session.restart(server, wanted.is_some() || manual, stopped)?;
+                changed = true;
+                self.linked = wanted;
+                speaker.clear(audio, panel)?;
+                if self.linked.is_some() {
+                    // The microphone records while Enter is held down, as with --manual.
+                    panel.note(Note::Sent);
+                    note(
+                        panel,
+                        "Press Enter to talk to the game, and Enter again to send.",
+                    );
+                } else {
+                    panel.note(Note::Resumed);
+                }
+            }
+            if self.linked.is_some() {
+                for event in link.out.runner.drain(..) {
+                    session.send_event(event)?;
+                }
+                while let Some(event) = session.read()? {
+                    if let Some(pcm) = link.runner_event(&event, Instant::now()) {
+                        speaker.chunks.push_back(pcm);
+                    }
                 }
             }
         }
-        if let Some((_, session)) = &mut session {
-            for event in link.out.runner.drain(..) {
-                session.send_event(event)?;
-            }
-            while let Some(event) = session.read()? {
-                if let Some(pcm) = link.runner_event(&event, Instant::now()) {
-                    speaker.chunks.push_back(pcm);
-                }
-            }
-        } else {
+        if self.linked.is_none() {
             link.out.runner.clear();
-            thread::sleep(Duration::from_millis(20));
         }
-        if let Some((audio, captured)) = &mut audio {
-            while captured.try_recv().is_ok() {}
-            audio.check_error()?;
-            if std::mem::take(&mut link.out.silence) {
-                speaker.clear(audio, &mut panel)?;
-            }
-            speaker.refill(audio, &mut panel, now)?;
-            panel.tick(audio.pending_samples());
+        if std::mem::take(&mut link.out.silence) {
+            speaker.clear(audio, panel)?;
         }
-        show(&mut panel, &mut link.out.shown);
-        if let Some((folder, _)) = &mailbox {
+        show(panel, &mut link.out.shown);
+        if let Some((folder, _)) = mailbox {
             if let Some(report) = link.out.report.take() {
-                match save_report(&report) {
-                    Ok(path) => note(&mut panel, &format!("Report saved to {}", path.display())),
+                let bundle = link.bundle(&report, folder);
+                match save_report(&bundle) {
+                    Ok(path) if copy(&bundle) => note(
+                        panel,
+                        &format!("Report copied, and saved to {}", path.display()),
+                    ),
+                    Ok(path) => note(panel, &format!("Report saved to {}", path.display())),
                     Err(error) => link.out.note(format!("Could not save the report: {error}")),
                 }
             }
             let contents = link.file(Instant::now());
             // A failed write is tried again with the next change: each second's status is one.
-            if contents != written {
+            if contents != self.written {
                 if let Err(error) = replace(folder, &contents) {
                     link.out
                         .note(format!("Could not write to_game.json: {error}"));
                 }
-                written = contents;
+                self.written = contents;
             }
         }
+        Ok(changed)
     }
-    Ok(())
 }
 
 fn note(panel: &mut Panel, text: &str) {
@@ -1308,6 +1443,30 @@ fn replace(folder: &Path, contents: &str) -> std::io::Result<()> {
             Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             result => return result,
         }
+    }
+}
+
+/// Puts `text` on the clipboard, where the system has one BouBou can reach.
+fn copy(text: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::{io::Write, process::Stdio};
+        let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+        else {
+            return false;
+        };
+        let written = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+        child.wait().is_ok_and(|status| status.success()) && written
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        false
     }
 }
 

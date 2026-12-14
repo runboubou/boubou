@@ -145,13 +145,13 @@ exec "$@" </dev/null
 
     /// A new conversation. The runner holds one at a time and takes a moment to let go of the
     /// last one, so this keeps trying for a while.
-    pub(crate) fn session(&mut self, stopped: &AtomicBool) -> Result<Session> {
+    pub(crate) fn session(&mut self, push_to_talk: bool, stopped: &AtomicBool) -> Result<Session> {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             self.check()?;
             let session = TcpStream::connect_timeout(&self.address, Duration::from_secs(1))
                 .map_err(anyhow::Error::from)
-                .and_then(|stream| Session::connect(stream, self.address, false, stopped));
+                .and_then(|stream| Session::connect(stream, self.address, push_to_talk, stopped));
             match session {
                 Err(error) if !error.is::<crate::Cancelled>() && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(200));
@@ -311,6 +311,19 @@ impl Session {
 
     pub(crate) fn push_to_talk(&self) -> bool {
         self.push_to_talk
+    }
+
+    /// Ends this conversation and starts a new one on the same runner.
+    pub(crate) fn restart(
+        &mut self,
+        server: &mut Server,
+        push_to_talk: bool,
+        stopped: &AtomicBool,
+    ) -> Result<()> {
+        // The runner lets go of this conversation once its connection ends.
+        let _ = self.socket.get_ref().shutdown(std::net::Shutdown::Both);
+        *self = server.session(push_to_talk, stopped)?;
+        Ok(())
     }
 
     fn send(&mut self, pcm: &[i16]) -> Result<()> {
@@ -474,7 +487,7 @@ pub(super) fn from_browser(
     };
     let door = crate::serve::Door::open(door, cache, Some(api))?;
     while let Some(guest) = door.wait(stopped, || server.check())? {
-        let mut session = match server.session(stopped) {
+        let mut session = match server.session(false, stopped) {
             Ok(session) => session,
             Err(error) if error.is::<crate::Cancelled>() => return Err(error),
             Err(error) => {
@@ -490,6 +503,7 @@ pub(super) fn from_browser(
             &captured,
             stopped,
             false,
+            None,
         );
         if !browser.left() {
             return result;
@@ -876,6 +890,7 @@ time.sleep(20)
                     &captured,
                     &AtomicBool::new(false),
                     false,
+                    None,
                 );
                 drop(session);
                 runner.join().unwrap();
@@ -910,7 +925,7 @@ time.sleep(20)
             output: Arc::default(),
             readers: Vec::new(),
         };
-        server.session(&AtomicBool::new(false)).unwrap();
+        server.session(false, &AtomicBool::new(false)).unwrap();
         runner.join().unwrap();
     }
 

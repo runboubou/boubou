@@ -238,6 +238,8 @@ pub enum Mode {
 pub struct Report {
     pub note: String,
     pub turns: Vec<String>,
+    pub mods: Vec<String>,
+    pub log: String,
 }
 
 impl Message {
@@ -419,10 +421,24 @@ impl Message {
                     Err("a status is BouBou's or the game's, whole".into())
                 }
             }
-            Body::Report(report) => rule(
-                report.turns.iter().all(|turn| turn_id(turn)),
-                "report turns are turn ids",
-            ),
+            Body::Report(report) => {
+                rule(
+                    report.turns.iter().all(|turn| turn_id(turn)),
+                    "report turns are turn ids",
+                )?;
+                let mods = &report.mods;
+                rule(
+                    mods.len() <= 500
+                        && mods.iter().enumerate().all(|(i, id)| {
+                            (1..=100).contains(&id.chars().count()) && !mods[..i].contains(id)
+                        }),
+                    "report mods are at most 500 unique ids of 1 to 100 characters",
+                )?;
+                rule(
+                    log_path(&report.log),
+                    "report log is a relative path, with at most two ../ at its start",
+                )
+            }
         }
     }
 }
@@ -500,6 +516,22 @@ fn game_id(text: &str) -> bool {
 
 fn turn_id(text: &str) -> bool {
     numbered(text, &['g', 'b'])
+}
+
+/// A path like `../../console.txt`: names of `A-Za-z0-9_.-` that start with no dot, between `/`.
+fn log_path(text: &str) -> bool {
+    let mut rest = text;
+    for _ in 0..2 {
+        rest = rest.strip_prefix("../").unwrap_or(rest);
+    }
+    text.len() <= 100
+        && rest.split('/').all(|name| {
+            !name.starts_with('.')
+                && !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        })
 }
 
 fn flat(facts: &Flat) -> Result<(), String> {

@@ -6,7 +6,7 @@ use super::*;
 const ALL: &[&str] = &["follow", "wait", "go_to_marker", "rest", "give_item"];
 
 /// Protocol v1's test vectors, copied unchanged; source commit
-/// 08784361c545e4bdd04626433b089ce3c5e37efa.
+/// ba1a944c659b50dc9e739c589ec50dac92e43c26.
 fn vectors(name: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/link/vectors")
@@ -166,6 +166,14 @@ impl Runner {
         let done = json!({"type": "response.done", "response": response("completed")});
         self.events.push_back(done);
         self.active = Some(id);
+    }
+
+    /// The held speech ended: the server hears it and answers by itself.
+    fn hear(&mut self, heard: &str) {
+        self.events.push_back(json!({
+            "type": "conversation.item.input_audio_transcription.completed", "transcript": heard,
+        }));
+        self.create(&json!({"response": {}}));
     }
 
     /// Hands the link what the server sent, and takes its answers.
@@ -348,7 +356,7 @@ fn replay(name: &str, scenario: &Value) {
                         .iter()
                         .any(|s| !statuses(&written).contains(s))
                     {
-                        link.heartbeat(false);
+                        link.heartbeat(false, false);
                     }
                     let contents = link.file(now);
                     assert!(contents.is_ascii(), "{why}");
@@ -429,6 +437,15 @@ impl Game {
         self.send(json!({"t": "turn", "id": id, "gen": r#gen, "input": input, "state": {"health": 100}, "offered": ALL}));
     }
 
+    /// The player holds the key, says `heard` and lets go.
+    fn speak(&mut self, heard: &str) {
+        self.link.speech(self.now);
+        self.runner.take(&mut self.link);
+        self.link.spoken(self.now);
+        self.runner.hear(heard);
+        self.step(0);
+    }
+
     /// Lets `ms` pass, then runs one round of BouBou's loop.
     fn step(&mut self, ms: u64) {
         self.now += Duration::from_millis(ms);
@@ -481,6 +498,9 @@ fn liquid_models_and_newer_games_are_refused() {
     let mut game = Game::new(Ready::liquid(), vec![]);
     assert_eq!(game.mail()[0]["error"]["code"], "unsupported_model");
     assert!(game.link.session().is_none());
+    assert!(
+        matches!(&game.link.out.shown[..], [Shown::Note(note)] if note.starts_with("Cannot link"))
+    );
     game.turn("g1", 1, "Hi");
     assert!(game.runner.inputs.is_empty());
 
@@ -621,7 +641,7 @@ fn only_status_goes_out_while_paused_stale_or_full() {
     game.status(0, true);
     game.turn("g1", 1, "Tell me everything.");
     game.step(100);
-    game.link.heartbeat(false);
+    game.link.heartbeat(false, false);
     let kinds = |mail: Vec<Value>| {
         mail.iter()
             .map(|m| m["t"].as_str().unwrap().to_owned())
@@ -643,7 +663,7 @@ fn only_status_goes_out_while_paused_stale_or_full() {
     game.now += STALE;
     game.turn("g3", 3, "Hello?");
     game.step(100);
-    game.link.heartbeat(false);
+    game.link.heartbeat(false, false);
     assert_eq!(kinds(game.mail()), ["say", "status"]);
     assert_eq!(game.says(), ["Short."]);
 }
@@ -773,7 +793,7 @@ fn a_memory_reply_without_summary_and_facts_changes_nothing() {
 }
 
 #[test]
-fn a_report_bundles_the_turns_without_the_user_name() {
+fn a_report_bundles_the_turns_mods_and_game_log_without_the_user_name() {
     let mut game = Game::new(
         talk(),
         vec![Reply {
@@ -792,17 +812,36 @@ fn a_report_bundles_the_turns_without_the_user_name() {
         user.to_uppercase(),
         home.join("Games").display()
     );
-    game.send(json!({"t": "report", "note": note, "turns": ["g1"]}));
-    let bundle = game.link.out.report.take().expect("a bundle");
+    let folder = std::env::temp_dir().join(format!("boubou-link-report-{}", std::process::id()));
+    let mailbox = folder.join("data/mailbox");
+    fs::create_dir_all(&mailbox).unwrap();
+    let log = format!(
+        "{}\nloading ExampleMod from {}\nlast line\n",
+        "early ".repeat(1_000),
+        home.join("Games").display()
+    );
+    fs::write(folder.join("game.log"), log).unwrap();
+    let mods = ["ExampleMod", "MapPack"];
+    game.send(json!({"t": "report", "note": note, "turns": ["g1"], "mods": mods, "log": "../../game.log"}));
+    let mut report = game.link.out.report.take().expect("a report");
+    let bundle = game.link.bundle(&report, &mailbox);
     for part in [
         "She froze; <user> here, my files are in ~/Games",
         "qwen3.5-9b",
+        "Mods (2): ExampleMod, MapPack",
         "Hello.",
         "Hi.",
+        "loading ExampleMod from ~/Games\nlast line",
     ] {
         assert!(bundle.contains(part), "{part} in {bundle}");
     }
     assert!(!bundle.contains(&*home.to_string_lossy()));
+    // Only the log's last 4,000 characters.
+    assert!(!bundle.contains(&"early ".repeat(700)));
+    // A missing log leaves it out.
+    report.log = "../../missing.log".into();
+    assert!(!game.link.bundle(&report, &mailbox).contains("Game log"));
+    fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]
@@ -819,11 +858,11 @@ fn a_new_load_keeps_no_turn_of_the_last() {
     // The player loads a save: a new epoch empties the file and starts with its hello.
     let mut hello = vectors("valid.json")[0].clone();
     hello["e"] = json!("p8d2w6mf");
-    let report =
-        json!({"v": 1, "e": "p8d2w6mf", "s": 2, "t": "report", "note": "Odd.", "turns": []});
+    let report = json!({"v": 1, "e": "p8d2w6mf", "s": 2, "t": "report", "note": "Odd.", "turns": [], "mods": [], "log": "game.log"});
     game.file = format!("{hello}\n{report}\n");
     game.step(0);
-    let bundle = game.link.out.report.take().expect("a bundle");
+    let report = game.link.out.report.take().expect("a report");
+    let bundle = game.link.bundle(&report, &std::env::temp_dir());
     assert!(!bundle.contains("I like tea."), "{bundle}");
 }
 
@@ -836,7 +875,7 @@ fn a_restart_counts_the_lines_already_read_as_handled() {
     game.link = Link::new("q5n1c8vy".into(), talk());
     game.runner.restart();
     game.step(0);
-    game.link.heartbeat(false);
+    game.link.heartbeat(false, false);
     let mail = game.mail();
     assert_eq!(
         (&mail[0]["b"], &mail[1]["ack"]),
@@ -845,11 +884,47 @@ fn a_restart_counts_the_lines_already_read_as_handled() {
 }
 
 #[test]
-fn the_shipped_mailbox_folders_are_under_home_and_given_ones_follow() {
-    let given = std::env::temp_dir().join("mailbox");
+fn the_shipped_mailboxes_are_under_home_and_given_game_folders_follow() {
+    let given = std::env::temp_dir().join("game");
     let folders = folders(vec![given.clone()]);
-    let (shipped, rest) = folders.split_at(folders.len() - 1);
-    assert_eq!(rest, [given]);
     let home = dirs::home_dir().unwrap();
-    assert!(!shipped.is_empty() && shipped.iter().all(|f| f.starts_with(&home)));
+    let shipped = folders.iter().take_while(|f| f.starts_with(&home)).count();
+    let rest = &folders[shipped..];
+    assert!(shipped > 0 && !rest.is_empty());
+    assert!(rest.iter().all(|f| f.starts_with(&given) && f != &given));
+}
+
+#[test]
+fn a_speech_turn_cancels_the_reply_and_answers_with_what_was_heard() {
+    let reply = |tools, text, calls| Reply { tools, text, calls };
+    let replies = vec![
+        reply(ALL, "Let me think about that one.", &[]),
+        reply(
+            ALL,
+            "Here.",
+            &[("c1", "give_item", r#"{"item":"bandage"}"#)],
+        ),
+        reply(&[], "Take care with it.", &[]),
+    ];
+    let mut game = Game::new(talk(), replies);
+    game.send(json!({"t": "status", "ack": 0, "gen": 0, "paused": false, "state": {"bag": "bandage"}, "offered": ALL}));
+    game.turn("g1", 1, "Tell me a story.");
+    game.link.heartbeat(false, true);
+    assert_eq!(game.mail().last().unwrap()["mode"], "listening");
+    game.speak("Give me a bandage.");
+    let state = format!("{STATE_MARK} {{\"bag\":\"bandage\"}}");
+    assert_eq!(game.runner.inputs.last(), Some(&state));
+    let mail = game.mail();
+    let act = mail.iter().find(|m| m["t"] == "act").expect("an act");
+    assert_eq!(
+        (&act["turn"], &act["name"]),
+        (&json!("b1"), &json!("give_item"))
+    );
+    game.send(json!({"t": "result", "call": "c1", "status": "done"}));
+    game.step(0);
+    let mail = game.mail();
+    let says: Vec<_> = mail.iter().filter(|m| m["t"] == "say").collect();
+    assert!(says.iter().all(|say| say["turn"] == "b1"), "{says:?}");
+    assert!(says.iter().all(|say| say["heard"] == "Give me a bandage."));
+    assert_eq!(game.says(), ["Take care with it."]);
 }

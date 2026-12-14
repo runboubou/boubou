@@ -792,6 +792,7 @@ fn model_assets(id: &str, root: &Path, dir: &Path, prepare: Option<bool>) -> Res
 }
 
 /// Talks through this computer's audio devices, or through a browser page served at `door`.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     id: &str,
     cache: &Path,
@@ -800,7 +801,7 @@ pub fn run(
     manual: bool,
     voice: Option<&crate::profiles::Voice>,
     pipeline: &[String],
-    mailboxes: &[PathBuf],
+    mailboxes: Vec<PathBuf>,
 ) -> Result<()> {
     use std::sync::{
         Arc,
@@ -870,11 +871,6 @@ pub fn run(
                 &stopped,
             )
         }
-        None if !mailboxes.is_empty() => {
-            drop(session);
-            let ready = crate::link::Ready::modular(id);
-            crate::link::run(mailboxes, ready, Some((cache, &mut server)), &stopped)
-        }
         None => crate::live::microphone(
             cache,
             crate::live::Model::Modular(&mut server, &mut session),
@@ -883,6 +879,10 @@ pub fn run(
             voice
                 .map_or_else(|| language(id), |(_, language)| (*language).into())
                 .trim_end_matches(" (Whisper)"),
+            Some(&mut crate::link::Game::new(
+                mailboxes,
+                crate::link::Ready::modular(id),
+            )?),
         ),
     };
     crate::check_cancel(&stopped)?;
