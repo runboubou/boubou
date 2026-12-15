@@ -2300,6 +2300,155 @@ mod tests {
                            Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
 
     #[test]
+    fn realtime_negotiates_with_the_client_and_keeps_credentials_out_of_the_runner() {
+        use std::io::BufRead;
+        const FRAME: &[u8] = b"\x81\x82\x01\x02\x03\x04ik"; // Masked "hi".
+        const EXT: &str = "Sec-WebSocket-Extensions: permessage-deflate";
+        let cache = cache();
+        let key = super::key(&cache).unwrap();
+        let offer = format!("openai-insecure-api-key.{key}");
+        let standard = format!("Sec-WebSocket-Protocol: realtime, {offer}\r\n");
+        let split = format!(
+            "Sec-WebSocket-Protocol: {offer}\r\nsec-websocket-protocol: realtime, example\r\n"
+        );
+        let bearer = format!("Authorization: Bearer {key}\r\n");
+        let other = "sec-websocket-protocol: example\r\n";
+        let wait = Some(Duration::from_secs(5));
+        for (require_key, query, fields, browser, selected) in [
+            (false, "", standard, true, ""),
+            (true, "", split, true, other),
+            (true, "", bearer, false, other),
+            (true, &format!("&k%65y={key}"), String::new(), false, ""),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (door, links) =
+                loopback(&cache, offers(listener.local_addr().unwrap()), require_key);
+            let runner = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(wait).unwrap();
+                let mut reader = io::BufReader::new(&stream);
+                let mut sent = String::new();
+                while !sent.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut sent).unwrap(), 0);
+                }
+                let mut frame = [0; FRAME.len()];
+                reader.read_exact(&mut frame).unwrap();
+                assert_eq!(frame, FRAME);
+                let reply = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                     Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n{EXT}\r\n{selected}\r\n"
+                );
+                stream
+                    .write_all(&[reply.as_bytes(), b"\x81\x02hi"].concat())
+                    .unwrap();
+                sent
+            });
+            let mut client = TcpStream::connect(address(&links.here)).unwrap();
+            client.set_read_timeout(wait).unwrap();
+            let origin = if browser { "Origin: null\r\n" } else { "" };
+            let head = format!(
+                "GET /v1/realtime?model=boubou{query} HTTP/1.1\r\n{UPGRADE}{origin}{fields}\
+                 Cookie: private\r\n{EXT}; client_max_window_bits\r\n\r\n"
+            );
+            client
+                .write_all(&[head.as_bytes(), FRAME].concat())
+                .unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).unwrap();
+            assert!(reply.starts_with(b"HTTP/1.1 101 "));
+            let head = str::from_utf8(reply.strip_suffix(b"\r\n\r\n\x81\x02hi").unwrap()).unwrap();
+            assert!(!head.contains(&key) && !head.contains("example"));
+            let count = head
+                .to_ascii_lowercase()
+                .matches("sec-websocket-protocol:")
+                .count();
+            assert_eq!(count, usize::from(browser));
+            assert_eq!(head.contains("Sec-WebSocket-Protocol: realtime"), browser);
+            assert_eq!(head.contains(ANY_SITE), browser);
+            assert!(head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+            assert!(head.contains(EXT));
+            let sent = runner.join().unwrap();
+            assert!(sent.starts_with("GET /v1/realtime?model=boubou HTTP/1.1\r\n"));
+            assert!(sent.contains(&format!("{EXT}; client_max_window_bits\r\n")));
+            assert!(!sent.contains(&key));
+            for name in ["authorization:", "sec-websocket-protocol:", "cookie:"] {
+                assert!(!sent.to_ascii_lowercase().contains(name));
+            }
+            assert!(door.asks.try_recv().is_err());
+        }
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn realtime_checks_key_offers_before_profile_and_capacity() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        for require_key in [false, true] {
+            for api in [None, offers(server.local_addr().unwrap())] {
+                let modular = api.is_some();
+                let cache = cache();
+                let (door, links) = loopback(&cache, api, require_key);
+                fs::remove_dir_all(cache).unwrap();
+                let link = &links.here;
+                let key = key(link);
+                let upgrade = UPGRADE.replace("localhost", address(link));
+                let offer = format!("openai-insecure-api-key.{key}");
+                let send = |query: &str, headers: &str, protocols: &str| {
+                    let head = format!(
+                        "GET /v1/realtime{query} HTTP/1.1\r\n{upgrade}{headers}\
+                         Sec-WebSocket-Protocol: {protocols}\r\n\r\n"
+                    );
+                    let reply = request(link, &head);
+                    assert!(!reply.contains(key) && !reply.contains("openai-insecure-api-key"));
+                    assert!(!reply.contains("Sec-WebSocket-Protocol:"));
+                    reply
+                };
+                let site = "Origin: null\r\n";
+                let valid = format!("realtime, {offer}");
+                let talk = format!(
+                    "GET /talk HTTP/1.1\r\n{upgrade}{site}Sec-WebSocket-Protocol: {valid}\r\n\r\n"
+                );
+                assert!(request(link, &talk).starts_with("HTTP/1.1 404 "));
+                for bad in ["", "wrong", "unused", "DUMMY"] {
+                    let offered = format!("realtime, openai-insecure-api-key.{bad}");
+                    api_refusal(&send("", "", &offered), 401, "invalid_api_key");
+                }
+                let _phone = plain(link, key).unwrap();
+                for invalid in [
+                    &offer,
+                    "realtime, openai-insecure-api-key",
+                    "realtime, OpenAI-Insecure-API-Key.wrong",
+                    "realtime, two words",
+                ] {
+                    api_error(&send("", site, invalid), 400, "invalid_request");
+                }
+                let auth = format!("{site}Authorization: Bearer {key}\r\n");
+                let wrong = "openai-insecure-api-key.wrong";
+                let repeated = format!("{valid}\r\nSec-WebSocket-Protocol: {wrong}");
+                for reply in [
+                    send("", &auth, &valid),
+                    send(&format!("?k%65y={key}"), site, &valid),
+                    send("", site, &format!("{valid}, {offer}")),
+                    send("", site, &repeated),
+                ] {
+                    api_error(&reply, 400, "ambiguous_credentials");
+                }
+                let invalid = send("", site, &format!("realtime, {wrong}"));
+                api_error(&invalid, 401, "invalid_api_key");
+                api_error(&send("", site, "realtime"), 401, "invalid_api_key");
+                let reply = send("", site, &valid);
+                if modular {
+                    api_error(&reply, 409, "busy");
+                } else {
+                    api_error(&reply, 400, "unsupported_profile");
+                }
+                assert!(door.asks.try_recv().is_err());
+            }
+        }
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
     fn malformed_upgrades_never_reach_the_model_server() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
@@ -2604,6 +2753,10 @@ mod tests {
                 ("", "Authorization: Bearer unused\r\n"),
                 ("", "Authorization: Bearer dummy\r\n"),
                 ("", "Authorization: Bearer wrong\r\n"),
+                (
+                    "",
+                    "Sec-WebSocket-Protocol: realtime, openai-insecure-api-key.DUMMY\r\n",
+                ),
                 ("", "Sec-Fetch-Site: same-origin\r\n"),
                 (
                     "",
