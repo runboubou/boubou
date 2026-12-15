@@ -118,18 +118,29 @@ async def push_to_talk():
 
 
 def check_prompts(voice):
+    voice["leave_tool_use_to_the_client"]()
+    reply = voice["reply_rule"]
+    options = ["--tts", "supertonic", "--supertonic_tts_lang", "en"]
+    rule = reply("supertonic:3", options, ["--supertonic_tts_lang", "fr", "--enable_lang_prompt"])
+    assert rule == "Always reply in French."
+    extra = ["--tts", "qwen3", "--supertonic-tts-lang=it",
+             "--qwen3_tts_language", "french", "--qwen3-tts-language=german"]
+    assert reply("supertonic:3", options, extra) == "Always reply in German."
+    kokoro = reply("kokoro:82m-whisper", ["--tts", "kokoro"], ["--kokoro_lang_code", "e"])
+    assert kokoro == "Reply in the language of the user's latest message."
+    voice["set_reply_language"](rule)
     from speech_to_speech.LLM.text_prompt import build_text_system_prompt
     from speech_to_speech.LLM.voice_prompt import build_voice_system_prompt
 
-    voice["leave_tool_use_to_the_client"]()
-    rule = "Always reply in French."
-    voice["set_reply_language"](rule)
     for build in (build_voice_system_prompt, build_text_system_prompt):
         for instructions in (voice["PROMPT"], "You are Grace.", "You are Mara.", "Return JSON only."):
             prompt = build(instructions)
             assert prompt.count(instructions) == 1 and prompt.count(rule) == 1, prompt
             assert prompt.index(instructions) < prompt.index(rule), prompt
             assert ("You are Boubou" in prompt) == (instructions == voice["PROMPT"]), prompt
+        hinted = build("Persona.", language_name="german")
+        assert hinted.count("Please reply to my message in german.") == 1 and rule not in hinted, hinted
+        assert build("Persona.").count(rule) == 1
     spoken = build_voice_system_prompt("Persona.")
     assert "Keep replies brief" in spoken and "Speech is the default" not in spoken, spoken
     written = build_text_system_prompt("Persona.")

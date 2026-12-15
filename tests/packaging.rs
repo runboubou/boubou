@@ -1163,7 +1163,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             prompt = argv[argv.index("--init_chat_prompt") + 1]
             assert prompt == voice["PROMPT"] and prompt.startswith("You are Boubou, "), prompt
             assert argv.count("--init_chat_prompt") == 1, argv
-            assert argv[-2:] == ["--enable_lang_prompt", "false"], argv
+            assert argv[-1] == "--enable_lang_prompt" and argv.count("--enable_lang_prompt") == 1, argv
             messages = []
             for text in ("Tell me a long story.", "Stop. What is the capital of France?"):
                 chat._append_user_message(messages, text)
@@ -1187,11 +1187,11 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                 "Hello big", [("world", 0, 0)]
             )
             # A game's tools are called as its instructions say, not sparingly; speaking rules stay.
-            assert voice_prompt.VOICE_SYSTEM_PROMPT_TAIL == (
+            assert voice_prompt.build_voice_system_prompt("Persona.") == (
                 "## Voice Rules\n- Keep replies brief.\n- Never mention tools.\n"
                 "- Always reply in English.\n"
-            ), voice_prompt.VOICE_SYSTEM_PROMPT_TAIL
-            assert llm.text_prompt.TEXT_SYSTEM_PROMPT_TAIL == (
+            )
+            assert llm.text_prompt.build_text_system_prompt("Persona.") == (
                 "## Text Rules\n- Use markdown.\n- Always reply in English.\n"
             )
 
@@ -1230,6 +1230,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
 """
         llm.voice_prompt = voice_prompt
         llm.text_prompt = types.SimpleNamespace(TEXT_SYSTEM_PROMPT_TAIL="## Text Rules\n- Use markdown.\n")
+        voice_prompt.build_voice_system_prompt = lambda *a, **kw: voice_prompt.VOICE_SYSTEM_PROMPT_TAIL
+        llm.text_prompt.build_text_system_prompt = lambda *a, **kw: llm.text_prompt.TEXT_SYSTEM_PROMPT_TAIL
         sys.modules["speech_to_speech.LLM.voice_prompt"] = voice_prompt
         sys.modules["speech_to_speech"] = package
         sys.modules["speech_to_speech.s2s_pipeline"] = pipeline

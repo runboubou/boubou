@@ -89,14 +89,41 @@ def multilingual_profile(model_id):
     return model_id.endswith("-whisper") or model_id == "chattts:whisper"
 
 
-def reply_rule(model_id, options):
+def option(args, name):
+    """The runner accepts both spellings and the last value wins."""
+    for i in range(len(args) - 1, -1, -1):
+        key, equals, value = args[i].partition("=")
+        if key.replace("_", "-") == name:
+            return value if equals or i + 1 == len(args) else args[i + 1]
+
+
+def reply_rule(model_id, options, extra=()):
+    follow = "Reply in the language of the user's latest message."
     language = os.environ.get("BOUBOU_REPLY_LANGUAGE")
+    # Pipeline options come after the profile and --voice/--language. Only the active
+    # synthesizer's options count: upstream also accepts flags for inactive backends.
+    tts = option(extra, "--tts") or option(options, "--tts")
+    flag = {"qwen3": "--qwen3-tts-language", "supertonic": "--supertonic-tts-lang",
+            "pocket": "--pocket-tts-language", "omnivoice": "--omnivoice-language",
+            "facebookMMS": "--tts-language", "kokoro": "--kokoro-lang-code"}.get(tts)
+    if flag and (selected := option(extra, flag)):
+        selected = selected.lower()
+        if selected in ("auto", "na"):
+            return follow
+        if tts == "kokoro":
+            if multilingual_profile(model_id):
+                return follow
+            selected = {"a": "en", "b": "en", "e": "es", "f": "fr", "h": "hi",
+                        "i": "it", "j": "ja", "p": "pt", "z": "zh"}.get(selected, selected)
+        if tts == "pocket":
+            selected = selected.split("_")[0]
+        from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
+        language = WHISPER_LANGUAGE_TO_LLM_LANGUAGE.get(selected, selected).capitalize()
     if not language:
         if multilingual_profile(model_id):
-            return "Reply in the language of the user's latest message."
+            return follow
         # Each stock Pocket config speaks one language, named first: french_24l is French.
-        if "--pocket_tts_language" in options:
-            config = options[options.index("--pocket_tts_language") + 1]
+        if tts == "pocket" and (config := option(options, "--pocket-tts-language")):
             language = config.split("_")[0].capitalize()
         else:
             language = "English"
@@ -253,11 +280,18 @@ def leave_tool_use_to_the_client():
 
 
 def set_reply_language(rule):
-    """Both prompt builders append their rules after the session or response instructions."""
+    """Install before the handlers import the builders. An opt-in speech recognition
+    hint supplies the rule for that turn. Text and unrecognized speech use the profile."""
     from speech_to_speech.LLM import text_prompt, voice_prompt
 
-    voice_prompt.VOICE_SYSTEM_PROMPT_TAIL += f"- {rule}\n"
-    text_prompt.TEXT_SYSTEM_PROMPT_TAIL += f"- {rule}\n"
+    def with_language(build):
+        def prompt(*args, language_name=None, **kwargs):
+            text = build(*args, language_name=language_name, **kwargs)
+            return text if language_name else f"{text.rstrip()}\n- {rule}\n"
+        return prompt
+
+    voice_prompt.build_voice_system_prompt = with_language(voice_prompt.build_voice_system_prompt)
+    text_prompt.build_text_system_prompt = with_language(text_prompt.build_text_system_prompt)
 
 
 def end_input_on_request():
@@ -554,21 +588,20 @@ def run(command, model, cache, manifest, *extra):
                 filter(None, (os.environ.get(key), "127.0.0.1,localhost,::1"))
             )
         options = arguments(model, cache, manifest, work)
-        if not any(arg.partition("=")[0] in ("--init_chat_prompt", "--init-chat-prompt") for arg in extra):
+        if option(extra, "--init-chat-prompt") is None:
             options += ["--init_chat_prompt", PROMPT]
         if model.startswith(("kokoro:", "kitten-tts:")):
             link_espeak_data(work)
+        set_reply_language(reply_rule(model, options, extra))
         from speech_to_speech.s2s_pipeline import run_pipeline_command
         preserve_qwen_user_turns()
         keep_heard_wide_text()
         leave_tool_use_to_the_client()
-        set_reply_language(reply_rule(model, options))
         end_input_on_request()
         read_aloud()
         # Upstream sets this to its package directory during import.
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
-        # Upstream's optional hint from speech recognition could name a second, different language.
-        run_pipeline_command(command, [*options, *extra, "--enable_lang_prompt", "false"])
+        run_pipeline_command(command, [*options, *extra])
 
 
 if __name__ == "__main__":
