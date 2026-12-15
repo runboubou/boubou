@@ -10,7 +10,7 @@ Use the printed API URL as the base for the paths below. It already ends in `/v1
 
 ## Choosing a connection
 
-Connect only to the address printed by `boubou serve`. The modular voice runner uses a separate loopback port and a fresh credential on each launch. Boubou supplies it after admitting the request. The public API key and robot approvals work only at the gateway.
+Connect only to the address printed by `boubou serve`. The modular voice runner uses a separate loopback port and a fresh credential on each launch. Boubou supplies it after admitting the request. The [packaged Linux language model](packaging/qwen/README.md#x86-64-linux-with-an-nvidia-gpu) uses a private Unix socket and exposes no TCP port. The public API key and robot approvals work only at the gateway.
 
 On a shared computer or behind a proxy, check that `boubou serve --help` lists `--require-key`. Run `boubou serve kokoro:82m --local --require-key`. Put BouBou options before any pipeline overrides such as `--tts`.
 

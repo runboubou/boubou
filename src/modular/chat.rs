@@ -1185,6 +1185,26 @@ time.sleep(20)
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_packaged_language_model_is_private_to_its_linux_runner() {
+        let output = Command::new("python3")
+            .args([
+                "-I",
+                "-B",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/packaging/qwen/test_cuda.py"),
+                "Launch",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            !stderr.contains("PRIVATE"),
+            "Model stderr reached the runner"
+        );
+    }
+
     #[test]
     fn a_missing_or_invalid_private_channel_stops_before_model_loading() {
         let output = Command::new("python3")

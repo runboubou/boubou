@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -542,6 +543,9 @@ def order_replies(unit, link_line=None):
                 if isinstance(output, EndOfResponse):
                     end = output
                     if end.error:
+                        # The Responses handler can copy raw stream errors into this event.
+                        if message := getattr(provider, "private_model_error", None):
+                            end.error = message
                         start_cleanup(key)
                 else:
                     yield output
@@ -1100,7 +1104,7 @@ def read_aloud():
     server.create_app = with_speech
 
 
-def run(command, model, cache, manifest, *extra):
+def run(command, model, cache, manifest, *extra, prepare=None):
     listener, runner_key = private_channel()
     link_key = os.environ.pop("BOUBOU_LINK_KEY", None)
     # Keep model-name aliases and compiled caches outside the verified package.
@@ -1122,7 +1126,10 @@ def run(command, model, cache, manifest, *extra):
             os.environ[key] = ",".join(
                 filter(None, (os.environ.get(key), "127.0.0.1,localhost,::1"))
             )
-        options = arguments(model, cache, manifest, work)
+        if prepare is None:
+            options, provider = arguments(model, cache, manifest, work), nullcontext()
+        else:
+            options, provider = prepare(model, cache, manifest, work)
         if option(extra, "--init-chat-prompt") is None:
             options += ["--init_chat_prompt", PROMPT]
         if model.startswith(("kokoro:", "kitten-tts:")):
@@ -1139,7 +1146,8 @@ def run(command, model, cache, manifest, *extra):
         read_aloud()
         # Upstream sets this to its package directory during import.
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
-        run_pipeline_command(command, [*options, *extra])
+        with provider:
+            run_pipeline_command(command, [*options, *extra])
 
 
 if __name__ == "__main__":

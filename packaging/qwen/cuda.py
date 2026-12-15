@@ -1,19 +1,20 @@
 """Run the pinned HF conversation on an NVIDIA GPU, using only assets prepared by Boubou."""
 
-import ctypes
 import importlib.util
 import json
+import logging
 import os
-import signal
 import socket
 import subprocess
 import sys
 import sysconfig
 import threading
 import time
+from contextlib import ExitStack, contextmanager
+from functools import partial
+from http.client import HTTPResponse
 from pathlib import Path
-from urllib.error import URLError
-from urllib.request import ProxyHandler, build_opener
+from tempfile import mkdtemp
 
 HERE = Path(__file__).resolve().parent
 # The macOS entry owns process setup, the chosen voices and the SDK fixes. Only engines and weights differ.
@@ -35,36 +36,257 @@ TTS = {
 }
 
 
-def llama_server(model, work):
-    """Serve the language model with llama.cpp, upstream's lighter CUDA setup, and return the pipeline's LLM options."""
-    with socket.socket() as reserved:
-        reserved.bind(("127.0.0.1", 0))
-        port = reserved.getsockname()[1]
-    libc = ctypes.CDLL(None)
-    with (work / "llama-server.log").open("wb") as log:
-        server = subprocess.Popen(
-            [voice.RUNNER / "llama-b11960/llama-server", "-m", model, "--alias", "qwen", "--host", "127.0.0.1",
-             "--port", str(port), "-ngl", "999", "-c", "32768", "-np", "1", "-fa", "on", "--reasoning", "off",
-             "--no-mmproj", "--no-webui", "--offline"],
-            # llama.cpp uses the CUDA libraries installed with PyTorch, and stops when this process does.
-            env=dict(os.environ, LD_LIBRARY_PATH=str(Path(sysconfig.get_paths()["purelib"], "nvidia/cu13/lib"))),
-            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-            preexec_fn=lambda: libc.prctl(1, signal.SIGKILL),  # PR_SET_PDEATHSIG
-        )
-    health = build_opener(ProxyHandler({}))
-    deadline = time.monotonic() + 120
-    while True:
+# An inert selector for the pinned handler. Even an unmodified HTTP client
+# cannot turn this into a request to a network service.
+MODEL_URL = "boubou://model/v1"
+START_TIMEOUT = 120
+
+# The runner already has threads when it builds the LLM. Set PR_SET_PDEATHSIG
+# in a fresh interpreter, outside the interval between fork and exec. Check for
+# parent loss before prctl took effect as well.
+START_MODEL = """
+import ctypes, os, signal, sys
+if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != int(sys.argv[1]):
+    sys.exit(1)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
+class ModelError(RuntimeError):
+    """Only these fixed messages may reach the launcher's startup diagnostics."""
+
+
+def stop_model(server):
+    server.kill()
+    try:
+        server.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        raise ModelError("The packaged language model did not stop.") from None
+
+
+def model_peer(sock, server):
+    # The first field of Linux's struct ucred is the peer PID. Check after
+    # connect and before sending anything, including the readiness probe.
+    return sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED) == server.pid and server.poll() is None
+
+
+def ready_socket(server, address):
+    while server.poll() is None:
         try:
-            with health.open(f"http://127.0.0.1:{port}/health", timeout=1):
-                break
-        except (URLError, ConnectionError):
-            if server.poll() is not None or time.monotonic() > deadline:
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(1)
+                probe.connect(address)
+                if not model_peer(probe, server):
+                    break
+                probe.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                with HTTPResponse(probe) as response:
+                    response.begin()
+                    if (response.status == 200 and json.loads(response.read(256)) == {"status": "ok"}
+                            and server.poll() is None):
+                        return
+                    if response.status != 503:
+                        break
+        except (ConnectionRefusedError, TimeoutError):
+            pass
+        time.sleep(0.1)
+    raise ModelError("Could not start the packaged language model.")
+
+
+@contextmanager
+def socket_directory():
+    # Keep --host short and free of commas regardless of TMPDIR.
+    directory = Path(mkdtemp(dir="/tmp", prefix="boubou-"))
+    original = directory.lstat()
+    try:
+        with ExitStack() as cleanup:
+            fd = os.open(directory, os.O_DIRECTORY | os.O_PATH | os.O_NOFOLLOW)
+            cleanup.callback(os.close, fd)
+            if not os.path.samestat(original, os.fstat(fd)):
+                raise ModelError("Could not start the packaged language model.")
+            pinned = Path(f"/proc/self/fd/{fd}")
+            cleanup.callback((pinned / "model.sock").unlink, missing_ok=True)
+            yield pinned
+    finally:
+        # A failed bind can outlive the original name. Remove only our empty
+        # directory, including when opening it failed.
+        if os.path.samestat(original, directory.lstat()):
+            directory.rmdir()
+
+
+def bind_model(model, ready, stack):
+    with socket_directory() as directory:
+        env = {k: os.environ[k] for k in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER") if k in os.environ}
+        env["LD_LIBRARY_PATH"] = str(Path(sysconfig.get_paths()["purelib"], "nvidia/cu13/lib"))
+        server = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-S", "-c", START_MODEL, str(os.getpid()),
+             voice.RUNNER / "llama-b11960/llama-server", "-m", model, "--alias", "qwen", "--host", "model.sock",
+             "-ngl", "999", "-c", "32768", "-np", "1", "-fa", "on", "--reasoning", "off",
+             "--no-mmproj", "--no-webui", "--offline", "--log-disable"],
+            cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        stack.callback(stop_model, server)
+
+        # A per-read timeout alone cannot bound trickling health or warm-up replies.
+        def deadline():
+            if not ready.wait(START_TIMEOUT):
                 server.kill()
-                tail = (work / "llama-server.log").read_text(errors="replace")[-2000:]
-                raise RuntimeError(f"llama-server did not start (exit {server.poll()}):\n{tail}") from None
-            time.sleep(0.1)
-    return ["--llm_backend", "responses-api", "--model_name", "qwen",
-            "--responses_api_base_url", f"http://127.0.0.1:{port}/v1", "--responses_api_api_key", ""]
+
+        watch = threading.Thread(target=deadline, daemon=True)
+        watch.start()
+        stack.callback(watch.join)
+        stack.callback(ready.set)
+
+        # Pin the socket inode. Drop the name and directory before probing,
+        # even if the runner will be killed while the model is still loading.
+        while server.poll() is None:
+            try:
+                fd = os.open(directory / "model.sock", os.O_PATH | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                time.sleep(0.1)
+                continue
+            stack.callback(os.close, fd)
+            return f"/proc/self/fd/{fd}", server
+        raise ModelError("Could not start the packaged language model.")
+
+
+@contextmanager
+def model_socket(model, warmed=None):
+    """Serve the verified GGUF on a socket owned by this launch."""
+    with ExitStack() as stack:
+        try:
+            ready = warmed or threading.Event()
+            address, server = bind_model(model, ready, stack)
+            ready_socket(server, address)
+            if warmed is None:
+                ready.set()
+        except Exception:
+            raise ModelError("Could not start the packaged language model.") from None
+        yield address, server
+
+
+@contextmanager
+def llama_server(model, warmed=None):
+    import httpcore
+    import httpx
+
+    class Backend(httpcore.NetworkBackend):
+        def connect_unix_socket(self, *args, **kwargs):
+            # A request already inside connect can outlive close() and see a
+            # recycled descriptor number. Authenticate the actual connection.
+            stream = httpcore.SyncBackend().connect_unix_socket(*args, **kwargs)
+            if not model_peer(stream.get_extra_info("socket"), server):
+                stream.close()
+                raise httpcore.ConnectError("The packaged language model stopped.")
+            return stream
+
+    class Transport(httpx.HTTPTransport):
+        def __init__(self):
+            # HTTPX 0.28.1 exposes uds but not httpcore's network_backend.
+            self._pool = httpcore.ConnectionPool(uds=address, network_backend=Backend())
+
+    with model_socket(model, warmed) as (address, server), httpx.Client(
+        transport=Transport(), trust_env=False, follow_redirects=False,
+    ) as http:
+        yield http, server
+
+
+@contextmanager
+def private_request():
+    # SDK debug logs can contain entire prompts, headers and socket paths.
+    # Suppress only this synchronous request, even if it outlives the runner.
+    sender = threading.current_thread()
+
+    def other_thread(record):
+        return threading.current_thread() is not sender
+
+    with ExitStack() as stack:
+        for name in ("openai._base_client", "openai._response", "httpx", "httpcore.connection", "httpcore.http11"):
+            logger = logging.getLogger(name)
+            logger.addFilter(other_thread)
+            stack.callback(logger.removeFilter, other_thread)
+        yield
+
+
+@contextmanager
+def local_model(model):
+    """Bind the LLM client before the handler captures it for summaries and warm-up."""
+    from openai import OpenAI
+    from openai.types.chat import ChatCompletion
+    from openai.types.responses import Response
+    from speech_to_speech.LLM import base_openai_compatible_language_model as llm
+
+    create = llm.OpenAI
+    http = server = None
+    warmed = threading.Event()
+
+    def valid_warmup(reply):
+        # The SDK builds typed responses even when required fields are missing.
+        # The pinned handlers ask for a text greeting and discard the result.
+        if getattr(reply, "error", None) is not None:
+            return False
+        if isinstance(reply, Response):
+            return reply.status == "completed" and any(
+                item.type == "message" and item.role == "assistant" and item.status == "completed"
+                and any(part.type == "output_text" and part.text.strip() for part in item.content)
+                for item in reply.output
+            )
+        if isinstance(reply, ChatCompletion):
+            choice, = reply.choices
+            return (choice.finish_reason == "stop" and choice.message.role == "assistant"
+                    and bool(choice.message.content.strip()))
+        return False
+
+    def redact_trace(_event, details):
+        # httpcore 1.0.9 logs these details after the trace callback. A bad
+        # chunk can put raw bytes in the exception long after request() returns.
+        if "exception" in details:
+            details["exception"] = type(details["exception"]).__name__
+
+    class Client(OpenAI):
+        private_model_error = "The packaged language model request failed."
+
+        def _prepare_request(self, request):
+            # The SDK calls this before every send, including retries on copies.
+            if http.is_closed or server.poll() is not None:
+                raise ModelError(self.private_model_error)
+            super()._prepare_request(request)
+            request.extensions["trace"] = redact_trace
+
+        def request(self, *args, **kwargs):
+            try:
+                with private_request():
+                    reply = super().request(*args, **kwargs)
+                if not warmed.is_set():
+                    if server.poll() is not None or not valid_warmup(reply):
+                        raise ModelError("The packaged language model did not warm up.")
+                    warmed.set()
+                return reply
+            except ModelError:
+                raise
+            except Exception:
+                # The SDK includes the response body in status errors.
+                raise ModelError(self.private_model_error) from None
+
+    with ExitStack() as stack:
+        def client(*, base_url, api_key):
+            nonlocal http, server
+            if base_url != MODEL_URL:
+                return create(base_url=base_url, api_key=api_key)
+            if http is None:
+                http, server = stack.enter_context(llama_server(model, warmed))
+            else:
+                # The pool builds and warms each handler in turn before serving.
+                warmed.clear()
+            # The SDK's with_options() copies reuse this HTTP client. Explicit
+            # empty values keep ambient provider credentials out of every copy.
+            return Client(http_client=http, base_url="http://localhost/v1", api_key="",
+                          organization="", project="", webhook_secret="")
+
+        llm.OpenAI = client
+        try:
+            yield
+        finally:
+            llm.OpenAI = create
 
 
 def warm_librosa():
@@ -119,15 +341,17 @@ def arguments(model_id, cache, manifest, work):
     return [
         "--vad", "silero", "--smart_turn_model_path", str(cache / "smart-turn/smart-turn-v3.2-cpu.onnx"),
         "--stt", "parakeet-tdt", "--parakeet_tdt_device", "cuda",
-        *llama_server(model, work),
+        "--llm_backend", "responses-api", "--model_name", "qwen",
+        "--responses_api_base_url", MODEL_URL, "--responses_api_api_key", "",
         *TTS[family](tts),
-    ]
+    ], local_model(model)
 
 
-# run() builds the pipeline from voice.py's module-level mapping.
-voice.arguments = arguments
-run = voice.run
+run = partial(voice.run, prepare=arguments)
 
 if __name__ == "__main__":
     # Boubou owns the microphone and speakers; the pipeline serves the Realtime API on loopback.
-    run("serve", *sys.argv[1:])
+    try:
+        run("serve", *sys.argv[1:])
+    except ModelError as error:
+        sys.exit(str(error))

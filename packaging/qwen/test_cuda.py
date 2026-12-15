@@ -1,0 +1,361 @@
+"""Run Launch with stock Linux Python. Run the full suite with the pinned Linux interpreter."""
+
+import json
+import os
+import signal
+import socket
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cuda
+
+
+# Each invocation is a real child with its own listening socket. Record synthetic
+# requests outside its working directory so the test can check cleanup.
+SERVER = r'''
+import json, os, sys, time
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from socketserver import UnixStreamServer
+
+record = Path(sys.argv[sys.argv.index("-m") + 1])
+host = sys.argv[sys.argv.index("--host") + 1]
+assert sys.dont_write_bytecode
+assert host.endswith(".sock") and "--port" not in sys.argv
+assert not any("PRIVATE" in value for value in [*sys.argv, *os.environ.values()])
+assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+work = Path.cwd()
+assert work.stat().st_mode & 0o777 == 0o700
+record.write_text(json.dumps([os.getpid(), str(work), host]) + "\n")
+print("PRIVATE " + str(record), file=sys.stderr, flush=True)
+if record.name == "moved":
+    work.rename(record.parent / "original")
+    work.mkdir(mode=0o700)
+    (work / "keep").touch()
+    sys.exit(7)
+if record.name == "exit":
+    sys.exit(7)
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, body, status=200):
+        self.send_response_only(status)
+        if status == 307:
+            self.send_header("Location", "http://localhost/redirected")
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_GET(self):
+        assert self.path == "/health"
+        assert not work.exists()
+        if record.name == "stalled":
+            time.sleep(20)
+        if record.name == "redirect":
+            return self.reply("PRIVATE", 307)
+        if record.name == "broken":
+            return self.reply({"status": "PRIVATE"})
+        if not hasattr(self.server, "loaded"):
+            self.server.loaded = True
+            return self.reply({}, 503)
+        self.reply({"status": "ok"})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with record.open("a") as log:
+            print(json.dumps([self.path, dict(self.headers), body]), file=log)
+        if record.name == "bad-warmup":
+            return self.reply({"error": {"message": "PRIVATE"}}, 400)
+        if record.name == "failed-warmup":
+            return self.reply({"status": "failed", "error": {"message": "PRIVATE"}})
+        if record.name == "post-redirect":
+            return self.reply("PRIVATE", 307)
+        if body.get("stream"):
+            if "drop reply" in str(body):
+                return
+            self.send_response_only(200)
+            self.send_header("Content-Type", "text/event-stream")
+            if "broken chunk" in str(body):
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"PRIVATE\r\n")
+                return
+            self.end_headers()
+            if "fail reply" in str(body):
+                self.wfile.write(b'data: {"type":"error","message":"PRIVATE"}\n\n')
+            else:
+                self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n'
+                                 b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n')
+            return
+        text = '{"user_summary":"asked","assistant_summary":"said"}'
+        if self.path == "/v1/chat/completions":
+            message = {"role": "assistant", "content": text}
+            result = {"choices": [{"message": message, "finish_reason": "stop"}]}
+        else:
+            message = {"type": "message", "role": "assistant", "id": "m", "status": "completed",
+                       "content": [{"type": "output_text", "text": text, "annotations": []}]}
+            result = {"status": "completed", "output": [message]}
+        if record.name == "missing-output":
+            del message["content"]
+        if record.name == "conflicting-error":
+            result["error"] = {"message": "PRIVATE"}
+        self.reply(result)
+
+with UnixStreamServer(host, Handler) as server:
+    server.serve_forever()
+'''
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
+        self.enterContext(patch.object(cuda.voice, "RUNNER", self.dir))
+        exe = self.dir / "llama-b11960/llama-server"
+        exe.parent.mkdir()
+        # A shebang gets one argument. Keep the verified interpreter tree unchanged.
+        exe.write_text(f"#!{sys.executable} -IBS\n" + SERVER)
+        exe.chmod(0o700)
+        long = self.dir / ("long," * 26)
+        long.mkdir()
+        self.enterContext(patch.object(tempfile, "tempdir", str(long)))
+        self.enterContext(patch.dict(os.environ, TMPDIR=str(long), CUDA_VISIBLE_DEVICES="0",
+                                     LLAMA_ARG_HOST="PRIVATE", BOUBOU_LINK_KEY="PRIVATE", BOUBOU_RUNNER_FD="PRIVATE",
+                                     OPENAI_API_KEY="PRIVATE", OPENAI_ORG_ID="PRIVATE", OPENAI_PROJECT_ID="PRIVATE",
+                                     OPENAI_BASE_URL="https://PRIVATE.invalid", HTTPS_PROXY="http://PRIVATE.invalid"))
+
+    def child(self, name):
+        pid, work, host = json.loads((self.dir / name).read_text().splitlines()[0])
+        return pid, Path(work) / host
+
+
+class Launch(Fixture):
+    def test_failed_directory_open_leaves_no_directory(self):
+        work = self.dir / "empty"
+        work.mkdir()
+        with (patch.object(cuda, "mkdtemp", return_value=str(work)),
+              patch.object(os, "open", side_effect=OSError("PRIVATE")),
+              self.assertRaises(cuda.ModelError), cuda.model_socket(self.dir / "unused")):
+            self.fail("Model accepted without a private directory")
+        self.assertFalse(work.exists())
+
+    def test_failed_bind_leaves_a_replacement_directory_alone(self):
+        with self.assertRaises(cuda.ModelError), cuda.model_socket(self.dir / "moved"):
+            self.fail("Model accepted before binding")
+        _, node = self.child("moved")
+        marker = node.parent / "keep"
+        self.assertTrue(marker.is_file())
+        marker.unlink()
+        node.parent.rmdir()
+
+    def test_independent_launches_and_replaced_socket(self):
+        with cuda.model_socket(self.dir / "old") as (old, _), cuda.model_socket(self.dir / "new") as (new, _):
+            pid, node = self.child("old")
+            other, second = self.child("new")
+            self.assertNotEqual(node, second)
+            self.assertFalse(node.parent.exists())
+            self.assertFalse(second.parent.exists())
+            # Reusing the name must neither receive traffic nor lose files
+            # when the original launch is cleaned up.
+            node.parent.mkdir(mode=0o700)
+            self.addCleanup(node.parent.rmdir)
+            with socket.socket(socket.AF_UNIX) as replacement:
+                replacement.bind(str(node))
+                self.addCleanup(node.unlink)
+                replacement.listen()
+                os.kill(pid, signal.SIGKILL)
+                os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                with socket.socket(socket.AF_UNIX) as conn:
+                    conn.connect(new)
+                    self.assertEqual(conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED), other)
+                with socket.socket(socket.AF_UNIX) as conn, self.assertRaises(ConnectionRefusedError):
+                    conn.connect(old)
+        self.assertTrue(node.is_socket())
+        for child in (pid, other):
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(child, os.WNOHANG)
+
+    def test_unrelated_listener_gets_no_probe(self):
+        node = self.dir / "other.sock"
+        with socket.socket(socket.AF_UNIX) as other:
+            other.bind(str(node))
+            other.listen()
+            with self.assertRaises(cuda.ModelError):
+                cuda.ready_socket(SimpleNamespace(pid=-1, poll=lambda: None), str(node))
+            other.settimeout(1)
+            with other.accept()[0] as peer:
+                self.assertEqual(peer.recv(1), b"")
+
+    def test_failed_or_stalled_start_is_private_and_reaped(self):
+        with patch.object(cuda, "START_TIMEOUT", 1):
+            for mode in ("exit", "redirect", "broken", "stalled"):
+                with self.subTest(mode):
+                    with self.assertRaises(cuda.ModelError) as error, cuda.model_socket(self.dir / mode):
+                        self.fail("Model accepted before readiness")
+                    self.assertEqual(str(error.exception), "Could not start the packaged language model.")
+                    pid, node = self.child(mode)
+                    self.assertFalse(node.parent.exists())
+                    with self.assertRaises(ChildProcessError):
+                        os.waitpid(pid, os.WNOHANG)
+
+
+class Pipeline(Fixture):
+    def test_lost_model_stops_retries_and_late_requests(self):
+        from queue import Queue
+        from threading import Event
+        from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
+
+        with cuda.local_model(self.dir / "lost"):
+            model = ResponsesApiModelHandler(Event(), Queue(), Queue(), setup_kwargs=dict(
+                base_url=cuda.MODEL_URL, model_name="qwen", compact_history=True))
+            pid, _ = self.child("lost")
+            copy = model.client.with_options(max_retries=0)
+
+            def stop(**kwargs):
+                os.kill(pid, signal.SIGKILL)
+                os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
+            http = model.client._client
+            with patch.object(http, "send", wraps=http.send) as send:
+                with patch.object(model.client, "_sleep_for_retry", side_effect=stop) as retry:
+                    with self.assertRaises(cuda.ModelError):
+                        model._request([{"role": "user", "content": "drop reply"}], {})
+                    retry.assert_called_once()
+                    with self.assertRaises(cuda.ModelError):
+                        model.compactor([{"role": "user", "content": "Private history"}])
+                with self.assertRaises(cuda.ModelError):
+                    copy.responses.create(model="qwen", input="Late request")
+                send.assert_called_once()
+            model.cleanup()
+
+    def test_in_flight_connection_cannot_send_to_the_next_launch(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        import httpcore
+        import httpx
+
+        connect = httpcore.SyncBackend.connect_unix_socket
+        paused, resume = Event(), Event()
+
+        def delayed(backend, path, **kwargs):
+            paused.set()
+            self.assertTrue(resume.wait(5))
+            # Force descriptor reuse even when other threads opened files.
+            return connect(backend, new, **kwargs)
+
+        with ThreadPoolExecutor(1) as pool, patch.object(httpcore.SyncBackend, "connect_unix_socket", delayed):
+            with cuda.llama_server(self.dir / "old") as (http, _):
+                late = pool.submit(http.post, "http://localhost/v1/responses", json={"input": "Late request"})
+                self.assertTrue(paused.wait(5))
+            with cuda.model_socket(self.dir / "new") as (new, _):
+                resume.set()
+                with self.assertRaises(httpx.ConnectError):
+                    late.result(5)
+        self.assertNotIn("Late request", (self.dir / "new").read_text())
+
+    def test_private_provider(self):
+        from queue import Queue
+        from threading import Event
+        from openai import OpenAI
+        from speech_to_speech.LLM import base_openai_compatible_language_model as llm
+        from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
+        from speech_to_speech.LLM.chat_completions_language_model import ChatCompletionsApiModelHandler
+
+        def handler(cls=ResponsesApiModelHandler):
+            return cls(Event(), Queue(), Queue(), setup_kwargs=dict(
+                base_url=cuda.MODEL_URL, api_key="PRIVATE", model_name="qwen", compact_history=True, stream=False))
+
+        for cls in (ResponsesApiModelHandler, ChatCompletionsApiModelHandler):
+            for mode in ("bad-warmup", "post-redirect", "failed-warmup", "missing-output", "conflicting-error"):
+                with self.subTest(handler=cls.__name__, mode=mode), self.assertLogs(level="DEBUG") as logs:
+                    with self.assertRaises(cuda.ModelError) as error, cuda.local_model(self.dir / mode):
+                        handler(cls)
+                    self.assertNotIn("PRIVATE", str(error.exception) + "\n".join(logs.output))
+                    self.assertEqual(len((self.dir / mode).read_text().splitlines()), 2)
+        with cuda.local_model(self.dir / "pool"):
+            first = handler()
+            with patch.object(OpenAI, "request", return_value=None), self.assertRaises(cuda.ModelError):
+                handler()
+            first.cleanup()
+        with cuda.local_model(self.dir / "unused"):
+            with patch.object(cuda, "llama_server", side_effect=AssertionError):
+                custom = llm.OpenAI(api_key="explicit", base_url="http://localhost:1/v1")
+                self.assertIs(type(custom), OpenAI)
+                self.assertEqual(custom.api_key, "explicit")
+                self.assertEqual(str(custom.base_url), "http://localhost:1/v1/")
+                custom.close()
+        for cls in (ResponsesApiModelHandler, ChatCompletionsApiModelHandler):
+            record = self.dir / cls.__name__
+            with self.assertLogs(level="DEBUG") as logs, cuda.local_model(record):
+                model = handler(cls)
+                model._request([{"role": "user", "content": "Private text"}], {})
+                summary = model.compactor([{"role": "user", "content": "Private history"}])
+                self.assertEqual(summary.user_summary, "asked")
+                model.cleanup()
+            for value in ("Private text", "Private history", "/proc/self/fd/", "http://localhost", "PRIVATE"):
+                self.assertNotIn(value, "\n".join(logs.output))
+            self.assertIs(llm.OpenAI, OpenAI)
+            lines = record.read_text().splitlines()[1:]
+            path = "/v1/responses" if cls is ResponsesApiModelHandler else "/v1/chat/completions"
+            self.assertEqual([json.loads(line)[0] for line in lines], [path] * 3)
+            self.assertNotIn("PRIVATE", "".join(lines))
+            self.assertIn("Private text", lines[1])
+
+    def test_isolated_stream_and_cancelled_retry(self):
+        from queue import Queue
+        from threading import Event
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
+        from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
+        from speech_to_speech.pipeline.cancel_scope import CancelScope
+        from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest
+
+        record = self.dir / "stream"
+        prompts, generated, sentences = Queue(), Queue(), Queue()
+        service = RealtimeService(text_prompt_queue=prompts)
+        config = service._state(service.register()).runtime_config
+        scope = CancelScope()
+        with cuda.local_model(record), self.assertLogs(level="DEBUG") as logs:
+            model = ResponsesApiModelHandler(Event(), prompts, generated, setup_kwargs=dict(
+                base_url=cuda.MODEL_URL, model_name="qwen", cancel_scope=scope))
+            processor = SimpleNamespace(queue_in=generated, queue_out=sentences)
+            speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
+            cuda.voice.order_replies(SimpleNamespace(handlers=[model, processor, speaker],
+                                                     text_prompt_queue=prompts, cancel_scope=scope))
+
+            def run(instructions, **options):
+                scope.new_response()
+                response = dict(instructions=instructions, output_modalities=["text"], **options)
+                prompts.put(GenerateResponseRequest(runtime_config=config, response=response))
+                *chunks, end = model.process(prompts.get_nowait())
+                self.assertIsInstance(end, EndOfResponse)
+                self.assertEqual(list(speaker.process(end)), [AUDIO_RESPONSE_DONE])
+                if end.error:
+                    self.assertNotIn("PRIVATE", end.error)
+                else:
+                    self.assertEqual(chunks[0].text, "Hi")
+                return end.error
+
+            isolated = dict(conversation="none", tools=[], input=[{"type": "message", "role": "user",
+                            "content": [{"type": "input_text", "text": "Private notes"}]}])
+            self.assertIsNone(run("Normal reply"))
+            self.assertTrue(run("fail reply"))
+            self.assertTrue(run("broken chunk"))
+            with patch.object(model.client, "_sleep_for_retry", side_effect=lambda **kw: scope.cancel()) as retry:
+                self.assertTrue(run("drop reply", **isolated))
+                retry.assert_not_called()
+                self.assertTrue(run("drop reply"))
+                retry.assert_called_once()
+            self.assertIsNone(run("Next reply", **isolated))
+            model.cleanup()
+        self.assertNotIn("Private notes", "\n".join(logs.output))
+        self.assertNotIn("PRIVATE", "\n".join(logs.output))
+        lines = record.read_text().splitlines()[1:]
+        self.assertEqual(len(lines), 7)  # Warm-up and one POST per turn.
+        self.assertNotIn("PRIVATE", "".join(lines))
+
+
+if __name__ == "__main__":
+    unittest.main()

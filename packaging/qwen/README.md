@@ -164,11 +164,12 @@ Apple Silicon and macOS 15 or newer. Other Whisper implementations need their
 own model formats and dependencies; changing another component's backend does
 not switch this package's STT engine.
 
-The upstream framework supports `mlx-lm`, `transformers`, `responses-api` and
-`chat-completions` LLM backends. Boubou's packaged profiles use `mlx-lm` on a Mac,
-`transformers` on Linux, and the pinned checkpoints selected by each complete runtime. Speech-to-speech
-options after the model replace a profile's own, as the main README shows. `mac.py`
-lets them reach the Hugging Face Hub; the Linux runner stays offline, so there they must name local paths.
+The packaged profiles use `mlx-lm` on a Mac and `responses-api` with local
+llama.cpp on Linux. Upstream also supports `transformers` and `chat-completions`.
+Speech-to-speech options after the model can replace a component. On a Mac,
+these options can load weights from the Hugging Face Hub. On Linux, Hub weights
+must already be local. An explicit provider URL sends model requests to that
+provider.
 
 ## x86-64 Linux with an NVIDIA GPU
 
@@ -180,6 +181,11 @@ weights as on a Mac, and OmniVoice runs on CUDA.
 llama.cpp uses the CUDA libraries installed with PyTorch, so the runner carries
 one CUDA 13 line and no CUDA toolkit is needed. `pull` checks for glibc 2.39
 and NVIDIA driver 580.65.06 before downloading anything.
+
+The runner starts llama.cpp on a private Unix socket for each launch. It
+checks the child process and model readiness before warm-up. Conversations
+and history summaries use that same socket. If the model stops, restart
+Boubou. The runner never falls back to another provider.
 
 Build on Ubuntu 24.04 or newer with Python 3.11 or newer and Git. Put the
 runner next to a release build, where `boubou` looks for it:
