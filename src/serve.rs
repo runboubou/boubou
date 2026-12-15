@@ -12,6 +12,7 @@ use crate::{
     progress, tui,
 };
 use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use rustls::{
     ServerConfig, ServerConnection, StreamOwned,
     pki_types::PrivatePkcs8KeyDer,
@@ -37,6 +38,7 @@ use std::{
 use tungstenite::{
     WebSocket,
     handshake::derive_accept_key,
+    http::{HeaderName, uri::Authority},
     protocol::{Role, WebSocketConfig},
 };
 
@@ -62,6 +64,8 @@ const APP_ELSEWHERE: &str = "Web app or another device";
 const MODEL: &str = "boubou";
 /// Lets a web page from any site read an answer. The key, or the person, decides who is answered.
 const ANY_SITE: &str = "Access-Control-Allow-Origin: *\r\n";
+const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
+                        Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Voice\r\n";
 /// Far above a 20 ms frame or a playback report.
 const MAX_MESSAGE: usize = 1 << 16;
 /// Requests answered at once; a flood beyond this is turned away.
@@ -100,6 +104,10 @@ struct Desk {
 }
 
 impl Desk {
+    fn seat(self: &Arc<Self>) -> Option<Seat> {
+        (!self.seated.swap(true, Ordering::SeqCst)).then(|| Seat(Arc::clone(self)))
+    }
+
     /// Whether a robot or program at `peer` that came without the key may talk: one the person
     /// let in before may, and another once the person agrees.
     fn lets_in(&self, peer: IpAddr) -> bool {
@@ -890,6 +898,222 @@ fn accept(stream: TcpStream, desk: &Arc<Desk>) -> Result<Option<Guest>> {
     }
 }
 
+/// The public routes are the same even on a model without its own API.
+enum Route {
+    Models,
+    Voices,
+    Speech,
+    Transcriptions,
+    Realtime,
+}
+
+impl Route {
+    fn at(path: &str) -> Option<(&'static str, Self)> {
+        match path {
+            "/v1/models" => Some(("GET", Self::Models)),
+            "/v1/audio/voices" => Some(("GET", Self::Voices)),
+            "/v1/audio/speech" => Some(("POST", Self::Speech)),
+            "/v1/audio/transcriptions" => Some(("POST", Self::Transcriptions)),
+            "/v1/realtime" => Some(("GET", Self::Realtime)),
+            _ => None,
+        }
+    }
+
+    /// Only Realtime takes an upgrade. Check the handshake before asking about a device
+    /// or giving it the seat, even though the model server sends the handshake response.
+    fn accepts_upgrade(&self, request: &httparse::Request<'_, '_>) -> bool {
+        let fields = |name: &'static str| {
+            request
+                .headers
+                .iter()
+                .filter(move |h| h.name.eq_ignore_ascii_case(name))
+                .map(|h| h.value)
+        };
+        let connection = fields("Connection")
+            .flat_map(|value| value.split(|&byte| byte == b','))
+            .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
+        let one = |name| {
+            let mut fields = fields(name);
+            let value = fields.next()?;
+            fields.next().is_none().then_some(value)
+        };
+        if !matches!(self, Self::Realtime) {
+            // Some native clients offer HTTP/2 on every request. Keep using HTTP/1.1.
+            let http = match fields("Upgrade").next() {
+                None => !connection,
+                Some(_) => {
+                    connection && one("Upgrade").is_some_and(|v| v.eq_ignore_ascii_case(b"h2c"))
+                }
+            };
+            return http
+                && !request
+                    .headers
+                    .iter()
+                    .any(|h| h.name.to_ascii_lowercase().starts_with("sec-websocket-"));
+        }
+        let mut protocols = HashSet::new();
+        request.version == Some(1)
+            && connection
+            && one("Host").is_some_and(|host| {
+                Authority::try_from(host).is_ok_and(|address| {
+                    !host.contains(&b'@')
+                        && !address.host().is_empty()
+                        && (address.host() == address.as_str() || address.port_u16().is_some())
+                })
+            })
+            && one("Upgrade").is_some_and(|value| value.eq_ignore_ascii_case(b"websocket"))
+            && one("Sec-WebSocket-Version") == Some(b"13")
+            && one("Sec-WebSocket-Key").is_some_and(|key| {
+                key.len() == 24 && STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 16)
+            })
+            && fields("Sec-WebSocket-Protocol")
+                .flat_map(|field| field.split(|&b| b == b','))
+                .map(<[u8]>::trim_ascii)
+                .all(|name| token(name) && protocols.insert(name))
+            && fields("Sec-WebSocket-Extensions").all(valid_extensions)
+    }
+}
+
+// Field names and WebSocket offers use the same HTTP token grammar.
+fn token(value: &[u8]) -> bool {
+    HeaderName::from_bytes(value).is_ok()
+}
+
+fn valid_extensions(field: &[u8]) -> bool {
+    // RFC 6455 §9.1 requires even a quoted value to be a token after unescaping.
+    // A comma or semicolon can therefore only separate offers or parameters.
+    field.split(|&b| b == b',').all(|offer| {
+        let mut parts = offer.split(|&b| b == b';').map(<[u8]>::trim_ascii);
+        token(parts.next().unwrap())
+            && parts.all(|param| {
+                let Some(eq) = param.iter().position(|&b| b == b'=') else {
+                    return token(param);
+                };
+                if !token(param[..eq].trim_ascii()) {
+                    return false;
+                }
+                match param[eq + 1..].trim_ascii() {
+                    [b'"', quoted @ .., b'"'] => {
+                        let mut bytes = quoted.iter().copied();
+                        let mut value = Vec::new();
+                        while let Some(byte) = bytes.next() {
+                            if byte == b'\\' {
+                                let Some(escaped) = bytes.next() else {
+                                    return false;
+                                };
+                                value.push(escaped);
+                            } else {
+                                value.push(byte);
+                            }
+                        }
+                        token(&value)
+                    }
+                    value => token(value),
+                }
+            })
+    })
+}
+
+/// Permit known SDK headers without reflecting arbitrary names from a preflight.
+fn preflight(stream: &mut impl Write, method: &str) -> Result<Option<Guest>> {
+    write!(
+        stream,
+        "HTTP/1.1 204 No Content\r\n{API_CORS}\
+         Access-Control-Allow-Methods: {method}\r\n\
+         Access-Control-Allow-Headers: Authorization, Content-Type, Accept, OpenAI-Beta, \
+         OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, \
+         X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, \
+         X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, \
+         X-Stainless-Helper-Method, X-Stainless-Async\r\n\
+         Access-Control-Allow-Private-Network: true\r\n\
+         Access-Control-Max-Age: 600\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()?;
+    Ok(None)
+}
+
+enum Refusal {
+    NotFound,
+    Method(&'static str),
+    Upgrade,
+    UnsupportedProfile,
+    Busy,
+}
+
+impl Refusal {
+    fn send(self, stream: &mut impl Write, cors: &str, head_only: bool) -> Result<Option<Guest>> {
+        let (status, code, message) = match self {
+            Self::NotFound => (
+                "404 Not Found",
+                "not_found",
+                "Check the API path and access key.",
+            ),
+            Self::Method(_) => (
+                "405 Method Not Allowed",
+                "method_not_allowed",
+                "Use the method in the Allow header.",
+            ),
+            Self::Upgrade => (
+                "400 Bad Request",
+                "invalid_request",
+                "Use a WebSocket client for /v1/realtime and HTTP for other routes.",
+            ),
+            Self::UnsupportedProfile => (
+                "400 Bad Request",
+                "unsupported_profile",
+                "This model has no voice API. Try boubou serve kokoro:82m --local.",
+            ),
+            Self::Busy => (
+                "409 Conflict",
+                "busy",
+                "Wait for the current request or conversation to finish.",
+            ),
+        };
+        let kind = if matches!(self, Self::Busy) {
+            "conflict_error"
+        } else {
+            "invalid_request_error"
+        };
+        let headers = match self {
+            Self::Method(method) => format!("{cors}Allow: {method}\r\n"),
+            _ => cors.into(),
+        };
+        let body = (!head_only).then(|| {
+            serde_json::json!({"error": {
+                "message": message, "type": kind, "param": null, "code": code,
+            }})
+            .to_string()
+        });
+        respond(
+            stream,
+            status,
+            "application/json",
+            &headers,
+            body.as_deref(),
+        )
+    }
+}
+
+fn respond(
+    stream: &mut impl Write,
+    status: &str,
+    kind: &str,
+    headers: &str,
+    body: Option<&str>,
+) -> Result<Option<Guest>> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nCache-Control: no-store\r\n{headers}Connection: close\r\n"
+    )?;
+    if let Some(body) = body {
+        write!(stream, "Content-Length: {}\r\n\r\n{body}", body.len())?;
+    } else {
+        stream.write_all(b"\r\n")?;
+    }
+    stream.flush()?;
+    Ok(None)
+}
+
 /// Serves the page, gives the seat to a browser that holds the key, or carries a robot or
 /// program that holds it, or that the person let in, to the model server's API. `socket` is
 /// the connection underneath `stream`, from `peer`.
@@ -902,7 +1126,8 @@ fn answer(
 ) -> Result<Option<Guest>> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut request = Vec::new();
-    let (method, target, accept, bearer, page, home, wants, head) = loop {
+    let mut headers;
+    let (parsed, head) = loop {
         let mut chunk = [0; 1024];
         let read = stream.read(&mut chunk)?;
         ensure!(
@@ -910,74 +1135,103 @@ fn answer(
             "Not an HTTP request"
         );
         request.extend_from_slice(&chunk[..read]);
-        let mut headers = [httparse::EMPTY_HEADER; 64];
+        headers = [httparse::EMPTY_HEADER; 64];
         let mut parsed = httparse::Request::new(&mut headers);
         if let httparse::Status::Complete(head) = parsed.parse(&request)? {
-            let header = |name: &str| {
-                let mut headers = parsed.headers.iter();
-                headers.find(|header| header.name.eq_ignore_ascii_case(name))
-            };
-            let accept = header("Sec-WebSocket-Key").map(|key| derive_accept_key(key.value));
-            // Programs built for OpenAI send the key as their API key.
-            let bearer = header("Authorization")
-                .and_then(|sent| sent.value.strip_prefix(b"Bearer "))
-                .map(|key| String::from_utf8_lossy(key).into_owned());
-            // Browsers say which site a page comes from; programs do not.
-            let page = header("Origin").is_some();
-            let text = |name| header(name).and_then(|sent| std::str::from_utf8(sent.value).ok());
-            let home = own_page(text("Origin"), text("Host"), socket.local_addr()?.port());
-            // The headers a page from another site asks to send, such as its API key.
-            let wants = header("Access-Control-Request-Headers").map(|asked| {
-                let asked = String::from_utf8_lossy(asked.value);
-                asked.replace(
-                    |c: char| !c.is_ascii_alphanumeric() && !"-_, ".contains(c),
-                    "",
-                )
-            });
-            let method = parsed.method.unwrap_or_default().to_owned();
-            let target = parsed.path.unwrap_or_default().to_owned();
-            break (method, target, accept, bearer, page, home, wants, head);
+            break (parsed, head);
         }
     };
-    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-    let keyed = query
-        .split('&')
-        .filter_map(|pair| pair.strip_prefix("key="))
-        .chain(bearer.as_deref())
-        .any(|given| same(given, &desk.key));
-    // Robots whose settings take only an address and a port cannot send the key.
-    let robot = matches!(
-        (method.as_str(), path, accept.is_some()),
-        ("GET", "/v1/realtime", true)
-            | (
-                "POST",
-                "/v1/audio/speech" | "/v1/audio/transcriptions",
-                false
-            )
-            | ("GET", "/v1/audio/voices", false)
-            | ("GET", "/v1/models", false)
-    );
-    // A program on this computer is the person's own; a web page, even one opened here, is not.
-    let own = peer.is_loopback() && !page;
-    let allowed =
-        keyed || (robot && desk.api.is_some() && (own || desk.lets_in(peer)) && !closed(socket));
-    // A page reads what it was answered, refusals too, so a wrong key does not look like a
-    // missing server.
+    let method = parsed.method.unwrap_or_default();
+    let target = parsed.path.unwrap_or_default();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let header = |name: &str| {
+        parsed
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+    };
+    let text = |name| header(name).and_then(|h| std::str::from_utf8(h.value).ok());
+    let page = header("Origin").is_some();
+    let keyed = || {
+        let bearer = text("Authorization").and_then(|value| value.strip_prefix("Bearer "));
+        query
+            .split('&')
+            .filter_map(|pair| pair.strip_prefix("key="))
+            .chain(bearer)
+            .any(|given| same(given, &desk.key))
+    };
+
+    if path == "/v1" || path.starts_with("/v1/") {
+        let cors = if page { API_CORS } else { "" };
+        let head_only = method == "HEAD";
+        let Some((expected, route)) = Route::at(path) else {
+            return Refusal::NotFound.send(&mut stream, cors, head_only);
+        };
+        if method == "OPTIONS" {
+            return preflight(&mut stream, expected);
+        }
+        if method != expected {
+            return Refusal::Method(expected).send(&mut stream, cors, head_only);
+        }
+        if !route.accepts_upgrade(&parsed) {
+            return Refusal::Upgrade.send(&mut stream, cors, head_only);
+        }
+
+        // Never prompt for a model without an API. Only a key holder can discover that.
+        let own = peer.is_loopback() && !page;
+        let api = desk.api.as_ref();
+        if !keyed() && (api.is_none() || !(own || desk.lets_in(peer)) || closed(socket)) {
+            return Refusal::NotFound.send(&mut stream, cors, head_only);
+        }
+        // Lists need no seat. A text waits for the texts before it. A visitor never waits.
+        let (api, once) = match (route, api) {
+            (Route::Models, api) => {
+                let data = api.map(|_| {
+                    serde_json::json!({"id": MODEL, "object": "model", "created": 0, "owned_by": "boubou"})
+                });
+                let models = serde_json::json!({"object": "list", "data": data.as_slice()});
+                return respond(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    cors,
+                    Some(&models.to_string()),
+                );
+            }
+            (_, None) => return Refusal::UnsupportedProfile.send(&mut stream, cors, head_only),
+            (Route::Voices, Some(api)) => {
+                return respond(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    cors,
+                    Some(&api.voices),
+                );
+            }
+            (Route::Speech | Route::Transcriptions, Some(api)) => (api, true),
+            (Route::Realtime, Some(api)) => (api, false),
+        };
+        let _turn = if once {
+            socket.set_read_timeout(Some(WAITING))?;
+            Some(desk.turn(&mut stream, &mut request)?)
+        } else {
+            None
+        };
+        let Some(_seat) = desk.seat() else {
+            return Refusal::Busy.send(&mut stream, cors, head_only);
+        };
+        let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()));
+        return relay(visitor, socket, api.address, request, once).map(|()| None);
+    }
+
     let cors = if page { ANY_SITE } else { "" };
-    let respond = |stream: &mut dyn Write, status: &str, kind: &str, body: &str| {
-        write!(
-            stream,
-            "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{cors}Connection: close\r\n\r\n{body}",
-            body.len()
-        )?;
-        stream.flush()?;
-        Ok(None)
-    };
-    let (accept, api) = match (method.as_str(), path, accept, &desk.api) {
-        ("GET", "/", None, _) if trusted => {
-            return respond(&mut stream, "200 OK", "text/html", PAGE);
+    let home = own_page(text("Origin"), text("Host"), socket.local_addr()?.port());
+    let accept = header("Sec-WebSocket-Key").map(|key| derive_accept_key(key.value));
+    let accept = match (method, path, accept) {
+        ("GET", "/", None) if trusted => {
+            return respond(&mut stream, "200 OK", "text/html", cors, Some(PAGE));
         }
-        ("GET", "/character.webp" | "/icon.png", None, _) if trusted => {
+        ("GET", "/character.webp" | "/icon.png", None) if trusted => {
             let (kind, picture) = match path {
                 "/icon.png" => ("image/png", ICON),
                 _ => ("image/webp", CHARACTER),
@@ -991,64 +1245,14 @@ fn answer(
             stream.flush()?;
             return Ok(None);
         }
-        // A page from another site asks before it sends its API key. The question carries no
-        // key, and answering it lets nothing in.
-        ("OPTIONS", path, None, Some(_)) if path.starts_with("/v1/") => {
-            let headers = wants.as_deref().unwrap_or("Authorization, Content-Type");
-            write!(
-                stream,
-                "HTTP/1.1 204 No Content\r\n{ANY_SITE}Access-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: {headers}\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Max-Age: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )?;
-            stream.flush()?;
-            return Ok(None);
+        ("GET", "/talk", Some(accept)) if trusted && (keyed() || peer.is_loopback() && home) => {
+            accept
         }
-        ("GET", "/v1/models", None, Some(_)) if allowed => {
-            let models = serde_json::json!({
-                "object": "list",
-                "data": [{"id": MODEL, "object": "model", "created": 0, "owned_by": "boubou"}],
-            });
-            return respond(
-                &mut stream,
-                "200 OK",
-                "application/json",
-                &models.to_string(),
-            );
-        }
-        ("GET", "/talk", Some(accept), _) if trusted && (keyed || peer.is_loopback() && home) => {
-            (accept, None)
-        }
-        ("GET", "/v1/realtime", Some(accept), Some(api)) if allowed => (accept, Some(api.address)),
-        // A text to read aloud, or a recording to write down, which opens no socket.
-        ("POST", "/v1/audio/speech" | "/v1/audio/transcriptions", None, Some(api)) if allowed => {
-            (String::new(), Some(api.address))
-        }
-        // Answered here, so a program can ask while someone talks.
-        ("GET", "/v1/audio/voices", None, Some(api)) if allowed => {
-            return respond(&mut stream, "200 OK", "application/json", &api.voices);
-        }
-        _ => return respond(&mut stream, "404 Not Found", "text/html", ""),
+        _ => return respond(&mut stream, "404 Not Found", "text/html", cors, Some("")),
     };
-    // A text waits for the texts before it. Whoever talks, or wants to, does not wait.
-    let _turn = if method == "POST" {
-        socket.set_read_timeout(Some(WAITING))?;
-        Some(desk.turn(&mut stream, &mut request)?)
-    } else {
-        None
+    let Some(seat) = desk.seat() else {
+        return respond(&mut stream, "409 Conflict", "text/html", cors, Some(""));
     };
-    if desk.seated.swap(true, Ordering::SeqCst) {
-        return respond(&mut stream, "409 Conflict", "text/html", "");
-    }
-    // Held from here on, so a handshake that fails frees the seat again. It is freed before
-    // the next text is called.
-    let seat = Seat(Arc::clone(desk));
-    if let Some(api) = api {
-        let once = method == "POST";
-        // The model server's answer to a page names the sites that may read it, as the
-        // door's own answers do.
-        let stamp = (once && page).then_some(ANY_SITE.as_bytes());
-        let visitor = Stamped::new(stream, stamp);
-        return relay(visitor, socket, api, request, once).map(|()| None);
-    }
     write!(
         stream,
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
@@ -1292,6 +1496,9 @@ mod tests {
 
     fn request(link: &str, text: &str) -> String {
         let mut stream = TcpStream::connect(address(link)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         // A refused request may be cut off while it is still being written.
         let _ = stream.write_all(text.as_bytes());
         let mut response = String::new();
@@ -1708,6 +1915,170 @@ mod tests {
         fs::remove_dir_all(cache).unwrap();
     }
 
+    fn api_error(response: &str, status: u16, code: &str) {
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("Content-Type: application/json"));
+        assert!(head.contains("Cache-Control: no-store"));
+        assert!(head.contains("Access-Control-Allow-Origin: *"));
+        assert!(head.contains("Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Voice"));
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        let error = &body["error"];
+        assert_eq!(error["code"], code);
+        assert_eq!(
+            error["type"],
+            if status == 409 {
+                "conflict_error"
+            } else {
+                "invalid_request_error"
+            }
+        );
+        assert!(error["message"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(error.get("param"), Some(&serde_json::Value::Null));
+    }
+
+    #[test]
+    fn api_routes_and_preflights_do_not_need_approval_or_a_free_seat() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        for api in [None, offers(server.local_addr().unwrap())] {
+            let cache = cache();
+            let (door, links) = Door::bind(0, &cache, None, api, None).unwrap();
+            fs::remove_dir_all(cache).unwrap();
+            let link = &links.here;
+            let _phone = plain(link, key(link)).unwrap();
+            let ask = |method: &str, path: &str, headers: &str| {
+                let line = format!("{method} {path}?key=secret HTTP/1.1");
+                request(link, &format!("{line}\r\nOrigin: null\r\n{headers}\r\n"))
+            };
+            for path in ["/", "/talk"] {
+                let response = ask("OPTIONS", path, "");
+                assert!(response.starts_with("HTTP/1.1 404 "));
+                assert!(!response.contains("Access-Control-Allow-Methods"));
+            }
+            for path in ["/v1", "/v1/missing", "/v1/models/"] {
+                for method in ["GET", "OPTIONS"] {
+                    let response = ask(method, path, "");
+                    api_error(&response, 404, "not_found");
+                    assert!(!response.contains("secret"));
+                }
+            }
+            for (path, status) in [("/v1/missing", 404), ("/v1/models", 405)] {
+                let response = ask("HEAD", path, "");
+                let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+                assert!(headers.starts_with(&format!("HTTP/1.1 {status} ")));
+                assert!(!headers.contains("Content-Length:"));
+                assert!(body.is_empty());
+            }
+            for (path, method) in [
+                ("/v1/models", "GET"),
+                ("/v1/audio/voices", "GET"),
+                ("/v1/audio/speech", "POST"),
+                ("/v1/audio/transcriptions", "POST"),
+                ("/v1/realtime", "GET"),
+            ] {
+                let wrong_method = if method == "GET" { "POST" } else { "GET" };
+                let wrong = ask(wrong_method, path, "Upgrade: websocket\r\n");
+                api_error(&wrong, 405, "method_not_allowed");
+                assert!(wrong.contains(&format!("\r\nAllow: {method}\r\n")));
+                let headers = format!("Access-Control-Request-Method: {method}\r\n");
+                let preflight = ask("OPTIONS", path, &headers);
+                assert!(preflight.starts_with("HTTP/1.1 204 No Content\r\n"));
+                assert!(preflight.contains(&format!("Access-Control-Allow-Methods: {method}\r\n")));
+                assert!(!preflight.contains("Set-Cookie"));
+            }
+            let key_only = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+            for request in [
+                ask("GET", "/v1/realtime", ""),
+                ask("GET", "/v1/realtime", key_only),
+                ask("GET", "/v1/models", UPGRADE),
+                ask("POST", "/v1/audio/speech", "Upgrade: websocket\r\n"),
+            ] {
+                api_error(&request, 400, "invalid_request");
+            }
+            assert!(door.asks.try_recv().is_err());
+        }
+    }
+
+    const UPGRADE: &str = "Host: localhost\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n\
+                           Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+    #[test]
+    fn malformed_upgrades_never_reach_the_model_server() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        let (door, links) =
+            Door::bind(0, &cache, None, offers(server.local_addr().unwrap()), None).unwrap();
+        fs::remove_dir_all(cache).unwrap();
+        let link = &links.here;
+        let auth = format!(
+            "Origin: https://app.test\r\nAuthorization: Bearer {}\r\n",
+            key(link)
+        );
+        let upgrade = format!("GET /v1/realtime HTTP/1.1\r\n{auth}{UPGRADE}\r\n");
+        for (from, to) in [
+            ("HTTP/1.1", "HTTP/1.0"),
+            ("Host: localhost\r\n", ""),
+            ("Host: localhost", "Host: two hosts"),
+            ("Host: localhost", "Host: :2682"),
+            ("Host: localhost", "Host: localhost:bad"),
+            ("Host: localhost", "Host: guest@localhost"),
+            ("Upgrade: WebSocket\r\n", ""),
+            ("WebSocket\r\n", "something-else\r\n"),
+            (", Upgrade", ", not-upgrade"),
+            ("Sec-WebSocket-Version: 13\r\n", ""),
+            ("Version: 13", "Version: 12"),
+            ("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", ""),
+            ("dGhlIHNhbXBsZSBub25jZQ==", "dGhlIHNhbXBsZSBub25jZQ!?"),
+            ("dGhlIHNhbXBsZSBub25jZQ==", "AAAAAAAAAAAAAAAAAAAAAAAA"),
+            ("ZQ==", "ZQ==\r\nSec-WebSocket-Key: extra"),
+            (
+                "ZQ==",
+                "ZQ==\r\nSec-WebSocket-Protocol: realtime, two words",
+            ),
+            ("ZQ==", "ZQ==\r\nSec-WebSocket-Protocol: realtime, realtime"),
+            (
+                "ZQ==",
+                "ZQ==\r\nSec-WebSocket-Extensions: permessage-deflate; =",
+            ),
+            (
+                "ZQ==",
+                "ZQ==\r\nSec-WebSocket-Extensions: ext; p=\"two words\"",
+            ),
+        ] {
+            api_error(
+                &request(link, &upgrade.replace(from, to)),
+                400,
+                "invalid_request",
+            );
+        }
+        let speech = format!("POST /v1/audio/speech HTTP/1.1\r\n{auth}");
+        let invalid = request(link, &format!("{speech}{UPGRADE}\r\n"));
+        api_error(&invalid, 400, "invalid_request");
+        let _phone = plain(link, key(link)).unwrap();
+        api_error(&request(link, &upgrade), 409, "busy");
+        let offered = format!(
+            "Sec-WebSocket-Protocol: realtime, example\r\n\
+            Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits, ext; p=\"x\"\r\n{UPGRADE}"
+        );
+        api_error(
+            &request(link, &upgrade.replace(UPGRADE, &offered)),
+            409,
+            "busy",
+        );
+        let http2 = format!(
+            "GET /v1/models HTTP/1.1\r\n{auth}Host: localhost\r\n\
+            Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n"
+        );
+        assert!(request(link, &http2).starts_with("HTTP/1.1 200 "));
+        api_error(&request(link, &format!("{speech}\r\n")), 409, "busy");
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert!(door.asks.try_recv().is_err());
+    }
+
     #[test]
     fn robots_and_programs_are_carried_to_the_realtime_api() {
         let cache = cache();
@@ -1727,7 +2098,7 @@ mod tests {
         // A model without a Realtime API has nothing to offer them.
         let (_other, other) = local();
         let other_key = format!("?key={}", self::key(&other));
-        assert_eq!(status(realtime(&other, &other_key, None, None)), 404);
+        assert_eq!(status(realtime(&other, &other_key, None, None)), 400);
 
         // A program on this computer needs neither the key nor a question.
         let mut own = realtime(&link, "", None, None).unwrap();
@@ -1862,7 +2233,8 @@ mod tests {
         // that stopped waiting does not take the seat from it.
         let (let_in, asked) = thread::scope(|scope| {
             let mut gave_up = TcpStream::connect(address(&link)).unwrap();
-            let request = "GET /v1/realtime HTTP/1.1\r\nOrigin: https://page.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+            let request =
+                format!("GET /v1/realtime HTTP/1.1\r\nOrigin: https://page.test\r\n{UPGRADE}\r\n");
             gave_up.write_all(request.as_bytes()).unwrap();
             let ask = door.asks.recv_timeout(Duration::from_secs(5)).unwrap();
             drop(gave_up);
@@ -1949,6 +2321,43 @@ mod tests {
     }
 
     #[test]
+    fn only_a_key_holder_can_discover_that_liquid_has_no_api() {
+        let (door, link) = local();
+        let _phone = plain(&link, key(&link)).unwrap();
+        let ask = |route: &str, credential: &str| {
+            request(
+                &link,
+                &format!(
+                    "{route} HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {credential}\r\n\r\n"
+                ),
+            )
+        };
+        let listed = ask("GET /v1/models", key(&link));
+        assert!(listed.starts_with("HTTP/1.1 200 OK"));
+        assert!(listed.contains("Cache-Control: no-store"));
+        let (_, body) = listed.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            serde_json::json!({"object":"list", "data":[]})
+        );
+        for route in ["GET /v1/models", "POST /v1/audio/speech"] {
+            let refused = ask(route, "wrong");
+            api_error(&refused, 404, "not_found");
+            assert!(!refused.contains("kokoro"));
+        }
+        for route in [
+            "GET /v1/audio/voices",
+            "POST /v1/audio/speech",
+            "POST /v1/audio/transcriptions",
+        ] {
+            let unvoiced = ask(route, key(&link));
+            api_error(&unvoiced, 400, "unsupported_profile");
+            assert!(unvoiced.contains("boubou serve kokoro:82m --local"));
+        }
+        assert!(door.asks.try_recv().is_err());
+    }
+
+    #[test]
     fn a_text_is_read_aloud_by_the_model_server_while_its_program_holds_the_seat() {
         // A stand-in for the model server's voice. Once let, it answers with what it was sent.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2005,14 +2414,8 @@ mod tests {
             "{own}"
         );
         let got = format!("GET /v1/audio/speech?key={key} HTTP/1.1\r\n\r\n");
-        assert!(request(link, &got).starts_with("HTTP/1.1 404 "));
-        // A model without a voice of its own to ask.
-        let (_other, other) = local();
-        for asked in [post(self::key(&other), ""), list(self::key(&other))] {
-            let unvoiced = request(&other, &asked);
-            assert!(unvoiced.starts_with("HTTP/1.1 404 "), "{unvoiced}");
-        }
-
+        let wrong = request(link, &got);
+        assert!(wrong.starts_with("HTTP/1.1 405 ") && !wrong.contains(ANY_SITE));
         let program = ask();
         // The list needs no seat, so it is there while the voice reads.
         let listed = request(link, &list(key));
@@ -2127,7 +2530,7 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"text\":\"Hi.\"}"
                     }
                     false => {
-                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 4\r\n\r\nRIFF"
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nBoubou-Voice: default\r\nContent-Length: 4\r\n\r\nRIFF"
                     }
                 };
                 stream.write_all(answer.as_bytes()).unwrap();
@@ -2139,10 +2542,9 @@ mod tests {
         let (link, key) = (links.here.as_str(), key(&links.here));
         let site = "Origin: https://app.test\r\n";
 
-        // The question before the text carries no key. It is answered without asking the
-        // person, and only with the headers it named.
+        // A preflight permits SDK headers without echoing or repairing unrecognized names.
         let preflight = format!(
-            "OPTIONS /v1/audio/speech HTTP/1.1\r\n{site}Access-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, content-type, x-a:b\r\n\r\n"
+            "OPTIONS /v1/audio/speech HTTP/1.1\r\n{site}Access-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, content-type, X-Stainless-Lang, openai-beta, x-a:b, x-unknown\r\n\r\n"
         );
         let answer = request(link, &preflight);
         assert!(
@@ -2150,20 +2552,33 @@ mod tests {
             "{answer}"
         );
         assert!(answer.contains(ANY_SITE));
-        let allowed = "Access-Control-Allow-Headers: authorization, content-type, x-ab\r\n";
-        assert!(answer.contains(allowed), "{answer}");
+        let headers = answer.to_ascii_lowercase();
+        let allowed = headers
+            .lines()
+            .find_map(|s| s.strip_prefix("access-control-allow-headers: "))
+            .unwrap();
+        for name in [
+            "authorization",
+            "content-type",
+            "x-stainless-lang",
+            "openai-beta",
+        ] {
+            assert!(allowed.split(", ").any(|h| h == name), "{answer}");
+        }
+        assert!(
+            !allowed.contains("x-a:b")
+                && !allowed.contains("x-ab")
+                && !allowed.contains("x-unknown")
+        );
         assert!(answer.contains("Access-Control-Allow-Private-Network: true\r\n"));
         assert!(door.asks.try_recv().is_err(), "The person was asked");
-        // A model without an API answers no such question.
-        let (_other, other) = local();
-        assert!(request(&other, &preflight).starts_with("HTTP/1.1 404 "));
 
         // With the key, the page reads the model it may name, and the sound read for its text.
         let models =
             format!("GET /v1/models HTTP/1.1\r\n{site}Authorization: Bearer {key}\r\n\r\n");
         let listed = request(link, &models);
         assert!(listed.starts_with("HTTP/1.1 200 OK\r\n"), "{listed}");
-        assert!(listed.contains(ANY_SITE));
+        assert!(listed.contains(API_CORS));
         let body = listed.split("\r\n\r\n").nth(1).unwrap();
         let body: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["data"][0]["id"], MODEL);
@@ -2175,7 +2590,8 @@ mod tests {
             )
         };
         let read = request(link, &post(site));
-        let stamped = format!("HTTP/1.1 200 OK\r\n{ANY_SITE}Content-Type: audio/wav\r\n");
+        assert!(read.contains("Boubou-Voice: default\r\n"));
+        let stamped = format!("HTTP/1.1 200 OK\r\n{API_CORS}Content-Type: audio/wav\r\n");
         assert!(
             read.starts_with(&stamped) && read.ends_with("RIFF"),
             "{read}"
@@ -2193,7 +2609,7 @@ mod tests {
                 "POST /v1/audio/transcriptions HTTP/1.1\r\n{site}Authorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {length}\r\n\r\n{form}"
             ),
         );
-        let written = format!("HTTP/1.1 200 OK\r\n{ANY_SITE}Content-Type: application/json\r\n");
+        let written = format!("HTTP/1.1 200 OK\r\n{API_CORS}Content-Type: application/json\r\n");
         assert!(
             heard.starts_with(&written) && heard.ends_with(r#"{"text":"Hi."}"#),
             "{heard}"
@@ -2209,20 +2625,27 @@ mod tests {
         assert!(own.starts_with("HTTP/1.1 200 OK\r\n") && !own.contains(ANY_SITE));
         let wrong = models.replace(key, "wrong");
         let (refused, _) = asking(&door, || Ok(None), || request(link, &wrong));
-        assert!(refused.starts_with("HTTP/1.1 404 ") && refused.contains(ANY_SITE));
+        api_error(&refused, 404, "not_found");
     }
 
     #[test]
     fn the_header_follows_the_status_line_however_the_answer_arrives() {
-        let mut visitor = Stamped::new(Vec::new(), Some(ANY_SITE.as_bytes()));
-        for part in ["HTTP/1.1 2", "00 OK\r", "\nContent-Length: 2\r\n\r\n", "ok"] {
+        let mut visitor = Stamped::new(Vec::new(), Some(API_CORS.as_bytes()));
+        for part in [
+            "HTTP/1.1 4",
+            "29 Too Many Requests\r",
+            "\nRetry-After: 1\r\nContent-Length: 2\r\n\r\n",
+            "{}",
+        ] {
             visitor.write_all(part.as_bytes()).unwrap();
         }
-        let expected = format!("HTTP/1.1 200 OK\r\n{ANY_SITE}Content-Length: 2\r\n\r\nok");
+        let expected = format!(
+            "HTTP/1.1 429 Too Many Requests\r\n{API_CORS}Retry-After: 1\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
         assert_eq!(String::from_utf8(visitor.stream.clone()).unwrap(), expected);
         // An answer cut off inside its status line still reaches the visitor.
         let mut cut = Vec::new();
-        let mut visitor = Stamped::new(&mut cut, Some(ANY_SITE.as_bytes()));
+        let mut visitor = Stamped::new(&mut cut, Some(API_CORS.as_bytes()));
         visitor.write_all(b"HTTP/1.1 5").unwrap();
         drop(visitor);
         assert_eq!(cut, b"HTTP/1.1 5");
