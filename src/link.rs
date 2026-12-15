@@ -18,7 +18,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use protocol::*;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -1295,6 +1295,16 @@ impl Epoch {
             };
             return self.queue(Body::Answer(answer));
         }
+        // A result identifies only the call ID. Settle each ID once, and never
+        // ask the app to choose between conflicting proposals for the same ID.
+        let ambiguous = calls.first().is_some_and(|first| {
+            first.0.is_empty()
+                || calls
+                    .iter()
+                    .any(|other| other.0 == first.0 && other != first)
+        });
+        let mut seen = HashSet::new();
+        let mut calls = calls.into_iter().filter(|(id, ..)| seen.insert(id.clone()));
         let cancelled = matches!(target, Target::Cancelled { .. }) || status == "cancelled";
         if cancelled || status != "completed" {
             let output = if cancelled {
@@ -1302,13 +1312,13 @@ impl Epoch {
             } else {
                 "failed: the reply did not finish"
             };
-            for (call, ..) in &calls {
+            for (call, ..) in calls {
                 let kind = if status == "completed" {
                     Write::Item
                 } else {
                     Write::DiscardedCall
                 };
-                self.write(kind, function_output(call, output), out, now);
+                self.write(kind, function_output(&call, output), out, now);
             }
             if !cancelled && let Target::Reply(reply) = target {
                 self.fail(reply, out);
@@ -1326,9 +1336,9 @@ impl Epoch {
         if !text.is_empty() {
             self.say(turn.clone(), r#gen, text, true);
         }
-        let mut calls = calls.into_iter();
         if let Some((call, name, arguments)) = calls.next() {
             match serde_json::from_str(&arguments) {
+                _ if ambiguous => self.output(&call, "refused: ambiguous call ID", out, now),
                 _ if !tools.contains(&name) => {
                     self.output(&call, "refused: tool was not offered", out, now);
                     if !tools.is_empty() {

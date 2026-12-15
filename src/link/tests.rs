@@ -686,6 +686,37 @@ fn an_ask_waits_for_a_reply_the_tool_result_its_receipt_and_the_follow_up() {
 }
 
 #[test]
+fn repeated_call_notifications_settle_once_before_an_ask() {
+    for conflicting in [false, true] {
+        let mut game = Game::new(talk(), vec![FOLLOW_CALL, text_reply("23")]);
+        game.turn("g1", 1, "Follow.");
+        let created = game.runner.events.pop_front().unwrap();
+        game.link.runner_event(&created, game.now);
+        let mut repeated = game.runner.events[0].clone();
+        if conflicting {
+            repeated["name"] = json!("wait");
+        }
+        game.link.runner_event(&repeated, game.now);
+        game.before_events(ask("a"));
+        game.step(0);
+        let acts = game.mail().into_iter().filter(|m| m["t"] == "act").count();
+        assert_eq!(acts, usize::from(!conflicting));
+        if conflicting {
+            assert!(game.runner.outputs[0].1.starts_with("refused"));
+        } else {
+            assert!(game.runner.outputs.is_empty());
+            game.send(json!({"t":"result","call":"c1","status":"started"}));
+        }
+        game.step(0);
+        assert_eq!(game.runner.outputs.len(), 1);
+        assert_eq!(
+            game.answers(),
+            [json!({"id":"a","status":"done","text":"23"})]
+        );
+    }
+}
+
+#[test]
 fn rejected_inputs_settings_and_results_never_prompt_a_reply() {
     for rejected in ["input", "tools", "event", "result"] {
         let mut game = Game::new(

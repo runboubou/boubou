@@ -72,7 +72,7 @@ Check the generation, function, arguments, permissions and current app state bef
 - `done` or `failed` prompts a follow-up for the same turn without tools.
 - The first `refused` offers the same tools for one more try. A second refusal ends the turn with a fallback line.
 
-BouBou considers only the first call in a completed reply. It refuses extra calls, unoffered tools and arguments that are not a JSON object. A later generation suppresses stale events. Always return results for outstanding calls. After a higher generation or new held speech those results no longer trigger follow-ups or retries.
+BouBou considers only the first call in a completed reply. Within a reply, it handles each call ID once and refuses conflicting proposals for the same ID. It also refuses extra calls, unoffered tools and arguments that are not a JSON object. A later generation suppresses stale events. Always return results for outstanding calls. After a higher generation or new held speech those results no longer trigger follow-ups or retries.
 
 ## Isolated text
 
