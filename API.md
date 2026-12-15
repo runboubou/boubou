@@ -30,7 +30,7 @@ url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
 const socket = new WebSocket(url, ["realtime", `openai-insecure-api-key.${key}`]);
 ```
 
-Once connected, `socket.protocol` is `realtime`. Wait for `session.created` before sending events.
+Once connected, `socket.protocol` is `realtime`. Wait for `session.created` before sending events. If the handshake fails, the browser reports a connection error and hides the HTTP status and body. To check the key, request `GET /v1/models` with the Bearer header.
 
 **Request errors**
 
