@@ -3313,6 +3313,202 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_starts_merge_only_remembered_approvals_in_a_private_file() {
+        let cache = cache();
+        let first = Approvals::load(&cache);
+        let second = Approvals::load(&cache);
+        let other = Robot::realtime([10, 0, 0, 9].into(), true);
+        first.record(other, Decision::UntilExit, || true).unwrap();
+        second.record(other, Decision::Deny, || true).unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| first.record(WS, Decision::Remember, || true).unwrap());
+            scope.spawn(|| second.record(WSS, Decision::Remember, || true).unwrap());
+        });
+        let file = cache.join("serve/grants.json");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let bytes = fs::read(&file).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"version": 1, "grants": [
+                {"scope": "realtime", "peer": ROBOT, "transport": "ws"},
+                {"scope": "realtime", "peer": ROBOT, "transport": "wss"}
+            ]})
+        );
+        let later = Approvals::load(&cache);
+        assert_eq!(later.get(other), None);
+        for robot in [WS, WSS] {
+            assert_eq!(later.get(robot), Some(Decision::Remember));
+        }
+        // The last caller can leave while another start holds the cache lock.
+        assert!(later.record(other, Decision::Remember, || false).is_err());
+        assert_eq!(later.get(other), None);
+        assert_eq!(fs::read(file).unwrap(), bytes);
+        assert!(!cache.join("serve/grants.partial").exists());
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn damaged_unknown_or_exposed_approval_files_are_ignored_and_preserved() {
+        let cache = cache();
+        fs::create_dir_all(cache.join("serve")).unwrap();
+        let file = cache.join("serve/grants.json");
+        let grant = r#"{"peer":"192.168.1.7","transport":"ws","scope":"realtime"}"#;
+        let saved = format!(r#"{{"version":1,"grants":[{grant}]}}"#);
+        for body in [
+            "broken".into(),
+            format!("[1,[{grant}]]"),
+            saved.replace(grant, r#"["realtime","192.168.1.7","ws"]"#),
+            saved.replace("version\":1", "version\":2"),
+            saved.replace("\"version\"", "\"version\":2,\"version\""),
+            saved.replace("realtime", "speech"),
+            saved.replace("\"ws\"", "\"other\""),
+            saved.replace("\"ws\"", r#"{"ws":null}"#),
+            saved.replace("192.168.1.7", "127.0.0.1"),
+            saved.replace(grant, &format!("{grant},{{}}")),
+            saved.replace("\"scope\"", "\"unknown\":true,\"scope\""),
+            saved.clone(),
+        ] {
+            private(&file).unwrap().write_all(body.as_bytes()).unwrap();
+            if body == saved {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let approvals = Approvals::load(&cache);
+            assert_eq!(approvals.get(WS), None, "{body}");
+            assert!(
+                approvals
+                    .startup(true)
+                    .join("\n")
+                    .contains("approvals ignored")
+            );
+            assert!(approvals.record(WSS, Decision::Remember, || true).is_err());
+            assert_eq!(approvals.get(WSS), None);
+            assert_eq!(fs::read_to_string(&file).unwrap(), body);
+        }
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn robot_prompts_and_decisions_stay_on_the_requested_transport() {
+        let server = model_server();
+        let stopped = AtomicBool::new(false);
+        for encrypted in [false, true] {
+            let cache = cache();
+            let (door, link) = lan(&cache, offers(server), false);
+            let visit = |tls| robot(&cache, &link, tls);
+            thread::scope(|scope| {
+                let first = scope.spawn(|| visit(encrypted));
+                let one = question(&door);
+                assert_eq!(one.1, Robot::realtime(ROBOT, encrypted));
+                let second = scope.spawn(|| visit(!encrypted));
+                let until = Instant::now() + ASKING;
+                while door.asks.pending().len() != 2 {
+                    assert!(Instant::now() < until, "WS and WSS shared a prompt");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                door.settle(one, &stopped, || Ok(Some(Decision::Deny)))
+                    .unwrap();
+                assert_eq!(status(first.join().unwrap()), 403);
+                let two = question(&door);
+                assert_eq!(two.1, Robot::realtime(ROBOT, !encrypted));
+                door.settle(two, &stopped, || Ok(Some(Decision::UntilExit)))
+                    .unwrap();
+                let mut socket = second.join().unwrap().unwrap();
+                assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
+                assert_eq!(status(visit(encrypted)), 403);
+                assert_eq!(status(visit(!encrypted)), 409);
+                assert!(door.asks.is_empty());
+            });
+            assert!(!cache.join("serve/grants.json").exists());
+            let (later, link) = lan(&cache, offers(server), false);
+            for tls in [false, true] {
+                let denied = asking(
+                    &later,
+                    || Ok(Some(Decision::Deny)),
+                    || robot(&cache, &link, tls),
+                );
+                assert_eq!(status(denied), 403);
+            }
+            fs::remove_dir_all(cache).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_remembered_robot_approvals_survive_restart_and_old_addresses_grant_nothing() {
+        let server = model_server();
+        for encrypted in [false, true] {
+            let cache = cache();
+            fs::create_dir_all(cache.join("serve")).unwrap();
+            fs::write(cache.join("serve/allowed"), format!("{ROBOT}\n")).unwrap();
+            let (door, link) = lan(&cache, offers(server), false);
+            assert!(
+                door.approvals
+                    .startup(true)
+                    .join("\n")
+                    .contains("address-only approvals are ignored")
+            );
+            let visit = |tls| robot(&cache, &link, tls);
+            let temporary = asking(
+                &door,
+                || Ok(Some(Decision::UntilExit)),
+                || visit(!encrypted),
+            )
+            .unwrap();
+            // A second approval is independent of the model being in use.
+            let remembered = asking(&door, || Ok(Some(Decision::Remember)), || visit(encrypted));
+            assert_eq!(status(remembered), 409);
+            drop(temporary);
+
+            let (later, link) = lan(&cache, offers(server), false);
+            let saved = Robot::realtime(ROBOT, encrypted);
+            assert_eq!(later.approvals.get(saved), Some(Decision::Remember));
+            assert_eq!(
+                later.approvals.get(Robot::realtime(ROBOT, !encrypted)),
+                None
+            );
+            let startup = later.approvals.startup(true).join("\n");
+            let transport = if encrypted { "WSS" } else { "WS" };
+            assert!(startup.contains(&format!("{ROBOT} over {transport} (Realtime only)")));
+            let mut socket = robot(&cache, &link, encrypted).unwrap();
+            assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
+            let denied = asking(
+                &later,
+                || Ok(Some(Decision::Deny)),
+                || robot(&cache, &link, !encrypted),
+            );
+            assert_eq!(status(denied), 403);
+            assert!(later.asks.is_empty());
+            fs::remove_dir_all(cache).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_save_denies_the_visit_without_granting_or_stopping_the_server() {
+        let cache = cache();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (door, link) = lan(&cache, offers(server.local_addr().unwrap()), false);
+        fs::create_dir(cache.join("serve/grants.partial")).unwrap();
+        let visit = || {
+            request(
+                &link,
+                &format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n"),
+            )
+        };
+        let failed = asking(&door, || Ok(Some(Decision::Remember)), visit);
+        api_refusal(&failed, 403, "device_denied");
+        assert!(!failed.contains("grants") && !failed.contains(&ROBOT.to_string()));
+        assert!(!cache.join("serve/grants.json").exists());
+        assert_eq!(door.approvals.get(WS), None);
+        let retry = asking(&door, || Ok(Some(Decision::Deny)), visit);
+        api_refusal(&retry, 403, "device_denied");
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
     fn denied_and_expired_robot_upgrades_never_reach_the_runner() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
