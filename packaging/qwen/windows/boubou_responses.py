@@ -45,13 +45,25 @@ def _unique_fields(pairs):
     return fields
 
 
-def _check_usage(response):
+def _check_usage(event):
+    response = event.get("response")
     usage = response.get("usage") if isinstance(response, dict) else None
     if not isinstance(usage, dict):
         raise ValueError("Missing response usage")
     used = usage.get("output_tokens")
     if type(used) is not int or used <= 0:
         raise ValueError("Invalid output token count")
+    # b11960 also reports the generated count alongside the response.
+    timings = event.get("timings")
+    if isinstance(timings, dict) and "predicted_n" in timings:
+        predicted = timings["predicted_n"]
+        if type(predicted) is not int or predicted != used:
+            raise ValueError("Conflicting output token counts")
+    details = usage.get("output_tokens_details")
+    if isinstance(details, dict) and "reasoning_tokens" in details:
+        reasoning = details["reasoning_tokens"]
+        if type(reasoning) is not int or not 0 <= reasoning <= used:
+            raise ValueError("Invalid reasoning token count")
     inputs = usage.get("input_tokens")
     if "input_tokens" in usage and (type(inputs) is not int or inputs < 0):
         raise ValueError("Invalid input token count")
@@ -236,7 +248,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 if "output_index" in data and type(data["output_index"]) is not int:
                     raise ValueError("Invalid output index")
                 if kind == "response.completed":
-                    _check_usage(data.get("response"))
+                    _check_usage(data)
                 yield event
             # A final event without its blank line stays in the SDK decoder.
             if self._event or self._data:

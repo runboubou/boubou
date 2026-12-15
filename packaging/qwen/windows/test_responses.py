@@ -295,6 +295,22 @@ class ResponsesTest(unittest.TestCase):
             duplicate = COMPLETE.replace(b'"output_tokens":', b'"output_tokens": 256, "output_tokens":')
             self.assert_rejected(model, ITEM + duplicate)
 
+    def test_completion_must_agree_with_other_output_counts(self):
+        def completion(predicted, reasoning):
+            usage = dict(USAGE, output_tokens_details={"reasoning_tokens": reasoning})
+            response = {"status": "completed", "output": [CALL], "usage": usage}
+            return ITEM + event("response.completed", response=response, timings={"predicted_n": predicted})
+
+        with self.handler() as model:
+            for predicted, reasoning in ((256, 0), (8.0, 0), (8, 256), (8, "0")):
+                with self.subTest(predicted=predicted, reasoning=reasoning):
+                    self.assert_rejected(model, completion(predicted, reasoning))
+
+            self.http.mode = completion(8, 0)
+            chunk, usage, end = model.process(turn(tools=[TOOL], max_output_tokens=9))
+            self.assertEqual((len(chunk.tools), usage.output_tokens, end.status), (1, 8, "completed"))
+            self.assertTrue(end.history.complete)
+
     def test_exhausted_budget_discards_even_confirmed_calls(self):
         with self.handler() as model:
             for arguments in ("{", CALL["arguments"]):
