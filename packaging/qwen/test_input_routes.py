@@ -4,6 +4,7 @@ import asyncio
 import base64
 import runpy
 import sys
+from itertools import permutations
 from queue import Queue
 from threading import Event
 from types import SimpleNamespace
@@ -93,6 +94,10 @@ async def check(soft_ended):
         # STT finishes only after both routes were captured. Old work must not have gone stale.
         wire.extend(runner.service.dispatch_pipeline_event(runner.session, TranscriptionCompletedEvent(
             transcript=words, turn_id=audio.turn_id, turn_revision=audio.turn_revision)))
+        # Ordinary speech still requests a reply without a client response.create.
+        request = runner.service.text_prompt_queue.get_nowait()
+        assert (request.turn_id, request.turn_revision) == (audio.turn_id, audio.turn_revision)
+        assert request.prefetch_transaction is None and runner.service.text_prompt_queue.empty()
 
     committed = [event.item_id for event in wire if event.type == "input_audio_buffer.committed"]
     heard = [(event.item_id, event.transcript) for event in wire
@@ -217,8 +222,8 @@ async def check_prompts(voice):
     await check_reply("You are Mara.")
 
 
-async def check_tool_followups(results, *, early, followup=False):
-    """Deliver results on either side of response.done and inspect the actual model queue."""
+async def check_tool_followups(results, order, *, followup=None):
+    """Inspect the model queue after each step of a tool round trip."""
     runner = Runner()
     service, session = runner.service, runner.session
     requests = service.text_prompt_queue
@@ -254,28 +259,30 @@ async def check_tool_followups(results, *, early, followup=False):
     wire.extend(service.dispatch_pipeline_event(session, AssistantOutputEvent(
         response_key=key, tools=calls, history=history)))
     assert [event.call_id for event in wire if event.type == "response.function_call_arguments.done"] == list(results)
-    if early:
-        await submit()
-    # Logical generation can finish while the response still has buffered speech.
-    wire.extend(service.dispatch_pipeline_event(session, ResponseGenerationDoneEvent(
-        response_key=key, call_ids=list(results))))
-    assert requests.empty()
-    wire.extend(service.finish_response(session, response_key=key))
-    if not early:
-        await submit()
+    # Generation and speech completion travel on different queues.
+    # Either can arrive first, with results before, between or after them.
+    for step in order:
+        if step == "results":
+            await submit()
+        elif step == "generation":
+            wire.extend(service.dispatch_pipeline_event(session, ResponseGenerationDoneEvent(
+                response_key=key, call_ids=list(results))))
+        else:
+            wire.extend(service.finish_response(session, response_key=key))
+        assert requests.empty(), (order, step)
     done, = (event.response for event in wire if event.type == "response.done")
     assert done.status == "completed" and [item.call_id for item in done.output] == list(results)
     receipts = [event.item for event in wire if event.type == "conversation.item.created"
                 and event.item.type == "function_call_output"]
     assert [(item.call_id, item.output) for item in receipts] == list(results.items())
-    assert requests.empty()
 
     # A session update would otherwise restart prefetch with the new settings.
     await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "instructions": "Be brief."}})
     assert wire[-1].type == "session.updated" and requests.empty()
     if followup:
-        reply = await create(output_modalities=["text"], tools=[])
-        assert reply.response.tools == [] and reply.response.output_modalities == ["text"]
+        reply = await create(output_modalities=[followup], tools=[])
+        assert reply.response.tools == [] and reply.response.output_modalities == [followup]
+        assert reply.runtime_config.session.instructions == "Be brief."
         service.finish_response(session, response_key=reply.response_key)
 
     await user("Next turn.")
@@ -294,10 +301,11 @@ if __name__ == "__main__":
     voice["end_input_on_request"]()
     check_marked_items(voice)
     asyncio.run(check_prompts(voice))
-    for early in (False, True):
-        asyncio.run(check_tool_followups({"call_a": "started"}, early=early))
-        asyncio.run(check_tool_followups({"call_b": "cancelled"}, early=early))
-        asyncio.run(check_tool_followups({"call_c": '{"value":7}', "call_d": "failed"}, early=early, followup=True))
+    for order in permutations(("results", "generation", "response.done")):
+        asyncio.run(check_tool_followups({"call_a": "started"}, order))
+        asyncio.run(check_tool_followups({"call_b": "cancelled"}, order))
+        for modality in ("text", "audio"):
+            asyncio.run(check_tool_followups({"call_c": '{"value":7}', "call_d": "failed"}, order, followup=modality))
     for soft_ended in (False, True):
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
