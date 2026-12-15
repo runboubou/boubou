@@ -49,6 +49,7 @@ use tungstenite::{
 mod access;
 mod approval;
 mod names;
+mod upload;
 
 const PAGE: &str = include_str!("serve.html");
 /// The layers of the character the page animates, drawn for Boubou, packed into one picture.
@@ -74,7 +75,7 @@ const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
                         Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Voice, WWW-Authenticate\r\n";
 /// Far above a 20 ms frame or a playback report.
 const MAX_MESSAGE: usize = 1 << 16;
-/// Bound the initial request and the runner's WebSocket handshake response.
+/// Bound the initial request and the parts of a runner response kept for parsing.
 const MAX_HTTP_HEAD: usize = 8192;
 /// Requests answered at once; a flood beyond this is turned away.
 const MAX_REQUESTS: usize = 32;
@@ -1286,6 +1287,7 @@ enum Refusal {
     NotFound,
     Method(&'static str),
     Upgrade,
+    Framing,
     TlsRequired,
     DeviceDenied,
     KeyInUrl,
@@ -1312,6 +1314,11 @@ impl Refusal {
                 "400 Bad Request",
                 "invalid_request",
                 "Use a WebSocket client for /v1/realtime and HTTP for other routes.",
+            ),
+            Self::Framing => (
+                "400 Bad Request",
+                "invalid_request",
+                "Send each upload header once and use Content-Length or a valid HTTP/1.1 chunked body.",
             ),
             Self::TlsRequired => (
                 "403 Forbidden",
@@ -1484,7 +1491,7 @@ fn answer(
             }
         };
         // Lists need no seat. A text waits for the texts before it. A visitor never waits.
-        let (api, once) = match (route, desk.api.as_ref()) {
+        let api = match (route, desk.api.as_ref()) {
             (Route::Models, api) => {
                 let data = api.map(|_| {
                     serde_json::json!({"id": MODEL, "object": "model", "created": 0, "owned_by": "boubou"})
@@ -1513,27 +1520,42 @@ fn answer(
                     Some(&api.voices),
                 );
             }
-            (Route::Speech | Route::Transcriptions, Some(api)) => (api, true),
-            (Route::Realtime, Some(api)) => (api, false),
+            (Route::Speech | Route::Transcriptions, Some(api)) => {
+                let end = if let Some(post) = upload::Post::new(api.address, path, &parsed) {
+                    socket.set_read_timeout(Some(WAITING))?;
+                    let _turn = desk.turn(&mut stream, &mut request)?;
+                    let Some(_seat) = desk.seat() else {
+                        return Refusal::Busy.send(&mut stream, cors, head_only);
+                    };
+                    post.relay(&mut stream, socket, &request[head..], cors)?
+                } else {
+                    upload::End::BadFraming
+                };
+                match end {
+                    upload::End::Done => return Ok(None),
+                    upload::End::EarlyReply => {}
+                    upload::End::BadFraming => {
+                        Refusal::Framing.send(&mut stream, cors, head_only)?;
+                    }
+                }
+                // Release the runner and seat before draining a client that is still writing.
+                let _ = finish_refused_upload(socket);
+                return Ok(None);
+            }
+            (Route::Realtime, Some(api)) => api,
         };
-        let realtime = (!once).then(|| protocols(parsed.headers).any(|name| name == "realtime"));
-        let _turn = if once {
-            socket.set_read_timeout(Some(WAITING))?;
-            Some(desk.turn(&mut stream, &mut request)?)
-        } else {
-            request = realtime_request(query, parsed.headers, &request[head..]);
-            request.extend(early);
-            None
-        };
+        let realtime = protocols(parsed.headers).any(|name| name == "realtime");
+        request = realtime_request(query, parsed.headers, &request[head..]);
+        request.extend(early);
         if approval.as_ref().is_some_and(|a| !a.allows()) {
             return Refusal::DeviceDenied.send(&mut stream, cors, head_only);
         }
         let Some(_seat) = desk.seat() else {
             return Refusal::Busy.send(&mut stream, cors, head_only);
         };
-        let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), realtime);
+        let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), Some(realtime));
         let robot = approval.as_deref().map(|a| (a, desk.approvals.as_ref()));
-        return relay(visitor, socket, api.address, request, once, robot).map(|()| None);
+        return relay(visitor, socket, api.address, request, robot).map(|()| None);
     }
 
     let text = |name| header(name).and_then(|h| std::str::from_utf8(h.value).ok());
@@ -1639,25 +1661,18 @@ fn append_header(output: &mut Vec<u8>, h: &httparse::Header<'_>) {
     output.extend_from_slice(b"\r\n");
 }
 
-/// Carry the connection until either side closes. For a single HTTP request the model
-/// server closes when it has answered, which frees the seat.
+/// Carry a Realtime connection until either side closes.
 fn relay(
     visitor: impl Stream,
     socket: &TcpStream,
     api: SocketAddr,
-    mut request: Vec<u8>,
-    once: bool,
+    request: Vec<u8>,
     robot: Option<(&Approval, &Approvals)>,
 ) -> Result<()> {
-    if once {
-        let line = request.iter().position(|&byte| byte == b'\n');
-        let headers = line.map_or(0, |end| end + 1);
-        request.splice(headers..headers, *b"Connection: close\r\n");
-    }
     let server = TcpStream::connect_timeout(&api, Duration::from_secs(2))?;
     let run = || {
         let _session = robot.map(|(a, _)| a.attach(socket, &server)).transpose()?;
-        forward(visitor, socket, server, &request, once)
+        forward(visitor, socket, server, &request)
     };
     let Some((_, approvals)) = robot.filter(|(a, _)| a.decision == Decision::Remember) else {
         return run();
@@ -1684,19 +1699,11 @@ fn forward(
     socket: &TcpStream,
     mut server: TcpStream,
     request: &[u8],
-    once: bool,
 ) -> Result<()> {
     server.write_all(request)?;
-    // Each side is read in turn, for a few milliseconds at a time.
-    for side in [socket, &server] {
-        side.set_nodelay(true)?;
-        side.set_read_timeout(Some(Duration::from_millis(5)))?;
-        side.set_write_timeout(Some(Duration::from_secs(5)))?;
-    }
-    if !once {
-        let connected = "A robot or program connected.";
-        eprintln!("{}\r", Ink::detect().event('●', connected));
-    }
+    relay_timeouts(socket, &server)?;
+    let connected = "A robot or program connected.";
+    eprintln!("{}\r", Ink::detect().event('●', connected));
     let mut buffer = [0; 16 * 1024];
     let mut carry = || -> io::Result<()> {
         while pass(&mut visitor, &mut server, &mut buffer)?
@@ -1705,24 +1712,40 @@ fn forward(
         Ok(())
     };
     let ended = carry();
-    if !once {
-        let gone = "The robot or program disconnected.";
-        eprintln!("{}\r", Ink::detect().event('○', gone));
-    }
+    let gone = "The robot or program disconnected.";
+    eprintln!("{}\r", Ink::detect().event('○', gone));
     Ok(ended?)
+}
+
+/// Each side is read in turn, for a few milliseconds at a time.
+fn relay_timeouts(socket: &TcpStream, server: &TcpStream) -> io::Result<()> {
+    for side in [socket, server] {
+        side.set_nodelay(true)?;
+        side.set_read_timeout(Some(Duration::from_millis(5)))?;
+        side.set_write_timeout(Some(Duration::from_secs(5)))?;
+    }
+    Ok(())
 }
 
 /// Moves what `from` has ready to `to`. False once `from` has closed.
 fn pass(from: &mut impl Read, to: &mut impl Write, buffer: &mut [u8]) -> io::Result<bool> {
+    let Some(bytes) = receive(from, buffer)? else {
+        return Ok(false);
+    };
+    if !bytes.is_empty() {
+        to.write_all(bytes)?;
+        to.flush()?;
+    }
+    Ok(true)
+}
+
+/// An empty slice means no data yet. EOF ends the relay.
+fn receive<'a>(from: &mut impl Read, buffer: &'a mut [u8]) -> io::Result<Option<&'a [u8]>> {
     match from.read(buffer) {
-        Ok(0) => Ok(false),
-        Ok(read) => {
-            to.write_all(&buffer[..read])?;
-            to.flush()?;
-            Ok(true)
-        }
+        Ok(0) => Ok(None),
+        Ok(read) => Ok(Some(&buffer[..read])),
         Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            Ok(true)
+            Ok(Some(&[]))
         }
         Err(error) => Err(error),
     }
@@ -1748,7 +1771,21 @@ impl<S: Write> Stamped<S> {
         }
     }
 
-    fn reply(&self) -> io::Result<Option<Vec<u8>>> {
+    fn final_started(&self) -> bool {
+        self.header.is_none() && self.realtime.is_none()
+    }
+
+    fn reply(&mut self) -> io::Result<Option<Vec<u8>>> {
+        // An informational response has no body. Keep the upload open and save
+        // the CORS headers for the final status, which may be in the same read.
+        while self.realtime.is_none() && self.head.starts_with(b"HTTP/1.1 1") {
+            let header = &self.head[..self.head.len().min(MAX_HTTP_HEAD)];
+            let Some(end) = header.windows(4).position(|part| part == b"\r\n\r\n") else {
+                return Ok(None);
+            };
+            self.stream.write_all(&header[..end + 4])?;
+            self.head.drain(..end + 4);
+        }
         let Some(end) = self.head.windows(2).position(|pair| pair == b"\r\n") else {
             return Ok(None);
         };
@@ -1788,7 +1825,7 @@ impl<S: Read + Write> Read for Stamped<S> {
 
 impl<S: Write> Write for Stamped<S> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.header.is_none() && self.realtime.is_none() {
+        if self.final_started() {
             return self.stream.write(bytes);
         }
         self.head.extend_from_slice(bytes);
@@ -1797,7 +1834,7 @@ impl<S: Write> Write for Stamped<S> {
             self.realtime = None;
             self.head.clear();
             self.stream.write_all(&reply)?;
-        } else if self.realtime.is_some() && self.head.len() >= MAX_HTTP_HEAD {
+        } else if self.head.len() >= MAX_HTTP_HEAD {
             return Err(ErrorKind::InvalidData.into());
         }
         Ok(bytes.len())
@@ -1834,6 +1871,7 @@ mod tests {
     use crate::audio::Device;
 
     mod revocation;
+    mod uploads;
 
     type Page<S = TcpStream> = WebSocket<S>;
 
@@ -4023,6 +4061,31 @@ mod tests {
         assert!(door.asks.is_empty());
     }
 
+    /// Read a fixed-length request as bytes, including any surplus in the final read.
+    fn fixed_post(mut stream: &TcpStream) -> Vec<u8> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut sent = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0);
+            sent.extend_from_slice(&buffer[..read]);
+            let Some(end) = sent.windows(4).position(|pair| pair == b"\r\n\r\n") else {
+                continue;
+            };
+            let length = str::from_utf8(&sent[..end])
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: ")?.parse::<usize>().ok())
+                .unwrap();
+            if sent.len() >= end + 4 + length {
+                return sent;
+            }
+        }
+    }
+
     #[test]
     fn a_text_is_read_aloud_by_the_model_server_while_its_program_holds_the_seat() {
         // A stand-in for the model server's voice. Once let, it answers with what it was sent.
@@ -4032,12 +4095,7 @@ mod tests {
         let (finish, finished) = mpsc::channel();
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let mut sent = Vec::new();
-                while !sent.ends_with(b"}") {
-                    let mut chunk = [0; 4096];
-                    let read = stream.read(&mut chunk).unwrap();
-                    sent.extend_from_slice(&chunk[..read]);
-                }
+                let sent = fixed_post(&stream);
                 received.send(()).unwrap();
                 // The program, or the test, may have left.
                 let _ = finished.recv();
@@ -4054,12 +4112,16 @@ mod tests {
         let post = |key: &str, body: &str| {
             let length = body.len();
             format!(
-                "POST /v1/audio/speech HTTP/1.1\r\nAuthorization: Bearer {key}\r\nContent-Length: {length}\r\n\r\n{body}"
+                "POST /v1/audio/speech?client=app HTTP/1.1\r\nAuthorization: Bearer {key}\r\nContent-Length: {length}\r\n\r\n{body}"
             )
         };
-        let ask = || {
+        let send = |request: &str| {
             let mut program = TcpStream::connect(address(link)).unwrap();
-            program.write_all(post(key, &body).as_bytes()).unwrap();
+            program.write_all(request.as_bytes()).unwrap();
+            program
+        };
+        let ask = || {
+            let program = send(&post(key, &body));
             let asked = arrived.recv_timeout(Duration::from_secs(5));
             asked.expect("The seat was taken, or the model server never asked");
             assert_eq!(status(plain(link, key)), 409, "The voice is busy");
@@ -4096,6 +4158,8 @@ mod tests {
             401,
             "invalid_api_key",
         );
+        let invalid = post(key, "").replace("Content-Length: 0", "Content-Length: -1");
+        api_error(&request(link, &page(invalid)), 400, "invalid_request");
         // The list needs no seat, so it is there while the voice reads.
         let listed = request(link, &list(key));
         let json = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n";
@@ -4112,27 +4176,45 @@ mod tests {
         let answer = read(program);
         // The model server was asked to answer once, and its answer came back whole.
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
-        assert!(answer.contains("POST /v1/audio/speech HTTP/1.1\r\nConnection: close\r\nAuth"));
-        assert!(answer.ends_with(&body));
-
-        // Sentences sent together are read in the order they came: the second waits for the
-        // first. One whose program stopped waiting is never read.
-        let send = |body: &str| {
-            let mut program = TcpStream::connect(address(link)).unwrap();
-            program.write_all(post(key, body).as_bytes()).unwrap();
-            program
+        let expected = |route: &str, media: &str, body: &str| {
+            format!(
+                "POST /v1/audio/{route} HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n{media}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
         };
-        let second = r#"{"input":"second"}"#;
-        let (reading, waiting) = (ask(), send(second));
-        // It leaves with most of its text still unread by the door.
-        drop(send(&body));
+        assert_eq!(
+            answer.split_once("\r\n\r\n").unwrap().1,
+            expected("speech", "", &body)
+        );
+
+        // A reading or a recording waits behind the active text. A program that
+        // leaves with most of its text still unread loses its place.
+        let second = r#"{"input":"Bearer unused ?key=example"}"#;
+        let media = "Content-Type: multipart/form-data; boundary=b\r\n";
+        let form = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+             \r\n{}\r\n--b--\r\n",
+            "\0\x01".repeat(3000)
+        );
+        let upload = format!(
+            "POST /v1/audio/transcriptions?client=app HTTP/1.1\r\nAuthorization: Bearer {key}\r\n\
+             X-Boubou-Key: private\r\n{media}Content-Length: {}\r\n\r\n{form}",
+            form.len()
+        );
         let quiet = || arrived.recv_timeout(Duration::from_millis(300)).is_err();
-        assert!(quiet(), "The second text did not wait for the first");
-        assert!(read(reading).ends_with(&body));
-        let asked = arrived.recv_timeout(Duration::from_secs(5));
-        asked.expect("The second text was never read");
-        assert!(read(waiting).ends_with(second));
-        assert!(quiet(), "A text nobody waits for was read");
+        for (request, wanted) in [
+            (post(key, second), expected("speech", "", second)),
+            (upload, expected("transcriptions", media, &form)),
+        ] {
+            let (reading, mut waiting) = (ask(), send(&request));
+            waiting.write_all(b"extra bytes outside the body").unwrap();
+            drop(send(&post(key, &body)));
+            assert!(quiet(), "The second request did not wait for the first");
+            assert!(read(reading).ends_with(&body));
+            arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(read(waiting).split_once("\r\n\r\n").unwrap().1, wanted);
+            assert!(quiet(), "A text nobody waits for was read");
+        }
 
         // The answer freed the seat for the next program, which frees it by leaving early.
         drop(ask());
@@ -4157,14 +4239,7 @@ mod tests {
         let wait = Some(Duration::from_secs(5));
         let model = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(wait).unwrap();
-            let mut sent = Vec::new();
-            while !sent.ends_with(b"}") {
-                let mut chunk = [0; 1024];
-                let read = stream.read(&mut chunk).unwrap();
-                assert_ne!(read, 0);
-                sent.extend_from_slice(&chunk[..read]);
-            }
+            let sent = fixed_post(&stream);
             assert!(sent.ends_with(body.as_bytes()));
             stream.write_all(first).unwrap();
             // No more audio or final chunk. Only the program leaving can end the reading.
@@ -4187,24 +4262,10 @@ mod tests {
         // recording with the same words.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let api = listener.local_addr().unwrap();
+        let (received, requests) = mpsc::channel();
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let mut sent = Vec::new();
-                let whole = |sent: &[u8]| {
-                    let text = String::from_utf8_lossy(sent);
-                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
-                        return false;
-                    };
-                    let length = head.lines().find_map(|line| {
-                        line.strip_prefix("Content-Length: ")?.parse::<usize>().ok()
-                    });
-                    body.len() >= length.unwrap_or(0)
-                };
-                while !whole(&sent) {
-                    let mut chunk = [0; 4096];
-                    let read = stream.read(&mut chunk).unwrap();
-                    sent.extend_from_slice(&chunk[..read]);
-                }
+                let sent = fixed_post(&stream);
                 let answer = match sent.starts_with(b"POST /v1/audio/transcriptions ") {
                     true => {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"text\":\"Hi.\"}"
@@ -4213,6 +4274,7 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nBoubou-Voice: default\r\nContent-Length: 4\r\n\r\nRIFF"
                     }
                 };
+                received.send(sent).unwrap();
                 stream.write_all(answer.as_bytes()).unwrap();
             }
         });
@@ -4264,6 +4326,18 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["data"][0]["id"], MODEL);
         let text = r#"{"model":"tts-1","voice":"alloy","input":"Hello"}"#;
+        let check = |route: &str, media: &str, body: &str| {
+            let expected = format!(
+                "POST /v1/audio/{route} HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n\
+                 Content-Type: {media}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            assert!(
+                requests.try_recv().unwrap() == expected.as_bytes(),
+                "Unexpected {route} request"
+            );
+        };
+        let speech = || check("speech", "application/json", text);
         let post = |extra: &str| {
             let length = text.len();
             format!(
@@ -4271,6 +4345,7 @@ mod tests {
             )
         };
         let read = request(link, &post(site));
+        speech();
         assert!(read.contains("Boubou-Voice: default\r\n"));
         let stamped = format!("HTTP/1.1 200 OK\r\n{API_CORS}Content-Type: audio/wav\r\n");
         assert!(
@@ -4284,6 +4359,7 @@ mod tests {
             "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\n\r\n{recording}\r\n--b--\r\n"
         );
         let length = form.len();
+        let transcription = || check("transcriptions", "multipart/form-data; boundary=b", &form);
         let upload = format!(
             "POST /v1/audio/transcriptions HTTP/1.1\r\n{site}Authorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {length}\r\n\r\n{form}"
         );
@@ -4293,29 +4369,37 @@ mod tests {
             transcript.len()
         );
         assert_eq!(request(link, &upload), written);
+        transcription();
 
         // A native SDK can use the loopback address and its placeholder for both POSTs.
         let host = format!("Host: {}\r\n", address(link));
         let sdk = |head: &str| request(link, &head.replace(site, &host).replace(key, "unused"));
         assert!(sdk(&post(site)).ends_with("RIFF"));
+        speech();
         assert!(sdk(&upload).ends_with(r#"{"text":"Hi."}"#));
+        transcription();
 
         // The printed key still admits both requests when the owner requires it.
         assert!(request(&keyed.here, &post(site)).ends_with("RIFF"));
+        speech();
         assert!(request(&keyed.here, &upload).ends_with(r#"{"text":"Hi."}"#));
+        transcription();
         assert!(strict.asks.is_empty());
 
         // During the HTTPS transition a query key still admits a reading.
         let legacy = post(site)
             .replace(&format!("Authorization: Bearer {key}\r\n"), "")
-            .replace("/speech ", &format!("/speech?k%65y={key} "));
+            .replace("/speech ", &format!("/speech?app=web&k%65y={key} "));
         assert!(exchange(lan_tls(&cache, &lan_link), &legacy).ends_with("RIFF"));
+        speech();
         assert_eq!(exchange(lan_tls(&cache, &lan_link), &upload), written);
+        transcription();
         assert!(network.asks.is_empty());
         fs::remove_dir_all(cache).unwrap();
 
         // A program is answered as before, and so is a page whose key is wrong, readably.
         let own = request(link, &post(""));
+        speech();
         assert!(
             own.starts_with("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n"),
             "{own}"

@@ -1,0 +1,282 @@
+//! One audio POST. Only its body and the information needed to read it reach the runner.
+
+use super::{MAX_HTTP_HEAD, Stamped, Stream, receive, relay_timeouts};
+use std::{
+    io::{self, Write},
+    net::{Shutdown, SocketAddr, TcpStream},
+    time::Duration,
+};
+
+pub(super) struct Post {
+    address: SocketAddr,
+    expect_continue: bool,
+    output: Vec<u8>,
+    remaining: u64,
+    next: Next,
+    line: Vec<u8>,
+}
+
+pub(super) enum End {
+    Done,
+    EarlyReply,
+    BadFraming,
+}
+
+/// What follows the remaining payload bytes. Never pass chunk metadata through.
+enum Next {
+    Done,
+    Size,
+    Delimiter,
+    Trailers,
+}
+
+impl Post {
+    pub(super) fn new(
+        address: SocketAddr,
+        path: &str,
+        request: &httparse::Request<'_, '_>,
+    ) -> Option<Self> {
+        let field = |name: &str| {
+            let mut values = request
+                .headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case(name));
+            let first = values.next().map(|h| h.value);
+            values.next().is_none().then_some(first)
+        };
+        let mut output =
+            format!("POST {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n")
+                .into_bytes();
+        if let Some(value) = field("Content-Type")? {
+            output.extend_from_slice(b"Content-Type: ");
+            output.extend_from_slice(value);
+            output.extend_from_slice(b"\r\n");
+        }
+        let (remaining, next) = match (field("Content-Length")?, field("Transfer-Encoding")?) {
+            (length, None) => {
+                // Without either field an HTTP request has no body.
+                let value = length.unwrap_or(b"0");
+                if !value.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                let n = str::from_utf8(value).ok()?.parse().ok()?;
+                write!(output, "Content-Length: {n}\r\n\r\n").unwrap();
+                (n, Next::Done)
+            }
+            (None, Some(value))
+                if request.version == Some(1) && value.eq_ignore_ascii_case(b"chunked") =>
+            {
+                output.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+                (0, Next::Size)
+            }
+            _ => return None,
+        };
+        let expect_continue = match field("Expect")? {
+            None => false,
+            Some(value) if value.eq_ignore_ascii_case(b"100-continue") => {
+                request.version == Some(1)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            address,
+            expect_continue,
+            output,
+            remaining,
+            next,
+            line: Vec::new(),
+        })
+    }
+
+    fn complete(&self) -> bool {
+        self.remaining == 0 && matches!(self.next, Next::Done)
+    }
+
+    /// Check bytes read with the head or while waiting before opening the runner connection.
+    pub(super) fn relay(
+        mut self,
+        stream: &mut impl Stream,
+        socket: &TcpStream,
+        early: &[u8],
+        cors: &'static str,
+    ) -> io::Result<End> {
+        if self.append(early).is_none() {
+            return Ok(End::BadFraming);
+        }
+        let mut runner = TcpStream::connect_timeout(&self.address, Duration::from_secs(2))?;
+        relay_timeouts(socket, &runner)?;
+        if self.expect_continue && !self.complete() {
+            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            stream.flush()?;
+        }
+        // Even a native client with no CORS headers needs the final status identified.
+        let mut client = Stamped::new(stream, Some(cors.as_bytes()), None);
+        let mut early_reply = false;
+        let mut buffer = [0; 16 * 1024];
+        loop {
+            runner.write_all(&self.output)?;
+            self.output.clear();
+            let reply = match receive(&mut runner, &mut buffer) {
+                Ok(Some(reply)) => reply,
+                // Closing with unread request bytes can reset the runner connection.
+                // Still drain the client after relaying an early final status.
+                Ok(None) | Err(_) if early_reply => return Ok(End::EarlyReply),
+                Ok(None) => return Ok(End::Done),
+                Err(error) => return Err(error),
+            };
+            if !reply.is_empty() {
+                client.write_all(reply)?;
+                client.flush()?;
+                if client.final_started() && !self.complete() && !early_reply {
+                    // No more request bytes will follow. The runner may wait for EOF
+                    // before closing its side of the response.
+                    let _ = runner.shutdown(Shutdown::Write);
+                    early_reply = true;
+                }
+            }
+            let bytes = receive(&mut client, &mut buffer)?;
+            if early_reply || self.complete() {
+                // After a final reply or the last byte, only watch for a disconnect.
+                if bytes.is_none() {
+                    return Ok(End::Done);
+                }
+            } else if bytes.and_then(|b| self.append(b)).is_none() {
+                // Never prepend an unfinished runner status line to our error.
+                client.head.clear();
+                return Ok(End::BadFraming);
+            }
+        }
+    }
+
+    fn append(&mut self, mut bytes: &[u8]) -> Option<()> {
+        while !bytes.is_empty() && !self.complete() {
+            if self.remaining != 0 {
+                let n = self.remaining.min(bytes.len() as u64) as usize;
+                self.output.extend_from_slice(&bytes[..n]);
+                self.remaining -= n as u64;
+                bytes = &bytes[n..];
+                continue;
+            }
+            // Only chunk size lines and the final trailer section need buffering.
+            if self.line.len() == MAX_HTTP_HEAD {
+                return None;
+            }
+            let (&byte, rest) = bytes.split_first()?;
+            bytes = rest;
+            self.line.push(byte);
+            if matches!(self.next, Next::Delimiter) && !b"\r\n".starts_with(&self.line) {
+                return None;
+            }
+            if byte != b'\n' {
+                continue;
+            }
+            let line = self.line.strip_suffix(b"\r\n")?;
+            match self.next {
+                Next::Size => {
+                    // Bound the line above and the numeric value here. A sender can pad
+                    // the size with zeroes, including on the last chunk.
+                    let digits = line.split(|&b| b == b';').next()?.trim_ascii_end();
+                    if !digits.first()?.is_ascii_hexdigit()
+                        || line.iter().any(|&b| b.is_ascii_control() && b != b'\t')
+                    {
+                        return None;
+                    }
+                    let size = u64::from_str_radix(str::from_utf8(digits).ok()?, 16).ok()?;
+                    if size == 0 {
+                        self.next = Next::Trailers;
+                    } else {
+                        write!(self.output, "{size:x}\r\n").unwrap();
+                        self.remaining = size;
+                        self.next = Next::Delimiter;
+                    }
+                }
+                Next::Delimiter => {
+                    self.output.extend_from_slice(b"\r\n");
+                    self.next = Next::Size;
+                }
+                Next::Trailers => {
+                    if !line.is_empty() && !line.ends_with(b"\r\n") {
+                        continue;
+                    }
+                    let mut headers = [httparse::EMPTY_HEADER; 64];
+                    if !httparse::parse_headers(&self.line, &mut headers)
+                        .ok()?
+                        .is_complete()
+                    {
+                        return None;
+                    }
+                    self.output.extend_from_slice(b"0\r\n\r\n");
+                    self.next = Next::Done;
+                }
+                Next::Done => unreachable!(),
+            }
+            self.line.clear();
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(fields: &str) -> Post {
+        let head = format!("POST /v1/audio/speech HTTP/1.1\r\n{fields}\r\n");
+        let mut headers = [httparse::EMPTY_HEADER; 2];
+        let mut request = httparse::Request::new(&mut headers);
+        request.parse(head.as_bytes()).unwrap().unwrap();
+        let mut post = Post::new(
+            "127.0.0.1:0".parse().unwrap(),
+            request.path.unwrap(),
+            &request,
+        )
+        .unwrap();
+        post.output.clear();
+        post
+    }
+
+    #[test]
+    fn one_body_ends_at_the_same_byte_across_read_boundaries() {
+        let chunked = b"00000000000000002 \t;hint=one\r\nab\r\n1\r\nc\r\n00000000000000000\r\n\
+                        X-A: one\r\nX-B: two\r\n\r\nextra";
+        for (fields, sent, expected) in [
+            (
+                "Transfer-Encoding: chunked\r\n",
+                chunked.as_slice(),
+                b"2\r\nab\r\n1\r\nc\r\n0\r\n\r\n".as_slice(),
+            ),
+            ("Content-Length: 003\r\n", b"abcextra", b"abc"),
+            ("", b"extra", b""),
+        ] {
+            for width in 1..=sent.len() {
+                let mut post = body(fields);
+                for block in sent.chunks(width) {
+                    post.append(block).unwrap();
+                }
+                assert!(post.complete());
+                assert_eq!(post.output, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_or_oversized_chunk_metadata_never_completes_the_body() {
+        for input in [
+            "\r\n",
+            ";ext\r\n",
+            "g\r\n",
+            "+1\r\n",
+            "1 0\r\n",
+            "1\na\r\n",
+            "1\r\na!",
+            "1;ext=\0\r\n",
+            "10000000000000000\r\n",
+            &format!("1;{}", "x".repeat(MAX_HTTP_HEAD)),
+            &format!("0\r\nX: {}", "x".repeat(MAX_HTTP_HEAD)),
+        ] {
+            let mut post = body("Transfer-Encoding: chunked\r\n");
+            assert!(post.append(input.as_bytes()).is_none());
+            assert!(!post.complete());
+        }
+    }
+}

@@ -1,0 +1,277 @@
+use super::*;
+
+fn expect(stream: &mut impl Read, bytes: &[u8]) {
+    let mut actual = vec![0; bytes.len()];
+    stream.read_exact(&mut actual).unwrap();
+    assert_eq!(actual, bytes);
+}
+
+#[test]
+fn an_informational_reply_keeps_the_upload_open_until_the_final_response() {
+    let cache = cache();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = listener.local_addr().unwrap();
+    let (_door, links) = loopback(&cache, offers(api), false);
+    let link = &links.here;
+    for (origin, cors) in [("", ""), ("Origin: null\r\n", API_CORS)] {
+        let mut client = robot_stream(&cache, link, false);
+        write!(
+            client,
+            "POST /v1/audio/speech HTTP/1.1\r\nAuthorization: Bearer {}\r\n\
+             {origin}Expect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+            key(link)
+        )
+        .unwrap();
+        expect(&mut client, b"HTTP/1.1 100 Continue\r\n\r\n");
+        client.write_all(b"{").unwrap();
+        let (mut runner, _) = listener.accept().unwrap();
+        runner
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let sent = format!(
+            "POST /v1/audio/speech HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{"
+        );
+        expect(&mut runner, sent.as_bytes());
+        let hints = b"HTTP/1.1 103 Early Hints\r\nX-Note: test\r\n\r\n";
+        runner.write_all(hints).unwrap();
+        expect(&mut client, hints);
+        client.write_all(b"}").unwrap();
+        expect(&mut runner, b"}");
+        let done = "Content-Length: 2\r\n\r\nOK";
+        write!(
+            runner,
+            "HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\n{done}"
+        )
+        .unwrap();
+        runner.shutdown(Shutdown::Write).unwrap();
+        let reply = format!("HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\n{cors}{done}");
+        expect(&mut client, reply.as_bytes());
+        assert_eq!(runner.read(&mut [0]).unwrap(), 0);
+    }
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn an_early_runner_refusal_releases_the_seat_and_survives_the_rest_of_the_upload() {
+    let cache = cache();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = listener.local_addr().unwrap();
+    let (_local, links) = loopback(&cache, offers(api), false);
+    let (_lan, network) = lan(&cache, offers(api), false);
+    for (encrypted, link) in [(false, &links.here), (true, &network)] {
+        let open = || robot_stream(&cache, link, encrypted);
+        let mut client = open();
+        write!(
+            client,
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nAuthorization: Bearer {}\r\n\
+             Origin: null\r\nExpect: 100-continue\r\nContent-Length: 65536\r\n\r\n",
+            key(link)
+        )
+        .unwrap();
+        expect(&mut client, b"HTTP/1.1 100 Continue\r\n\r\n");
+        let (mut runner, _) = listener.accept().unwrap();
+        runner
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let sent = format!(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n\
+             Content-Length: 65536\r\n\r\n"
+        );
+        expect(&mut runner, sent.as_bytes());
+        let status = "HTTP/1.1 413 Too Large\r\n";
+        let body = "Content-Length: 4\r\n\r\nstop";
+        let block = [0; 8192];
+        let blocks_sent = if encrypted {
+            // Closing with unread input can reset the connection after the reply.
+            client.write_all(&block).unwrap();
+            assert_eq!(runner.peek(&mut [0]).unwrap(), 1);
+            runner
+                .write_all(format!("{status}{body}").as_bytes())
+                .unwrap();
+            drop(runner);
+            1
+        } else {
+            // Another runner drains its input before finishing the response.
+            runner.write_all(status.as_bytes()).unwrap();
+            assert_eq!(runner.read(&mut [0]).unwrap(), 0);
+            runner.write_all(body.as_bytes()).unwrap();
+            runner.shutdown(Shutdown::Write).unwrap();
+            0
+        };
+        let _phone = once_free(|| talk(link, key(link), open()));
+
+        // A client that received Continue can finish sending before it reads again.
+        for _ in blocks_sent..8 {
+            client.write_all(&block).unwrap();
+            client.flush().unwrap();
+        }
+        let reply = format!("{status}{API_CORS}{body}");
+        expect(&mut client, reply.as_bytes());
+    }
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn chunked_posts_stream_one_body_and_keep_client_metadata_at_the_gateway() {
+    let cache = cache();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = listener.local_addr().unwrap();
+    let (_local, links) = loopback(&cache, offers(api), true);
+    let (_network, network) = lan(&cache, offers(api), true);
+    let key = key(&links.here);
+    let text = br#"{"input":"Authorization: Bearer unused"}"#;
+    let form = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+                 \r\n\xff\x00\r\n0\r\n\r\n\x80\r\n--b--\r\n";
+    for (encrypted, link) in [(false, &links.here), (true, &network)] {
+        let (query, auth) = if encrypted {
+            (format!("?app=test&k%65y={key}"), String::new())
+        } else {
+            (
+                "?app=test".into(),
+                format!("Authorization: Bearer {key}\r\n"),
+            )
+        };
+        for (route, media, body) in [
+            ("speech", "application/json; charset=utf-8", text.as_slice()),
+            (
+                "transcriptions",
+                "multipart/form-data; boundary=\"b\"",
+                form.as_slice(),
+            ),
+        ] {
+            let mut client = robot_stream(&cache, link, encrypted);
+            let head = format!(
+                "POST /v1/audio/{route}{query} HTTP/1.1\r\nHost: app.test\r\n{auth}Origin: null\r\n\
+                 Cookie: private\r\nProxy-Authorization: private\r\nX-Boubou-Internal-Key: private\r\n\
+                 Connection: keep-alive\r\nExpect: 100-Continue\r\ncontent-type: {media}\r\n\
+                 Transfer-Encoding: Chunked\r\nTrailer: X-Note\r\n\r\n"
+            );
+            client.write_all(head.as_bytes()).unwrap();
+            expect(&mut client, b"HTTP/1.1 100 Continue\r\n\r\n");
+            let (mut runner, _) = listener.accept().unwrap();
+            runner
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (first, last) = body.split_at(body.len() / 2);
+            let size = body.len();
+            write!(client, "00{size:X};note=\"client only\"\r\n").unwrap();
+            client.write_all(first).unwrap();
+            // The runner can start reading even before the end of the first chunk.
+            let expected = format!(
+                "POST /v1/audio/{route} HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n\
+                 Content-Type: {media}\r\nTransfer-Encoding: chunked\r\n\r\n{size:x}\r\n"
+            );
+            expect(&mut runner, expected.as_bytes());
+            expect(&mut runner, first);
+            client.write_all(last).unwrap();
+            client
+                .write_all(b"\r\n0;done\r\nX-Note: private\r\n\r\nextra")
+                .unwrap();
+            expect(&mut runner, last);
+            expect(&mut runner, b"\r\n0\r\n\r\n");
+            client.write_all(b"more outside the body").unwrap();
+            runner
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .unwrap();
+            runner.shutdown(Shutdown::Write).unwrap();
+            let reply = format!("HTTP/1.1 200 OK\r\n{API_CORS}Content-Length: 2\r\n\r\nOK");
+            expect(&mut client, reply.as_bytes());
+            assert_eq!(runner.read(&mut [0]).unwrap(), 0);
+        }
+    }
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn audio_framing_follows_access_and_profile_checks_but_precedes_capacity() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cache = cache();
+    let (_door, links) = loopback(&cache, offers(listener.local_addr().unwrap()), false);
+    let link = &links.here;
+    let _phone = plain(link, key(link)).unwrap();
+    let ask = |link: &str, credential: &str, framing: &str| {
+        request(
+            link,
+            &format!(
+                "POST /v1/audio/transcriptions HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {credential}\r\n\
+                 Expect: 100-continue\r\n{framing}\r\n\r\n"
+            ),
+        )
+    };
+    let both = "Content-Length: 3\r\nTransfer-Encoding: chunked";
+    api_error(&ask(link, "wrong", both), 401, "invalid_api_key");
+    let (_liquid, liquid) = local();
+    api_error(
+        &ask(&liquid, key(&liquid), both),
+        400,
+        "unsupported_profile",
+    );
+    for framing in [
+        both,
+        "Content-Length: 3\r\ncontent-length: 4",
+        "Content-Length: 3, 3",
+        "Content-Length: +3",
+        "Content-Length: 18446744073709551616",
+        "Content-Length:",
+        "Transfer-Encoding: gzip, chunked",
+        "Transfer-Encoding: chunked\r\ntransfer-encoding: chunked",
+        "Content-Type: application/json\r\nContent-Type: text/plain",
+    ] {
+        api_error(&ask(link, key(link), framing), 400, "invalid_request");
+    }
+    api_error(
+        &ask(
+            link,
+            key(link),
+            "Transfer-Encoding: chunked\r\n\r\nbad size",
+        ),
+        409,
+        "busy",
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn an_incomplete_upload_ends_with_one_readable_error() {
+    let cache = cache();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = listener.local_addr().unwrap();
+    let (_door, links) = loopback(&cache, offers(api), false);
+    let link = &links.here;
+    let wait = Some(Duration::from_secs(5));
+    for (framing, prefix, end) in [
+        ("Content-Length: 3", "{}", ""),
+        (
+            "Transfer-Encoding: chunked",
+            "2\r\n{}\r\n",
+            "0\r\nbad trailer\r\n\r\n",
+        ),
+    ] {
+        let mut client = TcpStream::connect(address(link)).unwrap();
+        client.set_read_timeout(wait).unwrap();
+        write!(
+            client,
+            "POST /v1/audio/speech HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
+             Expect: 100-continue\r\n{framing}\r\n\r\n",
+            key(link)
+        )
+        .unwrap();
+        expect(&mut client, b"HTTP/1.1 100 Continue\r\n\r\n");
+        let (mut runner, _) = listener.accept().unwrap();
+        runner.set_read_timeout(wait).unwrap();
+        client.write_all(prefix.as_bytes()).unwrap();
+        let expected = format!(
+            "POST /v1/audio/speech HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n{framing}\r\n\r\n{prefix}"
+        );
+        expect(&mut runner, expected.as_bytes());
+        if end.is_empty() {
+            client.shutdown(Shutdown::Write).unwrap();
+        }
+        api_error(&exchange(client, end), 400, "invalid_request");
+        assert_eq!(runner.read(&mut [0]).unwrap(), 0);
+    }
+    once_free(|| plain(link, key(link)));
+    fs::remove_dir_all(cache).unwrap();
+}

@@ -91,7 +91,6 @@ fn a_queued_answer_cannot_attach_after_local_or_shared_withdrawal() {
                 &socket,
                 address,
                 UPGRADE.as_bytes().to_vec(),
-                false,
                 Some((&old, &door.approvals))
             )
             .is_err()
@@ -198,7 +197,6 @@ fn shared_cache_revocation_interrupts_a_blocked_relay() {
                 &socket,
                 address,
                 vec![1],
-                false,
                 Some((&grant, &approvals)),
             );
         });
