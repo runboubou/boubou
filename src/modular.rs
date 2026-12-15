@@ -906,6 +906,10 @@ fn speech(
     let lowercase = language.to_lowercase();
     let mut reply = Some(language);
     let options = if id.starts_with("kokoro:") {
+        // On Whisper, Kokoro switches voices with the speaker's language.
+        if whisper(id) {
+            reply = None;
+        }
         // A Kokoro voice's first letter is its language code.
         vec!["--kokoro_voice", name, "--kokoro_lang_code", &name[..1]]
     } else if id.starts_with("kitten-tts:") {
@@ -1101,7 +1105,11 @@ mod tests {
             options
         };
         assert_eq!(
-            options("kokoro:82m-whisper", "ef_dora", None, Some("Spanish")),
+            options("kokoro:82m", "ef_dora", None, Some("Spanish")),
+            ["--kokoro_voice", "ef_dora", "--kokoro_lang_code", "e"]
+        );
+        assert_eq!(
+            options("kokoro:82m-whisper", "ef_dora", None, None),
             ["--kokoro_voice", "ef_dora", "--kokoro_lang_code", "e"]
         );
         assert_eq!(
