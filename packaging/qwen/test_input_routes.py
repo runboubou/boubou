@@ -6,7 +6,7 @@ import runpy
 import sys
 from itertools import permutations
 from queue import Queue
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -342,6 +342,275 @@ def check_provider(voice):
         assert not list(outputs) and list(speaker.process(end)) == [AUDIO_RESPONSE_DONE]
 
 
+async def check_interruptions(outcome):
+    """Run the pinned handlers and Realtime send loop with controlled model work."""
+    from starlette.websockets import WebSocketState
+    from speech_to_speech.api.openai_realtime import pipeline_unit
+    from speech_to_speech.api.openai_realtime.transports import WebSocketTransport
+    from speech_to_speech.LLM.language_model import BaseLanguageModelHandler
+    from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
+    from speech_to_speech.pipeline.events import SpeechStartedEvent
+    from speech_to_speech.pipeline.messages import EndOfResponse, LLMResponseChunk
+    from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
+
+    log, dequeued = [], Queue()
+    finish_model, release_decoder, release_producer = Event(), Event(), Event()
+    cancelled, drained, joining = Event(), Event(), Event()
+    preparing, resume, model_failed = Event(), Event(), Event()
+
+    class Model(BaseLanguageModelHandler):
+        def _load_model(self, *args):
+            pass
+
+        def should_process_input(self, request):
+            dequeued.put(request.response.instructions)
+            if request.response.instructions == "dequeued":
+                assert resume.wait(5)
+            return super().should_process_input(request)
+
+        def process(self, request):
+            if request.response.instructions == "preparing":
+                preparing.set()
+                assert resume.wait(5)
+            if request.response.instructions == "model error":
+                raise ValueError("Generation failed")
+            yield from super().process(request)
+            if request.response.instructions == "cleanup error":
+                raise ValueError("The provider failed to close")
+
+        def before_emit_output(self, output):
+            if isinstance(output, EndOfResponse) and output.error:
+                model_failed.set()
+
+        def _generate(self, chat, language, generation, context, config, response):
+            name = response.instructions
+            log.append("model " + name)
+            fields = dict(cancel_generation=generation, response=response, runtime_config=config)
+            if name == "lookup":
+                yield LLMResponseChunk(**fields, tools=[dict(type="function_call", id="fc_1", call_id="call_1",
+                                                              name="lookup", arguments="{}", status="completed")])
+                return
+            yield LLMResponseChunk(**fields, text=name)
+            if name == "follow-up":
+                assert finish_model.wait(5)
+                log.append("model returned")
+            if name in ("follow-up", "broken"):
+                yield LLMResponseChunk(**fields, text="stale")
+
+    class Producer(Thread):
+        def join(self, timeout=None):
+            joining.set()
+            super().join(timeout)
+
+    class Pocket:
+        """Like Pocket 4.0.1, the stream joins the decoder only on exhaustion."""
+        sample_rate = 16000
+
+        def get_state_for_audio_prompt(self, voice):
+            pass
+
+        def _decode_audio_worker(self):
+            assert release_decoder.wait(5)
+            log.append("decoder returned")
+
+        def _autoregressive_generation(self, stop):
+            if stop.wait(5):
+                cancelled.set()
+            assert release_producer.wait(5)
+            log.append("producer returned")
+
+        def _generate(self, *, stop, latents_queue):
+            self.producer = Producer(target=self._autoregressive_generation, args=(stop,), daemon=True)
+            self.producer.start()
+
+        def generate_audio_stream(self, state, text, *, stop=None, **options):
+            log.append("speech " + text)
+            if text == "broken":
+                raise ValueError("Synthesis failed")
+            pcm = torch.ones(512)
+            if text == "follow-up":
+                self.decoder = Thread(target=self._decode_audio_worker, daemon=True)
+                self.decoder.start()
+                self._generate(stop=stop, latents_queue=Queue())
+                yield pcm
+                assert cancelled.wait(5)
+                yield pcm  # The cancelled handler abandons the stream here.
+                self.decoder.join(5)
+                drained.set()
+            else:
+                yield pcm
+
+    class Speaker(PocketTTSHandler):
+        def should_process_input(self, item):
+            if getattr(item, "text", None) == "cleanup error":
+                assert model_failed.wait(5)
+            return super().should_process_input(item)
+
+        def process(self, item):
+            yield from super().process(item)
+            if isinstance(item, EndOfResponse) and log[-1] == "speech terminal error":
+                raise ValueError("Speech cleanup failed")
+
+    stop, listen, scope = Event(), Event(), CancelScope()
+    # Exercise backpressure during a reply. Use the runner's ordinary unbounded
+    # queues for shutdown so each stopped stage can still put its final sentinel.
+    size = 1 if outcome == "release" else 0
+    prompts, generated, sentences = Queue(), Queue(maxsize=size), Queue(maxsize=size)
+    options = {}
+    if hasattr(pipeline_unit, "OutputSignal"):
+        signal = options["output_signal"] = pipeline_unit.OutputSignal()
+        output = pipeline_unit.NotifyingQueue(signal=signal)
+        text = pipeline_unit.NotifyingQueue(signal=signal)
+    else:
+        output, text = Queue(), Queue()
+    service = RealtimeService(text_prompt_queue=prompts, should_listen=listen)
+    model = Model(stop, prompts, generated, setup_kwargs=dict(device="cpu", cancel_scope=scope))
+    processor = LMOutputProcessor(stop, generated, sentences, setup_kwargs=dict(text_output_queue=text))
+    if hasattr(processor, "cancel_scope"):
+        processor.cancel_scope = scope
+    # Keep language detection out of this test on the older runner.
+    processor._observe_assistant_language = lambda text: None
+    pocket = Pocket()
+    with patch.dict(sys.modules, pocket_tts=SimpleNamespace(TTSModel=SimpleNamespace(load_model=lambda **kw: pocket))):
+        speaker = Speaker(stop, sentences, output, setup_kwargs=dict(should_listen=listen, cancel_scope=scope))
+    handlers = [model, processor, speaker]
+    unit = pipeline_unit.PipelineUnit(index=0, service=service, cancel_scope=scope, should_listen=listen,
+                                      response_playing=Event(), input_queue=Queue(), output_queue=output,
+                                      text_output_queue=text, text_prompt_queue=prompts, handlers=handlers, **options)
+    app = websocket_router.create_app(pool=[unit], stop_event=stop)
+    wire = asyncio.Queue()
+    transport = WebSocketTransport(SimpleNamespace(application_state=WebSocketState.CONNECTED, send_json=wire.put))
+    session = service.register()
+    unit.session = pipeline_unit.SessionState(transport=transport, session_id=session)
+    threads = [Thread(target=handler.run, daemon=True) for handler in handlers]
+
+    async def send(kind, **fields):
+        await websocket_router._dispatch_client_event(unit, session, dict(type=kind, **fields), transport)
+
+    async def until(kind):
+        events = []
+        while not events or events[-1]["type"] != kind:
+            events.append(await asyncio.wait_for(wire.get(), 3))
+        return events
+
+    async def create(name, **fields):
+        await send("response.create", response=dict(instructions=name, **fields))
+        event, = await until("response.created")
+        return event["response"]["id"]
+
+    async def done(response_id, status):
+        events = await until("response.done")
+        response = events[-1]["response"]
+        assert (response["id"], response["status"]) == (response_id, status), events
+        assert all(event.get("response_id", response_id) == response_id for event in events), events
+        return events
+
+    async def run(timer):
+        tool = dict(type="function", name="lookup", parameters=dict(type="object", properties={}))
+        await send("session.update", session=dict(type="realtime", tools=[tool]))
+        await until("session.updated")
+        message = dict(type="message", role="user", content=[dict(type="input_text", text="Look it up.")])
+        request = await create("lookup", input=[message])
+        events = await done(request, "completed")
+        assert events[-1]["response"]["output"][0]["call_id"] == "call_1"
+        await send("conversation.item.create", item=dict(type="function_call_output", call_id="call_1", output="7"))
+        await until("conversation.item.created")
+        request = await create("follow-up", tools=[])
+        await until("response.output_audio.delta")
+        assert log == ["model lookup", "model follow-up", "speech follow-up"], log
+        finish_model.set()
+        if outcome == "shutdown":
+            text.put(SpeechStartedEvent())
+        else:
+            await send("response.cancel")
+        await done(request, "cancelled")
+        if outcome == "shutdown":
+            await until("input_audio_buffer.speech_started")
+        assert await asyncio.to_thread(cancelled.wait, 3)
+
+        # Cancel a memory request after the model thread takes it off the queue.
+        memory = dict(conversation="none", output_modalities=["text"], tools=[], input=[message])
+        request = await create("discard", **memory)
+        for name in ("lookup", "follow-up", "discard"):
+            assert await asyncio.to_thread(dequeued.get, timeout=3) == name
+        await send("response.cancel")
+        await done(request, "cancelled")
+        # A request can also be interrupted just before entering the handler.
+        request = await create("dequeued", **memory)
+        assert await asyncio.to_thread(dequeued.get, timeout=3) == "dequeued"
+        await send("response.cancel")
+        await done(request, "cancelled")
+        resume.set()
+        request = await create("remember", **memory)
+        assert await asyncio.to_thread(dequeued.get, timeout=3) == "remember"
+        # Cancelling waiters must not restart the original cleanup deadline.
+        timer.assert_called_once()
+        delay, expire, args = timer.call_args.args
+        assert delay == 10 and timer.return_value.start.called
+        if outcome == "timeout":
+            with patch("os._exit") as retire:
+                expire(*args)
+                retire.assert_called_once_with(1)
+                assert stop.is_set()
+            return
+        if outcome == "shutdown":
+            stop.set()
+            return
+
+        release_decoder.set()
+        assert await asyncio.to_thread(drained.wait, 3)
+        assert await asyncio.to_thread(joining.wait, 3)
+        assert "model remember" not in log and pocket.producer.is_alive(), log
+        release_producer.set()
+        events = await done(request, "completed")
+        assert [event["delta"] for event in events if event["type"].endswith(".delta")] == ["remember"]
+        assert log[-3:] == ["decoder returned", "producer returned", "model remember"], log
+        assert not pocket.decoder.is_alive() and not pocket.producer.is_alive()
+        timer.return_value.cancel.assert_called_once()
+        with patch("os._exit") as retire:
+            expire(*args)
+            retire.assert_not_called()
+
+        # A cancellation during prompt setup must still prevent model entry.
+        resume.clear()
+        request = await create("preparing", **memory)
+        assert await asyncio.to_thread(preparing.wait, 3)
+        await send("response.cancel")
+        await done(request, "cancelled")
+        resume.set()
+
+        # A failed sentence must not start another sentence or strand the next turn.
+        await done(await create("cleanup error"), "failed")
+        assert "speech cleanup error" not in log, log
+        await done(await create("model error"), "failed")
+        await done(await create("terminal error"), "failed")
+        events = await done(await create("broken"), "failed")
+        assert any(event["type"] == "error" for event in events)
+        events = await done(await create("next"), "completed")
+        assert any(event["type"] == "response.output_audio.delta" for event in events)
+        assert log[-4:] == ["model broken", "speech broken", "model next", "speech next"], log
+        assert "model preparing" not in log, log
+
+    async with app.router.lifespan_context(app):
+        for thread in threads:
+            thread.start()
+        try:
+            with patch("threading.Timer") as timer:
+                await run(timer)
+        finally:
+            resume.set()
+            finish_model.set()
+            release_decoder.set()
+            release_producer.set()
+            stop.set()
+            for thread in threads:
+                await asyncio.to_thread(thread.join, 3)
+                assert not thread.is_alive()
+    assert "model discard" not in log and "model dequeued" not in log and "speech stale" not in log, log
+    if outcome != "release":
+        assert "model remember" not in log, log
+
+
 if __name__ == "__main__":
     voice = runpy.run_path(sys.argv[1])
     voice["disable_tool_prefetch"]()
@@ -357,3 +626,6 @@ if __name__ == "__main__":
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
     check_provider(voice)
+    voice["wait_for_speech"]()
+    for outcome in ("release", "timeout", "shutdown"):
+        asyncio.run(check_interruptions(outcome))

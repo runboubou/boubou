@@ -280,6 +280,69 @@ def disable_tool_prefetch():
     ResponseHandler.maybe_start_tool_followup_prefetch = lambda self, conn_id: False
 
 
+def finish_pocket_streams(voice, stop, on_failure):
+    """Keep Pocket's workers attached to the sentence even if its handler stops reading."""
+    from queue import Queue
+    from threading import current_thread
+
+    model = voice.model
+    process, stream, start = voice.process, model.generate_audio_stream, model._generate
+    started, workers = Queue(), []
+    frames = None
+
+    def track(worker):
+        def run(*args, **kwargs):
+            started.put(current_thread())
+            return worker(*args, **kwargs)
+        return run
+
+    def generate(*args, **kwargs):
+        # Pocket 4.0.1 starts a decoder just before _generate, which starts the
+        # producer. A decoder error can end the stream while the producer runs.
+        workers.append(started.get())
+        if stop.is_set():
+            kwargs["latents_queue"].put(None)
+            return
+        try:
+            start(*args, **kwargs)
+        except Exception:
+            kwargs["latents_queue"].put(None)
+            raise
+        workers.append(started.get())
+
+    def audio(*args, **kwargs):
+        nonlocal frames
+        frames = stream(*args, stop=stop, **kwargs)
+        return frames
+
+    def speak(item):
+        nonlocal frames
+        try:
+            yield from process(item)
+        except Exception:
+            # The producer may still need to unwind after a decoder failure.
+            on_failure(item.response_key)
+            raise
+        finally:
+            if frames is not None:
+                # Abandoning the iterator skips Pocket's decoder join. Stop new
+                # frames and drain any already produced, without sending them.
+                stop.set()
+                try:
+                    for _ in frames:
+                        pass
+                finally:
+                    frames = None
+                    for worker in workers:
+                        worker.join()
+                    workers.clear()
+
+    model._decode_audio_worker = track(model._decode_audio_worker)
+    model._autoregressive_generation = track(model._autoregressive_generation)
+    model._generate, model.generate_audio_stream = generate, audio
+    voice.process = speak
+
+
 def order_replies(unit):
     """Admit one reply at a time. Its model and voice can still stream together."""
     import threading
@@ -287,6 +350,7 @@ def order_replies(unit):
 
     from speech_to_speech.pipeline.events import ResponseFailedEvent
     from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest
+    from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
 
     # Both runners have one model, output processor and synthesizer per unit.
     prompts, scope = unit.text_prompt_queue, unit.cancel_scope
@@ -294,7 +358,7 @@ def order_replies(unit):
     model, processor, voice = unit.handlers[index:index + 3]
     if model.queue_out is not processor.queue_in or processor.queue_out is not voice.queue_in:
         raise RuntimeError("The runner's speech pipeline changed.")
-    changed = threading.Condition()
+    changed, stop_speech = threading.Condition(), threading.Event()
     enqueue, cancel = prompts.put, scope.cancel
     process, generate = model.process, model._generate
     stopped = model.stop_event
@@ -322,6 +386,7 @@ def order_replies(unit):
         nonlocal discarded, timer
         with changed:
             discarded = key
+            stop_speech.set()
             if key is not None and key == active and timer is None:
                 timer = threading.Timer(10, retire, (key,))
                 timer.daemon = True
@@ -408,12 +473,15 @@ def order_replies(unit):
                 return
             # Some voices sample the generation only after the speculative gate.
             voice.cancel_scope = SimpleNamespace(generation=item.cancel_generation, is_stale=stale)
+            stop_speech.clear()
         try:
             yield from speak(item)
         except Exception:
             start_cleanup(key)
             yield failure(item)
 
+    if isinstance(voice, PocketTTSHandler):
+        finish_pocket_streams(voice, stop_speech, start_cleanup)
     if hasattr(model, "_serialize"):
         model._serialize = current_prompt(model._serialize)
         model._serialize_audio = current_prompt(model._serialize_audio)
