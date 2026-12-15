@@ -7,6 +7,51 @@ fn expect(stream: &mut impl Read, bytes: &[u8]) {
 }
 
 #[test]
+fn an_informational_reply_keeps_the_upload_open_until_the_final_response() {
+    let cache = cache();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = listener.local_addr().unwrap();
+    let (_door, links) = loopback(&cache, offers(api), false);
+    let link = &links.here;
+    for (origin, cors) in [("", ""), ("Origin: null\r\n", API_CORS)] {
+        let mut client = robot_stream(&cache, link, false);
+        write!(
+            client,
+            "POST /v1/audio/speech HTTP/1.1\r\nAuthorization: Bearer {}\r\n\
+             {origin}Expect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+            key(link)
+        )
+        .unwrap();
+        expect(&mut client, b"HTTP/1.1 100 Continue\r\n\r\n");
+        client.write_all(b"{").unwrap();
+        let (mut runner, _) = listener.accept().unwrap();
+        runner
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let sent = format!(
+            "POST /v1/audio/speech HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{"
+        );
+        expect(&mut runner, sent.as_bytes());
+        let hints = b"HTTP/1.1 103 Early Hints\r\nX-Note: test\r\n\r\n";
+        runner.write_all(hints).unwrap();
+        expect(&mut client, hints);
+        client.write_all(b"}").unwrap();
+        expect(&mut runner, b"}");
+        let done = "Content-Length: 2\r\n\r\nOK";
+        write!(
+            runner,
+            "HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\n{done}"
+        )
+        .unwrap();
+        runner.shutdown(Shutdown::Write).unwrap();
+        let reply = format!("HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\n{cors}{done}");
+        expect(&mut client, reply.as_bytes());
+        assert_eq!(runner.read(&mut [0]).unwrap(), 0);
+    }
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
 fn chunked_posts_stream_one_body_and_keep_client_metadata_at_the_gateway() {
     let cache = cache();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

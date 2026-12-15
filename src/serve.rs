@@ -75,7 +75,7 @@ const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
                         Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Voice, WWW-Authenticate\r\n";
 /// Far above a 20 ms frame or a playback report.
 const MAX_MESSAGE: usize = 1 << 16;
-/// Bound the initial request and the runner's WebSocket handshake response.
+/// Bound the initial request and the parts of a runner response kept for parsing.
 const MAX_HTTP_HEAD: usize = 8192;
 /// Requests answered at once; a flood beyond this is turned away.
 const MAX_REQUESTS: usize = 32;
@@ -1527,7 +1527,7 @@ fn answer(
                     let Some(_seat) = desk.seat() else {
                         return Refusal::Busy.send(&mut stream, cors, head_only);
                     };
-                    if post.relay(&mut stream, socket, &request[head..], page)? {
+                    if post.relay(&mut stream, socket, &request[head..], cors)? {
                         return Ok(None);
                     }
                 }
@@ -1764,7 +1764,21 @@ impl<S: Write> Stamped<S> {
         }
     }
 
-    fn reply(&self) -> io::Result<Option<Vec<u8>>> {
+    fn final_started(&self) -> bool {
+        self.header.is_none() && self.realtime.is_none()
+    }
+
+    fn reply(&mut self) -> io::Result<Option<Vec<u8>>> {
+        // An informational response has no body. Keep the upload open and save
+        // the CORS headers for the final status, which may be in the same read.
+        while self.realtime.is_none() && self.head.starts_with(b"HTTP/1.1 1") {
+            let header = &self.head[..self.head.len().min(MAX_HTTP_HEAD)];
+            let Some(end) = header.windows(4).position(|part| part == b"\r\n\r\n") else {
+                return Ok(None);
+            };
+            self.stream.write_all(&header[..end + 4])?;
+            self.head.drain(..end + 4);
+        }
         let Some(end) = self.head.windows(2).position(|pair| pair == b"\r\n") else {
             return Ok(None);
         };
@@ -1804,7 +1818,7 @@ impl<S: Read + Write> Read for Stamped<S> {
 
 impl<S: Write> Write for Stamped<S> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.header.is_none() && self.realtime.is_none() {
+        if self.final_started() {
             return self.stream.write(bytes);
         }
         self.head.extend_from_slice(bytes);
@@ -1813,7 +1827,7 @@ impl<S: Write> Write for Stamped<S> {
             self.realtime = None;
             self.head.clear();
             self.stream.write_all(&reply)?;
-        } else if self.realtime.is_some() && self.head.len() >= MAX_HTTP_HEAD {
+        } else if self.head.len() >= MAX_HTTP_HEAD {
             return Err(ErrorKind::InvalidData.into());
         }
         Ok(bytes.len())

@@ -1,6 +1,6 @@
 //! One audio POST. Only its body and the information needed to read it reach the runner.
 
-use super::{API_CORS, MAX_HTTP_HEAD, Stamped, Stream, receive, relay_timeouts};
+use super::{MAX_HTTP_HEAD, Stamped, Stream, receive, relay_timeouts};
 use std::{
     io::{self, Write},
     net::{SocketAddr, TcpStream},
@@ -93,7 +93,7 @@ impl Post {
         stream: &mut impl Stream,
         socket: &TcpStream,
         early: &[u8],
-        page: bool,
+        cors: &'static str,
     ) -> io::Result<bool> {
         if self.append(early).is_none() {
             return Ok(false);
@@ -104,7 +104,8 @@ impl Post {
             stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             stream.flush()?;
         }
-        let mut client = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), None);
+        // Even a native client with no CORS headers needs the final status identified.
+        let mut client = Stamped::new(stream, Some(cors.as_bytes()), None);
         let mut buffer = [0; 16 * 1024];
         loop {
             runner.write_all(&self.output)?;
@@ -113,17 +114,18 @@ impl Post {
                 return Ok(true);
             };
             if !reply.is_empty() {
-                // A runner can reject an upload early. Once it answers, only watch
-                // the client for a disconnect, even if it sends more bytes.
-                self.remaining = 0;
-                self.next = Next::Done;
                 client.write_all(reply)?;
                 client.flush()?;
             }
-            let Some(bytes) = receive(&mut client, &mut buffer)? else {
-                return Ok(self.complete());
-            };
-            if self.append(bytes).is_none() {
+            let bytes = receive(&mut client, &mut buffer)?;
+            if client.final_started() || self.complete() {
+                // After a final reply or the last byte, only watch for a disconnect.
+                if bytes.is_none() {
+                    return Ok(true);
+                }
+            } else if bytes.and_then(|b| self.append(b)).is_none() {
+                // Never prepend an unfinished runner status line to our error.
+                client.head.clear();
                 return Ok(false);
             }
         }
