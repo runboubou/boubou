@@ -820,24 +820,36 @@ impl Door {
                 return Ok(Some(false));
             }
         };
-        let ink = Ink::detect();
-        let peer = ask.1;
-        let asks = format!("A device at {peer} asks to use Realtime without the key.");
-        eprint!(
-            "{}\r\n     {}Let it in? [y/N]{} ",
-            ink.event('?', &asks),
-            ink.bold,
-            ink.reset
-        );
+        // A late key may be in the terminal or already parsed by crossterm.
+        // Drain both before displaying a new question. Always honor Ctrl+C.
+        let mut shown = false;
         while !stopped.load(Ordering::SeqCst) && self.asks.next() == Some(ask) {
-            if let Some(Event::Key(key)) = crate::next_event(WAITING)? {
-                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    stopped.store(true, Ordering::SeqCst);
-                    return Ok(None);
+            match crate::next_event(if shown { WAITING } else { Duration::ZERO })? {
+                Some(Event::Key(key)) => {
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        stopped.store(true, Ordering::SeqCst);
+                        return Ok(None);
+                    }
+                    if shown {
+                        return Ok(Some(matches!(key.code, KeyCode::Char('y' | 'Y'))));
+                    }
                 }
-                return Ok(Some(matches!(key.code, KeyCode::Char('y' | 'Y'))));
+                None if !shown => {
+                    let ink = Ink::detect();
+                    let peer = ask.1;
+                    let asks = format!("A device at {peer} asks to use Realtime without the key.");
+                    eprint!(
+                        "{}\r\n     {}Let it in? [y/N]{} ",
+                        ink.event('?', &asks),
+                        ink.bold,
+                        ink.reset
+                    );
+                    shown = true;
+                }
+                _ => idle()?,
             }
-            idle()?;
         }
         Ok(None)
     }
@@ -3428,10 +3440,11 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_terminal_ends_an_admission_prompt() {
-        crate::tests::hang_up(
-            "serve::tests::closing_the_terminal_ends_an_admission_prompt",
+    fn an_admission_prompt_ignores_old_keys_and_ends_on_terminal_close() {
+        crate::tests::hang_up_with_input(
+            "serve::tests::an_admission_prompt_ignores_old_keys_and_ends_on_terminal_close",
             "waiting for a fresh key",
+            b"yn",
             || {
                 let cache = cache();
                 let (door, link) = lan(&cache, offers(model_server()), false);
@@ -3439,7 +3452,10 @@ mod tests {
                 write!(robot, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n")?;
                 let ask = question(&door);
                 let result = door.wait(&AtomicBool::new(false), || {
-                    ensure!(door.asks.next() == Some(ask), "Prompt ended without a key");
+                    ensure!(
+                        door.asks.next() == Some(ask),
+                        "An old key answered the question"
+                    );
                     eprintln!("waiting for a fresh key");
                     Ok(())
                 });
