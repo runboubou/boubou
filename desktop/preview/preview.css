@@ -1,0 +1,259 @@
+:root {
+  font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  color: #1e2429;
+  background: #fafaf8;
+  --accent: #ffca31;
+  --muted: #5f656c;
+  --line: #e2e3df;
+}
+* { box-sizing: border-box }
+body { margin: auto; padding: 0 clamp(18px, 4vw, 64px); max-width: 1472px }
+button, select, input { color: inherit; font: inherit }
+button, select { cursor: pointer }
+button {
+  -webkit-user-select: none; user-select: none; touch-action: manipulation;
+  background: transparent; border: 0; padding: 0;
+  display: inline-flex; justify-content: center; align-items: center; gap: 8px;
+  line-height: 1.3; font-weight: 550; border-radius: 9px; color: inherit;
+}
+button:hover { background-color: #131b2610 }
+button:focus-visible, select:focus-visible, input:focus-visible, pre:focus-visible {
+  outline: 3px solid #1664d3; outline-offset: 3px;
+}
+.game button:focus-visible { outline-color: #ffdf7e }
+button:active { filter: brightness(.95) }
+h1,h2,h3,p { margin: 0; text-wrap: pretty }
+header, footer, .brand, .switch, .caption, .arrows, .actions, .bar, .summary, .taskbar, .commands {
+  display: flex; align-items: center;
+}
+header { height: 92px; border-bottom: 1px solid var(--line); gap: 16px }
+.brand { gap: 10px; font-size: 21px; font-weight: 730; letter-spacing: -.8px }
+.brand img { width: 34px }
+.brand img, .mark { mix-blend-mode: multiply }
+.descriptor { border-left: 1px solid #d1d3d3; padding-left: 16px; color: var(--muted); font-size: 14px }
+.switch { gap: 1px; margin-left: auto; padding: 3px; border-radius: 11px; background: #ecece9 }
+.switch button, .reset { min-height: 34px; padding: 0 16px; font-size: 14px; color: #4e535a }
+.switch [aria-pressed=true] { background: white; color: #141619; box-shadow: 0 1px 4px #0002 }
+.reset { padding: 0 6px }
+main { display: grid; grid-template-columns: 205px minmax(0,1fr); gap: clamp(22px, 3.6vw, 55px); padding: 36px 0 }
+h1, .extras label {
+  display: block; font-size: 12px; line-height: 1.3; text-transform: uppercase; letter-spacing: 1px;
+  margin: 7px 0 16px 10px; color: #626970; font-weight: 650;
+}
+nav { display: grid; gap: 5px }
+nav button { justify-content: start; padding: 11px 10px; font-size: 15px; gap: 12px; color: #4e555c }
+nav button span {
+  width: 24px; height: 24px; border-radius: 50%; border: 1px solid #d4d6d5;
+  font-size: 12px; font-variant-numeric: tabular-nums; display: grid; place-items: center;
+}
+nav [aria-current=step] { background: #fff1c7; color: #211e13; font-weight: 650 }
+nav [aria-current=step] span { background: #25251f; border-color: #25251f; color: white }
+.extras { margin-top: 26px; padding-top: 20px; border-top: 1px solid var(--line) }
+select { appearance: auto; width: 100%; background: white; border: 1px solid #d6d8d8; padding: 10px 7px; border-radius: 9px; font-size: 14px }
+.linkbefore { margin-top: 10px; padding: 10px; font-size: 14px }
+.viewer { min-width: 0 }
+#stage {
+  min-height: 555px; height: clamp(555px, 65vh, 800px); overflow: hidden;
+  display: grid; position: relative; border-radius: 18px; background: white; isolation: isolate;
+  outline: 1px solid #15192212; box-shadow: 0 8px 28px #1a1a2210;
+}
+#stage h3 { font-size: 25px; letter-spacing: -.8px; line-height: 1.23; font-weight: 650 }
+#stage p { line-height: 1.5; margin-top: 10px }
+#stage .primary, #stage .secondary, #stage .danger {
+  padding: 12px 19px; min-height: 44px; font-size: 15px; font-weight: 600;
+}
+.primary { background: var(--accent); color: #211c10 }
+.primary:hover { background: #ffd764 }
+.secondary { background: #fff; border: 1px solid #ccd0d4 }
+.secondary:hover { background: #f1f2f5 }
+.danger { color: white; background: #ae3128 }
+.danger:hover { background: #942820 }
+.actions { flex-wrap: wrap; gap: 10px; margin-top: 25px }
+.caption { justify-content: space-between; align-items: start; gap: 20px; padding-top: 25px }
+.caption h2 { font-size: 20px; letter-spacing: -.6px; font-weight: 660 }
+.caption p { max-width: 76ch; font-size: 15px; margin-top: 5px; color: var(--muted) }
+.arrows { gap: 8px }
+.arrows button { width: 40px; height: 40px; border: 1px solid #d7d9d9; font-size: 19px; font-weight: 400 }
+footer { border-top: 1px solid var(--line); padding: 17px 0 25px; justify-content: space-between; gap: 18px; font-size: 13px; color: var(--muted) }
+footer button { color: #2c3136; font-size: 14px; padding: 6px; flex-shrink: 0 }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+
+/* The host's own view. No BouBou window or website navigation in play. */
+.game, .desktop, .site, .guide { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px }
+.game { color: #fffbf3; background: #243950 url(lake.svg) center / cover; position: relative }
+.prompt, .composer, .hint, .dialogue {
+  background: #101827f2; border: 1px solid #e8effc40; border-radius: 13px;
+  box-shadow: 0 18px 44px #09132652; padding: 28px; width: min(405px,100%);
+}
+.prompt p, .dialogue, .composer { color: #e1e6ef }
+.prompt small, .composer small { display: block; color: #c0c9da; margin-top: 20px; font-size: 14px }
+.prompt > button { margin-top: 20px }
+.prompt .secondary { background: #ffffff14; border-color: #ffffff52 }
+.prompt .secondary:hover, .hud:hover { background: #384258 }
+.compact { text-align: center; width: min(300px,100%) }
+.commands { position: absolute; bottom: 34px; max-width: calc(100% - 16px); gap: 12px; justify-content: center; flex-wrap: wrap }
+.hud, .hint { padding: 11px 16px; background: #0a1225ed; border: 1px solid #fff5; font-size: 15px }
+.hud { min-height: 46px; user-select: none; touch-action: none }
+.hold { min-width: 188px }
+.hint { width: fit-content; text-align: center; line-height: 1.8; box-shadow: none }
+.hint, .dialogue { position: absolute; bottom: 113px; max-width: calc(100% - 30px) }
+.notice { background: #101827ed; display: flex; align-items: center; flex-wrap: wrap; justify-content: center; gap: 10px; padding: 8px 10px 8px 18px; border-radius: 13px; border: 1px solid #fff5 }
+.notice .hud { border: 0; background: #ffffff12; padding: 8px 12px; min-height: 40px }
+.notice .hud:hover, .notice .hud:active { background: #ffffff25 }
+.dialogue { overflow-wrap: anywhere }
+.dialogue b { margin-right: 6px; color: #ffd460 }
+#said { font-size: 15px; color: #bbc7dd }
+kbd { font-family: inherit; font-weight: 600; font-size: 13px; padding: 2px 8px; border: 1px solid #ffffff77; border-bottom-width: 2px; border-radius: 5px }
+.composer { width: min(490px,100%); margin-top: 140px; padding: 20px }
+.composer div { display: flex; gap: 9px; margin-top: 10px }
+.composer input { flex: 1; width: 0; background: white; color: #1f2733; padding: 0 12px; border: none; border-radius: 8px }
+.composer small { margin-top: 10px }
+
+/* The player route and an example of a second, text-only host. */
+.site { text-align: center; background: linear-gradient(#fff, #fffdf8) }
+.site .mark { width: 92px; margin-bottom: 21px }
+#stage .site h3 { font-size: clamp(28px,3.2vw,46px); line-height: 1.1; font-weight: 690; letter-spacing: -.048em }
+#stage .site p { max-width: 390px; color: #54585c; font-size: 17px; margin: 14px 0 24px }
+#stage .site .primary { background: #171a1d; color: #fff; font-size: 16px; padding: 16px 28px; border-radius: 99px }
+#stage .site .primary:hover { background: #373b41 }
+.requirements, .existing { font-size: 14px; color: #585e62; line-height: 1.7; margin-top: 20px }
+.text { text-decoration: underline; font-size: 14px; padding: 8px }
+.existing { padding-top: 16px; border-top: 1px solid var(--line); margin-top: 13px }
+.file { margin-bottom: 14px; background: white; border: 1px solid var(--line); padding: 17px; box-shadow: 0 4px 15px #0001 }
+.file span { margin-left: 20px; font-weight: 600; color: #145db7 }
+.files { display: flex; align-items: center; gap: 14px; justify-content: center; flex-wrap: wrap }
+.files button { padding: 8px 2px }
+.verification { max-width: 320px; text-align: left; font-size: 14px }
+.verification code { overflow-wrap: anywhere; display: block; margin-top: 12px }
+.settings { display: flex; align-items: center; gap: 6px; margin-top: 15px; font-size: 14px }
+.guide { background: #eaf0e6; color: #193e31; text-align: center }
+.guide small { font-weight: 600; letter-spacing: .1em; text-transform: uppercase }
+#stage .guide h3 { font: 500 clamp(34px,4vw,55px)/1.2 Georgia,serif; margin: 20px 0 6px }
+.guide p { max-width: 38ch; margin-bottom: 25px }
+.guide .primary { background: #204f3e; color: white }
+.compare { display: flex; align-items: stretch; padding: 16px; gap: 12px; background: #efefeb }
+.compare article { display: flex; flex-direction: column; align-items: center; text-align: center; background: white; border-radius: 12px; padding: 22px 14px; flex: 1; min-width: 0 }
+.compare small { font-size: 14px; font-weight: 600; color: #5a6267 }
+.compare article > div { margin: auto; padding: 18px 0 }
+.compare .mark { width: 60px }
+.compare h3 { margin: 15px auto 22px }
+.compare p { color: #54585c; max-width: 30ch; margin: auto; font-size: 15px }
+
+/* Windows uses the notification area. macOS uses a status item. */
+.desktop {
+  background: radial-gradient(ellipse 100% 104% at 115% 120%, #8495df 0 55%, transparent 55.2%),
+              radial-gradient(ellipse 85% 123% at 87% -37%, #d7ebfe 0 60%, transparent 60.2%),
+              linear-gradient(138deg,#c8def9 10%, #aacff3 51%, #7393cd);
+  font-family: "Segoe UI", system-ui, sans-serif;
+}
+.window, .menu { background: #fafbfd; border-radius: 10px; box-shadow: 0 20px 50px #10234244, 0 3px 8px #23345618; border: 1px solid #1a2c441e; width: min(436px,100%) }
+.window .bar { padding: 0 0 0 14px; gap: 7px; height: 40px; font-size: 13px }
+.bar .mark { width: 18px }
+.bar .close { margin-left: auto; border-radius: 0 9px 0 0; font-size: 19px; font-weight: 350; width: 46px; height: 100% }
+.close:hover { color: white; background: #b72822 }
+.sheet { padding: 17px 28px 28px }
+.eyebrow { color: var(--muted); font-size: 13px; margin-bottom: 6px }
+#stage .window h3 { font-size: 24px; letter-spacing: -.55px }
+.sheet p { color: #4d545c; font-size: 15px }
+#stage .window .actions { justify-content: end; margin-top: 25px }
+#stage .window button:not(.close,.lights) { font-size: 14px; font-weight: 500; padding: 9px 15px; min-height: 38px; border-radius: 6px }
+.window .primary { background: #135fb0; color: white }
+.window .primary:hover { background: #104f8c }
+.progress { margin: 26px 0 10px }
+progress { display: block; width: 100%; height: 7px; border: none; border-radius: 6px; overflow: hidden; background: #d8dfe9; accent-color: #146bcb }
+progress::-webkit-progress-bar { background: #d8dfe9 }
+progress::-webkit-progress-value { background: #146bcb; border-radius: 6px }
+.progress progress:indeterminate { background: #b8c8e4 }
+.numbers { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; margin-top: 10px; color: #4d565e; font-size: 14px }
+.keep { display: flex; align-items: center; gap: 6px; margin-top: 18px; font-size: 14px }
+.taskbar { position: absolute; bottom: 0; width: 100%; height: 44px; background: #f8faffd6; gap: 12px; justify-content: end; padding: 0 20px; font-size: 13px }
+.tray { padding: 6px 8px; gap: 5px }
+.tray .mark { width: 18px }
+.menu { display: grid; position: absolute; bottom: 51px; right: 15px; width: min(284px,92%); padding: 6px }
+.summary { padding: 10px 12px; gap: 11px; font-size: 15px }
+.summary img { width: 32px }
+.summary small { display: block; color: #505966 }
+hr { margin: 4px 0; border: none; height: 1px; background: #d9dde2 }
+.item { padding: 9px 12px; min-height: 37px; border-radius: 5px; justify-content: space-between; font-size: 14px; font-weight: 450 }
+body[data-os=mac] .desktop {
+  font-family: -apple-system, system-ui, sans-serif;
+  background: radial-gradient(ellipse 85% 94% at 7% 112%, #7a636e 0 50%, transparent 50.3%),
+              radial-gradient(ellipse 94% 90% at 71% 6%, #ffd6a9 0 53%, transparent 53.3%),
+              linear-gradient(155deg,#e6c1c4 10%,#de8469 51%,#863d62);
+}
+[data-os=mac] .window { border-radius: 15px; background: #fffcfa }
+[data-os=mac] .bar { position: relative; justify-content: center; font-weight: 600; padding: 0 }
+.lights { position: absolute; left: 11px; padding: 5px }
+.lights span { width: 12px; height: 12px; background: #ff6158; border-radius: 50%; border: 1px solid #0001 }
+.lights span:nth-child(2) { background: #ffbe2f }
+.lights span:last-child { background: #2acb43 }
+[data-os=mac] .menu { top: 38px; bottom: auto; background: #fffaf4f7; border-radius: 12px }
+[data-os=mac] .item:hover { color: white; background: #1264c9 }
+[data-os=mac] .taskbar { top: 0; bottom: auto; background: #fff8ebba; height: 32px }
+dialog { padding: 30px; border: 1px solid #0002; border-radius: 15px; width: min(570px,94%); max-height: 90vh; color: inherit }
+dialog::backdrop { background: #0616238c }
+dialog form { float: right }
+dialog button { width: 35px; height: 35px; font-size: 22px }
+dialog h2 { font-size: 20px }
+dialog p { color: var(--muted); margin-top: 12px; font-size: 15px }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 18px; font: 13px/1.5 ui-monospace,Consolas,monospace; background: #f4f5f5; border-radius: 12px }
+@media (max-width: 900px) {
+  main { display: block; padding: 18px 0 25px }
+  h1, .extras label { display: none }
+  header { height: 74px }
+  nav { display: flex; overflow-x: auto; padding: 4px; scrollbar-width: thin }
+  nav button { white-space: nowrap; padding: 8px; gap: 7px; font-size: 14px }
+  .extras { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0 15px; padding: 0; border: 0 }
+  .extras select { max-width: 228px; padding: 7px; font-size: 16px; min-width: 0; min-height: 40px }
+  .linkbefore { margin: 0; white-space: nowrap; padding: 8px 2px }
+  #stage { height: 570px }
+}
+@media (max-width: 600px) {
+  body { padding: 0 14px }
+  header { gap: 7px; height: 66px }
+  .brand { font-size: 17px; gap: 5px }
+  .brand img { width: 27px }
+  .descriptor, .reset span, .tray span { display: none }
+  .switch button { font-size: 13px; padding: 0 9px }
+  main { padding-top: 9px }
+  #stage { height: auto; min-height: 480px; border-radius: 13px }
+  .game, .desktop, .site, .guide { padding: 24px 14px; min-height: 480px }
+  .desktop { padding-block: 48px 55px }
+  .site .mark { width: 64px }
+  .prompt { padding: 20px }
+  #stage .prompt button { padding: 11px 13px }
+  .notice { padding: 10px; gap: 8px; max-width: calc(100vw - 68px) }
+  .notice .hud { padding: 8px 7px; gap: 4px }
+  .hold { min-width: 0 }
+  .notice > span { flex-basis: 100%; text-align: center }
+  .files { gap: 10px }
+  .files button { font-size: 13px }
+  .hud { font-size: 14px; padding: 9px; gap: 6px }
+  .commands { bottom: 20px; gap: 8px }
+  .sheet { padding: 12px 18px 18px }
+  .sheet .actions { gap: 7px }
+  #stage .window button:not(.close,.lights) { padding: 8px 10px }
+  .caption { flex-wrap: wrap; padding-top: 17px; gap: 13px }
+  .arrows { width: 100%; justify-content: space-between }
+  footer { flex-wrap: wrap; gap: 10px }
+  .compare { flex-direction: column; padding: 10px }
+  .compare article { padding: 12px }
+  .compare .mark { display: none }
+  .compare article > div { padding: 0 }
+  .compare h3 { margin: 8px auto }
+  .file { font-size: 14px; padding: 12px }
+  .file span { margin-left: 4px }
+  .composer { padding: 12px }
+  .extras select { min-height: 44px; max-width: calc(100% - 110px) }
+}
+@media (max-width: 360px) {
+  #stage .prompt button { padding-inline: 11px; font-size: 14px }
+  .notice { max-width: calc(100vw - 48px); gap: 4px; padding: 6px }
+  .notice .hud { font-size: 13px }
+  .notice kbd { padding-inline: 5px }
+  .linkbefore { font-size: 13px }
+}
+@media (forced-colors: active) {
+  button { border: 1px solid ButtonText }
+  [aria-pressed=true], [aria-current=step] { outline: 2px solid Highlight }
+}
