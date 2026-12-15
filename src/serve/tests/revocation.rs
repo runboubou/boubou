@@ -2,12 +2,18 @@ use super::*;
 use Decision::{Deny, Remember, UntilExit};
 
 fn disconnected(socket: &mut Page<impl Read + Write>) {
-    let error = socket.read().unwrap_err();
-    if let tungstenite::Error::Io(error) = error {
-        assert!(!matches!(
-            error.kind(),
-            ErrorKind::TimedOut | ErrorKind::WouldBlock
-        ));
+    use tungstenite::{Error, error::ProtocolError};
+    match socket.read().unwrap_err() {
+        Error::ConnectionClosed | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {}
+        Error::Io(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+            ) => {}
+        error => panic!("Expected a closed socket, got {error:?}"),
     }
 }
 
@@ -45,7 +51,7 @@ fn withdrawing_either_lifetime_closes_both_idle_sockets_and_frees_the_model() {
             disconnected(&mut socket);
             assert_eq!(door.approvals.get(target), None);
             assert_eq!(Approvals::load(&cache).get(target), None);
-            let mut next = asking(&door, || Ok(Some(UntilExit)), visit).unwrap();
+            let mut next = asking(&door, || Ok(Some(UntilExit)), || once_free(visit));
             assert_eq!(next.read().unwrap().to_text().unwrap(), "fresh");
             worker.join().unwrap();
             fs::remove_dir_all(cache).unwrap();
@@ -54,23 +60,45 @@ fn withdrawing_either_lifetime_closes_both_idle_sockets_and_frees_the_model() {
 }
 
 #[test]
-fn a_queued_answer_cannot_attach_after_withdrawal_and_new_consent() {
+fn a_queued_answer_cannot_attach_after_local_or_shared_withdrawal() {
     let cache = cache();
-    let (door, _) = lan(&cache, offers(model_server()), false);
-    for lifetime in [Remember, UntilExit] {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (door, _) = lan(&cache, offers(address), false);
+    for (lifetime, elsewhere) in [(Remember, false), (UntilExit, false), (Remember, true)] {
         let answer = queue_robot(&door, WS);
         door.settle(question(&door), &AtomicBool::new(false), || {
             Ok(Some(lifetime))
         })
         .unwrap();
         let old = answer.recv().unwrap().unwrap();
-        door.approvals.revoke(WS, lifetime).unwrap();
-        let fresh = door.approvals.record(WS, lifetime, || true).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let a = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let b = listener.accept().unwrap().0;
-        assert!(!old.allows() && old.attach(&a, &b).is_err());
-        assert!(fresh.allows() && fresh.attach(&a, &b).is_ok());
+        if elsewhere {
+            Approvals::load(&cache).revoke(WS, lifetime).unwrap();
+            assert!(old.allows()); // The runner connection must check the file again.
+        } else {
+            door.approvals.revoke(WS, lifetime).unwrap();
+            let fresh = door.approvals.record(WS, lifetime, || true).unwrap();
+            assert!(!old.allows() && fresh.allows());
+        }
+        // Even after the last pre-seat check, a stale answer must never send
+        // the cached upgrade or any early frames across the runner connection.
+        let client = TcpStream::connect(address).unwrap();
+        let socket = listener.accept().unwrap().0;
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(
+            relay(
+                socket.try_clone().unwrap(),
+                &socket,
+                address,
+                UPGRADE.as_bytes().to_vec(),
+                false,
+                Some((&old, &door.approvals))
+            )
+            .is_err()
+        );
+        let (mut runner, _) = listener.accept().unwrap();
+        assert_eq!(runner.read(&mut [0]).unwrap(), 0);
+        assert!(!old.allows());
         door.approvals.revoke(WS, lifetime).unwrap();
     }
     fs::remove_dir_all(cache).unwrap();
@@ -94,7 +122,7 @@ fn revoking_a_robot_does_not_interrupt_a_key_holder_or_phone_at_the_same_address
     door.approvals.revoke(WS, Remember).unwrap();
     remote.enqueue(&[42]).unwrap();
     assert_eq!(page.read().unwrap().into_data().as_ref(), [42, 0]);
-    assert_eq!(super::super::key(&cache).unwrap(), key(&link));
+    assert_eq!(crate::serve::key(&cache).unwrap(), key(&link));
     fs::remove_dir_all(cache).unwrap();
 }
 

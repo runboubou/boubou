@@ -1604,6 +1604,12 @@ fn relay(
         request.splice(headers..headers, *b"Connection: close\r\n");
     }
     let mut server = TcpStream::connect_timeout(&api, Duration::from_secs(2))?;
+    // The owner can revoke while a prompt reply is in flight or the runner is
+    // connecting. Check the shared file too before forwarding the upgrade.
+    let remembered = robot.filter(|(a, _)| a.decision == Decision::Remember);
+    if let Some((_, approvals)) = remembered {
+        approvals.refresh()?;
+    }
     let _session = robot.map(|(a, _)| a.attach(socket, &server)).transpose()?;
     server.write_all(&request)?;
     // Each side is read in turn, for a few milliseconds at a time.
@@ -1618,7 +1624,6 @@ fn relay(
     }
     let mut buffer = [0; 16 * 1024];
     let mut carry = || -> io::Result<()> {
-        let remembered = robot.filter(|(a, _)| a.decision == Decision::Remember);
         let mut checked = Instant::now();
         while pass(&mut visitor, &mut server, &mut buffer)?
             && pass(&mut server, &mut visitor, &mut buffer)?
