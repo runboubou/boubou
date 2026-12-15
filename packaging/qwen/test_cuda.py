@@ -25,6 +25,7 @@ from socketserver import UnixStreamServer
 
 record = Path(sys.argv[sys.argv.index("-m") + 1])
 host = sys.argv[sys.argv.index("--host") + 1]
+assert sys.dont_write_bytecode
 assert host.endswith(".sock") and "--port" not in sys.argv
 assert not any("PRIVATE" in value for value in [*sys.argv, *os.environ.values()])
 assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
@@ -115,7 +116,8 @@ class Fixture(unittest.TestCase):
         self.enterContext(patch.object(cuda.voice, "RUNNER", self.dir))
         exe = self.dir / "llama-b11960/llama-server"
         exe.parent.mkdir()
-        exe.write_text(f"#!{sys.executable} -I\n" + SERVER)
+        # A shebang gets one argument. Keep the verified interpreter tree unchanged.
+        exe.write_text(f"#!{sys.executable} -IBS\n" + SERVER)
         exe.chmod(0o700)
         long = self.dir / ("long," * 26)
         long.mkdir()
