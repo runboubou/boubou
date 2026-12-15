@@ -1160,6 +1160,7 @@ enum Refusal {
     Method(&'static str),
     Upgrade,
     TlsRequired,
+    DeviceDenied,
     KeyInUrl,
     InvalidKey,
     AmbiguousCredentials,
@@ -1189,6 +1190,11 @@ impl Refusal {
                 "403 Forbidden",
                 "tls_required",
                 "Use HTTPS or WSS to connect over the network.",
+            ),
+            Self::DeviceDenied => (
+                "403 Forbidden",
+                "device_denied",
+                "Ask the person running Boubou for approval or use WSS with the API key.",
             ),
             Self::KeyInUrl => (
                 "400 Bad Request",
@@ -1221,7 +1227,7 @@ impl Refusal {
             ),
         };
         let kind = match self {
-            Self::TlsRequired => "permission_error",
+            Self::TlsRequired | Self::DeviceDenied => "permission_error",
             Self::InvalidKey => "authentication_error",
             Self::Busy => "conflict_error",
             _ => "invalid_request_error",
@@ -1338,8 +1344,11 @@ fn answer(
             Ok(Access::Granted) => {}
             Ok(Access::DeviceApproval) => {
                 // Never ask about a device when this model has no Realtime API.
-                if desk.api.is_none() || !desk.lets_in(peer) || closed(socket) {
+                if desk.api.is_none() {
                     return Refusal::NotFound.send(&mut stream, cors, head_only);
+                }
+                if !desk.lets_in(peer) || closed(socket) {
+                    return Refusal::DeviceDenied.send(&mut stream, cors, head_only);
                 }
             }
         }
@@ -3170,12 +3179,12 @@ mod tests {
             || realtime(&link, "", None, None),
         );
         assert_eq!(asked, ROBOT);
-        assert_eq!(status(refused), 404);
+        assert_eq!(status(refused), 403);
         let not_again = || panic!("Asked again about a robot that was turned away");
         let (refused, _) = asking(&door, not_again, || {
             realtime(&link, "", Some("DUMMY"), None)
         });
-        assert_eq!(status(refused), 404);
+        assert_eq!(status(refused), 403);
 
         let (door, link) = lan(&cache, offers(api), false);
         // Settings that take only an address and a port, with an API key of the robot's own.
@@ -3183,7 +3192,7 @@ mod tests {
 
         // Unanswered, it is asked about again when it returns.
         let (unanswered, _) = asking(&door, || Ok(None), robot);
-        assert_eq!(status(unanswered), 404);
+        assert_eq!(status(unanswered), 403);
 
         // A robot that comes back while the person is asked waits for the same answer, and one
         // that stopped waiting does not take the seat from it.
