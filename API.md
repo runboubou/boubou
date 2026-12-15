@@ -82,9 +82,11 @@ Once connected, `socket.protocol` is `realtime`. Wait for `session.created` befo
 
 ## Realtime tool results
 
-On modular profiles, your client decides whether to request a follow-up. Return each result once with `conversation.item.create`. Set the item's `type` to `function_call_output`, reuse the original `call_id` and send `output` as a string. Boubou records the result and sends `conversation.item.created` without starting another model request.
+On modular profiles, your client decides whether to request a follow-up. When you receive `response.function_call_arguments.done`, wait for the matching `response.done` with status `completed` before acting. Check the call against the final output and execute it at most once per `call_id` in the session.
 
-Wait for `response.done` with status `completed` and a receipt for every result. If you need a reply, send one `{"type":"response.create","response":{"tools":[]}}` for the batch. This clears tools for that reply only. Skip the follow-up if the action only started or was cancelled.
+Return each result once with `conversation.item.create`. Set the item's `type` to `function_call_output`, reuse the original `call_id` and send `output` as a string. Boubou records the result and sends `conversation.item.created` without starting another model request.
+
+Wait for a receipt for every result. If you need a reply, send one `{"type":"response.create","response":{"tools":[]}}` for the batch. This clears tools for that reply only. Skip the follow-up if the action only started or was cancelled.
 
 ## Request errors
 
