@@ -259,7 +259,9 @@ impl Message {
         };
         // Serde also accepts positional arrays for structs, objects for unit variants
         // and null for absent fields. The wire format has just one spelling of each.
-        if object.get("t").and_then(Value::as_str) == Some("hello") {
+        let kind = object.get("t").and_then(Value::as_str);
+        let isolated = matches!(kind, Some("ask" | "answer"));
+        if kind == Some("hello") {
             if !object.get("fallback").is_some_and(Value::is_object)
                 || !object
                     .get("tools")
@@ -281,8 +283,14 @@ impl Message {
                 "message types, tiers, modes, statuses, reasons and codes are strings".into(),
             );
         }
-        let body: Body =
-            serde_json::from_value(Value::Object(object)).map_err(|error| error.to_string())?;
+        let body: Body = serde_json::from_value(Value::Object(object)).map_err(|error| {
+            // Serde may quote the offending value in a diagnostic.
+            if isolated {
+                "invalid fields in an ask or answer".into()
+            } else {
+                error.to_string()
+            }
+        })?;
         let message = Self { v, e, s, body };
         message.check()?;
         Ok(message)

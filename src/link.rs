@@ -647,8 +647,13 @@ impl Link {
             text += line;
             text += "\n";
         }
-        // A game without its log still gets its report.
-        if let Ok(log) = tail(&mailbox.join(&report.log)) {
+        // The mailbox itself can contain private requests and answers.
+        let files = ["to_boubou.txt", "to_game.json", "to_game.json.tmp"];
+        if let Ok(path) = mailbox.join(&report.log).canonicalize()
+            && let Some(name) = path.file_name().and_then(|name| name.to_str())
+            && !files.iter().any(|file| name.eq_ignore_ascii_case(file))
+            && let Ok(log) = tail(&path)
+        {
             text += &format!("\nGame log {}, end:\n{log}\n", report.log);
         }
         anonymous(&text)

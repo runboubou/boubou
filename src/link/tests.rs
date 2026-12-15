@@ -935,6 +935,16 @@ fn an_ask_counts_the_same_escaped_values_as_hello() {
 }
 
 #[test]
+fn malformed_ask_values_do_not_appear_in_diagnostics() {
+    let mut game = Game::new(talk(), vec![]);
+    let mut invalid = ask("a");
+    invalid["input"] = json!(720913);
+    game.send(invalid);
+    let diagnostic = game.link.out.log.back().unwrap();
+    assert!(diagnostic.contains("Dropped") && !diagnostic.contains("720913"));
+}
+
+#[test]
 fn ask_errors_and_unsuccessful_terminals_discard_partial_text() {
     for status in ["rejected", "failed", "incomplete", "cancelled"] {
         let mut game = Game::new(talk(), vec![text_reply("Discard."), text_reply("Fresh.")]);
@@ -1679,6 +1689,18 @@ fn a_report_bundles_the_turns_mods_and_game_log_without_the_user_name() {
     // A missing log leaves it out.
     report.log = "../../missing.log".into();
     assert!(!game.link.bundle(&report, &mailbox).contains("Game log"));
+    // Neither the input nor the answer belongs in a report, even if the app
+    // accidentally selects a mailbox file as its log.
+    game.runner.replies.push_back(text_reply("Private answer."));
+    game.ask("a");
+    game.step(0);
+    fs::write(mailbox.join("to_boubou.txt"), &game.file).unwrap();
+    fs::write(mailbox.join("to_game.json"), game.link.file(game.now)).unwrap();
+    for log in ["to_boubou.txt", "to_game.json"] {
+        report.log = log.into();
+        let bundle = game.link.bundle(&report, &mailbox);
+        assert!(!bundle.contains("Room 23.") && !bundle.contains("Private answer."));
+    }
     fs::remove_dir_all(folder).unwrap();
 }
 
