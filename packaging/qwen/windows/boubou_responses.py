@@ -28,7 +28,8 @@ def _check_warmup(response):
 def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, speculative_turns=None):
     """Warm up and yield the streaming handler inside launch_llama.launch()."""
     import httpx
-    from openai import OpenAI
+    from openai import APIError, OpenAI
+    from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd
     from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
 
     match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/v1", server.base_url)
@@ -75,6 +76,17 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
         class WindowsResponses(ResponsesApiModelHandler):
             setup = _bind(ResponsesApiModelHandler.setup, OpenAI=client)
             warmup = _bind(ResponsesApiModelHandler.warmup, WARMUP_MAX_RETRIES=0)
+
+            def _iter_stream_events(self, api_response):
+                # 1.1.0 copies both provider messages and SDK exceptions into
+                # EndOfResponse.error, which can reach the voice client.
+                try:
+                    for event in super()._iter_stream_events(api_response):
+                        if isinstance(event, ProviderResponseEnd) and event.status == "failed":
+                            event.error = None
+                        yield event
+                except (APIError, ValueError):
+                    raise RuntimeError("The Windows model stream failed") from None
 
         model = WindowsResponses(stop_event, queue_in, queue_out, setup_kwargs={
             "base_url": server.base_url, "api_key": "", "model_name": "qwen", "stream": True,

@@ -34,6 +34,10 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_header("Location", "/elsewhere")
             self.send_header("x-should-retry", "true")
             data = self.headers["Authorization"].encode()  # Never include this in diagnostics.
+        elif isinstance(mode, dict):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            data = b"data: " + json.dumps(mode).encode() + b"\n\n"
         elif body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -141,6 +145,32 @@ class ResponsesTest(unittest.TestCase):
                 with self.subTest(mode=mode), self.assertRaises(error):
                     list(model._iter_events(model._request("one turn", {})))
                 self.assertEqual([body["input"] for _, _, body in self.http.requests], ["one turn"])
+
+    def test_stream_errors_keep_server_details_out_of_diagnostics(self):
+        from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+        from speech_to_speech.pipeline.messages import EndOfResponse, GenerateResponseRequest
+
+        prompt = "private fixture input"
+        request = GenerateResponseRequest(runtime_config=RuntimeConfig(), response={
+            "instructions": prompt, "output_modalities": ["text"],
+        })
+        message = f"{prompt} {self.server.api_key}"
+        with self.handler() as model:
+            for event in (
+                {"error": {"message": message}},
+                {"type": "error", "message": message, "sequence_number": 1},
+                {"type": "response.failed", "response": {"status": "failed", "error": {"message": message}}},
+            ):
+                with self.subTest(event=event.get("type")):
+                    self.http.mode = event
+                    self.http.requests.clear()
+                    with self.assertLogs("speech_to_speech", "ERROR") as logs:
+                        *_, end = model.process(request)
+                    self.assertIsInstance(end, EndOfResponse)
+                    self.assertTrue(end.error)
+                    for detail in (end.error, *logs.output):
+                        self.assertFalse(prompt in detail or self.server.api_key in detail)
+                    self.assertEqual(len(self.http.requests), 1)
 
     def test_only_the_launch_endpoint_and_model(self):
         import openai
