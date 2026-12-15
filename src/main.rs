@@ -871,6 +871,7 @@ fn from_browser(
             stopped,
             false,
             None,
+            Some(&door),
         );
         if !browser.left() {
             return result;
@@ -976,7 +977,8 @@ mod tests {
         );
     }
 
-    struct ScriptedChat {
+    #[derive(Default)]
+    pub(super) struct ScriptedChat {
         responses: VecDeque<Vec<Output>>,
         current: std::vec::IntoIter<Output>,
     }

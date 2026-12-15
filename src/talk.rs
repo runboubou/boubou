@@ -170,6 +170,18 @@ impl Panel {
         live.redraw();
     }
 
+    /// Keep terminal controls above the meters without interrupting the reply.
+    pub fn notice(&mut self, message: &str) {
+        if let Some(live) = &mut self.live {
+            for line in tui::wrap(message, Live::width().saturating_sub(4).max(1)) {
+                live.commit(&line);
+            }
+            live.redraw();
+        } else {
+            eprintln!("  {message}\r");
+        }
+    }
+
     /// What the speech recogniser heard (Qwen pipelines).
     pub fn heard(&mut self, text: &str) {
         let Some(live) = &mut self.live else {

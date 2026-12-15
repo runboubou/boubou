@@ -504,6 +504,7 @@ pub(super) fn from_browser(
             stopped,
             false,
             None,
+            Some(&door),
         );
         if !browser.left() {
             return result;
@@ -890,6 +891,7 @@ time.sleep(20)
                     &captured,
                     &AtomicBool::new(false),
                     false,
+                    None,
                     None,
                 );
                 drop(session);

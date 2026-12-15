@@ -9,7 +9,7 @@
 
 use self::{
     access::Access,
-    approval::{Approvals, Decision, Robot},
+    approval::{Approval, Approvals, Decision, Key, Robot},
 };
 use crate::{
     audio::{CaptureFrame, Remote},
@@ -125,11 +125,11 @@ impl Desk {
         mut stream: S,
         socket: &TcpStream,
         frames: &mut Vec<u8>,
-    ) -> Result<(S, bool)> {
+    ) -> Result<(S, Option<Arc<Approval>>)> {
         let until = Instant::now() + ASKING;
         socket.set_nonblocking(true)?;
-        let allowed = if let Some(decision) = self.approvals.get(robot) {
-            decision.allows()
+        let approval = if let Some(known) = self.approvals.lookup(robot) {
+            Some(known)
         } else {
             let client = Arc::new(Mutex::new(Some((stream, Vec::new()))));
             let live = {
@@ -153,11 +153,11 @@ impl Desk {
             let allowed = loop {
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() || !live() {
-                    break false;
+                    break None;
                 }
                 match replies.recv_timeout(left.min(WAITING)) {
                     Ok(answer) => break answer,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break None,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             };
@@ -166,7 +166,10 @@ impl Desk {
         };
         ensure!(connected(&mut stream, frames), "The robot left");
         socket.set_nonblocking(false)?;
-        Ok((stream, allowed && Instant::now() < until))
+        Ok((
+            stream,
+            approval.filter(|a| a.allows() && Instant::now() < until),
+        ))
     }
 
     /// Waits until the texts that came before this one are read, keeping in `request` what
@@ -209,7 +212,7 @@ pub struct Api {
 struct Waiter {
     until: Instant,
     connected: Box<dyn Fn() -> bool + Send>,
-    answer: Sender<bool>,
+    answer: Sender<Option<Arc<Approval>>>,
 }
 
 impl Waiter {
@@ -583,7 +586,9 @@ pub struct Door {
     returning: Cell<bool>,
     asks: Arc<Prompts>,
     approvals: Arc<Approvals>,
+    approvals_active: bool,
     input: RefCell<approval::Input>,
+    menu: RefCell<approval::Menu>,
 }
 
 impl Door {
@@ -615,9 +620,10 @@ impl Door {
         for line in links.guide(&ink, columns, &code) {
             eprintln!("{line}");
         }
-        for line in door.approvals.startup(links.bare.is_some()) {
+        for line in door.approvals.startup(door.approvals_active) {
             eprintln!("  {line}");
         }
+        eprintln!("  {}", approval::MANAGE);
         Ok(door)
     }
 
@@ -703,6 +709,7 @@ impl Door {
         accept: fn(TcpStream, &Arc<Desk>) -> Result<Option<Guest>>,
     ) -> Result<Self> {
         let approvals = Arc::new(Approvals::load(cache));
+        let approvals_active = identity.is_some() && api.is_some() && !require_key;
         let asks = Arc::new(Prompts::default());
         let desk = Arc::new(Desk {
             key,
@@ -738,7 +745,9 @@ impl Door {
             returning: Cell::new(false),
             asks,
             approvals,
+            approvals_active,
             input: RefCell::default(),
+            menu: RefCell::default(),
         })
     }
 
@@ -750,11 +759,88 @@ impl Door {
         stopped: &AtomicBool,
         mut idle: impl FnMut() -> Result<()>,
     ) -> Result<Option<Guest>> {
+        let mut terminal = Some(crate::Terminal::enter()?);
+        let mut shown = None;
         self.next_guest(stopped, || {
-            // A window can close between visits too. Don't consume a permission answer here.
-            crate::terminal_input(Duration::ZERO)?;
+            let ask = self.asks.next();
+            if shown != ask
+                && let Some((_, robot)) = shown.take()
+            {
+                eprintln!("\r\n  {robot} stopped asking. No decision was kept.\r");
+            }
+            if let Some(key) = self.read_key(|line| eprintln!("  {line}\r"))? {
+                if key == Key::Plain(b'\x03') {
+                    stopped.store(true, Ordering::SeqCst);
+                } else if key == Key::Menu {
+                    shown = None;
+                } else if let Some(choice) = key.decision()
+                    && let Some(ask) = shown.take()
+                {
+                    // Let Ctrl+C interrupt a wait for the cache lock as usual.
+                    drop(terminal.take());
+                    self.settle(ask, stopped, || Ok(Some(choice)))?;
+                    terminal = Some(crate::Terminal::enter()?);
+                }
+                return Ok(());
+            }
+            // Drain all buffered input before showing a new or resumed question.
+            if shown.is_none()
+                && !self.menu.borrow().open()
+                && let Some(ask) = ask
+            {
+                if self.approvals.lookup(ask.1).is_some() {
+                    self.settle(ask, stopped, || Ok(None))?;
+                    return Ok(());
+                }
+                eprintln!("{}\r", ask.1.question(&Ink::detect()));
+                shown = Some(ask);
+            }
             idle()
         })
+    }
+
+    /// Keep a single reader across questions, menu selections and phone calls.
+    /// Crossterm can queue a late answer behind a cursor report or spin on EOF.
+    fn read_key(&self, mut say: impl FnMut(&str)) -> Result<Option<Key>> {
+        use std::os::fd::AsFd;
+        if !crate::terminal_input(Duration::ZERO)? {
+            return Ok(None);
+        }
+        let mut input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let mut keys = [0; 1024];
+        let read = input.read(&mut keys)?;
+        ensure!(read != 0, "The terminal closed.");
+        let mut menu = self.menu.borrow_mut();
+        let mut finished = false;
+        let key = self.input.borrow_mut().read(&keys[..read], |key| {
+            if finished {
+                return true;
+            }
+            let managed = menu.key(key, &self.approvals, self.approvals_active, &mut say);
+            finished = managed && !menu.open();
+            managed
+        });
+        Ok(Some(key))
+    }
+
+    pub(crate) fn phone_event(
+        &self,
+        say: impl FnMut(&str),
+    ) -> Result<Option<crossterm::event::Event>> {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let key = match self.read_key(say)? {
+            Some(Key::Plain(b'\x03')) => KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            // Give the rest of a split terminal report a chance to arrive
+            // before treating a lone Esc as a request to pause the phone.
+            Some(Key::Plain(b'\x1b'))
+                if !self.menu.borrow().open() && !crate::terminal_input(WAITING)? =>
+            {
+                KeyCode::Esc.into()
+            }
+            Some(Key::Plain(b'\r' | b'\n')) => KeyCode::Enter.into(),
+            _ => return Ok(None),
+        };
+        Ok(Some(Event::Key(key)))
     }
 
     fn next_guest(
@@ -762,66 +848,26 @@ impl Door {
         stopped: &AtomicBool,
         mut idle: impl FnMut() -> Result<()>,
     ) -> Result<Option<Guest>> {
+        // Enter changes meaning when the phone takes or leaves the screen.
+        let cancel_menu = || {
+            if self.menu.take().open() {
+                eprintln!("  No approval changed. {}\r", approval::MANAGE);
+            }
+        };
         if self.returning.replace(true) {
+            cancel_menu();
             let gone = "The browser disconnected. Open the link again to continue.";
-            eprintln!("{}", Ink::detect().event('○', gone));
+            eprintln!("{}\r", Ink::detect().event('○', gone));
         }
         while !stopped.load(Ordering::SeqCst) {
             crate::update::notice();
-            if let Some(ask) = self.asks.next() {
-                self.settle(ask, stopped, || self.prompt(ask, stopped, &mut idle))?;
-                continue;
-            }
-            if let Ok(guest) = self.arrivals.recv_timeout(Duration::from_millis(20)) {
+            if let Ok(guest) = self.arrivals.recv_timeout(WAITING) {
+                cancel_menu();
                 return Ok(Some(guest));
             }
             idle()?;
         }
         self.asks.0.lock().unwrap().clear();
-        Ok(None)
-    }
-
-    fn prompt(
-        &self,
-        ask: (ThreadId, Robot),
-        stopped: &AtomicBool,
-        idle: &mut impl FnMut() -> Result<()>,
-    ) -> Result<Option<Decision>> {
-        use std::os::fd::AsFd;
-        let _terminal = match crate::Terminal::enter() {
-            Ok(terminal) => terminal,
-            Err(error) => {
-                eprintln!("Cannot ask in this terminal: {error}.");
-                return Ok(Some(Decision::Deny));
-            }
-        };
-        // Read directly from the terminal. A cursor report can hide a late key
-        // in crossterm's event queue until the next keypress.
-        let mut input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
-        let mut shown = false;
-        while !stopped.load(Ordering::SeqCst) && self.asks.next() == Some(ask) {
-            if crate::terminal_input(if shown { WAITING } else { Duration::ZERO })? {
-                let mut keys = [0; 1024];
-                let read = input.read(&mut keys)?;
-                ensure!(read != 0, "The terminal closed.");
-                let keys = &keys[..read];
-                if keys.contains(&b'\x03') {
-                    // Ctrl+C takes precedence, even while draining old keys.
-                    stopped.store(true, Ordering::SeqCst);
-                    return Ok(None);
-                }
-                if let Some(decision) = self.input.borrow_mut().read(keys)
-                    && shown
-                {
-                    return Ok(Some(decision));
-                }
-            } else if shown {
-                idle()?;
-            } else {
-                eprint!("{}", ask.1.question(&Ink::detect()));
-                shown = true;
-            }
-        }
         Ok(None)
     }
 
@@ -831,23 +877,22 @@ impl Door {
         stopped: &AtomicBool,
         decide: impl FnOnce() -> Result<Option<Decision>>,
     ) -> Result<()> {
-        let known = self.approvals.get(robot);
-        let answer = match known {
-            Some(known) => Some(known),
-            None => decide()?,
-        };
+        let known = self.approvals.lookup(robot);
+        let answer = if known.is_none() { decide()? } else { None };
         // The last caller may have left or timed out while the key was being read.
         let waiting = self.asks.finish(id, robot);
         let answer = answer.filter(|_| !waiting.is_empty() && !stopped.load(Ordering::SeqCst));
-        let decision = if known.is_some() {
-            answer
+        let approval = if known.is_some() {
+            known
         } else {
             let live = || waiting.iter().any(Waiter::live) && !stopped.load(Ordering::SeqCst);
             let recorded = answer.map(|choice| self.approvals.record(robot, choice, live));
-            let (mark, said) = match recorded {
-                Some(Ok(Decision::Deny)) => ('✗', "was denied until exit"),
-                Some(Ok(Decision::UntilExit)) => ('✓', "is allowed until exit"),
-                Some(Ok(Decision::Remember)) => ('✓', "is remembered until revoked"),
+            let (mark, said) = match &recorded {
+                Some(Ok(approval)) => match approval.decision {
+                    Decision::Deny => ('✗', "was denied until exit"),
+                    Decision::UntilExit => ('✓', "is allowed until exit"),
+                    Decision::Remember => ('✓', "is remembered until revoked"),
+                },
                 Some(Err(_)) if live() => (
                     '✗',
                     "was denied. Could not save approval. Check serve/grants.json",
@@ -857,8 +902,9 @@ impl Door {
             eprintln!("{}", Ink::detect().event(mark, &format!("{robot} {said}.")));
             recorded.and_then(Result::ok)
         };
+        let approval = approval.filter(|a| a.allows() && !stopped.load(Ordering::SeqCst));
         for waiter in waiting {
-            let _ = waiter.answer.send(decision.is_some_and(Decision::allows));
+            let _ = waiter.answer.send(approval.clone());
         }
         Ok(())
     }
@@ -866,7 +912,15 @@ impl Door {
 
 fn lock_file(folder: &Path) -> Result<File> {
     fs::create_dir_all(folder)?;
-    Ok(File::create(folder.join("lock"))?)
+    // A revoke must neither truncate a different cache file nor wait on a pipe.
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(folder.join("lock"))?;
+    ensure!(lock.metadata()?.is_file(), "Expected a regular lock file");
+    Ok(lock)
 }
 
 /// Makes `folder` and holds it until the returned file is dropped, so that two starts at once
@@ -1401,7 +1455,7 @@ fn answer(
         }
 
         let mut early = Vec::new();
-        match route.access(
+        let approval = match route.access(
             parsed.headers,
             query,
             &transport,
@@ -1415,7 +1469,7 @@ fn answer(
                 }
                 return Ok(None);
             }
-            Ok(Access::Granted) => {}
+            Ok(Access::Granted) => None,
             Ok(Access::DeviceApproval(robot)) => {
                 // Never ask about a device when this model has no Realtime API.
                 if desk.api.is_none() {
@@ -1423,11 +1477,12 @@ fn answer(
                 }
                 let allowed;
                 (stream, allowed) = desk.lets_in(robot, stream, socket, &mut early)?;
-                if !allowed {
+                if allowed.is_none() {
                     return Refusal::DeviceDenied.send(&mut stream, cors, head_only);
                 }
+                allowed
             }
-        }
+        };
         // Lists need no seat. A text waits for the texts before it. A visitor never waits.
         let (api, once) = match (route, desk.api.as_ref()) {
             (Route::Models, api) => {
@@ -1470,11 +1525,15 @@ fn answer(
             request.extend(early);
             None
         };
+        if approval.as_ref().is_some_and(|a| !a.allows()) {
+            return Refusal::DeviceDenied.send(&mut stream, cors, head_only);
+        }
         let Some(_seat) = desk.seat() else {
             return Refusal::Busy.send(&mut stream, cors, head_only);
         };
         let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), realtime);
-        return relay(visitor, socket, api.address, request, once).map(|()| None);
+        let robot = approval.as_deref().map(|a| (a, desk.approvals.as_ref()));
+        return relay(visitor, socket, api.address, request, once, robot).map(|()| None);
     }
 
     let text = |name| header(name).and_then(|h| std::str::from_utf8(h.value).ok());
@@ -1583,19 +1642,51 @@ fn append_header(output: &mut Vec<u8>, h: &httparse::Header<'_>) {
 /// Carry the connection until either side closes. For a single HTTP request the model
 /// server closes when it has answered, which frees the seat.
 fn relay(
-    mut visitor: impl Stream,
+    visitor: impl Stream,
     socket: &TcpStream,
     api: SocketAddr,
     mut request: Vec<u8>,
     once: bool,
+    robot: Option<(&Approval, &Approvals)>,
 ) -> Result<()> {
     if once {
         let line = request.iter().position(|&byte| byte == b'\n');
         let headers = line.map_or(0, |end| end + 1);
         request.splice(headers..headers, *b"Connection: close\r\n");
     }
-    let mut server = TcpStream::connect_timeout(&api, Duration::from_secs(2))?;
-    server.write_all(&request)?;
+    let server = TcpStream::connect_timeout(&api, Duration::from_secs(2))?;
+    let run = || {
+        let _session = robot.map(|(a, _)| a.attach(socket, &server)).transpose()?;
+        forward(visitor, socket, server, &request, once)
+    };
+    let Some((_, approvals)) = robot.filter(|(a, _)| a.decision == Decision::Remember) else {
+        return run();
+    };
+    // Either stream can block inside a read or a write. Check the cache
+    // independently, only while the single remembered session holds the seat.
+    thread::scope(|scope| {
+        let (_active, closed) = mpsc::channel::<()>();
+        thread::Builder::new().spawn_scoped(scope, move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                closed.recv_timeout(Duration::from_millis(250))
+            {
+                let _ = approvals.refresh();
+            }
+        })?;
+        // A removal during admission must stop even the initial upgrade.
+        approvals.refresh()?;
+        run()
+    })
+}
+
+fn forward(
+    mut visitor: impl Stream,
+    socket: &TcpStream,
+    mut server: TcpStream,
+    request: &[u8],
+    once: bool,
+) -> Result<()> {
+    server.write_all(request)?;
     // Each side is read in turn, for a few milliseconds at a time.
     for side in [socket, &server] {
         side.set_nodelay(true)?;
@@ -1604,7 +1695,7 @@ fn relay(
     }
     if !once {
         let connected = "A robot or program connected.";
-        eprintln!("{}", Ink::detect().event('●', connected));
+        eprintln!("{}\r", Ink::detect().event('●', connected));
     }
     let mut buffer = [0; 16 * 1024];
     let mut carry = || -> io::Result<()> {
@@ -1616,7 +1707,7 @@ fn relay(
     let ended = carry();
     if !once {
         let gone = "The robot or program disconnected.";
-        eprintln!("{}", Ink::detect().event('○', gone));
+        eprintln!("{}\r", Ink::detect().event('○', gone));
     }
     Ok(ended?)
 }
@@ -1741,6 +1832,8 @@ fn same(given: &str, key: &str) -> bool {
 mod tests {
     use super::*;
     use crate::audio::Device;
+
+    mod revocation;
 
     type Page<S = TcpStream> = WebSocket<S>;
 
@@ -1923,7 +2016,7 @@ mod tests {
     }
 
     /// Visits again until whoever held the seat has left it.
-    fn once_free(mut visit: impl FnMut() -> tungstenite::Result<Page>) -> Page {
+    fn once_free<S>(mut visit: impl FnMut() -> tungstenite::Result<Page<S>>) -> Page<S> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match visit() {
@@ -1946,7 +2039,7 @@ mod tests {
         }
     }
 
-    fn queue_robot(door: &Door, robot: Robot) -> Receiver<bool> {
+    fn queue_robot(door: &Door, robot: Robot) -> Receiver<Option<Arc<Approval>>> {
         let (answer, replies) = mpsc::channel();
         door.asks.join(
             robot,
@@ -3334,9 +3427,14 @@ mod tests {
             0o600
         );
         let bytes = fs::read(&file).unwrap();
+        let mut stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for grant in stored["grants"].as_array_mut().unwrap() {
+            let generation = grant.as_object_mut().unwrap().remove("generation").unwrap();
+            assert!(generation.as_u64().unwrap() > 0);
+        }
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-            serde_json::json!({"version": 1, "grants": [
+            stored,
+            serde_json::json!({"version": 2, "grants": [
                 {"scope": "realtime", "peer": ROBOT, "transport": "ws"},
                 {"scope": "realtime", "peer": ROBOT, "transport": "wss"}
             ]})
@@ -3381,7 +3479,7 @@ mod tests {
             door.settle(ask, &AtomicBool::new(false), || Ok(Some(choice)))
                 .unwrap();
             assert_eq!(door.approvals.get(WS), None);
-            assert!(!replies.try_recv().unwrap());
+            assert!(replies.try_recv().unwrap().is_none());
         }
     }
 
@@ -3426,8 +3524,13 @@ mod tests {
         let file = cache.join("serve/grants.json");
         let grant = r#"{"peer":"192.168.1.7","transport":"ws","scope":"realtime"}"#;
         let saved = format!(r#"{{"version":1,"grants":[{grant}]}}"#);
+        let mut current = serde_json::json!({"version": 2, "grants": [WS, WS]});
+        current["grants"][0]["generation"] = 1.into();
+        current["grants"][1]["generation"] = 2.into();
         for body in [
             "broken".into(),
+            current.to_string(),
+            serde_json::json!({"version": 3, "grants": []}).to_string(),
             format!("[1,[{grant}]]"),
             saved.replace(grant, r#"["realtime","192.168.1.7","ws"]"#),
             saved.replace("version\":1", "version\":2"),
@@ -3596,7 +3699,7 @@ mod tests {
             assert_eq!(door.asks.next(), Some(first));
             door.settle(first, &AtomicBool::new(false), || Ok(Some(Decision::Deny)))
                 .unwrap();
-            assert!(!replies.recv().unwrap());
+            assert!(replies.recv().unwrap().is_none());
             assert!(door.asks.is_empty());
 
             // A key read across the deadline must not count as a decision.
@@ -3745,6 +3848,7 @@ mod tests {
         for (prompt, transport) in [(&ws, "WS"), (&wss, "WSS")] {
             assert!(prompt.contains(&format!("{ROBOT} over {transport} (Realtime only)")));
             assert!(prompt.contains("reassigned"));
+            assert!(prompt.contains(approval::MANAGE));
             assert!(
                 prompt
                     .ends_with("Deny (Enter)   Allow until exit (Y)   Remember until revoked (R) ")
@@ -3753,6 +3857,7 @@ mod tests {
         assert!(ws.contains("Others on the network may hear") && ws.contains("Prefer WSS"));
         assert!(!wss.contains("unencrypted"));
         let mut input = approval::Input::default();
+        let mut read = |keys: &[u8]| input.read(keys, |_| false).decision();
         for report in [
             b"\x1b[20;10R".as_slice(),
             b"\x9b20;10R",
@@ -3760,13 +3865,17 @@ mod tests {
             b"\x8fR",
         ] {
             for split in 1..report.len() {
-                assert_eq!(input.read(&report[..split]), None);
-                assert_eq!(input.read(&report[split..]), None);
-                assert_eq!(input.read(b"\r"), Some(Decision::Deny));
+                assert_eq!(read(&report[..split]), None);
+                assert_eq!(read(&report[split..]), None);
+                assert_eq!(read(b"\r"), Some(Decision::Deny));
             }
         }
-        assert_eq!(input.read(b"yR"), Some(Decision::UntilExit));
-        assert_eq!(input.read(b"r"), Some(Decision::Remember));
+        assert_eq!(read(b"yR"), Some(Decision::UntilExit));
+        assert_eq!(read(b"r"), Some(Decision::Remember));
+        assert_eq!(
+            input.read(b"LR1\r\x03", |_| panic!("Ctrl+C takes precedence")),
+            Key::Plain(b'\x03')
+        );
     }
 
     #[test]
@@ -3813,7 +3922,7 @@ mod tests {
                     Ok(())
                 });
                 assert_eq!(door.approvals.get(WS), Some(Decision::Deny));
-                assert!(temporary.try_recv()? && saved.try_recv()?);
+                assert!(temporary.try_recv()?.is_some() && saved.try_recv()?.is_some());
                 let later = Approvals::load(&cache);
                 assert_eq!(later.get(WSS), None);
                 assert_eq!(later.get(OTHER), Some(Decision::Remember));
