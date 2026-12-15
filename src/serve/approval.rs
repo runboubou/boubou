@@ -4,7 +4,7 @@ use super::{Ink, WAITING, lock_file};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt, fs,
     io::{ErrorKind, Read, Write},
     net::{Ipv4Addr, Shutdown, TcpStream},
@@ -90,15 +90,17 @@ impl Decision {
 /// is revoked and approved again before its request reaches the runner.
 pub(super) struct Approval {
     pub(super) decision: Decision,
+    generation: u64,
     // One visitor can hold the model. Only its relay keeps these sockets alive.
     // None permanently retires this decision, including answers still in flight.
     session: Mutex<Option<Weak<[TcpStream; 2]>>>,
 }
 
 impl Approval {
-    fn new(decision: Decision) -> Arc<Self> {
+    fn new(decision: Decision, generation: u64) -> Arc<Self> {
         Arc::new(Self {
             decision,
+            generation,
             session: Mutex::new(Some(Weak::new())),
         })
     }
@@ -214,11 +216,18 @@ impl Input {
     }
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Row {
+    robot: Robot,
+    lifetime: Decision,
+    generation: u64,
+}
+
 /// Numbers refer to the displayed snapshot, even if another instance edits the
 /// file before Enter. A temporary and a saved approval may share an address.
 #[derive(Default)]
 pub(super) struct Menu {
-    rows: Option<Vec<(Robot, Decision)>>,
+    rows: Option<Vec<Row>>,
     number: String,
 }
 
@@ -275,32 +284,37 @@ impl Menu {
             .parse::<usize>()
             .ok()
             .and_then(|n| n.checked_sub(1));
-        let Some(&(robot, lifetime)) = choice.and_then(|i| rows.get(i)) else {
+        let Some(&row) = choice.and_then(|i| rows.get(i)) else {
             say("Unknown number. No approval changed. Press L to try again.");
             return;
         };
-        if let Err(error) = approvals.revoke(robot, lifetime) {
-            say(&format!(
-                "The remembered approval for {robot} is inactive here."
-            ));
-            say(
-                "Could not remove it from serve/grants.json. It may still work elsewhere or after restart.",
-            );
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == ErrorKind::WouldBlock)
-            {
-                say("The cache is busy. Press L to retry.");
-            } else {
-                say("Check the file and its owner-only permissions, then press L to retry.");
+        let robot = row.robot;
+        match approvals.revoke_row(row) {
+            Ok(false) => say("This approval has changed. Press L to refresh the list."),
+            Err(error) => {
+                say(&format!(
+                    "The remembered approval for {robot} is inactive here."
+                ));
+                say(
+                    "Could not remove it from serve/grants.json. It may still work elsewhere or after restart.",
+                );
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == ErrorKind::WouldBlock)
+                {
+                    say("The cache is busy. Press L to retry.");
+                } else {
+                    say("Check the file and its owner-only permissions, then press L to retry.");
+                }
             }
-        } else {
-            let name = if lifetime == Decision::Remember {
-                "remembered"
-            } else {
-                "temporary"
-            };
-            say(&format!("Revoked the {name} approval for {robot}."));
+            Ok(true) => {
+                let name = if row.lifetime == Decision::Remember {
+                    "remembered"
+                } else {
+                    "temporary"
+                };
+                say(&format!("Revoked the {name} approval for {robot}."));
+            }
         }
     }
 }
@@ -309,23 +323,35 @@ impl Menu {
 #[serde(deny_unknown_fields)]
 struct Saved {
     version: u8,
-    grants: Vec<Robot>,
+    grants: Vec<Record>,
+}
+
+// A second server can miss a removal entirely if the address is approved
+// again between checks. Keep the same identity until this entry is removed.
+#[derive(Serialize, Deserialize)]
+struct Record {
+    #[serde(flatten)]
+    robot: Robot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
+}
+
+enum Edit {
+    Remember,
+    Revoke(u64),
 }
 
 impl Saved {
-    const VERSION: u8 = 1;
+    const VERSION: u8 = 2;
 
-    fn read(folder: &Path) -> Result<Self> {
+    fn read(folder: &Path) -> Result<BTreeMap<Robot, u64>> {
         let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(folder.join("grants.json"));
         let mut file = match file {
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Ok(Self {
-                    version: Self::VERSION,
-                    grants: Vec::new(),
-                });
+                return Ok(BTreeMap::new());
             }
             other => other?,
         };
@@ -340,16 +366,30 @@ impl Saved {
         // Serde also accepts positional arrays and {"ws":null}. Require the same
         // JSON shapes we write, regardless of spacing or object key order.
         ensure!(
-            saved.version == Self::VERSION
-                && saved.grants.iter().all(|robot| robot.peer().is_private())
+            matches!(saved.version, 1 | Self::VERSION)
+                && saved.grants.iter().all(|r| r.robot.peer().is_private()
+                    && r.generation.is_some() == (saved.version == Self::VERSION))
                 && serde_json::to_value(&saved)?
                     == serde_json::from_str::<serde_json::Value>(&text)?,
             "Invalid or unsupported approvals"
         );
-        Ok(saved)
+        // A version 1 grant keeps generation zero on unrelated updates.
+        let mut grants = BTreeMap::new();
+        for entry in saved.grants {
+            let previous = grants.insert(entry.robot, entry.generation.unwrap_or_default());
+            ensure!(previous.is_none(), "Duplicate approval");
+        }
+        Ok(grants)
     }
 
-    fn update(folder: &Path, robot: Robot, remember: bool, live: impl Fn() -> bool) -> Result<()> {
+    /// Return the generation remaining on disk, if any. An old menu selection
+    /// must never withdraw a replacement approved in another terminal.
+    fn update(
+        folder: &Path,
+        robot: Robot,
+        edit: Edit,
+        live: impl Fn() -> bool,
+    ) -> Result<Option<u64>> {
         // Merge with other starts under the same lock as the key. Never write the
         // in-memory map: it includes denials and approvals for this process only.
         let lock = lock_file(folder)?;
@@ -357,7 +397,8 @@ impl Saved {
         while let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
             // Give an overlapping save one poll interval to finish. A longer
             // wait for removal would stall the phone or the next question.
-            if error.kind() != ErrorKind::WouldBlock || (!remember && retried) {
+            if error.kind() != ErrorKind::WouldBlock || (matches!(edit, Edit::Revoke(_)) && retried)
+            {
                 return Err(error.into());
             }
             // A stalled writer must not keep the terminal busy after cancellation.
@@ -365,17 +406,36 @@ impl Saved {
             std::thread::sleep(WAITING);
             retried = true;
         }
-        let mut saved = Self::read(folder)?;
-        if remember {
-            saved.grants.push(robot);
-            saved.grants.sort_unstable();
-            saved.grants.dedup();
-        } else if saved.grants.contains(&robot) {
-            saved.grants.retain(|&item| item != robot);
-        } else {
-            return Ok(());
+        let mut grants = Self::read(folder)?;
+        let current = grants.get(&robot).copied();
+        match edit {
+            Edit::Remember => {
+                if current.is_some() {
+                    ensure!(live(), "The robot left");
+                    return Ok(current);
+                }
+                let mut bytes = [0; 8];
+                fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                grants.insert(robot, u64::from_ne_bytes(bytes).max(1));
+            }
+            Edit::Revoke(expected) => {
+                if current != Some(expected) {
+                    return Ok(current);
+                }
+                grants.remove(&robot);
+            }
         }
-        let bytes = serde_json::to_vec_pretty(&saved)?;
+        let remaining = grants.get(&robot).copied();
+        let bytes = serde_json::to_vec_pretty(&Self {
+            version: Self::VERSION,
+            grants: grants
+                .into_iter()
+                .map(|(robot, generation)| Record {
+                    robot,
+                    generation: Some(generation),
+                })
+                .collect(),
+        })?;
         let partial = folder.join("grants.partial");
         // Discard any interrupted write and create a fresh owner-only file.
         let _ = fs::remove_file(&partial);
@@ -396,7 +456,7 @@ impl Saved {
         if result.is_err() {
             let _ = fs::remove_file(partial);
         }
-        result
+        result.map(|()| remaining)
     }
 }
 
@@ -412,9 +472,9 @@ impl Approvals {
         let saved = Saved::read(&folder);
         let invalid = saved.is_err();
         let decisions = saved
+            .unwrap_or_default()
             .into_iter()
-            .flat_map(|s| s.grants)
-            .map(|robot| (robot, Approval::new(Decision::Remember)))
+            .map(|(robot, generation)| (robot, Approval::new(Decision::Remember, generation)))
             .collect();
         Self {
             folder,
@@ -446,29 +506,43 @@ impl Approvals {
         lines
     }
 
-    fn list(&self, active: bool, say: &mut impl FnMut(&str)) -> Vec<(Robot, Decision)> {
+    fn list(&self, active: bool, say: &mut impl FnMut(&str)) -> Vec<Row> {
         let mut rows = BTreeMap::new();
         match self.refresh() {
             Ok(stored) => {
-                for robot in stored {
-                    rows.insert((robot, Decision::Remember), false);
+                for (robot, generation) in stored {
+                    rows.insert(
+                        Row {
+                            robot,
+                            lifetime: Decision::Remember,
+                            generation,
+                        },
+                        false,
+                    );
                 }
             }
             Err(_) => say("Could not read serve/grants.json. Showing this process only."),
         }
         for (&robot, approval) in self.decisions.lock().unwrap().iter() {
             if approval.decision.allows() {
-                rows.insert((robot, approval.decision), active);
+                rows.insert(
+                    Row {
+                        robot,
+                        lifetime: approval.decision,
+                        generation: approval.generation,
+                    },
+                    active,
+                );
             }
         }
-        for (index, ((robot, lifetime), enabled)) in rows.iter().enumerate() {
-            let label = match lifetime {
+        for (index, (row, enabled)) in rows.iter().enumerate() {
+            let label = match row.lifetime {
                 Decision::Deny => unreachable!(),
                 Decision::UntilExit => "temporary until exit",
                 Decision::Remember => "remembered until revoked",
             };
             let status = if *enabled { "" } else { ", inactive this run" };
-            say(&format!("{}. {robot} · {label}{status}", index + 1));
+            say(&format!("{}. {} · {label}{status}", index + 1, row.robot));
         }
         rows.into_keys().collect()
     }
@@ -491,11 +565,13 @@ impl Approvals {
 
     /// Honor removals made by another serve process. Never silently activate
     /// additions that were neither shown at startup nor approved in this terminal.
-    pub(super) fn refresh(&self) -> Result<BTreeSet<Robot>> {
+    pub(super) fn refresh(&self) -> Result<BTreeMap<Robot, u64>> {
         let mut decisions = self.decisions.lock().unwrap();
-        let stored: BTreeSet<_> = Saved::read(&self.folder)?.grants.into_iter().collect();
+        let stored = Saved::read(&self.folder)?;
         decisions.retain(|robot, approval| {
-            if approval.decision != Decision::Remember || stored.contains(robot) {
+            if approval.decision != Decision::Remember
+                || stored.get(robot) == Some(&approval.generation)
+            {
                 return true;
             }
             approval.revoke();
@@ -510,12 +586,14 @@ impl Approvals {
         decision: Decision,
         live: impl Fn() -> bool,
     ) -> Result<Arc<Approval>> {
-        if decision == Decision::Remember {
-            Saved::update(&self.folder, robot, true, live)?;
+        let generation = if decision == Decision::Remember {
+            Saved::update(&self.folder, robot, Edit::Remember, live)?
+                .expect("remember returns a generation")
         } else {
             ensure!(live(), "The robot left");
-        }
-        let approval = Approval::new(decision);
+            0
+        };
+        let approval = Approval::new(decision, generation);
         if let Some(old) = self
             .decisions
             .lock()
@@ -529,17 +607,31 @@ impl Approvals {
 
     /// Withdraw local access first. A failed disk update must never leave the
     /// old connection or an in-flight admission authorized in this process.
-    pub(super) fn revoke(&self, robot: Robot, decision: Decision) -> Result<()> {
+    fn revoke_row(&self, row: Row) -> Result<bool> {
         let mut decisions = self.decisions.lock().unwrap();
-        if let Some(approval) = decisions.get(&robot)
-            && approval.decision == decision
+        if let Some(approval) = decisions.get(&row.robot)
+            && approval.decision == row.lifetime
+            && approval.generation == row.generation
         {
             approval.revoke();
-            decisions.remove(&robot);
+            decisions.remove(&row.robot);
         }
         drop(decisions);
-        if decision == Decision::Remember {
-            Saved::update(&self.folder, robot, false, || true)?;
+        if row.lifetime == Decision::Remember {
+            let edit = Edit::Revoke(row.generation);
+            return Ok(Saved::update(&self.folder, row.robot, edit, || true)?.is_none());
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn revoke(&self, robot: Robot, lifetime: Decision) -> Result<()> {
+        if let Some(row) = self
+            .list(true, &mut |_| {})
+            .into_iter()
+            .find(|r| r.robot == robot && r.lifetime == lifetime)
+        {
+            ensure!(self.revoke_row(row)?, "The approval changed");
         }
         Ok(())
     }

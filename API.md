@@ -56,7 +56,9 @@ Revoking an approval ends the conversation using it, even when idle. A new keyle
 
 Temporary approvals apply to this process only. Revoking a remembered approval also removes its entry from `serve/grants.json`. If both lifetimes appear for the same address and transport, revoke each one you want to withdraw.
 
-If several servers share a cache, revoke in the terminal hosting the conversation for an immediate disconnect. Other servers check for removals on admission and periodically during remembered sessions. Wait for those sessions to end before approving the same robot again. A server can miss a removal if the entry returns between checks. New entries added elsewhere stay inactive here until restart or fresh local approval.
+If several servers share a cache, revoke in the terminal hosting the conversation for an immediate disconnect. Other servers check for removals on admission and periodically during remembered sessions. Approving the same address again does not restore an old session. If the approval changed while the list was open, press **L** to review the new entry. Approvals added elsewhere stay inactive here until restart or fresh local approval.
+
+Boubou reads version 1 approvals and writes version 2 on the next change. Older servers cannot read version 2. Update all instances sharing the cache before making changes.
 
 If removal fails, the remembered approval is inactive here but may still work in another process or after restart. If the cache is busy, press **L** and retry. For a file error, check the file and its owner-only permissions first. To clear all saved approvals, stop all instances of `serve`, move the file out of the cache and restart.
 

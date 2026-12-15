@@ -3427,9 +3427,14 @@ mod tests {
             0o600
         );
         let bytes = fs::read(&file).unwrap();
+        let mut stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for grant in stored["grants"].as_array_mut().unwrap() {
+            let generation = grant.as_object_mut().unwrap().remove("generation").unwrap();
+            assert!(generation.as_u64().unwrap() > 0);
+        }
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-            serde_json::json!({"version": 1, "grants": [
+            stored,
+            serde_json::json!({"version": 2, "grants": [
                 {"scope": "realtime", "peer": ROBOT, "transport": "ws"},
                 {"scope": "realtime", "peer": ROBOT, "transport": "wss"}
             ]})
@@ -3519,8 +3524,13 @@ mod tests {
         let file = cache.join("serve/grants.json");
         let grant = r#"{"peer":"192.168.1.7","transport":"ws","scope":"realtime"}"#;
         let saved = format!(r#"{{"version":1,"grants":[{grant}]}}"#);
+        let mut current = serde_json::json!({"version": 2, "grants": [WS, WS]});
+        current["grants"][0]["generation"] = 1.into();
+        current["grants"][1]["generation"] = 2.into();
         for body in [
             "broken".into(),
+            current.to_string(),
+            serde_json::json!({"version": 3, "grants": []}).to_string(),
             format!("[1,[{grant}]]"),
             saved.replace(grant, r#"["realtime","192.168.1.7","ws"]"#),
             saved.replace("version\":1", "version\":2"),

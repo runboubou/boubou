@@ -248,6 +248,38 @@ fn shared_cache_removals_reach_running_relays_and_preserve_concurrent_grants() {
     fs::remove_dir_all(cache).unwrap();
 }
 
+#[test]
+fn replacing_a_saved_approval_retires_the_previous_session_and_menu_selection() {
+    for version_one in [false, true] {
+        let cache = cache();
+        if version_one {
+            fs::create_dir_all(cache.join("serve")).unwrap();
+            let saved = serde_json::json!({"version": 1, "grants": [WS, WSS]});
+            private(&cache.join("serve/grants.json"))
+                .unwrap()
+                .write_all(saved.to_string().as_bytes())
+                .unwrap();
+        }
+        let first = Approvals::load(&cache);
+        if !version_one {
+            remember_both(&first);
+        }
+        let (door, _) = lan(&cache, offers(model_server()), false);
+        let old = door.approvals.lookup(WS).unwrap();
+        manage(&door, b"L");
+        // Both edits finish between two reads of the second server's cache.
+        first.revoke(WS, Remember).unwrap();
+        first.record(WS, Remember, || true).unwrap();
+        assert_eq!(door.approvals.get(WS), None);
+        assert!(!old.allows());
+        assert_eq!(door.approvals.get(WSS), Some(Remember));
+        assert!(manage(&door, b"1\r").contains("approval has changed"));
+        assert_eq!(first.get(WS), Some(Remember));
+        assert_eq!(Approvals::load(&cache).get(WS), Some(Remember));
+        fs::remove_dir_all(cache).unwrap();
+    }
+}
+
 fn manage(door: &Door, keys: &[u8]) -> String {
     let mut lines = Vec::new();
     for &key in keys {
