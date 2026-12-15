@@ -134,7 +134,7 @@ class LlamaTest(unittest.TestCase):
             patch("check_llama.check_libraries") as libraries,
             patch("builtins.print"),
         ):
-            check_llama.check(moved)
+            check_llama.check(moved / ".." / moved.name)
         libraries.assert_called_once_with(moved, cpu)
         for call in run.call_args_list:
             self.assertEqual(call.args[0][0], moved / "llama-server.exe")

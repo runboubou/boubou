@@ -45,7 +45,8 @@ def check_libraries(root, cpu):
 
 
 def check(directory):
-    root = build_llama.verify(directory)
+    # Match the loader's paths without resolving links that verify must reject.
+    root = build_llama.verify(os.path.abspath(directory))
     with TemporaryDirectory() as work:
         env = {"SystemRoot": os.environ["SystemRoot"], "PATH": "", "APPDATA": work, "PROGRAMDATA": work,
                "TEMP": work, "TMP": work}
