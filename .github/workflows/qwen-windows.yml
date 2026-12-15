@@ -37,3 +37,13 @@ jobs:
       - name: Test staging and recognition without model weights
         run: |
           & "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B -m unittest discover -s packaging/qwen/windows -v
+      - name: Stage the public English Pocket TTS files
+        run: python -B packaging/qwen/windows/build_pocket.py "$env:RUNNER_TEMP\tts"
+      - name: Read aloud offline after relocation and restart
+        run: |
+          $runtime = "$env:RUNNER_TEMP\Moved 语音"
+          Move-Item -LiteralPath "$env:RUNNER_TEMP\tts" -Destination "$runtime\tts"
+          foreach ($attempt in 1..2) {
+            & "$runtime\python.exe" -I -B packaging/qwen/windows/check_runtime.py --pocket "$runtime\tts"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }

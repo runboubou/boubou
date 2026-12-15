@@ -10,6 +10,8 @@ import sysconfig
 import tempfile
 from ctypes import wintypes
 from pathlib import Path
+from queue import Queue
+from threading import Event
 from unittest.mock import patch
 
 
@@ -48,8 +50,9 @@ def check_broken_install(data, work):
     shutil.rmtree(copy)
 
 
-def check_speech(root, work):
+def check_speech(root, work, pocket_dir=None):
     import boubou_speech
+    import pocket
 
     data = root / "nltk_data"
     check_broken_install(data, work)
@@ -58,7 +61,7 @@ def check_speech(root, work):
     (other / "bin/x64").mkdir(parents=True)
     os.environ.update(PYTHONUSERBASE=str(other), NVTOOLSEXT_PATH=str(other))
     sysconfig.get_config_vars()  # Cache the external user base before preparing the pipeline.
-    pipeline = boubou_speech.prepare()
+    pipeline = boubou_speech.prepare(pocket_dir=pocket_dir)
     import nano_parakeet
     import nltk
     import sklearn
@@ -78,12 +81,33 @@ def check_speech(root, work):
     args = pipeline.parse_arguments([
         "--stt", "parakeet-tdt", "--parakeet_tdt_device", "cpu",
         "--tts", "pocket", "--pocket_tts_device", "cpu", "--pocket_tts_voice", "alba",
+        "--pocket_tts_language", pocket.LANGUAGE, "--pocket_tts_sample_rate", "24000",
         "--llm_backend", "responses-api",
     ])
     pipeline.prepare_all_args(args)
     assert args.stt_backend.name == "parakeet-tdt" and args.stt_backend.config["device"] == "cpu"
     assert args.tts_backend.name == "pocket" and args.tts_backend.config["device"] == "cpu"
     assert args.tts_backend.config["voice"] == "alba"
+    if pocket_dir is not None:
+        check_reading(PocketTTSHandler, args.tts_backend.config)
+        pocket.verify(pocket_dir)
+
+
+def check_reading(handler_type, config):
+    import numpy as np
+    from speech_to_speech.pipeline.messages import TTSInput
+
+    with patch("pocket_tts.utils.utils.hf_hub_download", side_effect=AssertionError) as hub:
+        handler = handler_type(Event(), Queue(), Queue(), setup_args=(Event(),), setup_kwargs=config)
+        try:
+            assert not handler.model.has_voice_cloning
+            assert handler.sample_rate == handler.model.sample_rate == 24000
+            samples = np.concatenate(list(handler.process(TTSInput(text="Please bring seven apples."))))
+            assert samples.dtype == np.int16 and np.any(samples)
+        finally:
+            handler.cleanup()
+        hub.assert_not_called()  # Pocket can catch a failed lookup and try another model.
+    print(f"Pocket TTS produced {samples.size} samples at 24 kHz offline.")
 
 
 def check_onnx(test_model):
@@ -134,7 +158,7 @@ def check_loaded_redist(root):
     assert loaded == {root / name for name in REDIST}, loaded
 
 
-def main(test_model=None):
+def main(test_model=None, pocket_dir=None):
     root = Path(sys.executable).parent
     assert sys.platform == "win32" and sys.version_info[:3] == (3, 11, 18) and sys.maxsize > 2**32
     assert sys.flags.isolated and sys.dont_write_bytecode
@@ -152,7 +176,7 @@ def main(test_model=None):
         os.environ.update(USERPROFILE=work, HOME=work, HF_HOME=work, HF_HUB_CACHE=work, TORCH_HOME=work,
                           XDG_CACHE_HOME=work, NLTK_DATA=work)
         with patch.object(os, "add_dll_directory", wraps=os.add_dll_directory) as add_dll:
-            check_speech(root, Path(work))
+            check_speech(root, Path(work), pocket_dir)
             check_onnx(test_model)
             check_loaded_redist(root)
         assert add_dll.called and all(Path(call.args[0]).is_relative_to(root) for call in add_dll.call_args_list)
@@ -165,4 +189,6 @@ def main(test_model=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test_model", nargs="?", type=Path, help="Run the CPU graph saved with --test-model")
-    main(parser.parse_args().test_model)
+    parser.add_argument("--pocket", type=Path, help="Read aloud using a staged Pocket TTS directory")
+    args = parser.parse_args()
+    main(args.test_model, args.pocket)

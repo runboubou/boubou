@@ -30,6 +30,31 @@ NLTK to that directory, imports and returns the pipeline, and keeps the
 compiler cache outside the installation. Missing or damaged data stops
 startup even when the user has another copy.
 
+## Stage and check Pocket TTS
+
+Run [build_pocket.py](build_pocket.py) on the build machine with Python
+3.11 and network access. The standard library builder works on Windows and
+Linux. It checks the [pinned sizes and SHA-256 hashes](pocket.py) before
+publishing three files together in a new directory. Pocket TTS 4.0.1 uses
+the public non-cloning `english_2026-10` model, its `alba` voice and the
+`english_2026-09` tokenizer.
+
+After the private Python checks above, run these commands in PowerShell.
+Each reading starts a new process with empty caches, blocks Python network
+requests and checks for non-silent 24 kHz audio in memory.
+
+```powershell
+python -B "$win/build_pocket.py" "$env:TEMP\tts"
+Move-Item "$env:TEMP\tts" "$runtime\tts"
+& "$runtime\python.exe" -I -B "$win/check_runtime.py" --pocket "$runtime\tts"
+& "$runtime\python.exe" -I -B "$win/check_runtime.py" --pocket "$runtime\tts"
+```
+
+In the runner, call `boubou_speech.prepare(pocket_dir=path_to_tts)` before
+importing the pipeline. It verifies all three files and restricts Pocket to
+those paths. Set `--tts pocket`, `--pocket_tts_device cpu`,
+`--pocket_tts_language english_2026-10` and `--pocket_tts_voice alba`.
+
 ## Visual C++ deployment
 
 The builder pins Microsoft's Visual Studio 2026 x64 REDIST VSIX and
