@@ -5,6 +5,7 @@ on:
     paths:
       - 'packaging/qwen/windows/*_llama.py'
       - 'packaging/qwen/windows/cuda_device.py'
+      - 'packaging/qwen/windows/qwen.py'
       - 'packaging/qwen/windows/boubou_speech.py'
       - 'packaging/qwen/windows/build_runtime.py'
       - 'packaging/qwen/windows/check_runtime.py'
