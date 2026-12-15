@@ -70,6 +70,8 @@ const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
                         Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Voice, WWW-Authenticate\r\n";
 /// Far above a 20 ms frame or a playback report.
 const MAX_MESSAGE: usize = 1 << 16;
+/// Bound the initial request and the runner's WebSocket handshake response.
+const MAX_HTTP_HEAD: usize = 8192;
 /// Requests answered at once; a flood beyond this is turned away.
 const MAX_REQUESTS: usize = 32;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1251,7 +1253,7 @@ fn answer(
         let mut chunk = [0; 1024];
         let read = stream.read(&mut chunk)?;
         ensure!(
-            read > 0 && request.len() + read <= 8192 && Instant::now() < deadline,
+            read > 0 && request.len() + read <= MAX_HTTP_HEAD && Instant::now() < deadline,
             "Not an HTTP request"
         );
         request.extend_from_slice(&chunk[..read]);
@@ -1549,7 +1551,9 @@ impl<S: Write> Stamped<S> {
         if let Some(realtime) = self.realtime {
             let mut fields = [httparse::EMPTY_HEADER; 64];
             let mut response = httparse::Response::new(&mut fields);
-            let parsed = response.parse(&self.head).map_err(io::Error::other)?;
+            // The first frames may arrive in the same read as the end of the handshake.
+            let header = &self.head[..self.head.len().min(MAX_HTTP_HEAD)];
+            let parsed = response.parse(header).map_err(io::Error::other)?;
             let httparse::Status::Complete(head) = parsed else {
                 return Ok(None);
             };
@@ -1586,7 +1590,7 @@ impl<S: Write> Write for Stamped<S> {
             self.realtime = None;
             self.head.clear();
             self.stream.write_all(&reply)?;
-        } else if self.realtime.is_some() && self.head.len() > 8192 {
+        } else if self.realtime.is_some() && self.head.len() >= MAX_HTTP_HEAD {
             return Err(ErrorKind::InvalidData.into());
         }
         Ok(bytes.len())
@@ -3417,6 +3421,32 @@ mod tests {
         let wrong = models.replace(key, "wrong");
         api_error(&request(link, &wrong), 401, "invalid_api_key");
         assert!(door.asks.try_recv().is_err());
+    }
+
+    #[test]
+    fn realtime_limits_the_reply_header_independently_of_frames_and_read_boundaries() {
+        let header = |len: usize| {
+            let line = "HTTP/1.1 101 Switching Protocols\r\nX-Note: ";
+            format!("{line}{}\r\n\r\n", "x".repeat(len - line.len() - 4))
+        };
+        let limit = MAX_HTTP_HEAD;
+        let mut reply = header(limit).into_bytes();
+        reply.extend_from_slice(b"\x81\x02hi");
+        let mut client = Stamped::new(Vec::new(), None, Some(false));
+        client.write_all(&reply).unwrap();
+        assert_eq!(client.stream, reply);
+
+        let large = header(limit + 1);
+        for split in [0, limit / 2, limit] {
+            let mut client = Stamped::new(Vec::new(), None, Some(true));
+            let (start, end) = large.as_bytes().split_at(split);
+            let error = client
+                .write_all(start)
+                .and_then(|_| client.write_all(end))
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(client.stream.is_empty());
+        }
     }
 
     #[test]
