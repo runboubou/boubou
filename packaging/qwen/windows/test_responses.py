@@ -1,6 +1,7 @@
 """Exercise the pinned Windows Responses handler without model weights."""
 
 import json
+import logging
 import os
 import secrets
 import socket
@@ -230,10 +231,12 @@ class ResponsesTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertNotIn(b"fixture input", result.stdout)
+        self.assertNotIn(b"/v1/responses", result.stdout)
 
 
 if __name__ == "__main__":
     import boubou_speech
 
     boubou_speech.prepare()
+    logging.basicConfig(level=logging.DEBUG, force=True)
     unittest.main()

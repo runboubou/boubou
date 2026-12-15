@@ -1,6 +1,7 @@
 """Prepare the private Windows speech pipeline before importing its backends."""
 
 import hashlib
+import logging
 import os
 import stat
 import sys
@@ -90,8 +91,11 @@ def prepare(*, pocket_dir=None, vad_dir=None):
     sysconfig.get_config_vars()["userbase"] = str(root)  # May already be cached.
     os.environ.update(NLTK_DATA=str(data), HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
                       TORCHINDUCTOR_CACHE_DIR=_compiler_cache().name)
-    # The SDK reads this on import and can log full model inputs.
+    # The SDK reads OPENAI_LOG at import. A debug root logger can also
+    # expose model inputs and private HTTP details through inherited levels.
     os.environ.pop("OPENAI_LOG", None)
+    for name in ("openai", "httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     import nltk
 
     # NLTK_DATA alone still searches system and user directories.
