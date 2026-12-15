@@ -987,7 +987,7 @@ enum Refusal {
 }
 
 impl Refusal {
-    fn send(self, stream: &mut impl Write, cors: &str) -> Result<Option<Guest>> {
+    fn send(self, stream: &mut impl Write, cors: &str, head_only: bool) -> Result<Option<Guest>> {
         let (status, code, message) = match self {
             Self::NotFound => (
                 "404 Not Found",
@@ -1015,19 +1015,22 @@ impl Refusal {
         } else {
             "invalid_request_error"
         };
-        let body = serde_json::json!({"error": {
-            "message": message, "type": kind, "param": null, "code": code,
-        }});
         let headers = match self {
             Self::Method(method) => format!("{cors}Allow: {method}\r\n"),
             _ => cors.into(),
         };
+        let body = (!head_only).then(|| {
+            serde_json::json!({"error": {
+                "message": message, "type": kind, "param": null, "code": code,
+            }})
+            .to_string()
+        });
         respond(
             stream,
             status,
             "application/json",
             &headers,
-            &body.to_string(),
+            body.as_deref(),
         )
     }
 }
@@ -1037,13 +1040,17 @@ fn respond(
     status: &str,
     kind: &str,
     headers: &str,
-    body: &str,
+    body: Option<&str>,
 ) -> Result<Option<Guest>> {
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{headers}Connection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nCache-Control: no-store\r\n{headers}Connection: close\r\n"
     )?;
+    if let Some(body) = body {
+        write!(stream, "Content-Length: {}\r\n\r\n{body}", body.len())?;
+    } else {
+        stream.write_all(b"\r\n")?;
+    }
     stream.flush()?;
     Ok(None)
 }
@@ -1097,17 +1104,18 @@ fn answer(
 
     if path == "/v1" || path.starts_with("/v1/") {
         let cors = if page { API_CORS } else { "" };
+        let head_only = method == "HEAD";
         let Some((expected, route)) = Route::at(path) else {
-            return Refusal::NotFound.send(&mut stream, cors);
+            return Refusal::NotFound.send(&mut stream, cors, head_only);
         };
         if method == "OPTIONS" {
             return preflight(&mut stream, expected);
         }
         if method != expected {
-            return Refusal::Method(expected).send(&mut stream, cors);
+            return Refusal::Method(expected).send(&mut stream, cors, head_only);
         }
         if !route.accepts_upgrade(&parsed) {
-            return Refusal::Upgrade.send(&mut stream, cors);
+            return Refusal::Upgrade.send(&mut stream, cors, head_only);
         }
 
         // A program on this computer can connect directly. Web pages still need access.
@@ -1117,7 +1125,7 @@ fn answer(
             .as_ref()
             .filter(|_| keyed() || (own || desk.lets_in(peer)) && !closed(socket))
         else {
-            return Refusal::NotFound.send(&mut stream, cors);
+            return Refusal::NotFound.send(&mut stream, cors, head_only);
         };
         // Lists need no seat. A text waits for the texts before it. A visitor never waits.
         let once = match route {
@@ -1131,11 +1139,17 @@ fn answer(
                     "200 OK",
                     "application/json",
                     cors,
-                    &models.to_string(),
+                    Some(&models.to_string()),
                 );
             }
             Route::Voices => {
-                return respond(&mut stream, "200 OK", "application/json", cors, &api.voices);
+                return respond(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    cors,
+                    Some(&api.voices),
+                );
             }
             Route::Speech | Route::Transcriptions => true,
             Route::Realtime => false,
@@ -1147,7 +1161,7 @@ fn answer(
             None
         };
         let Some(_seat) = desk.seat() else {
-            return Refusal::Busy.send(&mut stream, cors);
+            return Refusal::Busy.send(&mut stream, cors, head_only);
         };
         let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()));
         return relay(visitor, socket, api.address, request, once).map(|()| None);
@@ -1158,7 +1172,7 @@ fn answer(
     let accept = header("Sec-WebSocket-Key").map(|key| derive_accept_key(key.value));
     let accept = match (method, path, accept) {
         ("GET", "/", None) if trusted => {
-            return respond(&mut stream, "200 OK", "text/html", cors, PAGE);
+            return respond(&mut stream, "200 OK", "text/html", cors, Some(PAGE));
         }
         ("GET", "/character.webp" | "/icon.png", None) if trusted => {
             let (kind, picture) = match path {
@@ -1177,10 +1191,10 @@ fn answer(
         ("GET", "/talk", Some(accept)) if trusted && (keyed() || peer.is_loopback() && home) => {
             accept
         }
-        _ => return respond(&mut stream, "404 Not Found", "text/html", cors, ""),
+        _ => return respond(&mut stream, "404 Not Found", "text/html", cors, Some("")),
     };
     let Some(seat) = desk.seat() else {
-        return respond(&mut stream, "409 Conflict", "text/html", cors, "");
+        return respond(&mut stream, "409 Conflict", "text/html", cors, Some(""));
     };
     write!(
         stream,
@@ -1893,6 +1907,13 @@ mod tests {
                     api_error(&response, 404, "not_found");
                     assert!(!response.contains("secret"));
                 }
+            }
+            for (path, status) in [("/v1/missing", 404), ("/v1/models", 405)] {
+                let response = ask("HEAD", path, "");
+                let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+                assert!(headers.starts_with(&format!("HTTP/1.1 {status} ")));
+                assert!(!headers.contains("Content-Length:"));
+                assert!(body.is_empty());
             }
             for (path, method) in [
                 ("/v1/models", "GET"),
