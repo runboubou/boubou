@@ -20,7 +20,9 @@ With `--require-key`, every API client needs the printed key, including local ap
 
 ### Migrating saved URLs
 
-Remove `?key=` from HTTP and WS URLs, even on loopback. Switch to a Bearer header or the browser offers. HTTPS REST accepts query keys for one transition release. For devices that accept only a URL, use the printed WSS link with `?key=` and omit the header. Keep that link private because URLs can appear in logs.
+Remove `?key=` from HTTP and WS URLs, even on loopback. For REST, use a Bearer header. HTTPS REST accepts query keys for one transition release.
+
+For keyed Realtime on loopback, use a Bearer header or the browser offers. With `--local --require-key`, a client that accepts only a URL cannot connect. The printed WSS link with `?key=` is available only when Boubou listens on the LAN with TLS. Use that link without a key header and keep it private because URLs can appear in logs.
 
 ### Default access without `--require-key`
 
