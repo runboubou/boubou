@@ -26,22 +26,29 @@ def event(kind, **fields):
 
 
 def terminal(kind="completed", **fields):
+    if kind == "completed":
+        fields.setdefault("usage", USAGE)
     return event("response." + kind, response={"status": kind, **fields})
 
 
+USAGE = {"input_tokens": 20, "output_tokens": 8, "total_tokens": 28}
 CALL = {"type": "function_call", "id": "fc_a", "call_id": "call_a", "status": "completed",
         "name": "lookup", "arguments": '{"label":"blue"}'}
+TOOL = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+ASK = {"conversation": "none", "tools": [], "input": [
+    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Remember this."}]}
+]}
 ITEM = event("response.output_item.done", output_index=0, item=CALL)
 COMPLETE = terminal(output=[CALL])
 DONE = b"data: [DONE]\n\n"
 
 
-def turn(config=None):
+def turn(config=None, **overrides):
     from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
     from speech_to_speech.pipeline.messages import GenerateResponseRequest
 
     return GenerateResponseRequest(runtime_config=config or RuntimeConfig(), response={
-        "instructions": "fixture input", "output_modalities": ["text"],
+        "instructions": "fixture input", "output_modalities": ["text"], **overrides,
     })
 
 
@@ -81,7 +88,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             data = b'data: {"type":"response.output_text.delta","delta":"OK"}\n\n'
-            end = b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+            end = terminal()
             if mode == "pending":
                 data, end = ITEM + data, COMPLETE
             self.send_header("Content-Length", str(len(data) + len(end)))
@@ -140,9 +147,9 @@ class ResponsesTest(unittest.TestCase):
                 events = model._iter_events(stream)
                 delta = next(events)
                 self.http.resume.set()
-                end, = events
+                usage, end = events
             self.assertTrue(self.http.unbuffered)
-            self.assertEqual((delta.text, end.status), ("OK", "completed"))
+            self.assertEqual((delta.text, usage.output_tokens, end.status), ("OK", 8, "completed"))
             self.assertNotIn(self.server.api_key, repr(vars(model)))
             self.assertNotIn(self.server.api_key, os.environ.values())
         self.assertTrue(client.is_closed())
@@ -157,6 +164,45 @@ class ResponsesTest(unittest.TestCase):
             self.assertNotIn(self.server.api_key, repr(body))
             for name in ("OpenAI-Organization", "OpenAI-Project", "X-Extra"):
                 self.assertNotIn(name, headers)
+
+    def test_limits_follow_the_resolved_turn_on_the_wire(self):
+        from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+        from speech_to_speech.pipeline.messages import GenerateResponseRequest
+
+        config = RuntimeConfig(session={"type": "realtime", "instructions": "fixture", "tools": [TOOL]})
+        with self.handler() as model:
+            warmup, = self.http.requests
+            self.assertNotIn("max_output_tokens", warmup[2])
+            self.http.mode = terminal()
+
+            def check(request, limit):
+                self.http.requests.clear()
+                *_, end = model.process(request)
+                self.assertEqual((end.status, end.error), ("completed", None))
+                (_, _, body), = self.http.requests
+                self.assertEqual(body["max_output_tokens"], limit)
+
+            check(GenerateResponseRequest(runtime_config=config), 256)
+            check(turn(), 128)
+            check(turn(tools=[TOOL]), 256)
+            check(turn(config, tools=[]), 128)
+            check(turn(config, tool_choice="none"), 128)
+            check(turn(config, conversation="none", input=[]), 256)
+            check(turn(config, **ASK), 1024)
+            check(turn(config, **ASK, output_modalities=["audio"]), 128)
+            check(turn(config), 256)
+            config.session.tool_choice = "none"
+            check(turn(config), 128)
+            check(turn(config, tool_choice="auto"), 256)
+
+            config.session.max_output_tokens = 32
+            check(GenerateResponseRequest(runtime_config=config), 32)
+            check(turn(config, **ASK), 32)
+            check(turn(config, max_output_tokens=16), 16)
+            check(turn(config, max_output_tokens=64), 64)
+            check(turn(config, max_output_tokens="inf"), 128)
+            check(turn(config, max_output_tokens=4096, **ASK), 1024)
+            check(turn(config), 32)
 
     def test_failed_warmup_closes_client_without_replay(self):
         import openai
@@ -198,7 +244,7 @@ class ResponsesTest(unittest.TestCase):
         self.http.requests.clear()
         self.http.mode = data
         self.http.cut = cut
-        with model._request("fixture input", {}) as stream:
+        with model._request("fixture input", {"tools": [TOOL], "max_output_tokens": 256}) as stream:
             if status:
                 end, = model._iter_events(stream)
                 self.assertIsInstance(end, ProviderResponseEnd)
@@ -210,7 +256,7 @@ class ResponsesTest(unittest.TestCase):
                 self.assertFalse(any(isinstance(e, (ToolCall, ProviderResponseEnd)) for e in events))
         self.assertEqual(len(self.http.requests), 1)
 
-        request = turn()
+        request = turn(tools=[TOOL])
         if status == "incomplete":
             *chunks, end = model.process(request)
             self.assertEqual((end.status, end.reason, end.error), ("incomplete", "max_output_tokens", None))
@@ -227,10 +273,116 @@ class ResponsesTest(unittest.TestCase):
 
         self.http.cut = False
         self.http.mode = event("response.output_text.delta", delta="OK") + terminal() + DONE
-        text, end = model.process(turn(request.runtime_config))
+        text, usage, end = model.process(turn(request.runtime_config))
         self.assertEqual((text.text, end.status, end.error), ("OK", "completed", None))
+        self.assertEqual(usage.output_tokens, 8)
         self.assertTrue(end.history.complete)
         self.assertEqual(len(self.http.requests), 3)
+
+    def test_untrustworthy_usage_discards_calls(self):
+        with self.handler() as model:
+            missing = event("response.completed", response={"status": "completed", "output": [CALL]})
+            self.assert_rejected(model, ITEM + missing)
+            for usage in (None, [], {}, {"input_tokens": 20}, {"output_tokens": 8, "total_tokens": 28},
+                          dict(USAGE, total_tokens=29), dict(USAGE, total_tokens=28.0),
+                          dict(USAGE, input_tokens="20"), dict(USAGE, input_tokens=-1, total_tokens=7)):
+                with self.subTest(usage=usage):
+                    self.assert_rejected(model, ITEM + terminal(output=[CALL], usage=usage))
+            for used in (None, False, True, 0, -1, "8", 8.0, 0.5):
+                with self.subTest(used=used):
+                    usage = {"input_tokens": 20, "output_tokens": used}
+                    self.assert_rejected(model, ITEM + terminal(output=[CALL], usage=usage))
+            duplicate = COMPLETE.replace(b'"output_tokens":', b'"output_tokens": 256, "output_tokens":')
+            self.assert_rejected(model, ITEM + duplicate)
+
+    def test_server_cannot_change_the_requested_limit(self):
+        with self.handler() as model:
+            # The eight reported tokens would exhaust the server's lower limit.
+            self.assert_rejected(model, ITEM + terminal(output=[CALL], max_output_tokens=8))
+            # A full event lets the SDK coerce "256" to the requested integer.
+            response = {"id": "a", "object": "response", "model": "qwen", "created_at": 1, "output": [],
+                        "status": "in_progress", "parallel_tool_calls": False, "tools": [], "tool_choice": "auto"}
+            for reported in (8, "256", 256.0):
+                with self.subTest(reported=reported):
+                    created = event("response.created", sequence_number=1,
+                                    response=dict(response, max_output_tokens=reported))
+                    self.assert_rejected(model, created + ITEM + terminal(id="a", output=[CALL]))
+            for limit in (8, 9):
+                self.http.mode = ITEM + terminal(output=[CALL], max_output_tokens=limit)
+                *chunks, usage, end = model.process(turn(tools=[TOOL], max_output_tokens=limit))
+                self.assertEqual((len(chunks), usage.output_tokens), (int(limit > 8), 8))
+                self.assertEqual(end.status, "completed" if limit > 8 else "incomplete")
+                self.assertIsNone(end.error)
+
+    def test_completion_must_agree_with_other_output_counts(self):
+        def completion(predicted, reasoning):
+            usage = dict(USAGE, output_tokens_details={"reasoning_tokens": reasoning})
+            response = {"status": "completed", "output": [CALL], "usage": usage}
+            return ITEM + event("response.completed", response=response, timings={"predicted_n": predicted})
+
+        with self.handler() as model:
+            for predicted, reasoning in ((256, 0), (8.0, 0), (8, 256), (8, "0")):
+                with self.subTest(predicted=predicted, reasoning=reasoning):
+                    self.assert_rejected(model, completion(predicted, reasoning))
+
+            self.http.mode = completion(8, 0)
+            chunk, usage, end = model.process(turn(tools=[TOOL], max_output_tokens=9))
+            self.assertEqual((len(chunk.tools), usage.output_tokens, end.status), (1, 8, "completed"))
+            self.assertTrue(end.history.complete)
+
+    def test_exhausted_budget_discards_even_confirmed_calls(self):
+        with self.handler() as model:
+            for arguments in ("{", CALL["arguments"]):
+                call = dict(CALL, arguments=arguments)
+                item = event("response.output_item.done", output_index=0, item=call)
+                for requested, used in ((None, 256), (1, 1), (24, 24), (24, 25)):
+                    with self.subTest(arguments=arguments, requested=requested, used=used):
+                        self.http.requests.clear()
+                        counts = {"input_tokens": 20, "output_tokens": used}
+                        self.http.mode = item + terminal(output=[call], usage=counts)
+                        request = turn(tools=[TOOL], max_output_tokens=requested)
+                        usage, end = model.process(request)
+                        self.assertEqual(usage.output_tokens, used)
+                        self.assertEqual((end.status, end.reason, end.error), ("incomplete", "max_output_tokens", None))
+                        self.assertFalse(end.history.complete)
+                        self.assertFalse(end.history.items)
+                        (_, _, body), = self.http.requests
+                        self.assertEqual(body["max_output_tokens"], requested or 256)
+
+            self.http.mode = event("response.output_text.delta", delta="OK") + terminal()
+            text, _, end = model.process(turn(request.runtime_config, **ASK))
+            self.assertEqual((text.text, end.status, end.error), ("OK", "completed", None))
+            self.assertIsNone(end.history)
+            self.assertEqual(len(self.http.requests), 2)
+            self.assertEqual(self.http.requests[-1][2]["max_output_tokens"], 1024)
+
+    def test_interleaved_text_streams_keep_their_own_limits(self):
+        message = {"type": "message", "id": "msg_a", "status": "completed", "role": "assistant",
+                   "content": [{"type": "output_text", "text": "OK", "annotations": []}]}
+        with self.handler() as model:
+            self.http.mode = (event("response.output_text.delta", delta="OK")
+                              + event("response.output_item.done", output_index=0, item=message)
+                              + terminal(output=[message]))
+            for plain, isolated in ((8, 9), (9, 8)):
+                with self.subTest(plain=plain, isolated=isolated):
+                    self.http.requests.clear()
+                    request = turn(max_output_tokens=plain)
+                    reply = model.process(request)
+                    ask = model.process(turn(request.runtime_config, max_output_tokens=isolated, **ASK))
+                    self.assertEqual(next(reply).text, "OK")
+                    self.assertEqual(next(ask).text, "OK")
+                    for stream, limit in ((reply, plain), (ask, isolated)):
+                        usage, end = stream
+                        self.assertEqual(usage.output_tokens, 8)
+                        self.assertEqual(end.status, "completed" if limit > 8 else "incomplete")
+                        self.assertIsNone(end.error)
+                        if stream is reply:
+                            self.assertEqual(end.history.complete, limit > 8)
+                            self.assertEqual(len(end.history.items), int(limit > 8))
+                        else:
+                            self.assertIsNone(end.history)
+                    self.assertEqual([body["max_output_tokens"] for _, _, body in self.http.requests],
+                                     [plain, isolated])
 
     def test_missing_or_conflicting_endings_discard_calls(self):
         failed = terminal("failed", error={"message": self.server.api_key})
@@ -243,7 +395,7 @@ class ResponsesTest(unittest.TestCase):
                 ("item only", ITEM),
                 ("end marker", ITEM + DONE),
                 ("wrong status", ITEM + terminal(status="failed", output=[CALL])),
-                ("missing status", ITEM + event("response.completed", response={"output": [CALL]})),
+                ("missing status", ITEM + event("response.completed", response={"output": [CALL], "usage": USAGE})),
                 ("error on success", ITEM + terminal(error={"message": self.server.api_key}, output=[CALL])),
                 ("incomplete on success", ITEM + terminal(incomplete_details={}, output=[CALL])),
                 ("changed ID", created + ITEM + terminal(id="b", output=[CALL])),
@@ -330,8 +482,8 @@ class ResponsesTest(unittest.TestCase):
                     changed = event("response.output_item.added", output_index=0, item={**started, field: "other"})
                     self.assert_rejected(model, changed + ITEM + COMPLETE)
             self.http.mode = added + ITEM + text + terminal(output=[CALL, message])
-            request = turn()
-            chunk, end = model.process(request)
+            request = turn(tools=[TOOL], max_output_tokens=9)
+            chunk, _, end = model.process(request)
             call, = chunk.tools
             self.assertTrue(end.history.complete)
             end.history.write(end.response_key)
@@ -358,8 +510,8 @@ class ResponsesTest(unittest.TestCase):
             self.assertEqual((usage.input_tokens, usage.output_tokens, end.status), (20, 8, "completed"))
 
             self.http.mode = ITEM + COMPLETE
-            request = turn()
-            chunk, end = model.process(request)
+            request = turn(tools=[TOOL])
+            chunk, _, end = model.process(request)
             call, = chunk.tools
             self.assertEqual((call.name, call.arguments), (CALL["name"], CALL["arguments"]))
             self.assertNotEqual(call.call_id, CALL["call_id"])
@@ -374,7 +526,7 @@ class ResponsesTest(unittest.TestCase):
                 type="function_call_output", call_id=call.call_id, output="seven",
             ))
             self.http.mode = event("response.output_text.delta", delta="OK") + terminal()
-            text, end = model.process(turn(request.runtime_config))
+            text, _, end = model.process(turn(request.runtime_config))
             self.assertEqual((text.text, end.input_tool_call_ids, end.error), ("OK", [call.call_id], None))
             sent, result = self.http.requests[-1][2]["input"][-2:]
             self.assertEqual(sent, CALL)
@@ -397,7 +549,7 @@ class ResponsesTest(unittest.TestCase):
             self.assertFalse(end.history.items)
             scope.new_response()
             self.http.mode = ITEM + COMPLETE
-            chunk, end = model.process(turn())
+            chunk, _, end = model.process(turn())
             self.assertEqual(len(chunk.tools), 1)
             self.assertTrue(end.history.complete)
             self.assertEqual(len(self.http.requests), 3)

@@ -140,10 +140,20 @@ from the voice credential. End the session if `server.process.poll()` returns
 an exit code. The inner context closes the client before the launcher
 reaps the server.
 
-Text deltas stream immediately. The handler releases tool calls only after
-the HTTP body ends cleanly and a single `response.completed` confirms the
-same calls at their original output indices. A failed or interrupted turn
-discards pending calls.
+The handler sets `max_output_tokens` on each streamed request. T1 starts
+with 256 tokens when tools are available, 1,024 for tool-free text with
+`conversation="none"` (a Link `ask`) and 128 for other replies. An empty
+`tools` list or `tool_choice="none"` disables tools. The response limit
+overrides the session default. Smaller positive limits apply and `"inf"`
+uses the T1 cap. Speech length and prompt size need separate limits.
+
+Text deltas stream immediately. Wait for successful completion before using
+an isolated answer. The handler requires a positive integer output count
+and treats a count at or above the limit as `incomplete`, even if the server
+reports success. A failed, incomplete or interrupted turn commits no reply
+to history and discards pending calls. Calls also require a clean HTTP end
+and a single `response.completed` confirming the same calls at their original
+output indices.
 
 The [loopback tests](test_responses.py) above also run the installed helper
 under `python311._pth` without weights or a GPU.

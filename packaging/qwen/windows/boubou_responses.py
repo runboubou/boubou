@@ -6,6 +6,20 @@ from contextlib import contextmanager
 from types import FunctionType
 
 
+def _output_limit(turn, options):
+    if options.get("tools") and options.get("tool_choice") != "none":
+        limit = 256
+    elif not turn.wants_audio and turn.response.conversation == "none":
+        limit = 1024
+    else:
+        limit = 128
+
+    requested = getattr(turn.response, "max_output_tokens", None)
+    if requested is None:
+        requested = turn.runtime_config.session.max_output_tokens
+    return min(limit, requested) if type(requested) is int and requested > 0 else limit
+
+
 def _bind(method, **bindings):
     return FunctionType(method.__code__, {**method.__globals__, **bindings}, argdefs=method.__defaults__)
 
@@ -29,6 +43,34 @@ def _unique_fields(pairs):
     if len(fields) != len(pairs):
         raise ValueError("Duplicate response field")
     return fields
+
+
+def _check_usage(event):
+    response = event.get("response")
+    usage = response.get("usage") if isinstance(response, dict) else None
+    if not isinstance(usage, dict):
+        raise ValueError("Missing response usage")
+    used = usage.get("output_tokens")
+    if type(used) is not int or used <= 0:
+        raise ValueError("Invalid output token count")
+    # b11960 also reports the generated count alongside the response.
+    timings = event.get("timings")
+    if isinstance(timings, dict) and "predicted_n" in timings:
+        predicted = timings["predicted_n"]
+        if type(predicted) is not int or predicted != used:
+            raise ValueError("Conflicting output token counts")
+    details = usage.get("output_tokens_details")
+    if isinstance(details, dict) and "reasoning_tokens" in details:
+        reasoning = details["reasoning_tokens"]
+        if type(reasoning) is not int or not 0 <= reasoning <= used:
+            raise ValueError("Invalid reasoning token count")
+    inputs = usage.get("input_tokens")
+    if "input_tokens" in usage and (type(inputs) is not int or inputs < 0):
+        raise ValueError("Invalid input token count")
+    if "total_tokens" in usage:
+        total = usage["total_tokens"]
+        if type(total) is not int or inputs is None or total != inputs + used:
+            raise ValueError("Conflicting token counts")
 
 
 def _check_calls(announced, calls, output):
@@ -64,7 +106,7 @@ def _check_calls(announced, calls, output):
         call_ids.add(item.call_id)
 
 
-def _checked_stream(events):
+def _checked_stream(events, limit):
     from openai.types.responses import (
         Response, ResponseCompletedEvent, ResponseErrorEvent, ResponseFailedEvent, ResponseFunctionToolCall,
         ResponseIncompleteEvent, ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent,
@@ -92,6 +134,8 @@ def _checked_stream(events):
             if response_id is not None and response.id != response_id:
                 raise ValueError("Response ID changed during generation")
             response_id = response.id
+            if limit is not None and response.max_output_tokens not in (None, limit):
+                raise ValueError("Conflicting output token limit")
             if not isinstance(event, endings) and (
                 response.status not in (None, "queued", "in_progress")
                 or response.error is not None or response.incomplete_details is not None
@@ -197,14 +241,20 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 if event.data == "[DONE]" and not event.event:
                     done = True
                     continue
-                # JSON decoding drops duplicate fields and SDK validation can
-                # coerce false, "0" and 0.0 to the same output index.
+                # Check indices and counts before the SDK coerces booleans,
+                # strings or floats to integers.
                 data = json.loads(event.data, object_pairs_hook=_unique_fields)
                 kind = data.get("type") if isinstance(data, dict) else None
                 if not isinstance(kind, str) or not kind or (event.event and event.event != kind):
                     raise ValueError("Conflicting stream event")
                 if "output_index" in data and type(data["output_index"]) is not int:
                     raise ValueError("Invalid output index")
+                response = data.get("response")
+                reported = response.get("max_output_tokens") if isinstance(response, dict) else None
+                if reported is not None and type(reported) is not int:
+                    raise ValueError("Invalid output token limit")
+                if kind == "response.completed":
+                    _check_usage(data)
                 yield event
             # A final event without its blank line stays in the SDK decoder.
             if self._event or self._data:
@@ -223,19 +273,37 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
             setup = _bind(ResponsesApiModelHandler.setup, OpenAI=client)
             warmup = _bind(ResponsesApiModelHandler.warmup, WARMUP_MAX_RETRIES=0)
 
+            def _generate(self, active_chat, original_chat, turn, optional_kwargs, **kwargs):
+                # 1.1.0 resolves tools and tool_choice here but drops the token
+                # limit. Direct audio input has its own Chat Completions hooks.
+                if "request_fn" not in kwargs:
+                    optional_kwargs["max_output_tokens"] = _output_limit(turn, optional_kwargs)
+                return super()._generate(active_chat, original_chat, turn, optional_kwargs, **kwargs)
+
             def _iter_stream_events(self, api_response):
                 # Keep the handler's local call IDs, history order and usage.
                 # Only calls and their trailing usage wait for confirmation.
                 pending = []
+                usage = None
                 try:
-                    for event in super()._iter_stream_events(_checked_stream(api_response)):
-                        if isinstance(event, (ToolCall, Usage)):
+                    limit = json.loads(api_response.response.request.content).get("max_output_tokens")
+                    for event in super()._iter_stream_events(_checked_stream(api_response, limit)):
+                        if isinstance(event, ToolCall):
                             pending.append(event)
                             continue
+                        if isinstance(event, Usage):
+                            usage = event
+                            continue
                         if isinstance(event, ProviderResponseEnd):
-                            for item in pending:
-                                if event.status == "completed" or isinstance(item, Usage):
-                                    yield item
+                            if event.status == "completed":
+                                # b11960 can mark a truncated call completed.
+                                if limit is not None and usage.output_tokens >= limit:
+                                    event.status = "incomplete"
+                                    event.reason = "max_output_tokens"
+                                else:
+                                    yield from pending
+                            if usage is not None:
+                                yield usage
                             # 1.1.0 copies provider errors into the voice response.
                             event.error = None
                         yield event
