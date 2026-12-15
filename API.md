@@ -80,6 +80,8 @@ const socket = new WebSocket(url, ["realtime", `openai-insecure-api-key.${key}`]
 
 Once connected, `socket.protocol` is `realtime`. Wait for `session.created` before sending events. If the handshake fails, the browser reports a connection error and hides the HTTP status and body. To check the key, request `GET /v1/models` with the Bearer header.
 
+See the [Realtime mapping](docs/link.md#realtime-mapping) for app context, events and an isolated text request that neither reads nor changes the conversation.
+
 ## Realtime tool results
 
 On modular profiles, your client decides whether to request a follow-up. When you receive `response.function_call_arguments.done`, wait for the matching `response.done` with status `completed` before acting. Check the call against the final output and execute it at most once per `call_id` in the session.

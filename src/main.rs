@@ -93,9 +93,8 @@ enum Action {
         /// fr, ru, pt, es and it.
         #[arg(long)]
         language: Option<String>,
-        /// Also look for a game's mailbox in this game data folder, besides the ones Boubou knows.
-        /// A linked game takes the conversation: she answers what the player types or says there
-        /// and does what she agrees to. Repeat for several folders.
+        /// Search this additional game data folder for a mailbox. Repeat for several folders.
+        /// A linked game supplies instructions and tools and handles action requests.
         #[arg(long, value_name = "FOLDER", conflicts_with = "input")]
         game_folder: Vec<PathBuf>,
         /// Speech-to-speech options that replace a modular model's own, such as

@@ -1,6 +1,4 @@
-//! Protocol v1 of the game link: its messages, the rules each must pass, and the ASCII JSON both
-//! files carry. Its text, JSON Schemas and test vectors live with the game's side; `vectors/` is a
-//! pinned copy of the vectors, which the tests replay.
+//! Mailbox v1. See `docs/link.md` for the contract and `vectors/` for the shared examples.
 
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, ser::CharEscape};
@@ -8,6 +6,14 @@ use std::{collections::BTreeMap, io};
 
 /// The protocol version this side speaks.
 pub const VERSION: u64 = 1;
+
+/// Budget one token per ASCII JSON character, reserving 3,072 of T1's 8,192 tokens
+/// for formatting, rules, history and the reply.
+pub const CONTENT_LIMIT: usize = 5_120;
+
+pub fn fits(instructions: &str, content: &impl Serialize) -> bool {
+    ascii(&instructions).len() + ascii(content).len() <= CONTENT_LIMIT
+}
 
 /// Game facts: a flat object of strings, numbers and booleans.
 pub type Flat = BTreeMap<String, Value>;
@@ -31,7 +37,8 @@ pub enum Body {
     Result(Outcome),
     Cancel(Cancel),
     Event(Event),
-    Memory(Memory),
+    Ask(Ask),
+    Answer(Answer),
     Status(Status),
     Report(Report),
 }
@@ -43,23 +50,10 @@ pub struct Hello {
     pub game_version: String,
     pub mod_version: String,
     pub save: String,
-    pub player: String,
-    pub card: Card,
-    pub world: String,
-    pub actions: Vec<Action>,
-    pub memory: Memory,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Card {
-    pub v: u64,
-    pub id: String,
     pub name: String,
+    pub instructions: String,
+    pub tools: Vec<Tool>,
     pub voices: BTreeMap<String, String>,
-    pub background: String,
-    pub style: String,
-    pub boundaries: String,
     pub fallback: Fallback,
 }
 
@@ -69,24 +63,15 @@ pub struct Card {
 pub struct Fallback {
     pub no_answer: Vec<String>,
     pub refused: Vec<String>,
-    pub coming_home: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Action {
+pub struct Tool {
     pub name: String,
     pub description: String,
     /// The JSON Schema of the arguments.
-    pub args: Map<String, Value>,
-    pub tier: u64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Memory {
-    pub summary: String,
-    pub facts: Vec<String>,
+    pub parameters: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -128,6 +113,7 @@ pub enum Code {
     NotReady,
     UnsupportedModel,
     BelowMinimum,
+    TooLong,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -192,17 +178,35 @@ pub struct Cancel {
 pub struct Event {
     pub id: String,
     pub r#gen: u64,
-    pub kind: Kind,
+    pub kind: String,
     pub facts: Flat,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ask {
+    pub id: String,
+    pub instructions: String,
+    pub input: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Answer {
+    Done { id: String, text: String },
+    Cancelled { id: String },
+    Failed { id: String, reason: Failure },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Kind {
-    ComingHome,
-    ActionDone,
+pub enum Failure {
+    Busy,
+    TooLong,
+    Timeout,
+    Error,
 }
 
 /// BouBou's heartbeat carries `b` and `mode`; the game's carries the rest.
@@ -253,14 +257,47 @@ impl Message {
         let (Some(v @ 1..), Some(s @ 1..), Some(Value::String(e))) = (v, s, e) else {
             return Err("the envelope needs v, e and s, with v and s from 1".into());
         };
-        let body: Body =
-            serde_json::from_value(Value::Object(object)).map_err(|error| error.to_string())?;
+        // Serde also accepts positional arrays for structs, objects for unit variants
+        // and null for absent fields. The wire format has just one spelling of each.
+        let kind = object.get("t").and_then(Value::as_str);
+        let isolated = matches!(kind, Some("ask" | "answer"));
+        if kind == Some("hello") {
+            if !object.get("fallback").is_some_and(Value::is_object)
+                || !object
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| tools.iter().all(Value::is_object))
+            {
+                return Err("fallback and each tool must be objects".into());
+            }
+        } else if object.values().any(Value::is_null) {
+            return Err("omit optional fields instead of sending null".into());
+        } else if ["t", "tier", "mode", "status", "reason"]
+            .iter()
+            .any(|key| object.get(*key).is_some_and(|value| !value.is_string()))
+            || object
+                .get("error")
+                .is_some_and(|error| !error["code"].is_string())
+        {
+            return Err(
+                "message types, tiers, modes, statuses, reasons and codes are strings".into(),
+            );
+        }
+        let body: Body = serde_json::from_value(Value::Object(object)).map_err(|error| {
+            // Serde may quote the offending value in a diagnostic.
+            if isolated {
+                "invalid fields in an ask or answer".into()
+            } else {
+                error.to_string()
+            }
+        })?;
         let message = Self { v, e, s, body };
         message.check()?;
         Ok(message)
     }
 
-    /// The rules the schemas add to the shapes the types already enforce.
+    /// Rules beyond the shapes the types enforce. Size errors need a reply, so the link
+    /// checks the content limit after parsing.
     fn check(&self) -> Result<(), String> {
         let rule = |holds: bool, rule: &str| if holds { Ok(()) } else { Err(rule.to_owned()) };
         rule(token(&self.e), "e is 8 to 16 characters from 0-9a-z")?;
@@ -276,54 +313,50 @@ impl Message {
                     &hello.game_version,
                     &hello.mod_version,
                     &hello.save,
+                    &hello.name,
+                    &hello.instructions,
                 ];
                 rule(
                     names.iter().all(|name| !name.is_empty()),
-                    "names are not empty",
+                    "names and instructions are not empty",
                 )?;
-                let card = &hello.card;
-                let texts = [&card.name, &card.background, &card.style, &card.boundaries];
-                let lines = [
-                    &card.fallback.no_answer,
-                    &card.fallback.refused,
-                    &card.fallback.coming_home,
-                ];
                 rule(
-                    card.v == 1
-                        && !card.id.is_empty()
-                        && card
-                            .id
-                            .bytes()
-                            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
-                        && texts.iter().all(|text| !text.is_empty())
-                        && card.voices.values().all(|voice| !voice.is_empty())
-                        && lines
-                            .iter()
-                            .all(|lines| !lines.is_empty() && lines.iter().all(|l| !l.is_empty())),
-                    "the card follows its schema",
+                    hello
+                        .voices
+                        .iter()
+                        .all(|(engine, voice)| !engine.is_empty() && !voice.is_empty()),
+                    "each voice names an engine and a voice",
                 )?;
-                for action in &hello.actions {
+                for lines in [&hello.fallback.no_answer, &hello.fallback.refused] {
                     rule(
-                        (1..=64).contains(&action.name.len())
-                            && action
+                        !lines.is_empty() && lines.iter().all(|line| !line.is_empty()),
+                        "each fallback needs at least one non-empty line",
+                    )?;
+                }
+                for (i, tool) in hello.tools.iter().enumerate() {
+                    rule(
+                        (1..=64).contains(&tool.name.len())
+                            && tool
                                 .name
                                 .bytes()
                                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-                        "an action's name is 1 to 64 of a-z, A-Z, 0-9, _ and -",
+                        "a tool name is 1 to 64 of a-z, A-Z, 0-9, _ and -",
                     )?;
                     rule(
-                        !action.description.is_empty()
-                            && !action.description.contains(['\r', '\n']),
-                        "an action's description is one line",
+                        hello.tools[..i].iter().all(|other| other.name != tool.name),
+                        "tool names are unique",
                     )?;
-                    let args = Value::Object(action.args.clone());
                     rule(
-                        action.args.get("type") == Some(&Value::from("object")) && schema(&args),
-                        "an action's args is a JSON Schema of an object",
+                        !tool.description.is_empty() && !tool.description.contains(['\r', '\n']),
+                        "a tool description is one line",
                     )?;
-                    rule(action.tier == 2, "actions are tier 2")?;
+                    rule(
+                        tool.parameters.get("type").and_then(Value::as_str) == Some("object")
+                            && schema(&Value::Object(tool.parameters.clone())),
+                        "tool parameters must be a JSON Schema of an object",
+                    )?;
                 }
-                memory(&hello.memory)
+                Ok(())
             }
             Body::Welcome(welcome) => {
                 rule(token(&welcome.b), "b is 8 to 16 characters from 0-9a-z")?;
@@ -332,17 +365,19 @@ impl Message {
                     welcome.voice.is_some(),
                     welcome.text.is_some(),
                     welcome.tier.is_some(),
-                    welcome
-                        .model
-                        .as_ref()
-                        .is_some_and(|model| !model.is_empty()),
+                    welcome.model.is_some(),
                 ];
                 match &welcome.error {
                     Some(error) => rule(
-                        !error.fix.is_empty() && !ready.iter().any(|&field| field),
+                        !error.fix.is_empty()
+                            && !error.fix.contains(['\r', '\n'])
+                            && !ready.iter().any(|&field| field),
                         "a welcome carries capabilities or an error, not both",
                     ),
-                    None => rule(ready.iter().all(|&field| field), "a welcome is complete"),
+                    None => rule(
+                        ready.iter().all(|&field| field) && welcome.model.as_deref() != Some(""),
+                        "a welcome is complete",
+                    ),
                 }
             }
             Body::Turn(turn) => {
@@ -379,30 +414,27 @@ impl Message {
             Body::Cancel(cancel) => rule(cancel.r#gen >= 1, "cancel carries the raised gen"),
             Body::Event(event) => {
                 rule(game_id(&event.id), "a game turn id is g1, g2, ...")?;
-                flat(&event.facts)?;
-                let facts = &event.facts;
-                match event.kind {
-                    Kind::ComingHome => rule(
-                        event.call.is_none()
-                            && facts
-                                .get("hours")
-                                .and_then(Value::as_f64)
-                                .is_some_and(|hours| hours > 0.0)
-                            && facts.get("last_line").is_some_and(Value::is_string),
-                        "coming_home has hours and last_line, and no call",
-                    ),
-                    Kind::ActionDone => rule(
-                        event.call.as_ref().is_some_and(|call| !call.is_empty())
-                            && match facts.get("status").and_then(Value::as_str) {
-                                Some("done") => facts.get("reason").is_none_or(Value::is_string),
-                                Some("failed") => facts.get("reason").is_some_and(Value::is_string),
-                                _ => false,
-                            },
-                        "action_done has its call and status, and a reason if it failed",
-                    ),
-                }
+                rule(
+                    (1..=64).contains(&event.kind.len())
+                        && event
+                            .kind
+                            .bytes()
+                            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_')),
+                    "an event kind is 1 to 64 of a-z, 0-9 and _",
+                )?;
+                rule(
+                    event.call.as_ref().is_none_or(|call| !call.is_empty()),
+                    "an event call is not empty",
+                )?;
+                flat(&event.facts)
             }
-            Body::Memory(memory) => self::memory(memory),
+            Body::Ask(ask) => rule(
+                !ask.id.is_empty() && !ask.instructions.is_empty() && !ask.input.is_empty(),
+                "ask needs a non-empty id, instructions and input",
+            ),
+            Body::Answer(
+                Answer::Done { id, .. } | Answer::Cancelled { id } | Answer::Failed { id, .. },
+            ) => rule(!id.is_empty(), "answer needs a non-empty id"),
             Body::Status(status) => {
                 let boubou = [status.b.is_some(), status.mode.is_some()];
                 let game = [
@@ -553,21 +585,7 @@ fn offered(names: &[String]) -> Result<(), String> {
     if names.len() <= 8 && unique {
         Ok(())
     } else {
-        Err("at most 8 offered actions, each once".into())
-    }
-}
-
-fn memory(memory: &Memory) -> Result<(), String> {
-    if memory.summary.chars().count() <= 500
-        && memory.facts.len() <= 50
-        && memory
-            .facts
-            .iter()
-            .all(|fact| (1..=160).contains(&fact.chars().count()))
-    {
-        Ok(())
-    } else {
-        Err("memory keeps a summary of at most 500 characters and 50 facts of 160".into())
+        Err("at most 8 offered tools, each once".into())
     }
 }
 

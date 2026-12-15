@@ -352,6 +352,7 @@ def order_replies(unit):
     from speech_to_speech.pipeline.events import ResponseFailedEvent
     from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
+    from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
 
     # Both runners have one model, output processor and synthesizer per unit.
     prompts, scope = unit.text_prompt_queue, unit.cancel_scope
@@ -515,6 +516,12 @@ def order_replies(unit):
         # The Linux Responses provider closes in a finally after yielding its end.
         # Forward the end only once the iterator has actually returned.
         end = None
+        # A lost response must not replay an app's isolated text request.
+        # This job owns the provider until it returns, including during streaming.
+        isolated = (provider is not None and is_out_of_band(request.response)
+                    and not response_wants_audio(request.response))
+        if isolated:
+            retries, provider.max_retries = provider.max_retries, 0
         try:
             for output in process(request):
                 if isinstance(output, EndOfResponse):
@@ -526,6 +533,8 @@ def order_replies(unit):
         except Exception:
             end = None
         finally:
+            if isolated:
+                provider.max_retries = retries
             model_thread = None
             model.cancel_scope = scope
         if not stopped.is_set():
@@ -609,15 +618,17 @@ def order_replies(unit):
                 yield from consume(tokens, generation, language, context, *args, **kwargs)
 
         model._stream_tokens = stream
+    provider = None
     if hasattr(model, "_request"):
         # Responses finishes preparing input inside _generate. The SDK can
         # also retry a failed POST after cancellation.
         model._request = current_request(model._request)
         model._request_audio = current_request(model._request_audio)
-        model.client._prepare_request = current_request(model.client._prepare_request)
+        provider = model.client
+        provider._prepare_request = current_request(provider._prepare_request)
         if model.stream and hasattr(model, "_streaming_client"):
-            client = model._streaming_client()
-            client._prepare_request = current_request(client._prepare_request)
+            provider = model._streaming_client()
+            provider._prepare_request = current_request(provider._prepare_request)
     speak = voice.process
     prompts.put, scope.cancel, stopped.set = put, interrupt, shutdown
     # A bounded queue can be full when BaseHandler tries its final write to
@@ -688,8 +699,11 @@ def set_reply_language(rule):
     from speech_to_speech.LLM import text_prompt, voice_prompt
 
     def with_language(build):
-        def prompt(*args, language_name=None, **kwargs):
-            text = build(*args, language_name=language_name, **kwargs)
+        def prompt(session_prompt, *, language_name=None, **kwargs):
+            # Both builders strip the session prompt. Insert the app's original
+            # text after formatting, leaving the tools and channel rules alone.
+            template = build("{session_prompt}", language_name=language_name, **kwargs)
+            text = template.replace("{session_prompt}", session_prompt, 1)
             return text if language_name else f"{text.rstrip()}\n- {rule}\n"
         return prompt
 
