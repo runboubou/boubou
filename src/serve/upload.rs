@@ -154,17 +154,15 @@ impl Post {
             let line = self.line.strip_suffix(b"\r\n")?;
             match self.next {
                 Next::Size => {
-                    let Ok(httparse::Status::Complete((_, size))) =
-                        httparse::parse_chunk_size(&self.line)
-                    else {
-                        return None;
-                    };
-                    // httparse accepts an empty size as zero and ignores extension bytes.
-                    if !line.first()?.is_ascii_hexdigit()
+                    // Bound the line above and the numeric value here. A sender can pad
+                    // the size with zeroes, including on the last chunk.
+                    let digits = line.split(|&b| b == b';').next()?.trim_ascii_end();
+                    if !digits.first()?.is_ascii_hexdigit()
                         || line.iter().any(|&b| b.is_ascii_control() && b != b'\t')
                     {
                         return None;
                     }
+                    let size = u64::from_str_radix(str::from_utf8(digits).ok()?, 16).ok()?;
                     if size == 0 {
                         self.next = Next::Trailers;
                     } else {
@@ -220,7 +218,8 @@ mod tests {
 
     #[test]
     fn one_body_ends_at_the_same_byte_across_read_boundaries() {
-        let chunked = b"2;hint=one\r\nab\r\n1\r\nc\r\n00\r\nX-A: one\r\nX-B: two\r\n\r\nextra";
+        let chunked = b"00000000000000002 \t;hint=one\r\nab\r\n1\r\nc\r\n00000000000000000\r\n\
+                        X-A: one\r\nX-B: two\r\n\r\nextra";
         for (fields, sent, expected) in [
             (
                 "Transfer-Encoding: chunked\r\n",
@@ -247,6 +246,8 @@ mod tests {
             "\r\n",
             ";ext\r\n",
             "g\r\n",
+            "+1\r\n",
+            "1 0\r\n",
             "1\na\r\n",
             "1\r\na!",
             "1;ext=\0\r\n",
