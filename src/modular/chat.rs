@@ -1181,16 +1181,18 @@ time.sleep(20)
                 r#"
 import os, runpy, socket, sys
 run = runpy.run_path(sys.argv[1])["run"]
-for key in (None, b"", b"a"*63, b"b"*65, b"x"*64, b"a"*64):
+for key in (None, 2**31, b"", b"a"*63, b"b"*65, b"x"*64, b"a"*64):
     with socket.socket() as listener:
-        if key is not None:
+        if isinstance(key, int):
+            os.environ["BOUBOU_RUNNER_FD"] = str(key)
+        elif key is not None:
             reader, writer = os.pipe()
             with os.fdopen(writer, "wb") as stream:
                 stream.write(key)
             os.environ["BOUBOU_RUNNER_FD"] = str(reader)
-        if key is not None and key != b"a"*64:
-            listener.bind(("127.0.0.1", 0))
-            os.environ["BOUBOU_RUNNER_SOCKET"] = str(listener.detach())
+            if key != b"a"*64:
+                listener.bind(("127.0.0.1", 0))
+                os.environ["BOUBOU_RUNNER_SOCKET"] = str(listener.detach())
         try:
             run("serve", "model", "unused", "missing")
         except RuntimeError as error:
@@ -1221,7 +1223,7 @@ for key in (None, b"", b"a"*63, b"b"*65, b"x"*64, b"a"*64):
                 "-B",
                 "-c",
                 r#"
-import os, runpy, socket, sys
+import runpy, socket, sys
 from http.client import parse_headers
 entry, _, host, _, port = sys.argv[1:]
 listener, key = runpy.run_path(entry)["private_channel"]()

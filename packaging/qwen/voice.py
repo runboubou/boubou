@@ -712,7 +712,7 @@ def private_channel():
                 and listener.getsockname()[1]):
             return listener, key
         listener.close()
-    except (KeyError, ValueError, OverflowError, OSError):
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
         pass
     raise RuntimeError("Cannot open the private voice channel. Start the model with Boubou.")
 

@@ -3054,6 +3054,7 @@ mod tests {
                     "",
                     "Authorization: Bearer unused\r\n",
                     "Authorization: Bearer wrong\r\n",
+                    &format!("Boubou-Runner-Key: {RUNNER_KEY}\r\n"),
                 ] {
                     api_refusal(&send(headers), 401, "invalid_api_key");
                 }
