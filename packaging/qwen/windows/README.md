@@ -79,10 +79,11 @@ python -X utf8 -B "$win/check_llama.py" $server --model $model --luid $luid --no
 
 Expect full offload and authenticated access, then confirm the child and
 its listener are gone. Repeat with an absent node and expect failure.
-The [launcher](launch_llama.py) requires 33/33 layers and a CUDA0 model
-buffer covering the pinned weights (at least 2,603.50 MiB). The 497.31 MiB
-input embedding can stay mapped on CPU because b11960 copies it to the GPU
-for output. Confirm these sizes on the physical card before qualification.
+The [launcher](launch_llama.py) checks that the device named during CUDA
+initialization matches the one used for loading. Expect 33/33 layers and
+two model buffers. The CPU maps the 497.31 MiB input embedding. CUDA0
+holds at least 2,603.50 MiB, including a copy of that embedding for output.
+Confirm these sizes on the physical card before qualification.
 
 Use `with launch_llama.launch(server_dir, model_dir, luid=luid, node=node) as server:`
 for one session. Pass `server.base_url` and `server.api_key` to the Responses

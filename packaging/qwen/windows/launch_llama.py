@@ -26,6 +26,13 @@ T1 = (
 STARTUP_TIMEOUT = 120
 PROBE_TIMEOUT = 5
 
+# b11960 caps the preliminary count at 32 before subtracting the output.
+_OFFLOAD_LINES = (
+    b"load_tensors: offloading output layer to GPU",
+    b"load_tensors: offloading 31 repeating layers to GPU",
+    b"load_tensors: offloaded 33/33 layers to GPU",
+)
+
 
 @dataclass(frozen=True, repr=False)
 class Server:
@@ -37,43 +44,56 @@ class Server:
 def _startup_port(stream):
     # b11960's "offloaded" count reflects the requested layers. Check the
     # selected device and its allocated model buffer independently.
-    found = selected = full = allocated = mapped = loaded = False
+    vram = device = None
+    selected = allocated = mapped = loaded = False
+    offload_lines = 0
     while raw := stream.readline(65536):
         if not raw.endswith(b"\n"):
             break
         line = raw.rstrip(b"\r\n")
-        if line.startswith(b"ggml_cuda_init:"):
-            if found or not re.fullmatch(rb"ggml_cuda_init: found 1 CUDA devices \(Total VRAM: [1-9]\d* MiB\):", line):
-                break
-            found = True
-        elif line.startswith(b"  Device ") and not line.startswith(b"  Device 0: "):
+        if line.startswith(b"warning: no usable GPU found"):
             break
+        if line.startswith(b"ggml_cuda_init:"):
+            found = re.fullmatch(rb"ggml_cuda_init: found 1 CUDA devices \(Total VRAM: ([1-9]\d{0,7}) MiB\):", line)
+            if vram or not found:
+                break
+            vram = found[1]
+        elif line.startswith(b"  Device "):
+            # The tensor-core warning on some Turing cards repeats just the name.
+            if device and line == b"  Device 0: " + device:
+                continue
+            row = re.fullmatch(
+                rb"  Device 0: (.+), compute capability \d+\.\d+, VMM: (?:yes|no), VRAM: (\d+) MiB", line)
+            if device or not row or row[2] != vram:
+                break
+            device = row[1]
         elif line.startswith(b"llama_prepare_model_devices:"):
-            device = rb"llama_prepare_model_devices: using device CUDA0 \(.+\) \([^)]+\) - \d+ MiB free"
-            if selected or not re.fullmatch(device, line):
+            choice = re.fullmatch(
+                rb"llama_prepare_model_devices: using device CUDA0 \((.+)\) \([^)]+\) - \d+ MiB free", line)
+            if selected or not choice or choice[1] != device:
                 break
             selected = True
-        elif line.startswith(b"load_tensors: offloaded"):
-            if full or line != b"load_tensors: offloaded 33/33 layers to GPU":
+        elif line.startswith(b"load_tensors: layer "):
+            if b" assigned to device CUDA0," not in line:
                 break
-            full = True
-        elif line.startswith(b"load_tensors: offloading"):
-            # b11960 caps this preliminary count at 32 before subtracting the output.
-            if line not in (b"load_tensors: offloading output layer to GPU",
-                            b"load_tensors: offloading 31 repeating layers to GPU"):
+        elif line.startswith(b"load_tensors: offload"):
+            if not selected or offload_lines == len(_OFFLOAD_LINES) or line != _OFFLOAD_LINES[offload_lines]:
                 break
+            offload_lines += 1
         elif line.startswith(b"load_tensors:") and b"model buffer size" in line:
+            if offload_lines != len(_OFFLOAD_LINES):
+                break
             # The input embedding stays on CPU. The tied output gets its own
             # GPU copy, so CUDA must hold at least the pinned GGUF payload.
             if not mapped and re.fullmatch(rb"load_tensors: +CPU_Mapped model buffer size = +497\.31 MiB", line):
                 mapped = True
                 continue
             size = re.fullmatch(rb"load_tensors: +CUDA0 model buffer size = +(\d{1,8}\.\d\d) MiB", line)
-            if allocated or not size or float(size[1]) < 2603.50:
+            if allocated or not size or not 2603.50 <= float(size[1]) <= int(vram):
                 break
             allocated = True
         elif line == b"srv  server_run_i: model loaded":
-            if loaded or not (found and selected and full and allocated):
+            if loaded or not (mapped and allocated):
                 break
             loaded = True
         elif line.startswith(b"srv  server_on_li:"):

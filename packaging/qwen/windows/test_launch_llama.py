@@ -83,8 +83,16 @@ class PlacementTest(unittest.TestCase):
 
         self.assertEqual(port(REPORT), 12345)
         self.assertEqual(port(REPORT.replace("2603.50", "2603.51")), 12345)
+        # b11960 can repeat the name in a tensor-core performance warning.
+        warning = ("The following devices will have suboptimal performance due to a lack of tensor cores:\n"
+                   "  Device 0: Example\n")
+        self.assertEqual(port(REPORT.replace("llama_prepare", warning + "llama_prepare")), 12345)
+        cpu, gpu = (line for line in REPORT.splitlines(keepends=True) if "model buffer size" in line)
+        self.assertEqual(port(REPORT.replace(cpu + gpu, gpu + cpu)), 12345)
         for old, new in (
             ("found 1", "found 2"), ("found 1", "found 0"), ("using device CUDA0", "using device CUDA1"),
+            ("Device 0: Example", "Device 0: Other"), ("Total VRAM: 8192", "Total VRAM: 16384"),
+            ("2603.50", "8193.00"),
             ("31 repeating", "0 repeating"), ("output layer to GPU", "output layer to CPU"),
             ("33/33", "32/33"), ("33/33", "1/1"), ("33/33", "0/0"), ("CUDA0 model", "CUDA1 model"),
             ("2603.50", "2603.49"), ("2603.50", "0.00"), ("2603.50", "nan"), ("497.31", "900.10"),
@@ -93,14 +101,15 @@ class PlacementTest(unittest.TestCase):
         ):
             with self.subTest(old=old, new=new), self.assertRaises(RuntimeError):
                 port(REPORT.replace(old, new))
-        for marker in ("ggml_cuda_init", "using device", "offloaded", "CUDA0 model", "model loaded", "listening"):
-            line = next(line for line in REPORT.splitlines(keepends=True) if marker in line)
-            with self.subTest(missing=marker), self.assertRaises(RuntimeError):
+        for line in REPORT.splitlines(keepends=True):
+            with self.subTest(missing=line), self.assertRaises(RuntimeError):
                 port(REPORT.replace(line, ""))
-            with self.subTest(duplicate=marker), self.assertRaises(RuntimeError):
+            with self.subTest(duplicate=line), self.assertRaises(RuntimeError):
                 port(line + REPORT)
         for extra in (
             "  Device 1: other\n", "llama_prepare_model_devices: using device CPU\n",
+            "warning: no usable GPU found, --gpu-layers option will be ignored\n",
+            "load_tensors: layer   0 assigned to device CPU, is_swa = 0\n",
             "load_tensors: offloaded 1/33 layers to GPU\n", "ggml_cuda_init: emulating 2 devices\n", "a" * 65536 + "\n",
         ):
             with self.subTest(extra=extra[:50]), self.assertRaises(RuntimeError):
@@ -195,6 +204,15 @@ class LaunchTest(unittest.TestCase):
             with self.launch():
                 self.fail("Started without a device")
         self.spawn.assert_not_called()
+
+    def test_conflicting_card_names_stop_before_authentication(self):
+        self.report = REPORT.replace("using device CUDA0 (Example)", "using device CUDA0 (Other)")
+        with patch.object(launch_llama.HTTPConnection, "connect") as connect, self.assertRaises(RuntimeError):
+            with self.launch():
+                self.fail("Accepted a different GPU")
+        connect.assert_not_called()
+        self.spawn.assert_called_once()
+        self.assert_reaped()
 
     def test_lab_check_requires_one_model_and_a_selected_device(self):
         args = [str(self.server), "--model", str(self.model), "--luid", "00000000000004D2", "--node", "2"]
