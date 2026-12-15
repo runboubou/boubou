@@ -269,6 +269,17 @@ def keep_heard_wide_text():
     response._split_transcript = by_character
 
 
+def disable_tool_prefetch():
+    """Keep tool results in history and let the client decide when to request a reply."""
+    from speech_to_speech.api.openai_realtime.handlers.response import ResponseHandler
+
+    # Either the last result or the end of generation can trigger prefetch.
+    # Both pinned runners also retry it when the session settings change.
+    if not callable(getattr(ResponseHandler, "maybe_start_tool_followup_prefetch", None)):
+        raise RuntimeError("The runner's tool prefetch hook changed.")
+    ResponseHandler.maybe_start_tool_followup_prefetch = lambda self, conn_id: False
+
+
 # Upstream's voice rules on tool use. They make speech the default and physical actions sparing,
 # so with a game's actions as tools Qwen3.5-4B agreed to an action in words and called nothing,
 # about half the time. Replace them with one rule for every app.
@@ -623,6 +634,7 @@ def run(command, model, cache, manifest, *extra):
         from speech_to_speech.s2s_pipeline import run_pipeline_command
         preserve_qwen_user_turns()
         keep_heard_wide_text()
+        disable_tool_prefetch()
         set_spoken_rules()
         end_input_on_request()
         read_aloud()

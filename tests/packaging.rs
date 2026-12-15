@@ -1187,6 +1187,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             assert realtime.server.create_app.__name__ == "with_speech"
             # Boubou can end its input on every runner host.
             assert realtime.websocket_router._dispatch_client_event.__name__ == "dispatch_route"
+            # The server must start with speculative tool follow-ups disabled.
+            assert replies.ResponseHandler().maybe_start_tool_followup_prefetch("session") is False
             # An interrupted Chinese reply keeps the half of its sentence that was heard.
             assert replies._split_transcript([["你好世界", 4, 4]], 2) == ("你好", [("世界", 0, 0)])
             assert replies._split_transcript([["Hello big world", 3, 3]], 2) == (
@@ -1261,6 +1263,10 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         handlers = types.ModuleType("speech_to_speech.api.openai_realtime.handlers")
         handlers.__path__ = []
         replies = types.ModuleType("speech_to_speech.api.openai_realtime.handlers.response")
+        class ResponseHandler:
+            def maybe_start_tool_followup_prefetch(self, conn_id):
+                return True
+        replies.ResponseHandler = ResponseHandler
         def split_transcript(segments, played_samples):
             # The pinned main commit keeps the heard share of a segment's words between spaces.
             (text, _, duration), = segments
@@ -1293,6 +1299,13 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             }]))
             voice = runpy.run_path(sys.argv[1])
             voice["run"]("serve", "qwen3-tts:1.7b-customvoice", cache, manifest, "--enable_lang_prompt")
+        del ResponseHandler.maybe_start_tool_followup_prefetch
+        try:
+            voice["disable_tool_prefetch"]()
+        except RuntimeError as error:
+            assert "tool prefetch hook changed" in str(error), error
+        else:
+            raise AssertionError("missing tool prefetch hook went unnoticed")
         # Refuse to start when the pinned tool rules have changed.
         try:
             voice["set_spoken_rules"]()

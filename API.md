@@ -80,6 +80,14 @@ const socket = new WebSocket(url, ["realtime", `openai-insecure-api-key.${key}`]
 
 Once connected, `socket.protocol` is `realtime`. Wait for `session.created` before sending events. If the handshake fails, the browser reports a connection error and hides the HTTP status and body. To check the key, request `GET /v1/models` with the Bearer header.
 
+## Realtime tool results
+
+On modular profiles, your client decides whether to request a follow-up. When you receive `response.function_call_arguments.done`, wait for the matching `response.done` with status `completed` before acting. Check the call against the final output and execute it at most once per `call_id` in the session.
+
+Return each result once with `conversation.item.create`. Set the item's `type` to `function_call_output`, reuse the original `call_id` and send `output` as a string. Boubou records the result and sends `conversation.item.created` without starting another model request.
+
+Wait for a receipt for every result. If you need a reply, send one `{"type":"response.create","response":{"tools":[]}}` for the batch. This clears tools for that reply only. Skip the follow-up if the action only started or was cancelled.
+
 ## Request errors
 
 Boubou checks the route, method and upgrade, then the transport and credentials, before consulting approvals or reserving the model. When the gateway refuses a request, read `error.code` in the JSON response. A `HEAD` response has no body. Errors from the model server can have a different format.
