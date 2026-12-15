@@ -7,7 +7,10 @@
 //! visitor at a time has the model. Unless the owner requires a key, the API also admits
 //! local apps and Realtime robots approved in the terminal.
 
-use self::access::Access;
+use self::{
+    access::Access,
+    approval::{Approvals, Decision, Robot},
+};
 use crate::{
     audio::{CaptureFrame, Remote},
     progress, tui,
@@ -27,7 +30,7 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
@@ -44,6 +47,7 @@ use tungstenite::{
 };
 
 mod access;
+mod approval;
 mod names;
 
 const PAGE: &str = include_str!("serve.html");
@@ -103,7 +107,7 @@ struct Desk {
     identity: Option<Arc<ServerConfig>>,
     /// The model server's own API for robots and programs, where it has one.
     api: Option<Api>,
-    allowed: Arc<Allowed>,
+    approvals: Arc<Approvals>,
     /// Dropping the door releases anyone still waiting for a terminal answer.
     asks: Weak<Prompts>,
 }
@@ -117,15 +121,15 @@ impl Desk {
     /// if the request thread is still waiting for that answer.
     fn lets_in<S: Stream + 'static>(
         &self,
-        peer: IpAddr,
+        robot: Robot,
         mut stream: S,
         socket: &TcpStream,
         frames: &mut Vec<u8>,
     ) -> Result<(S, bool)> {
         let until = Instant::now() + ASKING;
         socket.set_nonblocking(true)?;
-        let allowed = if self.allowed.contains(peer) {
-            true
+        let allowed = if let Some(decision) = self.approvals.get(robot) {
+            decision.allows()
         } else {
             let client = Arc::new(Mutex::new(Some((stream, Vec::new()))));
             let live = {
@@ -145,7 +149,7 @@ impl Desk {
             self.asks
                 .upgrade()
                 .context("Server stopped")?
-                .join(peer, waiter);
+                .join(robot, waiter);
             let allowed = loop {
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() || !live() {
@@ -215,7 +219,7 @@ impl Waiter {
 }
 
 struct Prompt {
-    peer: IpAddr,
+    robot: Robot,
     /// The first request identifies this question even if a retry outlives it.
     id: ThreadId,
     waiting: Vec<Waiter>,
@@ -234,28 +238,31 @@ impl Prompts {
         prompts
     }
 
-    fn join(&self, peer: IpAddr, waiter: Waiter) {
+    fn join(&self, robot: Robot, waiter: Waiter) {
         // Only overlapping retries share an answer. Once the last caller has left,
         // even the same address must get a new question.
         let mut prompts = self.pending();
-        if let Some(prompt) = prompts.iter_mut().find(|prompt| prompt.peer == peer) {
+        if let Some(prompt) = prompts.iter_mut().find(|prompt| prompt.robot == robot) {
             prompt.waiting.push(waiter);
         } else {
             prompts.push_back(Prompt {
-                peer,
+                robot,
                 id: thread::current().id(),
                 waiting: vec![waiter],
             });
         }
     }
 
-    fn next(&self) -> Option<(ThreadId, IpAddr)> {
-        self.pending().front().map(|p| (p.id, p.peer))
+    fn next(&self) -> Option<(ThreadId, Robot)> {
+        self.pending().front().map(|p| (p.id, p.robot))
     }
 
-    fn finish(&self, id: ThreadId) -> Vec<Waiter> {
+    fn finish(&self, id: ThreadId, robot: Robot) -> Vec<Waiter> {
         let mut prompts = self.0.lock().unwrap();
-        if prompts.front().is_none_or(|p| p.id != id) {
+        if prompts
+            .front()
+            .is_none_or(|p| (p.id, p.robot) != (id, robot))
+        {
             return Vec::new();
         }
         let mut waiting = prompts.pop_front().unwrap().waiting;
@@ -282,42 +289,6 @@ fn connected(stream: &mut impl Read, frames: &mut Vec<u8>) -> bool {
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             _ => return false,
         }
-    }
-}
-
-/// Addresses of the robots and programs the person let in without the key. They are kept
-/// between starts, so a robot's settings keep working. Deleting the file forgets them.
-struct Allowed {
-    file: PathBuf,
-    addresses: Mutex<HashSet<IpAddr>>,
-}
-
-impl Allowed {
-    fn load(cache: &Path) -> Result<Self> {
-        let file = cache.join("serve").join("allowed");
-        let addresses = match fs::read_to_string(&file) {
-            Ok(text) => text.lines().filter_map(|line| line.parse().ok()).collect(),
-            Err(error) if error.kind() == ErrorKind::NotFound => HashSet::new(),
-            Err(error) => return Err(error).context(format!("Cannot read {}", file.display())),
-        };
-        let addresses = Mutex::new(addresses);
-        Ok(Self { file, addresses })
-    }
-
-    fn contains(&self, peer: IpAddr) -> bool {
-        self.addresses.lock().unwrap().contains(&peer)
-    }
-
-    fn add(&self, peer: IpAddr) -> Result<()> {
-        let mut addresses = self.addresses.lock().unwrap();
-        addresses.insert(peer);
-        let mut lines: Vec<_> = addresses
-            .iter()
-            .map(|address| format!("{address}\n"))
-            .collect();
-        lines.sort();
-        fs::write(&self.file, lines.concat())
-            .with_context(|| format!("Cannot remember {peer} in {}", self.file.display()))
     }
 }
 
@@ -469,13 +440,15 @@ impl Links {
             if let Some((address, port)) = self.bare {
                 body.extend([
                     String::new(),
-                    "For an address-only robot on the LAN, WS is unencrypted.".into(),
+                    "For an address-only LAN robot, prefer WSS for Realtime.".into(),
+                    "With plaintext WS, others on the network may hear the conversation.".into(),
                     String::new(),
                     format!("   Address   {bold}{accent}{address}"),
                     format!("   Port      {bold}{accent}{port}"),
                     "   API key   leave blank or enter DUMMY".into(),
                     String::new(),
-                    "When asked, press y to remember its address for Realtime only.".into(),
+                    "Check the address and transport in the terminal before approving.".into(),
+                    approval::CHOICES.into(),
                     format!("{dim}Guide with pictures: {GUIDE}"),
                 ]);
             }
@@ -609,9 +582,8 @@ pub struct Door {
     arrivals: Receiver<Guest>,
     returning: Cell<bool>,
     asks: Arc<Prompts>,
-    allowed: Arc<Allowed>,
-    /// Addresses the person turned away since this start.
-    refused: RefCell<HashSet<IpAddr>>,
+    approvals: Arc<Approvals>,
+    input: RefCell<approval::Input>,
 }
 
 impl Door {
@@ -642,6 +614,9 @@ impl Door {
         let columns = crossterm::terminal::size().map_or(80, |(columns, _)| columns as usize);
         for line in links.guide(&ink, columns, &code) {
             eprintln!("{line}");
+        }
+        for line in door.approvals.startup(links.bare.is_some()) {
+            eprintln!("  {line}");
         }
         Ok(door)
     }
@@ -727,7 +702,7 @@ impl Door {
         api: Option<Api>,
         accept: fn(TcpStream, &Arc<Desk>) -> Result<Option<Guest>>,
     ) -> Result<Self> {
-        let allowed = Arc::new(Allowed::load(cache)?);
+        let approvals = Arc::new(Approvals::load(cache));
         let asks = Arc::new(Prompts::default());
         let desk = Arc::new(Desk {
             key,
@@ -736,7 +711,7 @@ impl Door {
             line: Mutex::default(),
             identity,
             api,
-            allowed: allowed.clone(),
+            approvals: approvals.clone(),
             asks: Arc::downgrade(&asks),
         });
         let (admitted, arrivals) = mpsc::channel();
@@ -762,8 +737,8 @@ impl Door {
             arrivals,
             returning: Cell::new(false),
             asks,
-            allowed,
-            refused: RefCell::default(),
+            approvals,
+            input: RefCell::default(),
         })
     }
 
@@ -808,16 +783,16 @@ impl Door {
 
     fn prompt(
         &self,
-        ask: (ThreadId, IpAddr),
+        ask: (ThreadId, Robot),
         stopped: &AtomicBool,
         idle: &mut impl FnMut() -> Result<()>,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<Decision>> {
         use std::os::fd::AsFd;
         let _terminal = match crate::Terminal::enter() {
             Ok(terminal) => terminal,
             Err(error) => {
                 eprintln!("Cannot ask in this terminal: {error}.");
-                return Ok(Some(false));
+                return Ok(Some(Decision::Deny));
             }
         };
         // Read directly from the terminal. A cursor report can hide a late key
@@ -835,22 +810,15 @@ impl Door {
                     stopped.store(true, Ordering::SeqCst);
                     return Ok(None);
                 }
-                // Ignore terminal status reports.
-                if shown && !keys.starts_with(b"\x1b[") {
-                    return Ok(Some(matches!(keys[0], b'y' | b'Y')));
+                if let Some(decision) = self.input.borrow_mut().read(keys)
+                    && shown
+                {
+                    return Ok(Some(decision));
                 }
             } else if shown {
                 idle()?;
             } else {
-                let ink = Ink::detect();
-                let peer = ask.1;
-                let asks = format!("A device at {peer} asks to use Realtime without the key.");
-                eprint!(
-                    "{}\r\n     {}Let it in? [y/N]{} ",
-                    ink.event('?', &asks),
-                    ink.bold,
-                    ink.reset
-                );
+                eprint!("{}", ask.1.question(&Ink::detect()));
                 shown = true;
             }
         }
@@ -859,51 +827,52 @@ impl Door {
 
     fn settle(
         &self,
-        (id, peer): (ThreadId, IpAddr),
+        (id, robot): (ThreadId, Robot),
         stopped: &AtomicBool,
-        decide: impl FnOnce() -> Result<Option<bool>>,
+        decide: impl FnOnce() -> Result<Option<Decision>>,
     ) -> Result<()> {
-        let known = self
-            .allowed
-            .contains(peer)
-            .then_some(true)
-            .or_else(|| self.refused.borrow().contains(&peer).then_some(false));
+        let known = self.approvals.get(robot);
         let answer = match known {
             Some(known) => Some(known),
             None => decide()?,
         };
         // The last caller may have left or timed out while the key was being read.
-        let waiting = self.asks.finish(id);
+        let waiting = self.asks.finish(id, robot);
         let answer = answer.filter(|_| !waiting.is_empty() && !stopped.load(Ordering::SeqCst));
-        if known.is_none() {
-            let (mark, said) = match answer {
-                Some(true) => {
-                    self.allowed.add(peer)?;
-                    ('✓', "can use Realtime without the key from now on")
-                }
-                Some(false) => {
-                    self.refused.borrow_mut().insert(peer);
-                    ('✗', "was turned away until Boubou starts again")
-                }
-                None => (
-                    '○',
-                    "stopped asking. It is asked about again when it returns",
+        let decision = if known.is_some() {
+            answer
+        } else {
+            let live = || waiting.iter().any(Waiter::live) && !stopped.load(Ordering::SeqCst);
+            let recorded = answer.map(|choice| self.approvals.record(robot, choice, live));
+            let (mark, said) = match recorded {
+                Some(Ok(Decision::Deny)) => ('✗', "was denied until exit"),
+                Some(Ok(Decision::UntilExit)) => ('✓', "is allowed until exit"),
+                Some(Ok(Decision::Remember)) => ('✓', "is remembered until revoked"),
+                Some(Err(_)) if live() => (
+                    '✗',
+                    "was denied. Could not save approval. Check serve/grants.json",
                 ),
+                _ => ('○', "stopped asking. No decision was kept"),
             };
-            eprintln!("{}", Ink::detect().event(mark, &format!("{peer} {said}.")));
-        }
+            eprintln!("{}", Ink::detect().event(mark, &format!("{robot} {said}.")));
+            recorded.and_then(Result::ok)
+        };
         for waiter in waiting {
-            let _ = waiter.answer.send(answer == Some(true));
+            let _ = waiter.answer.send(decision.is_some_and(Decision::allows));
         }
         Ok(())
     }
 }
 
+fn lock_file(folder: &Path) -> Result<File> {
+    fs::create_dir_all(folder)?;
+    Ok(File::create(folder.join("lock"))?)
+}
+
 /// Makes `folder` and holds it until the returned file is dropped, so that two starts at once
 /// do not both write a secret there.
 fn hold(folder: &Path) -> Result<File> {
-    fs::create_dir_all(folder)?;
-    let lock = File::create(folder.join("lock"))?;
+    let lock = lock_file(folder)?;
     fs2::FileExt::lock_exclusive(&lock)?;
     Ok(lock)
 }
@@ -1447,13 +1416,13 @@ fn answer(
                 return Ok(None);
             }
             Ok(Access::Granted) => {}
-            Ok(Access::DeviceApproval) => {
+            Ok(Access::DeviceApproval(robot)) => {
                 // Never ask about a device when this model has no Realtime API.
                 if desk.api.is_none() {
                     return Refusal::NotFound.send(&mut stream, cors, head_only);
                 }
                 let allowed;
-                (stream, allowed) = desk.lets_in(peer, stream, socket, &mut early)?;
+                (stream, allowed) = desk.lets_in(robot, stream, socket, &mut early)?;
                 if !allowed {
                     return Refusal::DeviceDenied.send(&mut stream, cors, head_only);
                 }
@@ -1826,7 +1795,10 @@ mod tests {
     }
 
     const SITE: Option<&str> = Some("https://page.test");
-    const ROBOT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7));
+    const ROBOT: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 7);
+    const WS: Robot = Robot::realtime(ROBOT, false);
+    const WSS: Robot = Robot::realtime(ROBOT, true);
+    const OTHER: Robot = Robot::realtime(Ipv4Addr::new(192, 168, 1, 8), false);
     const LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 20);
 
     /// Exercise the real prompt, saved addresses and relay over loopback sockets. Only the
@@ -1837,7 +1809,7 @@ mod tests {
         let link = format!("http://{}/#{key}", listener.local_addr().unwrap());
         let accept = |stream: TcpStream, desk: &Arc<Desk>| {
             let local = SocketAddr::from((LAN, stream.local_addr()?.port()));
-            accept_from(stream, ROBOT, local, desk)
+            accept_from(stream, ROBOT.into(), local, desk)
         };
         let tls = Some(identity(cache, LAN, None).unwrap());
         let door = Door::listen(listener, cache, key, require_key, tls, api, accept).unwrap();
@@ -1848,6 +1820,32 @@ mod tests {
         let root = fs::read(cache.join(format!("serve/{LAN}/certificate.der"))).unwrap();
         let port = address(link).parse::<SocketAddr>().unwrap().port();
         client(&root, IpAddr::from(LAN).into(), port)
+    }
+
+    fn robot_stream(cache: &Path, link: &str, encrypted: bool) -> Box<dyn Stream> {
+        if encrypted {
+            Box::new(lan_tls(cache, link))
+        } else {
+            let stream = TcpStream::connect(address(link)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            Box::new(stream)
+        }
+    }
+
+    fn robot(cache: &Path, link: &str, encrypted: bool) -> tungstenite::Result<Socket> {
+        let scheme = if encrypted { "wss" } else { "ws" };
+        let url = format!("{scheme}://{}/v1/realtime", address(link));
+        handshake(url, robot_stream(cache, link, encrypted))
+    }
+
+    fn remember_both(approvals: &Approvals) {
+        for robot in [WS, WSS] {
+            approvals
+                .record(robot, Decision::Remember, || true)
+                .unwrap();
+        }
     }
 
     /// Connects as a robot or program would, with the key in the address or as an API key, or
@@ -1937,7 +1935,7 @@ mod tests {
         }
     }
 
-    fn question(door: &Door) -> (ThreadId, IpAddr) {
+    fn question(door: &Door) -> (ThreadId, Robot) {
         let until = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(ask) = door.asks.next() {
@@ -1948,10 +1946,10 @@ mod tests {
         }
     }
 
-    fn another_robot(door: &Door) -> Receiver<bool> {
+    fn queue_robot(door: &Door, robot: Robot) -> Receiver<bool> {
         let (answer, replies) = mpsc::channel();
         door.asks.join(
-            Ipv4Addr::new(192, 168, 1, 8).into(),
+            robot,
             Waiter {
                 until: Instant::now() + Duration::from_secs(5),
                 connected: Box::new(|| true),
@@ -1964,13 +1962,13 @@ mod tests {
     /// Visits without the key while the person answers as `decide` says, when asked.
     fn asking<T: Send>(
         door: &Door,
-        decide: impl FnOnce() -> Result<Option<bool>>,
+        decide: impl FnOnce() -> Result<Option<Decision>>,
         visit: impl FnOnce() -> T + Send,
     ) -> T {
         thread::scope(|scope| {
             let visitor = scope.spawn(visit);
             let ask = question(door);
-            assert_eq!(ask.1, ROBOT);
+            assert_eq!(ask.1.peer(), ROBOT);
             door.settle(ask, &AtomicBool::new(false), decide).unwrap();
             visitor.join().unwrap()
         })
@@ -2558,8 +2556,10 @@ mod tests {
                 client.write_all(head.as_bytes()).unwrap();
                 let ask = question(&door);
                 client.write_all(FRAME).unwrap();
-                door.settle(ask, &AtomicBool::new(false), || Ok(Some(true)))
-                    .unwrap();
+                door.settle(ask, &AtomicBool::new(false), || {
+                    Ok(Some(Decision::UntilExit))
+                })
+                .unwrap();
             } else {
                 client
                     .write_all(&[head.as_bytes(), FRAME].concat())
@@ -2748,9 +2748,10 @@ mod tests {
     fn a_bad_credential_never_falls_back_to_loopback_access() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
-        let (door, links) = loopback(&cache, offers(server.local_addr().unwrap()), false);
         // A previous release could remember the local browser's address.
-        door.allowed.add(Ipv4Addr::LOCALHOST.into()).unwrap();
+        fs::create_dir_all(cache.join("serve")).unwrap();
+        fs::write(cache.join("serve/allowed"), "127.0.0.1\n").unwrap();
+        let (door, links) = loopback(&cache, offers(server.local_addr().unwrap()), false);
         fs::remove_dir_all(cache).unwrap();
         let link = &links.here;
         let host = format!("Host: {}\r\n", address(link));
@@ -2930,7 +2931,7 @@ mod tests {
             for api in [None, offers(server.local_addr().unwrap())] {
                 let modular = api.is_some();
                 let (door, link) = lan(&cache, api, require_key);
-                door.allowed.add(ROBOT).unwrap();
+                remember_both(&door.approvals);
                 let key = key(&link);
                 let tls = || lan_tls(&cache, &link);
                 let _phone = talk(&link, key, tls()).unwrap();
@@ -3011,11 +3012,14 @@ mod tests {
         let server = model_server();
         for saved in [false, true] {
             if saved {
-                Allowed::load(&cache).unwrap().add(ROBOT).unwrap();
+                remember_both(&Approvals::load(&cache));
             }
             for api in [None, offers(server)] {
                 let modular = api.is_some();
                 let (door, link) = lan(&cache, api, true);
+                let notices = door.approvals.startup(false);
+                assert_eq!(notices.len(), if saved { 2 } else { 0 });
+                assert!(notices.iter().all(|line| line.contains("inactive")));
                 assert_eq!(status(plain(&link, key(&link))), 404);
                 for credential in [None, Some("DUMMY"), Some("unused"), Some("wrong")] {
                     assert_eq!(status(realtime(&link, "", credential, None)), 403);
@@ -3042,6 +3046,7 @@ mod tests {
         }
         let (door, link) = lan(&cache, offers(server), false);
         let _robot = realtime(&link, "", Some("DUMMY"), None).unwrap();
+        assert_eq!(status(robot(&cache, &link, true)), 409);
         assert!(door.asks.is_empty());
         fs::remove_dir_all(cache).unwrap();
     }
@@ -3053,8 +3058,9 @@ mod tests {
         let (door, link) = lan(&cache, offers(server.local_addr().unwrap()), false);
         for saved in [false, true] {
             if saved {
-                door.allowed.add(ROBOT).unwrap();
+                remember_both(&door.approvals);
             }
+            assert_eq!(status(talk(&link, "", lan_tls(&cache, &link))), 404);
             for route in [
                 "GET /v1/models",
                 "GET /v1/audio/voices",
@@ -3079,6 +3085,7 @@ mod tests {
                 ("", "Authorization: Bearer unused\r\n"),
                 ("", "Authorization: Bearer dummy\r\n"),
                 ("", "Authorization: Bearer wrong\r\n"),
+                ("", "Origin: null\r\n"),
                 ("", "X-Forwarded-Proto: https\r\n"),
                 (
                     "",
@@ -3121,7 +3128,7 @@ mod tests {
         fs::remove_dir_all(cache).unwrap();
         let guide = links.guide(&Ink::default(), 80, &[]).join("\n");
         assert!(links.bare.is_none());
-        assert!(!guide.contains("DUMMY") && !guide.contains("press y"));
+        assert!(!guide.contains("DUMMY") && !guide.contains(approval::CHOICES));
         let link = links.here;
         let key = key(&link);
         assert!(guide.contains(&format!("ws://{}/v1/realtime", address(&link))));
@@ -3197,7 +3204,9 @@ mod tests {
         assert!(order.map(at).is_sorted(), "{plain}");
         assert!(plain.contains("\n     Address   192.168.1.20\n     Port      2682\n"));
         assert!(plain.contains("API key   leave blank or enter DUMMY"));
-        assert!(plain.contains("remember its address for Realtime only"));
+        assert!(plain.contains("prefer WSS"));
+        assert!(plain.contains("others on the network may hear"));
+        assert!(plain.contains(approval::CHOICES));
         assert!(plain.contains("LAN WSS   wss://name:2682/v1/realtime\n"));
         assert!(plain.contains("wss://name:2682/v1/realtime?key=key\n"));
         // An app on this computer gets every value its voice settings ask for, and no question.
@@ -3249,7 +3258,14 @@ mod tests {
             assert!(guide.contains(&format!("API key   {key}")));
             assert!(guide.contains("Bearer"));
             if require_key {
-                for hint in ["leave blank", "unused", "DUMMY", "press y", GUIDE, APPS] {
+                for hint in [
+                    "leave blank",
+                    "unused",
+                    "DUMMY",
+                    approval::CHOICES,
+                    GUIDE,
+                    APPS,
+                ] {
                     assert!(!guide.contains(hint), "{hint}");
                 }
             }
@@ -3301,6 +3317,267 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_starts_merge_only_remembered_approvals_in_a_private_file() {
+        let cache = cache();
+        let first = Approvals::load(&cache);
+        let second = Approvals::load(&cache);
+        let other = Robot::realtime([10, 0, 0, 9].into(), true);
+        first.record(other, Decision::UntilExit, || true).unwrap();
+        second.record(other, Decision::Deny, || true).unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| first.record(WS, Decision::Remember, || true).unwrap());
+            scope.spawn(|| second.record(WSS, Decision::Remember, || true).unwrap());
+        });
+        let file = cache.join("serve/grants.json");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let bytes = fs::read(&file).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"version": 1, "grants": [
+                {"scope": "realtime", "peer": ROBOT, "transport": "ws"},
+                {"scope": "realtime", "peer": ROBOT, "transport": "wss"}
+            ]})
+        );
+        let later = Approvals::load(&cache);
+        assert_eq!(later.get(other), None);
+        for robot in [WS, WSS] {
+            assert_eq!(later.get(robot), Some(Decision::Remember));
+        }
+        // The last caller can leave while another start holds the cache lock.
+        assert!(later.record(other, Decision::Remember, || false).is_err());
+        assert_eq!(later.get(other), None);
+        assert_eq!(fs::read(file).unwrap(), bytes);
+        assert!(!cache.join("serve/grants.partial").exists());
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_robot_that_leaves_while_its_retry_is_checked_gets_no_temporary_decision() {
+        let (door, _) = local();
+        for choice in [Decision::UntilExit, Decision::Deny] {
+            let (answer, replies) = mpsc::channel();
+            let join = |connected| {
+                door.asks.join(
+                    WS,
+                    Waiter {
+                        until: Instant::now() + ASKING,
+                        connected,
+                        answer: answer.clone(),
+                    },
+                );
+            };
+            let connected = Arc::new(AtomicBool::new(true));
+            let first = connected.clone();
+            join(Box::new(move || first.load(Ordering::SeqCst)));
+            let ask = question(&door);
+            // Both connections close after the first passed its individual check.
+            join(Box::new(move || {
+                connected.store(false, Ordering::SeqCst);
+                false
+            }));
+            door.settle(ask, &AtomicBool::new(false), || Ok(Some(choice)))
+                .unwrap();
+            assert_eq!(door.approvals.get(WS), None);
+            assert!(!replies.try_recv().unwrap());
+        }
+    }
+
+    #[test]
+    fn an_expired_approval_frees_the_terminal_while_the_cache_is_locked() {
+        let cache = cache();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (door, link) = lan(&cache, offers(server.local_addr().unwrap()), false);
+        let mut client = robot_stream(&cache, &link, true);
+        write!(client, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n").unwrap();
+        let ask = question(&door);
+        let lock = hold(&cache.join("serve")).unwrap();
+        let (done, finished) = mpsc::channel();
+        thread::scope(|scope| {
+            let other = scope.spawn(move || {
+                let result = finished.recv_timeout(ASKING + Duration::from_secs(2));
+                drop(lock);
+                result
+            });
+            door.settle(ask, &AtomicBool::new(false), || {
+                Ok(Some(Decision::Remember))
+            })
+            .unwrap();
+            let _ = done.send(());
+            other
+                .join()
+                .unwrap()
+                .expect("Still waiting on the cache lock");
+        });
+        api_refusal(&exchange(client, ""), 403, "device_denied");
+        assert_eq!(door.approvals.get(WSS), None);
+        assert!(!cache.join("serve/grants.json").exists());
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn damaged_unknown_or_exposed_approval_files_are_ignored_and_preserved() {
+        let cache = cache();
+        fs::create_dir_all(cache.join("serve")).unwrap();
+        let file = cache.join("serve/grants.json");
+        let grant = r#"{"peer":"192.168.1.7","transport":"ws","scope":"realtime"}"#;
+        let saved = format!(r#"{{"version":1,"grants":[{grant}]}}"#);
+        for body in [
+            "broken".into(),
+            format!("[1,[{grant}]]"),
+            saved.replace(grant, r#"["realtime","192.168.1.7","ws"]"#),
+            saved.replace("version\":1", "version\":2"),
+            saved.replace("\"version\"", "\"version\":2,\"version\""),
+            saved.replace("realtime", "speech"),
+            saved.replace("\"ws\"", "\"other\""),
+            saved.replace("\"ws\"", r#"{"ws":null}"#),
+            saved.replace("192.168.1.7", "127.0.0.1"),
+            saved.replace(grant, &format!("{grant},{{}}")),
+            saved.replace("\"scope\"", "\"unknown\":true,\"scope\""),
+            saved.clone(),
+        ] {
+            private(&file).unwrap().write_all(body.as_bytes()).unwrap();
+            if body == saved {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let approvals = Approvals::load(&cache);
+            assert_eq!(approvals.get(WS), None, "{body}");
+            assert!(
+                approvals
+                    .startup(true)
+                    .join("\n")
+                    .contains("approvals ignored")
+            );
+            assert!(approvals.record(WSS, Decision::Remember, || true).is_err());
+            assert_eq!(approvals.get(WSS), None);
+            assert_eq!(fs::read_to_string(&file).unwrap(), body);
+        }
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn robot_prompts_and_decisions_stay_on_the_requested_transport() {
+        let server = model_server();
+        let stopped = AtomicBool::new(false);
+        for encrypted in [false, true] {
+            let cache = cache();
+            let (door, link) = lan(&cache, offers(server), false);
+            let visit = |tls| robot(&cache, &link, tls);
+            thread::scope(|scope| {
+                let first = scope.spawn(|| visit(encrypted));
+                let one = question(&door);
+                assert_eq!(one.1, Robot::realtime(ROBOT, encrypted));
+                let second = scope.spawn(|| visit(!encrypted));
+                let until = Instant::now() + ASKING;
+                while door.asks.pending().len() != 2 {
+                    assert!(Instant::now() < until, "WS and WSS shared a prompt");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                door.settle(one, &stopped, || Ok(Some(Decision::Deny)))
+                    .unwrap();
+                assert_eq!(status(first.join().unwrap()), 403);
+                let two = question(&door);
+                assert_eq!(two.1, Robot::realtime(ROBOT, !encrypted));
+                door.settle(two, &stopped, || Ok(Some(Decision::UntilExit)))
+                    .unwrap();
+                let mut socket = second.join().unwrap().unwrap();
+                assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
+                assert_eq!(status(visit(encrypted)), 403);
+                assert_eq!(status(visit(!encrypted)), 409);
+                assert!(door.asks.is_empty());
+            });
+            assert!(!cache.join("serve/grants.json").exists());
+            let (later, link) = lan(&cache, offers(server), false);
+            for tls in [false, true] {
+                let denied = asking(
+                    &later,
+                    || Ok(Some(Decision::Deny)),
+                    || robot(&cache, &link, tls),
+                );
+                assert_eq!(status(denied), 403);
+            }
+            fs::remove_dir_all(cache).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_remembered_robot_approvals_survive_restart_and_old_addresses_grant_nothing() {
+        let server = model_server();
+        for encrypted in [false, true] {
+            let cache = cache();
+            fs::create_dir_all(cache.join("serve")).unwrap();
+            fs::write(cache.join("serve/allowed"), format!("{ROBOT}\n")).unwrap();
+            let (door, link) = lan(&cache, offers(server), false);
+            assert!(
+                door.approvals
+                    .startup(true)
+                    .join("\n")
+                    .contains("address-only approvals are ignored")
+            );
+            let visit = |tls| robot(&cache, &link, tls);
+            let temporary = asking(
+                &door,
+                || Ok(Some(Decision::UntilExit)),
+                || visit(!encrypted),
+            )
+            .unwrap();
+            // A second approval is independent of the model being in use.
+            let remembered = asking(&door, || Ok(Some(Decision::Remember)), || visit(encrypted));
+            assert_eq!(status(remembered), 409);
+            drop(temporary);
+
+            let (later, link) = lan(&cache, offers(server), false);
+            let saved = Robot::realtime(ROBOT, encrypted);
+            assert_eq!(later.approvals.get(saved), Some(Decision::Remember));
+            assert_eq!(
+                later.approvals.get(Robot::realtime(ROBOT, !encrypted)),
+                None
+            );
+            let startup = later.approvals.startup(true).join("\n");
+            let transport = if encrypted { "WSS" } else { "WS" };
+            assert!(startup.contains(&format!("{ROBOT} over {transport} (Realtime only)")));
+            let mut socket = robot(&cache, &link, encrypted).unwrap();
+            assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
+            let denied = asking(
+                &later,
+                || Ok(Some(Decision::Deny)),
+                || robot(&cache, &link, !encrypted),
+            );
+            assert_eq!(status(denied), 403);
+            assert!(later.asks.is_empty());
+            fs::remove_dir_all(cache).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_save_denies_the_visit_without_granting_or_stopping_the_server() {
+        let cache = cache();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (door, link) = lan(&cache, offers(server.local_addr().unwrap()), false);
+        fs::create_dir(cache.join("serve/grants.partial")).unwrap();
+        let visit = || {
+            request(
+                &link,
+                &format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n"),
+            )
+        };
+        let failed = asking(&door, || Ok(Some(Decision::Remember)), visit);
+        api_refusal(&failed, 403, "device_denied");
+        assert!(!failed.contains("grants") && !failed.contains(&ROBOT.to_string()));
+        assert!(!cache.join("serve/grants.json").exists());
+        assert_eq!(door.approvals.get(WS), None);
+        let retry = asking(&door, || Ok(Some(Decision::Deny)), visit);
+        api_refusal(&retry, 403, "device_denied");
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
     fn denied_and_expired_robot_upgrades_never_reach_the_runner() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
@@ -3308,20 +3585,16 @@ mod tests {
             let (door, link) = lan(&cache, offers(server.local_addr().unwrap()), false);
             let visit = || {
                 let head = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n");
-                if encrypted {
-                    exchange(lan_tls(&cache, &link), &head)
-                } else {
-                    request(&link, &head)
-                }
+                exchange(robot_stream(&cache, &link, encrypted), &head)
             };
             // The request expires even if the person is still answering someone else.
-            let replies = another_robot(&door);
+            let replies = queue_robot(&door, OTHER);
             let first = question(&door);
             let started = Instant::now();
             api_refusal(&visit(), 403, "device_denied");
             assert!(started.elapsed() >= ASKING);
             assert_eq!(door.asks.next(), Some(first));
-            door.settle(first, &AtomicBool::new(false), || Ok(Some(false)))
+            door.settle(first, &AtomicBool::new(false), || Ok(Some(Decision::Deny)))
                 .unwrap();
             assert!(!replies.recv().unwrap());
             assert!(door.asks.is_empty());
@@ -3331,19 +3604,21 @@ mod tests {
                 &door,
                 || {
                     thread::sleep(ASKING);
-                    Ok(Some(true))
+                    Ok(Some(Decision::Remember))
                 },
                 visit,
             );
             api_refusal(&expired, 403, "device_denied");
-            assert!(!door.allowed.contains(ROBOT));
+            let robot = Robot::realtime(ROBOT, encrypted);
+            assert_eq!(door.approvals.get(robot), None);
 
-            let denied = asking(&door, || Ok(Some(false)), visit);
+            let denied = asking(&door, || Ok(Some(Decision::Deny)), visit);
             api_refusal(&denied, 403, "device_denied");
-            let again = asking(&door, || panic!("Asked again after a denial"), visit);
-            api_refusal(&again, 403, "device_denied");
+            assert_eq!(door.approvals.get(robot), Some(Decision::Deny));
+            api_refusal(&visit(), 403, "device_denied");
+            assert!(door.asks.is_empty());
         }
-        assert!(!cache.join("serve/allowed").exists());
+        assert!(!cache.join("serve/grants.json").exists());
         server.set_nonblocking(true).unwrap();
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         fs::remove_dir_all(cache).unwrap();
@@ -3363,7 +3638,12 @@ mod tests {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
         for encrypted in [false, true] {
-            for (answer, retry) in [(true, false), (true, true), (false, true)] {
+            for (answer, retry) in [
+                (Decision::Remember, false),
+                (Decision::Remember, true),
+                (Decision::UntilExit, true),
+                (Decision::Deny, true),
+            ] {
                 let (door, link) = lan(&cache, offers(server.local_addr().unwrap()), false);
                 let head = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n");
                 let mut leave: Box<dyn FnMut() -> io::Result<()>> = if encrypted {
@@ -3387,12 +3667,11 @@ mod tests {
                     Box::new(move || leave_robot(&mut plain))
                 };
                 let old = question(&door);
-                let mut back = retry.then(|| TcpStream::connect(address(&link)).unwrap());
+                let mut back = retry.then(|| robot_stream(&cache, &link, encrypted));
                 let stopped = AtomicBool::new(false);
                 door.settle(old, &stopped, || {
                     leave()?;
                     if let Some(back) = &mut back {
-                        back.set_read_timeout(Some(Duration::from_secs(5)))?;
                         back.write_all(head.as_bytes())?;
                         let until = Instant::now() + Duration::from_secs(5);
                         while door.asks.next().is_none_or(|q| q == old) {
@@ -3403,18 +3682,19 @@ mod tests {
                     Ok(Some(answer))
                 })
                 .unwrap();
-                assert!(!door.allowed.contains(ROBOT));
-                assert!(!door.refused.borrow().contains(&ROBOT));
+                assert_eq!(door.approvals.get(old.1), None);
                 if let Some(back) = back {
                     let fresh = question(&door);
-                    assert_ne!(fresh, old);
-                    door.settle(fresh, &stopped, || Ok(Some(false))).unwrap();
+                    assert_eq!(fresh.1, old.1);
+                    assert_ne!(fresh.0, old.0);
+                    door.settle(fresh, &stopped, || Ok(Some(Decision::Deny)))
+                        .unwrap();
                     api_refusal(&exchange(back, ""), 403, "device_denied");
                 }
                 assert!(door.asks.is_empty());
             }
         }
-        assert!(!cache.join("serve/allowed").exists());
+        assert!(!cache.join("serve/grants.json").exists());
         server.set_nonblocking(true).unwrap();
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         fs::remove_dir_all(cache).unwrap();
@@ -3438,17 +3718,14 @@ mod tests {
                 }
                 assert_eq!(question(&door), initial);
                 leave_robot(&mut original)?;
-                Ok(Some(true))
+                Ok(Some(Decision::Remember))
             },
             || realtime(&link, "", Some("DUMMY"), None),
         )
         .unwrap();
         assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
         drop(socket);
-        assert_eq!(
-            fs::read_to_string(cache.join("serve/allowed")).unwrap(),
-            format!("{ROBOT}\n")
-        );
+        assert_eq!(door.approvals.get(WS), Some(Decision::Remember));
 
         // A later start lets it in without asking. The page still needs the key.
         let (door, later) = lan(&cache, offers(api), false);
@@ -3462,13 +3739,47 @@ mod tests {
     }
 
     #[test]
+    fn robot_questions_warn_before_consent_and_ignore_split_cursor_reports() {
+        let ws = WS.question(&Ink::default());
+        let wss = WSS.question(&Ink::default());
+        for (prompt, transport) in [(&ws, "WS"), (&wss, "WSS")] {
+            assert!(prompt.contains(&format!("{ROBOT} over {transport} (Realtime only)")));
+            assert!(prompt.contains("reassigned"));
+            assert!(
+                prompt
+                    .ends_with("Deny (Enter)   Allow until exit (Y)   Remember until revoked (R) ")
+            );
+        }
+        assert!(ws.contains("Others on the network may hear") && ws.contains("Prefer WSS"));
+        assert!(!wss.contains("unencrypted"));
+        let mut input = approval::Input::default();
+        for report in [
+            b"\x1b[20;10R".as_slice(),
+            b"\x9b20;10R",
+            b"\x1bOR",
+            b"\x8fR",
+        ] {
+            for split in 1..report.len() {
+                assert_eq!(input.read(&report[..split]), None);
+                assert_eq!(input.read(&report[split..]), None);
+                assert_eq!(input.read(b"\r"), Some(Decision::Deny));
+            }
+        }
+        assert_eq!(input.read(b"yR"), Some(Decision::UntilExit));
+        assert_eq!(input.read(b"r"), Some(Decision::Remember));
+    }
+
+    #[test]
     fn an_admission_prompt_ignores_old_keys_and_ends_on_terminal_close() {
         crate::tests::hang_up_with_input(
             "serve::tests::an_admission_prompt_ignores_old_keys_and_ends_on_terminal_close",
             // A terminal cursor report may arrive in the same read as a late key.
-            b"yn\x1b[20;10Ry",
+            b"ryn\x1b[20;10RyR\x9b20;10",
             &[
-                ("waiting for a fresh key", b"ny"),
+                ("waiting for the cursor report", b"R"),
+                ("waiting for a fresh key", b"\ryR"),
+                ("waiting to allow", b"Yr"),
+                ("waiting to remember", b"Ry"),
                 ("waiting for the next key", b""),
             ],
             || {
@@ -3476,20 +3787,36 @@ mod tests {
                 let (door, link) = lan(&cache, offers(model_server()), false);
                 let mut robot = TcpStream::connect(address(&link))?;
                 write!(robot, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n")?;
-                let ask = question(&door);
-                let _other = another_robot(&door);
+                assert_eq!(question(&door).1, WS);
+                let temporary = queue_robot(&door, WSS);
+                let saved = queue_robot(&door, OTHER);
+                let _last = queue_robot(&door, Robot::realtime(OTHER.peer(), true));
+                let mut first = true;
                 let result = door.wait(&AtomicBool::new(false), || {
-                    if door.asks.next() == Some(ask) {
-                        eprintln!("waiting for a fresh key");
-                    } else {
-                        ensure!(
-                            door.refused.borrow().contains(&ROBOT) && door.asks.next().is_some(),
-                            "An old key answered the question"
-                        );
-                        eprintln!("waiting for the next key");
+                    match door
+                        .asks
+                        .next()
+                        .context("An old key answered the question")?
+                        .1
+                    {
+                        WS if std::mem::take(&mut first) => {
+                            eprintln!("waiting for the cursor report")
+                        }
+                        WS if matches!(*door.input.borrow(), approval::Input::Plain) => {
+                            eprintln!("waiting for a fresh key");
+                        }
+                        WS => {}
+                        WSS => eprintln!("waiting to allow"),
+                        OTHER => eprintln!("waiting to remember"),
+                        _ => eprintln!("waiting for the next key"),
                     }
                     Ok(())
                 });
+                assert_eq!(door.approvals.get(WS), Some(Decision::Deny));
+                assert!(temporary.try_recv()? && saved.try_recv()?);
+                let later = Approvals::load(&cache);
+                assert_eq!(later.get(WSS), None);
+                assert_eq!(later.get(OTHER), Some(Decision::Remember));
                 fs::remove_dir_all(cache)?;
                 result.map(drop)
             },
@@ -3533,7 +3860,7 @@ mod tests {
                 .is_none()
         );
         api_refusal(&exchange(robot, ""), 403, "device_denied");
-        assert!(!door.allowed.contains(ROBOT) && door.refused.borrow().is_empty());
+        assert_eq!(door.approvals.get(WS), None);
         fs::remove_dir_all(cache).unwrap();
     }
 

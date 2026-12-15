@@ -28,7 +28,23 @@ For keyed Realtime on loopback, use a Bearer header or the browser offers. With 
 
 - **Local native app.** Connect directly to the printed loopback address. Both ends of the connection must be on loopback, with one `Host` naming a loopback IP or `localhost` and the printed port. Omit the key or set the SDK API key to `unused` for `Authorization: Bearer unused`.
 - **Browser or proxy.** Use the real key even on this computer. Any `Origin` (including `null`), `Sec-Fetch-*` or forwarding header requires it. This includes SDK calls that use Node 24's built-in `fetch`, which sends `Sec-Fetch-Mode`.
-- **Realtime robot.** A device connecting directly over a private IPv4 LAN can omit the key or send `Authorization: Bearer DUMMY`. Approve its address in the terminal. Prefer WSS because WS carries the conversation in the clear. Approval covers only Realtime. Listing models or voices and sending either audio POST require HTTPS and the real key.
+- **Realtime robot.** A device connecting directly over a private IPv4 LAN can omit the key or send `Authorization: Bearer DUMMY`. [Approve the connection in the terminal](#approving-a-robot). Listing models or voices and sending either audio POST require HTTPS and the real key.
+
+### Approving a robot
+
+Prefer WSS. With plaintext WS, others on the network may hear the conversation. Check the robot's IPv4 address and transport in the `serve` terminal before answering. Another device can use the approval if it gets that address.
+
+| Key | Decision for this address and transport |
+|---|---|
+| Enter | Deny until this process exits |
+| Y | Allow until this process exits |
+| R | Remember until revoked, including across restarts |
+
+Each decision covers only Realtime. WS and WSS need separate approval. Overlapping retries share the question, but each request has its own 60-second deadline. If everyone leaves or times out, Boubou discards the question.
+
+Boubou ignores old `serve/allowed` entries because they recorded only an address. Approve the robot again. At startup Boubou shows remembered approvals and marks them inactive when they cannot be used, including with `--require-key`.
+
+Only R writes to the versioned, owner-only `serve/grants.json` in Boubou's cache. Boubou ignores an invalid, unsupported or exposed file and leaves it untouched. If saving fails, the request is denied. To clear all saved approvals, stop all instances of `serve`, move that file out of the cache and restart.
 
 ## Browser Realtime
 
@@ -52,7 +68,7 @@ Boubou checks the route, method and upgrade, then the transport and credentials,
 | 405 `method_not_allowed` | Use the method in `Allow`. |
 | 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. |
 | 403 `tls_required` | Reconnect over HTTPS or WSS before sending a key on the LAN. |
-| 403 `device_denied` | Get approval in the terminal within 60 seconds, including time behind other prompts. Reconnect after a timeout. An explicit denial lasts until Boubou restarts. You can also use WSS with the real key. |
+| 403 `device_denied` | Check the [terminal decision](#approving-a-robot). Time spent behind other prompts counts toward the deadline. Reconnect after a timeout or use WSS with the real key. |
 | 400 `ambiguous_credentials` | Send one key by Bearer header, WebSocket offer or query. Remove duplicates even if they agree. |
 | 400 `key_in_url` | Remove the `key` query parameter entirely, even if its value is empty. Use a Bearer header or the browser offers. |
 | 401 `invalid_api_key` | Use the key printed by `serve`. The two placeholders work only in Bearer headers under the default rules above. |
