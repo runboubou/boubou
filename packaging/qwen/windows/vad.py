@@ -69,6 +69,8 @@ def install(silero, graph):
         path = options["smart_turn_model_path"]
         if path is not None and Path(path).absolute() != graph:
             raise ValueError("Expected the bundled Smart Turn CPU graph")
+        # Smart Turn reopens the graph by path, possibly long after prepare().
+        verify(graph.parent)
         options["smart_turn_model_path"] = str(graph)
         local(**options)
 

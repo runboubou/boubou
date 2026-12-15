@@ -105,6 +105,16 @@ class VadTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     create(**options)
             handler = create()
+            # A later handler must not load a changed graph or reuse an incomplete installation.
+            for name in vad.FILES:
+                path = moved / name
+                path.unlink()
+                with self.subTest(missing=name), self.assertRaises(FileNotFoundError):
+                    create()
+                path.write_bytes(b"x" * len(name))
+                with self.subTest(changed=name), self.assertRaisesRegex(ValueError, "SHA-256"):
+                    create()
+                path.write_bytes(name.encode())
             self.assertEqual(handler.iterator.threshold, 0.7)
             self.assertIs(torch.hub.load, hub)
             hub.assert_not_called()
