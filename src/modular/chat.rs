@@ -25,11 +25,11 @@ use tungstenite::{Message, WebSocket};
 const APPEND_SAMPLES: usize = 1_600;
 const OUTPUT_LINES: usize = 40;
 
-/// The runner logs conversation text, so its output is kept only in memory for failures.
+/// Capture diagnostics only until the runner starts accepting conversations.
 pub(crate) struct Server {
     pub(super) address: SocketAddr,
     child: Child,
-    output: Arc<Mutex<VecDeque<String>>>,
+    output: Arc<Mutex<Option<VecDeque<String>>>>,
     readers: Vec<thread::JoinHandle<()>>,
 }
 
@@ -88,7 +88,7 @@ exec "$@" </dev/null
             .stderr(Stdio::piped())
             .spawn()
             .context("Cannot start the modular voice runner")?;
-        let output = Arc::new(Mutex::new(VecDeque::new()));
+        let output = Arc::new(Mutex::new(Some(VecDeque::new())));
         let pipes: [Option<Box<dyn Read + Send>>; 2] = [
             child.stdout.take().map(|pipe| Box::new(pipe) as _),
             child.stderr.take().map(|pipe| Box::new(pipe) as _),
@@ -100,7 +100,10 @@ exec "$@" </dev/null
                 let output = output.clone();
                 thread::spawn(move || {
                     for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                        let mut lines = output.lock().expect("runner output lock");
+                        let mut log = output.lock().expect("runner output lock");
+                        let Some(lines) = log.as_mut() else {
+                            continue;
+                        };
                         if lines.len() == OUTPUT_LINES {
                             lines.pop_front();
                         }
@@ -130,6 +133,8 @@ exec "$@" </dev/null
             server.check()?;
             // The port opens once the models are loaded.
             if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+                // Keep draining both pipes, but never collect speech or print it on a later failure.
+                server.output.lock().expect("runner output lock").take();
                 progress.status("Models loaded");
                 return Ok((server, stream));
             }
@@ -179,10 +184,10 @@ exec "$@" </dev/null
     }
 
     fn output(&self) -> String {
-        let lines = self.output.lock().expect("runner output lock");
-        if lines.is_empty() {
+        let log = self.output.lock().expect("runner output lock");
+        let Some(lines) = log.as_ref().filter(|lines| !lines.is_empty()) else {
             return String::new();
-        }
+        };
         let lines: Vec<_> = lines.iter().map(String::as_str).collect();
         format!("\nLast runner output:\n{}", lines.join("\n"))
     }
@@ -1038,6 +1043,36 @@ time.sleep(20)
             assert!(format!("{error:#}").contains(message), "{error:#}");
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_runner_that_stops_after_startup_keeps_the_conversation_private() {
+        let mut command = Server::command("python3");
+        command.args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+import socket, sys
+_, host, _, port = sys.argv[1:]
+with socket.create_server((host, int(port))) as listener:
+    with listener.accept()[0] as probe:
+        probe.settimeout(5)
+        probe.recv(1)
+print("spoken reply")
+print("heard speech", file=sys.stderr)
+sys.exit(1)
+"#,
+        ]);
+        let (mut server, probe) =
+            Server::launch(command, Duration::from_secs(10), &AtomicBool::new(false)).unwrap();
+        drop(probe);
+        // Child::wait closes stdin. Keep the runner's lifetime pipe open until it exits.
+        let _lifetime = server.child.stdin.take().unwrap();
+        assert_eq!(server.child.wait().unwrap().code(), Some(1));
+        let error = server.check().unwrap_err().to_string();
+        assert!(error.contains("exit status: 1"));
+        assert!(!error.contains("spoken reply") && !error.contains("heard speech"));
     }
 
     #[test]

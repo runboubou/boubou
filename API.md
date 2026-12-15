@@ -88,6 +88,14 @@ Return each result once with `conversation.item.create`. Set the item's `type` t
 
 Wait for a receipt for every result. If you need a reply, send one `{"type":"response.create","response":{"tools":[]}}` for the batch. This clears tools for that reply only. Skip the follow-up if the action only started or was cancelled.
 
+## Interrupting a Realtime reply
+
+Stop playback and discard late audio for the interrupted response ID. Send `response.cancel` once for an active reply and wait for its `response.done` before requesting another.
+
+On modular profiles, you can send the next `response.create` as soon as the cancelled reply ends. Generation waits for the previous model and speech workers to finish, even for text-only requests outside the conversation. You can cancel a waiting reply the same way.
+
+If cleanup takes more than 10 seconds, the runner stops and the connection closes. Discard pending requests and open a fresh session after restarting `boubou serve`.
+
 ## Request errors
 
 Boubou checks the route, method and upgrade, then the transport and credentials, before consulting approvals or reserving the model. When the gateway refuses a request, read `error.code` in the JSON response. A `HEAD` response has no body. Errors from the model server can have a different format.

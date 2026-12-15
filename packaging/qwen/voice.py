@@ -280,6 +280,371 @@ def disable_tool_prefetch():
     ResponseHandler.maybe_start_tool_followup_prefetch = lambda self, conn_id: False
 
 
+def finish_pocket_streams(voice, stop, on_failure):
+    """Keep Pocket's workers attached to the sentence even if its handler stops reading."""
+    from queue import Queue
+    from threading import current_thread
+
+    model = voice.model
+    process, stream, start = voice.process, model.generate_audio_stream, model._generate
+    started, workers = Queue(), []
+    frames = None
+
+    def track(worker):
+        def run(*args, **kwargs):
+            started.put(current_thread())
+            return worker(*args, **kwargs)
+        return run
+
+    def generate(*args, **kwargs):
+        # Pocket 4.0.1 starts a decoder just before _generate, which starts the
+        # producer. A decoder error can end the stream while the producer runs.
+        workers.append(started.get())
+        if stop.is_set():
+            kwargs["latents_queue"].put(None)
+            return
+        try:
+            start(*args, **kwargs)
+        except Exception:
+            kwargs["latents_queue"].put(None)
+            raise
+        workers.append(started.get())
+
+    def audio(*args, **kwargs):
+        nonlocal frames
+        frames = stream(*args, stop=stop, **kwargs)
+        return frames
+
+    def speak(item):
+        nonlocal frames
+        try:
+            yield from process(item)
+        except Exception:
+            # The producer may still need to unwind after a decoder failure.
+            on_failure(item.response_key)
+            raise
+        finally:
+            if frames is not None:
+                # Abandoning the iterator skips Pocket's decoder join. Stop new
+                # frames and drain any already produced, without sending them.
+                stop.set()
+                try:
+                    for _ in frames:
+                        pass
+                finally:
+                    frames = None
+                    for worker in workers:
+                        worker.join()
+                    workers.clear()
+
+    model._decode_audio_worker = track(model._decode_audio_worker)
+    model._autoregressive_generation = track(model._autoregressive_generation)
+    model._generate, model.generate_audio_stream = generate, audio
+    voice.process = speak
+
+
+def order_replies(unit):
+    """Admit one reply at a time. Its model and voice can still stream together."""
+    import threading
+    from types import SimpleNamespace
+
+    from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
+    from speech_to_speech.pipeline.events import ResponseFailedEvent
+    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest
+    from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
+
+    # Both runners have one model, output processor and synthesizer per unit.
+    prompts, scope = unit.text_prompt_queue, unit.cancel_scope
+    index = next(i for i, handler in enumerate(unit.handlers) if getattr(handler, "queue_in", None) is prompts)
+    model, processor, voice = unit.handlers[index:index + 3]
+    if model.queue_out is not processor.queue_in or processor.queue_out is not voice.queue_in:
+        raise RuntimeError("The runner's speech pipeline changed.")
+    changed, stop_speech = threading.Condition(), threading.Event()
+    enqueue, cancel = prompts.put, scope.cancel
+    process, generate = model.process, model._generate
+    stopped = model.stop_event
+    stop = stopped.set
+    active = discarded = timer = None
+    model_thread = None
+    working = 0
+
+    def put(item, *args, **kwargs):
+        # The model can already have dequeued a request when the router flushes
+        # the queue. Neither pin tags the request until generation starts.
+        if isinstance(item, GenerateResponseRequest):
+            item._queued_generation = scope.generation
+        enqueue(item, *args, **kwargs)
+
+    def stale(generation):
+        return stopped.is_set() or scope.is_stale(generation)
+
+    def retire(key):
+        with changed:
+            if active == key:
+                # A stuck native call cannot be stopped by joining Python's
+                # non-daemon handler threads. Retire this runner process.
+                stop()
+                os._exit(1)
+
+    def start_cleanup(key):
+        nonlocal discarded, timer
+        with changed:
+            discarded = key
+            stop_speech.set()
+            if key is not None and key == active and timer is None:
+                timer = threading.Timer(10, retire, (key,))
+                timer.daemon = True
+                timer.start()
+
+    def interrupt():
+        with changed:
+            cancel()
+            start_cleanup(active)
+            changed.notify_all()
+
+    def acquire(key, generation):
+        nonlocal active, model_thread
+        with changed:
+            while active is not None and not stale(generation):
+                changed.wait(0.05)
+            if stale(generation):
+                return False
+            active = key
+            model_thread = threading.current_thread()
+            return True
+
+    def release(key):
+        nonlocal active, discarded, timer
+        with changed:
+            if key == active:
+                if timer is not None:
+                    timer.cancel()
+                active = discarded = timer = None
+                changed.notify_all()
+
+    def shutdown():
+        stop()
+        with changed:
+            if working or model_thread is not None:
+                start_cleanup(active)
+            else:
+                release(active)
+            changed.notify_all()
+
+    def track(handler):
+        # On shutdown the next stage can exit before the end marker arrives.
+        # Keep the deadline until the last running handler actually returns.
+        def run(item):
+            nonlocal working
+            with changed:
+                if stopped.is_set():
+                    return
+                working += 1
+            try:
+                yield from handler(item)
+            finally:
+                with changed:
+                    working -= 1
+                    if stopped.is_set() and not working and model_thread is None:
+                        release(active)
+        return run
+
+    def stop_blocked_writes(queue):
+        from contextlib import nullcontext
+        from queue import Full
+        from speech_to_speech.LLM import language_model
+
+        # A streaming MLX generator holds the lock that the voice needs to
+        # drain its queue. Use the runner's own synchronization before waiting.
+        suspend = getattr(language_model, "suspend_mlx_lock", nullcontext)
+        send = queue.put
+
+        def write(item, block=True, timeout=None):
+            if not block or timeout is not None:
+                return send(item, block, timeout)
+            with suspend(getattr(model, "_mlx_generation_stream", None)):
+                while not stopped.is_set():
+                    try:
+                        return send(item, timeout=0.05)
+                    except Full:
+                        pass
+        queue.put = write
+
+    def compact_when_idle(snapshot):
+        # Rolling back a cancelled reply can trigger a deferred history
+        # summary on another thread. It uses the same model as a reply.
+        nonlocal model_thread
+        key, generation, session = object(), scope.generation, unit.session
+        if session is None or session.released_at is not None or not acquire(key, generation):
+            raise RuntimeError("History compaction was interrupted.")
+        try:
+            return compact(snapshot)
+        finally:
+            model_thread = None
+            release(key)
+
+    def cancelled():
+        return (stopped.is_set() or (active is not None and active == discarded)
+                or model.cancel_scope.is_stale(model.cancel_scope.generation))
+
+    def generate_if_current(*args, **kwargs):
+        # Prompt preparation can outlast the response it belongs to.
+        if not cancelled():
+            return (yield from generate(*args, **kwargs))
+
+    def current_request(send):
+        def guarded(*args, **kwargs):
+            if threading.current_thread() is model_thread and cancelled():
+                raise RuntimeError("The response was cancelled.")
+            return send(*args, **kwargs)
+        return guarded
+
+    def reply(request):
+        nonlocal model_thread
+        generation, key = request._queued_generation, request.response_key
+
+        def superseded(gen):
+            return (stale(gen) or key == discarded
+                    or not model._turn_is_latest(request.turn_id, request.turn_revision))
+
+        if not acquire(key, generation):
+            return
+        # Keep the original generation even if interrupted during prompt setup.
+        model.cancel_scope = SimpleNamespace(generation=generation, is_stale=superseded)
+
+        # The Linux Responses provider closes in a finally after yielding its end.
+        # Forward the end only once the iterator has actually returned.
+        end = None
+        try:
+            for output in process(request):
+                if isinstance(output, EndOfResponse):
+                    end = output
+                    if end.error:
+                        start_cleanup(key)
+                else:
+                    yield output
+        except Exception:
+            end = None
+        finally:
+            model_thread = None
+            model.cancel_scope = scope
+        if not stopped.is_set():
+            if end is None:
+                start_cleanup(key)
+                end = EndOfResponse(response_key=key, cancel_generation=generation,
+                                    turn_id=request.turn_id, turn_revision=request.turn_revision,
+                                    error="The language model did not finish.")
+            yield end
+
+    def failure(item, message="Speech synthesis failed."):
+        return ResponseFailedEvent(message=message, response_key=item.response_key,
+                                   history=getattr(item, "history", None),
+                                   cancel_generation=item.cancel_generation, turn_id=item.turn_id,
+                                   turn_revision=item.turn_revision)
+
+    def prepare_output(item):
+        # BaseHandler logs processor errors and moves on. Losing a terminal
+        # here would strand the reply and any generation waiting behind it.
+        ending = isinstance(item, EndOfResponse)
+        try:
+            if not ending:
+                yield from prepare(item)
+                return
+            terminal = tuple(prepare(item))
+            if (terminal and isinstance(terminal[-1], EndOfResponse)) or item.response_key is None or stopped.is_set():
+                yield from terminal
+                return
+        except Exception:
+            pass
+        start_cleanup(item.response_key)
+        yield failure(item, "The model output could not be prepared.")
+        if ending:
+            processor._reset_response()
+            yield item
+
+    def synthesize(item):
+        key = item.response_key
+        if isinstance(item, EndOfResponse):
+            # Even a cancelled reply's end passes through the same FIFO after
+            # every sentence. Finish handling it before queuing the sentinel.
+            try:
+                terminal = tuple(speak(item))
+            except Exception:
+                terminal = (failure(item), AUDIO_RESPONSE_DONE)
+            if not terminal and key is not None:
+                terminal = (failure(item), AUDIO_RESPONSE_DONE)
+            release(key)
+            yield from terminal
+            return
+
+        def interrupted(gen):
+            return stale(gen) or (key is not None and key == discarded)
+
+        with changed:
+            # Direct readings can omit either field. An absent key does not
+            # identify a cancelled reply, and generation zero is a valid tag.
+            generation = item.cancel_generation if item.cancel_generation is not None else scope.generation
+            if interrupted(generation):
+                return
+            # Some voices sample the generation only after the speculative gate.
+            voice.cancel_scope = SimpleNamespace(generation=generation, is_stale=interrupted)
+            stop_speech.clear()
+        try:
+            yield from speak(item)
+        except Exception:
+            start_cleanup(key)
+            yield failure(item)
+        finally:
+            voice.cancel_scope = scope
+
+    if isinstance(voice, PocketTTSHandler):
+        finish_pocket_streams(voice, stop_speech, start_cleanup)
+    if getattr(model, "backend", None) == "mlx":
+        consume = model._stream_tokens
+
+        def stream(tokens, generation, language, context, *args, **kwargs):
+            # The prompt and MLX lock are ready. Check before the lazy iterator
+            # runs its first inference.
+            if not model._check_stop(generation, context):
+                yield from consume(tokens, generation, language, context, *args, **kwargs)
+
+        model._stream_tokens = stream
+    if hasattr(model, "_request"):
+        # Responses finishes preparing input inside _generate. The SDK can
+        # also retry a failed POST after cancellation.
+        model._request = current_request(model._request)
+        model._request_audio = current_request(model._request_audio)
+        model.client._prepare_request = current_request(model.client._prepare_request)
+        if model.stream and hasattr(model, "_streaming_client"):
+            client = model._streaming_client()
+            client._prepare_request = current_request(client._prepare_request)
+    speak = voice.process
+    prompts.put, scope.cancel, stopped.set = put, interrupt, shutdown
+    # A bounded queue can be full when BaseHandler tries its final write to
+    # an already stopped consumer. Leave the usual unbounded queues alone.
+    for queue in (model.queue_out, processor.queue_out):
+        if queue.maxsize > 0:
+            stop_blocked_writes(queue)
+    compact = getattr(model, "compactor", None)
+    if compact is not None:
+        model.compactor = compact_when_idle
+    if isinstance(processor, LMOutputProcessor):
+        prepare, processor.process = processor.process, track(prepare_output)
+    model.process, model._generate, voice.process = track(reply), generate_if_current, track(synthesize)
+
+
+def wait_for_speech():
+    from speech_to_speech.api.openai_realtime import server, websocket_router
+    create_app = server.create_app
+
+    def with_ordered_replies(pool, *args, **kwargs):
+        for unit in pool:
+            order_replies(unit)
+        return create_app(pool, *args, **kwargs)
+
+    server.create_app = websocket_router.create_app = with_ordered_replies
+
+
 # Upstream's voice rules on tool use. They make speech the default and physical actions sparing,
 # so with a game's actions as tools Qwen3.5-4B agreed to an action in words and called nothing,
 # about half the time. Replace them with one rule for every app.
@@ -635,6 +1000,7 @@ def run(command, model, cache, manifest, *extra):
         preserve_qwen_user_turns()
         keep_heard_wide_text()
         disable_tool_prefetch()
+        wait_for_speech()
         set_spoken_rules()
         end_input_on_request()
         read_aloud()
