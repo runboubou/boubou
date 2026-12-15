@@ -90,7 +90,7 @@ def _check_calls(announced, calls, output):
         call = calls.get(index)
         if call is None or start.status not in (None, "in_progress", "completed") or any(
             getattr(start, key) != getattr(call, key)
-            for key in ("id", "call_id", "name") if key in start.model_fields_set
+            for key in ("id", "call_id", "name", "namespace") if key in start.model_fields_set
         ):
             raise ValueError("Conflicting function call announcement")
     item_ids, call_ids = set(), set()
@@ -163,8 +163,11 @@ def _validate_parameters(schema, arguments):
 
 
 def _check_tool(request, item):
+    # Realtime offers only plain functions. Its history drops the namespace.
+    if not item.name.strip() or getattr(item, "namespace", None) is not None:
+        raise ValueError("Expected an unqualified function name")
     choice = request.get("tool_choice", "auto")
-    if not item.name.strip() or choice not in ("auto", "required", {"type": "function", "name": item.name}):
+    if choice not in ("auto", "required", {"type": "function", "name": item.name}):
         raise ValueError("Function not enabled")
     offered = [
         tool for tool in request.get("tools") or []

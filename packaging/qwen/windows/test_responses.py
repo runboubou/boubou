@@ -314,6 +314,9 @@ class ResponsesTest(unittest.TestCase):
             ):
                 with self.subTest(case=case):
                     self.assert_no_call(model, request)
+            self.http.mode = completed_calls(dict(CALL, namespace="other"))
+            self.assert_no_call(model, turn(config))
+            self.http.mode = ITEM + COMPLETE
             config.session.tool_choice = "none"
             self.assert_no_call(model, turn(config))
             for choice in ("auto", "required", {"type": "function", "name": "lookup"}):
@@ -644,7 +647,7 @@ class ResponsesTest(unittest.TestCase):
             ):
                 with self.subTest(case=case):
                     self.assert_rejected(model, data)
-            for field in ("id", "call_id", "name"):
+            for field in ("id", "call_id", "name", "namespace"):
                 with self.subTest(changed=field):
                     changed = event("response.output_item.added", output_index=0, item={**started, field: "other"})
                     self.assert_rejected(model, changed + ITEM + COMPLETE)
