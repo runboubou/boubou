@@ -1850,6 +1850,7 @@ mod tests {
     use crate::audio::Device;
 
     mod revocation;
+    mod uploads;
 
     type Page<S = TcpStream> = WebSocket<S>;
 
@@ -4240,24 +4241,10 @@ mod tests {
         // recording with the same words.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let api = listener.local_addr().unwrap();
+        let (received, requests) = mpsc::channel();
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let mut sent = Vec::new();
-                let whole = |sent: &[u8]| {
-                    let text = String::from_utf8_lossy(sent);
-                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
-                        return false;
-                    };
-                    let length = head.lines().find_map(|line| {
-                        line.strip_prefix("Content-Length: ")?.parse::<usize>().ok()
-                    });
-                    body.len() >= length.unwrap_or(0)
-                };
-                while !whole(&sent) {
-                    let mut chunk = [0; 4096];
-                    let read = stream.read(&mut chunk).unwrap();
-                    sent.extend_from_slice(&chunk[..read]);
-                }
+                let sent = fixed_post(&stream);
                 let answer = match sent.starts_with(b"POST /v1/audio/transcriptions ") {
                     true => {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"text\":\"Hi.\"}"
@@ -4266,6 +4253,7 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nBoubou-Voice: default\r\nContent-Length: 4\r\n\r\nRIFF"
                     }
                 };
+                received.send(sent).unwrap();
                 stream.write_all(answer.as_bytes()).unwrap();
             }
         });
@@ -4317,6 +4305,18 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["data"][0]["id"], MODEL);
         let text = r#"{"model":"tts-1","voice":"alloy","input":"Hello"}"#;
+        let check = |route: &str, media: &str, body: &str| {
+            let expected = format!(
+                "POST /v1/audio/{route} HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n\
+                 Content-Type: {media}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            assert!(
+                requests.try_recv().unwrap() == expected.as_bytes(),
+                "Unexpected {route} request"
+            );
+        };
+        let speech = || check("speech", "application/json", text);
         let post = |extra: &str| {
             let length = text.len();
             format!(
@@ -4324,6 +4324,7 @@ mod tests {
             )
         };
         let read = request(link, &post(site));
+        speech();
         assert!(read.contains("Boubou-Voice: default\r\n"));
         let stamped = format!("HTTP/1.1 200 OK\r\n{API_CORS}Content-Type: audio/wav\r\n");
         assert!(
@@ -4337,6 +4338,7 @@ mod tests {
             "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\n\r\n{recording}\r\n--b--\r\n"
         );
         let length = form.len();
+        let transcription = || check("transcriptions", "multipart/form-data; boundary=b", &form);
         let upload = format!(
             "POST /v1/audio/transcriptions HTTP/1.1\r\n{site}Authorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {length}\r\n\r\n{form}"
         );
@@ -4346,29 +4348,37 @@ mod tests {
             transcript.len()
         );
         assert_eq!(request(link, &upload), written);
+        transcription();
 
         // A native SDK can use the loopback address and its placeholder for both POSTs.
         let host = format!("Host: {}\r\n", address(link));
         let sdk = |head: &str| request(link, &head.replace(site, &host).replace(key, "unused"));
         assert!(sdk(&post(site)).ends_with("RIFF"));
+        speech();
         assert!(sdk(&upload).ends_with(r#"{"text":"Hi."}"#));
+        transcription();
 
         // The printed key still admits both requests when the owner requires it.
         assert!(request(&keyed.here, &post(site)).ends_with("RIFF"));
+        speech();
         assert!(request(&keyed.here, &upload).ends_with(r#"{"text":"Hi."}"#));
+        transcription();
         assert!(strict.asks.is_empty());
 
         // During the HTTPS transition a query key still admits a reading.
         let legacy = post(site)
             .replace(&format!("Authorization: Bearer {key}\r\n"), "")
-            .replace("/speech ", &format!("/speech?k%65y={key} "));
+            .replace("/speech ", &format!("/speech?app=web&k%65y={key} "));
         assert!(exchange(lan_tls(&cache, &lan_link), &legacy).ends_with("RIFF"));
+        speech();
         assert_eq!(exchange(lan_tls(&cache, &lan_link), &upload), written);
+        transcription();
         assert!(network.asks.is_empty());
         fs::remove_dir_all(cache).unwrap();
 
         // A program is answered as before, and so is a page whose key is wrong, readably.
         let own = request(link, &post(""));
+        speech();
         assert!(
             own.starts_with("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n"),
             "{own}"
