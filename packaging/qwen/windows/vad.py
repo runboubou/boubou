@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import os
 import stat
 from functools import wraps
 from inspect import signature, unwrap
@@ -43,8 +44,13 @@ def verify(directory):
 
 def install(silero, graph):
     """Bind only VADHandler.setup from speech-to-speech 1.1.0 to the verified inputs."""
+    # 1DS checks the environment on import. Windows TraceLogging needs the API.
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    import onnxruntime
     import torch
     from speech_to_speech.VAD.vad_handler import VADHandler
+
+    onnxruntime.disable_telemetry_events()
 
     def load(repo, model, *, trust_repo, skip_validation):
         if (repo, model, trust_repo, skip_validation) != ("snakers4/silero-vad:master", "silero_vad", True, True):

@@ -92,14 +92,18 @@ class VadTest(unittest.TestCase):
         build_vad.build(self.output)
         original = VADHandler.setup
         with (
+            patch.dict(os.environ, ORT_DISABLE_TELEMETRY="0"),
             patch.object(VADHandler, "setup", original),
             patch.object(torch.hub, "load", side_effect=AssertionError) as hub,
             patch.object(torch.jit, "load") as jit,
             patch("speech_to_speech.VAD.smart_turn.SmartTurnAnalyzer") as analyzer,
         ):
             vad.install(*vad.verify(self.output))
+            self.assertEqual(os.environ["ORT_DISABLE_TELEMETRY"], "1")
             moved = self.output.rename(self.root / "Moved 语音")
-            vad.install(*vad.verify(moved))
+            with patch("onnxruntime.disable_telemetry_events") as disable:
+                vad.install(*vad.verify(moved))
+                disable.assert_called_once_with()
             self.assertIs(VADHandler.setup.__wrapped__, original)
             for options in (dict(vad="firered"), dict(smart_turn=False), dict(smart_turn_model_path="other")):
                 with self.assertRaises(ValueError):
