@@ -295,6 +295,53 @@ async def check_tool_followups(results, order, *, followup=None):
             if item["type"] == "function_call_output"] == list(results.items())
 
 
+def check_provider(voice):
+    """Cancel during serialization, then finish a real Responses iterator before forwarding its end."""
+    from openai.types.responses import ResponseOutputMessage
+    from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
+    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest
+
+    scope, closed = CancelScope(), Event()
+    prompts, generated, sentences = Queue(), Queue(), Queue()
+    service = RealtimeService(text_prompt_queue=prompts)
+    config = service._state(service.register()).runtime_config
+
+    class Model(ResponsesApiModelHandler):
+        def warmup(self):
+            pass
+
+        def _serialize(self, chat):
+            prompt = super()._serialize(chat)
+            if interrupt:
+                scope.cancel()
+            return prompt
+
+    with patch("speech_to_speech.LLM.base_openai_compatible_language_model.OpenAI") as client:
+        model = Model(Event(), prompts, generated, setup_kwargs=dict(device="cpu", stream=False, cancel_scope=scope))
+    post = client.return_value.responses.create
+    message = ResponseOutputMessage(id="msg_1", type="message", role="assistant", status="completed",
+                                    content=[dict(type="output_text", text="Hello.", annotations=[])])
+    post.return_value = SimpleNamespace(status="completed", output=[message], usage=None, close=closed.set)
+    processor = SimpleNamespace(queue_in=generated, queue_out=sentences)
+    speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
+    voice["order_replies"](SimpleNamespace(handlers=[model, processor, speaker],
+                                           text_prompt_queue=prompts, cancel_scope=scope))
+    for interrupt in (True, False):
+        response = dict(instructions="Say hello.", output_modalities=["text"])
+        prompts.put(GenerateResponseRequest(runtime_config=config, response=response))
+        outputs = model.process(prompts.get_nowait())
+        if not interrupt:
+            assert next(outputs).text == "Hello."
+        end = next(outputs)
+        assert isinstance(end, EndOfResponse)
+        if interrupt:
+            post.assert_not_called()
+        else:
+            post.assert_called_once()
+            assert not end.error and closed.is_set()
+        assert not list(outputs) and list(speaker.process(end)) == [AUDIO_RESPONSE_DONE]
+
+
 if __name__ == "__main__":
     voice = runpy.run_path(sys.argv[1])
     voice["disable_tool_prefetch"]()
@@ -309,3 +356,4 @@ if __name__ == "__main__":
     for soft_ended in (False, True):
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
+    check_provider(voice)

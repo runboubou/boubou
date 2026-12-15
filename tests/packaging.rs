@@ -1189,6 +1189,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             assert realtime.websocket_router._dispatch_client_event.__name__ == "dispatch_route"
             # The server must start with speculative tool follow-ups disabled.
             assert replies.ResponseHandler().maybe_start_tool_followup_prefetch("session") is False
+            assert realtime.websocket_router.create_app.__name__ == "with_ordered_replies"
             # An interrupted Chinese reply keeps the half of its sentence that was heard.
             assert replies._split_transcript([["你好世界", 4, 4]], 2) == ("你好", [("世界", 0, 0)])
             assert replies._split_transcript([["Hello big world", 3, 3]], 2) == (

@@ -280,6 +280,160 @@ def disable_tool_prefetch():
     ResponseHandler.maybe_start_tool_followup_prefetch = lambda self, conn_id: False
 
 
+def order_replies(unit):
+    """Admit one reply at a time. Its model and voice can still stream together."""
+    import threading
+    from types import SimpleNamespace
+
+    from speech_to_speech.pipeline.events import ResponseFailedEvent
+    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest
+
+    # Both runners have one model, output processor and synthesizer per unit.
+    prompts, scope = unit.text_prompt_queue, unit.cancel_scope
+    index = next(i for i, handler in enumerate(unit.handlers) if getattr(handler, "queue_in", None) is prompts)
+    model, processor, voice = unit.handlers[index:index + 3]
+    if model.queue_out is not processor.queue_in or processor.queue_out is not voice.queue_in:
+        raise RuntimeError("The runner's speech pipeline changed.")
+    changed = threading.Condition()
+    enqueue, cancel = prompts.put, scope.cancel
+    process, generate = model.process, model._generate
+    stopped = model.stop_event
+    active = discarded = timer = None
+
+    def put(item, *args, **kwargs):
+        # The model can already have dequeued a request when the router flushes
+        # the queue. Neither pin tags the request until generation starts.
+        if isinstance(item, GenerateResponseRequest):
+            item._queued_generation = scope.generation
+        enqueue(item, *args, **kwargs)
+
+    def stale(generation):
+        return stopped.is_set() or scope.is_stale(generation)
+
+    def retire(key):
+        with changed:
+            if active == key and not stopped.is_set():
+                # A stuck native call cannot be stopped by joining Python's
+                # non-daemon handler threads. Retire this runner process.
+                stopped.set()
+                os._exit(1)
+
+    def start_cleanup(key):
+        nonlocal discarded, timer
+        with changed:
+            discarded = key
+            if key is not None and key == active and timer is None:
+                timer = threading.Timer(10, retire, (key,))
+                timer.daemon = True
+                timer.start()
+
+    def interrupt():
+        with changed:
+            cancel()
+            start_cleanup(active)
+            changed.notify_all()
+
+    def generate_if_current(*args, **kwargs):
+        # Prompt preparation can outlast the response it belongs to.
+        if not stale(model.cancel_scope.generation):
+            return (yield from generate(*args, **kwargs))
+
+    def current_prompt(serialize):
+        # Responses serializes inside _generate. Both pins skip the provider
+        # request for an empty prompt, so recheck after copying the history.
+        def prepare(chat):
+            prompt = serialize(chat)
+            return [] if stale(model.cancel_scope.generation) else prompt
+        return prepare
+
+    def reply(request):
+        nonlocal active
+        generation, key = request._queued_generation, request.response_key
+        with changed:
+            while active is not None and not stale(generation):
+                changed.wait(0.05)
+            if stale(generation):
+                return
+            active = key
+            # Keep the original generation even if interrupted during prompt setup.
+            model.cancel_scope = SimpleNamespace(
+                generation=generation, is_stale=lambda gen: stale(gen) or key == discarded,
+            )
+
+        # The Linux Responses provider closes in a finally after yielding its end.
+        # Forward the end only once the iterator has actually returned.
+        end = None
+        try:
+            for output in process(request):
+                if isinstance(output, EndOfResponse):
+                    end = output
+                    if end.error:
+                        start_cleanup(key)
+                else:
+                    yield output
+        except Exception:
+            end = None
+        if not stopped.is_set():
+            if end is None:
+                start_cleanup(key)
+                end = EndOfResponse(response_key=key, cancel_generation=generation,
+                                    error="The language model did not finish.")
+            yield end
+
+    def failure(item):
+        return ResponseFailedEvent(message="Speech synthesis failed.", response_key=item.response_key,
+                                   cancel_generation=item.cancel_generation, turn_id=item.turn_id,
+                                   turn_revision=item.turn_revision)
+
+    def synthesize(item):
+        nonlocal active, discarded, timer
+        key = item.response_key
+        if isinstance(item, EndOfResponse):
+            # Even a cancelled reply's end passes through the same FIFO after
+            # every sentence. Finish handling it before queuing the sentinel.
+            try:
+                terminal = tuple(speak(item))
+            except Exception:
+                terminal = (failure(item), AUDIO_RESPONSE_DONE)
+            with changed:
+                if key == active:
+                    if timer is not None:
+                        timer.cancel()
+                    active = discarded = timer = None
+                    changed.notify_all()
+            yield from terminal
+            return
+        with changed:
+            if stale(item.cancel_generation) or key == discarded:
+                return
+            # Some voices sample the generation only after the speculative gate.
+            voice.cancel_scope = SimpleNamespace(generation=item.cancel_generation, is_stale=stale)
+        try:
+            yield from speak(item)
+        except Exception:
+            start_cleanup(key)
+            yield failure(item)
+
+    if hasattr(model, "_serialize"):
+        model._serialize = current_prompt(model._serialize)
+        model._serialize_audio = current_prompt(model._serialize_audio)
+    speak = voice.process
+    prompts.put, scope.cancel = put, interrupt
+    model.process, model._generate, voice.process = reply, generate_if_current, synthesize
+
+
+def wait_for_speech():
+    from speech_to_speech.api.openai_realtime import server, websocket_router
+    create_app = server.create_app
+
+    def with_ordered_replies(pool, *args, **kwargs):
+        for unit in pool:
+            order_replies(unit)
+        return create_app(pool, *args, **kwargs)
+
+    server.create_app = websocket_router.create_app = with_ordered_replies
+
+
 # Upstream's voice rules on tool use. They make speech the default and physical actions sparing,
 # so with a game's actions as tools Qwen3.5-4B agreed to an action in words and called nothing,
 # about half the time. Replace them with one rule for every app.
@@ -635,6 +789,7 @@ def run(command, model, cache, manifest, *extra):
         preserve_qwen_user_turns()
         keep_heard_wide_text()
         disable_tool_prefetch()
+        wait_for_speech()
         set_spoken_rules()
         end_input_on_request()
         read_aloud()
