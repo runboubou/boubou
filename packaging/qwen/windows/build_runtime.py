@@ -83,8 +83,11 @@ def build(output, test_model=None):
     if output.exists():
         raise FileExistsError(f"Runtime output already exists: {output}")
     if test_model is not None:
-        if test_model.resolve().is_relative_to(output.resolve()):
-            raise ValueError("The test model needs a path outside the runtime")
+        # mkdir can create a parent that resolve() drops at a later "..".
+        for path, other in ((output, test_model), (test_model, output)):
+            target = other.resolve()
+            if any(part.resolve().is_relative_to(target) for part in (path, *path.parents)):
+                raise ValueError("The test model and runtime paths must not overlap")
         if test_model.exists():
             raise FileExistsError(f"Test model already exists: {test_model}")
     output.parent.mkdir(parents=True, exist_ok=True)

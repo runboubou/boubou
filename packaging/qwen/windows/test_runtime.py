@@ -122,9 +122,14 @@ class RuntimeBuildTest(unittest.TestCase):
         with patch("build_runtime.urlopen", side_effect=AssertionError):
             with self.assertRaises(FileExistsError):
                 build_runtime.build(self.output, self.model)
-            for path in (self.output, self.output / "model.onnx"):
+            for output, graph in (
+                (self.output, self.output),
+                (self.output, self.output / "model.onnx"),
+                (self.output / "runner", self.output),
+                (self.output / ".." / "runner", self.output),
+            ):
                 with self.assertRaises(ValueError):
-                    build_runtime.build(self.output, path)
+                    build_runtime.build(output, graph)
         self.assertEqual(self.model.read_bytes(), b"previous")
         self.assertEqual(list(self.parent.iterdir()), [self.model])
 
