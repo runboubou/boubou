@@ -4,6 +4,7 @@ import hashlib
 import os
 import stat
 import sys
+import sysconfig
 import tempfile
 from functools import cache
 from pathlib import Path
@@ -59,6 +60,7 @@ def prepare():
     check_data(data)
     # Even under -I, CPU torch adds user Python and NVIDIA tools directories to the DLL search path.
     os.environ.update(PYTHONUSERBASE=str(root), NVTOOLSEXT_PATH=str(root))
+    sysconfig.get_config_vars()["userbase"] = str(root)  # May already be cached.
     os.environ.update(NLTK_DATA=str(data), HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
                       TORCHINDUCTOR_CACHE_DIR=_compiler_cache().name)
     import nltk

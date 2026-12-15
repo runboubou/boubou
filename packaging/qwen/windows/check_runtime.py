@@ -3,6 +3,7 @@
 import os
 import shutil
 import sys
+import sysconfig
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -44,6 +45,7 @@ def check_speech(root, work):
     (other / "Library/bin").mkdir(parents=True)
     (other / "bin/x64").mkdir(parents=True)
     os.environ.update(PYTHONUSERBASE=str(other), NVTOOLSEXT_PATH=str(other))
+    sysconfig.get_config_vars()  # Cache the external user base before preparing the pipeline.
     pipeline = boubou_speech.prepare()
     import nano_parakeet
     import nltk
