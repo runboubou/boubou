@@ -52,6 +52,66 @@ fn an_informational_reply_keeps_the_upload_open_until_the_final_response() {
 }
 
 #[test]
+fn an_early_runner_refusal_releases_the_seat_and_survives_the_rest_of_the_upload() {
+    let cache = cache();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = listener.local_addr().unwrap();
+    let (_local, links) = loopback(&cache, offers(api), false);
+    let (_lan, network) = lan(&cache, offers(api), false);
+    for (encrypted, link) in [(false, &links.here), (true, &network)] {
+        let open = || robot_stream(&cache, link, encrypted);
+        let mut client = open();
+        write!(
+            client,
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nAuthorization: Bearer {}\r\n\
+             Origin: null\r\nExpect: 100-continue\r\nContent-Length: 65536\r\n\r\n",
+            key(link)
+        )
+        .unwrap();
+        expect(&mut client, b"HTTP/1.1 100 Continue\r\n\r\n");
+        let (mut runner, _) = listener.accept().unwrap();
+        runner
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let sent = format!(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n\
+             Content-Length: 65536\r\n\r\n"
+        );
+        expect(&mut runner, sent.as_bytes());
+        let status = "HTTP/1.1 413 Too Large\r\n";
+        let body = "Content-Length: 4\r\n\r\nstop";
+        let block = [0; 8192];
+        let blocks_sent = if encrypted {
+            // Closing with unread input can reset the connection after the reply.
+            client.write_all(&block).unwrap();
+            assert_eq!(runner.peek(&mut [0]).unwrap(), 1);
+            runner
+                .write_all(format!("{status}{body}").as_bytes())
+                .unwrap();
+            drop(runner);
+            1
+        } else {
+            // Another runner drains its input before finishing the response.
+            runner.write_all(status.as_bytes()).unwrap();
+            assert_eq!(runner.read(&mut [0]).unwrap(), 0);
+            runner.write_all(body.as_bytes()).unwrap();
+            runner.shutdown(Shutdown::Write).unwrap();
+            0
+        };
+        let _phone = once_free(|| talk(link, key(link), open()));
+
+        // A client that received Continue can finish sending before it reads again.
+        for _ in blocks_sent..8 {
+            client.write_all(&block).unwrap();
+            client.flush().unwrap();
+        }
+        let reply = format!("{status}{API_CORS}{body}");
+        expect(&mut client, reply.as_bytes());
+    }
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
 fn chunked_posts_stream_one_body_and_keep_client_metadata_at_the_gateway() {
     let cache = cache();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

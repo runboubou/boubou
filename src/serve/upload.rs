@@ -3,7 +3,7 @@
 use super::{MAX_HTTP_HEAD, Stamped, Stream, receive, relay_timeouts};
 use std::{
     io::{self, Write},
-    net::{SocketAddr, TcpStream},
+    net::{Shutdown, SocketAddr, TcpStream},
     time::Duration,
 };
 
@@ -14,6 +14,12 @@ pub(super) struct Post {
     remaining: u64,
     next: Next,
     line: Vec<u8>,
+}
+
+pub(super) enum End {
+    Done,
+    EarlyReply,
+    BadFraming,
 }
 
 /// What follows the remaining payload bytes. Never pass chunk metadata through.
@@ -86,17 +92,16 @@ impl Post {
         self.remaining == 0 && matches!(self.next, Next::Done)
     }
 
-    /// False means the client can still receive a framing error. Check bytes read with
-    /// the head or while waiting before opening the runner connection.
+    /// Check bytes read with the head or while waiting before opening the runner connection.
     pub(super) fn relay(
         mut self,
         stream: &mut impl Stream,
         socket: &TcpStream,
         early: &[u8],
         cors: &'static str,
-    ) -> io::Result<bool> {
+    ) -> io::Result<End> {
         if self.append(early).is_none() {
-            return Ok(false);
+            return Ok(End::BadFraming);
         }
         let mut runner = TcpStream::connect_timeout(&self.address, Duration::from_secs(2))?;
         relay_timeouts(socket, &runner)?;
@@ -106,27 +111,39 @@ impl Post {
         }
         // Even a native client with no CORS headers needs the final status identified.
         let mut client = Stamped::new(stream, Some(cors.as_bytes()), None);
+        let mut early_reply = false;
         let mut buffer = [0; 16 * 1024];
         loop {
             runner.write_all(&self.output)?;
             self.output.clear();
-            let Some(reply) = receive(&mut runner, &mut buffer)? else {
-                return Ok(true);
+            let reply = match receive(&mut runner, &mut buffer) {
+                Ok(Some(reply)) => reply,
+                // Closing with unread request bytes can reset the runner connection.
+                // Still drain the client after relaying an early final status.
+                Ok(None) | Err(_) if early_reply => return Ok(End::EarlyReply),
+                Ok(None) => return Ok(End::Done),
+                Err(error) => return Err(error),
             };
             if !reply.is_empty() {
                 client.write_all(reply)?;
                 client.flush()?;
+                if client.final_started() && !self.complete() && !early_reply {
+                    // No more request bytes will follow. The runner may wait for EOF
+                    // before closing its side of the response.
+                    let _ = runner.shutdown(Shutdown::Write);
+                    early_reply = true;
+                }
             }
             let bytes = receive(&mut client, &mut buffer)?;
-            if client.final_started() || self.complete() {
+            if early_reply || self.complete() {
                 // After a final reply or the last byte, only watch for a disconnect.
                 if bytes.is_none() {
-                    return Ok(true);
+                    return Ok(End::Done);
                 }
             } else if bytes.and_then(|b| self.append(b)).is_none() {
                 // Never prepend an unfinished runner status line to our error.
                 client.head.clear();
-                return Ok(false);
+                return Ok(End::BadFraming);
             }
         }
     }

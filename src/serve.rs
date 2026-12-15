@@ -1521,17 +1521,24 @@ fn answer(
                 );
             }
             (Route::Speech | Route::Transcriptions, Some(api)) => {
-                if let Some(post) = upload::Post::new(api.address, path, &parsed) {
+                let end = if let Some(post) = upload::Post::new(api.address, path, &parsed) {
                     socket.set_read_timeout(Some(WAITING))?;
                     let _turn = desk.turn(&mut stream, &mut request)?;
                     let Some(_seat) = desk.seat() else {
                         return Refusal::Busy.send(&mut stream, cors, head_only);
                     };
-                    if post.relay(&mut stream, socket, &request[head..], cors)? {
-                        return Ok(None);
+                    post.relay(&mut stream, socket, &request[head..], cors)?
+                } else {
+                    upload::End::BadFraming
+                };
+                match end {
+                    upload::End::Done => return Ok(None),
+                    upload::End::EarlyReply => {}
+                    upload::End::BadFraming => {
+                        Refusal::Framing.send(&mut stream, cors, head_only)?;
                     }
                 }
-                Refusal::Framing.send(&mut stream, cors, head_only)?;
+                // Release the runner and seat before draining a client that is still writing.
                 let _ = finish_refused_upload(socket);
                 return Ok(None);
             }
