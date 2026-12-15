@@ -1,6 +1,6 @@
 //! Decide who may use a validated API route before looking at the model or any saved approval.
 
-use super::{KEY_PROTOCOL, Refusal, Route, protocols, same};
+use super::{KEY_PROTOCOL, Refusal, Route, Transport, protocols, same};
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 
@@ -15,8 +15,7 @@ impl Route {
         &self,
         headers: &[httparse::Header<'_>],
         query: &str,
-        peer: IpAddr,
-        local: SocketAddr,
+        transport: &Transport,
         key: &str,
         require_key: bool,
     ) -> Result<Access, Refusal> {
@@ -26,17 +25,43 @@ impl Route {
             .filter(|h| h.name.eq_ignore_ascii_case("Authorization"))
             .flat_map(|h| h.value.split(|&byte| byte == b','));
         let offered = protocols(headers).filter_map(|name| name.strip_prefix(KEY_PROTOCOL));
-        let mut keys = form_urlencoded::parse(query.as_bytes())
+        let mut query_keys = form_urlencoded::parse(query.as_bytes())
             .filter(|(name, _)| name == "key")
+            .peekable();
+        let key_in_url = query_keys.peek().is_some();
+        let mut keys = query_keys
             .map(|(_, value)| value)
             .chain(offered.map(Cow::Borrowed));
         let authorization = authorizations.next();
         let key_value = keys.next();
-        if authorizations.next().is_some()
+        let ambiguous = authorizations.next().is_some()
             || keys.next().is_some()
-            || authorization.is_some() && key_value.is_some()
+            || authorization.is_some() && key_value.is_some();
+
+        // Only a direct robot may request approval over plaintext on the LAN.
+        // An extra credential, even an empty one, rules out both exceptions.
+        let direct = !require_key
+            && !ambiguous
+            && key_value.is_none()
+            && !headers.iter().any(|h| requires_key(h.name));
+        let private = |ip| matches!(ip, IpAddr::V4(ip) if ip.is_private());
+        if direct
+            && matches!(self, Self::Realtime)
+            && matches!(authorization, None | Some(b"Bearer DUMMY"))
+            && private(transport.peer)
+            && private(transport.local.ip())
         {
+            return Ok(Access::DeviceApproval);
+        }
+        let loopback = transport.peer.is_loopback() && transport.local.ip().is_loopback();
+        if !loopback && !transport.encrypted {
+            return Err(Refusal::TlsRequired);
+        }
+        if ambiguous {
             return Err(Refusal::AmbiguousCredentials);
+        }
+        if key_in_url && !transport.encrypted {
+            return Err(Refusal::KeyInUrl);
         }
         let bearer = authorization.and_then(|value| {
             let (scheme, token) = str::from_utf8(value).ok()?.split_once(' ')?;
@@ -53,23 +78,12 @@ impl Route {
 
         // Only a Bearer header can carry a placeholder. Match the original bytes so a
         // malformed header cannot look like a client that sent nothing.
-        if require_key || key_value.is_some() || headers.iter().any(|h| requires_key(h.name)) {
-            return Err(Refusal::InvalidKey);
-        }
-        if matches!(authorization, None | Some(b"Bearer unused"))
-            && peer.is_loopback()
-            && local.ip().is_loopback()
-            && loopback_host(headers, local.port())
+        if direct
+            && matches!(authorization, None | Some(b"Bearer unused"))
+            && loopback
+            && loopback_host(headers, transport.local.port())
         {
             return Ok(Access::Granted);
-        }
-        let private = |ip| matches!(ip, IpAddr::V4(ip) if ip.is_private());
-        if matches!(self, Self::Realtime)
-            && matches!(authorization, None | Some(b"Bearer DUMMY"))
-            && private(peer)
-            && private(local.ip())
-        {
-            return Ok(Access::DeviceApproval);
         }
         Err(Refusal::InvalidKey)
     }
@@ -121,7 +135,12 @@ mod tests {
                 name: "HOST",
                 value: host.as_bytes(),
             }];
-            Route::Realtime.access(&headers, "", peer, local, "secret", false)
+            let transport = Transport {
+                peer,
+                local,
+                encrypted: false,
+            };
+            Route::Realtime.access(&headers, "", &transport, "secret", false)
         };
         for host in [
             "127.0.0.1:2682",
@@ -130,8 +149,8 @@ mod tests {
             "[::1]:2682",
         ] {
             assert_eq!(check(here.ip(), here, host), Ok(Access::Granted), "{host}");
-            assert_eq!(check(here.ip(), lan, host), Err(Refusal::InvalidKey));
-            assert_eq!(check(lan.ip(), here, host), Err(Refusal::InvalidKey));
+            assert_eq!(check(here.ip(), lan, host), Err(Refusal::TlsRequired));
+            assert_eq!(check(lan.ip(), here, host), Err(Refusal::TlsRequired));
         }
         for host in [
             "localhost",
@@ -157,11 +176,11 @@ mod tests {
             let other: SocketAddr = outside.parse().unwrap();
             assert_eq!(
                 check(other.ip(), lan, "device:2682"),
-                Err(Refusal::InvalidKey)
+                Err(Refusal::TlsRequired)
             );
             assert_eq!(
                 check(lan.ip(), other, "device:2682"),
-                Err(Refusal::InvalidKey)
+                Err(Refusal::TlsRequired)
             );
         }
     }
@@ -178,7 +197,12 @@ mod tests {
                     },
                     Header { name, value },
                 ];
-                Route::Realtime.access(&headers, "", local.ip(), local, "secret", false)
+                let transport = Transport {
+                    peer: local.ip(),
+                    local,
+                    encrypted: true,
+                };
+                Route::Realtime.access(&headers, "", &transport, "secret", false)
             };
             for name in [
                 "oRiGin",
