@@ -160,6 +160,24 @@ fn a_failed_removal_withdraws_local_access_and_preserves_the_file_for_retry() {
 }
 
 #[test]
+fn removing_an_approval_never_overwrites_a_file_in_place_of_the_lock() {
+    let cache = cache();
+    let (door, link) = lan(&cache, offers(model_server()), false);
+    remember_both(&door.approvals);
+    let folder = cache.join("serve");
+    let grants = fs::read(folder.join("grants.json")).unwrap();
+    fs::remove_file(folder.join("lock")).unwrap();
+    std::os::unix::fs::symlink("key", folder.join("lock")).unwrap();
+    let message = manage(&door, b"L1\r");
+    assert!(fs::read_to_string(folder.join("key")).unwrap() == key(&link));
+    assert!(message.contains("Could not remove"));
+    assert_eq!(fs::read(folder.join("grants.json")).unwrap(), grants);
+    assert_eq!(door.approvals.get(WS), None);
+    assert_eq!(door.approvals.get(WSS), Some(Remember));
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
 fn shared_cache_removals_reach_running_relays_and_preserve_concurrent_grants() {
     let cache = cache();
     let first = Approvals::load(&cache);

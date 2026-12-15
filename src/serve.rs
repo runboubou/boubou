@@ -904,7 +904,15 @@ impl Door {
 
 fn lock_file(folder: &Path) -> Result<File> {
     fs::create_dir_all(folder)?;
-    Ok(File::create(folder.join("lock"))?)
+    // A revoke must neither truncate a different cache file nor wait on a pipe.
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(folder.join("lock"))?;
+    ensure!(lock.metadata()?.is_file(), "Expected a regular lock file");
+    Ok(lock)
 }
 
 /// Makes `folder` and holds it until the returned file is dropped, so that two starts at once
