@@ -137,14 +137,16 @@ impl Approval {
     }
 }
 
-/// A cursor position report or F3 can end in R. Track both the escape and
-/// single-byte forms of CSI and SS3 across reads, even across prompts.
+/// A report can contain menu keys or end in R. Track control sequences across
+/// reads and prompts. Match paste delimiters without retaining the pasted text.
 #[derive(Default)]
 pub(super) enum Input {
     #[default]
     Plain,
     Escape,
-    Control,
+    Control(&'static [u8]),
+    Report,
+    Paste(&'static [u8]),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -171,26 +173,38 @@ impl Input {
             return Key::Plain(b'\x03');
         }
         let mut action = Key::Ignore;
+        let escape = keys == b"\x1b" && matches!(self, Self::Plain | Self::Escape);
         for (index, &key) in keys.iter().enumerate() {
             let plain = match self {
                 Self::Plain => !matches!(key, b'\x1b' | 0x9b | 0x8f),
                 // Esc pauses a phone. Keep watching for a split CSI or SS3,
                 // but allow the owner to resume or list after a standalone Esc.
                 Self::Escape => matches!(key, b'\r' | b'\n' | b'l' | b'L'),
-                Self::Control => false,
+                _ => false,
             };
+            let advance = |rest: &'static [u8]| rest.strip_prefix(&[key]).unwrap_or_default();
             *self = match (&*self, key) {
+                (Self::Paste(_), b'\x1b') => Self::Paste(b"[201~"),
+                (Self::Paste(_), 0x9b) => Self::Paste(b"201~"),
+                (Self::Paste([b'~']), b'~') => Self::Plain,
+                (Self::Paste(rest), _) => Self::Paste(advance(rest)),
+                // OSC and other text reports end with BEL or ST (Esc backslash).
                 (_, b'\x1b') => Self::Escape,
-                (_, 0x9b | 0x8f) | (Self::Escape, b'[' | b'O') | (Self::Control, 0x20..=0x3f) => {
-                    Self::Control
+                (Self::Report, 7 | 0x9c) => Self::Plain,
+                (Self::Report, _) | (Self::Escape, b']' | b'P' | b'X' | b'^' | b'_') => {
+                    Self::Report
                 }
+                (_, 0x9b) | (Self::Escape, b'[') => Self::Control(b"200~"),
+                (_, 0x8f) | (Self::Escape, b'O') => Self::Control(&[]),
+                (Self::Control([b'~']), b'~') => Self::Paste(&[]),
+                (Self::Control(rest), 0x20..=0x3f) => Self::Control(advance(rest)),
                 _ => Self::Plain,
             };
             // Only a menu command can consume more than the first key. In
             // particular, typeahead after an answer must not start a revocation.
             if plain && (index == 0 || action == Key::Menu) && manage(key) {
                 action = Key::Menu;
-            } else if index == 0 && (plain || keys == b"\x1b") {
+            } else if index == 0 && (plain || escape) {
                 // Only the first fresh key can answer. A control sequence, menu
                 // selection or second answer never spills into another prompt.
                 action = Key::Plain(key);
