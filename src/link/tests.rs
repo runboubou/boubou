@@ -1822,6 +1822,29 @@ fn held_speech_keeps_its_transcript_when_the_automatic_reply_stalls() {
 }
 
 #[test]
+fn a_voice_detection_without_a_transcript_or_reply_stays_silent() {
+    let mut game = Game::new(talk(), vec![text_reply("23")]);
+    game.link.speech(game.now);
+    game.runner.take(&mut game.link);
+    // Both runners can discard a segment after just this one event.
+    game.runner.speech_started();
+    game.runner.deliver(&mut game.link, game.now);
+    game.link.spoken(game.now);
+    for _ in 0..32 {
+        game.status(0, false);
+        game.step(1_000);
+    }
+    assert!(game.runner.readings.is_empty() && game.runner.played.is_empty());
+    assert!(game.says().is_empty());
+    game.ask("a");
+    game.step(0);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"23"})]
+    );
+}
+
+#[test]
 fn a_turn_waits_for_the_result_of_an_action() {
     let replies = vec![
         Reply {

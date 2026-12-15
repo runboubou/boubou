@@ -1127,13 +1127,16 @@ impl Epoch {
                 ..
             } = self.speaking.take().expect("speaking");
             if heard && !cancelled {
-                out.note(format!("The reply to {turn} timed out"));
                 // Automatic generation can be pending before response.created.
                 // There is no response ID or terminal event to wait for yet.
                 out.runner.push(json!({"type": "response.cancel"}));
-                self.fallback(turn, r#gen, 0);
-            } else if !heard {
+            }
+            // A detector can open an item that never yields any words.
+            if self.understood.get(&turn).is_none_or(String::is_empty) {
                 out.note(format!("Heard nothing in {turn}"));
+            } else if !cancelled {
+                out.note(format!("The reply to {turn} timed out"));
+                self.fallback(turn, r#gen, 0);
             }
         }
         self.expire_response(out, now);
