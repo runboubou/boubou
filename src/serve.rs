@@ -29,7 +29,7 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -81,7 +81,7 @@ const CERTIFICATE_DAYS: u32 = 397;
 /// How long a robot or program without the key waits for the person to let it in. Tests wait
 /// out an unanswered question.
 const ASKING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
-/// How long a text waiting to be read listens to its program before it looks at the line again.
+/// How often to recheck a connection waiting for approval or for its turn to read aloud.
 const WAITING: Duration = Duration::from_millis(20);
 
 /// A plain or TLS connection.
@@ -104,8 +104,8 @@ struct Desk {
     /// The model server's own API for robots and programs, where it has one.
     api: Option<Api>,
     allowed: Arc<Allowed>,
-    /// Robots and programs without the key, for the person to answer.
-    asks: Sender<Ask>,
+    /// Dropping the door releases anyone still waiting for a terminal answer.
+    asks: Weak<Prompts>,
 }
 
 impl Desk {
@@ -113,22 +113,56 @@ impl Desk {
         (!self.seated.swap(true, Ordering::SeqCst)).then(|| Seat(Arc::clone(self)))
     }
 
-    /// Whether a robot or program at `peer` that came without the key may talk: one the person
-    /// let in before may, and another once the person agrees.
-    fn lets_in(&self, peer: IpAddr) -> bool {
-        if self.allowed.contains(peer) {
-            return true;
-        }
-        let (answer, answered) = mpsc::channel();
+    /// Keep the connection available for a final check when the person answers, even
+    /// if the request thread is still waiting for that answer.
+    fn lets_in<S: Stream + 'static>(
+        &self,
+        peer: IpAddr,
+        mut stream: S,
+        socket: &TcpStream,
+        frames: &mut Vec<u8>,
+    ) -> Result<(S, bool)> {
         let until = Instant::now() + ASKING;
-        self.asks
-            .send(Ask {
-                peer,
+        socket.set_nonblocking(true)?;
+        let allowed = if self.allowed.contains(peer) {
+            true
+        } else {
+            let client = Arc::new(Mutex::new(Some((stream, Vec::new()))));
+            let live = {
+                let client = client.clone();
+                move || {
+                    let mut client = client.lock().unwrap();
+                    client.take_if(|(stream, frames)| !connected(stream, frames));
+                    client.is_some()
+                }
+            };
+            let (answer, replies) = mpsc::channel();
+            let waiter = Waiter {
                 until,
+                connected: Box::new(live.clone()),
                 answer,
-            })
-            .is_ok()
-            && answered.recv_timeout(ASKING).unwrap_or(false)
+            };
+            self.asks
+                .upgrade()
+                .context("Server stopped")?
+                .join(peer, waiter);
+            let allowed = loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() || !live() {
+                    break false;
+                }
+                match replies.recv_timeout(left.min(WAITING)) {
+                    Ok(answer) => break answer,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            };
+            (stream, *frames) = client.lock().unwrap().take().context("The robot left")?;
+            allowed
+        };
+        ensure!(connected(&mut stream, frames), "The robot left");
+        socket.set_nonblocking(false)?;
+        Ok((stream, allowed && Instant::now() < until))
     }
 
     /// Waits until the texts that came before this one are read, keeping in `request` what
@@ -167,11 +201,88 @@ pub struct Api {
     pub voices: String,
 }
 
-/// A robot or program without the key, waiting `until` for the person's answer.
-struct Ask {
-    peer: IpAddr,
+/// Each upgrade has its own deadline, including time spent behind another question.
+struct Waiter {
     until: Instant,
+    connected: Box<dyn Fn() -> bool + Send>,
     answer: Sender<bool>,
+}
+
+impl Waiter {
+    fn live(&self) -> bool {
+        (self.connected)() && Instant::now() < self.until
+    }
+}
+
+struct Prompt {
+    peer: IpAddr,
+    /// The first request identifies this question even if a retry outlives it.
+    id: ThreadId,
+    waiting: Vec<Waiter>,
+}
+
+#[derive(Default)]
+struct Prompts(Mutex<VecDeque<Prompt>>);
+
+impl Prompts {
+    fn pending(&self) -> MutexGuard<'_, VecDeque<Prompt>> {
+        let mut prompts = self.0.lock().unwrap();
+        prompts.retain_mut(|prompt| {
+            prompt.waiting.retain(Waiter::live);
+            !prompt.waiting.is_empty()
+        });
+        prompts
+    }
+
+    fn join(&self, peer: IpAddr, waiter: Waiter) {
+        // Only overlapping retries share an answer. Once the last caller has left,
+        // even the same address must get a new question.
+        let mut prompts = self.pending();
+        if let Some(prompt) = prompts.iter_mut().find(|prompt| prompt.peer == peer) {
+            prompt.waiting.push(waiter);
+        } else {
+            prompts.push_back(Prompt {
+                peer,
+                id: thread::current().id(),
+                waiting: vec![waiter],
+            });
+        }
+    }
+
+    fn next(&self) -> Option<(ThreadId, IpAddr)> {
+        self.pending().front().map(|p| (p.id, p.peer))
+    }
+
+    fn finish(&self, id: ThreadId) -> Vec<Waiter> {
+        let mut prompts = self.0.lock().unwrap();
+        if prompts.front().is_none_or(|p| p.id != id) {
+            return Vec::new();
+        }
+        let mut waiting = prompts.pop_front().unwrap().waiting;
+        drop(prompts);
+        waiting.retain(Waiter::live);
+        waiting
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+}
+
+/// Read through TLS so a close_notify counts even if the TCP socket stays open.
+/// Keep any early frames for the relay, bounding the buffer while approval is pending.
+fn connected(stream: &mut impl Read, frames: &mut Vec<u8>) -> bool {
+    let mut buffer = [0; 1024];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => return false,
+            Ok(n) if frames.len() + n <= MAX_MESSAGE => frames.extend_from_slice(&buffer[..n]),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            _ => return false,
+        }
+    }
 }
 
 /// Addresses of the robots and programs the person let in without the key. They are kept
@@ -497,12 +608,10 @@ impl Guest {
 pub struct Door {
     arrivals: Receiver<Guest>,
     returning: Cell<bool>,
-    asks: Receiver<Ask>,
+    asks: Arc<Prompts>,
     allowed: Arc<Allowed>,
     /// Addresses the person turned away since this start.
     refused: RefCell<HashSet<IpAddr>>,
-    /// Robots and programs from other addresses that came while the person was asked.
-    later: RefCell<VecDeque<Ask>>,
 }
 
 impl Door {
@@ -619,7 +728,7 @@ impl Door {
         accept: fn(TcpStream, &Arc<Desk>) -> Result<Option<Guest>>,
     ) -> Result<Self> {
         let allowed = Arc::new(Allowed::load(cache)?);
-        let (asks, asked) = mpsc::channel();
+        let asks = Arc::new(Prompts::default());
         let desk = Arc::new(Desk {
             key,
             require_key,
@@ -628,7 +737,7 @@ impl Door {
             identity,
             api,
             allowed: allowed.clone(),
-            asks,
+            asks: Arc::downgrade(&asks),
         });
         let (admitted, arrivals) = mpsc::channel();
         thread::Builder::new()
@@ -652,10 +761,9 @@ impl Door {
         Ok(Self {
             arrivals,
             returning: Cell::new(false),
-            asks: asked,
+            asks,
             allowed,
             refused: RefCell::default(),
-            later: RefCell::default(),
         })
     }
 
@@ -685,25 +793,8 @@ impl Door {
         }
         while !stopped.load(Ordering::SeqCst) {
             crate::update::notice();
-            let later = self.later.borrow_mut().pop_front();
-            if let Some(ask) = later.or_else(|| self.asks.try_recv().ok()) {
-                // Keys answer the question one at a time, without echo, from the first one asked.
-                let mut raw = false;
-                let settled = self.settle(ask, || {
-                    if !raw {
-                        // Without a terminal to ask in, the robot is turned away; Boubou goes on.
-                        if let Err(error) = crossterm::terminal::enable_raw_mode() {
-                            eprint!("\r\nCannot ask in this terminal: {error}.");
-                            return Ok(Some(false));
-                        }
-                        raw = true;
-                    }
-                    pressed(stopped, &mut idle)
-                });
-                if raw {
-                    crossterm::terminal::disable_raw_mode()?;
-                }
-                settled?;
+            if let Some(ask) = self.asks.next() {
+                self.settle(ask, stopped, || self.prompt(ask, stopped, &mut idle))?;
                 continue;
             }
             if let Ok(guest) = self.arrivals.recv_timeout(Duration::from_millis(20)) {
@@ -711,46 +802,80 @@ impl Door {
             }
             idle()?;
         }
+        self.asks.0.lock().unwrap().clear();
         Ok(None)
     }
 
-    /// Answers a robot or program that came without the key: as the person answered for its
-    /// address before, or once `decide` returns their answer. Robots come back when their
-    /// handshake times out, so every visit from the address waits for the same answer, and the
-    /// question is dropped once none is waiting any more.
-    fn settle(&self, ask: Ask, mut decide: impl FnMut() -> Result<Option<bool>>) -> Result<()> {
-        let peer = ask.peer;
-        let mut waiting = vec![ask];
-        let allowed = if self.allowed.contains(peer) {
-            true
-        } else if self.refused.borrow().contains(&peer) {
-            false
-        } else {
-            let ink = Ink::detect();
-            let asks = format!("A device at {peer} asks to use Realtime without the key.");
-            eprint!(
-                "{}\r\n     {}Let it in? [y/N]{} ",
-                ink.event('?', &asks),
-                ink.bold,
-                ink.reset
-            );
-            let answer = loop {
-                while let Ok(ask) = self.asks.try_recv() {
-                    match ask.peer == peer {
-                        true => waiting.push(ask),
-                        false => self.later.borrow_mut().push_back(ask),
-                    }
+    fn prompt(
+        &self,
+        ask: (ThreadId, IpAddr),
+        stopped: &AtomicBool,
+        idle: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<bool>> {
+        use std::os::fd::AsFd;
+        let _terminal = match crate::Terminal::enter() {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                eprintln!("Cannot ask in this terminal: {error}.");
+                return Ok(Some(false));
+            }
+        };
+        // Read directly from the terminal. A cursor report can hide a late key
+        // in crossterm's event queue until the next keypress.
+        let mut input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let mut shown = false;
+        while !stopped.load(Ordering::SeqCst) && self.asks.next() == Some(ask) {
+            if crate::terminal_input(if shown { WAITING } else { Duration::ZERO })? {
+                let mut keys = [0; 1024];
+                let read = input.read(&mut keys)?;
+                ensure!(read != 0, "The terminal closed.");
+                let keys = &keys[..read];
+                if keys.contains(&b'\x03') {
+                    // Ctrl+C takes precedence, even while draining old keys.
+                    stopped.store(true, Ordering::SeqCst);
+                    return Ok(None);
                 }
-                // Dropping a visit's answer turns it away.
-                waiting.retain(|ask| Instant::now() < ask.until);
-                if waiting.is_empty() {
-                    break None;
+                // Ignore terminal status reports.
+                if shown && !keys.starts_with(b"\x1b[") {
+                    return Ok(Some(matches!(keys[0], b'y' | b'Y')));
                 }
-                if let Some(answer) = decide()? {
-                    break Some(answer);
-                }
-            };
-            // Lines start over by hand while keys are read raw.
+            } else if shown {
+                idle()?;
+            } else {
+                let ink = Ink::detect();
+                let peer = ask.1;
+                let asks = format!("A device at {peer} asks to use Realtime without the key.");
+                eprint!(
+                    "{}\r\n     {}Let it in? [y/N]{} ",
+                    ink.event('?', &asks),
+                    ink.bold,
+                    ink.reset
+                );
+                shown = true;
+            }
+        }
+        Ok(None)
+    }
+
+    fn settle(
+        &self,
+        (id, peer): (ThreadId, IpAddr),
+        stopped: &AtomicBool,
+        decide: impl FnOnce() -> Result<Option<bool>>,
+    ) -> Result<()> {
+        let known = self
+            .allowed
+            .contains(peer)
+            .then_some(true)
+            .or_else(|| self.refused.borrow().contains(&peer).then_some(false));
+        let answer = match known {
+            Some(known) => Some(known),
+            None => decide()?,
+        };
+        // The last caller may have left or timed out while the key was being read.
+        let waiting = self.asks.finish(id);
+        let answer = answer.filter(|_| !waiting.is_empty() && !stopped.load(Ordering::SeqCst));
+        if known.is_none() {
             let (mark, said) = match answer {
                 Some(true) => {
                     self.allowed.add(peer)?;
@@ -765,34 +890,13 @@ impl Door {
                     "stopped asking. It is asked about again when it returns",
                 ),
             };
-            eprint!("\r\n{}\r\n", ink.event(mark, &format!("{peer} {said}.")));
-            answer == Some(true)
-        };
-        for ask in waiting {
-            // The robot or program may have stopped waiting.
-            let _ = ask.answer.send(allowed);
+            eprintln!("{}", Ink::detect().event(mark, &format!("{peer} {said}.")));
+        }
+        for waiter in waiting {
+            let _ = waiter.answer.send(answer == Some(true));
         }
         Ok(())
     }
-}
-
-/// The person's answer when they press a key within a moment: `y` lets the robot in, and any
-/// other key turns it away, as does stopping Boubou: by Ctrl+C here, or by a signal from
-/// elsewhere, without waiting for a key. Keeps the model's session alive.
-fn pressed(stopped: &AtomicBool, idle: &mut impl FnMut() -> Result<()>) -> Result<Option<bool>> {
-    use crossterm::event::{Event, KeyCode, KeyModifiers};
-    if stopped.load(Ordering::SeqCst) {
-        return Ok(Some(false));
-    }
-    if let Some(Event::Key(key)) = crate::next_event(Duration::from_millis(20))? {
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            stopped.store(true, Ordering::SeqCst);
-            return Ok(Some(false));
-        }
-        return Ok(Some(matches!(key.code, KeyCode::Char('y' | 'Y'))));
-    }
-    idle()?;
-    Ok(None)
 }
 
 /// Makes `folder` and holds it until the returned file is dropped, so that two starts at once
@@ -1160,6 +1264,7 @@ enum Refusal {
     Method(&'static str),
     Upgrade,
     TlsRequired,
+    DeviceDenied,
     KeyInUrl,
     InvalidKey,
     AmbiguousCredentials,
@@ -1189,6 +1294,11 @@ impl Refusal {
                 "403 Forbidden",
                 "tls_required",
                 "Use HTTPS or WSS to connect over the network.",
+            ),
+            Self::DeviceDenied => (
+                "403 Forbidden",
+                "device_denied",
+                "Ask the person running Boubou for approval or use WSS with the API key.",
             ),
             Self::KeyInUrl => (
                 "400 Bad Request",
@@ -1221,7 +1331,7 @@ impl Refusal {
             ),
         };
         let kind = match self {
-            Self::TlsRequired => "permission_error",
+            Self::TlsRequired | Self::DeviceDenied => "permission_error",
             Self::InvalidKey => "authentication_error",
             Self::Busy => "conflict_error",
             _ => "invalid_request_error",
@@ -1321,6 +1431,7 @@ fn answer(
             return Refusal::Upgrade.send(&mut stream, cors, head_only);
         }
 
+        let mut early = Vec::new();
         match route.access(
             parsed.headers,
             query,
@@ -1338,8 +1449,13 @@ fn answer(
             Ok(Access::Granted) => {}
             Ok(Access::DeviceApproval) => {
                 // Never ask about a device when this model has no Realtime API.
-                if desk.api.is_none() || !desk.lets_in(peer) || closed(socket) {
+                if desk.api.is_none() {
                     return Refusal::NotFound.send(&mut stream, cors, head_only);
+                }
+                let allowed;
+                (stream, allowed) = desk.lets_in(peer, stream, socket, &mut early)?;
+                if !allowed {
+                    return Refusal::DeviceDenied.send(&mut stream, cors, head_only);
                 }
             }
         }
@@ -1382,6 +1498,7 @@ fn answer(
             Some(desk.turn(&mut stream, &mut request)?)
         } else {
             request = realtime_request(query, parsed.headers, &request[head..]);
+            request.extend(early);
             None
         };
         let Some(_seat) = desk.seat() else {
@@ -1641,14 +1758,6 @@ impl<S: Write> Drop for Stamped<S> {
     }
 }
 
-/// Whether the other side closed `socket`, as a robot does that stopped waiting to be let in.
-fn closed(socket: &TcpStream) -> bool {
-    let _ = socket.set_nonblocking(true);
-    let closed = matches!(socket.peek(&mut [0]), Ok(0));
-    let _ = socket.set_nonblocking(false);
-    closed
-}
-
 /// Compares without stopping at the first difference.
 fn same(given: &str, key: &str) -> bool {
     given.len() == key.len()
@@ -1735,7 +1844,7 @@ mod tests {
         (door, link)
     }
 
-    fn lan_tls(cache: &Path, link: &str) -> impl Stream {
+    fn lan_tls(cache: &Path, link: &str) -> StreamOwned<rustls::ClientConnection, TcpStream> {
         let root = fs::read(cache.join(format!("serve/{LAN}/certificate.der"))).unwrap();
         let port = address(link).parse::<SocketAddr>().unwrap().port();
         client(&root, IpAddr::from(LAN).into(), port)
@@ -1828,20 +1937,42 @@ mod tests {
         }
     }
 
-    /// Visits without the key while the person answers as `decide` says, when asked. Returns
-    /// what the visit got and the address the door asked about.
+    fn question(door: &Door) -> (ThreadId, IpAddr) {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(ask) = door.asks.next() {
+                return ask;
+            }
+            assert!(Instant::now() < until, "Nobody was asked");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn another_robot(door: &Door) -> Receiver<bool> {
+        let (answer, replies) = mpsc::channel();
+        door.asks.join(
+            Ipv4Addr::new(192, 168, 1, 8).into(),
+            Waiter {
+                until: Instant::now() + Duration::from_secs(5),
+                connected: Box::new(|| true),
+                answer,
+            },
+        );
+        replies
+    }
+
+    /// Visits without the key while the person answers as `decide` says, when asked.
     fn asking<T: Send>(
         door: &Door,
-        decide: impl FnMut() -> Result<Option<bool>>,
+        decide: impl FnOnce() -> Result<Option<bool>>,
         visit: impl FnOnce() -> T + Send,
-    ) -> (T, IpAddr) {
+    ) -> T {
         thread::scope(|scope| {
             let visitor = scope.spawn(visit);
-            let ask = door.asks.recv_timeout(Duration::from_secs(5));
-            let ask = ask.expect("Nobody was asked");
-            let peer = ask.peer;
-            door.settle(ask, decide).unwrap();
-            (visitor.join().unwrap(), peer)
+            let ask = question(door);
+            assert_eq!(ask.1, ROBOT);
+            door.settle(ask, &AtomicBool::new(false), decide).unwrap();
+            visitor.join().unwrap()
         })
     }
 
@@ -2345,7 +2476,7 @@ mod tests {
             ] {
                 api_error(&request, 400, "invalid_request");
             }
-            assert!(door.asks.try_recv().is_err());
+            assert!(door.asks.is_empty());
         }
     }
 
@@ -2372,6 +2503,7 @@ mod tests {
             (false, true, "", split, true, other),
             (false, true, "", bearer, false, other),
             (true, false, "", standard, true, other),
+            (true, false, "", String::new(), false, ""),
             (
                 true,
                 true,
@@ -2421,9 +2553,18 @@ mod tests {
                 "GET /v1/realtime?model=boubou{query} HTTP/1.1\r\n{UPGRADE}{origin}{fields}\
                  Cookie: private\r\n{EXT}; client_max_window_bits\r\n\r\n"
             );
-            client
-                .write_all(&[head.as_bytes(), FRAME].concat())
-                .unwrap();
+            if fields.is_empty() && query.is_empty() {
+                // A robot may send its first frame while the approval prompt is open.
+                client.write_all(head.as_bytes()).unwrap();
+                let ask = question(&door);
+                client.write_all(FRAME).unwrap();
+                door.settle(ask, &AtomicBool::new(false), || Ok(Some(true)))
+                    .unwrap();
+            } else {
+                client
+                    .write_all(&[head.as_bytes(), FRAME].concat())
+                    .unwrap();
+            }
             let mut reply = Vec::new();
             if let Err(error) = client.read_to_end(&mut reply) {
                 // The relay closes the underlying socket without a TLS close_notify.
@@ -2448,7 +2589,7 @@ mod tests {
             for name in ["authorization:", "sec-websocket-protocol:", "cookie:"] {
                 assert!(!sent.to_ascii_lowercase().contains(name));
             }
-            assert!(door.asks.try_recv().is_err());
+            assert!(door.asks.is_empty());
         }
         fs::remove_dir_all(cache).unwrap();
     }
@@ -2523,7 +2664,7 @@ mod tests {
                 } else {
                     api_error(&reply, 400, "unsupported_profile");
                 }
-                assert!(door.asks.try_recv().is_err());
+                assert!(door.asks.is_empty());
             }
         }
         server.set_nonblocking(true).unwrap();
@@ -2600,7 +2741,7 @@ mod tests {
         api_error(&request(link, &format!("{speech}\r\n")), 409, "busy");
         server.set_nonblocking(true).unwrap();
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-        assert!(door.asks.try_recv().is_err());
+        assert!(door.asks.is_empty());
     }
 
     #[test]
@@ -2675,7 +2816,7 @@ mod tests {
         api_error(&post(&url, web), 400, "key_in_url");
         api_error(&post("", &format!("{web}{auth}")), 409, "busy");
         api_refusal(&post("", "Authorization: Bearer unused\r\n"), 409, "busy");
-        assert!(door.asks.try_recv().is_err());
+        assert!(door.asks.is_empty());
         server.set_nonblocking(true).unwrap();
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
@@ -2716,8 +2857,8 @@ mod tests {
             upload.read_to_string(&mut reply).unwrap();
             api_error(&reply, status, code);
         }
-        assert!(door.asks.try_recv().is_err());
-        assert!(network.asks.try_recv().is_err());
+        assert!(door.asks.is_empty());
+        assert!(network.asks.is_empty());
         server.set_nonblocking(true).unwrap();
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
@@ -2775,7 +2916,7 @@ mod tests {
                     _ => api_refusal(&reply, 409, "busy"),
                 }
             }
-            assert!(door.asks.try_recv().is_err());
+            assert!(door.asks.is_empty());
         }
         server.set_nonblocking(true).unwrap();
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
@@ -2856,7 +2997,7 @@ mod tests {
                 let offer =
                     format!("{UPGRADE}Sec-WebSocket-Protocol: realtime, {KEY_PROTOCOL}{key}\r\n");
                 api_error(&ask("GET /v1/realtime", &offer), 403, "tls_required");
-                assert!(door.asks.try_recv().is_err());
+                assert!(door.asks.is_empty());
             }
         }
         server.set_nonblocking(true).unwrap();
@@ -2896,12 +3037,12 @@ mod tests {
                 } else {
                     assert_eq!(status(keyed), 400);
                 }
-                assert!(door.asks.try_recv().is_err());
+                assert!(door.asks.is_empty());
             }
         }
         let (door, link) = lan(&cache, offers(server), false);
         let _robot = realtime(&link, "", Some("DUMMY"), None).unwrap();
-        assert!(door.asks.try_recv().is_err());
+        assert!(door.asks.is_empty());
         fs::remove_dir_all(cache).unwrap();
     }
 
@@ -2962,12 +3103,12 @@ mod tests {
                 status(realtime(&link, "?key=wrong", Some("DUMMY"), None)),
                 403
             );
-            assert!(door.asks.try_recv().is_err());
+            assert!(door.asks.is_empty());
         }
         let (liquid, link) = lan(&cache, None, false);
         assert_eq!(status(realtime(&link, "", None, None)), 404);
         assert_eq!(status(realtime(&link, "", Some("wrong"), None)), 403);
-        assert!(liquid.asks.try_recv().is_err());
+        assert!(liquid.asks.is_empty());
         server.set_nonblocking(true).unwrap();
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         fs::remove_dir_all(cache).unwrap();
@@ -2996,7 +3137,7 @@ mod tests {
         }
         assert_eq!(status(realtime(&link, "?key=wrong", Some(key), SITE)), 400);
         assert_eq!(status(realtime(&link, "", Some("DUMMY"), None)), 401);
-        assert!(door.asks.try_recv().is_err());
+        assert!(door.asks.is_empty());
         // A model without a Realtime API has nothing to offer them.
         let (_other, other) = local();
         assert_eq!(
@@ -3160,54 +3301,148 @@ mod tests {
     }
 
     #[test]
+    fn denied_and_expired_robot_upgrades_never_reach_the_runner() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        for encrypted in [false, true] {
+            let (door, link) = lan(&cache, offers(server.local_addr().unwrap()), false);
+            let visit = || {
+                let head = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n");
+                if encrypted {
+                    exchange(lan_tls(&cache, &link), &head)
+                } else {
+                    request(&link, &head)
+                }
+            };
+            // The request expires even if the person is still answering someone else.
+            let replies = another_robot(&door);
+            let first = question(&door);
+            let started = Instant::now();
+            api_refusal(&visit(), 403, "device_denied");
+            assert!(started.elapsed() >= ASKING);
+            assert_eq!(door.asks.next(), Some(first));
+            door.settle(first, &AtomicBool::new(false), || Ok(Some(false)))
+                .unwrap();
+            assert!(!replies.recv().unwrap());
+            assert!(door.asks.is_empty());
+
+            // A key read across the deadline must not count as a decision.
+            let expired = asking(
+                &door,
+                || {
+                    thread::sleep(ASKING);
+                    Ok(Some(true))
+                },
+                visit,
+            );
+            api_refusal(&expired, 403, "device_denied");
+            assert!(!door.allowed.contains(ROBOT));
+
+            let denied = asking(&door, || Ok(Some(false)), visit);
+            api_refusal(&denied, 403, "device_denied");
+            let again = asking(&door, || panic!("Asked again after a denial"), visit);
+            api_refusal(&again, 403, "device_denied");
+        }
+        assert!(!cache.join("serve/allowed").exists());
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    // A local shutdown can return before the gateway sees the FIN. Wait for the
+    // gateway to close its end while the owner is still deciding.
+    fn leave_robot(stream: &mut TcpStream) -> io::Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.shutdown(Shutdown::Write)?;
+        assert_eq!(stream.read(&mut [0])?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_answer_cannot_authorize_or_refuse_a_new_robot_upgrade() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        for encrypted in [false, true] {
+            for (answer, retry) in [(true, false), (true, true), (false, true)] {
+                let (door, link) = lan(&cache, offers(server.local_addr().unwrap()), false);
+                let head = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n");
+                let mut leave: Box<dyn FnMut() -> io::Result<()>> = if encrypted {
+                    let mut tls = lan_tls(&cache, &link);
+                    tls.sock.set_nodelay(true).unwrap();
+                    tls.write_all(head.as_bytes()).unwrap();
+                    Box::new(move || {
+                        // Only the TLS session closes. The TCP connection stays open.
+                        tls.conn.send_close_notify();
+                        tls.flush()?;
+                        // The gateway may close without a reciprocal close_notify.
+                        match tls.read(&mut [0]) {
+                            Ok(0) => Ok(()),
+                            Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
+                            other => panic!("Expected the gateway to close, got {other:?}"),
+                        }
+                    })
+                } else {
+                    let mut plain = TcpStream::connect(address(&link)).unwrap();
+                    plain.write_all(head.as_bytes()).unwrap();
+                    Box::new(move || leave_robot(&mut plain))
+                };
+                let old = question(&door);
+                let mut back = retry.then(|| TcpStream::connect(address(&link)).unwrap());
+                let stopped = AtomicBool::new(false);
+                door.settle(old, &stopped, || {
+                    leave()?;
+                    if let Some(back) = &mut back {
+                        back.set_read_timeout(Some(Duration::from_secs(5)))?;
+                        back.write_all(head.as_bytes())?;
+                        let until = Instant::now() + Duration::from_secs(5);
+                        while door.asks.next().is_none_or(|q| q == old) {
+                            assert!(Instant::now() < until, "Reused an abandoned prompt");
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                    Ok(Some(answer))
+                })
+                .unwrap();
+                assert!(!door.allowed.contains(ROBOT));
+                assert!(!door.refused.borrow().contains(&ROBOT));
+                if let Some(back) = back {
+                    let fresh = question(&door);
+                    assert_ne!(fresh, old);
+                    door.settle(fresh, &stopped, || Ok(Some(false))).unwrap();
+                    api_refusal(&exchange(back, ""), 403, "device_denied");
+                }
+                assert!(door.asks.is_empty());
+            }
+        }
+        assert!(!cache.join("serve/allowed").exists());
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
     fn a_robot_without_the_key_talks_once_the_person_lets_it_in() {
         let cache = cache();
         let api = model_server();
         let (door, link) = lan(&cache, offers(api), false);
-        let (refused, asked) = asking(
+        // A retry starts while the original is still waiting. The original drops out
+        // during the decision and must not take the seat from the retry.
+        let mut original = TcpStream::connect(address(&link)).unwrap();
+        write!(original, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n").unwrap();
+        let initial = question(&door);
+        let mut socket = asking(
             &door,
-            || Ok(Some(false)),
-            || realtime(&link, "", None, None),
-        );
-        assert_eq!(asked, ROBOT);
-        assert_eq!(status(refused), 404);
-        let not_again = || panic!("Asked again about a robot that was turned away");
-        let (refused, _) = asking(&door, not_again, || {
-            realtime(&link, "", Some("DUMMY"), None)
-        });
-        assert_eq!(status(refused), 404);
-
-        let (door, link) = lan(&cache, offers(api), false);
-        // Settings that take only an address and a port, with an API key of the robot's own.
-        let robot = || realtime(&link, "", Some("DUMMY"), None);
-
-        // Unanswered, it is asked about again when it returns.
-        let (unanswered, _) = asking(&door, || Ok(None), robot);
-        assert_eq!(status(unanswered), 404);
-
-        // A robot that comes back while the person is asked waits for the same answer, and one
-        // that stopped waiting does not take the seat from it.
-        let (let_in, asked) = thread::scope(|scope| {
-            let mut gave_up = TcpStream::connect(address(&link)).unwrap();
-            let request = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n");
-            gave_up.write_all(request.as_bytes()).unwrap();
-            let ask = door.asks.recv_timeout(Duration::from_secs(5)).unwrap();
-            drop(gave_up);
-            let back = scope.spawn(robot);
-            let asked_at = Instant::now();
-            let mut questions = 0;
-            let decide = || {
-                questions += 1;
-                thread::sleep(Duration::from_millis(20));
-                Ok((asked_at.elapsed() > Duration::from_millis(300)).then_some(true))
-            };
-            let peer = ask.peer;
-            door.settle(ask, decide).unwrap();
-            assert!(questions > 1);
-            (back.join().unwrap(), peer)
-        });
-        assert_eq!(asked, ROBOT);
-        let mut socket = let_in.unwrap();
+            || {
+                while door.asks.pending().front().unwrap().waiting.len() < 2 {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(question(&door), initial);
+                leave_robot(&mut original)?;
+                Ok(Some(true))
+            },
+            || realtime(&link, "", Some("DUMMY"), None),
+        )
+        .unwrap();
         assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
         drop(socket);
         assert_eq!(
@@ -3222,29 +3457,41 @@ mod tests {
         assert_eq!(status(realtime(&later, "", None, None)), 409);
         assert_eq!(status(realtime(&later, "", None, SITE)), 403);
         assert_eq!(status(plain(&later, "")), 404);
-        assert!(door.asks.try_recv().is_err());
+        assert!(door.asks.is_empty());
         fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]
-    fn closing_the_terminal_ends_an_admission_prompt() {
-        crate::tests::hang_up(
-            "serve::tests::closing_the_terminal_ends_an_admission_prompt",
-            "waiting for a key",
+    fn an_admission_prompt_ignores_old_keys_and_ends_on_terminal_close() {
+        crate::tests::hang_up_with_input(
+            "serve::tests::an_admission_prompt_ignores_old_keys_and_ends_on_terminal_close",
+            // A terminal cursor report may arrive in the same read as a late key.
+            b"yn\x1b[20;10Ry",
+            &[
+                ("waiting for a fresh key", b"ny"),
+                ("waiting for the next key", b""),
+            ],
             || {
-                let _terminal = crate::Terminal::enter()?;
-                let stopped = AtomicBool::new(false);
-                let mut ready = false;
-                while pressed(&stopped, &mut || {
-                    if !ready {
-                        eprintln!("waiting for a key");
-                        ready = true;
+                let cache = cache();
+                let (door, link) = lan(&cache, offers(model_server()), false);
+                let mut robot = TcpStream::connect(address(&link))?;
+                write!(robot, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n")?;
+                let ask = question(&door);
+                let _other = another_robot(&door);
+                let result = door.wait(&AtomicBool::new(false), || {
+                    if door.asks.next() == Some(ask) {
+                        eprintln!("waiting for a fresh key");
+                    } else {
+                        ensure!(
+                            door.refused.borrow().contains(&ROBOT) && door.asks.next().is_some(),
+                            "An old key answered the question"
+                        );
+                        eprintln!("waiting for the next key");
                     }
                     Ok(())
-                })?
-                .is_none()
-                {}
-                Ok(())
+                });
+                fs::remove_dir_all(cache)?;
+                result.map(drop)
             },
         );
     }
@@ -3270,12 +3517,24 @@ mod tests {
     }
 
     #[test]
-    fn stopping_boubou_answers_an_open_question_without_a_key() {
-        let mut idle = || panic!("Kept waiting after Boubou stopped");
-        assert_eq!(
-            pressed(&AtomicBool::new(true), &mut idle).unwrap(),
-            Some(false)
+    fn stopping_boubou_discards_pending_approvals_without_waiting_for_a_key() {
+        let cache = cache();
+        let (door, link) = lan(&cache, offers(model_server()), false);
+        let mut robot = TcpStream::connect(address(&link)).unwrap();
+        robot
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(robot, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n").unwrap();
+        question(&door);
+        let stopped = AtomicBool::new(true);
+        assert!(
+            door.next_guest(&stopped, || panic!("Kept waiting"))
+                .unwrap()
+                .is_none()
         );
+        api_refusal(&exchange(robot, ""), 403, "device_denied");
+        assert!(!door.allowed.contains(ROBOT) && door.refused.borrow().is_empty());
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]
@@ -3325,7 +3584,7 @@ mod tests {
             api_error(&unvoiced, 400, "unsupported_profile");
             assert!(unvoiced.contains("boubou serve kokoro:82m --local"));
         }
-        assert!(door.asks.try_recv().is_err());
+        assert!(door.asks.is_empty());
     }
 
     #[test]
@@ -3379,7 +3638,7 @@ mod tests {
         for wrong in [post("wrong", ""), list("wrong")] {
             api_error(&request(link, &page(wrong)), 401, "invalid_api_key");
         }
-        assert!(door.asks.try_recv().is_err());
+        assert!(door.asks.is_empty());
         let own = request(
             link,
             &format!(
@@ -3557,7 +3816,7 @@ mod tests {
                 && !allowed.contains("x-unknown")
         );
         assert!(answer.contains("Access-Control-Allow-Private-Network: true\r\n"));
-        assert!(door.asks.try_recv().is_err(), "The person was asked");
+        assert!(door.asks.is_empty(), "The person was asked");
 
         // With the key, the page reads the model it may name, and the sound read for its text.
         let models =
@@ -3608,7 +3867,7 @@ mod tests {
         // The printed key still admits both requests when the owner requires it.
         assert!(request(&keyed.here, &post(site)).ends_with("RIFF"));
         assert!(request(&keyed.here, &upload).ends_with(r#"{"text":"Hi."}"#));
-        assert!(strict.asks.try_recv().is_err());
+        assert!(strict.asks.is_empty());
 
         // During the HTTPS transition a query key still admits a reading.
         let legacy = post(site)
@@ -3616,7 +3875,7 @@ mod tests {
             .replace("/speech ", &format!("/speech?k%65y={key} "));
         assert!(exchange(lan_tls(&cache, &lan_link), &legacy).ends_with("RIFF"));
         assert_eq!(exchange(lan_tls(&cache, &lan_link), &upload), written);
-        assert!(network.asks.try_recv().is_err());
+        assert!(network.asks.is_empty());
         fs::remove_dir_all(cache).unwrap();
 
         // A program is answered as before, and so is a page whose key is wrong, readably.
@@ -3629,7 +3888,7 @@ mod tests {
         assert!(own.starts_with("HTTP/1.1 200 OK\r\n") && !own.contains(ANY_SITE));
         let wrong = models.replace(key, "wrong");
         api_error(&request(link, &wrong), 401, "invalid_api_key");
-        assert!(door.asks.try_recv().is_err());
+        assert!(door.asks.is_empty());
     }
 
     #[test]

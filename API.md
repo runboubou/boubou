@@ -48,10 +48,11 @@ Boubou checks the route, method and upgrade, then the transport and credentials,
 
 | Status and code | What to do |
 |---|---|
-| 404 `not_found` | Check the path. In the default mode, check that a robot without the key has approval. |
+| 404 `not_found` | Check the path. For a robot without a key, check that the model offers Realtime. |
 | 405 `method_not_allowed` | Use the method in `Allow`. |
 | 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. |
 | 403 `tls_required` | Reconnect over HTTPS or WSS before sending a key on the LAN. |
+| 403 `device_denied` | Get approval in the terminal within 60 seconds, including time behind other prompts. Reconnect after a timeout. An explicit denial lasts until Boubou restarts. You can also use WSS with the real key. |
 | 400 `ambiguous_credentials` | Send one key by Bearer header, WebSocket offer or query. Remove duplicates even if they agree. |
 | 400 `key_in_url` | Remove the `key` query parameter entirely, even if its value is empty. Use a Bearer header or the browser offers. |
 | 401 `invalid_api_key` | Use the key printed by `serve`. The two placeholders work only in Bearer headers under the default rules above. |

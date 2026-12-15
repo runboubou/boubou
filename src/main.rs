@@ -890,6 +890,15 @@ mod tests {
     /// Close a real terminal under a separate process, without a controlling-terminal SIGHUP
     /// to hide a stuck reader. The child must leave through the hang-up error, not a signal.
     pub(super) fn hang_up(test: &str, ready: &str, run: impl FnOnce() -> Result<()>) {
+        hang_up_with_input(test, b"", &[(ready, b"")], run);
+    }
+
+    pub(super) fn hang_up_with_input(
+        test: &str,
+        input: &[u8],
+        replies: &[(&str, &[u8])],
+        run: impl FnOnce() -> Result<()>,
+    ) {
         use std::{
             io::{BufRead, BufReader, Read},
             os::{
@@ -928,6 +937,8 @@ mod tests {
                 0
             );
         }
+        let mut master = fs::File::from(master);
+        master.write_all(input).unwrap();
         let (capture, log) = UnixStream::pair().unwrap();
         capture
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -943,10 +954,13 @@ mod tests {
             .unwrap();
         let mut output = String::new();
         let result = (|| -> io::Result<()> {
-            while !output.contains(ready) {
-                if lines.read_line(&mut output)? == 0 {
-                    return Err(io::Error::other("child exited before reading keys"));
+            for &(ready, keys) in replies {
+                while !output.contains(ready) {
+                    if lines.read_line(&mut output)? == 0 {
+                        return Err(io::Error::other("child exited before reading keys"));
+                    }
                 }
+                master.write_all(keys)?;
             }
             drop(master);
             lines.read_to_string(&mut output)?;
