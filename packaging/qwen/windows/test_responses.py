@@ -389,6 +389,28 @@ class ResponsesTest(unittest.TestCase):
                         self.assertEqual(chunk.tools[0].arguments, arguments)
                         self.assertTrue(end.history.complete)
 
+    def test_reference_names_must_be_unique_within_their_scope(self):
+        def part(identifier, value):
+            return {"$id": identifier, "$ref": "#label", "$defs": {"v": {"$anchor": "label", "const": value}}}
+
+        schema = {
+            "$id": "https://example.invalid/root", "type": "object",
+            "properties": {"a": part("https://example.invalid/first", 1), "b": part("second", 2)},
+        }
+        with self.handler() as model:
+            self.http.mode = completed_calls(dict(CALL, arguments='{"a":1,"b":2}'))
+            chunk, _, end = model.process(turn(tools=[dict(TOOL, parameters=schema)]))
+            self.assertEqual(len(chunk.tools), 1)
+            self.assertTrue(end.history.complete)
+            for alias in ("first", "https://example.invalid/first#"):
+                schema["properties"]["b"]["$id"] = alias
+                # Neither definition may win when both have the same ID.
+                for value in (1, 2):
+                    with self.subTest(alias=alias, value=value):
+                        args = json.dumps({"a": value, "b": value})
+                        self.http.mode = completed_calls(dict(CALL, arguments=args))
+                        self.assert_no_call(model, turn(tools=[dict(TOOL, parameters=schema)]))
+
     def test_invalid_or_external_schemas_fail_offline(self):
         with self.handler() as model, patch("urllib.request.urlopen", side_effect=AssertionError) as retrieve:
             self.http.mode = ITEM + COMPLETE
@@ -396,6 +418,8 @@ class ResponsesTest(unittest.TestCase):
                 None, True, {"required": ["label", "label"]}, {"$ref": "#/$defs/missing"},
                 {"$ref": "file:///schema.json"}, {"$dynamicRef": "https://example.invalid/schema"},
                 {"$ref": "https://json-schema.org/draft/2020-12/schema"},
+                {"$defs": {"a": {"$id": "same"}, "b": {"$id": "same"}}},
+                {"$ref": "#x", "$defs": {"a": {"$anchor": "x"}, "b": {"$dynamicAnchor": "x"}}},
                 {"allOf": [{"$schema": "http://json-schema.org/draft-07/schema#"}]},
                 {"$ref": "#/examples/0", "examples": [{"$schema": "http://json-schema.org/draft-07/schema#"}]},
             ):

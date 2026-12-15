@@ -144,6 +144,13 @@ def _validate_parameters(schema, arguments):
             continue
         if "$schema" in current and current["$schema"].removesuffix("#") != Validator.META_SCHEMA["$id"]:
             raise ValueError("Unsupported schema draft")
+        # A registry keeps one entry when two resources claim the same URI.
+        # Check each declaration in its own scope, including relative IDs.
+        if "$id" in current and resolver.lookup("#").contents is not current:
+            raise ValueError("Ambiguous schema ID")
+        for anchor in resource.anchors():
+            if resolver.lookup("#" + anchor.name).contents is not current:
+                raise ValueError("Ambiguous schema anchor")
         for key in ("$ref", "$dynamicRef"):
             if key in current:
                 if not current[key].startswith("#"):
