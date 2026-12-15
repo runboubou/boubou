@@ -11,11 +11,15 @@ from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import torch
+from openai.types.realtime import RealtimeConversationItemFunctionCall
 from speech_to_speech.api.openai_realtime import websocket_router
 from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.LLM.chat import Chat, make_user_message
 from speech_to_speech.pipeline.cancel_scope import CancelScope
-from speech_to_speech.pipeline.events import TranscriptionCompletedEvent
+from speech_to_speech.pipeline.events import (
+    AssistantOutputEvent, ResponseGenerationDoneEvent, TranscriptionCompletedEvent,
+)
+from speech_to_speech.pipeline.history import ResponseHistory
 from speech_to_speech.pipeline.messages import PIPELINE_END
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.VAD.vad_handler import VADHandler
@@ -213,11 +217,87 @@ async def check_prompts(voice):
     await check_reply("You are Mara.")
 
 
+async def check_tool_followups(results, *, early, followup=False):
+    """Deliver results on either side of response.done and inspect the actual model queue."""
+    runner = Runner()
+    service, session = runner.service, runner.session
+    requests = service.text_prompt_queue
+    wire = []
+    runner.transport.send_events.side_effect = wire.extend
+
+    async def user(text):
+        await runner.dispatch({"type": "conversation.item.create", "item": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
+        assert wire[-1].type == "conversation.item.created", wire[-1]
+
+    async def create(**options):
+        assert requests.empty()
+        await runner.dispatch({"type": "response.create", "response": options})
+        assert wire[-1].type == "response.created", wire[-1]
+        request = requests.get_nowait()
+        assert request.prefetch_transaction is None and requests.empty()
+        return request
+
+    async def submit():
+        for call_id, output in results.items():
+            await runner.dispatch({"type": "conversation.item.create", "item": {
+                "type": "function_call_output", "call_id": call_id, "output": output}})
+            assert requests.empty(), (call_id, output)
+
+    tool = {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "tools": [tool]}})
+    await user("Look it up.")
+    key = (await create()).response_key
+    calls = [dict(type="function_call", name="lookup", arguments="{}", call_id=call_id) for call_id in results]
+    history = ResponseHistory.capture(runner.chat, [RealtimeConversationItemFunctionCall(**call) for call in calls],
+                                      after_item_id=runner.chat.history_anchor_id(), complete=True)
+    wire.extend(service.dispatch_pipeline_event(session, AssistantOutputEvent(
+        response_key=key, tools=calls, history=history)))
+    assert [event.call_id for event in wire if event.type == "response.function_call_arguments.done"] == list(results)
+    if early:
+        await submit()
+    # Logical generation can finish while the response still has buffered speech.
+    wire.extend(service.dispatch_pipeline_event(session, ResponseGenerationDoneEvent(
+        response_key=key, call_ids=list(results))))
+    assert requests.empty()
+    wire.extend(service.finish_response(session, response_key=key))
+    if not early:
+        await submit()
+    done, = (event.response for event in wire if event.type == "response.done")
+    assert done.status == "completed" and [item.call_id for item in done.output] == list(results)
+    receipts = [event.item for event in wire if event.type == "conversation.item.created"
+                and event.item.type == "function_call_output"]
+    assert [(item.call_id, item.output) for item in receipts] == list(results.items())
+    assert requests.empty()
+
+    # A session update would otherwise restart prefetch with the new settings.
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "instructions": "Be brief."}})
+    assert wire[-1].type == "session.updated" and requests.empty()
+    if followup:
+        reply = await create(output_modalities=["text"], tools=[])
+        assert reply.response.tools == [] and reply.response.output_modalities == ["text"]
+        service.finish_response(session, response_key=reply.response_key)
+
+    await user("Next turn.")
+    next_turn = await create()
+    assert next_turn.response.tools is None
+    assert [tool.name for tool in next_turn.runtime_config.session.tools] == ["lookup"]
+    items = next_turn.runtime_config.chat.to_responses_api_chat()
+    assert items[-1]["content"][0]["text"] == "Next turn."
+    assert [(item["call_id"], item["output"]) for item in items
+            if item["type"] == "function_call_output"] == list(results.items())
+
+
 if __name__ == "__main__":
     voice = runpy.run_path(sys.argv[1])
+    voice["disable_tool_prefetch"]()
     voice["end_input_on_request"]()
     check_marked_items(voice)
     asyncio.run(check_prompts(voice))
+    for early in (False, True):
+        asyncio.run(check_tool_followups({"call_a": "started"}, early=early))
+        asyncio.run(check_tool_followups({"call_b": "cancelled"}, early=early))
+        asyncio.run(check_tool_followups({"call_c": '{"value":7}', "call_d": "failed"}, early=early, followup=True))
     for soft_ended in (False, True):
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
