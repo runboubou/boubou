@@ -1161,8 +1161,9 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             assert command == "serve"
             # A model told no language still gets Boubou's name instead of upstream's prompt.
             prompt = argv[argv.index("--init_chat_prompt") + 1]
-            assert prompt.startswith("You are Boubou, "), prompt
+            assert prompt == voice["PROMPT"] and prompt.startswith("You are Boubou, "), prompt
             assert argv.count("--init_chat_prompt") == 1, argv
+            assert argv[-2:] == ["--enable_lang_prompt", "false"], argv
             messages = []
             for text in ("Tell me a long story.", "Stop. What is the capital of France?"):
                 chat._append_user_message(messages, text)
@@ -1188,7 +1189,11 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             # A game's tools are called as its instructions say, not sparingly; speaking rules stay.
             assert voice_prompt.VOICE_SYSTEM_PROMPT_TAIL == (
                 "## Voice Rules\n- Keep replies brief.\n- Never mention tools.\n"
+                "- Always reply in English.\n"
             ), voice_prompt.VOICE_SYSTEM_PROMPT_TAIL
+            assert llm.text_prompt.TEXT_SYSTEM_PROMPT_TAIL == (
+                "## Text Rules\n- Use markdown.\n- Always reply in English.\n"
+            )
 
         package = types.ModuleType("speech_to_speech")
         package.__path__ = []
@@ -1224,6 +1229,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
 - If unsure whether a tool is needed, just speak.
 """
         llm.voice_prompt = voice_prompt
+        llm.text_prompt = types.SimpleNamespace(TEXT_SYSTEM_PROMPT_TAIL="## Text Rules\n- Use markdown.\n")
         sys.modules["speech_to_speech.LLM.voice_prompt"] = voice_prompt
         sys.modules["speech_to_speech"] = package
         sys.modules["speech_to_speech.s2s_pipeline"] = pipeline
@@ -1265,7 +1271,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                 "profile": "qwen3-tts:1.7b-customvoice",
             }]))
             voice = runpy.run_path(sys.argv[1])
-            voice["run"]("serve", "qwen3-tts:1.7b-customvoice", cache, manifest)
+            voice["run"]("serve", "qwen3-tts:1.7b-customvoice", cache, manifest, "--enable_lang_prompt")
         # Rules the runner no longer has stop the start rather than leave the game's tools unused.
         try:
             voice["leave_tool_use_to_the_client"]()

@@ -117,14 +117,29 @@ async def push_to_talk():
     assert runner.vad.iterator.min_silence_samples == 16000 * 30
 
 
+def check_prompts(voice):
+    from speech_to_speech.LLM.text_prompt import build_text_system_prompt
+    from speech_to_speech.LLM.voice_prompt import build_voice_system_prompt
+
+    voice["leave_tool_use_to_the_client"]()
+    rule = "Always reply in French."
+    voice["set_reply_language"](rule)
+    for build in (build_voice_system_prompt, build_text_system_prompt):
+        for instructions in (voice["PROMPT"], "You are Grace.", "You are Mara.", "Return JSON only."):
+            prompt = build(instructions)
+            assert prompt.count(instructions) == 1 and prompt.count(rule) == 1, prompt
+            assert prompt.index(instructions) < prompt.index(rule), prompt
+            assert ("You are Boubou" in prompt) == (instructions == voice["PROMPT"]), prompt
+    spoken = build_voice_system_prompt("Persona.")
+    assert "Keep replies brief" in spoken and "Speech is the default" not in spoken, spoken
+    written = build_text_system_prompt("Persona.")
+    assert "Use markdown" in written and "Voice Rules" not in written, written
+
+
 if __name__ == "__main__":
     voice = runpy.run_path(sys.argv[1])
     voice["end_input_on_request"]()
-    voice["leave_tool_use_to_the_client"]()
-    from speech_to_speech.LLM.voice_prompt import build_voice_system_prompt
-
-    rules = build_voice_system_prompt("Persona.")
-    assert "Keep replies brief" in rules and "Speech is the default" not in rules, rules
+    check_prompts(voice)
     for soft_ended in (False, True):
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())

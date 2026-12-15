@@ -252,6 +252,14 @@ def leave_tool_use_to_the_client():
     voice_prompt.VOICE_SYSTEM_PROMPT_TAIL = rules
 
 
+def set_reply_language(rule):
+    """Both prompt builders append their rules after the session or response instructions."""
+    from speech_to_speech.LLM import text_prompt, voice_prompt
+
+    voice_prompt.VOICE_SYSTEM_PROMPT_TAIL += f"- {rule}\n"
+    text_prompt.TEXT_SYSTEM_PROMPT_TAIL += f"- {rule}\n"
+
+
 def end_input_on_request():
     """End the input when Boubou sends `boubou.input_audio_boundary`: at a microphone change, and when
     push to talk is released. The speech heard so far becomes one turn at once, never stitched to
@@ -546,19 +554,21 @@ def run(command, model, cache, manifest, *extra):
                 filter(None, (os.environ.get(key), "127.0.0.1,localhost,::1"))
             )
         options = arguments(model, cache, manifest, work)
-        if "--init_chat_prompt" not in extra:
-            options += ["--init_chat_prompt", f"{PROMPT} {reply_rule(model, options)}"]
+        if not any(arg.partition("=")[0] in ("--init_chat_prompt", "--init-chat-prompt") for arg in extra):
+            options += ["--init_chat_prompt", PROMPT]
         if model.startswith(("kokoro:", "kitten-tts:")):
             link_espeak_data(work)
         from speech_to_speech.s2s_pipeline import run_pipeline_command
         preserve_qwen_user_turns()
         keep_heard_wide_text()
         leave_tool_use_to_the_client()
+        set_reply_language(reply_rule(model, options))
         end_input_on_request()
         read_aloud()
         # Upstream sets this to its package directory during import.
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
-        run_pipeline_command(command, [*options, *extra])
+        # Upstream's optional hint from speech recognition could name a second, different language.
+        run_pipeline_command(command, [*options, *extra, "--enable_lang_prompt", "false"])
 
 
 if __name__ == "__main__":
