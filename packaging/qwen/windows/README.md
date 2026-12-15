@@ -1,4 +1,32 @@
-# Windows T1 speech
+# Windows T1 packaging
+
+## Stage and check the CUDA server
+
+Run [build_llama.py](build_llama.py) with Python 3.11 and network access on
+Windows or Linux. Use a new directory separate from the speech runtime.
+The builder pins the [llama.cpp b11960](https://github.com/ggml-org/llama.cpp/releases/tag/b11960)
+Windows x64 CUDA 13.4 archives and stages only the server, its libraries and
+the llama.cpp and LLVM OpenMP notices. It checks every file before publishing.
+
+On Windows, run these commands from the repository root in PowerShell.
+
+```powershell
+$win = "packaging/qwen/windows"
+$server = "$env:TEMP\Moved server"
+python -B "$win/build_llama.py" "$env:TEMP\llama"
+Move-Item "$env:TEMP\llama" $server
+python -X utf8 -B "$win/check_llama.py" $server
+```
+
+The [check](check_llama.py) needs no weights or CUDA toolkit. It verifies
+the files again, starts the server with an empty PATH, checks its version
+and backend paths, and loads all three NVIDIA DLLs. A CPU-only machine can
+pass with no CUDA device. For inference, select the NVIDIA device explicitly
+and verify offload. Even `-ngl all` can run on CPU.
+
+Use the verified directory as the server's working directory and omit
+`GGML_BACKEND_PATH` from its environment. This build searches both the
+executable directory and the working directory for backends.
 
 ## Stage and check the private Python
 
@@ -65,11 +93,13 @@ adapter. Set `--tts pocket`, `--pocket_tts_device cpu`,
 
 ## Visual C++ deployment
 
-The builder pins Microsoft's Visual Studio 2026 x64 REDIST VSIX and
+The speech builder pins Microsoft's Visual Studio 2026 x64 REDIST VSIX and
 verifies [five DLLs by SHA-256](boubou_speech.py) from release 14.52.37029.
 It replaces Python's older pair beside `python.exe` and redirects
-scikit-learn's CRT and OpenMP preloads there. Players need no installer,
-administrator rights, developer tools or PATH changes for these DLLs.
+scikit-learn's CRT and OpenMP preloads there. The server uses its own copies
+of `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` from the same
+package. Players need no installer, administrator rights, developer tools
+or PATH changes for these DLLs.
 
 Before release, verify the publisher's [license and REDIST rights](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution#visual-c-runtime-files),
 notices and signatures for every shipped file, including the wheels' private
