@@ -217,11 +217,13 @@ impl Drop for Seat {
     }
 }
 
+const DEFAULT_PORT: u16 = 2682;
+
 /// Where `boubou serve` listens.
 #[derive(clap::Args)]
 pub struct Options {
     /// The port that serves the page.
-    #[arg(long, default_value_t = 2682)]
+    #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
     /// Accept connections from this computer only.
     #[arg(long)]
@@ -237,6 +239,26 @@ pub struct Options {
 }
 
 impl Options {
+    /// Keep the listener and access policy when someone copies the startup command.
+    pub fn command_flags(&self, offline: bool) -> String {
+        let mut flags = String::new();
+        if self.port != DEFAULT_PORT {
+            flags.push_str(&format!(" --port {}", self.port));
+        }
+        if self.local {
+            flags.push_str(" --local");
+        }
+        if self.require_key {
+            flags.push_str(" --require-key");
+        }
+        if offline {
+            flags.push_str(" --offline");
+        } else if self.self_signed {
+            flags.push_str(" --self-signed");
+        }
+        flags
+    }
+
     /// Contacts no names service, as `--offline` promises no network.
     pub fn offline(mut self) -> Self {
         self.self_signed = true;
@@ -1102,7 +1124,7 @@ enum Refusal {
     Upgrade,
     InvalidKey,
     AmbiguousCredentials,
-    UnsupportedProfile,
+    UnsupportedProfile { require_key: bool },
     Busy,
 }
 
@@ -1134,10 +1156,14 @@ impl Refusal {
                 "ambiguous_credentials",
                 "Send one API key in the Authorization header or the URL.",
             ),
-            Self::UnsupportedProfile => (
+            Self::UnsupportedProfile { require_key } => (
                 "400 Bad Request",
                 "unsupported_profile",
-                "This model has no voice API. Try boubou serve kokoro:82m --local.",
+                if require_key {
+                    "This model has no voice API. Try boubou serve kokoro:82m --local --require-key."
+                } else {
+                    "This model has no voice API. Try boubou serve kokoro:82m --local."
+                },
             ),
             Self::Busy => (
                 "409 Conflict",
@@ -1283,7 +1309,12 @@ fn answer(
                     Some(&models.to_string()),
                 );
             }
-            (_, None) => return Refusal::UnsupportedProfile.send(&mut stream, cors, head_only),
+            (_, None) => {
+                return Refusal::UnsupportedProfile {
+                    require_key: desk.require_key,
+                }
+                .send(&mut stream, cors, head_only);
+            }
             (Route::Voices, Some(api)) => {
                 return respond(
                     &mut stream,
@@ -1717,6 +1748,15 @@ mod tests {
         let offline = parse("--require-key --offline");
         assert!(offline.require_key && offline.self_signed && !offline.local);
         assert!(!parse("--offline").require_key);
+        assert_eq!(parse("").command_flags(false), "");
+        for flags in [
+            "--local --require-key",
+            "--port 4242 --local --require-key --offline",
+            "--require-key --self-signed",
+        ] {
+            let shown = parse(flags).command_flags(flags.contains("--offline"));
+            assert_eq!(shown, format!(" {flags}"));
+        }
     }
 
     #[test]
@@ -2408,7 +2448,10 @@ mod tests {
                         assert!(reply.starts_with("HTTP/1.1 200 "));
                         assert_eq!(reply.contains(r#""data":[]"#), !modular);
                     }
-                    _ if !modular => api_refusal(&reply, 400, "unsupported_profile"),
+                    _ if !modular => {
+                        api_refusal(&reply, 400, "unsupported_profile");
+                        assert!(reply.contains("boubou serve kokoro:82m --local --require-key"));
+                    }
                     "GET /v1/audio/voices" => assert!(reply.ends_with(VOICES)),
                     _ => api_refusal(&reply, 409, "busy"),
                 }

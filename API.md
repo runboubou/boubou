@@ -2,7 +2,9 @@
 
 The printed API URL already ends in `/v1`. Use the paths below relative to that base. Send the key once as `Authorization: Bearer <key>`. The Realtime WebSocket link from `serve` already includes the key in `?key=`. Keep that link private and omit the header when using it.
 
-On a shared computer or behind a proxy, run `boubou serve kokoro:82m --local --require-key`. Every API client needs the printed key, including local apps and previously approved robots. This applies to every operation below, even model discovery on Liquid. Boubou skips approval prompts and keeps saved approvals for future runs. Browser preflights, the phone page and `/talk` keep their usual rules.
+On a shared computer or behind a proxy, check that `boubou serve --help` lists `--require-key`. Run `boubou serve kokoro:82m --local --require-key`. Put BouBou options before any pipeline overrides such as `--tts`.
+
+With `--require-key`, every API client needs the printed key, including local apps and previously approved robots. This applies to every operation below, even model discovery on Liquid. Boubou skips approval prompts and keeps saved approvals for future runs. Browser preflights, the phone page and `/talk` keep their usual rules.
 
 `--require-key` also works with `--offline`. To connect over the LAN, omit `--local` and use HTTPS or WSS with a certificate your client trusts. With `--offline` or `--self-signed`, Boubou uses its own certificate.
 
@@ -27,7 +29,7 @@ Boubou checks the route and credentials before asking for device approval or res
 | 400 `invalid_request` | Use a WebSocket client for Realtime and ordinary HTTP for the other paths. |
 | 400 `ambiguous_credentials` | Remove duplicate headers or query keys, even if they agree. Use only one source. |
 | 401 `invalid_api_key` | Use the key printed by `serve`. The two placeholders work only in Bearer headers under the default rules above. |
-| 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, try `boubou serve kokoro:82m --local`. |
+| 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. |
 | 409 `busy` | Wait for the active request or conversation to finish. |
 
 For both audio POSTs, disable automatic retries in the OpenAI SDK (`max_retries=0` in Python or `maxRetries: 0` in JavaScript). If the reply is lost, the work may already have started.
