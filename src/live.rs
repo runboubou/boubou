@@ -285,7 +285,7 @@ pub(super) fn microphone(
     if !progress::finish(&progress::ready(language)) {
         eprintln!("Ready. Speak {language}.");
     }
-    converse(model, &mut audio, &captured, stopped, manual, game)
+    converse(model, &mut audio, &captured, stopped, manual, game, None)
 }
 
 pub(super) fn converse(
@@ -295,6 +295,7 @@ pub(super) fn converse(
     stopped: &AtomicBool,
     manual: bool,
     mut game: Option<&mut Game>,
+    door: Option<&crate::serve::Door>,
 ) -> Result<()> {
     let _terminal = Terminal::enter()?;
     let mut panel = Panel::new(manual);
@@ -330,7 +331,11 @@ pub(super) fn converse(
             }
         }
         let linked = game.as_ref().is_some_and(|game| game.linked());
-        if let Some(Event::Key(key)) = next_event(Duration::ZERO)? {
+        let event = match door {
+            Some(door) => door.phone_event(|line| panel.notice(line))?,
+            None => next_event(Duration::ZERO)?,
+        };
+        if let Some(Event::Key(key)) = event {
             match key.code {
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     stopped.store(true, Ordering::SeqCst);

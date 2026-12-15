@@ -871,6 +871,7 @@ fn from_browser(
             stopped,
             false,
             None,
+            Some(&door),
         );
         if !browser.left() {
             return result;

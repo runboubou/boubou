@@ -53,7 +53,7 @@ impl Robot {
         };
         format!(
             "{asks}\r\n     If this address is reassigned, another device can use the approval.\r\n\
-             {warning}     {}{CHOICES}{} ",
+             {warning}     {MANAGE}\r\n     {}{CHOICES}{} ",
             ink.bold, ink.reset
         )
     }
@@ -71,8 +71,9 @@ impl fmt::Display for Robot {
 }
 
 pub(super) const CHOICES: &str = "Deny (Enter)   Allow until exit (Y)   Remember until revoked (R)";
+pub(super) const MANAGE: &str = "Press L to list or revoke robot approvals.";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum Decision {
     Deny,
     UntilExit,
@@ -146,11 +147,38 @@ pub(super) enum Input {
     Control,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Key {
+    Plain(u8),
+    Menu,
+    Ignore,
+}
+
+impl Key {
+    pub(super) fn decision(self) -> Option<Decision> {
+        match self {
+            Self::Plain(b'y' | b'Y') => Some(Decision::UntilExit),
+            Self::Plain(b'r' | b'R') => Some(Decision::Remember),
+            Self::Plain(b'\x1b' | b'\x03') | Self::Menu | Self::Ignore => None,
+            Self::Plain(_) => Some(Decision::Deny),
+        }
+    }
+}
+
 impl Input {
-    pub(super) fn read(&mut self, keys: &[u8]) -> Option<Decision> {
-        let &first = keys.first()?;
-        let plain = matches!(self, Self::Plain) && !matches!(first, b'\x1b' | 0x9b | 0x8f);
-        for &key in keys {
+    pub(super) fn read(&mut self, keys: &[u8], mut manage: impl FnMut(u8) -> bool) -> Key {
+        if keys.contains(&b'\x03') {
+            return Key::Plain(b'\x03');
+        }
+        let mut action = Key::Ignore;
+        for (index, &key) in keys.iter().enumerate() {
+            let plain = match self {
+                Self::Plain => !matches!(key, b'\x1b' | 0x9b | 0x8f),
+                // Esc pauses a phone. Keep watching for a split CSI or SS3,
+                // but allow the owner to resume or list after a standalone Esc.
+                Self::Escape => matches!(key, b'\r' | b'\n' | b'l' | b'L'),
+                Self::Control => false,
+            };
             *self = match (&*self, key) {
                 (_, b'\x1b') => Self::Escape,
                 (_, 0x9b | 0x8f) | (Self::Escape, b'[' | b'O') | (Self::Control, 0x20..=0x3f) => {
@@ -158,13 +186,106 @@ impl Input {
                 }
                 _ => Self::Plain,
             };
+            if plain && manage(key) {
+                action = Key::Menu;
+            } else if index == 0 && (plain || keys == b"\x1b") {
+                // Only the first fresh key can answer. A control sequence, menu
+                // selection or second answer never spills into another prompt.
+                action = Key::Plain(key);
+            }
         }
-        // Never carry a second key over to the next question.
-        plain.then_some(match first {
-            b'y' | b'Y' => Decision::UntilExit,
-            b'r' | b'R' => Decision::Remember,
-            _ => Decision::Deny,
-        })
+        action
+    }
+}
+
+/// Numbers refer to the displayed snapshot, even if another instance edits the
+/// file before Enter. A temporary and a saved approval may share an address.
+#[derive(Default)]
+pub(super) struct Menu {
+    rows: Option<Vec<(Robot, Decision)>>,
+    number: String,
+}
+
+impl Menu {
+    pub(super) fn open(&self) -> bool {
+        self.rows.is_some()
+    }
+
+    pub(super) fn key(
+        &mut self,
+        key: u8,
+        approvals: &Approvals,
+        active: bool,
+        mut say: impl FnMut(&str),
+    ) -> bool {
+        if matches!(key, b'l' | b'L') {
+            self.number.clear();
+            say("Robot approvals");
+            let rows = approvals.list(active, &mut say);
+            if rows.is_empty() {
+                say("No approvals to list. Press Enter to return.");
+            } else {
+                say("Type a number and press Enter to revoke. Enter alone cancels.");
+            }
+            self.rows = Some(rows);
+            return true;
+        }
+        if !self.open() {
+            return false;
+        }
+        match key {
+            b'\r' | b'\n' => self.submit(approvals, say),
+            8 | 127 => {
+                self.number.pop();
+                say(&format!("Selected [{}]", self.number));
+            }
+            b'0'..=b'9' if self.number.len() < 20 => {
+                self.number.push(key.into());
+                say(&format!("Selected [{}]", self.number));
+            }
+            _ => self.number = "?".into(),
+        }
+        true
+    }
+
+    fn submit(&mut self, approvals: &Approvals, mut say: impl FnMut(&str)) {
+        let rows = self.rows.take().unwrap();
+        if self.number.is_empty() {
+            say("No approval changed.");
+            return;
+        }
+        let choice = self
+            .number
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1));
+        let Some(&(robot, lifetime)) = choice.and_then(|i| rows.get(i)) else {
+            say("Unknown number. No approval changed. Press L to try again.");
+            return;
+        };
+        if let Err(error) = approvals.revoke(robot, lifetime) {
+            say(&format!(
+                "The remembered approval for {robot} is inactive here."
+            ));
+            say(
+                "Could not remove it from serve/grants.json. It may still work elsewhere or after restart.",
+            );
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::WouldBlock)
+            {
+                say("The cache is busy. Press L to retry.");
+            } else {
+                say("Check the file and its owner-only permissions, then press L to retry.");
+            }
+        } else {
+            let name = if lifetime == Decision::Remember {
+                "remembered"
+            } else {
+                "temporary"
+            };
+            say(&format!("Revoked the {name} approval for {robot}."));
+        }
     }
 }
 
@@ -304,6 +425,33 @@ impl Approvals {
             }
         }
         lines
+    }
+
+    fn list(&self, active: bool, say: &mut impl FnMut(&str)) -> Vec<(Robot, Decision)> {
+        let mut rows = BTreeMap::new();
+        match self.refresh() {
+            Ok(stored) => {
+                for robot in stored {
+                    rows.insert((robot, Decision::Remember), false);
+                }
+            }
+            Err(_) => say("Could not read serve/grants.json. Showing this process only."),
+        }
+        for (&robot, approval) in self.decisions.lock().unwrap().iter() {
+            if approval.decision.allows() {
+                rows.insert((robot, approval.decision), active);
+            }
+        }
+        for (index, ((robot, lifetime), enabled)) in rows.iter().enumerate() {
+            let label = match lifetime {
+                Decision::Deny => unreachable!(),
+                Decision::UntilExit => "temporary until exit",
+                Decision::Remember => "remembered until revoked",
+            };
+            let status = if *enabled { "" } else { ", inactive this run" };
+            say(&format!("{}. {robot} · {label}{status}", index + 1));
+        }
+        rows.into_keys().collect()
     }
 
     #[cfg(test)]

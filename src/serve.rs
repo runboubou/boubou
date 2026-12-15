@@ -9,7 +9,7 @@
 
 use self::{
     access::Access,
-    approval::{Approval, Approvals, Decision, Robot},
+    approval::{Approval, Approvals, Decision, Key, Robot},
 };
 use crate::{
     audio::{CaptureFrame, Remote},
@@ -586,7 +586,9 @@ pub struct Door {
     returning: Cell<bool>,
     asks: Arc<Prompts>,
     approvals: Arc<Approvals>,
+    approvals_active: bool,
     input: RefCell<approval::Input>,
+    menu: RefCell<approval::Menu>,
 }
 
 impl Door {
@@ -618,9 +620,10 @@ impl Door {
         for line in links.guide(&ink, columns, &code) {
             eprintln!("{line}");
         }
-        for line in door.approvals.startup(links.bare.is_some()) {
+        for line in door.approvals.startup(door.approvals_active) {
             eprintln!("  {line}");
         }
+        eprintln!("  {}", approval::MANAGE);
         Ok(door)
     }
 
@@ -706,6 +709,7 @@ impl Door {
         accept: fn(TcpStream, &Arc<Desk>) -> Result<Option<Guest>>,
     ) -> Result<Self> {
         let approvals = Arc::new(Approvals::load(cache));
+        let approvals_active = identity.is_some() && api.is_some() && !require_key;
         let asks = Arc::new(Prompts::default());
         let desk = Arc::new(Desk {
             key,
@@ -741,7 +745,9 @@ impl Door {
             returning: Cell::new(false),
             asks,
             approvals,
+            approvals_active,
             input: RefCell::default(),
+            menu: RefCell::default(),
         })
     }
 
@@ -753,11 +759,88 @@ impl Door {
         stopped: &AtomicBool,
         mut idle: impl FnMut() -> Result<()>,
     ) -> Result<Option<Guest>> {
+        let mut terminal = Some(crate::Terminal::enter()?);
+        let mut shown = None;
         self.next_guest(stopped, || {
-            // A window can close between visits too. Don't consume a permission answer here.
-            crate::terminal_input(Duration::ZERO)?;
+            let ask = self.asks.next();
+            if shown != ask
+                && let Some((_, robot)) = shown.take()
+            {
+                eprintln!("\r\n  {robot} stopped asking. No decision was kept.\r");
+            }
+            if let Some(key) = self.read_key(|line| eprintln!("  {line}\r"))? {
+                if key == Key::Plain(b'\x03') {
+                    stopped.store(true, Ordering::SeqCst);
+                } else if key == Key::Menu {
+                    shown = None;
+                } else if let Some(choice) = key.decision()
+                    && let Some(ask) = shown.take()
+                {
+                    // Let Ctrl+C interrupt a wait for the cache lock as usual.
+                    drop(terminal.take());
+                    self.settle(ask, stopped, || Ok(Some(choice)))?;
+                    terminal = Some(crate::Terminal::enter()?);
+                }
+                return Ok(());
+            }
+            // Drain all buffered input before showing a new or resumed question.
+            if shown.is_none()
+                && !self.menu.borrow().open()
+                && let Some(ask) = ask
+            {
+                if self.approvals.lookup(ask.1).is_some() {
+                    self.settle(ask, stopped, || Ok(None))?;
+                    return Ok(());
+                }
+                eprintln!("{}\r", ask.1.question(&Ink::detect()));
+                shown = Some(ask);
+            }
             idle()
         })
+    }
+
+    /// Keep a single reader across questions, menu selections and phone calls.
+    /// Crossterm can queue a late answer behind a cursor report or spin on EOF.
+    fn read_key(&self, mut say: impl FnMut(&str)) -> Result<Option<Key>> {
+        use std::os::fd::AsFd;
+        if !crate::terminal_input(Duration::ZERO)? {
+            return Ok(None);
+        }
+        let mut input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let mut keys = [0; 1024];
+        let read = input.read(&mut keys)?;
+        ensure!(read != 0, "The terminal closed.");
+        let mut menu = self.menu.borrow_mut();
+        let mut finished = false;
+        let key = self.input.borrow_mut().read(&keys[..read], |key| {
+            if finished {
+                return true;
+            }
+            let managed = menu.key(key, &self.approvals, self.approvals_active, &mut say);
+            finished = managed && !menu.open();
+            managed
+        });
+        Ok(Some(key))
+    }
+
+    pub(crate) fn phone_event(
+        &self,
+        say: impl FnMut(&str),
+    ) -> Result<Option<crossterm::event::Event>> {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let key = match self.read_key(say)? {
+            Some(Key::Plain(b'\x03')) => KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            // Give the rest of a split terminal report a chance to arrive
+            // before treating a lone Esc as a request to pause the phone.
+            Some(Key::Plain(b'\x1b'))
+                if !self.menu.borrow().open() && !crate::terminal_input(WAITING)? =>
+            {
+                KeyCode::Esc.into()
+            }
+            Some(Key::Plain(b'\r' | b'\n')) => KeyCode::Enter.into(),
+            _ => return Ok(None),
+        };
+        Ok(Some(Event::Key(key)))
     }
 
     fn next_guest(
@@ -767,64 +850,16 @@ impl Door {
     ) -> Result<Option<Guest>> {
         if self.returning.replace(true) {
             let gone = "The browser disconnected. Open the link again to continue.";
-            eprintln!("{}", Ink::detect().event('○', gone));
+            eprintln!("{}\r", Ink::detect().event('○', gone));
         }
         while !stopped.load(Ordering::SeqCst) {
             crate::update::notice();
-            if let Some(ask) = self.asks.next() {
-                self.settle(ask, stopped, || self.prompt(ask, stopped, &mut idle))?;
-                continue;
-            }
-            if let Ok(guest) = self.arrivals.recv_timeout(Duration::from_millis(20)) {
+            if let Ok(guest) = self.arrivals.recv_timeout(WAITING) {
                 return Ok(Some(guest));
             }
             idle()?;
         }
         self.asks.0.lock().unwrap().clear();
-        Ok(None)
-    }
-
-    fn prompt(
-        &self,
-        ask: (ThreadId, Robot),
-        stopped: &AtomicBool,
-        idle: &mut impl FnMut() -> Result<()>,
-    ) -> Result<Option<Decision>> {
-        use std::os::fd::AsFd;
-        let _terminal = match crate::Terminal::enter() {
-            Ok(terminal) => terminal,
-            Err(error) => {
-                eprintln!("Cannot ask in this terminal: {error}.");
-                return Ok(Some(Decision::Deny));
-            }
-        };
-        // Read directly from the terminal. A cursor report can hide a late key
-        // in crossterm's event queue until the next keypress.
-        let mut input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
-        let mut shown = false;
-        while !stopped.load(Ordering::SeqCst) && self.asks.next() == Some(ask) {
-            if crate::terminal_input(if shown { WAITING } else { Duration::ZERO })? {
-                let mut keys = [0; 1024];
-                let read = input.read(&mut keys)?;
-                ensure!(read != 0, "The terminal closed.");
-                let keys = &keys[..read];
-                if keys.contains(&b'\x03') {
-                    // Ctrl+C takes precedence, even while draining old keys.
-                    stopped.store(true, Ordering::SeqCst);
-                    return Ok(None);
-                }
-                if let Some(decision) = self.input.borrow_mut().read(keys)
-                    && shown
-                {
-                    return Ok(Some(decision));
-                }
-            } else if shown {
-                idle()?;
-            } else {
-                eprint!("{}", ask.1.question(&Ink::detect()));
-                shown = true;
-            }
-        }
         Ok(None)
     }
 
@@ -1620,7 +1655,7 @@ fn relay(
     }
     if !once {
         let connected = "A robot or program connected.";
-        eprintln!("{}", Ink::detect().event('●', connected));
+        eprintln!("{}\r", Ink::detect().event('●', connected));
     }
     let mut buffer = [0; 16 * 1024];
     let mut carry = || -> io::Result<()> {
@@ -1640,7 +1675,7 @@ fn relay(
     let ended = carry();
     if !once {
         let gone = "The robot or program disconnected.";
-        eprintln!("{}", Ink::detect().event('○', gone));
+        eprintln!("{}\r", Ink::detect().event('○', gone));
     }
     Ok(ended?)
 }
@@ -3771,6 +3806,7 @@ mod tests {
         for (prompt, transport) in [(&ws, "WS"), (&wss, "WSS")] {
             assert!(prompt.contains(&format!("{ROBOT} over {transport} (Realtime only)")));
             assert!(prompt.contains("reassigned"));
+            assert!(prompt.contains(approval::MANAGE));
             assert!(
                 prompt
                     .ends_with("Deny (Enter)   Allow until exit (Y)   Remember until revoked (R) ")
@@ -3779,6 +3815,7 @@ mod tests {
         assert!(ws.contains("Others on the network may hear") && ws.contains("Prefer WSS"));
         assert!(!wss.contains("unencrypted"));
         let mut input = approval::Input::default();
+        let mut read = |keys: &[u8]| input.read(keys, |_| false).decision();
         for report in [
             b"\x1b[20;10R".as_slice(),
             b"\x9b20;10R",
@@ -3786,13 +3823,17 @@ mod tests {
             b"\x8fR",
         ] {
             for split in 1..report.len() {
-                assert_eq!(input.read(&report[..split]), None);
-                assert_eq!(input.read(&report[split..]), None);
-                assert_eq!(input.read(b"\r"), Some(Decision::Deny));
+                assert_eq!(read(&report[..split]), None);
+                assert_eq!(read(&report[split..]), None);
+                assert_eq!(read(b"\r"), Some(Decision::Deny));
             }
         }
-        assert_eq!(input.read(b"yR"), Some(Decision::UntilExit));
-        assert_eq!(input.read(b"r"), Some(Decision::Remember));
+        assert_eq!(read(b"yR"), Some(Decision::UntilExit));
+        assert_eq!(read(b"r"), Some(Decision::Remember));
+        assert_eq!(
+            input.read(b"LR1\r\x03", |_| panic!("Ctrl+C takes precedence")),
+            Key::Plain(b'\x03')
+        );
     }
 
     #[test]
