@@ -363,8 +363,10 @@ def order_replies(unit):
     enqueue, cancel = prompts.put, scope.cancel
     process, generate = model.process, model._generate
     stopped = model.stop_event
+    stop = stopped.set
     active = discarded = timer = None
     model_thread = None
+    working = 0
 
     def put(item, *args, **kwargs):
         # The model can already have dequeued a request when the router flushes
@@ -378,10 +380,10 @@ def order_replies(unit):
 
     def retire(key):
         with changed:
-            if active == key and not stopped.is_set():
+            if active == key:
                 # A stuck native call cannot be stopped by joining Python's
                 # non-daemon handler threads. Retire this runner process.
-                stopped.set()
+                stop()
                 os._exit(1)
 
     def start_cleanup(key):
@@ -419,6 +421,54 @@ def order_replies(unit):
                     timer.cancel()
                 active = discarded = timer = None
                 changed.notify_all()
+
+    def shutdown():
+        stop()
+        with changed:
+            if working or model_thread is not None:
+                start_cleanup(active)
+            else:
+                release(active)
+            changed.notify_all()
+
+    def track(handler):
+        # On shutdown the next stage can exit before the end marker arrives.
+        # Keep the deadline until the last running handler actually returns.
+        def run(item):
+            nonlocal working
+            with changed:
+                if stopped.is_set():
+                    return
+                working += 1
+            try:
+                yield from handler(item)
+            finally:
+                with changed:
+                    working -= 1
+                    if stopped.is_set() and not working and model_thread is None:
+                        release(active)
+        return run
+
+    def stop_blocked_writes(queue):
+        from contextlib import nullcontext
+        from queue import Full
+        from speech_to_speech.LLM import language_model
+
+        # A streaming MLX generator holds the lock that the voice needs to
+        # drain its queue. Use the runner's own synchronization before waiting.
+        suspend = getattr(language_model, "suspend_mlx_lock", nullcontext)
+        send = queue.put
+
+        def write(item, block=True, timeout=None):
+            if not block or timeout is not None:
+                return send(item, block, timeout)
+            with suspend(getattr(model, "_mlx_generation_stream", None)):
+                while not stopped.is_set():
+                    try:
+                        return send(item, timeout=0.05)
+                    except Full:
+                        pass
+        queue.put = write
 
     def compact_when_idle(snapshot):
         # Rolling back a cancelled reply can trigger a deferred history
@@ -569,13 +619,18 @@ def order_replies(unit):
             client = model._streaming_client()
             client._prepare_request = current_request(client._prepare_request)
     speak = voice.process
-    prompts.put, scope.cancel = put, interrupt
+    prompts.put, scope.cancel, stopped.set = put, interrupt, shutdown
+    # A bounded queue can be full when BaseHandler tries its final write to
+    # an already stopped consumer. Leave the usual unbounded queues alone.
+    for queue in (model.queue_out, processor.queue_out):
+        if queue.maxsize > 0:
+            stop_blocked_writes(queue)
     compact = getattr(model, "compactor", None)
     if compact is not None:
         model.compactor = compact_when_idle
     if isinstance(processor, LMOutputProcessor):
-        prepare, processor.process = processor.process, prepare_output
-    model.process, model._generate, voice.process = reply, generate_if_current, synthesize
+        prepare, processor.process = processor.process, track(prepare_output)
+    model.process, model._generate, voice.process = track(reply), generate_if_current, track(synthesize)
 
 
 def wait_for_speech():

@@ -530,9 +530,8 @@ async def check_interruptions(outcome):
                 raise ValueError("Speech cleanup failed")
 
     stop, listen, scope = Event(), Event(), CancelScope()
-    # Exercise backpressure during a reply. Use the runner's ordinary unbounded
-    # queues for shutdown so each stopped stage can still put its final sentinel.
-    size = 1 if outcome == "release" else 0
+    # Exercise backpressure during streaming and shutdown.
+    size = 1 if outcome in ("release", "shutdown", "timeout") else 0
     prompts, generated, sentences = Queue(), Queue(maxsize=size), Queue(maxsize=size)
     options = {}
     if hasattr(pipeline_unit, "OutputSignal"):
@@ -646,7 +645,9 @@ async def check_interruptions(outcome):
         timer.assert_called_once()
         delay, expire, args = timer.call_args.args
         assert delay == 10 and timer.return_value.start.called
-        if outcome == "timeout":
+        if outcome in ("timeout", "shutdown timeout"):
+            if outcome == "shutdown timeout":
+                stop.set()
             with patch("os._exit") as retire:
                 expire(*args)
                 retire.assert_called_once_with(1)
@@ -654,6 +655,15 @@ async def check_interruptions(outcome):
             return
         if outcome == "shutdown":
             stop.set()
+            release_decoder.set()
+            release_producer.set()
+            for thread in threads:
+                await asyncio.to_thread(thread.join, 3)
+                assert not thread.is_alive()
+            timer.return_value.cancel.assert_called_once()
+            with patch("os._exit") as retire:
+                expire(*args)
+                retire.assert_not_called()
             return
 
         release_decoder.set()
@@ -729,5 +739,5 @@ if __name__ == "__main__":
     asyncio.run(push_to_talk())
     check_provider(voice)
     voice["wait_for_speech"]()
-    for outcome in ("release", "timeout", "shutdown", "compact"):
+    for outcome in ("release", "timeout", "shutdown", "shutdown timeout", "compact"):
         asyncio.run(check_interruptions(outcome))
