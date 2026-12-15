@@ -265,6 +265,8 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
     match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/v1", server.base_url)
     if not match or int(match[1]) > 65535 or not re.fullmatch(r"[!-~]+", server.api_key):
         raise ValueError("Invalid Windows model server")
+    # Load and exercise the bundled validator before the first tool turn.
+    _validate_parameters({}, {})
     endpoint = httpx.URL(server.base_url + "/responses")
     warming_up = True
 

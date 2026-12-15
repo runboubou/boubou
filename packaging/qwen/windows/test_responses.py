@@ -209,6 +209,12 @@ class ResponsesTest(unittest.TestCase):
             check(turn(config, max_output_tokens=4096, **ASK), 1024)
             check(turn(config), 32)
 
+    def test_missing_tool_validator_stops_startup(self):
+        with patch.dict(sys.modules, {"jsonschema": None}), self.assertRaises(ImportError):
+            with self.handler():
+                self.fail("Started without the tool validator")
+        self.assertFalse(self.http.requests)
+
     def test_failed_warmup_closes_client_without_replay(self):
         import openai
 
