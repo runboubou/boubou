@@ -39,11 +39,15 @@ jobs:
           & "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B -m unittest discover -s packaging/qwen/windows -v
       - name: Stage the public English Pocket TTS files
         run: python -B packaging/qwen/windows/build_pocket.py "$env:RUNNER_TEMP\tts"
-      - name: Read aloud offline after relocation and restart
+      - name: Stage Silero and Smart Turn for CPU speech detection
+        run: python -B packaging/qwen/windows/build_vad.py "$env:RUNNER_TEMP\vad"
+      - name: Read aloud and detect speech offline after relocation and restart
         run: |
           $runtime = "$env:RUNNER_TEMP\Moved 语音"
           Move-Item -LiteralPath "$env:RUNNER_TEMP\tts" -Destination "$runtime\tts"
+          Move-Item -LiteralPath "$env:RUNNER_TEMP\vad" -Destination "$runtime\vad"
+          Get-ChildItem -LiteralPath "$runtime\vad" -File | ForEach-Object { $_.IsReadOnly = $true }
           foreach ($attempt in 1..2) {
-            & "$runtime\python.exe" -I -B packaging/qwen/windows/check_runtime.py --pocket "$runtime\tts"
+            & "$runtime\python.exe" -I -B packaging/qwen/windows/check_runtime.py --pocket "$runtime\tts" --vad "$runtime\vad"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }

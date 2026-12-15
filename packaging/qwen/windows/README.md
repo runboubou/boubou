@@ -30,7 +30,7 @@ NLTK to that directory, imports and returns the pipeline, and keeps the
 compiler cache outside the installation. Missing or damaged data stops
 startup even when the user has another copy.
 
-## Stage and check Pocket TTS
+## Stage and check Pocket TTS, Silero and Smart Turn
 
 Run [build_pocket.py](build_pocket.py) on the build machine with Python
 3.11 and network access. The standard library builder works on Windows and
@@ -39,20 +39,28 @@ publishing three files together in a new directory. Pocket TTS 4.0.1 uses
 the public non-cloning `english_2026-10` model, its `alba` voice and the
 `english_2026-09` tokenizer.
 
-After the private Python checks above, run these commands in PowerShell.
-Each reading starts a new process with empty caches, blocks Python network
-requests and checks for non-silent 24 kHz audio in memory.
+[build_vad.py](build_vad.py) stages the [verified](vad.py) Silero JIT and
+Smart Turn v3.2 CPU graph together in a new directory. After the private
+Python checks above, run these commands in PowerShell.
 
 ```powershell
 python -B "$win/build_pocket.py" "$env:TEMP\tts"
+python -B "$win/build_vad.py" "$env:TEMP\vad"
 Move-Item "$env:TEMP\tts" "$runtime\tts"
-& "$runtime\python.exe" -I -B "$win/check_runtime.py" --pocket "$runtime\tts"
-& "$runtime\python.exe" -I -B "$win/check_runtime.py" --pocket "$runtime\tts"
+Move-Item "$env:TEMP\vad" "$runtime\vad"
+& "$runtime\python.exe" -I -B "$win/check_runtime.py" --pocket "$runtime\tts" --vad "$runtime\vad"
+& "$runtime\python.exe" -I -B "$win/check_runtime.py" --pocket "$runtime\tts" --vad "$runtime\vad"
 ```
 
-In the runner, call `boubou_speech.prepare(pocket_dir=path_to_tts)` before
-importing the pipeline. It verifies all three files and restricts Pocket to
-those paths. Set `--tts pocket`, `--pocket_tts_device cpu`,
+Each process starts with empty caches and blocks Python network requests.
+It checks silence and resamples Pocket's synthetic 24 kHz speech to 16 kHz
+for the real CPU detectors. All audio stays in memory.
+
+Call `boubou_speech.prepare(pocket_dir=path_to_tts, vad_dir=path_to_vad)`
+before importing the pipeline. It verifies all five files, binds Pocket to
+its local assets and loads Silero from verified bytes during handler setup.
+Use `--vad silero` with the bundled `smart-turn.onnx` path supplied by the
+adapter. Set `--tts pocket`, `--pocket_tts_device cpu`,
 `--pocket_tts_language english_2026-10` and `--pocket_tts_voice alba`.
 
 ## Visual C++ deployment
