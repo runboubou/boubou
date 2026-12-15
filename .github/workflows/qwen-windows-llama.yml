@@ -5,6 +5,7 @@ on:
     paths:
       - 'packaging/qwen/windows/*_llama.py'
       - 'packaging/qwen/windows/cuda_device.py'
+      - 'packaging/qwen/windows/qwen.py'
       - 'packaging/qwen/windows/boubou_speech.py'
       - 'packaging/qwen/windows/build_runtime.py'
       - 'packaging/qwen/windows/check_runtime.py'
@@ -33,7 +34,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Test server packaging without downloads
-        run: python -I -B -m unittest discover -s packaging/qwen/windows -p 'test_llama.py' -v
+        run: python -I -B -m unittest discover -s packaging/qwen/windows -p 'test*_llama.py' -v
       - name: Stage llama.cpp and the matching CUDA and Visual C++ libraries
         run: python -B packaging/qwen/windows/build_llama.py "$env:RUNNER_TEMP\llama"
       - name: Check the relocated server and native backends after a fresh start
