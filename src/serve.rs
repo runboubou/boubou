@@ -9,7 +9,7 @@
 
 use self::{
     access::Access,
-    approval::{Approvals, Decision, Robot},
+    approval::{Approval, Approvals, Decision, Robot},
 };
 use crate::{
     audio::{CaptureFrame, Remote},
@@ -125,11 +125,11 @@ impl Desk {
         mut stream: S,
         socket: &TcpStream,
         frames: &mut Vec<u8>,
-    ) -> Result<(S, bool)> {
+    ) -> Result<(S, Option<Arc<Approval>>)> {
         let until = Instant::now() + ASKING;
         socket.set_nonblocking(true)?;
-        let allowed = if let Some(decision) = self.approvals.get(robot) {
-            decision.allows()
+        let approval = if let Some(known) = self.approvals.lookup(robot) {
+            Some(known)
         } else {
             let client = Arc::new(Mutex::new(Some((stream, Vec::new()))));
             let live = {
@@ -153,11 +153,11 @@ impl Desk {
             let allowed = loop {
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() || !live() {
-                    break false;
+                    break None;
                 }
                 match replies.recv_timeout(left.min(WAITING)) {
                     Ok(answer) => break answer,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break None,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             };
@@ -166,7 +166,10 @@ impl Desk {
         };
         ensure!(connected(&mut stream, frames), "The robot left");
         socket.set_nonblocking(false)?;
-        Ok((stream, allowed && Instant::now() < until))
+        Ok((
+            stream,
+            approval.filter(|a| a.allows() && Instant::now() < until),
+        ))
     }
 
     /// Waits until the texts that came before this one are read, keeping in `request` what
@@ -209,7 +212,7 @@ pub struct Api {
 struct Waiter {
     until: Instant,
     connected: Box<dyn Fn() -> bool + Send>,
-    answer: Sender<bool>,
+    answer: Sender<Option<Arc<Approval>>>,
 }
 
 impl Waiter {
@@ -831,23 +834,22 @@ impl Door {
         stopped: &AtomicBool,
         decide: impl FnOnce() -> Result<Option<Decision>>,
     ) -> Result<()> {
-        let known = self.approvals.get(robot);
-        let answer = match known {
-            Some(known) => Some(known),
-            None => decide()?,
-        };
+        let known = self.approvals.lookup(robot);
+        let answer = if known.is_none() { decide()? } else { None };
         // The last caller may have left or timed out while the key was being read.
         let waiting = self.asks.finish(id, robot);
         let answer = answer.filter(|_| !waiting.is_empty() && !stopped.load(Ordering::SeqCst));
-        let decision = if known.is_some() {
-            answer
+        let approval = if known.is_some() {
+            known
         } else {
             let live = || waiting.iter().any(Waiter::live) && !stopped.load(Ordering::SeqCst);
             let recorded = answer.map(|choice| self.approvals.record(robot, choice, live));
-            let (mark, said) = match recorded {
-                Some(Ok(Decision::Deny)) => ('✗', "was denied until exit"),
-                Some(Ok(Decision::UntilExit)) => ('✓', "is allowed until exit"),
-                Some(Ok(Decision::Remember)) => ('✓', "is remembered until revoked"),
+            let (mark, said) = match &recorded {
+                Some(Ok(approval)) => match approval.decision {
+                    Decision::Deny => ('✗', "was denied until exit"),
+                    Decision::UntilExit => ('✓', "is allowed until exit"),
+                    Decision::Remember => ('✓', "is remembered until revoked"),
+                },
                 Some(Err(_)) if live() => (
                     '✗',
                     "was denied. Could not save approval. Check serve/grants.json",
@@ -857,8 +859,9 @@ impl Door {
             eprintln!("{}", Ink::detect().event(mark, &format!("{robot} {said}.")));
             recorded.and_then(Result::ok)
         };
+        let approval = approval.filter(|a| a.allows() && !stopped.load(Ordering::SeqCst));
         for waiter in waiting {
-            let _ = waiter.answer.send(decision.is_some_and(Decision::allows));
+            let _ = waiter.answer.send(approval.clone());
         }
         Ok(())
     }
@@ -1401,7 +1404,7 @@ fn answer(
         }
 
         let mut early = Vec::new();
-        match route.access(
+        let approval = match route.access(
             parsed.headers,
             query,
             &transport,
@@ -1415,7 +1418,7 @@ fn answer(
                 }
                 return Ok(None);
             }
-            Ok(Access::Granted) => {}
+            Ok(Access::Granted) => None,
             Ok(Access::DeviceApproval(robot)) => {
                 // Never ask about a device when this model has no Realtime API.
                 if desk.api.is_none() {
@@ -1423,11 +1426,12 @@ fn answer(
                 }
                 let allowed;
                 (stream, allowed) = desk.lets_in(robot, stream, socket, &mut early)?;
-                if !allowed {
+                if allowed.is_none() {
                     return Refusal::DeviceDenied.send(&mut stream, cors, head_only);
                 }
+                allowed
             }
-        }
+        };
         // Lists need no seat. A text waits for the texts before it. A visitor never waits.
         let (api, once) = match (route, desk.api.as_ref()) {
             (Route::Models, api) => {
@@ -1470,11 +1474,15 @@ fn answer(
             request.extend(early);
             None
         };
+        if approval.as_ref().is_some_and(|a| !a.allows()) {
+            return Refusal::DeviceDenied.send(&mut stream, cors, head_only);
+        }
         let Some(_seat) = desk.seat() else {
             return Refusal::Busy.send(&mut stream, cors, head_only);
         };
         let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), realtime);
-        return relay(visitor, socket, api.address, request, once).map(|()| None);
+        let robot = approval.as_deref().map(|a| (a, desk.approvals.as_ref()));
+        return relay(visitor, socket, api.address, request, once, robot).map(|()| None);
     }
 
     let text = |name| header(name).and_then(|h| std::str::from_utf8(h.value).ok());
@@ -1588,6 +1596,7 @@ fn relay(
     api: SocketAddr,
     mut request: Vec<u8>,
     once: bool,
+    robot: Option<(&Approval, &Approvals)>,
 ) -> Result<()> {
     if once {
         let line = request.iter().position(|&byte| byte == b'\n');
@@ -1595,6 +1604,7 @@ fn relay(
         request.splice(headers..headers, *b"Connection: close\r\n");
     }
     let mut server = TcpStream::connect_timeout(&api, Duration::from_secs(2))?;
+    let _session = robot.map(|(a, _)| a.attach(socket, &server)).transpose()?;
     server.write_all(&request)?;
     // Each side is read in turn, for a few milliseconds at a time.
     for side in [socket, &server] {
@@ -1608,9 +1618,18 @@ fn relay(
     }
     let mut buffer = [0; 16 * 1024];
     let mut carry = || -> io::Result<()> {
+        let remembered = robot.filter(|(a, _)| a.decision == Decision::Remember);
+        let mut checked = Instant::now();
         while pass(&mut visitor, &mut server, &mut buffer)?
             && pass(&mut server, &mut visitor, &mut buffer)?
-        {}
+        {
+            if let Some((_, approvals)) = remembered
+                && checked.elapsed() >= Duration::from_millis(250)
+            {
+                let _ = approvals.refresh();
+                checked = Instant::now();
+            }
+        }
         Ok(())
     };
     let ended = carry();
@@ -1741,6 +1760,8 @@ fn same(given: &str, key: &str) -> bool {
 mod tests {
     use super::*;
     use crate::audio::Device;
+
+    mod revocation;
 
     type Page<S = TcpStream> = WebSocket<S>;
 
@@ -1923,7 +1944,7 @@ mod tests {
     }
 
     /// Visits again until whoever held the seat has left it.
-    fn once_free(mut visit: impl FnMut() -> tungstenite::Result<Page>) -> Page {
+    fn once_free<S>(mut visit: impl FnMut() -> tungstenite::Result<Page<S>>) -> Page<S> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match visit() {
@@ -1946,7 +1967,7 @@ mod tests {
         }
     }
 
-    fn queue_robot(door: &Door, robot: Robot) -> Receiver<bool> {
+    fn queue_robot(door: &Door, robot: Robot) -> Receiver<Option<Arc<Approval>>> {
         let (answer, replies) = mpsc::channel();
         door.asks.join(
             robot,
@@ -3381,7 +3402,7 @@ mod tests {
             door.settle(ask, &AtomicBool::new(false), || Ok(Some(choice)))
                 .unwrap();
             assert_eq!(door.approvals.get(WS), None);
-            assert!(!replies.try_recv().unwrap());
+            assert!(replies.try_recv().unwrap().is_none());
         }
     }
 
@@ -3596,7 +3617,7 @@ mod tests {
             assert_eq!(door.asks.next(), Some(first));
             door.settle(first, &AtomicBool::new(false), || Ok(Some(Decision::Deny)))
                 .unwrap();
-            assert!(!replies.recv().unwrap());
+            assert!(replies.recv().unwrap().is_none());
             assert!(door.asks.is_empty());
 
             // A key read across the deadline must not count as a decision.
@@ -3813,7 +3834,7 @@ mod tests {
                     Ok(())
                 });
                 assert_eq!(door.approvals.get(WS), Some(Decision::Deny));
-                assert!(temporary.try_recv()? && saved.try_recv()?);
+                assert!(temporary.try_recv()?.is_some() && saved.try_recv()?.is_some());
                 let later = Approvals::load(&cache);
                 assert_eq!(later.get(WSS), None);
                 assert_eq!(later.get(OTHER), Some(Decision::Remember));

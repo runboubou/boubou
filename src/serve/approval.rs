@@ -4,13 +4,13 @@ use super::{Ink, WAITING, lock_file};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs,
     io::{ErrorKind, Read, Write},
-    net::Ipv4Addr,
+    net::{Ipv4Addr, Shutdown, TcpStream},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex, Weak},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -82,6 +82,57 @@ pub(super) enum Decision {
 impl Decision {
     pub(super) fn allows(self) -> bool {
         matches!(self, Self::UntilExit | Self::Remember)
+    }
+}
+
+/// Each admission carries the exact decision it received, even if the same robot
+/// is revoked and approved again before its request reaches the runner.
+pub(super) struct Approval {
+    pub(super) decision: Decision,
+    // One visitor can hold the model. Only its relay keeps these sockets alive.
+    // None permanently retires this decision, including answers still in flight.
+    session: Mutex<Option<Weak<[TcpStream; 2]>>>,
+}
+
+impl Approval {
+    fn new(decision: Decision) -> Arc<Self> {
+        Arc::new(Self {
+            decision,
+            session: Mutex::new(Some(Weak::new())),
+        })
+    }
+
+    pub(super) fn allows(&self) -> bool {
+        self.decision.allows() && self.session.lock().unwrap().is_some()
+    }
+
+    /// Register both ends before sending even the upgrade or any early frames.
+    pub(super) fn attach(
+        &self,
+        client: &TcpStream,
+        runner: &TcpStream,
+    ) -> Result<Arc<[TcpStream; 2]>> {
+        let sockets = Arc::new([client.try_clone()?, runner.try_clone()?]);
+        let mut session = self.session.lock().unwrap();
+        let Some(slot) = session.as_mut() else {
+            anyhow::bail!("Robot approval revoked");
+        };
+        *slot = Arc::downgrade(&sockets);
+        Ok(sockets)
+    }
+
+    fn revoke(&self) {
+        if let Some(sockets) = self
+            .session
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|s| s.upgrade())
+        {
+            for socket in sockets.iter() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
     }
 }
 
@@ -161,12 +212,13 @@ impl Saved {
         Ok(saved)
     }
 
-    fn remember(folder: &Path, robot: Robot, live: impl Fn() -> bool) -> Result<()> {
+    fn update(folder: &Path, robot: Robot, remember: bool, live: impl Fn() -> bool) -> Result<()> {
         // Merge with other starts under the same lock as the key. Never write the
         // in-memory map: it includes denials and approvals for this process only.
         let lock = lock_file(folder)?;
         while let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
-            if error.kind() != ErrorKind::WouldBlock {
+            // A removal can be retried from the list. Never stall the terminal on it.
+            if !remember || error.kind() != ErrorKind::WouldBlock {
                 return Err(error.into());
             }
             // A stalled writer must not keep the terminal busy after cancellation.
@@ -174,9 +226,15 @@ impl Saved {
             std::thread::sleep(WAITING);
         }
         let mut saved = Self::read(folder)?;
-        saved.grants.push(robot);
-        saved.grants.sort_unstable();
-        saved.grants.dedup();
+        if remember {
+            saved.grants.push(robot);
+            saved.grants.sort_unstable();
+            saved.grants.dedup();
+        } else if saved.grants.contains(&robot) {
+            saved.grants.retain(|&item| item != robot);
+        } else {
+            return Ok(());
+        }
         let bytes = serde_json::to_vec_pretty(&saved)?;
         let partial = folder.join("grants.partial");
         // Discard any interrupted write and create a fresh owner-only file.
@@ -205,7 +263,7 @@ impl Saved {
 pub(super) struct Approvals {
     folder: PathBuf,
     invalid: bool,
-    decisions: Mutex<BTreeMap<Robot, Decision>>,
+    decisions: Mutex<BTreeMap<Robot, Arc<Approval>>>,
 }
 
 impl Approvals {
@@ -216,7 +274,7 @@ impl Approvals {
         let decisions = saved
             .into_iter()
             .flat_map(|s| s.grants)
-            .map(|robot| (robot, Decision::Remember))
+            .map(|robot| (robot, Approval::new(Decision::Remember)))
             .collect();
         Self {
             folder,
@@ -240,16 +298,43 @@ impl Approvals {
             );
         }
         let status = if active { "" } else { ", inactive this run" };
-        for (robot, decision) in self.decisions.lock().unwrap().iter() {
-            if *decision == Decision::Remember {
+        for (robot, approval) in self.decisions.lock().unwrap().iter() {
+            if approval.decision == Decision::Remember {
                 lines.push(format!("Saved approval for {robot}{status}."));
             }
         }
         lines
     }
 
+    #[cfg(test)]
     pub(super) fn get(&self, robot: Robot) -> Option<Decision> {
-        self.decisions.lock().unwrap().get(&robot).copied()
+        self.lookup(robot).map(|approval| approval.decision)
+    }
+
+    pub(super) fn lookup(&self, robot: Robot) -> Option<Arc<Approval>> {
+        let approval = self.decisions.lock().unwrap().get(&robot).cloned()?;
+        if approval.decision == Decision::Remember {
+            self.refresh().ok()?;
+            if !approval.allows() {
+                return None;
+            }
+        }
+        Some(approval)
+    }
+
+    /// Honor removals made by another serve process. Never silently activate
+    /// additions that were neither shown at startup nor approved in this terminal.
+    pub(super) fn refresh(&self) -> Result<BTreeSet<Robot>> {
+        let mut decisions = self.decisions.lock().unwrap();
+        let stored: BTreeSet<_> = Saved::read(&self.folder)?.grants.into_iter().collect();
+        decisions.retain(|robot, approval| {
+            if approval.decision != Decision::Remember || stored.contains(robot) {
+                return true;
+            }
+            approval.revoke();
+            false
+        });
+        Ok(stored)
     }
 
     pub(super) fn record(
@@ -257,13 +342,38 @@ impl Approvals {
         robot: Robot,
         decision: Decision,
         live: impl Fn() -> bool,
-    ) -> Result<Decision> {
+    ) -> Result<Arc<Approval>> {
         if decision == Decision::Remember {
-            Saved::remember(&self.folder, robot, live)?;
+            Saved::update(&self.folder, robot, true, live)?;
         } else {
             ensure!(live(), "The robot left");
         }
-        self.decisions.lock().unwrap().insert(robot, decision);
-        Ok(decision)
+        let approval = Approval::new(decision);
+        if let Some(old) = self
+            .decisions
+            .lock()
+            .unwrap()
+            .insert(robot, approval.clone())
+        {
+            old.revoke();
+        }
+        Ok(approval)
+    }
+
+    /// Withdraw local access first. A failed disk update must never leave the
+    /// old connection or an in-flight admission authorized in this process.
+    pub(super) fn revoke(&self, robot: Robot, decision: Decision) -> Result<()> {
+        let mut decisions = self.decisions.lock().unwrap();
+        if let Some(approval) = decisions.get(&robot)
+            && approval.decision == decision
+        {
+            approval.revoke();
+            decisions.remove(&robot);
+        }
+        drop(decisions);
+        if decision == Decision::Remember {
+            Saved::update(&self.folder, robot, false, || true)?;
+        }
+        Ok(())
     }
 }
