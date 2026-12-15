@@ -111,7 +111,8 @@ class QwenTest(unittest.TestCase):
         output = shortcut / ".." / "model"
         dangling = nested / "model"
         dangling.symlink_to(self.root / "missing", target_is_directory=True)
-        for path in (dangling, output, output / "tmp" / ".."):
+        hidden = nested / "absent" / ".." / "model" / "tmp" / ".."
+        for path in (dangling, output, output / "tmp" / "..", hidden):
             with self.subTest(path=path), self.assertRaises(FileExistsError):
                 build_qwen.build(self.source, path)
             self.assertTrue(dangling.is_symlink())

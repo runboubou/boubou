@@ -17,8 +17,10 @@ def require_new(output):
 
 def build(source, output):
     if ".." in output.parts:
-        # A dangling link at model in model/tmp/.. would disappear on resolve.
-        for parent in output.parents:
+        # Check each name before following it. Even absent/../model/tmp/..
+        # can hide a dangling link at model from a direct lstat.
+        for ancestor in reversed(output.parents):
+            parent = ancestor.parent.resolve() / ancestor.name
             if os.path.lexists(parent) and not parent.is_dir():
                 raise FileExistsError(f"Expected a directory: {parent}")
         # Resolve links before .. and avoid creating model/../model as its own parent.
