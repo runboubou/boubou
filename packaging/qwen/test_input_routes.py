@@ -118,7 +118,7 @@ async def push_to_talk():
 
 
 def check_prompts(voice):
-    voice["leave_tool_use_to_the_client"]()
+    voice["set_spoken_rules"]()
     reply = voice["reply_rule"]
     options = ["--tts", "supertonic", "--supertonic_tts_lang", "en"]
     rule = reply("supertonic:3", options, ["--supertonic_tts_lang", "fr", "--enable_lang_prompt"])
