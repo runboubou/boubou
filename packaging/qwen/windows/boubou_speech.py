@@ -10,6 +10,7 @@ from functools import cache
 from pathlib import Path
 
 import pocket
+import vad
 from parakeet import is_reparse_point
 
 # Visual Studio 2026 x64 release DLLs, 14.52.37029.0.
@@ -75,9 +76,11 @@ def _missing(name):
     raise LookupError(f"Missing bundled NLTK data: {name}")
 
 
-def prepare(*, pocket_dir=None):
+def prepare(*, pocket_dir=None, vad_dir=None):
     if pocket_dir is not None:
         pocket_dir = pocket.verify(pocket_dir)
+    if vad_dir is not None:
+        silero, graph = vad.verify(vad_dir)
     root = Path(sys.executable).parent
     data = root / "nltk_data"
     check_data(data)
@@ -98,4 +101,6 @@ def prepare(*, pocket_dir=None):
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = _compiler_cache().name
     if pocket_dir is not None:
         pocket.install(pocket_dir)
+    if vad_dir is not None:
+        vad.install(silero, graph)
     return s2s_pipeline
