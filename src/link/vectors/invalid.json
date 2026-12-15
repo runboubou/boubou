@@ -194,5 +194,53 @@
   {
     "why": "a fact cannot be null",
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "arrival", "facts": {"temperature": null}}
+  },
+  {
+    "why": "event call is a string when present",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "facts": {}, "call": null}
+  },
+  {
+    "why": "ask id must not be empty",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41."}
+  },
+  {
+    "why": "instructions must be explicit",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "input": "West wing.\nRoom 41."}
+  },
+  {
+    "why": "ask input is text",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": []}
+  },
+  {
+    "why": "ask takes no tools",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41.", "tools": []}
+  },
+  {
+    "why": "answer names its request",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "answer", "id": "", "status": "done", "text": "41"}
+  },
+  {
+    "why": "a completed answer needs text",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "answer", "id": "a1", "status": "done"}
+  },
+  {
+    "why": "an answer has no gen",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "answer", "id": "a1", "status": "done", "text": "41", "gen": 0}
+  },
+  {
+    "why": "a cancelled answer contains no text",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "answer", "id": "a3", "status": "cancelled", "text": "41"}
+  },
+  {
+    "why": "a failed answer needs a reason",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "answer", "id": "a1", "status": "failed"}
+  },
+  {
+    "why": "a failed answer contains no text",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "answer", "id": "a2", "status": "failed", "reason": "busy", "text": "41"}
+  },
+  {
+    "why": "unknown failure reason",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "answer", "id": "a2", "status": "failed", "reason": "unavailable"}
   }
 ]

@@ -66,6 +66,7 @@ struct Runner {
     events: VecDeque<Value>,
     active: Option<String>,
     responses: u32,
+    cancels: u32,
     /// Calls the model made that have no output yet.
     pending: Vec<String>,
     outputs: Vec<(String, String)>,
@@ -87,6 +88,10 @@ impl Runner {
     /// Takes what the link sent to the session.
     fn take(&mut self, link: &mut Link) {
         for event in std::mem::take(&mut link.out.runner) {
+            if event["type"] == "conversation.item.create" {
+                self.events
+                    .push_back(json!({"type": "conversation.item.created", "item": event["item"]}));
+            }
             match event["type"].as_str().unwrap() {
                 "session.update" => {
                     self.sessions.push(event["session"].clone());
@@ -114,6 +119,7 @@ impl Runner {
                 }
                 "response.create" => self.create(&event),
                 "response.cancel" => {
+                    self.cancels += 1;
                     // The server ends the response at once and sends nothing more of it.
                     if let Some(id) = self.active.take() {
                         self.events.retain(|e| e["response_id"] != id.as_str());
@@ -128,13 +134,24 @@ impl Runner {
         }
     }
 
+    /// Simulate the short round trips for items without finishing a model request.
+    fn exchange(&mut self, link: &mut Link, now: Instant) {
+        self.take(link);
+        while self
+            .events
+            .front()
+            .is_some_and(|e| e["type"] == "conversation.item.created")
+        {
+            link.runner_event(&self.events.pop_front().unwrap(), now);
+            link.tick(now);
+            self.take(link);
+        }
+    }
+
     fn create(&mut self, event: &Value) {
         let aside = event["response"]["conversation"] == "none";
         assert!(self.active.is_none(), "a response while another is active");
-        assert!(
-            aside || self.pending.is_empty(),
-            "a response while a call waits"
-        );
+        assert!(self.pending.is_empty(), "a response while a call waits");
         let reply = self.replies.pop_front().expect("a scripted reply");
         // Like the runner, a response's own tools replace the session's.
         let tools = match event["response"]["tools"].as_array() {
@@ -150,7 +167,9 @@ impl Runner {
         }
         self.responses += 1;
         let id = format!("resp_{}", self.responses);
-        let response = |status| json!({"id": id, "status": status});
+        let metadata = &event["response"]["metadata"];
+        assert_eq!(metadata["boubou_request"], event["event_id"]);
+        let response = |status| json!({"id": id, "status": status, "metadata": metadata});
         let created = json!({"type": "response.created", "response": response("in_progress")});
         self.events.push_back(created);
         let delta = match aside {
@@ -228,6 +247,7 @@ fn script(name: &str) -> Script {
         "ack_trimming.json"
         | "new_epoch_after_boubou_restart.json"
         | "new_epoch_after_load.json" => (vec![], &[], &[]),
+        "ask_and_answer.json" => (vec![reply(&[], "41", &[])], &[], &[]),
         "non_ascii_round_trip.json" => (
             vec![reply(ALL, "Ça va. Café? 你好 😀", &[])],
             &[],
@@ -292,7 +312,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 8);
+    assert_eq!(names.len(), 9);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
@@ -339,12 +359,22 @@ fn replay(name: &str, scenario: &Value) {
         ) {
             ("game", "to_boubou.txt") => {
                 if let Some(lines) = step["rewrite"].as_array() {
-                    to_boubou = lines.iter().map(|line| format!("{line}\n")).collect();
+                    to_boubou = lines.iter().map(|line| ascii(line) + "\n").collect();
                 }
                 for line in step["append"].as_array().into_iter().flatten() {
-                    to_boubou += &format!("{line}\n");
+                    to_boubou += &(ascii(line) + "\n");
                 }
                 to_boubou += step["raw"].as_str().unwrap_or_default();
+                if name == "rewrite_past_16kb.json" && step["ms"] == 1500 {
+                    assert_eq!(
+                        to_boubou.len(),
+                        if step["rewrite"].is_array() {
+                            260
+                        } else {
+                            16_512
+                        }
+                    );
+                }
             }
             ("game", _) => {}
             (_, file) => {
@@ -364,7 +394,7 @@ fn replay(name: &str, scenario: &Value) {
                     session = link.session().map(str::to_owned);
                     runner.restart();
                 }
-                runner.take(link);
+                runner.exchange(link, now);
                 if file == "to_game.json" {
                     let expected = shown(step);
                     let statuses = |messages: &[Value]| {
@@ -460,6 +490,32 @@ impl Game {
         self.send(json!({"t": "status", "ack": 0, "gen": r#gen, "paused": paused, "state": {}, "offered": offered}));
     }
 
+    fn ask(&mut self, id: &str) {
+        self.send(ask(id));
+    }
+
+    /// Handle a mailbox write before reading the runner, as the live loop does.
+    fn before_events(&mut self, message: Value) {
+        self.append(message);
+        self.link.read(&self.file, self.now);
+        self.link.tick(self.now);
+        self.runner.exchange(&mut self.link, self.now);
+    }
+
+    fn answers(&mut self) -> Vec<Value> {
+        self.mail()
+            .into_iter()
+            .filter(|m| m["t"] == "answer")
+            .map(|mut answer| {
+                let body = answer.as_object_mut().unwrap();
+                for key in ["t", "s", "v", "e"] {
+                    body.remove(key);
+                }
+                answer
+            })
+            .collect()
+    }
+
     fn turn(&mut self, id: &str, r#gen: u64, input: &str) {
         self.send(json!({"t": "turn", "id": id, "gen": r#gen, "input": input, "state": {"health": 100}, "offered": ALL}));
     }
@@ -483,7 +539,7 @@ impl Game {
         self.runner.deliver(&mut self.link, self.now);
         self.link.read(&self.file, self.now);
         self.link.tick(self.now);
-        self.runner.take(&mut self.link);
+        self.runner.exchange(&mut self.link, self.now);
         self.link.file(self.now);
     }
 
@@ -499,6 +555,496 @@ impl Game {
         };
         mail.iter().filter_map(say).collect()
     }
+}
+
+fn ask(id: &str) -> Value {
+    json!({"t":"ask", "id":id, "instructions":"  Return a number.\n", "input":"Room 23.\n"})
+}
+
+fn text_reply(text: &'static str) -> Reply {
+    Reply {
+        tools: &[],
+        text,
+        calls: &[],
+    }
+}
+
+#[test]
+fn an_ask_is_one_isolated_request_and_never_plays_or_displays_its_text() {
+    let text = "  {\"room\":23}\n";
+    let mut game = Game::new(
+        talk(),
+        vec![
+            Reply {
+                tools: ALL,
+                ..text_reply("Earlier.")
+            },
+            text_reply(text),
+            text_reply("Welcome."),
+            Reply {
+                tools: ALL,
+                ..text_reply("Later.")
+            },
+        ],
+    );
+    game.turn("g1", 1, "Hello.");
+    game.step(0);
+    game.link.out.shown.clear();
+    game.ask("task-1");
+    let created = game.runner.events.pop_front().unwrap();
+    game.link.runner_event(&created, game.now);
+    let id = &created["response"]["id"];
+    assert_eq!(
+        game.runner.asides,
+        [json!({
+            "conversation": "none", "output_modalities": ["text"], "tools": [],
+            "instructions": "  Return a number.\n",
+            "input": [{"type":"message","role":"user","content":[{"type":"input_text","text":"Room 23.\n"}]}],
+            "metadata": created["response"]["metadata"],
+        })]
+    );
+    for event in [
+        json!({"type":"response.output_text.delta","response_id":"other","delta":"wrong"}),
+        json!({"type":"response.output_audio_transcript.delta","response_id":id,"delta":"wrong"}),
+        json!({"type":"response.output_audio.delta","response_id":id,"delta":"AQA="}),
+        json!({"type":"response.function_call_arguments.done","response_id":id,"call_id":"c","name":"wait","arguments":"{}"}),
+        json!({"type":"response.output_text.done","response_id":id,"text":"not terminal"}),
+    ] {
+        assert!(game.link.runner_event(&event, game.now).is_none());
+    }
+    game.link.heartbeat(true, false);
+    assert_eq!(game.mail().last().unwrap()["mode"], "idle");
+    assert!(game.answers().is_empty() && game.link.out.shown.is_empty());
+    game.before_events(ask("busy"));
+    game.before_events(json!({"t":"event","id":"g2","gen":1,"kind":"arrival","facts":{}}));
+    assert_eq!(game.runner.responses, 2, "the event waits for the ask");
+    game.step(1);
+    assert_eq!(
+        game.answers(),
+        [
+            json!({"id":"busy","status":"failed","reason":"busy"}),
+            json!({"id":"task-1","status":"done","text":text}),
+        ]
+    );
+    assert!(matches!(&game.link.out.shown[..], [Shown::Input(_)]));
+    assert_eq!(game.link.out.turns.len(), 2);
+    assert!(game.mail().iter().all(|message| message["t"] != "act"));
+    game.step(0);
+    game.turn("g3", 2, "Next.");
+    game.step(0);
+    assert_eq!(game.says(), ["Earlier.", "Welcome.", "Later."]);
+    assert_eq!(game.runner.asides.len(), 1);
+    assert!(game.runner.outputs.is_empty());
+    assert_eq!(game.runner.inputs.len(), 5);
+    assert!(!game.runner.inputs.join(" ").contains("23"));
+}
+
+#[test]
+fn an_ask_waits_for_a_reply_the_tool_result_its_receipt_and_the_follow_up() {
+    let mut game = Game::new(
+        talk(),
+        vec![
+            Reply {
+                tools: ALL,
+                text: "",
+                calls: &[("c1", "follow", "{}")],
+            },
+            text_reply("On my way."),
+            text_reply("23"),
+        ],
+    );
+    game.turn("g1", 1, "Follow me.");
+    game.before_events(ask("first"));
+    game.before_events(ask("second"));
+    game.step(0);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"second","status":"failed","reason":"busy"})]
+    );
+    assert_eq!(game.runner.responses, 1);
+    game.append(json!({"t":"result","call":"c1","status":"done"}));
+    game.link.read(&game.file, game.now);
+    game.link.tick(game.now);
+    game.runner.take(&mut game.link);
+    assert_eq!(game.runner.responses, 1);
+    assert_eq!(game.runner.events[0]["item"]["call_id"], "c1");
+    game.link.runner_event(
+        &json!({"type":"conversation.item.created","item":{"id":"other"}}),
+        game.now,
+    );
+    game.link.tick(game.now);
+    assert!(game.link.out.runner.is_empty());
+    game.step(0);
+    assert_eq!(game.runner.responses, 2);
+    assert!(game.runner.asides.is_empty());
+    game.step(0);
+    assert_eq!(game.runner.asides.len(), 1);
+    game.step(0);
+    assert_eq!(
+        game.answers()[1],
+        json!({"id":"first","status":"done","text":"23"})
+    );
+    assert_eq!(game.says(), ["On my way."]);
+}
+
+#[test]
+fn an_ask_arriving_during_a_hold_waits_for_the_spoken_reply() {
+    let mut game = Game::new(talk(), vec![text_reply("Hi."), text_reply("23")]);
+    game.link.speech(game.now);
+    game.ask("a");
+    assert!(game.runner.asides.is_empty());
+    let item = game.runner.speech_started();
+    game.runner.deliver(&mut game.link, game.now);
+    game.link.spoken(game.now);
+    game.step(0);
+    assert!(game.runner.asides.is_empty());
+    game.runner.hear(&item, "Hello.");
+    game.step(0);
+    game.step(0);
+    assert_eq!(game.says(), ["Hi."]);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"23"})]
+    );
+}
+
+#[test]
+fn a_new_hold_cancels_a_waiting_or_active_ask() {
+    for waiting in [false, true] {
+        let mut game = Game::new(
+            talk(),
+            vec![
+                Reply {
+                    tools: if waiting { ALL } else { &[] },
+                    ..text_reply("Discard.")
+                },
+                Reply {
+                    tools: ALL,
+                    ..text_reply("Hi.")
+                },
+            ],
+        );
+        game.status(0, false);
+        if waiting {
+            game.turn("g1", 1, "Hello?");
+        }
+        game.before_events(ask("a"));
+        game.speak(Some("Hello."));
+        assert_eq!(game.answers(), [json!({"id":"a","status":"cancelled"})]);
+        assert_eq!(game.says(), ["Hi."]);
+        assert_eq!(game.runner.cancels, 1);
+        assert_eq!(game.runner.asides.len(), usize::from(!waiting));
+    }
+}
+
+#[test]
+fn a_new_turn_can_race_response_created_without_losing_its_reply() {
+    for already_created in [false, true] {
+        let mut game = Game::new(talk(), vec![text_reply("Discard."), text_reply("Hi.")]);
+        game.ask("a");
+        let old = game.runner.events.clone();
+        if already_created {
+            for _ in 0..2 {
+                game.link
+                    .runner_event(&game.runner.events.pop_front().unwrap(), game.now);
+            }
+        }
+        game.before_events(
+            json!({"t":"turn","id":"g1","gen":1,"input":"Hello.","state":{},"offered":[]}),
+        );
+        assert_eq!(game.runner.responses, 1);
+        assert_eq!(game.answers(), [json!({"id":"a","status":"cancelled"})]);
+        game.step(1);
+        assert_eq!(game.runner.responses, 2);
+        // Even a duplicate create, delayed text and a successful terminal for the old
+        // request must not bind to the new create or send a second cancellation.
+        for event in old {
+            assert!(game.link.runner_event(&event, game.now).is_none());
+        }
+        game.step(1);
+        assert_eq!(game.says(), ["Hi."]);
+        assert_eq!(game.answers().len(), 1);
+        assert_eq!(game.runner.cancels, 1);
+    }
+}
+
+#[test]
+fn an_ask_counts_the_same_escaped_values_as_hello() {
+    // Two pairs of quotes, one escaped newline and a surrogate pair cost 18 in total.
+    for total in [5119, 5120, 5121] {
+        let input = "7".repeat(total - 18);
+        let mut game = Game::new(talk(), vec![text_reply("Result.")]);
+        game.send(json!({"t":"ask","id":"a","instructions":"\n😀","input":input}));
+        if total > CONTENT_LIMIT {
+            assert!(game.runner.asides.is_empty());
+            assert_eq!(
+                game.answers(),
+                [json!({"id":"a","status":"failed","reason":"too_long"})]
+            );
+        } else {
+            assert_eq!(
+                game.runner.asides[0]["input"][0]["content"][0]["text"],
+                input
+            );
+            game.step(1);
+            assert_eq!(
+                game.answers(),
+                [json!({"id":"a","status":"done","text":"Result."})]
+            );
+        }
+    }
+}
+
+#[test]
+fn ask_errors_and_unsuccessful_terminals_discard_partial_text() {
+    for status in ["rejected", "failed", "incomplete", "cancelled"] {
+        let mut game = Game::new(talk(), vec![text_reply("Discard."), text_reply("Fresh.")]);
+        game.ask("a");
+        let request = &game.runner.events[0]["response"]["metadata"]["boubou_request"];
+        let error = json!({"type":"error","error":{"event_id":request,"message":"Room 23."}});
+        if status == "rejected" {
+            game.runner.events.clear();
+            game.runner.active = None;
+            game.link.runner_event(&error, game.now);
+        } else {
+            let mut end = game.runner.events.pop_back().unwrap();
+            end["response"]["status"] = json!(status);
+            game.runner
+                .events
+                .push_back(json!({"type":"error","error":{"message":"Room 23."}}));
+            game.step(0);
+            assert!(game.answers().is_empty(), "wait for response.done");
+            game.runner.active = None;
+            game.link.runner_event(&end, game.now);
+            game.link.runner_event(&end, game.now);
+        }
+        let expected = if status == "cancelled" {
+            json!({"id":"a","status":"cancelled"})
+        } else {
+            json!({"id":"a","status":"failed","reason":"error"})
+        };
+        assert_eq!(game.answers(), [expected]);
+        game.ask("b");
+        game.link.runner_event(&error, game.now);
+        game.step(1);
+        assert!(
+            game.link
+                .out
+                .log
+                .iter()
+                .all(|line| !line.contains("Room 23."))
+        );
+        assert_eq!(
+            game.answers()[1],
+            json!({"id":"b","status":"done","text":"Fresh."})
+        );
+        assert_eq!(game.runner.asides.len(), 2);
+        assert!(game.says().is_empty());
+    }
+}
+
+#[test]
+fn the_ask_deadline_includes_queue_time_and_never_restarts_on_a_delta() {
+    for waiting in [false, true] {
+        let first = if waiting {
+            Reply {
+                tools: ALL,
+                text: "",
+                calls: &[("c1", "follow", "{}")],
+            }
+        } else {
+            text_reply("Discard.")
+        };
+        let mut game = Game::new(talk(), vec![first, text_reply("Fresh.")]);
+        if waiting {
+            game.turn("g1", 1, "Follow me.");
+        }
+        game.ask("a");
+        let mut events = std::mem::take(&mut game.runner.events);
+        // Keep the game alive past the deadline. The runner is silent until 29.999 s.
+        for _ in 0..29 {
+            game.step(1_000);
+            game.status(u64::from(waiting), false);
+        }
+        game.step(999);
+        for event in events.drain(..events.len().saturating_sub(1)) {
+            game.link.runner_event(&event, game.now);
+        }
+        assert!(game.answers().is_empty());
+        game.step(1);
+        assert_eq!(
+            game.answers(),
+            [json!({"id":"a","status":"failed","reason":"timeout"})]
+        );
+        if waiting {
+            game.send(json!({"t":"result","call":"c1","status":"started"}));
+        } else {
+            game.link
+                .runner_event(&events.pop_back().unwrap(), game.now);
+        }
+        game.ask("b");
+        game.step(1);
+        assert_eq!(game.runner.cancels, u32::from(!waiting));
+        assert_eq!(game.answers().len(), 2);
+        assert_eq!(
+            game.answers()[1],
+            json!({"id":"b","status":"done","text":"Fresh."})
+        );
+        assert!(game.says().is_empty());
+    }
+}
+
+#[test]
+fn a_status_or_event_with_a_higher_generation_cancels_the_ask() {
+    for message in [
+        json!({"t":"status","ack":1,"gen":1,"paused":false,"state":{},"offered":[]}),
+        json!({"t":"event","id":"g1","gen":1,"kind":"arrived","facts":{}}),
+        json!({"t":"cancel","gen":1}),
+    ] {
+        let mut game = Game::new(talk(), vec![text_reply("Discard."), text_reply("Hello.")]);
+        game.ask("a");
+        game.before_events(message.clone());
+        game.step(0);
+        game.step(0);
+        assert_eq!(game.answers(), [json!({"id":"a","status":"cancelled"})]);
+        assert_eq!(game.runner.cancels, 1);
+        assert_eq!(game.says().len(), usize::from(message["t"] == "event"));
+    }
+}
+
+#[test]
+fn a_disconnect_discards_work_and_late_events_cannot_claim_a_new_epoch() {
+    for silent in [false, true] {
+        let mut game = Game::new(talk(), vec![text_reply("Discard."), text_reply("Fresh.")]);
+        game.status(0, false);
+        game.ask("a");
+        let stale = std::mem::take(&mut game.runner.events);
+        if silent {
+            game.step(5_001);
+            assert!(game.link.session().is_none() && game.mail().is_empty());
+        }
+        game.runner.restart();
+        let mut hello = vectors("valid.json")[0].clone();
+        hello["e"] = json!("p8d2w6mf");
+        game.file = format!("{hello}\n");
+        game.step(0);
+        let new = json!({"v":1,"s":2,"e":"p8d2w6mf","t":"ask","id":"a","instructions":"Count.","input":"Two."});
+        game.file += &format!("{new}\n");
+        game.step(0);
+        for event in stale {
+            game.link.runner_event(&event, game.now);
+        }
+        game.step(0);
+        assert_eq!(
+            game.answers(),
+            [json!({"id":"a","status":"done","text":"Fresh."})]
+        );
+        assert_eq!(game.runner.responses, 2);
+    }
+}
+
+#[test]
+fn the_live_link_reports_runner_loss_once_even_while_an_ask_waits() {
+    let folder = std::env::temp_dir().join(format!("boubou-link-loss-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    for waiting in [false, true] {
+        let mut game = Game::new(talk(), vec![text_reply("Discard.")]);
+        if waiting {
+            game.link.speech(game.now);
+        }
+        game.ask("a");
+        if !waiting {
+            for _ in 0..2 {
+                game.link
+                    .runner_event(&game.runner.events.pop_front().unwrap(), game.now);
+            }
+        }
+        let mut live = super::Game::new(vec![folder.clone()], talk()).unwrap();
+        live.mailbox = Some((folder.clone(), None));
+        live.link = game.link;
+        live.runner_failed(game.now);
+        let file = fs::read_to_string(folder.join("to_game.json")).unwrap();
+        let mail: Vec<Value> = serde_json::from_str(&file).unwrap();
+        assert_eq!(mail.len(), 2);
+        assert_eq!(
+            mail[1],
+            json!({"v":1,"e":"k3h9x0qa","s":2,"t":"answer","id":"a","status":"failed","reason":"error"})
+        );
+        // A restart reads the old file but never runs its earlier ask again.
+        let mut link = Link::new("nextboot".into(), talk());
+        assert_eq!(link.read(&game.file, game.now), [1]);
+        link.tick(game.now);
+        assert_eq!(link.out.runner.len(), 1);
+        assert_eq!(link.out.runner[0]["type"], "session.update");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_missing_cancel_acknowledgement_ends_the_link_without_another_request() {
+    let mut game = Game::new(talk(), vec![text_reply("Discard.")]);
+    game.ask("a");
+    game.before_events(json!({"t":"cancel","gen":1}));
+    game.runner.events.clear();
+    game.ask("b");
+    for _ in 0..10 {
+        game.status(1, false);
+        assert!(game.link.session().is_some());
+        game.step(1_000);
+    }
+    assert!(game.link.session().is_none());
+    assert!(game.mail().is_empty());
+    assert_eq!(game.runner.cancels, 1);
+    assert_eq!(game.runner.responses, 1);
+}
+
+#[test]
+fn a_call_completed_during_cancellation_is_settled_before_an_ask() {
+    let mut game = Game::new(
+        talk(),
+        vec![
+            Reply {
+                tools: ALL,
+                text: "",
+                calls: &[("c1", "follow", "{}")],
+            },
+            text_reply("23"),
+        ],
+    );
+    game.turn("g1", 1, "Follow me.");
+    // The runner already completed the call but the link hasn't read its events yet.
+    game.runner.active = None;
+    game.before_events(json!({"t":"cancel","gen":2}));
+    game.before_events(ask("a"));
+    game.step(0);
+    assert_eq!(
+        game.runner.outputs,
+        [("c1".into(), "cancelled: the player moved on".into())]
+    );
+    assert!(game.mail().iter().all(|message| message["t"] != "act"));
+    game.step(0);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"23"})]
+    );
+}
+
+#[test]
+fn a_paused_game_gets_each_answer_once_when_it_resumes() {
+    let mut game = Game::new(talk(), vec![text_reply("23")]);
+    game.status(0, true);
+    game.ask("a");
+    game.step(1);
+    assert!(game.answers().is_empty());
+    game.status(0, false);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"23"})]
+    );
+    game.send(json!({"t":"status","ack":2,"gen":0,"paused":false,"state":{},"offered":[]}));
+    game.step(1);
+    assert!(game.answers().is_empty());
+    assert_eq!(game.runner.responses, 1);
 }
 
 #[test]
@@ -690,9 +1236,9 @@ fn a_runner_error_fails_one_turn_not_the_link() {
     game.status(0, false);
     game.turn("g1", 1, "Hi");
     // The runner refuses that response.create instead of answering it.
+    let request = &game.runner.events[0]["response"]["metadata"]["boubou_request"];
+    let error = json!({"type": "error", "error": {"message": "busy", "event_id": request}});
     (game.runner.events, game.runner.active) = Default::default();
-    let error =
-        json!({"type": "error", "error": {"message": "busy", "event_id": "boubou_response_1"}});
     game.link.runner_event(&error, game.now);
     assert_eq!(game.says(), ["Say that again?"]);
     assert!(game.link.session().is_some());
@@ -712,11 +1258,11 @@ fn a_runner_error_for_a_cancelled_reply_says_nothing() {
     game.status(0, false);
     game.turn("g1", 1, "Hi");
     // The player holds the key, which cancels the reply, before the runner refuses it.
+    let request = &game.runner.events[0]["response"]["metadata"]["boubou_request"];
+    let error = json!({"type": "error", "error": {"message": "busy", "event_id": request}});
     (game.runner.events, game.runner.active) = Default::default();
     game.link.speech(game.now);
     game.runner.take(&mut game.link);
-    let error =
-        json!({"type": "error", "error": {"message": "busy", "event_id": "boubou_response_1"}});
     game.link.runner_event(&error, game.now);
     assert_eq!(game.says(), Vec::<String>::new());
 }
@@ -731,12 +1277,13 @@ fn a_reply_cancelled_before_the_runner_reports_it_is_cancelled_once() {
     let mut game = Game::new(talk(), vec![reply("Once upon a time."), reply("Coming.")]);
     game.status(0, false);
     game.turn("g1", 1, "Tell me a story.");
-    // The next turn comes before the runner's response.created for the first reply: BouBou
-    // cancels that reply and asks for the next before it reads that event.
+    // The next turn comes before the runner's response.created for the first reply.
     game.append(json!({"t": "turn", "id": "g2", "gen": 2, "input": "Follow me.", "state": {}, "offered": ALL}));
     game.link.read(&game.file, game.now);
     game.link.tick(game.now);
     game.runner.take(&mut game.link);
+    assert_eq!(game.runner.responses, 1, "wait for response.done");
+    game.step(0);
     game.step(0);
     assert_eq!(game.says(), ["Coming."]);
 }

@@ -18,7 +18,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use protocol::*;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -34,8 +34,10 @@ const SILENT: Duration = Duration::from_secs(5);
 const STALE: Duration = Duration::from_secs(2);
 /// No message but `status` is added while `to_game.json` is this long.
 const FULL: usize = 8_192;
-/// A reply that has not finished by then fails its turn.
+/// A spoken reply may go this long without progress. An ask has this long in total.
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
+/// A lost cancellation acknowledgement ends the session rather than risking overlap.
+const CANCEL_LIMIT: Duration = Duration::from_secs(10);
 /// How long after the release the runner may take to report speech it heard in a held turn.
 const NO_SPEECH: Duration = Duration::from_secs(2);
 const TURNS_KEPT: usize = 20;
@@ -151,12 +153,16 @@ struct Epoch {
     heard: Instant,
     game: Option<GameStatus>,
     r#gen: u64,
-    /// Responses requested and not done, in request order; at most one is not cancelled.
-    responses: Vec<Response>,
+    /// Keep a cancelled request here until the runner acknowledges it.
+    response: Option<Response>,
     requests: u64,
+    /// Conversation items awaiting conversation.item.created.
+    receipts: HashSet<String>,
     next: VecDeque<Next>,
+    /// An app request waiting for speech, replies and tool results, with its deadline.
+    ask: Option<(Ask, Instant)>,
     /// Actions sent to the game and waiting for their result.
-    calls: HashMap<String, Call>,
+    calls: HashMap<String, ReplyTo>,
     refusals: HashMap<String, u32>,
     /// The tools the session offers now.
     tools: Vec<String>,
@@ -190,31 +196,33 @@ struct GameStatus {
 }
 
 struct Response {
-    /// The `event_id` of the `response.create`, which an error about it names.
-    request: String,
+    /// Explicit creates carry this as event_id for errors and in metadata for success.
+    /// The runner starts speech replies itself.
+    request: Option<String>,
     id: Option<String>,
-    turn: String,
-    r#gen: u64,
-    tools: Vec<String>,
+    target: Target,
     text: String,
     /// Call id, name and arguments, as the model gave them.
     calls: Vec<(String, String, String)>,
-    /// When it was asked for or cancelled, or the runner last sent something of it.
-    stirred: Instant,
-    cancelled: bool,
+    deadline: Instant,
+}
+
+enum Target {
+    Reply(ReplyTo),
+    Ask(String),
+    /// A spoken reply may already have completed a call before cancellation arrived.
+    Cancelled {
+        settle_calls: bool,
+    },
 }
 
 enum Next {
     Event(Event),
     /// A reply to a turn, or a follow-up to a result, offering these tools.
-    Reply {
-        turn: String,
-        r#gen: u64,
-        tools: Vec<String>,
-    },
+    Reply(ReplyTo),
 }
 
-struct Call {
+struct ReplyTo {
     turn: String,
     r#gen: u64,
     tools: Vec<String>,
@@ -400,9 +408,11 @@ impl Link {
             heard: now,
             game: None,
             r#gen: 0,
-            responses: Vec::new(),
+            response: None,
             requests: 0,
+            receipts: HashSet::new(),
             next: VecDeque::new(),
+            ask: None,
             calls: HashMap::new(),
             refusals: HashMap::new(),
             tools: Vec::new(),
@@ -436,6 +446,7 @@ impl Link {
             return;
         };
         let talking = epoch.talking;
+        epoch.expire_ask(out, now);
         match message.body {
             Body::Status(status) if status.b.is_none() => {
                 epoch.see(status.r#gen.unwrap_or_default(), out, now);
@@ -459,6 +470,7 @@ impl Link {
                 epoch.next.push_back(Next::Event(event));
             }
             Body::Result(outcome) if talking => epoch.result(outcome, out),
+            Body::Ask(ask) if talking => epoch.ask(ask, now),
             Body::Report(report) => self.out.report = Some(report),
             body => out.note(format!(
                 "Ignored the game's s {}: {}",
@@ -477,6 +489,13 @@ impl Link {
             return self.close("the game stopped sending its status");
         }
         if epoch.talking {
+            if epoch
+                .response
+                .as_ref()
+                .is_some_and(|r| matches!(r.target, Target::Cancelled { .. }) && now >= r.deadline)
+            {
+                return self.close("the runner did not acknowledge cancellation");
+            }
             epoch.expire(out, now);
             epoch.start_next(out, now);
         }
@@ -509,11 +528,16 @@ impl Link {
         let Some(epoch) = &mut self.epoch else {
             return;
         };
-        let mode = if listening {
+        let mode = if epoch.ask_active() {
+            Mode::Idle
+        } else if listening {
             Mode::Listening
         } else if playing {
             Mode::Speaking
-        } else if epoch.responses.iter().any(|r| !r.cancelled)
+        } else if epoch
+            .response
+            .as_ref()
+            .is_some_and(|r| matches!(r.target, Target::Reply(_)))
             || (epoch.speaking.as_ref()).is_some_and(|s| s.released.is_some() && !s.cancelled)
         {
             Mode::Thinking
@@ -636,24 +660,33 @@ impl Out {
             .rev()
             .find(|record| record.turn == turn)
     }
+}
 
-    /// Adds a message as the player's.
-    fn item(&mut self, text: &str) {
-        self.runner.push(json!({
-            "type": "conversation.item.create",
-            "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
-        }));
-    }
-
-    fn output(&mut self, call: &str, output: &str) {
-        self.runner.push(json!({
-            "type": "conversation.item.create",
-            "item": {"type": "function_call_output", "call_id": call, "output": output},
-        }));
-    }
+fn user_message(text: &str) -> Value {
+    json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
 }
 
 impl Epoch {
+    fn request_id(&mut self) -> String {
+        self.requests += 1;
+        format!("boubou_{}_{}", self.e, self.requests)
+    }
+
+    fn item(&mut self, mut item: Value, out: &mut Out) {
+        let id = self.request_id();
+        item["id"] = json!(id);
+        out.runner
+            .push(json!({"type": "conversation.item.create", "event_id": id, "item": item}));
+        self.receipts.insert(id);
+    }
+
+    fn output(&mut self, call: &str, output: &str, out: &mut Out) {
+        self.item(
+            json!({"type": "function_call_output", "call_id": call, "output": output}),
+            out,
+        );
+    }
+
     /// Adds a message to send. A new `say` replaces any unacknowledged one of its turn, and a
     /// new `status` the last one.
     fn queue(&mut self, body: Body) {
@@ -707,11 +740,47 @@ impl Epoch {
         }
     }
 
+    fn ask_active(&self) -> bool {
+        self.response
+            .as_ref()
+            .is_some_and(|r| matches!(r.target, Target::Ask(_)))
+    }
+
+    fn ask(&mut self, ask: Ask, now: Instant) {
+        let reason = if self.ask.is_some() || self.ask_active() {
+            Failure::Busy
+        } else if !fits(&ask.instructions, &ask.input) {
+            Failure::TooLong
+        } else {
+            self.ask = Some((ask, now + REPLY_LIMIT));
+            return;
+        };
+        self.queue(Body::Answer(Answer::Failed { id: ask.id, reason }));
+    }
+
+    /// Cancel once, even before response.created. Retain the request to match its terminal
+    /// event, but detach its recipient so that no later output can reach the app.
+    fn interrupt(&mut self, out: &mut Out, now: Instant) -> Option<Target> {
+        let response = self.response.as_mut()?;
+        if matches!(response.target, Target::Cancelled { .. }) {
+            return None;
+        }
+        out.runner.push(json!({"type": "response.cancel"}));
+        response.deadline = now + CANCEL_LIMIT;
+        let settle_calls = matches!(response.target, Target::Reply(_));
+        Some(std::mem::replace(
+            &mut response.target,
+            Target::Cancelled { settle_calls },
+        ))
+    }
+
     fn cancel(&mut self, out: &mut Out, now: Instant) {
-        if let Some(response) = self.responses.iter_mut().find(|r| !r.cancelled) {
-            response.cancelled = true;
-            response.stirred = now;
-            out.runner.push(json!({"type": "response.cancel"}));
+        self.expire_ask(out, now);
+        if let Some((ask, _)) = self.ask.take() {
+            self.queue(Body::Answer(Answer::Cancelled { id: ask.id }));
+        }
+        if let Some(Target::Ask(id)) = self.interrupt(out, now) {
+            self.queue(Body::Answer(Answer::Cancelled { id }));
         }
     }
 
@@ -725,15 +794,19 @@ impl Epoch {
     }
 
     fn turn(&mut self, turn: Turn, out: &mut Out, now: Instant) {
+        if turn.r#gen < self.r#gen {
+            return;
+        }
         self.see(turn.r#gen, out, now);
         out.shown.push(Shown::Input(turn.input.clone()));
         out.record(&turn.id, turn.input.clone(), now);
         let state = serde_json::to_string(&turn.state).expect("state serializes");
-        out.item(&format!("{STATE_MARK} {state}"));
-        out.item(&turn.input);
+        self.item(user_message(&format!("{STATE_MARK} {state}")), out);
+        self.item(user_message(&turn.input), out);
         let tools = self.offered(&turn.offered);
         let (turn, r#gen) = (turn.id, turn.r#gen);
-        self.next.push_back(Next::Reply { turn, r#gen, tools });
+        self.next
+            .push_back(Next::Reply(ReplyTo { turn, r#gen, tools }));
     }
 
     /// A speech turn: the runner creates its response by itself once the held speech ends.
@@ -753,7 +826,7 @@ impl Epoch {
                 (game.state.clone(), game.offered.clone())
             });
         let state = serde_json::to_string(&state).expect("state serializes");
-        out.item(&format!("{STATE_MARK} {state}"));
+        self.item(user_message(&format!("{STATE_MARK} {state}")), out);
         let tools = self.offered(&offered);
         self.offer(&tools, out);
         self.speaking = Some(Speech {
@@ -788,28 +861,18 @@ impl Epoch {
         }
     }
 
-    fn request(
-        &mut self,
-        turn: String,
-        tools: Vec<String>,
-        response: Value,
-        out: &mut Out,
-        now: Instant,
-    ) {
-        self.requests += 1;
-        let request = format!("boubou_response_{}", self.requests);
+    fn request(&mut self, target: Target, mut response: Value, out: &mut Out, deadline: Instant) {
+        let request = self.request_id();
+        response["metadata"] = json!({"boubou_request": request});
         out.runner
             .push(json!({"type": "response.create", "event_id": request, "response": response}));
-        self.responses.push(Response {
-            request,
+        self.response = Some(Response {
+            request: Some(request),
             id: None,
-            turn,
-            r#gen: self.r#gen,
-            tools,
+            target,
             text: String::new(),
             calls: Vec::new(),
-            stirred: now,
-            cancelled: false,
+            deadline,
         });
     }
 
@@ -823,18 +886,18 @@ impl Epoch {
             Some(reason) => format!("{status}: {reason}"),
             None => status.to_owned(),
         };
-        out.output(&outcome.call, &output);
+        self.output(&outcome.call, &output, out);
         if let Some(record) = out.turn(&call.turn) {
             record.result = output;
         }
-        let Call { turn, r#gen, tools } = call;
+        let ReplyTo { turn, r#gen, tools } = call;
         match outcome.status {
             Ending::Started | Ending::Cancelled => {}
-            Ending::Done | Ending::Failed => self.next.push_back(Next::Reply {
+            Ending::Done | Ending::Failed => self.next.push_back(Next::Reply(ReplyTo {
                 turn,
                 r#gen,
                 tools: Vec::new(),
-            }),
+            })),
             Ending::Refused => self.refused(turn, r#gen, tools),
         }
     }
@@ -845,7 +908,8 @@ impl Epoch {
         let count = self.refusals.entry(turn.clone()).or_default();
         *count += 1;
         if *count == 1 {
-            self.next.push_back(Next::Reply { turn, r#gen, tools });
+            self.next
+                .push_back(Next::Reply(ReplyTo { turn, r#gen, tools }));
         } else {
             let text = self.fallback(1);
             self.say(turn, r#gen, text, true);
@@ -873,44 +937,78 @@ impl Epoch {
         }));
     }
 
-    /// Starts the next reply once no response is active and no action waits for the game's first
-    /// result, so the conversation holds each action's result before the next reply. A reply
-    /// whose generation has passed is dropped.
+    /// Finish the previous response, including cancellations, and collect every tool
+    /// result and item receipt before creating another. A waiting ask goes last.
     fn start_next(&mut self, out: &mut Out, now: Instant) {
-        // The runner answers a speech turn by itself, so nothing else may start meanwhile.
         if self.speaking.is_some()
-            || self.responses.iter().any(|r| !r.cancelled)
+            || self.response.is_some()
             || !self.calls.is_empty()
+            || !self.receipts.is_empty()
         {
             return;
         }
         while let Some(next) = self.next.pop_front() {
-            let (turn, tools) = match next {
-                // The player asked for nothing, so the reply is words.
+            match next {
                 Next::Event(event) if event.r#gen >= self.r#gen => {
                     let facts = serde_json::to_string(&event.facts).expect("facts serialize");
                     let mut item = format!("{EVENT_MARK} {} {facts}", event.kind);
                     if let Some(call) = &event.call {
                         item += &format!(" (call {call})");
                     }
-                    out.item(&item);
-                    (event.id, Vec::new())
+                    self.item(user_message(&item), out);
+                    self.next.push_front(Next::Reply(ReplyTo {
+                        turn: event.id,
+                        r#gen: event.r#gen,
+                        tools: Vec::new(),
+                    }));
+                    return;
                 }
-                Next::Reply { turn, r#gen, tools } if r#gen >= self.r#gen => (turn, tools),
-                Next::Event(Event { id: turn, .. }) | Next::Reply { turn, .. } => {
+                Next::Reply(reply) if reply.r#gen >= self.r#gen => {
+                    let response = if reply.tools.is_empty() {
+                        // An event or follow-up can disable tools for just this reply.
+                        json!({"tools": []})
+                    } else {
+                        self.offer(&reply.tools, out);
+                        json!({})
+                    };
+                    return self.request(Target::Reply(reply), response, out, now + REPLY_LIMIT);
+                }
+                Next::Event(Event { id: turn, .. }) | Next::Reply(ReplyTo { turn, .. }) => {
                     out.note(format!("Dropped the stale reply to {turn}"));
-                    continue;
                 }
-            };
-            let response = if tools.is_empty() {
-                // With no tools on this reply, leave the session's selection intact.
-                json!({"tools": []})
-            } else {
-                self.offer(&tools, out);
-                json!({})
-            };
-            return self.request(turn, tools, response, out, now);
+            }
         }
+        if let Some((ask, deadline)) = self.ask.take() {
+            // "none" prevents history writes. The other fields also prevent reading
+            // history, inheriting instructions or tools, and generating speech.
+            let response = json!({
+                "conversation": "none",
+                "output_modalities": ["text"],
+                "instructions": ask.instructions,
+                "tools": [],
+                "input": [user_message(&ask.input)],
+            });
+            self.request(Target::Ask(ask.id), response, out, deadline);
+        }
+    }
+
+    fn expire_ask(&mut self, out: &mut Out, now: Instant) {
+        let id = if let Some((ask, _)) = self.ask.take_if(|(_, deadline)| now >= *deadline) {
+            ask.id
+        } else if self
+            .response
+            .as_ref()
+            .is_some_and(|r| matches!(r.target, Target::Ask(_)) && now >= r.deadline)
+            && let Some(Target::Ask(id)) = self.interrupt(out, now)
+        {
+            id
+        } else {
+            return;
+        };
+        self.queue(Body::Answer(Answer::Failed {
+            id,
+            reason: Failure::Timeout,
+        }));
     }
 
     /// A reply that does not come, or stops coming, fails its turn. A held turn in which the
@@ -937,30 +1035,21 @@ impl Epoch {
                 out.note(format!("Heard nothing in {turn}"));
             }
         }
-        let Some(index) = self
-            .responses
-            .iter()
-            .position(|r| now.duration_since(r.stirred) > REPLY_LIMIT)
-        else {
-            return;
-        };
-        let response = &self.responses[index];
-        let (turn, r#gen) = (response.turn.clone(), response.r#gen);
-        out.note(format!("The reply to {turn} timed out"));
-        if response.cancelled || response.id.is_none() {
-            // The runner never started it or already dropped it: no response.done will come.
-            let response = self.responses.remove(index);
-            if !response.cancelled {
-                self.fail(response, out);
-            }
-            return;
+        self.expire_ask(out, now);
+        if self
+            .response
+            .as_ref()
+            .is_some_and(|r| matches!(r.target, Target::Reply(_)) && now >= r.deadline)
+            && let Some(Target::Reply(reply)) = self.interrupt(out, now)
+        {
+            out.note(format!("The reply to {} timed out", reply.turn));
+            self.fail(reply, out);
         }
-        self.cancel(out, now);
-        let text = self.fallback(0);
-        self.say(turn, r#gen, text, true);
     }
 
     fn runner_event(&mut self, event: &Value, out: &mut Out, now: Instant) -> Option<Vec<i16>> {
+        // A terminal or a delta may arrive after the deadline between two ticks.
+        self.expire_ask(out, now);
         let id = event["response_id"]
             .as_str()
             .or_else(|| event["response"]["id"].as_str());
@@ -992,123 +1081,152 @@ impl Epoch {
             self.understood.insert(turn, heard.into());
             return None;
         }
+        if kind == "conversation.item.created" {
+            self.receipts.remove(event["item"]["id"].as_str()?);
+            return None;
+        }
+        let request = event["response"]["metadata"]["boubou_request"].as_str();
         if kind == "response.created" {
-            let id = id.map(str::to_owned);
-            // Responses BouBou asked for come first, in order; then the runner's own answer to a
-            // released speech turn. The runner creates a response as it takes its
-            // response.create, so a cancel sent after that has already reached it; another
-            // would cancel whatever runs now.
-            if let Some(response) = self.responses.iter_mut().find(|r| r.id.is_none()) {
-                response.id = id;
-                response.stirred = now;
-            } else if let Some(speech) = self.speaking.take_if(|s| s.released.is_some() && s.heard)
-            {
-                if speech.cancelled {
-                    out.runner.push(json!({"type": "response.cancel"}));
+            let id = id?.to_owned();
+            if let Some(request) = request {
+                // Both runners echo the metadata even if cancellation raced the create.
+                // A late create cannot claim a different request or cancel the new one.
+                if let Some(response) = &mut self.response
+                    && response.request.as_deref() == Some(request)
+                    && response.id.is_none()
+                {
+                    response.id = Some(id);
                 }
-                self.responses.push(Response {
-                    request: String::new(),
-                    id,
-                    turn: speech.turn,
-                    r#gen: speech.r#gen,
-                    tools: speech.tools,
+            } else if self.response.is_none() {
+                // The runner starts its own response after transcribing held speech.
+                let Some(speech) = self.speaking.take_if(|s| s.released.is_some() && s.heard)
+                else {
+                    out.runner.push(json!({"type": "response.cancel"}));
+                    return None;
+                };
+                self.response = Some(Response {
+                    request: None,
+                    id: Some(id),
+                    target: Target::Reply(ReplyTo {
+                        turn: speech.turn,
+                        r#gen: speech.r#gen,
+                        tools: speech.tools,
+                    }),
                     text: String::new(),
                     calls: Vec::new(),
-                    stirred: now,
-                    cancelled: speech.cancelled,
+                    deadline: now + REPLY_LIMIT,
                 });
-            } else {
-                // An answer to speech the player has moved on from, such as while a key is held.
-                out.runner.push(json!({"type": "response.cancel"}));
+                if speech.cancelled {
+                    self.interrupt(out, now);
+                }
             }
             return None;
         }
         if kind == "error" {
-            let error = &event["error"];
-            out.note(format!("Runner error: {}", error["message"]));
-            // A response.create the runner refused gets no reply: it fails its turn, unless the
-            // player has moved on.
-            let request = error["event_id"].as_str();
-            if let Some(index) = self
-                .responses
-                .iter()
-                .position(|r| r.id.is_none() && Some(r.request.as_str()) == request)
+            // A rejected create has no response.done. Generation errors after creation
+            // do have one. Never include a runner's message (possibly app input) in a report.
+            out.note("The runner reported an error.".into());
+            let request = event["error"]["event_id"].as_str()?;
+            self.receipts.remove(request);
+            if let Some(response) = self
+                .response
+                .take_if(|r| r.id.is_none() && r.request.as_deref() == Some(request))
             {
-                let response = self.responses.remove(index);
-                if !response.cancelled {
-                    self.fail(response, out);
-                }
+                self.done(response, "failed", out, now);
             }
             return None;
         }
-        let index = self
-            .responses
-            .iter()
-            .position(|r| id.is_some() && r.id.as_deref() == id)?;
-        let response = &mut self.responses[index];
-        response.stirred = now;
+        let response = self.response.as_mut()?;
+        if response.id.as_deref() != Some(id?) {
+            return None;
+        }
+        if kind == "response.done" {
+            let response = self.response.take().expect("matched by id");
+            let status = event["response"]["status"].as_str().unwrap_or_default();
+            self.done(response, status, out, now);
+            return None;
+        }
+        if kind == "response.function_call_arguments.done"
+            && matches!(
+                response.target,
+                Target::Reply(_) | Target::Cancelled { settle_calls: true }
+            )
+        {
+            let text = |key: &str| event[key].as_str().unwrap_or_default().to_owned();
+            response
+                .calls
+                .push((text("call_id"), text("name"), text("arguments")));
+            return None;
+        }
+        let reply = match &response.target {
+            Target::Cancelled { .. } => return None,
+            Target::Ask(_) => {
+                if kind == "response.output_text.delta" {
+                    response.text += event["delta"].as_str()?;
+                }
+                return None;
+            }
+            Target::Reply(reply) => reply,
+        };
+        response.deadline = now + REPLY_LIMIT;
         match kind {
-            "response.output_audio_transcript.delta" | "response.output_text.delta"
-                if !response.cancelled =>
-            {
-                response.text += event["delta"].as_str().unwrap_or_default();
-                let (turn, r#gen, text) =
-                    (response.turn.clone(), response.r#gen, response.text.clone());
-                let delta = event["delta"].as_str().unwrap_or_default().to_owned();
+            "response.output_audio_transcript.delta" | "response.output_text.delta" => {
+                let delta = event["delta"].as_str()?;
+                response.text += delta;
+                let (turn, r#gen, text) = (reply.turn.clone(), reply.r#gen, response.text.clone());
                 if let Some(record) = out.turn(&turn) {
                     record.first_text.get_or_insert(now - record.began);
                 }
-                out.shown.push(Shown::Reply(self.hello.name.clone(), delta));
+                out.shown
+                    .push(Shown::Reply(self.hello.name.clone(), delta.into()));
                 self.say(turn, r#gen, text, false);
                 None
             }
-            "response.output_audio.delta" if !response.cancelled => {
+            "response.output_audio.delta" => {
                 let bytes = STANDARD.decode(event["delta"].as_str()?).ok()?;
                 let samples = bytes.as_chunks::<2>().0.iter();
                 Some(samples.copied().map(i16::from_le_bytes).collect())
-            }
-            "response.function_call_arguments.done" => {
-                let text = |key: &str| event[key].as_str().unwrap_or_default().to_owned();
-                response
-                    .calls
-                    .push((text("call_id"), text("name"), text("arguments")));
-                None
-            }
-            "response.done" => {
-                let response = self.responses.remove(index);
-                let status = event["response"]["status"].as_str().unwrap_or_default();
-                self.done(response, status, out, now);
-                None
             }
             _ => None,
         }
     }
 
     fn done(&mut self, response: Response, status: &str, out: &mut Out, now: Instant) {
-        let cancelled = response.cancelled || status == "cancelled";
-        if cancelled || status != "completed" {
-            // The runner keeps the calls of an unfinished response until each gets an output.
-            let output = match cancelled {
-                true => "cancelled: the player moved on",
-                false => "failed: the reply did not finish",
-            };
-            for (call, ..) in &response.calls {
-                out.output(call, output);
-            }
-            if cancelled {
-                return;
-            }
-            out.note(format!("The reply to {} ended {status}", response.turn));
-            return self.fail(response, out);
-        }
         let Response {
-            turn,
-            r#gen,
-            tools,
+            target,
             text,
             calls,
             ..
         } = response;
+        if let Target::Ask(id) = target {
+            let answer = match status {
+                "completed" => Answer::Done { id, text },
+                "cancelled" => Answer::Cancelled { id },
+                _ => Answer::Failed {
+                    id,
+                    reason: Failure::Error,
+                },
+            };
+            return self.queue(Body::Answer(answer));
+        }
+        let cancelled = matches!(target, Target::Cancelled { .. }) || status == "cancelled";
+        if cancelled || status != "completed" {
+            let output = if cancelled {
+                "cancelled: the player moved on"
+            } else {
+                "failed: the reply did not finish"
+            };
+            for (call, ..) in &calls {
+                self.output(call, output, out);
+            }
+            if !cancelled && let Target::Reply(reply) = target {
+                self.fail(reply, out);
+            }
+            return;
+        }
+        let Target::Reply(ReplyTo { turn, r#gen, tools }) = target else {
+            return;
+        };
         if let Some(record) = out.turn(&turn) {
             record.done = Some(now - record.began);
             record.reply.clone_from(&text);
@@ -1121,7 +1239,7 @@ impl Epoch {
         if let Some((call, name, arguments)) = calls.next() {
             match serde_json::from_str(&arguments) {
                 _ if !tools.contains(&name) => {
-                    out.output(&call, "refused: tool was not offered");
+                    self.output(&call, "refused: tool was not offered", out);
                     if !tools.is_empty() {
                         self.refused(turn, r#gen, tools);
                     }
@@ -1139,7 +1257,7 @@ impl Epoch {
                     };
                     self.calls.insert(
                         act.call.clone(),
-                        Call {
+                        ReplyTo {
                             turn,
                             r#gen,
                             tools: tools.clone(),
@@ -1148,18 +1266,18 @@ impl Epoch {
                     self.queue(Body::Act(act));
                 }
                 _ => {
-                    out.output(&call, "refused: arguments are not a JSON object");
+                    self.output(&call, "refused: arguments are not a JSON object", out);
                     self.refused(turn, r#gen, tools);
                 }
             }
         }
         for (call, ..) in calls {
-            out.output(&call, "refused: one action at a time");
+            self.output(&call, "refused: one action at a time", out);
         }
     }
 
     /// A runner error or a reply that does not come fails the turn, not the link.
-    fn fail(&mut self, response: Response, out: &mut Out) {
+    fn fail(&mut self, response: ReplyTo, out: &mut Out) {
         out.shown.push(Shown::ReplyDone);
         let text = self.fallback(0);
         self.say(response.turn, response.r#gen, text, true);
@@ -1296,6 +1414,32 @@ impl Game {
 
     pub fn linked(&self) -> bool {
         self.linked.is_some()
+    }
+
+    /// The live loop can lose the runner before the next mailbox write. Try once to
+    /// finish an outstanding ask, subject to the same delivery rules as any answer.
+    pub fn runner_failed(&mut self, now: Instant) {
+        let (Some((folder, _)), Some(epoch)) = (&self.mailbox, &mut self.link.epoch) else {
+            return;
+        };
+        epoch.expire_ask(&mut self.link.out, now);
+        let id = match epoch.response.take().map(|response| response.target) {
+            Some(Target::Ask(id)) => Some(id),
+            _ => epoch.ask.take().map(|(ask, _)| ask.id),
+        };
+        if let Some(id) = id {
+            epoch.queue(Body::Answer(Answer::Failed {
+                id,
+                reason: Failure::Error,
+            }));
+        }
+        if epoch
+            .waiting
+            .iter()
+            .any(|body| matches!(body, Body::Answer(_)))
+        {
+            let _ = replace(folder, &epoch.file(now));
+        }
     }
 
     /// Push to talk began.

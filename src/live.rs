@@ -276,7 +276,7 @@ pub(super) fn microphone(
     stopped: &AtomicBool,
     manual: bool,
     language: &str,
-    game: Option<&mut Game>,
+    mut game: Option<&mut Game>,
 ) -> Result<()> {
     let (mut audio, captured) = {
         let _progress = progress::opening_audio();
@@ -285,7 +285,21 @@ pub(super) fn microphone(
     if !progress::finish(&progress::ready(language)) {
         eprintln!("Ready. Speak {language}.");
     }
-    converse(model, &mut audio, &captured, stopped, manual, game, None)
+    let result = converse(
+        model,
+        &mut audio,
+        &captured,
+        stopped,
+        manual,
+        game.as_deref_mut(),
+        None,
+    );
+    if result.is_err()
+        && let Some(game) = game
+    {
+        game.runner_failed(Instant::now());
+    }
+    result
 }
 
 pub(super) fn converse(

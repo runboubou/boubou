@@ -1,0 +1,108 @@
+{
+  "about": "The game requests text without a spoken turn. A concurrent request fails, and Stop cancels a later request before it starts.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The game opens an epoch without tools.",
+      "rewrite": [
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou handles the new hello.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The model is ready.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b"}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game learns the boot token.",
+      "handle": [1]
+    },
+    {
+      "ms": 1000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the welcome and send two requests.",
+      "append": [
+        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41."},
+        {"v": 1, "e": "k3h9x0qa", "s": 4, "t": "ask", "id": "a2", "instructions": "Reply with the room number only.", "input": "Room 9."}
+      ]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "Only a1 can run. BouBou queues the busy answer for a2.",
+      "handle": [2, 3, 4]
+    },
+    {
+      "ms": 1400,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The two answers have independent IDs. Neither produces a subtitle.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "answer", "id": "a2", "status": "failed", "reason": "busy"},
+        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "answer", "id": "a1", "status": "done", "text": "41"},
+        {"v": 1, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 4, "b": "m2p7r4tz", "mode": "idle"}
+      ]
+    },
+    {
+      "ms": 1500,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game uses the text only for a1.",
+      "handle": [2, 3, 4]
+    },
+    {
+      "ms": 2000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge both answers, then raise the generation before the next request runs.",
+      "append": [
+        {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "status", "ack": 4, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 1, "e": "k3h9x0qa", "s": 6, "t": "ask", "id": "a3", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41."},
+        {"v": 1, "e": "k3h9x0qa", "s": 7, "t": "cancel", "gen": 1}
+      ]
+    },
+    {
+      "ms": 2100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou cancels the queued request without starting the model.",
+      "handle": [5, 6, 7]
+    },
+    {
+      "ms": 2100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "After acknowledging the earlier answers, the game sees only the cancellation and the new status.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "answer", "id": "a3", "status": "cancelled"},
+        {"v": 1, "e": "k3h9x0qa", "s": 6, "t": "status", "ack": 7, "b": "m2p7r4tz", "mode": "idle"}
+      ]
+    },
+    {
+      "ms": 2250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game discards the cancelled work.",
+      "handle": [5, 6]
+    }
+  ]
+}

@@ -37,6 +37,8 @@ pub enum Body {
     Result(Outcome),
     Cancel(Cancel),
     Event(Event),
+    Ask(Ask),
+    Answer(Answer),
     Status(Status),
     Report(Report),
 }
@@ -180,6 +182,31 @@ pub struct Event {
     pub facts: Flat,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ask {
+    pub id: String,
+    pub instructions: String,
+    pub input: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Answer {
+    Done { id: String, text: String },
+    Cancelled { id: String },
+    Failed { id: String, reason: Failure },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    Busy,
+    TooLong,
+    Timeout,
+    Error,
 }
 
 /// BouBou's heartbeat carries `b` and `mode`; the game's carries the rest.
@@ -375,6 +402,13 @@ impl Message {
                 )?;
                 flat(&event.facts)
             }
+            Body::Ask(ask) => rule(
+                !ask.id.is_empty() && !ask.instructions.is_empty() && !ask.input.is_empty(),
+                "ask needs a non-empty id, instructions and input",
+            ),
+            Body::Answer(
+                Answer::Done { id, .. } | Answer::Cancelled { id } | Answer::Failed { id, .. },
+            ) => rule(!id.is_empty(), "answer needs a non-empty id"),
             Body::Status(status) => {
                 let boubou = [status.b.is_some(), status.mode.is_some()];
                 let game = [
