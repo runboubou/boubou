@@ -11,23 +11,72 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    io::{BufRead, BufReader, ErrorKind, Read},
+    io::{self, BufRead, BufReader, ErrorKind, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
-use tungstenite::{Message, WebSocket};
+use tungstenite::{Message, WebSocket, client::IntoClientRequest};
 
 /// One append per 100 ms bounds the message rate without noticeably delaying turns.
 const APPEND_SAMPLES: usize = 1_600;
 const OUTPUT_LINES: usize = 40;
 
+/// Keep the same loopback socket bound from launch through the last request. Only the
+/// runner calls listen(), after loading its models. The clone editor has its own server.
+struct Channel {
+    socket: Arc<socket2::Socket>,
+    key: String,
+}
+
+impl Channel {
+    fn new(command: &mut Command) -> Result<Self> {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+        socket.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
+        let mut bytes = [0; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let key = crate::assets::hex(&bytes);
+        let (reader, mut writer) = io::pipe()?;
+        writer.write_all(key.as_bytes())?;
+        drop(writer);
+        // The lifetime watcher uses fd 3. Stage both handles above their destinations so
+        // mapping the first cannot overwrite the second, even with other threads opening files.
+        for (name, source, target) in [
+            ("BOUBOU_RUNNER_FD", reader.as_raw_fd(), 4),
+            ("BOUBOU_RUNNER_SOCKET", socket.as_raw_fd(), 5),
+        ] {
+            let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 6) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            // SAFETY: fcntl returned a new descriptor owned by the command. Only dup2
+            // runs after fork, so no unrelated process inherits either handle.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            command.env(name, target.to_string());
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::dup2(fd.as_raw_fd(), target) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        Ok(Self {
+            socket: Arc::new(socket),
+            key,
+        })
+    }
+}
+
 /// Capture diagnostics only until the runner starts accepting conversations.
 pub(crate) struct Server {
     pub(super) address: SocketAddr,
+    channel: Option<Channel>,
     child: Child,
     output: Arc<Mutex<Option<VecDeque<String>>>>,
     readers: Vec<thread::JoinHandle<()>>,
@@ -49,7 +98,7 @@ trap '' TERM
 (
     while IFS= read -r line; do :; done
     kill -KILL "-$$"
-) <&3 >/dev/null 2>&1 &
+) <&3 4<&- 5<&- >/dev/null 2>&1 &
 trap - TERM
 exec 3<&-
 exec "$@" </dev/null
@@ -61,24 +110,54 @@ exec "$@" </dev/null
     }
 
     pub(super) fn start(
-        command: Command,
+        mut command: Command,
         patience: Duration,
         push_to_talk: bool,
         stopped: &AtomicBool,
     ) -> Result<(Self, Session)> {
-        let (server, stream) = Self::launch(command, patience, stopped)?;
-        let session = Session::connect(stream, server.address, push_to_talk, stopped)?;
+        let channel = Channel::new(&mut command)?;
+        let (server, stream) = Self::spawn(command, Some(channel), patience, stopped)?;
+        let session = Session::connect(
+            stream,
+            server.address,
+            &server.channel()?.key,
+            push_to_talk,
+            stopped,
+        )?;
         Ok((server, session))
     }
 
-    /// Starts the runner and waits until it listens, which it does once its models are loaded.
+    fn channel(&self) -> Result<&Channel> {
+        self.channel
+            .as_ref()
+            .context("Missing private voice channel")
+    }
+
+    /// The separate clone editor still binds its own port.
     pub(super) fn launch(
+        command: Command,
+        patience: Duration,
+        stopped: &AtomicBool,
+    ) -> Result<(Self, TcpStream)> {
+        Self::spawn(command, None, patience, stopped)
+    }
+
+    /// Starts the runner and waits until it listens, which it does once its models are loaded.
+    fn spawn(
         mut command: Command,
+        channel: Option<Channel>,
         patience: Duration,
         stopped: &AtomicBool,
     ) -> Result<(Self, TcpStream)> {
         let progress = crate::progress::Progress::new("Starting the local voice engine", None);
-        let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+        let address = match &channel {
+            Some(channel) => channel
+                .socket
+                .local_addr()?
+                .as_socket()
+                .context("Missing voice address")?,
+            None => TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?,
+        };
         let mut child = command
             .args(["--host", "127.0.0.1", "--port", &address.port().to_string()])
             .env("PYTHONUNBUFFERED", "1")
@@ -88,6 +167,7 @@ exec "$@" </dev/null
             .stderr(Stdio::piped())
             .spawn()
             .context("Cannot start the modular voice runner")?;
+        drop(command);
         let output = Arc::new(Mutex::new(Some(VecDeque::new())));
         let pipes: [Option<Box<dyn Read + Send>>; 2] = [
             child.stdout.take().map(|pipe| Box::new(pipe) as _),
@@ -114,6 +194,7 @@ exec "$@" </dev/null
             .collect();
         let mut server = Self {
             address,
+            channel,
             child,
             output,
             readers,
@@ -156,7 +237,15 @@ exec "$@" </dev/null
             self.check()?;
             let session = TcpStream::connect_timeout(&self.address, Duration::from_secs(1))
                 .map_err(anyhow::Error::from)
-                .and_then(|stream| Session::connect(stream, self.address, push_to_talk, stopped));
+                .and_then(|stream| {
+                    Session::connect(
+                        stream,
+                        self.address,
+                        &self.channel()?.key,
+                        push_to_talk,
+                        stopped,
+                    )
+                });
             match session {
                 Err(error) if !error.is::<crate::Cancelled>() && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(200));
@@ -189,7 +278,11 @@ exec "$@" </dev/null
             return String::new();
         };
         let lines: Vec<_> = lines.iter().map(String::as_str).collect();
-        format!("\nLast runner output:\n{}", lines.join("\n"))
+        let output = format!("\nLast runner output:\n{}", lines.join("\n"));
+        match &self.channel {
+            Some(channel) => output.replace(&channel.key, "[redacted]"),
+            None => output,
+        }
     }
 }
 
@@ -228,12 +321,17 @@ impl Session {
     fn connect(
         stream: TcpStream,
         address: SocketAddr,
+        key: &str,
         push_to_talk: bool,
         stopped: &AtomicBool,
     ) -> Result<Self> {
         stream.set_nonblocking(true)?;
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut handshake = tungstenite::client(format!("ws://{address}/v1/realtime"), stream);
+        let mut request = format!("ws://{address}/v1/realtime").into_client_request()?;
+        let mut value = tungstenite::http::HeaderValue::from_str(key)?;
+        value.set_sensitive(true);
+        request.headers_mut().insert("boubou-runner-key", value);
+        let mut handshake = tungstenite::client(request, stream);
         let (socket, _) = loop {
             crate::check_cancel(stopped)?;
             ensure!(
@@ -486,8 +584,11 @@ pub(super) fn from_browser(
     cache: &std::path::Path,
     stopped: &AtomicBool,
 ) -> Result<()> {
+    let channel = server.channel()?;
     let api = crate::serve::Api {
         address: server.address,
+        reservation: Arc::downgrade(&channel.socket),
+        runner_key: channel.key.clone(),
         voices,
     };
     let door = crate::serve::Door::open(door, cache, Some(api))?;
@@ -538,6 +639,7 @@ mod tests {
         assert_eq!(child.wait().unwrap().code(), Some(7));
         drop(Server {
             address: (Ipv4Addr::LOCALHOST, 0).into(),
+            channel: None,
             child,
             output: Arc::default(),
             readers: Vec::new(),
@@ -568,9 +670,14 @@ mod tests {
                 "-B",
                 "-c",
                 r#"
-import os, signal, socket, subprocess, sys, time
+import os, runpy, signal, socket, subprocess, sys, time
 
-observer, mode, _, host, _, port = sys.argv[1:]
+entry, observer, mode, _, host, _, port = sys.argv[1:]
+listener, key = runpy.run_path(entry)["private_channel"]()
+assert listener.getsockname() == (host, int(port))
+assert not listener.get_inheritable()
+assert all(key.decode() not in value for value in [*sys.argv, *os.environ.values()])
+assert "BOUBOU_RUNNER_FD" not in os.environ and "BOUBOU_RUNNER_SOCKET" not in os.environ
 address, observer_port = observer.split(":")
 observer = (address, int(observer_port))
 assert sys.stdin.read() == ""  # The runner itself should still see /dev/null.
@@ -591,14 +698,17 @@ os.write(int(sys.argv[1]), b"child")
 time.sleep(20)
 """, str(fd)], pass_fds=(fd,))
 if mode != "loading":
-    listener = socket.create_server((host, int(port)))
+    listener.listen()
 time.sleep(20)
 "#,
+                concat!(env!("CARGO_MANIFEST_DIR"), "/packaging/qwen/voice.py"),
                 &std::env::var(OBSERVER).unwrap(),
                 &mode,
             ]);
+            let channel = Channel::new(&mut command).unwrap();
             let (_server, _probe) =
-                Server::launch(command, TIMEOUT * 2, &AtomicBool::new(false)).unwrap();
+                Server::spawn(command, Some(channel), TIMEOUT * 2, &AtomicBool::new(false))
+                    .unwrap();
             let _ready = TcpStream::connect(std::env::var(OBSERVER).unwrap()).unwrap();
             // Release the parent explicitly when testing orderly shutdown or interruption of it.
             std::io::stdin().read_exact(&mut [0]).unwrap();
@@ -713,12 +823,22 @@ time.sleep(20)
         json!({"type":"conversation.item.input_audio_transcription.completed","transcript":text})
     }
 
+    #[allow(clippy::result_large_err)] // tungstenite fixes the callback's error type.
     fn accept(listener: &TcpListener) -> WebSocket<TcpStream> {
         let (stream, _) = listener.accept().unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        tungstenite::accept(stream).unwrap()
+        tungstenite::accept_hdr(
+            stream,
+            |request: &tungstenite::handshake::server::Request, reply| {
+                let keys = request.headers().get_all("boubou-runner-key");
+                assert!(keys.iter().eq(["private-test-key"]));
+                assert_eq!(request.uri(), "/v1/realtime");
+                Ok(reply)
+            },
+        )
+        .unwrap()
     }
 
     /// Completes session setup as the runner does, and returns the turn detection asked for.
@@ -748,7 +868,14 @@ time.sleep(20)
             script(&mut socket);
         });
         let stream = TcpStream::connect(address).unwrap();
-        let session = Session::connect(stream, address, false, &AtomicBool::new(false)).unwrap();
+        let session = Session::connect(
+            stream,
+            address,
+            "private-test-key",
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         (session, server)
     }
 
@@ -853,7 +980,14 @@ time.sleep(20)
             assert_eq!(next(&mut socket), boundary, "Pausing ends a held turn too");
         });
         let stream = TcpStream::connect(address).unwrap();
-        let mut session = Session::connect(stream, address, true, &AtomicBool::new(false)).unwrap();
+        let mut session = Session::connect(
+            stream,
+            address,
+            "private-test-key",
+            true,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         for _ in 0..APPEND_SAMPLES / FRAME {
             session.capture(None).unwrap();
         }
@@ -881,6 +1015,7 @@ time.sleep(20)
                 });
                 let mut server = Server {
                     address: session.socket.get_ref().peer_addr()?,
+                    channel: None,
                     child: Command::new("sleep").arg("15").process_group(0).spawn()?,
                     output: Arc::default(),
                     readers: Vec::new(),
@@ -910,6 +1045,7 @@ time.sleep(20)
     fn a_new_conversation_waits_for_the_runner_to_let_go_of_the_last_one() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let socket = listener.try_clone().unwrap().into();
         let runner = thread::spawn(move || {
             for busy in [true, true, false] {
                 let mut socket = accept(&listener);
@@ -928,6 +1064,10 @@ time.sleep(20)
             .unwrap();
         let mut server = Server {
             address,
+            channel: Some(Channel {
+                socket: Arc::new(socket),
+                key: "private-test-key".into(),
+            }),
             child,
             output: Arc::default(),
             readers: Vec::new(),
@@ -1046,6 +1186,97 @@ time.sleep(20)
     }
 
     #[test]
+    fn a_missing_or_invalid_private_channel_stops_before_model_loading() {
+        let output = Command::new("python3")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+import os, runpy, socket, sys
+run = runpy.run_path(sys.argv[1])["run"]
+for key in (None, 2**31, b"", b"a"*63, b"b"*65, b"x"*64, b"a"*64):
+    with socket.socket() as listener:
+        if isinstance(key, int):
+            os.environ["BOUBOU_RUNNER_FD"] = str(key)
+        elif key is not None:
+            reader, writer = os.pipe()
+            with os.fdopen(writer, "wb") as stream:
+                stream.write(key)
+            os.environ["BOUBOU_RUNNER_FD"] = str(reader)
+            if key != b"a"*64:
+                listener.bind(("127.0.0.1", 0))
+                os.environ["BOUBOU_RUNNER_SOCKET"] = str(listener.detach())
+        try:
+            run("serve", "model", "unused", "missing")
+        except RuntimeError as error:
+            assert "private voice channel" in str(error)
+        else:
+            raise AssertionError("The runner started without its private channel")
+"#,
+                concat!(env!("CARGO_MANIFEST_DIR"), "/packaging/qwen/voice.py"),
+            ])
+            .env_remove("BOUBOU_RUNNER_FD")
+            .env_remove("BOUBOU_RUNNER_SOCKET")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn the_startup_probe_uses_the_bound_port_and_a_new_key_each_launch() {
+        let mut previous = String::new();
+        for _ in 0..2 {
+            let mut command = Server::command("python3");
+            command.args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+import runpy, socket, sys
+from http.client import parse_headers
+entry, _, host, _, port = sys.argv[1:]
+listener, key = runpy.run_path(entry)["private_channel"]()
+with socket.socket() as other:
+    try:
+        other.bind((host, int(port)))
+    except OSError:
+        pass
+    else:
+        raise AssertionError("Another process could take the port before startup")
+listener.listen()
+with listener.accept()[0] as probe, probe.makefile("rb") as request:
+    assert request.readline() == b"GET /v1/realtime HTTP/1.1\r\n"
+    assert parse_headers(request).get_all("Boubou-Runner-Key") == [key.decode()]
+    probe.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+"#,
+                concat!(env!("CARGO_MANIFEST_DIR"), "/packaging/qwen/voice.py"),
+            ]);
+            let channel = Channel::new(&mut command).unwrap();
+            assert!(channel.key != previous);
+            previous.clone_from(&channel.key);
+            let stopped = AtomicBool::new(false);
+            let (server, stream) =
+                Server::spawn(command, Some(channel), Duration::from_secs(10), &stopped).unwrap();
+            let error = Session::connect(
+                stream,
+                server.address,
+                &server.channel().unwrap().key,
+                false,
+                &stopped,
+            )
+            .err()
+            .expect("The runner refused the probe");
+            let error = format!("{error:#}");
+            assert!(error.contains("403") && !error.contains(&previous));
+        }
+    }
+
+    #[test]
     fn a_runner_that_stops_after_startup_keeps_the_conversation_private() {
         let mut command = Server::command("python3");
         command.args([
@@ -1077,8 +1308,21 @@ sys.exit(1)
 
     #[test]
     fn startup_reports_a_runner_that_exits_before_it_is_ready() {
-        let mut command = Server::command("/bin/sh");
-        command.args(["-c", "echo loading; echo 'missing weights' >&2; exit 3"]);
+        let mut command = Server::command("python3");
+        command.args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+import os, sys
+with os.fdopen(int(os.environ["BOUBOU_RUNNER_FD"])) as pipe:
+    key = pipe.read()
+assert len(key) == 64
+print("loading", key)
+print("missing weights", key, file=sys.stderr)
+sys.exit(3)
+"#,
+        ]);
         let error = Server::start(
             command,
             Duration::from_secs(30),
@@ -1089,11 +1333,8 @@ sys.exit(1)
         .expect("startup must fail");
         let message = format!("{error:#}");
         assert!(message.contains("exit status: 3"), "{message}");
-        assert!(
-            message.contains("loading\nmissing weights")
-                || message.contains("missing weights\nloading"),
-            "{message}"
-        );
+        assert!(message.contains("loading [redacted]"));
+        assert!(message.contains("missing weights [redacted]"));
     }
 
     #[test]
