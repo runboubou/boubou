@@ -1171,6 +1171,12 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             assert [message.content for message in messages] == [
                 "Tell me a long story.", "Stop. What is the capital of France?"
             ], messages
+            messages = []
+            turns = ["[context, not said by the user] Platform 5.", "Follow me.",
+                     "[event, not said by the user] arrival", "What time is it?"]
+            for text in turns:
+                chat._append_user_input(messages, [{"type": "input_text", "text": text}])
+            assert [message["content"][0]["text"] for message in messages] == turns, messages
             with urllib.request.urlopen(
                 f"http://127.0.0.1:{server.server_port}/v1/realtime", timeout=2
             ) as response:
@@ -1220,6 +1226,13 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                 messages.append(UserMessage(content))
         chat.TransformersUserMessage = UserMessage
         chat._append_user_message = append_user_message
+        def append_user_input(messages, content):
+            if messages and messages[-1]["role"] == "user":
+                messages[-1]["content"].extend(content)
+            else:
+                messages.append(dict(type="message", role="user", content=content))
+        chat.ResponseMessage = dict
+        chat._append_user_input = append_user_input
         llm.chat = chat
         voice_prompt = types.ModuleType("speech_to_speech.LLM.voice_prompt")
         # The pinned SDK's rules, shortened where Boubou keeps them.

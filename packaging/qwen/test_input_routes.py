@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from speech_to_speech.api.openai_realtime import websocket_router
 from speech_to_speech.api.openai_realtime.service import RealtimeService
-from speech_to_speech.LLM.chat import make_user_message
+from speech_to_speech.LLM.chat import Chat, make_user_message
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import TranscriptionCompletedEvent
 from speech_to_speech.pipeline.messages import PIPELINE_END
@@ -118,6 +118,23 @@ async def push_to_talk():
     assert runner.vad.iterator.min_silence_samples == 16000 * 30
 
 
+def check_marked_items(voice):
+    voice["preserve_qwen_user_turns"]()
+    chat = Chat(10)
+    items = ["An interrupted turn.", "[event, not said by the user] arrival",
+             "[context, not said by the user] Platform 5.", "Follow me."]
+    for text in items:
+        chat.add_item(make_user_message(text))
+    # The Linux Responses API and local Transformers serializers must keep the same boundaries.
+    assert [m["content"] for m in chat.to_transformers_chat()] == items
+    expected = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+                for text in items]
+    assert chat.to_responses_api_chat() == expected
+    # Ordinary adjacent Responses inputs still use the runner's default behavior.
+    chat.add_item(make_user_message("Now."))
+    assert chat.to_responses_api_chat()[-1]["content"][0]["text"] == "Follow me.\nNow."
+
+
 async def check_prompts(voice):
     voice["set_spoken_rules"]()
     reply = voice["reply_rule"]
@@ -199,6 +216,7 @@ async def check_prompts(voice):
 if __name__ == "__main__":
     voice = runpy.run_path(sys.argv[1])
     voice["end_input_on_request"]()
+    check_marked_items(voice)
     asyncio.run(check_prompts(voice))
     for soft_ended in (False, True):
         asyncio.run(check(soft_ended))
