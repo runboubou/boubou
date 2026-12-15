@@ -5,13 +5,12 @@ use super::*;
 
 const ALL: &[&str] = &["follow", "wait", "go_to_marker", "rest", "give_item"];
 
-/// Protocol v1's test vectors, copied unchanged; source commit
-/// ba1a944c659b50dc9e739c589ec50dac92e43c26.
+/// The mailbox examples shared with apps.
 fn vectors(name: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/link/vectors")
         .join(name);
-    let text = fs::read_to_string(path).expect("the vectors are pinned");
+    let text = fs::read_to_string(path).expect("the vectors are present");
     serde_json::from_str(&text).expect("the vectors are JSON")
 }
 
@@ -139,7 +138,10 @@ impl Runner {
         let reply = self.replies.pop_front().expect("a scripted reply");
         // Like the runner, a response's own tools replace the session's.
         let tools = match event["response"]["tools"].as_array() {
-            Some(tools) => tools.iter().map(|t| t["name"].to_string()).collect(),
+            Some(tools) => tools
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect(),
             None => self.tools.clone(),
         };
         assert_eq!(tools, reply.tools, "the tools offered");
@@ -500,29 +502,105 @@ impl Game {
 }
 
 #[test]
-fn hello_opens_a_session_with_the_card_world_and_memory() {
+fn hello_passes_on_only_the_apps_instructions_and_selected_voice() {
     let mut hello = vectors("valid.json")[0].clone();
-    hello["world"] = json!("Rain all week.");
-    hello["memory"] =
-        json!({"summary": "They met at the gas station.", "facts": ["Sam hates rain."]});
-    let mut game = Game::with_hello(talk(), vec![], hello);
+    let instructions = "  Answer briefly.\nKeep this line.  ";
+    hello["name"] = json!("Display name");
+    hello["instructions"] = json!(instructions);
+    let mut game = Game::with_hello(talk(), vec![], hello.clone());
     let welcome = &game.mail()[0];
     let ready = (&welcome["tier"], &welcome["model"], &welcome["voice"]);
     assert_eq!(ready, (&json!("T3"), &json!("qwen3.5-9b"), &json!(true)));
-    let session = &game.runner.sessions[0];
-    // The game explains its events. The runner supplies the shared rules.
     assert_eq!(
-        session["instructions"],
-        "You are Grace. Example background for the protocol vectors.\n\
-         How you speak: Short, dry and warm: one or two sentences.\n\
-         Boundaries: She says she is an AI when sincerely asked.\n\
-         The world: Rain all week.\nThe player's character is Sam Reed.\n\
-         What you remember: They met at the gas station.\n- Sam hates rain.\n\
-         coming_home means the player came back to you after that many game hours away: \
-         welcome them back, in other words than last_line. action_done tells how an action \
-         you started ended."
+        game.runner.sessions,
+        [json!({
+            "type": "realtime", "instructions": instructions, "tools": [],
+            "audio": {"output": {"voice": "af_heart"}}
+        })]
     );
-    assert_eq!(session["audio"]["output"]["voice"], "af_heart");
+    assert!(
+        matches!(&game.link.out.shown[..], [Shown::Note(text)] if text.ends_with("Display name"))
+    );
+
+    hello["voices"] = json!({});
+    let game = Game::with_hello(talk(), vec![], hello);
+    assert!(game.runner.sessions[0].get("audio").is_none());
+}
+
+#[test]
+fn hello_counts_both_ascii_json_values_and_refuses_instead_of_cutting() {
+    let mut hello = vectors("valid.json")[0].clone();
+    hello["tools"][0]["description"] = json!("Quote \" and smile 😀");
+    let prefix = "A\n\t\\\u{8}雪";
+    assert_eq!(ascii(&prefix), r#""A\n\t\\\u0008\u96ea""#);
+    let room = CONTENT_LIMIT - ascii(&hello["tools"]).len() - ascii(&prefix).len();
+    for extra in [0, 1, 2] {
+        let instructions = format!("{prefix}{}", "1".repeat(room - 1 + extra));
+        hello["instructions"] = json!(instructions);
+        let mut game = Game::with_hello(talk(), vec![], hello.clone());
+        if extra <= 1 {
+            assert_eq!(game.runner.sessions[0]["instructions"], instructions);
+        } else {
+            let error = &game.mail()[0]["error"];
+            assert_eq!(error["code"], "too_long");
+            assert!(error["fix"].as_str().unwrap().contains("5120"));
+            assert!(game.link.session().is_none() && game.runner.sessions.is_empty());
+        }
+    }
+}
+
+#[test]
+fn an_event_cannot_act_even_if_the_model_asks() {
+    let mut game = Game::new(
+        talk(),
+        vec![Reply {
+            tools: &[],
+            text: "Hello.",
+            calls: &[("c1", "follow", "{}")],
+        }],
+    );
+    game.send(json!({"t":"event", "id":"g1", "gen":0, "kind":"arrival", "facts":{}}));
+    game.step(0);
+    assert_eq!(game.says(), ["Hello."]);
+    assert!(game.mail().iter().all(|message| message["t"] != "act"));
+    assert_eq!(
+        game.runner.outputs,
+        [("c1".to_owned(), "refused: tool was not offered".to_owned())]
+    );
+}
+
+#[test]
+fn typed_and_held_turns_offer_only_the_selected_functions() {
+    let replies = vec![
+        Reply {
+            tools: &["give_item", "follow"],
+            text: "One.",
+            calls: &[],
+        },
+        Reply {
+            tools: &["wait"],
+            text: "Two.",
+            calls: &[],
+        },
+        Reply {
+            tools: &[],
+            text: "Three.",
+            calls: &[],
+        },
+    ];
+    let mut game = Game::new(talk(), replies);
+    game.send(
+        json!({"t":"status", "ack":1, "gen":0, "paused":false, "state":{}, "offered":["wait"]}),
+    );
+    game.send(json!({"t":"turn", "id":"g1", "gen":1, "input":"One?", "state":{}, "offered":["give_item","unknown","follow"]}));
+    let mut tool = vectors("valid.json")[0]["tools"][4].clone();
+    tool["type"] = json!("function");
+    assert_eq!(game.runner.sessions[1]["tools"][0], tool);
+    game.step(0);
+    game.speak(Some("Two?"));
+    game.send(json!({"t":"turn", "id":"g2", "gen":2, "input":"Three?", "state":{}, "offered":[]}));
+    game.step(0);
+    assert_eq!(game.says(), ["One.", "Two.", "Three."]);
 }
 
 #[test]
@@ -539,12 +617,12 @@ fn events_are_marked_and_leave_tools_available_for_the_next_turn() {
     game.turn("g1", 1, "Go to the marker.");
     game.send(json!({"t": "result", "call": "c1", "status": "started"}));
     game.send(json!({
-        "t": "event", "id": "g2", "gen": 1, "kind": "action_done",
-        "call": "c1", "facts": {"status": "done"}
+        "t": "event", "id": "g2", "gen": 1, "kind": "arrived_4",
+        "call": "c1", "facts": {"safe": true}
     }));
     game.send(json!({
-        "t": "event", "id": "g3", "gen": 1, "kind": "coming_home",
-        "facts": {"hours": 3, "last_line": "You're back."}
+        "t": "event", "id": "g3", "gen": 1, "kind": "gate_open",
+        "facts": {"hours": 3, "place": "home"}
     }));
     game.turn("g4", 2, "Follow me.");
     assert_eq!(
@@ -552,13 +630,18 @@ fn events_are_marked_and_leave_tools_available_for_the_next_turn() {
         [
             r#"[context, not said by the user] {"health":100}"#,
             "Go to the marker.",
-            r#"[event, not said by the user] action_done {"status":"done"} (call c1)"#,
-            r#"[event, not said by the user] coming_home {"hours":3,"last_line":"You're back."}"#,
+            r#"[event, not said by the user] arrived_4 {"safe":true} (call c1)"#,
+            r#"[event, not said by the user] gate_open {"hours":3,"place":"home"}"#,
             r#"[context, not said by the user] {"health":100}"#,
             "Follow me.",
         ]
     );
     assert!(game.runner.replies.is_empty());
+    assert_eq!(
+        game.runner.sessions.len(),
+        2,
+        "events keep the session tools"
+    );
 }
 
 #[test]
@@ -839,65 +922,22 @@ fn a_reply_that_stops_or_never_comes_fails_its_turn() {
     assert_eq!(game.says(), ["Say that again?", "Say that again?"]);
 }
 
-/// A game whose player says one thing and is then quiet for 21 s, with the memory reply given.
-fn quiet(reply: &'static str) -> Game {
-    let replies = vec![
-        Reply {
+#[test]
+fn quiet_time_never_starts_a_request() {
+    let mut game = Game::new(
+        talk(),
+        vec![Reply {
             tools: ALL,
             text: "Hi.",
             calls: &[],
-        },
-        Reply {
-            tools: &[],
-            text: reply,
-            calls: &[],
-        },
-    ];
-    let mut game = Game::new(talk(), replies);
-    game.status(0, false);
-    game.turn("g1", 1, "I like tea.");
-    game.step(100);
+        }],
+    );
+    game.turn("g1", 1, "Hi.");
     for _ in 0..21 {
         game.status(1, false);
         game.step(1_000);
     }
-    game
-}
-
-#[test]
-fn memory_is_kept_while_the_player_is_quiet() {
-    let summary = "s".repeat(600);
-    let reply = format!(r#"{{"summary": "{summary}", "facts": ["Sam likes tea.", ""]}}"#);
-    let mut game = quiet(reply.leak());
-    let aside = &game.runner.asides[0];
-    let request = aside["input"][0]["content"][0]["text"].as_str().unwrap();
-    assert!(
-        request.contains("I like tea.") && request.contains("Hi."),
-        "{request}"
-    );
-    assert_eq!(
-        (
-            &aside["conversation"],
-            &aside["output_modalities"],
-            &aside["tools"]
-        ),
-        (&json!("none"), &json!(["text"]), &json!([]))
-    );
-    game.step(100);
-    let mail = game.mail();
-    let memory = mail
-        .iter()
-        .find(|m| m["t"] == "memory")
-        .expect("a memory message");
-    assert_eq!(memory["summary"].as_str().unwrap().len(), 500);
-    assert_eq!(memory["facts"], json!(["Sam likes tea."]));
-}
-
-#[test]
-fn a_memory_reply_without_summary_and_facts_changes_nothing() {
-    let mut game = quiet(r#"{"summary": "Nothing new"}"#);
-    game.step(100);
-    assert!(game.mail().iter().all(|m| m["t"] != "memory"));
+    assert_eq!(game.runner.responses, 1);
 }
 
 #[test]

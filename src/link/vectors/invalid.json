@@ -40,7 +40,7 @@
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"pos": {"x": 1, "y": 2}}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
   },
   {
-    "why": "at most 8 offered actions",
+    "why": "at most 8 offered tools",
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]}
   },
   {
@@ -64,20 +64,20 @@
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "cancel", "turn": "g1"}
   },
   {
-    "why": "action_done needs call",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g2", "gen": 1, "kind": "action_done", "facts": {"status": "done"}}
+    "why": "an event kind is not empty",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "", "facts": {}}
   },
   {
-    "why": "coming_home needs hours",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g2", "gen": 1, "kind": "coming_home", "facts": {"last_line": ""}}
+    "why": "an event kind has at most 64 characters",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "facts": {}}
   },
   {
-    "why": "a summary has at most 500 characters",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "memory", "summary": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "facts": []}
+    "why": "event facts are flat",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "arrival", "facts": {"positions": [1, 2]}}
   },
   {
-    "why": "a fact has at most 160 characters",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "memory", "summary": "", "facts": ["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]}
+    "why": "memory is not a message type",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "memory", "summary": "", "facts": []}
   },
   {
     "why": "a status is BouBou's or the game's, not both",
@@ -96,28 +96,28 @@
     "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "error": {"code": "not_ready", "fix": "Wait."}}
   },
   {
-    "why": "a card has fallback lines",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked."}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "wait", "description": "Wait here until told otherwise.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "rest", "description": "Sit down and rest.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "give_item", "description": "Give the player an item from her own bag.", "args": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+    "why": "a fallback list cannot be empty",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": []}}
   },
   {
-    "why": "actions are tier 2",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 3}], "memory": {"summary": "", "facts": []}}
+    "why": "a tool has no tier",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
   },
   {
-    "why": "an action's description is one line",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow.\nClosely.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+    "why": "a tool description is one line",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [{"name": "follow", "description": "Follow.\nClosely.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
   },
   {
-    "why": "an action's args is an object schema",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "array"}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+    "why": "parameters describe an object",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "array"}}], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
   },
   {
-    "why": "an action's args is a valid JSON Schema",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "required": "item"}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+    "why": "parameters are a valid JSON Schema",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "required": "item"}}], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
   },
   {
     "why": "hello is always s 1",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "player": "Sam Reed", "card": {"v": 1, "id": "grace", "name": "Grace", "voices": {"kokoro": "af_heart", "pocket": "alba"}, "background": "Example background for the protocol vectors.", "style": "Short, dry and warm: one or two sentences.", "boundaries": "She says she is an AI when sincerely asked.", "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "coming_home": ["You're back.", "There you are."]}}, "world": "A valley town, early winter. Nobody says \"wolves\".", "actions": [{"name": "follow", "description": "Follow the player.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "wait", "description": "Wait here until told otherwise.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "rest", "description": "Sit down and rest.", "args": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}, {"name": "give_item", "description": "Give the player an item from her own bag.", "args": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}, "tier": 2}], "memory": {"summary": "", "facts": []}}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
   },
   {
     "why": "a turn raises gen, so it is at least 1",
@@ -136,8 +136,8 @@
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "say", "turn": "g1", "gen": 1, "text": "On it.", "final": true, "heard": "wait here"}
   },
   {
-    "why": "a failed action_done gives a reason",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g2", "gen": 1, "kind": "action_done", "call": "c1", "facts": {"status": "failed"}}
+    "why": "a call is optional but cannot be empty",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "arrival", "facts": {}, "call": ""}
   },
   {
     "why": "report turns are turn ids",
@@ -170,5 +170,29 @@
   {
     "why": "report lists at most 500 mods",
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "report", "note": "", "turns": [], "mods": ["Mod1", "Mod2", "Mod3", "Mod4", "Mod5", "Mod6", "Mod7", "Mod8", "Mod9", "Mod10", "Mod11", "Mod12", "Mod13", "Mod14", "Mod15", "Mod16", "Mod17", "Mod18", "Mod19", "Mod20", "Mod21", "Mod22", "Mod23", "Mod24", "Mod25", "Mod26", "Mod27", "Mod28", "Mod29", "Mod30", "Mod31", "Mod32", "Mod33", "Mod34", "Mod35", "Mod36", "Mod37", "Mod38", "Mod39", "Mod40", "Mod41", "Mod42", "Mod43", "Mod44", "Mod45", "Mod46", "Mod47", "Mod48", "Mod49", "Mod50", "Mod51", "Mod52", "Mod53", "Mod54", "Mod55", "Mod56", "Mod57", "Mod58", "Mod59", "Mod60", "Mod61", "Mod62", "Mod63", "Mod64", "Mod65", "Mod66", "Mod67", "Mod68", "Mod69", "Mod70", "Mod71", "Mod72", "Mod73", "Mod74", "Mod75", "Mod76", "Mod77", "Mod78", "Mod79", "Mod80", "Mod81", "Mod82", "Mod83", "Mod84", "Mod85", "Mod86", "Mod87", "Mod88", "Mod89", "Mod90", "Mod91", "Mod92", "Mod93", "Mod94", "Mod95", "Mod96", "Mod97", "Mod98", "Mod99", "Mod100", "Mod101", "Mod102", "Mod103", "Mod104", "Mod105", "Mod106", "Mod107", "Mod108", "Mod109", "Mod110", "Mod111", "Mod112", "Mod113", "Mod114", "Mod115", "Mod116", "Mod117", "Mod118", "Mod119", "Mod120", "Mod121", "Mod122", "Mod123", "Mod124", "Mod125", "Mod126", "Mod127", "Mod128", "Mod129", "Mod130", "Mod131", "Mod132", "Mod133", "Mod134", "Mod135", "Mod136", "Mod137", "Mod138", "Mod139", "Mod140", "Mod141", "Mod142", "Mod143", "Mod144", "Mod145", "Mod146", "Mod147", "Mod148", "Mod149", "Mod150", "Mod151", "Mod152", "Mod153", "Mod154", "Mod155", "Mod156", "Mod157", "Mod158", "Mod159", "Mod160", "Mod161", "Mod162", "Mod163", "Mod164", "Mod165", "Mod166", "Mod167", "Mod168", "Mod169", "Mod170", "Mod171", "Mod172", "Mod173", "Mod174", "Mod175", "Mod176", "Mod177", "Mod178", "Mod179", "Mod180", "Mod181", "Mod182", "Mod183", "Mod184", "Mod185", "Mod186", "Mod187", "Mod188", "Mod189", "Mod190", "Mod191", "Mod192", "Mod193", "Mod194", "Mod195", "Mod196", "Mod197", "Mod198", "Mod199", "Mod200", "Mod201", "Mod202", "Mod203", "Mod204", "Mod205", "Mod206", "Mod207", "Mod208", "Mod209", "Mod210", "Mod211", "Mod212", "Mod213", "Mod214", "Mod215", "Mod216", "Mod217", "Mod218", "Mod219", "Mod220", "Mod221", "Mod222", "Mod223", "Mod224", "Mod225", "Mod226", "Mod227", "Mod228", "Mod229", "Mod230", "Mod231", "Mod232", "Mod233", "Mod234", "Mod235", "Mod236", "Mod237", "Mod238", "Mod239", "Mod240", "Mod241", "Mod242", "Mod243", "Mod244", "Mod245", "Mod246", "Mod247", "Mod248", "Mod249", "Mod250", "Mod251", "Mod252", "Mod253", "Mod254", "Mod255", "Mod256", "Mod257", "Mod258", "Mod259", "Mod260", "Mod261", "Mod262", "Mod263", "Mod264", "Mod265", "Mod266", "Mod267", "Mod268", "Mod269", "Mod270", "Mod271", "Mod272", "Mod273", "Mod274", "Mod275", "Mod276", "Mod277", "Mod278", "Mod279", "Mod280", "Mod281", "Mod282", "Mod283", "Mod284", "Mod285", "Mod286", "Mod287", "Mod288", "Mod289", "Mod290", "Mod291", "Mod292", "Mod293", "Mod294", "Mod295", "Mod296", "Mod297", "Mod298", "Mod299", "Mod300", "Mod301", "Mod302", "Mod303", "Mod304", "Mod305", "Mod306", "Mod307", "Mod308", "Mod309", "Mod310", "Mod311", "Mod312", "Mod313", "Mod314", "Mod315", "Mod316", "Mod317", "Mod318", "Mod319", "Mod320", "Mod321", "Mod322", "Mod323", "Mod324", "Mod325", "Mod326", "Mod327", "Mod328", "Mod329", "Mod330", "Mod331", "Mod332", "Mod333", "Mod334", "Mod335", "Mod336", "Mod337", "Mod338", "Mod339", "Mod340", "Mod341", "Mod342", "Mod343", "Mod344", "Mod345", "Mod346", "Mod347", "Mod348", "Mod349", "Mod350", "Mod351", "Mod352", "Mod353", "Mod354", "Mod355", "Mod356", "Mod357", "Mod358", "Mod359", "Mod360", "Mod361", "Mod362", "Mod363", "Mod364", "Mod365", "Mod366", "Mod367", "Mod368", "Mod369", "Mod370", "Mod371", "Mod372", "Mod373", "Mod374", "Mod375", "Mod376", "Mod377", "Mod378", "Mod379", "Mod380", "Mod381", "Mod382", "Mod383", "Mod384", "Mod385", "Mod386", "Mod387", "Mod388", "Mod389", "Mod390", "Mod391", "Mod392", "Mod393", "Mod394", "Mod395", "Mod396", "Mod397", "Mod398", "Mod399", "Mod400", "Mod401", "Mod402", "Mod403", "Mod404", "Mod405", "Mod406", "Mod407", "Mod408", "Mod409", "Mod410", "Mod411", "Mod412", "Mod413", "Mod414", "Mod415", "Mod416", "Mod417", "Mod418", "Mod419", "Mod420", "Mod421", "Mod422", "Mod423", "Mod424", "Mod425", "Mod426", "Mod427", "Mod428", "Mod429", "Mod430", "Mod431", "Mod432", "Mod433", "Mod434", "Mod435", "Mod436", "Mod437", "Mod438", "Mod439", "Mod440", "Mod441", "Mod442", "Mod443", "Mod444", "Mod445", "Mod446", "Mod447", "Mod448", "Mod449", "Mod450", "Mod451", "Mod452", "Mod453", "Mod454", "Mod455", "Mod456", "Mod457", "Mod458", "Mod459", "Mod460", "Mod461", "Mod462", "Mod463", "Mod464", "Mod465", "Mod466", "Mod467", "Mod468", "Mod469", "Mod470", "Mod471", "Mod472", "Mod473", "Mod474", "Mod475", "Mod476", "Mod477", "Mod478", "Mod479", "Mod480", "Mod481", "Mod482", "Mod483", "Mod484", "Mod485", "Mod486", "Mod487", "Mod488", "Mod489", "Mod490", "Mod491", "Mod492", "Mod493", "Mod494", "Mod495", "Mod496", "Mod497", "Mod498", "Mod499", "Mod500", "Mod501"], "log": "../../game.log"}
+  },
+  {
+    "why": "hello requires instructions",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
+  },
+  {
+    "why": "a voice name is not empty",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {"kokoro": ""}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
+  },
+  {
+    "why": "a tool name cannot contain spaces",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [{"name": "go there", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
+  },
+  {
+    "why": "the fallback has exactly two categories",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."], "arrival": ["Hi."]}}
+  },
+  {
+    "why": "event kinds use lower-case letters, digits and underscore",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "New-day", "facts": {}}
+  },
+  {
+    "why": "a fact cannot be null",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "arrival", "facts": {"temperature": null}}
   }
 ]

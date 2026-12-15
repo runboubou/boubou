@@ -1,8 +1,7 @@
 //! The game link: a game talks with the live conversation of a modular model through two files
 //! in a mailbox folder, as protocol v1 says. The game appends its messages to `to_boubou.txt`;
-//! BouBou replaces `to_game.json` with every message the game has not acknowledged. The game's
-//! character card, world rules and action table arrive in its `hello`; BouBou interprets none
-//! of them beyond handing them to the model.
+//! BouBou replaces `to_game.json` with every message the game has not acknowledged. The app
+//! supplies the instructions and tools. See `docs/link.md` for the Realtime mapping.
 
 mod protocol;
 #[cfg(test)]
@@ -39,8 +38,6 @@ const FULL: usize = 8_192;
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
 /// How long after the release the runner may take to report speech it heard in a held turn.
 const NO_SPEECH: Duration = Duration::from_secs(2);
-/// Memory is consolidated once the player has been quiet this long.
-const QUIET: Duration = Duration::from_secs(20);
 const TURNS_KEPT: usize = 20;
 const LOG_KEPT: usize = 200;
 /// Characters of the game's log in a report.
@@ -52,7 +49,7 @@ const EVENT_MARK: &str = "[event, not said by the user]";
 /// What BouBou answers a `hello` with.
 pub(crate) enum Ready {
     /// The modular runner talks: the language model's name, the tier, and the speech engine
-    /// whose voice the card may name.
+    /// whose voice the app may name.
     Talk {
         model: String,
         tier: Tier,
@@ -171,8 +168,6 @@ struct Epoch {
     speaking: Option<Speech>,
     items: HashMap<String, String>,
     understood: HashMap<String, String>,
-    quiet_since: Instant,
-    remembered: bool,
 }
 
 /// A speech turn the runner has not answered yet. It answers by itself once the held speech
@@ -204,7 +199,6 @@ struct Response {
     text: String,
     /// Call id, name and arguments, as the model gave them.
     calls: Vec<(String, String, String)>,
-    memory: bool,
     /// When it was asked for or cancelled, or the runner last sent something of it.
     stirred: Instant,
     cancelled: bool,
@@ -319,7 +313,7 @@ impl Link {
     fn open(&mut self, message: Message, now: Instant) {
         self.close("a new epoch started");
         self.opened.clone_from(&message.e);
-        // Memory and reports keep to the turns of one load.
+        // A report covers only the turns of one load.
         self.out.turns.clear();
         let Body::Hello(hello) = message.body else {
             unreachable!("only a hello opens an epoch")
@@ -329,6 +323,13 @@ impl Link {
             Some(Refusal {
                 code: Code::UpdateBoubou,
                 fix: "Update BouBou: this version of the game's mod needs a newer one.".into(),
+            })
+        } else if !fits(&hello.instructions, &hello.tools) {
+            Some(Refusal {
+                code: Code::TooLong,
+                fix: format!(
+                    "Shorten instructions and tools to {CONTENT_LIMIT} ASCII JSON characters in total."
+                ),
             })
         } else {
             match &self.ready {
@@ -358,10 +359,10 @@ impl Link {
             (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
             let mut session = json!({
                 "type": "realtime",
-                "instructions": instructions(&hello),
+                "instructions": hello.instructions,
                 "tools": [],
             });
-            if let Some(voice) = hello.card.voices.get(engine) {
+            if let Some(voice) = hello.voices.get(engine) {
                 session["audio"] = json!({"output": {"voice": voice}});
             }
             self.out
@@ -381,7 +382,7 @@ impl Link {
         self.out.shown.push(Shown::Note(match &refusal {
             None => format!(
                 "Linked with {} {} · {}",
-                hello.game, hello.game_version, hello.card.name
+                hello.game, hello.game_version, hello.name
             ),
             Some(refusal) => format!(
                 "Cannot link with {} {}. {}",
@@ -410,8 +411,6 @@ impl Link {
             speaking: None,
             items: HashMap::new(),
             understood: HashMap::new(),
-            quiet_since: now,
-            remembered: true,
         };
         epoch.queue(Body::Welcome(welcome));
         self.epoch = Some(epoch);
@@ -454,8 +453,7 @@ impl Link {
             Body::Event(event) if talking => {
                 epoch.see(event.r#gen, out, now);
                 let facts = serde_json::to_string(&event.facts).expect("facts serialize");
-                let kind = serde_json::to_value(event.kind).expect("kinds serialize");
-                let input = format!("[{}] {facts}", kind.as_str().unwrap_or_default());
+                let input = format!("[{}] {facts}", event.kind);
                 out.shown.push(Shown::Input(input.clone()));
                 out.record(&event.id, input, now);
                 epoch.next.push_back(Next::Event(event));
@@ -481,12 +479,11 @@ impl Link {
         if epoch.talking {
             epoch.expire(out, now);
             epoch.start_next(out, now);
-            epoch.consolidate(out, now);
         }
     }
 
     /// Push to talk began: the reply stops, and the answer to the speech gets the game's latest
-    /// state and actions, as a typed turn does.
+    /// state and offered tools, as a typed turn does.
     pub fn speech(&mut self, now: Instant) {
         if let (Some(epoch), out) = (&mut self.epoch, &mut self.out)
             && epoch.talking
@@ -516,7 +513,7 @@ impl Link {
             Mode::Listening
         } else if playing {
             Mode::Speaking
-        } else if epoch.responses.iter().any(|r| !r.cancelled && !r.memory)
+        } else if epoch.responses.iter().any(|r| !r.cancelled)
             || (epoch.speaking.as_ref()).is_some_and(|s| s.released.is_some() && !s.cancelled)
         {
             Mode::Thinking
@@ -568,13 +565,8 @@ impl Link {
         if let Some(epoch) = &self.epoch {
             let hello = &epoch.hello;
             text += &format!(
-                "Game: {} {} · mod {} · save {} · card {} v{}\n",
-                hello.game,
-                hello.game_version,
-                hello.mod_version,
-                hello.save,
-                hello.card.id,
-                hello.card.v
+                "Game: {} {} · mod {} · save {} · {}\n",
+                hello.game, hello.game_version, hello.mod_version, hello.save, hello.name
             );
         }
         text += &format!("Mods ({}): {}\n", report.mods.len(), report.mods.join(", "));
@@ -724,10 +716,10 @@ impl Epoch {
     }
 
     fn offered(&self, names: &[String]) -> Vec<String> {
-        let table = &self.hello.actions;
+        let table = &self.hello.tools;
         names
             .iter()
-            .filter(|name| table.iter().any(|action| &action.name == *name))
+            .filter(|name| table.iter().any(|tool| &tool.name == *name))
             .cloned()
             .collect()
     }
@@ -778,13 +770,13 @@ impl Epoch {
         if self.tools != tools {
             let entries: Vec<Value> = tools
                 .iter()
-                .filter_map(|name| self.hello.actions.iter().find(|a| &a.name == name))
-                .map(|action| {
+                .filter_map(|name| self.hello.tools.iter().find(|a| &a.name == name))
+                .map(|tool| {
                     json!({
                         "type": "function",
-                        "name": action.name,
-                        "description": action.description,
-                        "parameters": action.args,
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
                     })
                 })
                 .collect();
@@ -801,7 +793,6 @@ impl Epoch {
         turn: String,
         tools: Vec<String>,
         response: Value,
-        memory: bool,
         out: &mut Out,
         now: Instant,
     ) {
@@ -817,7 +808,6 @@ impl Epoch {
             tools,
             text: String::new(),
             calls: Vec::new(),
-            memory,
             stirred: now,
             cancelled: false,
         });
@@ -850,7 +840,7 @@ impl Epoch {
     }
 
     /// The first refusal of a turn asks for another try with the same tools; the second ends
-    /// the turn with one of the card's refused lines.
+    /// the turn with one of the app's refused lines.
     fn refused(&mut self, turn: String, r#gen: u64, tools: Vec<String>) {
         let count = self.refusals.entry(turn.clone()).or_default();
         *count += 1;
@@ -862,9 +852,9 @@ impl Epoch {
         }
     }
 
-    /// The next line of the card's `no_answer` (0) or `refused` (1) lines, in turn.
+    /// The next line of the app's `no_answer` (0) or `refused` (1) lines, in turn.
     fn fallback(&mut self, which: usize) -> String {
-        let fallback = &self.hello.card.fallback;
+        let fallback = &self.hello.fallback;
         let lines = [&fallback.no_answer, &fallback.refused][which];
         let line = lines[self.lines[which] % lines.len()].clone();
         self.lines[which] += 1;
@@ -899,9 +889,7 @@ impl Epoch {
                 // The player asked for nothing, so the reply is words.
                 Next::Event(event) if event.r#gen >= self.r#gen => {
                     let facts = serde_json::to_string(&event.facts).expect("facts serialize");
-                    let kind = serde_json::to_value(event.kind).expect("kinds serialize");
-                    let mut item =
-                        format!("{EVENT_MARK} {} {facts}", kind.as_str().unwrap_or_default());
+                    let mut item = format!("{EVENT_MARK} {} {facts}", event.kind);
                     if let Some(call) = &event.call {
                         item += &format!(" (call {call})");
                     }
@@ -914,8 +902,14 @@ impl Epoch {
                     continue;
                 }
             };
-            self.offer(&tools, out);
-            return self.request(turn, tools, json!({}), false, out, now);
+            let response = if tools.is_empty() {
+                // With no tools on this reply, leave the session's selection intact.
+                json!({"tools": []})
+            } else {
+                self.offer(&tools, out);
+                json!({})
+            };
+            return self.request(turn, tools, response, out, now);
         }
     }
 
@@ -951,7 +945,7 @@ impl Epoch {
             return;
         };
         let response = &self.responses[index];
-        let (turn, r#gen, memory) = (response.turn.clone(), response.r#gen, response.memory);
+        let (turn, r#gen) = (response.turn.clone(), response.r#gen);
         out.note(format!("The reply to {turn} timed out"));
         if response.cancelled || response.id.is_none() {
             // The runner never started it or already dropped it: no response.done will come.
@@ -962,51 +956,8 @@ impl Epoch {
             return;
         }
         self.cancel(out, now);
-        if !memory {
-            let text = self.fallback(0);
-            self.say(turn, r#gen, text, true);
-        }
-    }
-
-    /// While the player is quiet, asks the model out of band for the memory to keep.
-    fn consolidate(&mut self, out: &mut Out, now: Instant) {
-        if self.remembered
-            || self.speaking.is_some()
-            || !self.responses.is_empty()
-            || !self.next.is_empty()
-            || now.duration_since(self.quiet_since) < QUIET
-        {
-            return;
-        }
-        self.remembered = true;
-        // The request carries what happened, so the model reads it apart from the conversation.
-        let name = &self.hello.card.name;
-        let memory = serde_json::to_string(&self.hello.memory).expect("memory serializes");
-        let mut request = format!(
-            "{name}'s memory: {memory}\nWhat happened lately; > marks what the player typed or \
-             what happened in the game:\n"
-        );
-        for record in &out.turns {
-            request += &format!("> {}\n{name}: {}\n", record.input, record.reply);
-            if !record.act.is_empty() {
-                request += &format!("{name} did {}: {}\n", record.act, record.result);
-            }
-        }
-        let instructions = format!(
-            "You keep the long-term memory of {name}, a companion in a game. Update it with what \
-             happened: keep what the player confirmed, what {name} said and the actions that \
-             completed. Reply with JSON only: {{\"summary\": \"at most 500 characters\", \
-             \"facts\": [\"at most 50 facts of at most 160 characters each\"]}}."
-        );
-        let response = json!({
-            "conversation": "none",
-            "output_modalities": ["text"],
-            "instructions": instructions,
-            "tools": [],
-            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": request}]}],
-        });
-        let turn = String::new();
-        self.request(turn, Vec::new(), response, true, out, now);
+        let text = self.fallback(0);
+        self.say(turn, r#gen, text, true);
     }
 
     fn runner_event(&mut self, event: &Value, out: &mut Out, now: Instant) -> Option<Vec<i16>> {
@@ -1063,7 +1014,6 @@ impl Epoch {
                     tools: speech.tools,
                     text: String::new(),
                     calls: Vec::new(),
-                    memory: false,
                     stirred: now,
                     cancelled: speech.cancelled,
                 });
@@ -1102,20 +1052,17 @@ impl Epoch {
                 if !response.cancelled =>
             {
                 response.text += event["delta"].as_str().unwrap_or_default();
-                if !response.memory {
-                    let (turn, r#gen, text) =
-                        (response.turn.clone(), response.r#gen, response.text.clone());
-                    let delta = event["delta"].as_str().unwrap_or_default().to_owned();
-                    if let Some(record) = out.turn(&turn) {
-                        record.first_text.get_or_insert(now - record.began);
-                    }
-                    out.shown
-                        .push(Shown::Reply(self.hello.card.name.clone(), delta));
-                    self.say(turn, r#gen, text, false);
+                let (turn, r#gen, text) =
+                    (response.turn.clone(), response.r#gen, response.text.clone());
+                let delta = event["delta"].as_str().unwrap_or_default().to_owned();
+                if let Some(record) = out.turn(&turn) {
+                    record.first_text.get_or_insert(now - record.began);
                 }
+                out.shown.push(Shown::Reply(self.hello.name.clone(), delta));
+                self.say(turn, r#gen, text, false);
                 None
             }
-            "response.output_audio.delta" if !response.cancelled && !response.memory => {
+            "response.output_audio.delta" if !response.cancelled => {
                 let bytes = STANDARD.decode(event["delta"].as_str()?).ok()?;
                 let samples = bytes.as_chunks::<2>().0.iter();
                 Some(samples.copied().map(i16::from_le_bytes).collect())
@@ -1154,11 +1101,6 @@ impl Epoch {
             out.note(format!("The reply to {} ended {status}", response.turn));
             return self.fail(response, out);
         }
-        if response.memory {
-            return self.remember(&response.text, out);
-        }
-        self.quiet_since = now;
-        self.remembered = false;
         let Response {
             turn,
             r#gen,
@@ -1178,6 +1120,12 @@ impl Epoch {
         let mut calls = calls.into_iter();
         if let Some((call, name, arguments)) = calls.next() {
             match serde_json::from_str(&arguments) {
+                _ if !tools.contains(&name) => {
+                    out.output(&call, "refused: tool was not offered");
+                    if !tools.is_empty() {
+                        self.refused(turn, r#gen, tools);
+                    }
+                }
                 Ok(Value::Object(args)) => {
                     if let Some(record) = out.turn(&turn) {
                         record.act = format!("{name} {arguments}");
@@ -1212,63 +1160,12 @@ impl Epoch {
 
     /// A runner error or a reply that does not come fails the turn, not the link.
     fn fail(&mut self, response: Response, out: &mut Out) {
-        if !response.memory {
-            out.shown.push(Shown::ReplyDone);
-            let text = self.fallback(0);
-            self.say(response.turn, response.r#gen, text, true);
-        }
-    }
-
-    fn remember(&mut self, reply: &str, out: &mut Out) {
-        let json = reply
-            .find('{')
-            .zip(reply.rfind('}'))
-            .and_then(|(start, end)| reply.get(start..=end));
-        let memory: Value = json
-            .and_then(|json| serde_json::from_str(json).ok())
-            .unwrap_or_default();
-        // A reply without both keeps the memory as it was.
-        let (Some(summary), Some(facts)) = (memory["summary"].as_str(), memory["facts"].as_array())
-        else {
-            return out.note("The memory reply had no summary and facts".into());
-        };
-        let cut = |text: &str, length| text.trim().chars().take(length).collect::<String>();
-        let memory = Memory {
-            summary: cut(summary, 500),
-            facts: facts
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|fact| cut(fact, 160))
-                .filter(|fact| !fact.is_empty())
-                .take(50)
-                .collect(),
-        };
-        out.note(format!("Memory kept: {} facts", memory.facts.len()));
-        self.hello.memory = memory.clone();
-        self.queue(Body::Memory(memory));
+        out.shown.push(Shown::ReplyDone);
+        let text = self.fallback(0);
+        self.say(response.turn, response.r#gen, text, true);
     }
 }
 
-/// The card, the world rules and the saved memory, as the session's instructions.
-fn instructions(hello: &Hello) -> String {
-    let card = &hello.card;
-    let mut text = format!(
-        "You are {}. {}\nHow you speak: {}\nBoundaries: {}\nThe world: {}\nThe player's \
-         character is {}.\n",
-        card.name, card.background, card.style, card.boundaries, hello.world, hello.player
-    );
-    if !hello.memory.summary.is_empty() {
-        text += &format!("What you remember: {}\n", hello.memory.summary);
-    }
-    for fact in &hello.memory.facts {
-        text += &format!("- {fact}\n");
-    }
-    text + "coming_home means the player came back to you after that many game hours away: \
-            welcome them back, in other words than last_line. action_done tells how an action \
-            you started ended."
-}
-
-/// The `e` and `s` of a line, read leniently, so a message that breaks a rule still counts.
 /// The complete lines of `to_boubou.txt`.
 fn lines(contents: &str) -> Vec<&str> {
     contents
@@ -1286,6 +1183,7 @@ fn last_hello(lines: &[&str]) -> Option<Message> {
     })
 }
 
+/// Read `e` and `s` leniently so a message that breaks a rule still counts.
 fn envelope(line: &str) -> Option<(String, u64)> {
     let value: Value = serde_json::from_str(line).ok()?;
     Some((value["e"].as_str()?.to_owned(), value["s"].as_u64()?))
