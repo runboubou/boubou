@@ -278,8 +278,6 @@ struct Links {
     /// The network address itself, when `network` is a name: for networks whose router does
     /// not let names point at local addresses.
     fallback: Option<String>,
-    /// The Realtime link uses WSS on the LAN.
-    realtime: Option<String>,
     /// Where a LAN robot that takes only an address and a port connects, in the clear.
     bare: Option<(Ipv4Addr, u16)>,
     /// The API's address for a program on this computer.
@@ -339,11 +337,28 @@ impl Links {
             });
             section("Phone", body);
         }
-        if let Some(link) = &self.realtime {
-            let mut body = Vec::new();
+        if self.voice.is_some() {
+            let here = self.api_here.replacen("http:", "ws:", 1);
+            let mut body = vec![format!("   Local WS  {bold}{accent}{here}/realtime")];
+            let lan = self.api_elsewhere.strip_prefix("https://");
+            if let Some(lan) = lan {
+                body.push(format!("   LAN WSS   {bold}{accent}wss://{lan}/realtime"));
+            }
+            body.extend([
+                format!("{dim}To send the key, use Authorization: Bearer <key>."),
+                format!("{dim}Browsers offer realtime and openai-insecure-api-key.<key>."),
+            ]);
+            if let Some(lan) = lan {
+                body.extend([
+                    String::new(),
+                    "For URL-only devices, use this private link without a key header.".into(),
+                    format!("{dim}wss://{lan}/realtime?key={}", self.key),
+                ]);
+            }
             if let Some((address, port)) = self.bare {
                 body.extend([
-                    "For a robot on the same network, enter these settings.".into(),
+                    String::new(),
+                    "For an address-only robot on the LAN, WS is unencrypted.".into(),
                     String::new(),
                     format!("   Address   {bold}{accent}{address}"),
                     format!("   Port      {bold}{accent}{port}"),
@@ -351,16 +366,18 @@ impl Links {
                     String::new(),
                     "When asked, press y to remember its address for Realtime only.".into(),
                     format!("{dim}Guide with pictures: {GUIDE}"),
-                    String::new(),
                 ]);
             }
-            body.extend([
-                format!(
-                    "{dim}This WebSocket link includes the key. Use it without an API key header."
-                ),
-                format!("{dim}{link}"),
-            ]);
             section("Realtime", body);
+        }
+        let mut api_help = vec![format!("{dim}For REST, send Authorization: Bearer <key>.")];
+        if self.network.is_some() && self.fallback.is_none() {
+            api_help.extend([
+                format!(
+                    "{dim}For HTTPS and WSS, trust Boubou's self-signed certificate in your client."
+                ),
+                format!("{dim}Use serve/<LAN IP>/certificate.der in Boubou's cache."),
+            ]);
         }
         if self.require_key {
             let mut body = vec![
@@ -380,9 +397,7 @@ impl Links {
             } else {
                 body.push("This model supports only GET /v1/models.".into());
             }
-            body.push(format!(
-                "{dim}For HTTP requests, send Authorization: Bearer <key>."
-            ));
+            body.extend(api_help);
             section("API", body);
         } else if let Some(voice) = &self.voice {
             section(
@@ -399,15 +414,14 @@ impl Links {
                 ],
             );
             // A web page is not the person's own program, even on this computer.
-            section(
-                APP_ELSEWHERE,
-                vec![
-                    "Type the same, with this address and the key:".into(),
-                    String::new(),
-                    format!("   API URL   {bold}{accent}{}", self.api_elsewhere),
-                    format!("   API key   {bold}{accent}{}", self.key),
-                ],
-            );
+            let mut body = vec![
+                "Type the same, with this address and the key:".into(),
+                String::new(),
+                format!("   API URL   {bold}{accent}{}", self.api_elsewhere),
+                format!("   API key   {bold}{accent}{}", self.key),
+            ];
+            body.extend(api_help);
+            section(APP_ELSEWHERE, body);
         }
         section(progress::HERE, vec![self.here.clone()]);
         lines.push(String::new());
@@ -557,8 +571,6 @@ impl Door {
         }
         let port = listener.local_addr()?.port();
         let key = key(cache)?;
-        // The literal address: `localhost` may resolve to IPv6 first, where nothing listens.
-        let reachable = network.unwrap_or(Ipv4Addr::LOCALHOST);
         let named = network.zip(names.filter(|names| names.certificate().is_some()));
         let named = named.map(|(address, names)| names.name(address));
         let by_address = network.map(|address| format!("https://{address}:{port}/#{key}"));
@@ -577,13 +589,6 @@ impl Door {
                 None => by_address.clone(),
             },
             fallback: named.as_ref().and(by_address),
-            realtime: api.as_ref().map(|_| match &named {
-                Some(name) => format!("wss://{name}:{port}/v1/realtime?key={key}"),
-                None if network.is_some() => {
-                    format!("wss://{reachable}:{port}/v1/realtime?key={key}")
-                }
-                None => format!("ws://{reachable}:{port}/v1/realtime?key={key}"),
-            }),
             bare: api
                 .as_ref()
                 .and(network)
@@ -1155,6 +1160,7 @@ enum Refusal {
     Method(&'static str),
     Upgrade,
     TlsRequired,
+    KeyInUrl,
     InvalidKey,
     AmbiguousCredentials,
     UnsupportedProfile { require_key: bool },
@@ -1183,6 +1189,11 @@ impl Refusal {
                 "403 Forbidden",
                 "tls_required",
                 "Use HTTPS or WSS to connect over the network.",
+            ),
+            Self::KeyInUrl => (
+                "400 Bad Request",
+                "key_in_url",
+                "Remove the key from the URL. Use a Bearer header or a Realtime browser offer.",
             ),
             Self::InvalidKey => (
                 "401 Unauthorized",
@@ -1671,7 +1682,7 @@ mod tests {
         let cache = cache();
         let (door, links) = loopback(&cache, None, false);
         fs::remove_dir_all(cache).unwrap();
-        assert!(links.network.is_none() && links.realtime.is_none());
+        assert!(links.network.is_none() && links.voice.is_none());
         (door, links.here)
     }
 
@@ -2356,15 +2367,28 @@ mod tests {
         let bearer = format!("Authorization: Bearer {key}\r\n");
         let other = "sec-websocket-protocol: example\r\n";
         let wait = Some(Duration::from_secs(5));
-        for (require_key, query, fields, browser, selected) in [
-            (false, "", standard, true, ""),
-            (true, "", split, true, other),
-            (true, "", bearer, false, other),
-            (true, &format!("&k%65y={key}"), String::new(), false, ""),
+        for (encrypted, require_key, query, fields, browser, selected) in [
+            (false, false, "", standard.clone(), true, ""),
+            (false, true, "", split, true, other),
+            (false, true, "", bearer, false, other),
+            (true, false, "", standard, true, other),
+            (
+                true,
+                true,
+                &format!("&k%65y={key}"),
+                String::new(),
+                false,
+                "",
+            ),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let (door, links) =
-                loopback(&cache, offers(listener.local_addr().unwrap()), require_key);
+            let api = offers(listener.local_addr().unwrap());
+            let (door, link) = if encrypted {
+                lan(&cache, api, require_key)
+            } else {
+                let (door, links) = loopback(&cache, api, require_key);
+                (door, links.here)
+            };
             let runner = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream.set_read_timeout(wait).unwrap();
@@ -2385,8 +2409,13 @@ mod tests {
                     .unwrap();
                 sent
             });
-            let mut client = TcpStream::connect(address(&links.here)).unwrap();
-            client.set_read_timeout(wait).unwrap();
+            let mut client: Box<dyn Stream> = if encrypted {
+                Box::new(lan_tls(&cache, &link))
+            } else {
+                let stream = TcpStream::connect(address(&link)).unwrap();
+                stream.set_read_timeout(wait).unwrap();
+                Box::new(stream)
+            };
             let origin = if browser { "Origin: null\r\n" } else { "" };
             let head = format!(
                 "GET /v1/realtime?model=boubou{query} HTTP/1.1\r\n{UPGRADE}{origin}{fields}\
@@ -2396,7 +2425,10 @@ mod tests {
                 .write_all(&[head.as_bytes(), FRAME].concat())
                 .unwrap();
             let mut reply = Vec::new();
-            client.read_to_end(&mut reply).unwrap();
+            if let Err(error) = client.read_to_end(&mut reply) {
+                // The relay closes the underlying socket without a TLS close_notify.
+                assert!(encrypted && error.kind() == ErrorKind::UnexpectedEof);
+            }
             assert!(reply.starts_with(b"HTTP/1.1 101 "));
             let head = str::from_utf8(reply.strip_suffix(b"\r\n\r\n\x81\x02hi").unwrap()).unwrap();
             assert!(!head.contains(&key) && !head.contains("example"));
@@ -2455,6 +2487,14 @@ mod tests {
                     api_refusal(&send("", "", &offered), 401, "invalid_api_key");
                 }
                 let _phone = plain(link, key).unwrap();
+                for query in [
+                    "?key",
+                    "?key=",
+                    "?model=boubou&%6B%65%79=wrong",
+                    &format!("?key={key}"),
+                ] {
+                    api_error(&send(query, site, "realtime"), 400, "key_in_url");
+                }
                 for invalid in [
                     &offer,
                     "realtime, openai-insecure-api-key",
@@ -2603,7 +2643,7 @@ mod tests {
             api_refusal(&post("", &headers), 401, "invalid_api_key");
         }
         for query in ["?key", "?key=", "?key=unused", "?key=DUMMY", "?k%65y=wrong"] {
-            api_refusal(&post(query, ""), 401, "invalid_api_key");
+            api_refusal(&post(query, ""), 400, "key_in_url");
         }
         let key = key(link);
         for scheme in ["bearer", "BeArEr", "Bearer  "] {
@@ -2632,7 +2672,8 @@ mod tests {
             400,
             "ambiguous_credentials",
         );
-        api_error(&post(&url, web), 409, "busy");
+        api_error(&post(&url, web), 400, "key_in_url");
+        api_error(&post("", &format!("{web}{auth}")), 409, "busy");
         api_refusal(&post("", "Authorization: Bearer unused\r\n"), 409, "busy");
         assert!(door.asks.try_recv().is_err());
         server.set_nonblocking(true).unwrap();
@@ -2648,10 +2689,12 @@ mod tests {
         fs::remove_dir_all(cache).unwrap();
         let here = address(&links.here);
         let data = [b'x'; 16 * 1024];
-        for (host, query, status, code) in [
-            (here, "", 401, "invalid_api_key"),
-            (here, "?key=wrong", 400, "ambiguous_credentials"),
-            (address(&link), "", 403, "tls_required"),
+        let auth = "Authorization: Bearer wrong\r\n";
+        for (host, query, header, status, code) in [
+            (here, "", auth, 401, "invalid_api_key"),
+            (here, "?key=wrong", auth, 400, "ambiguous_credentials"),
+            (here, "?k%65y=", "", 400, "key_in_url"),
+            (address(&link), "", auth, 403, "tls_required"),
         ] {
             let mut upload = TcpStream::connect(host).unwrap();
             upload
@@ -2659,16 +2702,14 @@ mod tests {
                 .unwrap();
             let request = format!(
                 "POST /v1/audio/transcriptions{query} HTTP/1.1\r\nHost: {host}\r\n\
-                 Origin: null\r\nAuthorization: Bearer wrong\r\nContent-Length: {}\r\n\r\n",
+                 Origin: null\r\n{header}Content-Length: {}\r\n\r\n",
                 data.len()
             );
             upload.write_all(request.as_bytes()).unwrap();
             // Some SDKs finish the whole upload before checking for an early refusal.
             for chunk in data.chunks(2048) {
                 upload.write_all(chunk).unwrap();
-                if status != 400 {
-                    thread::sleep(Duration::from_millis(40));
-                }
+                thread::sleep(Duration::from_millis(40));
             }
             // Read through EOF so a reset cannot masquerade as a complete HTTP response.
             let mut reply = String::new();
@@ -2752,10 +2793,12 @@ mod tests {
                 let key = key(&link);
                 let tls = || lan_tls(&cache, &link);
                 let _phone = talk(&link, key, tls()).unwrap();
-                let web = "Origin: null\r\nX-Forwarded-Proto: https\r\n";
+                let web = "Origin: null\r\n";
                 let auth = format!("Authorization: Bearer {key}\r\n");
                 let ask = |line: &str, headers: &str| {
-                    let head = format!("{line} HTTP/1.1\r\n{web}{headers}\r\n");
+                    let head = format!(
+                        "{line} HTTP/1.1\r\n{web}X-Forwarded-Proto: https\r\n{headers}\r\n"
+                    );
                     let reply = request(&link, &head);
                     assert!(!reply.contains(key) && !reply.contains("kokoro"));
                     reply
@@ -2789,7 +2832,12 @@ mod tests {
                         api_error(&reply, 403, "tls_required");
                     }
                     let encrypted = |route: &str, fields: &str| {
-                        exchange(tls(), &format!("{route} HTTP/1.1\r\n{web}{fields}\r\n"))
+                        exchange(
+                            tls(),
+                            &format!(
+                                "{route} HTTP/1.1\r\n{web}X-Forwarded-Proto: http\r\n{fields}\r\n"
+                            ),
+                        )
                     };
                     api_error(
                         &encrypted(&with_key, &headers),
@@ -2797,6 +2845,7 @@ mod tests {
                         "ambiguous_credentials",
                     );
                     let reply = encrypted(line, &headers);
+                    assert_eq!(encrypted(&with_key, fields), reply);
                     match line {
                         "GET /v1/models" => assert!(reply.starts_with("HTTP/1.1 200 ")),
                         _ if !modular => api_error(&reply, 400, "unsupported_profile"),
@@ -2882,6 +2931,8 @@ mod tests {
                 }
             }
             for (query, extra) in [
+                ("?key", ""),
+                ("?k%65y=", ""),
                 ("?key=DUMMY", ""),
                 ("?key=wrong", ""),
                 ("", "Authorization: Bearer unused\r\n"),
@@ -2930,9 +2981,10 @@ mod tests {
         let guide = links.guide(&Ink::default(), 80, &[]).join("\n");
         assert!(links.bare.is_none());
         assert!(!guide.contains("DUMMY") && !guide.contains("press y"));
-        let link = links.realtime.unwrap();
-        let key = key(&links.here);
-        assert!(link.split("key=").nth(1) == Some(key));
+        let link = links.here;
+        let key = key(&link);
+        assert!(guide.contains(&format!("ws://{}/v1/realtime", address(&link))));
+        assert!(!guide.contains("?key="));
         // Without a LAN address the web and native apps use the same URL.
         let here = format!("http://{}/v1", address(&link));
         assert_eq!(links.api_here, here);
@@ -2947,8 +2999,10 @@ mod tests {
         assert!(door.asks.try_recv().is_err());
         // A model without a Realtime API has nothing to offer them.
         let (_other, other) = local();
-        let other_key = format!("?key={}", self::key(&other));
-        assert_eq!(status(realtime(&other, &other_key, None, None)), 400);
+        assert_eq!(
+            status(realtime(&other, "", Some(self::key(&other)), None)),
+            400
+        );
 
         // A program on this computer needs neither the key nor a question.
         let mut own = realtime(&link, "", None, None).unwrap();
@@ -2960,19 +3014,12 @@ mod tests {
         assert_eq!(sdk.read().unwrap().to_text().unwrap(), "created");
         drop(sdk);
 
-        let mut robot = once_free(|| realtime(&link, &format!("?model=any&key={key}"), None, None));
+        let mut robot = once_free(|| realtime(&link, "?model=any", Some(key), None));
         assert_eq!(robot.read().unwrap().to_text().unwrap(), "created");
         robot.send("hello".into()).unwrap();
         assert_eq!(robot.read().unwrap().to_text().unwrap(), "hello");
-        assert_eq!(
-            status(plain(&links.here, key)),
-            409,
-            "One visitor at a time"
-        );
-        assert_eq!(
-            status(realtime(&link, &format!("?key={key}"), None, SITE)),
-            409
-        );
+        assert_eq!(status(plain(&link, key)), 409, "One visitor at a time");
+        assert_eq!(status(realtime(&link, "", Some(key), SITE)), 409);
         robot.close(None).unwrap();
         drop(robot);
 
@@ -2996,7 +3043,6 @@ mod tests {
             require_key: false,
             network: Some("https://name:2682/#key".into()),
             fallback: Some("https://192.168.1.20:2682/#key".into()),
-            realtime: Some("wss://name:2682/v1/realtime?key=key".into()),
             bare: Some((Ipv4Addr::new(192, 168, 1, 20), 2682)),
             api_here: "http://127.0.0.1:2682/v1".into(),
             api_elsewhere: "https://name:2682/v1".into(),
@@ -3011,6 +3057,8 @@ mod tests {
         assert!(plain.contains("\n     Address   192.168.1.20\n     Port      2682\n"));
         assert!(plain.contains("API key   leave blank or enter DUMMY"));
         assert!(plain.contains("remember its address for Realtime only"));
+        assert!(plain.contains("LAN WSS   wss://name:2682/v1/realtime\n"));
+        assert!(plain.contains("wss://name:2682/v1/realtime?key=key\n"));
         // An app on this computer gets every value its voice settings ask for, and no question.
         let app = "\n     API URL   http://127.0.0.1:2682/v1\n     Model     boubou\n     Voice     serena\n     API key   leave blank or enter unused\n";
         assert!(plain.contains(app), "{plain}");
@@ -3031,7 +3079,6 @@ mod tests {
 
         // A model without an API for robots offers them nothing.
         let page = Links {
-            realtime: None,
             bare: None,
             voice: None,
             ..links
@@ -3042,39 +3089,53 @@ mod tests {
     }
 
     #[test]
-    fn require_key_guide_shows_the_key_without_offering_exceptions() {
+    fn the_guide_keeps_api_keys_off_plaintext_links_and_respects_require_key() {
         let cache = cache();
         let api = model_server();
-        for (network, api) in [
-            (None, None),
-            (None, offers(api)),
-            (Some(Ipv4Addr::LOCALHOST), None),
-            (Some(Ipv4Addr::LOCALHOST), offers(api)),
+        let lan = Some(Ipv4Addr::LOCALHOST);
+        for (network, api, require_key) in [
+            (None, None, true),
+            (None, offers(api), true),
+            (lan, None, true),
+            (lan, offers(api), true),
+            (None, offers(api), false),
+            (lan, offers(api), false),
         ] {
             let modular = api.is_some();
-            let (_, links) = Door::bind(0, &cache, network, api, None, true).unwrap();
+            let (_, links) = Door::bind(0, &cache, network, api, None, require_key).unwrap();
             let guide = links.guide(&Ink::default(), 80, &[]).join("\n");
             let key = key(&links.here);
             assert!(guide.contains(&format!("API key   {key}")));
             assert!(guide.contains("Bearer"));
-            for hint in ["leave blank", "unused", "DUMMY", "press y", GUIDE, APPS] {
-                assert!(!guide.contains(hint), "{hint}");
+            if require_key {
+                for hint in ["leave blank", "unused", "DUMMY", "press y", GUIDE, APPS] {
+                    assert!(!guide.contains(hint), "{hint}");
+                }
             }
             let host = address(&links.here);
             assert!(guide.contains(&format!("API URL   http://{host}/v1")));
             assert_eq!(
-                guide.contains(&format!("LAN URL   https://{host}/v1")),
+                guide.contains(&format!("https://{host}/v1")),
                 network.is_some()
             );
+            assert_eq!(guide.contains("self-signed certificate"), network.is_some());
+            for url in guide.split_whitespace().filter(|url| url.contains("?key=")) {
+                assert!(url.starts_with("wss://"));
+            }
             if modular {
-                let scheme = if network.is_some() { "wss" } else { "ws" };
-                assert!(guide.contains(&format!("{scheme}://{host}/v1/realtime?key={key}")));
-                assert_eq!(guide.contains("ws://"), network.is_none());
+                assert!(guide.contains(&format!("Local WS  ws://{host}/v1/realtime\n")));
+                assert!(guide.contains("realtime and openai-insecure-api-key.<key>"));
                 if let Some(address) = network {
+                    let url = format!("wss://{host}/v1/realtime?key={key}");
+                    assert!(guide.contains(&url));
                     let cert = fs::read(cache.join("serve/127.0.0.1/certificate.der")).unwrap();
                     let port = host.parse::<SocketAddr>().unwrap().port();
                     let tls = client(&cert, IpAddr::from(address).into(), port);
-                    let mut socket = handshake(links.realtime.unwrap(), tls).unwrap();
+                    let mut socket = handshake(url, tls).unwrap();
+                    assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
+                } else {
+                    assert!(!guide.contains("?key="));
+                    let mut socket = realtime(&links.here, "", Some(key), None).unwrap();
                     assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
                 }
             } else {
@@ -3311,7 +3372,9 @@ mod tests {
         };
 
         // The voices a text can name are listed under the same key. A program here needs none.
-        let list = |key: &str| format!("GET /v1/audio/voices?key={key} HTTP/1.1\r\n\r\n");
+        let list = |key: &str| {
+            format!("GET /v1/audio/voices HTTP/1.1\r\nAuthorization: Bearer {key}\r\n\r\n")
+        };
         let page = |asked: String| asked.replacen("\r\n", "\r\nOrigin: https://page.test\r\n", 1);
         for wrong in [post("wrong", ""), list("wrong")] {
             api_error(&request(link, &page(wrong)), 401, "invalid_api_key");
@@ -3461,7 +3524,7 @@ mod tests {
         let cache = cache();
         let (door, links) = loopback(&cache, offers(api), false);
         let (strict, keyed) = loopback(&cache, offers(api), true);
-        fs::remove_dir_all(cache).unwrap();
+        let (network, lan_link) = lan(&cache, offers(api), true);
         let (link, key) = (links.here.as_str(), key(&links.here));
         let site = "Origin: https://app.test\r\n";
 
@@ -3546,6 +3609,15 @@ mod tests {
         assert!(request(&keyed.here, &post(site)).ends_with("RIFF"));
         assert!(request(&keyed.here, &upload).ends_with(r#"{"text":"Hi."}"#));
         assert!(strict.asks.try_recv().is_err());
+
+        // During the HTTPS transition a query key still admits a reading.
+        let legacy = post(site)
+            .replace(&format!("Authorization: Bearer {key}\r\n"), "")
+            .replace("/speech ", &format!("/speech?k%65y={key} "));
+        assert!(exchange(lan_tls(&cache, &lan_link), &legacy).ends_with("RIFF"));
+        assert!(exchange(lan_tls(&cache, &lan_link), &upload).ends_with(r#"{"text":"Hi."}"#));
+        assert!(network.asks.try_recv().is_err());
+        fs::remove_dir_all(cache).unwrap();
 
         // A program is answered as before, and so is a page whose key is wrong, readably.
         let own = request(link, &post(""));

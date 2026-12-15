@@ -25,8 +25,11 @@ impl Route {
             .filter(|h| h.name.eq_ignore_ascii_case("Authorization"))
             .flat_map(|h| h.value.split(|&byte| byte == b','));
         let offered = protocols(headers).filter_map(|name| name.strip_prefix(KEY_PROTOCOL));
-        let mut keys = form_urlencoded::parse(query.as_bytes())
+        let mut query_keys = form_urlencoded::parse(query.as_bytes())
             .filter(|(name, _)| name == "key")
+            .peekable();
+        let key_in_url = query_keys.peek().is_some();
+        let mut keys = query_keys
             .map(|(_, value)| value)
             .chain(offered.map(Cow::Borrowed));
         let authorization = authorizations.next();
@@ -56,6 +59,9 @@ impl Route {
         }
         if ambiguous {
             return Err(Refusal::AmbiguousCredentials);
+        }
+        if key_in_url && !transport.encrypted {
+            return Err(Refusal::KeyInUrl);
         }
         let bearer = authorization.and_then(|value| {
             let (scheme, token) = str::from_utf8(value).ok()?.split_once(' ')?;
