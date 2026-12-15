@@ -21,10 +21,7 @@ RUNNER = Path(sys.executable).resolve().parents[1]
 def pocket(voice):
     # The voice state sits at languages/<config>/embeddings/<voice>.safetensors.
     config = Path(voice).parent.parent.name
-    # Each stock config speaks one language, named first: french_24l is French.
-    language = config.split("_")[0].capitalize()
-    return ["--tts", "pocket", "--pocket_tts_language", config, "--pocket_tts_voice", voice,
-            "--init_chat_prompt", f"{PROMPT} Always reply in {language}."]
+    return ["--tts", "pocket", "--pocket_tts_language", config, "--pocket_tts_voice", voice]
 
 
 def supertonic(path):
@@ -88,6 +85,24 @@ TTS = {
 }
 
 
+def multilingual_profile(model_id):
+    return model_id.endswith("-whisper") or model_id == "chattts:whisper"
+
+
+def reply_rule(model_id, options):
+    language = os.environ.get("BOUBOU_REPLY_LANGUAGE")
+    if not language:
+        if multilingual_profile(model_id):
+            return "Reply in the language of the user's latest message."
+        # Each stock Pocket config speaks one language, named first: french_24l is French.
+        if "--pocket_tts_language" in options:
+            config = options[options.index("--pocket_tts_language") + 1]
+            language = config.split("_")[0].capitalize()
+        else:
+            language = "English"
+    return f"Always reply in {language}."
+
+
 def arguments(model_id, cache, manifest, work):
     cache = Path(cache).resolve()
     bundle = Path(__file__).resolve().parent
@@ -95,7 +110,7 @@ def arguments(model_id, cache, manifest, work):
     presets = json.loads((bundle / "runtimes.json").read_text())
     preset = next((preset for preset in presets if preset["id"] == model_id), None)
     tts_id = preset["tts"] if preset else model_id
-    multilingual = model_id.endswith("-whisper") or model_id == "chattts:whisper"
+    multilingual = multilingual_profile(model_id)
     tiny = preset is not None and preset["stt"] == "whisper-tiny"
     recognizer = ("models--openai--whisper-tiny" if tiny else
                   "models--mlx-community--whisper-large-v3-turbo" if multilingual else
@@ -147,11 +162,9 @@ def arguments(model_id, cache, manifest, work):
     else:
         stt = ["--stt", "parakeet-tdt", "--parakeet_tdt_model_name", snapshots[recognizer]]
     speech = TTS[tts_id.split(":")[0]](tts)
-    if multilingual:
-        if model_id.startswith("qwen3-tts:"):
-            speech[speech.index("--qwen3_tts_language") + 1] = "auto"
-            speech[speech.index("--qwen3_tts_speaker") + 1] = "Vivian"
-        speech += ["--init_chat_prompt", f"{PROMPT} Reply in the language of the user's latest message."]
+    if multilingual and model_id.startswith("qwen3-tts:"):
+        speech[speech.index("--qwen3_tts_language") + 1] = "auto"
+        speech[speech.index("--qwen3_tts_speaker") + 1] = "Vivian"
     return [
         "--mac-optimal-settings",
         "--vad", "silero", "--smart_turn_model_path", str(cache / "smart-turn/smart-turn-v3.2-cpu.onnx"),
@@ -533,8 +546,8 @@ def run(command, model, cache, manifest, *extra):
                 filter(None, (os.environ.get(key), "127.0.0.1,localhost,::1"))
             )
         options = arguments(model, cache, manifest, work)
-        if "--init_chat_prompt" not in (*options, *extra):
-            options += ["--init_chat_prompt", PROMPT]
+        if "--init_chat_prompt" not in extra:
+            options += ["--init_chat_prompt", f"{PROMPT} {reply_rule(model, options)}"]
         if model.startswith(("kokoro:", "kitten-tts:")):
             link_espeak_data(work)
         from speech_to_speech.s2s_pipeline import run_pipeline_command

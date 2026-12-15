@@ -678,7 +678,9 @@ fn packaged_qwen_recovers_partial_assets_and_starts_its_server_offline() {
     let cache = package.0.join("menu-cache/qwen");
     fs::create_dir(&release).unwrap();
     let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-    let script = b"#!/bin/sh\nprintf 'selected: %s\\n' \"$@\" \"hub offline $HF_HUB_OFFLINE\"\n";
+    let script = br#"#!/bin/sh
+printf 'selected: %s\n' "$@" "reply $BOUBOU_REPLY_LANGUAGE" "hub offline $HF_HUB_OFFLINE"
+"#;
     let mut header = tar::Header::new_gnu();
     header.set_size(script.len() as u64);
     header.set_mode(0o755);
@@ -760,9 +762,8 @@ fn packaged_qwen_recovers_partial_assets_and_starts_its_server_offline() {
         "selected: Vivian",
         "selected: --qwen3_tts_language",
         "selected: english",
-        "selected: --init_chat_prompt",
-        "less than 20 words. Always reply in English.",
         "selected: --port",
+        "selected: reply English",
         "selected: hub offline 1",
     ] {
         prompt.expect(&[line]);
@@ -1321,7 +1322,7 @@ files = [
 lock = runpy.run_path(str(root / 'lock_models.py'))['with_runtime_profiles']
 lock.__globals__['snapshot'] = lambda *args: iter([{'path': snapshot('openai--whisper-tiny')}])
 files = lock(files)
-arguments = runpy.run_path(str(root / 'voice.py'))['arguments']
+runner = runpy.run_path(str(root / 'voice.py'))
 with TemporaryDirectory() as folder:
     cache = Path(folder)
     manifest = cache / 'models.json'
@@ -1332,7 +1333,8 @@ with TemporaryDirectory() as folder:
         assert len([f for f in selected if 'Qwen3.5-' in f['path']]) == 1
         work = cache / str(i)
         work.mkdir()
-        argv = arguments(preset['id'], cache, manifest, work)
+        argv = runner['arguments'](preset['id'], cache, manifest, work)
+        assert runner['reply_rule'](preset['id'], argv) == 'Always reply in English.'
         llm = argv[argv.index('--model_name') + 1]
         assert Path(llm).name == preset['llm'], argv
         if preset['stt'] == 'whisper-tiny':
@@ -1563,7 +1565,8 @@ fn pocket_profile_loads_its_stock_config_and_preset_voice() {
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-arguments = runpy.run_path(sys.argv[1])["arguments"]
+runner = runpy.run_path(sys.argv[1])
+arguments = runner["arguments"]
 config, voice = "french_24l", "estelle"
 languages = "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/pinned/languages"
 entries = [{"path": f"hub/models--mlx-community--{name}/snapshots/pinned/config.json"}
@@ -1580,7 +1583,7 @@ with TemporaryDirectory() as folder:
     option = lambda key: argv[argv.index(key) + 1]
     assert option("--tts") == "pocket" and option("--pocket_tts_language") == config
     assert option("--pocket_tts_voice") == str(cache / languages / config / "embeddings" / f"{voice}.safetensors")
-    assert option("--init_chat_prompt").endswith(" Always reply in French.")
+    assert runner["reply_rule"](f"pocket-tts:{config}", argv) == "Always reply in French."
     assert sorted(p.name for p in work.iterdir()) == ["Qwen3.5-4B-4bit", "parakeet-tdt-0.6b-v3"]
     # The production lock groups ownership after sharing recipe assets.
     entries[-1]["profiles"] = [entries[-1].pop("profile")]
@@ -1661,7 +1664,8 @@ fn dual_entries_select_their_recognizer_and_share_tts_assets() {
 from pathlib import Path
 from tempfile import TemporaryDirectory
 sys.modules["ChatTTS"] = types.SimpleNamespace(Chat=type("Chat", (), {}))
-arguments = runpy.run_path(sys.argv[1])["arguments"]
+runner = runpy.run_path(sys.argv[1])
+arguments = runner["arguments"]
 snapshot = "hub/models--{}/snapshots/pinned".format
 pairs = [("qwen3-tts:0.6b-customvoice", "qwen3-tts:0.6b-customvoice-whisper", "mlx-community--Qwen3-TTS-12Hz-0.6B-CustomVoice-6bit"),
          ("qwen3-tts:1.7b-customvoice", "qwen3-tts:1.7b-customvoice-whisper", "mlx-community--Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit"),
@@ -1691,10 +1695,16 @@ with TemporaryDirectory() as folder:
             assert argv[argv.index("--stt") + 1] == ("mlx-audio-whisper" if model == whisper else "parakeet-tdt"), argv
             assert (work / "parakeet-tdt-0.6b-v3").is_symlink() == (model == default)
             assert (work / "whisper").is_dir() == (model == whisper)
+            assert "--init_chat_prompt" not in argv, argv
             if model == whisper:
                 assert argv[argv.index("--language") + 1] == "auto", argv
-                assert "Reply in the language of the user's latest message." in argv[-1], argv
+                assert runner["reply_rule"](model, argv) == "Reply in the language of the user's latest message."
+                os.environ["BOUBOU_REPLY_LANGUAGE"] = "German"
+                assert runner["reply_rule"](model, argv) == "Always reply in German."
+                del os.environ["BOUBOU_REPLY_LANGUAGE"]
                 assert sorted(p.name for p in (work / "whisper").iterdir()) == ["config.json", "preprocessor_config.json", "tokenizer.json", "weights.safetensors"]
+            else:
+                assert runner["reply_rule"](model, argv) == "Always reply in English."
             if repo == "2Noise--ChatTTS":
                 targets.append(os.readlink(work / "asset"))
             elif repo.endswith("Kokoro-82M-bf16"):
