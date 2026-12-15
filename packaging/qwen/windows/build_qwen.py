@@ -3,6 +3,7 @@
 import argparse
 import os
 import stat
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,8 +12,27 @@ from parakeet import is_reparse_point
 
 
 def require_new(output):
-    if os.path.lexists(output):
-        raise FileExistsError(f"Qwen output already exists: {output}")
+    try:
+        output.lstat()
+    except FileNotFoundError:
+        return
+    raise FileExistsError(f"Qwen output already exists: {output}")
+
+
+def publish(stage, output):
+    if sys.platform != "linux":
+        stage.rename(output)
+        return
+
+    # Unlike Windows, Linux rename can replace an empty directory that
+    # appeared after the last check. Ask the kernel to refuse replacements.
+    import ctypes
+
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    at_fdcwd, rename_noreplace = -100, 1
+    if renameat2(at_fdcwd, os.fsencode(stage), at_fdcwd, os.fsencode(output), rename_noreplace):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), output)
 
 
 def build(source, output):
@@ -46,7 +66,7 @@ def build(source, output):
                 target.write(chunk)
         qwen.verify(stage)
         require_new(output)
-        stage.rename(output)
+        publish(stage, output)
 
 
 if __name__ == "__main__":

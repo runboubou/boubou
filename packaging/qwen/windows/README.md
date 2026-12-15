@@ -34,7 +34,8 @@ Save [Qwen3.5-4B-Q4_K_M.gguf](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/res
 as a regular file. Run [build_qwen.py](build_qwen.py) with Python 3.11 on
 Windows or Linux. Use a new directory outside the server directory. The
 builder checks the staged copy against the [pinned size and SHA-256](qwen.py)
-before publishing it as `qwen.gguf`.
+before publishing it as `qwen.gguf`. Linux builds require `renameat2` with
+`RENAME_NOREPLACE` to preserve a directory created by another process.
 
 ```powershell
 $win = "packaging/qwen/windows"

@@ -4,6 +4,7 @@ import hashlib
 import io
 import os
 import stat
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -101,6 +102,14 @@ class QwenTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             build_qwen.build(self.source, self.output)
         self.assertEqual(previous.read_bytes(), b"previous")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux rename can replace an empty directory")
+    def test_rename_preserves_a_directory_created_after_the_last_check(self):
+        self.output.mkdir()
+        # Both checks saw an absent destination before the other writer won.
+        with patch("build_qwen.require_new"), self.assertRaises(FileExistsError):
+            build_qwen.build(self.source, self.output)
+        self.assertEqual(list(self.output.iterdir()), [])
 
     @unittest.skipUnless(os.name == "posix", "POSIX resolves symbolic links before ..")
     def test_parent_link_and_dangling_destination(self):
