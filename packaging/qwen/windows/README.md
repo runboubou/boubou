@@ -20,13 +20,32 @@ python -X utf8 -B "$win/check_llama.py" $server
 
 The [check](check_llama.py) needs no weights or CUDA toolkit. It verifies
 the files again, starts the server with an empty PATH, checks its version
-and backend paths, and loads all three NVIDIA DLLs. A CPU-only machine can
-pass with no CUDA device. For inference, select the NVIDIA device explicitly
-and verify offload. Even `-ngl all` can run on CPU.
+and backend paths, and loads all three NVIDIA DLLs. Without a selection,
+the check can pass on a CPU-only machine.
 
 Use the verified directory as the server's working directory and omit
 `GGML_BACKEND_PATH` from its environment. This build searches both the
 executable directory and the working directory for backends.
+
+### Check a selected GPU in the lab
+
+Start with `CUDA_VISIBLE_DEVICES` unset so the driver can enumerate all
+cards. Set `$adapterLuid` to the selected [DXGI adapter's AdapterLuid](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ns-dxgi-dxgi_adapter_desc1)
+from this boot and `$nodeIndex` to its zero-based node index (0 for a single node).
+Format the LUID as 16 hex digits, eight each for HighPart and LowPart.
+
+```powershell
+$luid = "{0:X8}{1:X8}" -f $adapterLuid.HighPart, $adapterLuid.LowPart
+python -X utf8 -B "$win/check_llama.py" $server --luid $luid --node $nodeIndex
+```
+
+[`cuda_uuid(luid, node)`](cuda_device.py) takes the unsigned 64-bit LUID
+and node index. It matches both through the Windows CUDA driver and returns
+the full [GPU UUID](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-visible-devices).
+Only the server child receives that UUID in `CUDA_VISIBLE_DEVICES`.
+Expect exactly one visible device, `CUDA0`. Repeat with an absent node and
+expect failure. Keep identifiers out of reports. Verify actual offload
+separately after loading the model. Even `-ngl all` can run on CPU.
 
 ## Stage and check Qwen3.5-4B
 
