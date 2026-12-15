@@ -18,7 +18,7 @@ Move-Item "$env:TEMP\llama" $server
 python -X utf8 -B "$win/check_llama.py" $server
 ```
 
-The [check](check_llama.py) needs no weights or CUDA toolkit. It verifies
+This [check](check_llama.py) needs no weights or CUDA toolkit. It verifies
 the files again, starts the server with an empty PATH, checks its version
 and backend paths, and loads all three NVIDIA DLLs. Without a selection,
 the check can pass on a CPU-only machine.
@@ -43,9 +43,8 @@ python -X utf8 -B "$win/check_llama.py" $server --luid $luid --node $nodeIndex
 and node index. It matches both through the Windows CUDA driver and returns
 the full [GPU UUID](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-visible-devices).
 Only the server child receives that UUID in `CUDA_VISIBLE_DEVICES`.
-Expect exactly one visible device, `CUDA0`. Repeat with an absent node and
-expect failure. Keep identifiers out of reports. Verify actual offload
-separately after loading the model. Even `-ngl all` can run on CPU.
+Expect exactly one visible device, `CUDA0`. Keep identifiers out of reports.
+[Check actual placement](#check-t1-placement-on-windows) after staging the model.
 
 ## Stage and check Qwen3.5-4B
 
@@ -68,6 +67,27 @@ python -X utf8 -B "$win/qwen.py" $model
 Call `qwen.verify(model_dir)` before starting the server. It checks the
 installed bytes offline and returns the absolute path for `--model`.
 The command above prints that path only on success.
+
+### Check T1 placement on Windows
+
+On a Windows 11 NVIDIA PC, disconnect from the network and reuse the
+relocated directories and adapter selection above.
+
+```powershell
+python -X utf8 -B "$win/check_llama.py" $server --model $model --luid $luid --node $nodeIndex
+```
+
+Expect full offload and authenticated access, then confirm the child and
+its listener are gone. Repeat with an absent node and expect failure.
+The [launcher](launch_llama.py) requires 33/33 layers and a CUDA0 model
+buffer covering the pinned weights (at least 2,603.50 MiB). The 497.31 MiB
+input embedding can stay mapped on CPU because b11960 copies it to the GPU
+for output. Confirm these sizes on the physical card before qualification.
+
+Use `with launch_llama.launch(server_dir, model_dir, luid=luid, node=node) as server:`
+for one session. Pass `server.base_url` and `server.api_key` to the Responses
+client in memory. Keep both out of logs and disable proxies and redirects.
+End the session if `server.process.poll()` returns an exit code.
 
 ## Stage and check the private Python
 

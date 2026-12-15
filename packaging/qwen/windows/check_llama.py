@@ -1,4 +1,4 @@
-"""Check a relocated Windows llama.cpp server without a model or CUDA toolkit."""
+"""Check a relocated Windows llama.cpp server and optionally load the T1 model."""
 
 import argparse
 import ctypes
@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import build_llama
+import launch_llama
 from check_runtime import loaded_modules
 from cuda_device import cuda_uuid
 
@@ -90,21 +91,30 @@ def check(directory, *, luid=None, node=None):
 class _Parser(argparse.ArgumentParser):
     def error(self, message=None):
         # argparse's default diagnostics can echo a malformed device identifier.
-        super().error("Expected a directory and optionally one --luid and --node pair")
+        super().error("Supply a server directory. Pair --luid and --node together for GPU checks, including --model.")
 
 
 def main(argv=None):
     parser = _Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("directory", type=Path, help="Directory containing the staged llama-server.exe")
+    parser.add_argument("--model", action="append", default=[], type=Path, metavar="DIR",
+                        help="Load the staged qwen.gguf on the selected GPU and check full offload")
     parser.add_argument("--luid", action="append", default=[], help="DXGI LUID as 16 hex digits, high part first")
     parser.add_argument("--node", action="append", default=[], help="Zero-based adapter node (0 to 31)")
     args = parser.parse_args(argv)
-    if not args.luid and not args.node:
+    if not args.luid and not args.node and not args.model:
         return check(args.directory)
-    if (len(args.luid) != 1 or len(args.node) != 1 or not re.fullmatch(r"[0-9a-fA-F]{16}", args.luid[0])
-            or not re.fullmatch(r"[0-9]{1,2}", args.node[0])):
+    if (len(args.luid) != 1 or len(args.node) != 1 or len(args.model) > 1
+            or not re.fullmatch(r"[0-9a-fA-F]{16}", args.luid[0]) or not re.fullmatch(r"[0-9]{1,2}", args.node[0])):
         parser.error()
-    check(args.directory, luid=int(args.luid[0], 16), node=int(args.node[0]))
+    luid, node = int(args.luid[0], 16), int(args.node[0])
+    if not args.model:
+        return check(args.directory, luid=luid, node=node)
+    try:
+        with launch_llama.launch(args.directory, args.model[0], luid=luid, node=node):
+            print("Verified Windows T1 on CUDA0 with full offload and authenticated access.")
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
 
 
 if __name__ == "__main__":

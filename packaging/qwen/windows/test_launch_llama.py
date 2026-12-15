@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import build_llama
+import check_llama
 import launch_llama
 import qwen
 
@@ -194,6 +195,20 @@ class LaunchTest(unittest.TestCase):
             with self.launch():
                 self.fail("Started without a device")
         self.spawn.assert_not_called()
+
+    def test_lab_check_requires_one_model_and_a_selected_device(self):
+        args = [str(self.server), "--model", str(self.model), "--luid", "00000000000004D2", "--node", "2"]
+        for invalid in (args[:3], args[:5], args + args[1:3]):
+            with redirect_stderr(io.StringIO()) as log, self.assertRaises(SystemExit):
+                check_llama.main(invalid)
+            self.assertNotIn(str(self.model), log.getvalue())
+        self.spawn.assert_not_called()
+        with redirect_stdout(io.StringIO()) as log:
+            check_llama.main(args)
+        self.gpu.assert_called_once_with(1234, 2)
+        self.spawn.assert_called_once()
+        self.assertIn("full offload", log.getvalue())
+        self.assert_reaped()
 
     def test_startup_failures_are_private_and_reaped_without_retry(self):
         self.enterContext(patch.object(launch_llama.HTTPConnection, "debuglevel", 1))
