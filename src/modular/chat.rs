@@ -29,7 +29,7 @@ const OUTPUT_LINES: usize = 40;
 /// Keep the same loopback socket bound from launch through the last request. Only the
 /// runner calls listen(), after loading its models. The clone editor has its own server.
 struct Channel {
-    socket: socket2::Socket,
+    socket: Arc<socket2::Socket>,
     key: String,
 }
 
@@ -66,7 +66,10 @@ impl Channel {
                 });
             }
         }
-        Ok(Self { socket, key })
+        Ok(Self {
+            socket: Arc::new(socket),
+            key,
+        })
     }
 }
 
@@ -114,17 +117,20 @@ exec "$@" </dev/null
     ) -> Result<(Self, Session)> {
         let channel = Channel::new(&mut command)?;
         let (server, stream) = Self::spawn(command, Some(channel), patience, stopped)?;
-        let session =
-            Session::connect(stream, server.address, server.key()?, push_to_talk, stopped)?;
+        let session = Session::connect(
+            stream,
+            server.address,
+            &server.channel()?.key,
+            push_to_talk,
+            stopped,
+        )?;
         Ok((server, session))
     }
 
-    fn key(&self) -> Result<&str> {
-        Ok(&self
-            .channel
+    fn channel(&self) -> Result<&Channel> {
+        self.channel
             .as_ref()
-            .context("Missing private voice channel")?
-            .key)
+            .context("Missing private voice channel")
     }
 
     /// The separate clone editor still binds its own port.
@@ -232,7 +238,13 @@ exec "$@" </dev/null
             let session = TcpStream::connect_timeout(&self.address, Duration::from_secs(1))
                 .map_err(anyhow::Error::from)
                 .and_then(|stream| {
-                    Session::connect(stream, self.address, self.key()?, push_to_talk, stopped)
+                    Session::connect(
+                        stream,
+                        self.address,
+                        &self.channel()?.key,
+                        push_to_talk,
+                        stopped,
+                    )
                 });
             match session {
                 Err(error) if !error.is::<crate::Cancelled>() && Instant::now() < deadline => {
@@ -572,9 +584,11 @@ pub(super) fn from_browser(
     cache: &std::path::Path,
     stopped: &AtomicBool,
 ) -> Result<()> {
+    let channel = server.channel()?;
     let api = crate::serve::Api {
         address: server.address,
-        runner_key: server.key()?.to_owned(),
+        reservation: Arc::downgrade(&channel.socket),
+        runner_key: channel.key.clone(),
         voices,
     };
     let door = crate::serve::Door::open(door, cache, Some(api))?;
@@ -1051,7 +1065,7 @@ time.sleep(20)
         let mut server = Server {
             address,
             channel: Some(Channel {
-                socket,
+                socket: Arc::new(socket),
                 key: "private-test-key".into(),
             }),
             child,
@@ -1251,7 +1265,7 @@ with listener.accept()[0] as probe, probe.makefile("rb") as request:
             let error = Session::connect(
                 stream,
                 server.address,
-                server.key().unwrap(),
+                &server.channel().unwrap().key,
                 false,
                 &stopped,
             )

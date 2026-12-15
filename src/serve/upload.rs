@@ -226,6 +226,7 @@ mod tests {
         let mut post = Post::new(
             &Api {
                 address: "127.0.0.1:0".parse().unwrap(),
+                reservation: std::sync::Weak::new(),
                 runner_key: "test".into(),
                 voices: String::new(),
             },

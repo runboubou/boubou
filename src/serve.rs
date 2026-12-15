@@ -205,12 +205,20 @@ impl Drop for Turn<'_> {
 /// A model server's own API for robots and programs.
 pub struct Api {
     pub address: SocketAddr,
+    pub reservation: Weak<socket2::Socket>,
     pub runner_key: String,
     /// What `GET /v1/audio/voices` answers: the voices a text to read aloud can name.
     pub voices: String,
 }
 
 impl Api {
+    // A gateway worker may outlive the runner. Never send its key to a reused port.
+    fn hold_port(&self) -> Result<Arc<socket2::Socket>> {
+        self.reservation
+            .upgrade()
+            .context("The voice runner stopped")
+    }
+
     fn authorize(&self, request: &mut Vec<u8>) {
         write!(request, "Boubou-Runner-Key: {}\r\n", self.runner_key).unwrap();
     }
@@ -1534,6 +1542,7 @@ fn answer(
                     let Some(_seat) = desk.seat() else {
                         return Refusal::Busy.send(&mut stream, cors, head_only);
                     };
+                    let _port = api.hold_port()?;
                     post.relay(&mut stream, socket, &request[head..], cors)?
                 } else {
                     upload::End::BadFraming
@@ -1562,6 +1571,7 @@ fn answer(
         };
         let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), Some(realtime));
         let robot = approval.as_deref().map(|a| (a, desk.approvals.as_ref()));
+        let _port = api.hold_port()?;
         return relay(visitor, socket, api.address, request, robot).map(|()| None);
     }
 
@@ -1910,8 +1920,14 @@ mod tests {
 
     /// What a model server at `address` offers, with one voice to ask for.
     fn offers(address: SocketAddr) -> Option<Api> {
+        static RUNNER: std::sync::LazyLock<Arc<socket2::Socket>> = std::sync::LazyLock::new(|| {
+            Arc::new(
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap(),
+            )
+        });
         Some(Api {
             address,
+            reservation: Arc::downgrade(&RUNNER),
             runner_key: RUNNER_KEY.into(),
             voices: VOICES.into(),
         })
@@ -1919,6 +1935,36 @@ mod tests {
 
     const RUNNER_KEY: &str = "private-runner-only";
     const VOICES: &str = r#"{"voices":[{"id":"default"}]}"#;
+
+    #[test]
+    fn gateway_workers_never_send_a_key_after_the_runner_releases_its_port() {
+        // Keep a listener on the old address without a race to reclaim the port.
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let reservation = Arc::new(other.try_clone().unwrap().into());
+        let mut api = offers(other.local_addr().unwrap()).unwrap();
+        api.reservation = Arc::downgrade(&reservation);
+        let cache = cache();
+        let (_door, links) = loopback(&cache, Some(api), true);
+        fs::remove_dir_all(cache).unwrap();
+        drop(reservation);
+        let link = &links.here;
+        let host = address(link);
+        for head in [
+            format!("POST /v1/audio/speech HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n"),
+            format!(
+                "GET /v1/realtime HTTP/1.1\r\n{}",
+                UPGRADE.replace("localhost", host)
+            ),
+        ] {
+            let reply = request(
+                link,
+                &format!("{head}Authorization: Bearer {}\r\n\r\n", key(link)),
+            );
+            assert!(reply.is_empty());
+            assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
+    }
 
     /// A stand-in for a model server's Realtime API: it greets, then echoes.
     fn model_server() -> SocketAddr {
