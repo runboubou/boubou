@@ -160,8 +160,8 @@ struct Epoch {
     next: VecDeque<Next>,
     /// An app request waiting for speech, replies and tool results, with its deadline.
     ask: Option<(Ask, Instant)>,
-    /// Actions sent to the game and waiting for their result.
-    calls: HashMap<String, ReplyTo>,
+    /// Outstanding actions and the speech count when they were sent.
+    calls: HashMap<String, (ReplyTo, u64)>,
     refusals: HashMap<String, u32>,
     /// The tools the session offers now.
     tools: Vec<String>,
@@ -867,6 +867,9 @@ impl Epoch {
     fn speech(&mut self, out: &mut Out, now: Instant) {
         out.silence = true;
         self.cancel(out, now);
+        // A turn waiting on a receipt is just as interruptible as a running
+        // reply. Keep only events whose input has not reached the runner.
+        self.next.retain(|next| matches!(next, Next::Event(_)));
         // The runner may still be preparing its answer to the last speech, which this one replaces.
         if self.speaking.as_ref().is_some_and(|s| s.released.is_some()) {
             out.runner.push(json!({"type": "response.cancel"}));
@@ -938,7 +941,7 @@ impl Epoch {
     }
 
     fn result(&mut self, outcome: Outcome, out: &mut Out, now: Instant) {
-        let Some(call) = self.calls.remove(&outcome.call) else {
+        let Some((call, speeches)) = self.calls.remove(&outcome.call) else {
             return out.note(format!("A result for an unknown call {}", outcome.call));
         };
         let status = serde_json::to_value(outcome.status).expect("statuses serialize");
@@ -950,6 +953,10 @@ impl Epoch {
         self.output(&outcome.call, &output, out, now);
         if let Some(record) = out.turn(&call.turn) {
             record.result = output;
+        }
+        // Still settle the action, but never retry it or speak for an interrupted turn.
+        if call.r#gen < self.r#gen || speeches != self.speeches {
+            return;
         }
         let ReplyTo { turn, r#gen, tools } = call;
         match outcome.status {
@@ -1334,14 +1341,8 @@ impl Epoch {
                         name,
                         args,
                     };
-                    self.calls.insert(
-                        act.call.clone(),
-                        ReplyTo {
-                            turn,
-                            r#gen,
-                            tools: tools.clone(),
-                        },
-                    );
+                    let reply = ReplyTo { turn, r#gen, tools };
+                    self.calls.insert(act.call.clone(), (reply, self.speeches));
                     self.queue(Body::Act(act));
                 }
                 _ => {

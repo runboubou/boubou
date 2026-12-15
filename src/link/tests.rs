@@ -561,6 +561,12 @@ fn ask(id: &str) -> Value {
     json!({"t":"ask", "id":id, "instructions":"  Return a number.\n", "input":"Room 23.\n"})
 }
 
+const FOLLOW_CALL: Reply = Reply {
+    tools: ALL,
+    text: "",
+    calls: &[("c1", "follow", "{}")],
+};
+
 fn text_reply(text: &'static str) -> Reply {
     Reply {
         tools: &[],
@@ -643,15 +649,7 @@ fn an_ask_is_one_isolated_request_and_never_plays_or_displays_its_text() {
 fn an_ask_waits_for_a_reply_the_tool_result_its_receipt_and_the_follow_up() {
     let mut game = Game::new(
         talk(),
-        vec![
-            Reply {
-                tools: ALL,
-                text: "",
-                calls: &[("c1", "follow", "{}")],
-            },
-            text_reply("On my way."),
-            text_reply("23"),
-        ],
+        vec![FOLLOW_CALL, text_reply("On my way."), text_reply("23")],
     );
     game.turn("g1", 1, "Follow me.");
     game.before_events(ask("first"));
@@ -836,6 +834,49 @@ fn a_new_hold_cancels_a_waiting_or_active_ask() {
 }
 
 #[test]
+fn a_hold_interrupts_a_turn_still_waiting_for_its_receipts() {
+    let mut game = Game::new(talk(), vec![text_reply("Stopping."), FOLLOW_CALL]);
+    game.append(json!({"t":"turn","id":"g1","gen":1,"input":"Follow.","state":{},"offered":ALL}));
+    game.append(ask("a"));
+    game.link.read(&game.file, game.now);
+    game.link.tick(game.now);
+    game.speak(Some("Stop."));
+    game.step(0);
+    assert_eq!(game.answers(), [json!({"id":"a","status":"cancelled"})]);
+    assert_eq!(game.says(), ["Stopping."]);
+    assert!(game.mail().iter().all(|message| message["t"] != "act"));
+    assert_eq!(game.runner.responses, 1);
+}
+
+#[test]
+fn a_result_after_key_down_settles_the_call_without_retrying_it() {
+    let mut game = Game::new(
+        talk(),
+        vec![FOLLOW_CALL, text_reply("Stopping."), text_reply("23")],
+    );
+    game.turn("g1", 1, "Follow.");
+    game.step(0);
+    game.link.speech(game.now);
+    game.send(json!({"t":"result","call":"c1","status":"refused","reason":"Busy."}));
+    game.ask("a");
+    let item = game.runner.speech_started();
+    game.runner.deliver(&mut game.link, game.now);
+    game.link.spoken(game.now);
+    game.runner.hear(&item, "Stop.");
+    game.step(0);
+    game.step(0);
+    assert_eq!(
+        game.runner.outputs,
+        [("c1".into(), "refused: Busy.".into())]
+    );
+    assert_eq!(game.says(), ["Stopping."]);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"23"})]
+    );
+}
+
+#[test]
 fn a_new_turn_can_race_response_created_without_losing_its_reply() {
     for already_created in [false, true] {
         let mut game = Game::new(talk(), vec![text_reply("Discard."), text_reply("Hi.")]);
@@ -945,11 +986,7 @@ fn ask_errors_and_unsuccessful_terminals_discard_partial_text() {
 fn the_ask_deadline_includes_queue_time_and_never_restarts_on_a_delta() {
     for waiting in [false, true] {
         let first = if waiting {
-            Reply {
-                tools: ALL,
-                text: "",
-                calls: &[("c1", "follow", "{}")],
-            }
+            FOLLOW_CALL
         } else {
             text_reply("Discard.")
         };
@@ -1103,17 +1140,7 @@ fn a_call_completed_during_cancellation_is_settled_before_an_ask() {
         ("cancelled", false),
         ("cancelled", true),
     ] {
-        let mut game = Game::new(
-            talk(),
-            vec![
-                Reply {
-                    tools: ALL,
-                    text: "",
-                    calls: &[("c1", "follow", "{}")],
-                },
-                text_reply("23"),
-            ],
-        );
+        let mut game = Game::new(talk(), vec![FOLLOW_CALL, text_reply("23")]);
         game.turn("g1", 1, "Follow me.");
         // The runner already completed the call but the link hasn't read its events yet.
         game.runner.active = None;

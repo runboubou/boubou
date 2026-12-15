@@ -64,7 +64,7 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. A higher genera
 
 `state` and `facts` are flat objects with string, number or boolean values. `offered` is an array of up to eight distinct tool names. Only matching functions from `hello.tools` are offered.
 
-Press Enter in BouBou to start speaking and Enter again to send. At the start of held speech, BouBou interrupts the current reply, cancels even a queued `ask` and uses `state` and `offered` from the latest app status. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply.
+Press Enter in BouBou to start speaking and Enter again to send. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou uses `state` and `offered` from the latest app status. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply.
 
 Check the generation, function, arguments, permissions and current app state before acting. Execute each call at most once in an epoch. Return one `result` per `act`. BouBou forwards the result as a string, waits for its receipt, then handles the status as follows.
 
@@ -72,7 +72,7 @@ Check the generation, function, arguments, permissions and current app state bef
 - `done` or `failed` prompts a follow-up for the same turn without tools.
 - The first `refused` offers the same tools for one more try. A second refusal ends the turn with a fallback line.
 
-BouBou considers only the first call in a completed reply. It refuses extra calls, unoffered tools and arguments that are not a JSON object. A later generation suppresses stale events and follow-ups.
+BouBou considers only the first call in a completed reply. It refuses extra calls, unoffered tools and arguments that are not a JSON object. A later generation suppresses stale events. Always return results for outstanding calls. After a higher generation or new held speech those results no longer trigger follow-ups or retries.
 
 ## Isolated text
 
