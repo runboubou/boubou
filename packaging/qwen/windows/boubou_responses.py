@@ -24,6 +24,13 @@ def _check_warmup(response):
         raise RuntimeError("The Windows model server did not complete warmup")
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate response field")
+    return fields
+
+
 def _check_calls(calls, output):
     from openai.types.responses import ResponseFunctionToolCall
 
@@ -157,19 +164,30 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 raise httpx.RemoteProtocolError("Invalid Windows model response") from None
 
     class ModelDecoder(SSEDecoder):
+        def decode(self, line):
+            if self._event is not None and line.partition(":")[0] == "event":
+                raise ValueError("Duplicate stream event name")
+            return super().decode(line)
+
         def iter_bytes(self, chunks):
             # OpenAI 2.28.0 stops at [DONE] even if the transfer is cut or
             # another result follows. Let HTTPX check the rest of the body.
             done = False
             for event in super().iter_bytes(chunks):
-                if done or (event.event and event.event != event.json().get("type")):
-                    raise ValueError("Conflicting stream event")
-                if event.data.startswith("[DONE]"):
-                    if event.data != "[DONE]":
-                        raise ValueError("Invalid stream ending")
+                if done:
+                    raise ValueError("Unexpected event after stream end")
+                if event.data == "[DONE]" and not event.event:
                     done = True
-                else:
-                    yield event
+                    continue
+                # JSON decoding drops duplicate fields and SDK validation can
+                # coerce false, "0" and 0.0 to the same output index.
+                data = json.loads(event.data, object_pairs_hook=_unique_fields)
+                kind = data.get("type") if isinstance(data, dict) else None
+                if not isinstance(kind, str) or not kind or (event.event and event.event != kind):
+                    raise ValueError("Conflicting stream event")
+                if "output_index" in data and type(data["output_index"]) is not int:
+                    raise ValueError("Invalid output index")
+                yield event
             # A final event without its blank line stays in the SDK decoder.
             if self._event or self._data:
                 raise ValueError("Unfinished stream event")

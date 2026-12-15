@@ -251,6 +251,10 @@ class ResponsesTest(unittest.TestCase):
                 ("wrong object", ITEM + terminal(object="error", output=[CALL])),
                 ("early failure", event("response.created", response={"status": "failed"}) + ITEM + COMPLETE),
                 ("event name", ITEM + COMPLETE.replace(b"event: response.completed", b"event: response.failed")),
+                ("two event names", ITEM + b"event: response.failed\n" + COMPLETE),
+                ("two statuses", ITEM + COMPLETE.replace(b'"status":', b'"status":"failed","status":', 1)),
+                ("two types", ITEM + b'data: {"type":"response.failed",' + COMPLETE.split(b"data: {", 1)[1]),
+                ("missing type", ITEM + b'data: {"status":"failed"}\n\n' + COMPLETE),
                 ("duplicate", ITEM + COMPLETE + COMPLETE),
                 ("late failure", ITEM + COMPLETE + failed),
                 ("partial failure", ITEM + COMPLETE + failed[:-1]),
@@ -285,6 +289,11 @@ class ResponsesTest(unittest.TestCase):
             ):
                 with self.subTest(case=case):
                     self.assert_rejected(model, data)
+            # A sequence number makes the SDK validate and coerce the index.
+            for index in (False, "0", 0.0):
+                with self.subTest(index=index):
+                    item = event("response.output_item.done", sequence_number=1, output_index=index, item=CALL)
+                    self.assert_rejected(model, item + COMPLETE)
             for key in ("id", "call_id", "name", "arguments", "status"):
                 with self.subTest(changed=key):
                     self.assert_rejected(model, ITEM + terminal(output=[{**CALL, key: "different"}]))
