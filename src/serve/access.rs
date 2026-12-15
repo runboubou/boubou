@@ -17,6 +17,7 @@ impl Route {
         peer: IpAddr,
         local: SocketAddr,
         key: &str,
+        require_key: bool,
     ) -> Result<Access, Refusal> {
         // Count even empty or malformed credentials. A valid key cannot excuse a second one.
         let mut authorizations = headers
@@ -49,7 +50,7 @@ impl Route {
 
         // Only a Bearer header can carry a placeholder. Match the original bytes so a
         // malformed header cannot look like a client that sent nothing.
-        if query_key.is_some() || headers.iter().any(|h| requires_key(h.name)) {
+        if require_key || query_key.is_some() || headers.iter().any(|h| requires_key(h.name)) {
             return Err(Refusal::InvalidKey);
         }
         if matches!(authorization, None | Some(b"Bearer unused"))
@@ -117,7 +118,7 @@ mod tests {
                 name: "HOST",
                 value: host.as_bytes(),
             }];
-            Route::Realtime.access(&headers, "", peer, local, "secret")
+            Route::Realtime.access(&headers, "", peer, local, "secret", false)
         };
         for host in [
             "127.0.0.1:2682",
@@ -174,7 +175,7 @@ mod tests {
                     },
                     Header { name, value },
                 ];
-                Route::Realtime.access(&headers, "", local.ip(), local, "secret")
+                Route::Realtime.access(&headers, "", local.ip(), local, "secret", false)
             };
             for name in [
                 "oRiGin",

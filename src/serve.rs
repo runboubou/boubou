@@ -4,8 +4,8 @@
 //! [`names`], or by address with a certificate Boubou issues to itself. Robots and programs
 //! that speak the OpenAI Realtime API, or send text to read aloud as they would to OpenAI,
 //! connect to the same door and are carried to the model server's own implementation. One
-//! visitor at a time has the model. The API accepts a key, a local app or a Realtime robot
-//! the person let in from the terminal.
+//! visitor at a time has the model. Unless the owner requires a key, the API also admits
+//! local apps and Realtime robots approved in the terminal.
 
 use self::access::Access;
 use crate::{
@@ -91,6 +91,7 @@ type Socket = WebSocket<Box<dyn Stream>>;
 /// What answering a request takes.
 struct Desk {
     key: String,
+    require_key: bool,
     /// Set while someone is talking, or a text is being read aloud.
     seated: AtomicBool,
     /// The texts to read aloud, by the thread that answers each, in the order they came. The
@@ -216,15 +217,21 @@ impl Drop for Seat {
     }
 }
 
+const DEFAULT_PORT: u16 = 2682;
+
 /// Where `boubou serve` listens.
 #[derive(clap::Args)]
 pub struct Options {
     /// The port that serves the page.
-    #[arg(long, default_value_t = 2682)]
+    #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
     /// Accept connections from this computer only.
     #[arg(long)]
     local: bool,
+    /// Require the printed key on every public API request, even from local apps and
+    /// approved robots. Send it as a Bearer token.
+    #[arg(long)]
+    require_key: bool,
     /// Offer the network address with Boubou's own certificate only, which phones warn about
     /// once, and ask lan.runboubou.com for no certificate.
     #[arg(long)]
@@ -232,6 +239,26 @@ pub struct Options {
 }
 
 impl Options {
+    /// Keep the listener and access policy when someone copies the startup command.
+    pub fn command_flags(&self, offline: bool) -> String {
+        let mut flags = String::new();
+        if self.port != DEFAULT_PORT {
+            flags.push_str(&format!(" --port {}", self.port));
+        }
+        if self.local {
+            flags.push_str(" --local");
+        }
+        if self.require_key {
+            flags.push_str(" --require-key");
+        }
+        if offline {
+            flags.push_str(" --offline");
+        } else if self.self_signed {
+            flags.push_str(" --self-signed");
+        }
+        flags
+    }
+
     /// Contacts no names service, as `--offline` promises no network.
     pub fn offline(mut self) -> Self {
         self.self_signed = true;
@@ -244,27 +271,21 @@ impl Options {
 struct Links {
     here: String,
     network: Option<String>,
+    key: String,
+    require_key: bool,
     /// The network address itself, when `network` is a name: for networks whose router does
     /// not let names point at local addresses.
     fallback: Option<String>,
-    /// For robots and programs: encrypted by name, or in the clear by address, since they
-    /// cannot check Boubou's own certificate.
+    /// With a required key, offer only encrypted Realtime links on the LAN.
     realtime: Option<String>,
     /// Where a LAN robot that takes only an address and a port connects, in the clear.
     bare: Option<(Ipv4Addr, u16)>,
-    /// For an app with an OpenAI-compatible voice setting.
-    app: Option<App>,
-}
-
-/// What an app with an OpenAI-compatible voice setting types.
-struct App {
-    /// The API's address for a program on this computer, which needs no key.
-    here: String,
-    /// Its address for a web app or another device, by name where there is one, with the key.
-    elsewhere: String,
-    key: String,
-    /// The voice a text reads in when it names none.
-    voice: String,
+    /// The API's address for a program on this computer.
+    api_here: String,
+    /// Its address for a web app or another device, by name where there is one.
+    api_elsewhere: String,
+    /// The default voice, absent when only model discovery is available.
+    voice: Option<String>,
 }
 
 impl Links {
@@ -339,15 +360,37 @@ impl Links {
             ]);
             section("Realtime", body);
         }
-        if let Some(app) = &self.app {
+        if self.require_key {
+            let mut body = vec![
+                "Use this key in every API client, even on this computer.".into(),
+                String::new(),
+                format!("   API key   {bold}{accent}{}", self.key),
+                format!("   API URL   {bold}{accent}{}", self.api_here),
+            ];
+            if self.network.is_some() {
+                body.push(format!("   LAN URL   {bold}{accent}{}", self.api_elsewhere));
+            }
+            if let Some(voice) = &self.voice {
+                body.extend([
+                    format!("   Model     {bold}{accent}{MODEL}"),
+                    format!("   Voice     {bold}{accent}{voice}"),
+                ]);
+            } else {
+                body.push("This model supports only GET /v1/models.".into());
+            }
+            body.push(format!(
+                "{dim}For HTTP requests, send Authorization: Bearer <key>."
+            ));
+            section("API", body);
+        } else if let Some(voice) = &self.voice {
             section(
                 APP_HERE,
                 vec![
                     "In its voice settings, choose OpenAI-compatible, then type:".into(),
                     String::new(),
-                    format!("   API URL   {bold}{accent}{}", app.here),
+                    format!("   API URL   {bold}{accent}{}", self.api_here),
                     format!("   Model     {bold}{accent}{MODEL}"),
-                    format!("   Voice     {bold}{accent}{}", app.voice),
+                    format!("   Voice     {bold}{accent}{voice}"),
                     "   API key   leave blank or enter unused".into(),
                     String::new(),
                     format!("{dim}Step by step: {APPS}"),
@@ -359,8 +402,8 @@ impl Links {
                 vec![
                     "Type the same, with this address and the key:".into(),
                     String::new(),
-                    format!("   API URL   {bold}{accent}{}", app.elsewhere),
-                    format!("   API key   {bold}{accent}{}", app.key),
+                    format!("   API URL   {bold}{accent}{}", self.api_elsewhere),
+                    format!("   API key   {bold}{accent}{}", self.key),
                 ],
             );
         }
@@ -453,7 +496,14 @@ impl Door {
     pub fn open(options: &Options, cache: &Path, api: Option<Api>) -> Result<Self> {
         let network = network_address().filter(|_| !options.local);
         let service = (!options.self_signed).then_some(names::SERVICE);
-        let (door, links) = Self::bind(options.port, cache, network, api, service)?;
+        let (door, links) = Self::bind(
+            options.port,
+            cache,
+            network,
+            api,
+            service,
+            options.require_key,
+        )?;
         let note = "Ready. Choose how to connect below.";
         if !progress::finish(note) {
             eprintln!("{note}");
@@ -479,6 +529,7 @@ impl Door {
         network: Option<Ipv4Addr>,
         api: Option<Api>,
         service: Option<&str>,
+        require_key: bool,
     ) -> Result<(Self, Links)> {
         let names = match (network, service) {
             (Some(_), Some(service)) => Some(names::start(cache, service)?),
@@ -496,7 +547,7 @@ impl Door {
             })
         };
         let mut listener = listen(Ipv4Addr::LOCALHOST)?;
-        if network.is_some() {
+        if network.is_some_and(|address| !address.is_loopback()) {
             // Loopback came first because macOS lets every-address listeners share a port that
             // another program holds on loopback, and the local link would then reach that program.
             drop(listener);
@@ -509,8 +560,16 @@ impl Door {
         let named = network.zip(names.filter(|names| names.certificate().is_some()));
         let named = named.map(|(address, names)| names.name(address));
         let by_address = network.map(|address| format!("https://{address}:{port}/#{key}"));
+        let api_here = format!("http://127.0.0.1:{port}/v1");
+        let api_elsewhere = match (&named, network) {
+            (Some(name), _) => format!("https://{name}:{port}/v1"),
+            (None, Some(address)) => format!("https://{address}:{port}/v1"),
+            (None, None) => api_here.clone(),
+        };
         let links = Links {
             here: format!("http://127.0.0.1:{port}/#{key}"),
+            key: key.clone(),
+            require_key,
             network: match &named {
                 Some(name) => Some(format!("https://{name}:{port}/#{key}")),
                 None => by_address.clone(),
@@ -518,31 +577,28 @@ impl Door {
             fallback: named.as_ref().and(by_address),
             realtime: api.as_ref().map(|_| match &named {
                 Some(name) => format!("wss://{name}:{port}/v1/realtime?key={key}"),
+                None if require_key && network.is_some() => {
+                    format!("wss://{reachable}:{port}/v1/realtime?key={key}")
+                }
                 None => format!("ws://{reachable}:{port}/v1/realtime?key={key}"),
             }),
-            bare: api.as_ref().and(network).map(|address| (address, port)),
-            app: api.as_ref().map(|api| {
+            bare: api
+                .as_ref()
+                .and(network)
+                .filter(|_| !require_key)
+                .map(|address| (address, port)),
+            api_here,
+            api_elsewhere,
+            voice: api.as_ref().map(|api| {
                 // The list offers the voice that reads when a text names none first.
                 let voices = serde_json::from_str::<serde_json::Value>(&api.voices);
-                let voice = voices
+                voices
                     .ok()
-                    .and_then(|list| Some(list["voices"][0]["id"].as_str()?.into()));
-                let here = format!("http://127.0.0.1:{port}/v1");
-                // A page served over HTTPS may only ask an HTTPS address.
-                let elsewhere = match (&named, network) {
-                    (Some(name), _) => format!("https://{name}:{port}/v1"),
-                    (None, Some(address)) => format!("https://{address}:{port}/v1"),
-                    (None, None) => here.clone(),
-                };
-                App {
-                    here,
-                    elsewhere,
-                    key: key.clone(),
-                    voice: voice.unwrap_or("default".into()),
-                }
+                    .and_then(|list| Some(list["voices"][0]["id"].as_str()?.into()))
+                    .unwrap_or("default".into())
             }),
         };
-        let door = Self::listen(listener, cache, key, identity, api, accept)?;
+        let door = Self::listen(listener, cache, key, require_key, identity, api, accept)?;
         Ok((door, links))
     }
 
@@ -550,6 +606,7 @@ impl Door {
         listener: TcpListener,
         cache: &Path,
         key: String,
+        require_key: bool,
         identity: Option<Arc<ServerConfig>>,
         api: Option<Api>,
         accept: fn(TcpStream, &Arc<Desk>) -> Result<Option<Guest>>,
@@ -558,6 +615,7 @@ impl Door {
         let (asks, asked) = mpsc::channel();
         let desk = Arc::new(Desk {
             key,
+            require_key,
             seated: AtomicBool::new(false),
             line: Mutex::default(),
             identity,
@@ -1057,7 +1115,7 @@ enum Refusal {
     Upgrade,
     InvalidKey,
     AmbiguousCredentials,
-    UnsupportedProfile,
+    UnsupportedProfile { require_key: bool },
     Busy,
 }
 
@@ -1089,10 +1147,14 @@ impl Refusal {
                 "ambiguous_credentials",
                 "Send one API key in the Authorization header or the URL.",
             ),
-            Self::UnsupportedProfile => (
+            Self::UnsupportedProfile { require_key } => (
                 "400 Bad Request",
                 "unsupported_profile",
-                "This model has no voice API. Try boubou serve kokoro:82m --local.",
+                if require_key {
+                    "This model has no voice API. Try boubou serve kokoro:82m --local --require-key."
+                } else {
+                    "This model has no voice API. Try boubou serve kokoro:82m --local."
+                },
             ),
             Self::Busy => (
                 "409 Conflict",
@@ -1200,7 +1262,14 @@ fn answer(
             return Refusal::Upgrade.send(&mut stream, cors, head_only);
         }
 
-        match route.access(parsed.headers, query, peer, local, &desk.key) {
+        match route.access(
+            parsed.headers,
+            query,
+            peer,
+            local,
+            &desk.key,
+            desk.require_key,
+        ) {
             Err(reason) => {
                 reason.send(&mut stream, cors, head_only)?;
                 if method == "POST" {
@@ -1231,7 +1300,12 @@ fn answer(
                     Some(&models.to_string()),
                 );
             }
-            (_, None) => return Refusal::UnsupportedProfile.send(&mut stream, cors, head_only),
+            (_, None) => {
+                return Refusal::UnsupportedProfile {
+                    require_key: desk.require_key,
+                }
+                .send(&mut stream, cors, head_only);
+            }
             (Route::Voices, Some(api)) => {
                 return respond(
                     &mut stream,
@@ -1473,10 +1547,14 @@ mod tests {
         std::env::temp_dir().join(format!("boubou-serve-{}-{next}", std::process::id()))
     }
 
+    fn loopback(cache: &Path, api: Option<Api>, require_key: bool) -> (Door, Links) {
+        Door::bind(0, cache, None, api, None, require_key).unwrap()
+    }
+
     /// A door that only this computer can reach, in front of a model without a Realtime API.
     fn local() -> (Door, String) {
         let cache = cache();
-        let (door, links) = Door::bind(0, &cache, None, None, None).unwrap();
+        let (door, links) = loopback(&cache, None, false);
         fs::remove_dir_all(cache).unwrap();
         assert!(links.network.is_none() && links.realtime.is_none());
         (door, links.here)
@@ -1517,16 +1595,16 @@ mod tests {
 
     /// Exercise the real prompt, saved addresses and relay over loopback sockets. Only the
     /// two addresses normally reported by the accepted socket stand in for a private LAN.
-    fn lan(cache: &Path, api: Option<Api>) -> (Door, String) {
+    fn lan(cache: &Path, api: Option<Api>, require_key: bool) -> (Door, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let key = super::key(cache).unwrap();
         let link = format!("http://{}/#{key}", listener.local_addr().unwrap());
-        let door = Door::listen(listener, cache, key, None, api, |stream, desk| {
+        let accept = |stream: TcpStream, desk: &Arc<Desk>| {
             let socket = stream.try_clone()?;
             let local = SocketAddr::from(([192, 168, 1, 20], socket.local_addr()?.port()));
             answer(stream, &socket, false, ROBOT, local, desk)
-        })
-        .unwrap();
+        };
+        let door = Door::listen(listener, cache, key, require_key, None, api, accept).unwrap();
         (door, link)
     }
 
@@ -1636,6 +1714,40 @@ mod tests {
             .unwrap()
             .start()
             .0
+    }
+
+    #[test]
+    fn serve_can_require_the_api_key_even_offline() {
+        use clap::Parser;
+        let parse = |flags: &str| {
+            let line = format!("boubou serve {} {flags}", crate::profiles::DEFAULT.id);
+            let cli = crate::Cli::try_parse_from(line.split_whitespace()).unwrap();
+            let Some(crate::Action::Serve {
+                door,
+                offline,
+                pipeline,
+                ..
+            }) = cli.command
+            else {
+                unreachable!()
+            };
+            assert!(pipeline.is_empty());
+            if offline { door.offline() } else { door }
+        };
+        assert!(!parse("--local").require_key);
+        assert!(parse("--local --require-key").require_key);
+        let offline = parse("--require-key --offline");
+        assert!(offline.require_key && offline.self_signed && !offline.local);
+        assert!(!parse("--offline").require_key);
+        assert_eq!(parse("").command_flags(false), "");
+        for flags in [
+            "--local --require-key",
+            "--port 4242 --local --require-key --offline",
+            "--require-key --self-signed",
+        ] {
+            let shown = parse(flags).command_flags(flags.contains("--offline"));
+            assert_eq!(shown, format!(" {flags}"));
+        }
     }
 
     #[test]
@@ -1792,7 +1904,7 @@ mod tests {
         let cache = cache();
         // Loopback stands in for the Wi-Fi address.
         let network = Ipv4Addr::LOCALHOST;
-        let (door, links) = Door::bind(0, &cache, Some(network), None, None).unwrap();
+        let (door, links) = Door::bind(0, &cache, Some(network), None, None, false).unwrap();
         let link = links.network.unwrap();
         assert!(link.starts_with("https://127.0.0.1:"), "{link}");
 
@@ -1820,7 +1932,7 @@ mod tests {
 
         // A later start presents the same certificate and key, so a browser's trust and a
         // saved link carry over.
-        let (_, later) = Door::bind(0, &cache, Some(network), None, None).unwrap();
+        let (_, later) = Door::bind(0, &cache, Some(network), None, None, false).unwrap();
         assert_eq!(fs::read(&stored).unwrap(), certificate);
         assert_eq!(key(&later.here), key(&link));
         for secret in ["serve/127.0.0.1/key.der", "serve/key"] {
@@ -1829,7 +1941,7 @@ mod tests {
             assert_eq!(mode & 0o077, 0, "Only the owner may read {secret}");
         }
         fs::write(cache.join("serve/key"), "not a key").unwrap();
-        assert!(Door::bind(0, &cache, Some(network), None, None).is_err());
+        assert!(Door::bind(0, &cache, Some(network), None, None, false).is_err());
         fs::remove_dir_all(cache).unwrap();
     }
 
@@ -1933,7 +2045,8 @@ mod tests {
             .to_vec();
         let (service, requests) = names_service(rcgen::Issuer::new(authority, authority_key));
 
-        let (door, links) = Door::bind(0, &cache, Some(network), None, Some(&service)).unwrap();
+        let (door, links) =
+            Door::bind(0, &cache, Some(network), None, Some(&service), false).unwrap();
         assert!(requests.try_recv().is_ok());
         let link = links.network.unwrap();
         let name = address(&link).split(':').next().unwrap().to_owned();
@@ -1969,7 +2082,7 @@ mod tests {
             .local_addr()
             .unwrap();
         let gone = format!("http://{gone}/v1/certificate");
-        let (_, later) = Door::bind(0, &cache, Some(network), None, Some(&gone)).unwrap();
+        let (_, later) = Door::bind(0, &cache, Some(network), None, Some(&gone), false).unwrap();
         assert!(requests.try_recv().is_err());
         assert!(later.network.unwrap().contains(&name));
         let kept = fs::metadata(cache.join("serve/name/key.der")).unwrap();
@@ -1980,7 +2093,7 @@ mod tests {
 
         // Without a certificate, and the service gone, phones are sent to the address.
         fs::remove_file(cache.join("serve/name/certificate.json")).unwrap();
-        let (_, alone) = Door::bind(0, &cache, Some(network), None, Some(&gone)).unwrap();
+        let (_, alone) = Door::bind(0, &cache, Some(network), None, Some(&gone), false).unwrap();
         assert!(alone.network.unwrap().starts_with("https://127.0.0.1:"));
         assert!(alone.fallback.is_none());
         fs::remove_dir_all(cache).unwrap();
@@ -2025,9 +2138,15 @@ mod tests {
     #[test]
     fn api_routes_and_preflights_do_not_need_approval_or_a_free_seat() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        for api in [None, offers(server.local_addr().unwrap())] {
+        let address = server.local_addr().unwrap();
+        for (api, require_key) in [
+            (None, false),
+            (offers(address), false),
+            (None, true),
+            (offers(address), true),
+        ] {
             let cache = cache();
-            let (door, links) = Door::bind(0, &cache, None, api, None).unwrap();
+            let (door, links) = loopback(&cache, api, require_key);
             fs::remove_dir_all(cache).unwrap();
             let link = &links.here;
             let _phone = plain(link, key(link)).unwrap();
@@ -2091,8 +2210,7 @@ mod tests {
     fn malformed_upgrades_never_reach_the_model_server() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
-        let (door, links) =
-            Door::bind(0, &cache, None, offers(server.local_addr().unwrap()), None).unwrap();
+        let (door, links) = loopback(&cache, offers(server.local_addr().unwrap()), false);
         fs::remove_dir_all(cache).unwrap();
         let link = &links.here;
         let auth = format!(
@@ -2165,8 +2283,7 @@ mod tests {
     fn a_bad_credential_never_falls_back_to_loopback_access() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
-        let (door, links) =
-            Door::bind(0, &cache, None, offers(server.local_addr().unwrap()), None).unwrap();
+        let (door, links) = loopback(&cache, offers(server.local_addr().unwrap()), false);
         // A previous release could remember the local browser's address.
         door.allowed.add(Ipv4Addr::LOCALHOST.into()).unwrap();
         fs::remove_dir_all(cache).unwrap();
@@ -2242,8 +2359,7 @@ mod tests {
     fn a_sender_already_uploading_receives_the_complete_authentication_error() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
-        let (door, links) =
-            Door::bind(0, &cache, None, offers(server.local_addr().unwrap()), None).unwrap();
+        let (door, links) = loopback(&cache, offers(server.local_addr().unwrap()), false);
         fs::remove_dir_all(cache).unwrap();
         let host = address(&links.here);
         let data = [b'x'; 16 * 1024];
@@ -2279,10 +2395,101 @@ mod tests {
     }
 
     #[test]
+    fn require_key_covers_every_api_route_but_leaves_the_phone_page_alone() {
+        use tungstenite::client::IntoClientRequest;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        for api in [None, offers(server.local_addr().unwrap())] {
+            let modular = api.is_some();
+            let cache = cache();
+            let (door, links) = loopback(&cache, api, true);
+            fs::remove_dir_all(cache).unwrap();
+            let link = &links.here;
+            let host = address(link);
+            assert!(request(link, "GET / HTTP/1.1\r\n\r\n").ends_with(PAGE));
+            assert_eq!(status(plain(link, "")), 404);
+            let mut page = format!("ws://{host}/talk").into_client_request().unwrap();
+            page.headers_mut()
+                .insert("Origin", format!("http://{host}").parse().unwrap());
+            let _phone = handshake(page, TcpStream::connect(host).unwrap()).unwrap();
+
+            let host_header = format!("Host: {host}\r\n");
+            let upgrade = UPGRADE.replace("localhost", host);
+            let auth = format!("Authorization: Bearer {}\r\n", key(link));
+            for (route, fields) in [
+                ("GET /v1/models", &host_header),
+                ("GET /v1/audio/voices", &host_header),
+                ("POST /v1/audio/speech", &host_header),
+                ("POST /v1/audio/transcriptions", &host_header),
+                ("GET /v1/realtime", &upgrade),
+            ] {
+                let send = |headers: &str| {
+                    request(link, &format!("{route} HTTP/1.1\r\n{fields}{headers}\r\n"))
+                };
+                for headers in [
+                    "",
+                    "Authorization: Bearer unused\r\n",
+                    "Authorization: Bearer wrong\r\n",
+                ] {
+                    api_refusal(&send(headers), 401, "invalid_api_key");
+                }
+                api_refusal(&send(&auth.repeat(2)), 400, "ambiguous_credentials");
+                let reply = send(&auth);
+                match route {
+                    "GET /v1/models" => {
+                        assert!(reply.starts_with("HTTP/1.1 200 "));
+                        assert_eq!(reply.contains(r#""data":[]"#), !modular);
+                    }
+                    _ if !modular => {
+                        api_refusal(&reply, 400, "unsupported_profile");
+                        assert!(reply.contains("boubou serve kokoro:82m --local --require-key"));
+                    }
+                    "GET /v1/audio/voices" => assert!(reply.ends_with(VOICES)),
+                    _ => api_refusal(&reply, 409, "busy"),
+                }
+            }
+            assert!(door.asks.try_recv().is_err());
+        }
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn require_key_skips_the_robot_prompt_and_preserves_saved_approvals() {
+        let cache = cache();
+        let server = model_server();
+        for saved in [false, true] {
+            if saved {
+                Allowed::load(&cache).unwrap().add(ROBOT).unwrap();
+            }
+            for api in [None, offers(server)] {
+                let modular = api.is_some();
+                let (door, link) = lan(&cache, api, true);
+                assert_eq!(status(plain(&link, key(&link))), 404);
+                for credential in [None, Some("DUMMY"), Some("unused"), Some("wrong")] {
+                    assert_eq!(status(realtime(&link, "", credential, None)), 401);
+                }
+                let query = format!("?key={}", key(&link));
+                assert_eq!(status(realtime(&link, &query, Some(key(&link)), None)), 400);
+                let keyed = realtime(&link, &query, None, None);
+                if modular {
+                    assert_eq!(keyed.unwrap().read().unwrap().to_text().unwrap(), "created");
+                } else {
+                    assert_eq!(status(keyed), 400);
+                }
+                assert!(door.asks.try_recv().is_err());
+            }
+        }
+        let (door, link) = lan(&cache, offers(server), false);
+        let _robot = realtime(&link, "", Some("DUMMY"), None).unwrap();
+        assert!(door.asks.try_recv().is_err());
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
     fn only_a_direct_realtime_robot_can_use_device_approval() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
-        let (door, link) = lan(&cache, offers(server.local_addr().unwrap()));
+        let (door, link) = lan(&cache, offers(server.local_addr().unwrap()), false);
         for saved in [false, true] {
             if saved {
                 door.allowed.add(ROBOT).unwrap();
@@ -2320,7 +2527,7 @@ mod tests {
             );
             assert!(door.asks.try_recv().is_err());
         }
-        let (liquid, link) = lan(&cache, None);
+        let (liquid, link) = lan(&cache, None, false);
         assert_eq!(status(realtime(&link, "", None, None)), 404);
         assert_eq!(status(realtime(&link, "", Some("wrong"), None)), 401);
         assert!(liquid.asks.try_recv().is_err());
@@ -2332,7 +2539,7 @@ mod tests {
     #[test]
     fn robots_and_programs_are_carried_to_the_realtime_api() {
         let cache = cache();
-        let (door, links) = Door::bind(0, &cache, None, offers(model_server()), None).unwrap();
+        let (door, links) = loopback(&cache, offers(model_server()), false);
         fs::remove_dir_all(cache).unwrap();
         let guide = links.guide(&Ink::default(), 80, &[]).join("\n");
         assert!(links.bare.is_none());
@@ -2342,11 +2549,10 @@ mod tests {
         assert!(link.split("key=").nth(1) == Some(key));
         // Without a LAN address the web and native apps use the same URL.
         let here = format!("http://{}/v1", address(&link));
-        let app = links.app.unwrap();
-        assert_eq!(app.here, here);
-        assert_eq!(app.elsewhere, here);
-        assert!(app.key == key);
-        assert_eq!(app.voice, "default");
+        assert_eq!(links.api_here, here);
+        assert_eq!(links.api_elsewhere, here);
+        assert!(links.key == key);
+        assert_eq!(links.voice.as_deref(), Some("default"));
         for credential in [None, Some("wrong"), Some("unused"), Some("DUMMY")] {
             assert_eq!(status(realtime(&link, "", credential, SITE)), 401);
         }
@@ -2400,16 +2606,15 @@ mod tests {
     fn the_guide_sets_the_phone_apart_from_what_a_robot_types() {
         let links = Links {
             here: "http://127.0.0.1:2682/#key".into(),
+            key: "key".into(),
+            require_key: false,
             network: Some("https://name:2682/#key".into()),
             fallback: Some("https://192.168.1.20:2682/#key".into()),
             realtime: Some("wss://name:2682/v1/realtime?key=key".into()),
             bare: Some((Ipv4Addr::new(192, 168, 1, 20), 2682)),
-            app: Some(App {
-                here: "http://127.0.0.1:2682/v1".into(),
-                elsewhere: "https://name:2682/v1".into(),
-                key: "key".into(),
-                voice: "serena".into(),
-            }),
+            api_here: "http://127.0.0.1:2682/v1".into(),
+            api_elsewhere: "https://name:2682/v1".into(),
+            voice: Some("serena".into()),
         };
         // In a log: the same sections, without escape codes or a code to scan.
         let plain = links.guide(&Ink::default(), 80, &[]).join("\n");
@@ -2442,12 +2647,56 @@ mod tests {
         let page = Links {
             realtime: None,
             bare: None,
-            app: None,
+            voice: None,
             ..links
         };
         let offered = page.guide(&ink, 80, &[]).concat();
         assert!(!offered.contains("Realtime") && !offered.contains(APP_HERE));
         assert!(!offered.contains(APP_ELSEWHERE));
+    }
+
+    #[test]
+    fn require_key_guide_shows_the_key_without_offering_exceptions() {
+        let cache = cache();
+        let api = model_server();
+        for (network, api) in [
+            (None, None),
+            (None, offers(api)),
+            (Some(Ipv4Addr::LOCALHOST), None),
+            (Some(Ipv4Addr::LOCALHOST), offers(api)),
+        ] {
+            let modular = api.is_some();
+            let (_, links) = Door::bind(0, &cache, network, api, None, true).unwrap();
+            let guide = links.guide(&Ink::default(), 80, &[]).join("\n");
+            let key = key(&links.here);
+            assert!(guide.contains(&format!("API key   {key}")));
+            assert!(guide.contains("Bearer"));
+            for hint in ["leave blank", "unused", "DUMMY", "press y", GUIDE, APPS] {
+                assert!(!guide.contains(hint), "{hint}");
+            }
+            let host = address(&links.here);
+            assert!(guide.contains(&format!("API URL   http://{host}/v1")));
+            assert_eq!(
+                guide.contains(&format!("LAN URL   https://{host}/v1")),
+                network.is_some()
+            );
+            if modular {
+                let scheme = if network.is_some() { "wss" } else { "ws" };
+                assert!(guide.contains(&format!("{scheme}://{host}/v1/realtime?key={key}")));
+                assert_eq!(guide.contains("ws://"), network.is_none());
+                if let Some(address) = network {
+                    let cert = fs::read(cache.join("serve/127.0.0.1/certificate.der")).unwrap();
+                    let port = host.parse::<SocketAddr>().unwrap().port();
+                    let tls = client(&cert, IpAddr::from(address).into(), port);
+                    let mut socket = handshake(links.realtime.unwrap(), tls).unwrap();
+                    assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
+                }
+            } else {
+                assert!(guide.contains("GET /v1/models"));
+                assert!(!guide.contains("Realtime"));
+            }
+        }
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]
@@ -2467,7 +2716,7 @@ mod tests {
     fn a_robot_without_the_key_talks_once_the_person_lets_it_in() {
         let cache = cache();
         let api = model_server();
-        let (door, link) = lan(&cache, offers(api));
+        let (door, link) = lan(&cache, offers(api), false);
         let (refused, asked) = asking(
             &door,
             || Ok(Some(false)),
@@ -2481,7 +2730,7 @@ mod tests {
         });
         assert_eq!(status(refused), 404);
 
-        let (door, link) = lan(&cache, offers(api));
+        let (door, link) = lan(&cache, offers(api), false);
         // Settings that take only an address and a port, with an API key of the robot's own.
         let robot = || realtime(&link, "", Some("DUMMY"), None);
 
@@ -2520,7 +2769,7 @@ mod tests {
         );
 
         // A later start lets it in without asking. The page still needs the key.
-        let (door, later) = lan(&cache, offers(api));
+        let (door, later) = lan(&cache, offers(api), false);
         let mut socket = realtime(&later, "", Some("DUMMY"), None).unwrap();
         assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
         assert_eq!(status(realtime(&later, "", None, None)), 409);
@@ -2655,7 +2904,7 @@ mod tests {
             }
         });
         let cache = cache();
-        let (door, links) = Door::bind(0, &cache, None, offers(api), None).unwrap();
+        let (door, links) = loopback(&cache, offers(api), false);
         fs::remove_dir_all(cache).unwrap();
         let (link, key) = (links.here.as_str(), key(&links.here));
         // More text than the door reads before it decides.
@@ -2751,7 +3000,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let api = listener.local_addr().unwrap();
         let cache = cache();
-        let (_door, links) = Door::bind(0, &cache, None, offers(api), None).unwrap();
+        let (_door, links) = loopback(&cache, offers(api), false);
         fs::remove_dir_all(cache).unwrap();
         let link = &links.here;
         let body = r#"{"input":"Hello.","response_format":"pcm","stream":true}"#;
@@ -2824,7 +3073,8 @@ mod tests {
             }
         });
         let cache = cache();
-        let (door, links) = Door::bind(0, &cache, None, offers(api), None).unwrap();
+        let (door, links) = loopback(&cache, offers(api), false);
+        let (strict, keyed) = loopback(&cache, offers(api), true);
         fs::remove_dir_all(cache).unwrap();
         let (link, key) = (links.here.as_str(), key(&links.here));
         let site = "Origin: https://app.test\r\n";
@@ -2905,6 +3155,11 @@ mod tests {
         let sdk = |head: &str| request(link, &head.replace(site, &host).replace(key, "unused"));
         assert!(sdk(&post(site)).ends_with("RIFF"));
         assert!(sdk(&upload).ends_with(r#"{"text":"Hi."}"#));
+
+        // The printed key still admits both requests when the owner requires it.
+        assert!(request(&keyed.here, &post(site)).ends_with("RIFF"));
+        assert!(request(&keyed.here, &upload).ends_with(r#"{"text":"Hi."}"#));
+        assert!(strict.asks.try_recv().is_err());
 
         // A program is answered as before, and so is a page whose key is wrong, readably.
         let own = request(link, &post(""));

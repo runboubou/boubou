@@ -556,9 +556,10 @@ fn run() -> Result<()> {
             ensure!(io::stdin().is_terminal(), "boubou serve needs a terminal.");
             let door = if offline { door.offline() } else { door };
             let command = format!(
-                "{program} serve {}{}",
+                "{program} serve {}{}{}",
                 model.id(),
-                voice_options(&voice, &language)
+                voice_options(&voice, &language),
+                door.command_flags(offline)
             );
             let (model, voice) = model.voiced(voice.as_deref(), language.as_deref(), &cache)?;
             let _checklist = checklist(command, check.take(), model, voice.as_ref(), &cache, true);
