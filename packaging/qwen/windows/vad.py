@@ -1,8 +1,12 @@
 """Verified Silero and Smart Turn v3.2 CPU inputs for Windows T1."""
 
 import hashlib
+import io
 import stat
+from functools import wraps
+from inspect import signature, unwrap
 from pathlib import Path
+from types import FunctionType, SimpleNamespace
 
 from parakeet import is_reparse_point
 
@@ -35,3 +39,37 @@ def verify(directory):
     graph = directory / SMART_TURN
     _read(graph)
     return _read(directory / SILERO), graph
+
+
+def install(silero, graph):
+    """Bind only VADHandler.setup from speech-to-speech 1.1.0 to the verified inputs."""
+    import torch
+    from speech_to_speech.VAD.vad_handler import VADHandler
+
+    def load(repo, model, *, trust_repo, skip_validation):
+        if (repo, model, trust_repo, skip_validation) != ("snakers4/silero-vad:master", "silero_vad", True, True):
+            raise ValueError("Unexpected Silero model")
+        # Torch 2.11 on Windows cannot open all Unicode paths. Each iterator needs its own state.
+        return torch.jit.load(io.BytesIO(silero), map_location="cpu").eval(), None
+
+    # In 1.1.0 setup uses torch only for this Hub call. Give that method a private
+    # binding, leaving torch.hub and the handler's streaming methods untouched.
+    setup = unwrap(VADHandler.setup)
+    parameters = signature(setup)
+    local_torch = SimpleNamespace(hub=SimpleNamespace(load=load))
+    local = FunctionType(setup.__code__, {**setup.__globals__, "torch": local_torch})
+
+    @wraps(setup)
+    def local_setup(*args, **kwargs):
+        bound = parameters.bind(*args, **kwargs)
+        bound.apply_defaults()
+        options = bound.arguments
+        if options["vad"] != "silero" or not options["smart_turn"]:
+            raise ValueError("Windows T1 requires Silero and Smart Turn")
+        path = options["smart_turn_model_path"]
+        if path is not None and Path(path).absolute() != graph:
+            raise ValueError("Expected the bundled Smart Turn CPU graph")
+        options["smart_turn_model_path"] = str(graph)
+        local(**options)
+
+    VADHandler.setup = local_setup

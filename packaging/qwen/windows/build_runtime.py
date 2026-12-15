@@ -105,7 +105,7 @@ def build(output, test_model=None):
         stage_crt(root)
         # Ignore PYTHONPATH, the registry, user packages and executable .pth files.
         (root / "python311._pth").write_bytes(b"Lib\nDLLs\nLib\\site-packages\n")
-        for script in ("boubou_speech.py", "parakeet.py", "pocket.py"):
+        for script in ("boubou_speech.py", "parakeet.py", "pocket.py", "vad.py"):
             shutil.copyfile(HERE / script, site / script)
         data = root / "nltk_data"
         for name, digest in ARCHIVES.items():
