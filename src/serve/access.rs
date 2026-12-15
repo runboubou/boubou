@@ -1,13 +1,13 @@
 //! Decide who may use a validated API route before looking at the model or any saved approval.
 
-use super::{KEY_PROTOCOL, Refusal, Route, Transport, protocols, same};
+use super::{KEY_PROTOCOL, Refusal, Robot, Route, Transport, protocols, same};
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Access {
     Granted,
-    DeviceApproval,
+    DeviceApproval(Robot),
 }
 
 impl Route {
@@ -44,14 +44,17 @@ impl Route {
             && !ambiguous
             && key_value.is_none()
             && !headers.iter().any(|h| requires_key(h.name));
-        let private = |ip| matches!(ip, IpAddr::V4(ip) if ip.is_private());
         if direct
             && matches!(self, Self::Realtime)
             && matches!(authorization, None | Some(b"Bearer DUMMY"))
-            && private(transport.peer)
-            && private(transport.local.ip())
+            && let IpAddr::V4(peer) = transport.peer
+            && peer.is_private()
+            && matches!(transport.local.ip(), IpAddr::V4(ip) if ip.is_private())
         {
-            return Ok(Access::DeviceApproval);
+            return Ok(Access::DeviceApproval(Robot::realtime(
+                peer,
+                transport.encrypted,
+            )));
         }
         let loopback = transport.peer.is_loopback() && transport.local.ip().is_loopback();
         if !loopback && !transport.encrypted {
@@ -170,7 +173,10 @@ mod tests {
         }
         assert_eq!(
             check(lan.ip(), lan, "device:2682"),
-            Ok(Access::DeviceApproval)
+            Ok(Access::DeviceApproval(Robot::realtime(
+                [192, 168, 1, 20].into(),
+                false
+            )))
         );
         for outside in ["192.0.2.1:2682", "[2001:db8::1]:2682"] {
             let other: SocketAddr = outside.parse().unwrap();
