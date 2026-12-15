@@ -212,11 +212,14 @@ pub struct Api {
 }
 
 impl Api {
-    // A gateway worker may outlive the runner. Never send its key to a reused port.
-    fn hold_port(&self) -> Result<Arc<socket2::Socket>> {
-        self.reservation
+    // Hold the port through connect so a late worker cannot send the key to a new
+    // listener. Holding it longer would keep unaccepted connections alive on exit.
+    fn connect(&self) -> io::Result<TcpStream> {
+        let _port = self
+            .reservation
             .upgrade()
-            .context("The voice runner stopped")
+            .ok_or_else(|| io::Error::other("The voice runner stopped"))?;
+        TcpStream::connect_timeout(&self.address, Duration::from_secs(2))
     }
 
     fn authorize(&self, request: &mut Vec<u8>) {
@@ -1542,7 +1545,6 @@ fn answer(
                     let Some(_seat) = desk.seat() else {
                         return Refusal::Busy.send(&mut stream, cors, head_only);
                     };
-                    let _port = api.hold_port()?;
                     post.relay(&mut stream, socket, &request[head..], cors)?
                 } else {
                     upload::End::BadFraming
@@ -1571,8 +1573,7 @@ fn answer(
         };
         let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), Some(realtime));
         let robot = approval.as_deref().map(|a| (a, desk.approvals.as_ref()));
-        let _port = api.hold_port()?;
-        return relay(visitor, socket, api.address, request, robot).map(|()| None);
+        return relay(visitor, socket, api.connect()?, request, robot).map(|()| None);
     }
 
     let text = |name| header(name).and_then(|h| std::str::from_utf8(h.value).ok());
@@ -1688,11 +1689,10 @@ fn append_header(output: &mut Vec<u8>, h: &httparse::Header<'_>) {
 fn relay(
     visitor: impl Stream,
     socket: &TcpStream,
-    api: SocketAddr,
+    server: TcpStream,
     request: Vec<u8>,
     robot: Option<(&Approval, &Approvals)>,
 ) -> Result<()> {
-    let server = TcpStream::connect_timeout(&api, Duration::from_secs(2))?;
     let run = || {
         let _session = robot.map(|(a, _)| a.attach(socket, &server)).transpose()?;
         forward(visitor, socket, server, &request)

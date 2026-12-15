@@ -7,6 +7,29 @@ fn expect(stream: &mut impl Read, bytes: &[u8]) {
 }
 
 #[test]
+fn a_runner_that_stops_before_accepting_an_upload_releases_the_connection() {
+    let cache = cache();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut api = offers(listener.local_addr().unwrap()).unwrap();
+    let reservation = Arc::new(listener.into());
+    api.reservation = Arc::downgrade(&reservation);
+    let (_door, links) = loopback(&cache, Some(api), true);
+    fs::remove_dir_all(&cache).unwrap();
+    let mut client = robot_stream(&cache, &links.here, false);
+    write!(
+        client,
+        "POST /v1/audio/speech HTTP/1.1\r\nAuthorization: Bearer {}\r\n\
+         Expect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+        key(&links.here)
+    )
+    .unwrap();
+    // The gateway connected, but the runner never accepted the queued socket.
+    expect(&mut client, b"HTTP/1.1 100 Continue\r\n\r\n");
+    drop(reservation);
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
 fn an_informational_reply_keeps_the_upload_open_until_the_final_response() {
     let cache = cache();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

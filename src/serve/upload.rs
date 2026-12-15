@@ -3,12 +3,11 @@
 use super::{Api, MAX_HTTP_HEAD, Stamped, Stream, receive, relay_timeouts};
 use std::{
     io::{self, Write},
-    net::{Shutdown, SocketAddr, TcpStream},
-    time::Duration,
+    net::{Shutdown, TcpStream},
 };
 
-pub(super) struct Post {
-    address: SocketAddr,
+pub(super) struct Post<'a> {
+    api: &'a Api,
     expect_continue: bool,
     output: Vec<u8>,
     remaining: u64,
@@ -30,8 +29,12 @@ enum Next {
     Trailers,
 }
 
-impl Post {
-    pub(super) fn new(api: &Api, path: &str, request: &httparse::Request<'_, '_>) -> Option<Self> {
+impl<'a> Post<'a> {
+    pub(super) fn new(
+        api: &'a Api,
+        path: &str,
+        request: &httparse::Request<'_, '_>,
+    ) -> Option<Self> {
         let field = |name: &str| {
             let mut values = request
                 .headers
@@ -77,7 +80,7 @@ impl Post {
             _ => return None,
         };
         Some(Self {
-            address,
+            api,
             expect_continue,
             output,
             remaining,
@@ -101,7 +104,7 @@ impl Post {
         if self.append(early).is_none() {
             return Ok(End::BadFraming);
         }
-        let mut runner = TcpStream::connect_timeout(&self.address, Duration::from_secs(2))?;
+        let mut runner = self.api.connect()?;
         relay_timeouts(socket, &runner)?;
         if self.expect_continue && !self.complete() {
             stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
@@ -218,22 +221,18 @@ impl Post {
 mod tests {
     use super::*;
 
-    fn body(fields: &str) -> Post {
+    fn body(fields: &str) -> Post<'static> {
+        static API: std::sync::LazyLock<Api> = std::sync::LazyLock::new(|| Api {
+            address: "127.0.0.1:0".parse().unwrap(),
+            reservation: std::sync::Weak::new(),
+            runner_key: "test".into(),
+            voices: String::new(),
+        });
         let head = format!("POST /v1/audio/speech HTTP/1.1\r\n{fields}\r\n");
         let mut headers = [httparse::EMPTY_HEADER; 2];
         let mut request = httparse::Request::new(&mut headers);
         request.parse(head.as_bytes()).unwrap().unwrap();
-        let mut post = Post::new(
-            &Api {
-                address: "127.0.0.1:0".parse().unwrap(),
-                reservation: std::sync::Weak::new(),
-                runner_key: "test".into(),
-                voices: String::new(),
-            },
-            request.path.unwrap(),
-            &request,
-        )
-        .unwrap();
+        let mut post = Post::new(&API, request.path.unwrap(), &request).unwrap();
         post.output.clear();
         post
     }

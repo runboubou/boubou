@@ -89,7 +89,7 @@ fn a_queued_answer_cannot_attach_after_local_or_shared_withdrawal() {
             relay(
                 socket.try_clone().unwrap(),
                 &socket,
-                address,
+                TcpStream::connect(address).unwrap(),
                 UPGRADE.as_bytes().to_vec(),
                 Some((&old, &door.approvals))
             )
@@ -195,7 +195,7 @@ fn shared_cache_revocation_interrupts_a_blocked_relay() {
             let _ = relay(
                 visitor,
                 &socket,
-                address,
+                TcpStream::connect(address).unwrap(),
                 vec![1],
                 Some((&grant, &approvals)),
             );
