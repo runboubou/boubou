@@ -3349,6 +3349,15 @@ mod tests {
         fs::remove_dir_all(cache).unwrap();
     }
 
+    // A local shutdown can return before the gateway sees the FIN. Wait for the
+    // gateway to close its end while the owner is still deciding.
+    fn leave_robot(stream: &mut TcpStream) -> io::Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.shutdown(Shutdown::Write)?;
+        assert_eq!(stream.read(&mut [0])?, 0);
+        Ok(())
+    }
+
     #[test]
     fn a_late_answer_cannot_authorize_or_refuse_a_new_robot_upgrade() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3364,12 +3373,18 @@ mod tests {
                     Box::new(move || {
                         // Only the TLS session closes. The TCP connection stays open.
                         tls.conn.send_close_notify();
-                        tls.flush()
+                        tls.flush()?;
+                        // The gateway may close without a reciprocal close_notify.
+                        match tls.read(&mut [0]) {
+                            Ok(0) => Ok(()),
+                            Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
+                            other => panic!("Expected the gateway to close, got {other:?}"),
+                        }
                     })
                 } else {
                     let mut plain = TcpStream::connect(address(&link)).unwrap();
                     plain.write_all(head.as_bytes()).unwrap();
-                    Box::new(move || plain.shutdown(Shutdown::Write))
+                    Box::new(move || leave_robot(&mut plain))
                 };
                 let old = question(&door);
                 let mut back = retry.then(|| TcpStream::connect(address(&link)).unwrap());
@@ -3422,7 +3437,7 @@ mod tests {
                     thread::sleep(Duration::from_millis(2));
                 }
                 assert_eq!(question(&door), initial);
-                drop(original);
+                leave_robot(&mut original)?;
                 Ok(Some(true))
             },
             || realtime(&link, "", Some("DUMMY"), None),
