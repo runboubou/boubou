@@ -14,7 +14,7 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 from http.client import HTTPResponse
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 HERE = Path(__file__).resolve().parent
 # The macOS entry owns process setup, the chosen voices and the SDK fixes. Only engines and weights differ.
@@ -92,9 +92,29 @@ def ready_socket(server, address):
     raise ModelError("Could not start the packaged language model.")
 
 
-def bind_model(model, ready, stack):
+@contextmanager
+def socket_directory():
     # Keep --host short and free of commas regardless of TMPDIR.
-    with TemporaryDirectory(dir="/tmp", prefix="boubou-") as directory:
+    directory = Path(mkdtemp(dir="/tmp", prefix="boubou-"))
+    original = directory.lstat()
+    try:
+        with ExitStack() as cleanup:
+            fd = os.open(directory, os.O_DIRECTORY | os.O_PATH | os.O_NOFOLLOW)
+            cleanup.callback(os.close, fd)
+            if not os.path.samestat(original, os.fstat(fd)):
+                raise ModelError("Could not start the packaged language model.")
+            pinned = Path(f"/proc/self/fd/{fd}")
+            cleanup.callback((pinned / "model.sock").unlink, missing_ok=True)
+            yield pinned
+    finally:
+        # A failed bind can outlive the original name. Remove only our empty
+        # directory, including when opening it failed.
+        if os.path.samestat(original, directory.lstat()):
+            directory.rmdir()
+
+
+def bind_model(model, ready, stack):
+    with socket_directory() as directory:
         env = {k: os.environ[k] for k in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER") if k in os.environ}
         env["LD_LIBRARY_PATH"] = str(Path(sysconfig.get_paths()["purelib"], "nvidia/cu13/lib"))
         server = subprocess.Popen(
@@ -120,7 +140,7 @@ def bind_model(model, ready, stack):
         # even if the runner will be killed while the model is still loading.
         while server.poll() is None:
             try:
-                fd = os.open(Path(directory, "model.sock"), os.O_PATH | os.O_NOFOLLOW)
+                fd = os.open(directory / "model.sock", os.O_PATH | os.O_NOFOLLOW)
             except FileNotFoundError:
                 time.sleep(0.1)
                 continue

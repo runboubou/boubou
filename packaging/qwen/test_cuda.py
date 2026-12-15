@@ -32,6 +32,11 @@ work = Path.cwd()
 assert work.stat().st_mode & 0o777 == 0o700
 record.write_text(json.dumps([os.getpid(), str(work), host]) + "\n")
 print("PRIVATE " + str(record), file=sys.stderr, flush=True)
+if record.name == "moved":
+    work.rename(record.parent / "original")
+    work.mkdir(mode=0o700)
+    (work / "keep").touch()
+    sys.exit(7)
 if record.name == "exit":
     sys.exit(7)
 
@@ -126,6 +131,24 @@ class Fixture(unittest.TestCase):
 
 
 class Launch(Fixture):
+    def test_failed_directory_open_leaves_no_directory(self):
+        work = self.dir / "empty"
+        work.mkdir()
+        with (patch.object(cuda, "mkdtemp", return_value=str(work)),
+              patch.object(os, "open", side_effect=OSError("PRIVATE")),
+              self.assertRaises(cuda.ModelError), cuda.model_socket(self.dir / "unused")):
+            self.fail("Model accepted without a private directory")
+        self.assertFalse(work.exists())
+
+    def test_failed_bind_leaves_a_replacement_directory_alone(self):
+        with self.assertRaises(cuda.ModelError), cuda.model_socket(self.dir / "moved"):
+            self.fail("Model accepted before binding")
+        _, node = self.child("moved")
+        marker = node.parent / "keep"
+        self.assertTrue(marker.is_file())
+        marker.unlink()
+        node.parent.rmdir()
+
     def test_independent_launches_and_replaced_socket(self):
         with cuda.model_socket(self.dir / "old") as (old, _), cuda.model_socket(self.dir / "new") as (new, _):
             pid, node = self.child("old")
