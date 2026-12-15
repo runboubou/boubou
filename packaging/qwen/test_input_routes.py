@@ -174,7 +174,9 @@ async def check_prompts(voice):
             pass
 
         def _generate(self, chat, *args):
-            self.prompt = chat.to_transformers_chat()[0]["content"]
+            messages = chat.to_transformers_chat()
+            self.prompt = messages[0]["content"]
+            self.inputs = [item["content"] for item in messages if item["role"] == "user"]
             return iter(())
 
     runner = Runner()
@@ -216,10 +218,14 @@ async def check_prompts(voice):
         await check_reply(instructions)
         await check_reply(instructions, output_modalities=["text"])
     await check_reply("Welcome them.", instructions="Welcome them.", tools=[])
+    await runner.dispatch({"type": "conversation.item.create", "item": {
+        "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Still here."}]}})
     await check_reply("Return JSON only.", instructions="Return JSON only.", output_modalities=["text"],
                       conversation="none", input=[{"type": "message", "role": "user", "content": [
                           {"type": "input_text", "text": "Summarize this turn."}]}], tools=[])
+    assert model.inputs == ["Summarize this turn."], model.inputs
     await check_reply("You are Mara.")
+    assert model.inputs == ["Still here."], model.inputs
 
 
 async def check_tool_followups(results, order, *, followup=None):
@@ -231,9 +237,11 @@ async def check_tool_followups(results, order, *, followup=None):
     runner.transport.send_events.side_effect = wire.extend
 
     async def user(text):
+        item_id = f"user_{len(wire)}"
         await runner.dispatch({"type": "conversation.item.create", "item": {
-            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
+            "id": item_id, "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
         assert wire[-1].type == "conversation.item.created", wire[-1]
+        assert wire[-1].item.id == item_id
 
     async def create(**options):
         assert requests.empty()
@@ -246,7 +254,7 @@ async def check_tool_followups(results, order, *, followup=None):
     async def submit():
         for call_id, output in results.items():
             await runner.dispatch({"type": "conversation.item.create", "item": {
-                "type": "function_call_output", "call_id": call_id, "output": output}})
+                "id": f"result_{call_id}", "type": "function_call_output", "call_id": call_id, "output": output}})
             assert requests.empty(), (call_id, output)
 
     tool = {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
@@ -275,6 +283,7 @@ async def check_tool_followups(results, order, *, followup=None):
     receipts = [event.item for event in wire if event.type == "conversation.item.created"
                 and event.item.type == "function_call_output"]
     assert [(item.call_id, item.output) for item in receipts] == list(results.items())
+    assert all(item.id == f"result_{item.call_id}" for item in receipts)
 
     # A session update would otherwise restart prefetch with the new settings.
     await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "instructions": "Be brief."}})
@@ -573,8 +582,11 @@ async def check_interruptions(outcome):
         return events
 
     async def create(name, **fields):
-        await send("response.create", response=dict(instructions=name, **fields))
+        # The link needs to identify a late response.created even after a cancellation.
+        metadata = {"boubou_request": name}
+        await send("response.create", event_id=name, response=dict(instructions=name, metadata=metadata, **fields))
         event, = await until("response.created")
+        assert event["response"]["metadata"] == metadata
         return event["response"]["id"]
 
     async def done(response_id, status):
@@ -639,8 +651,13 @@ async def check_interruptions(outcome):
             assert log[-2:] == ["summary returned", "model after summary"], log
             return
 
+        history = service._state(session).runtime_config.chat.to_responses_api_chat()
         request = await create("remember", **memory)
         assert await asyncio.to_thread(dequeued.get, timeout=3) == "remember"
+        # A rejected create carries its event ID instead of a response ID.
+        await send("response.create", event_id="overlap", response=memory)
+        error, = await until("error")
+        assert error["error"]["event_id"] == "overlap"
         # Cancelling waiters must not restart the original cleanup deadline.
         timer.assert_called_once()
         delay, expire, args = timer.call_args.args
@@ -672,7 +689,10 @@ async def check_interruptions(outcome):
         assert "model remember" not in log and pocket.producer.is_alive(), log
         release_producer.set()
         events = await done(request, "completed")
-        assert [event["delta"] for event in events if event["type"].endswith(".delta")] == ["remember"]
+        assert [event["delta"] for event in events if event["type"] == "response.output_text.delta"] == ["remember"]
+        assert any(event["type"] == "response.output_text.done" for event in events)
+        assert not any(event["type"].startswith("response.output_audio") for event in events)
+        assert service._state(session).runtime_config.chat.to_responses_api_chat() == history
         assert log[-3:] == ["decoder returned", "producer returned", "model remember"], log
         assert not pocket.decoder.is_alive() and not pocket.producer.is_alive()
         timer.return_value.cancel.assert_called_once()
