@@ -14,9 +14,14 @@ SHA256 = {
 }
 
 
+def is_reparse_point(info):
+    # Windows junctions have directory mode even when inspected with lstat.
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def regular_file(path):
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode):
+    if not stat.S_ISREG(info.st_mode) or is_reparse_point(info):
         raise ValueError(f"Expected a regular Parakeet file: {path.name}")
     return info
 
@@ -55,7 +60,8 @@ def bind_weights(state):
 def load_model(directory):
     """Load one CPU recognizer directly from the installed, relocatable files."""
     directory = Path(directory)
-    if not stat.S_ISDIR(directory.lstat().st_mode):
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or is_reparse_point(info):
         raise ValueError("Expected a Parakeet model directory")
     index = directory / "manifest.json"
     regular_file(index)

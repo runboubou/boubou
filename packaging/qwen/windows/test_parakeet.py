@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import tarfile
 import unittest
 from pathlib import Path
@@ -157,9 +158,24 @@ class ParakeetTest(unittest.TestCase):
         try:
             path.symlink_to(real)
         except OSError:
-            self.skipTest("Symlinks are unavailable on this account")
+            self.skipTest("Could not create the symlink fixture")
+        try:
+            path.lstat()  # Wine can report success without creating the link.
+        except FileNotFoundError:
+            self.skipTest("The filesystem did not create the symlink")
         with self.assertRaisesRegex(ValueError, "regular"):
             parakeet.load_model(self.output)
+
+    def test_rejects_windows_reparse_points(self):
+        with patch.object(Path, "lstat") as lstat:
+            lstat.return_value.st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_DIRECTORY
+            lstat.return_value.st_mode = stat.S_IFDIR
+            with self.assertRaisesRegex(ValueError, "directory"):
+                parakeet.load_model(self.output)
+            lstat.return_value.st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
+            lstat.return_value.st_mode = stat.S_IFREG
+            with self.assertRaisesRegex(ValueError, "regular"):
+                parakeet.regular_file(self.output / "model.safetensors")
 
     def test_weight_layout_and_storage(self):
         name = "decoder.embed.weight"
