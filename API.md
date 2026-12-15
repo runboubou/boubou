@@ -44,7 +44,23 @@ Each decision covers only Realtime. WS and WSS need separate approval. Overlappi
 
 Boubou ignores old `serve/allowed` entries because they recorded only an address. Approve the robot again. At startup Boubou shows remembered approvals and marks them inactive when they cannot be used, including with `--require-key`.
 
-Only R writes to the versioned, owner-only `serve/grants.json` in Boubou's cache. Boubou ignores an invalid, unsupported or exposed file and leaves it untouched. If saving fails, the request is denied. To clear all saved approvals, stop all instances of `serve`, move that file out of the cache and restart.
+Only R saves an approval to the versioned, owner-only `serve/grants.json` in Boubou's cache. Boubou ignores an invalid, unsupported or exposed file and leaves it untouched. If saving fails, the request is denied.
+
+### Listing and revoking robot approvals
+
+Press **L** in the terminal running `serve`, even during a conversation or an approval question. Check the IPv4 address, WS or WSS, Realtime scope and lifetime. Type the number beside one approval and press **Enter** to revoke it. Press **Enter** alone to cancel. A waiting robot keeps its original 60-second deadline. Answer when the question appears again.
+
+Revoking an approval ends the conversation using it, even when idle. A new keyless connection needs fresh consent. Other addresses, the other transport, phone calls and clients using the key keep their access.
+
+Temporary approvals apply to this process only. Revoking a remembered approval also removes its entry from `serve/grants.json`. Other running servers sharing this cache check for removals on admission and periodically during remembered sessions. Approvals added elsewhere appear as inactive here until restart or fresh local approval. If both lifetimes appear for the same address and transport, revoke each one you want to withdraw.
+
+If removal fails, the remembered approval is inactive here but may still work in another process or after restart. If the cache is busy, press **L** and retry. For a file error, check the file and its owner-only permissions first. To clear all saved approvals, stop all instances of `serve`, move the file out of the cache and restart.
+
+### Rotating the shared key
+
+Stop every `serve` process sharing the cache, remove only `serve/key` from that cache and restart. Give the new key and updated links to trusted clients. Saved robot approvals remain in place.
+
+Use the cache selected by `--cache-dir` or `BOUBOU_HOME`. The usual location is `~/Library/Caches/boubou` on macOS or `~/.cache/boubou` on Linux (`$XDG_CACHE_HOME/boubou` if set).
 
 ## Browser Realtime
 
