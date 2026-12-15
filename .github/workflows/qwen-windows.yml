@@ -1,0 +1,39 @@
+name: Qwen Windows CPU speech
+
+on:
+  pull_request:
+    paths:
+      - 'packaging/qwen/windows/**'
+      - '!packaging/qwen/windows/**/*.md'
+      - '.github/workflows/qwen-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qwen-windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  runtime:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Stage the private Python
+        run: python -B packaging/qwen/windows/build_runtime.py "$env:RUNNER_TEMP\stage"
+      - name: Move the runtime and check offline imports
+        run: |
+          $runtime = "$env:RUNNER_TEMP\Moved 语音"
+          Move-Item -LiteralPath "$env:RUNNER_TEMP\stage" -Destination $runtime
+          $env:PYTHONPATH = "$env:GITHUB_WORKSPACE\packaging\qwen\windows"
+          & "$runtime\python.exe" -I -B packaging/qwen/windows/check_runtime.py
+      - name: Test staging and recognition without model weights
+        run: |
+          & "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B -m unittest discover -s packaging/qwen/windows -v
