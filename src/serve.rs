@@ -4,9 +4,10 @@
 //! [`names`], or by address with a certificate Boubou issues to itself. Robots and programs
 //! that speak the OpenAI Realtime API, or send text to read aloud as they would to OpenAI,
 //! connect to the same door and are carried to the model server's own implementation. One
-//! visitor at a time has the model: one that holds the key from a printed link, or a robot or
-//! program that cannot send the key and that the person let in from the terminal.
+//! visitor at a time has the model. The API accepts a key, a local app or a Realtime robot
+//! the person let in from the terminal.
 
+use self::access::Access;
 use crate::{
     audio::{CaptureFrame, Remote},
     progress, tui,
@@ -42,6 +43,7 @@ use tungstenite::{
     protocol::{Role, WebSocketConfig},
 };
 
+mod access;
 mod names;
 
 const PAGE: &str = include_str!("serve.html");
@@ -62,10 +64,10 @@ const APP_ELSEWHERE: &str = "Web app or another device";
 /// The one model `GET /v1/models` lists. The model server reads with the model it started with,
 /// whatever a text names.
 const MODEL: &str = "boubou";
-/// Lets a web page from any site read an answer. The key, or the person, decides who is answered.
+/// Lets a web page from any site read an answer.
 const ANY_SITE: &str = "Access-Control-Allow-Origin: *\r\n";
 const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
-                        Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Voice\r\n";
+                        Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Voice, WWW-Authenticate\r\n";
 /// Far above a 20 ms frame or a playback report.
 const MAX_MESSAGE: usize = 1 << 16;
 /// Requests answered at once; a flood beyond this is turned away.
@@ -255,7 +257,6 @@ struct Links {
 }
 
 /// What an app with an OpenAI-compatible voice setting types.
-#[derive(Debug, PartialEq)]
 struct App {
     /// The API's address for a program on this computer, which needs no key.
     here: String,
@@ -537,6 +538,18 @@ impl Door {
                 }
             }),
         };
+        let door = Self::listen(listener, cache, key, identity, api, accept)?;
+        Ok((door, links))
+    }
+
+    fn listen(
+        listener: TcpListener,
+        cache: &Path,
+        key: String,
+        identity: Option<Arc<ServerConfig>>,
+        api: Option<Api>,
+        accept: fn(TcpStream, &Arc<Desk>) -> Result<Option<Guest>>,
+    ) -> Result<Self> {
         let allowed = Arc::new(Allowed::load(cache)?);
         let (asks, asked) = mpsc::channel();
         let desk = Arc::new(Desk {
@@ -567,15 +580,14 @@ impl Door {
                     });
                 }
             })?;
-        let door = Self {
+        Ok(Self {
             arrivals,
             returning: Cell::new(false),
             asks: asked,
             allowed,
             refused: RefCell::default(),
             later: RefCell::default(),
-        };
-        Ok((door, links))
+        })
     }
 
     /// Waits for the next browser, calling `idle` meanwhile so the model's session stays alive.
@@ -881,6 +893,7 @@ fn accept(stream: TcpStream, desk: &Arc<Desk>) -> Result<Option<Guest>> {
     // A TLS connection opens with a handshake record, type 22.
     let identity = desk.identity.clone().filter(|_| first[0] == 22);
     let peer = stream.peer_addr()?.ip();
+    let local = stream.local_addr()?;
     let trusted = trusted(peer, identity.is_some()).context("Not from here")?;
     let socket = stream.try_clone()?;
     match identity {
@@ -891,10 +904,11 @@ fn accept(stream: TcpStream, desk: &Arc<Desk>) -> Result<Option<Guest>> {
                 &socket,
                 trusted,
                 peer,
+                local,
                 desk,
             )
         }
-        None => answer(stream, &socket, trusted, peer, desk),
+        None => answer(stream, &socket, trusted, peer, local, desk),
     }
 }
 
@@ -1032,10 +1046,13 @@ fn preflight(stream: &mut impl Write, method: &str) -> Result<Option<Guest>> {
     Ok(None)
 }
 
+#[derive(Debug, PartialEq)]
 enum Refusal {
     NotFound,
     Method(&'static str),
     Upgrade,
+    InvalidKey,
+    AmbiguousCredentials,
     UnsupportedProfile,
     Busy,
 }
@@ -1058,6 +1075,16 @@ impl Refusal {
                 "invalid_request",
                 "Use a WebSocket client for /v1/realtime and HTTP for other routes.",
             ),
+            Self::InvalidKey => (
+                "401 Unauthorized",
+                "invalid_api_key",
+                "Use the API key printed by boubou serve.",
+            ),
+            Self::AmbiguousCredentials => (
+                "400 Bad Request",
+                "ambiguous_credentials",
+                "Send one API key in the Authorization header or the URL.",
+            ),
             Self::UnsupportedProfile => (
                 "400 Bad Request",
                 "unsupported_profile",
@@ -1069,13 +1096,14 @@ impl Refusal {
                 "Wait for the current request or conversation to finish.",
             ),
         };
-        let kind = if matches!(self, Self::Busy) {
-            "conflict_error"
-        } else {
-            "invalid_request_error"
+        let kind = match self {
+            Self::InvalidKey => "authentication_error",
+            Self::Busy => "conflict_error",
+            _ => "invalid_request_error",
         };
         let headers = match self {
             Self::Method(method) => format!("{cors}Allow: {method}\r\n"),
+            Self::InvalidKey => format!("{cors}WWW-Authenticate: Bearer\r\n"),
             _ => cors.into(),
         };
         let body = (!head_only).then(|| {
@@ -1114,14 +1142,14 @@ fn respond(
     Ok(None)
 }
 
-/// Serves the page, gives the seat to a browser that holds the key, or carries a robot or
-/// program that holds it, or that the person let in, to the model server's API. `socket` is
-/// the connection underneath `stream`, from `peer`.
+/// Serves the page and phone connection or handles an API request. `socket` is the
+/// connection underneath `stream`, from `peer` to `local`.
 fn answer(
     mut stream: impl Stream + 'static,
     socket: &TcpStream,
     trusted: bool,
     peer: IpAddr,
+    local: SocketAddr,
     desk: &Arc<Desk>,
 ) -> Result<Option<Guest>> {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1150,16 +1178,7 @@ fn answer(
             .iter()
             .find(|h| h.name.eq_ignore_ascii_case(name))
     };
-    let text = |name| header(name).and_then(|h| std::str::from_utf8(h.value).ok());
     let page = header("Origin").is_some();
-    let keyed = || {
-        let bearer = text("Authorization").and_then(|value| value.strip_prefix("Bearer "));
-        query
-            .split('&')
-            .filter_map(|pair| pair.strip_prefix("key="))
-            .chain(bearer)
-            .any(|given| same(given, &desk.key))
-    };
 
     if path == "/v1" || path.starts_with("/v1/") {
         let cors = if page { API_CORS } else { "" };
@@ -1177,14 +1196,18 @@ fn answer(
             return Refusal::Upgrade.send(&mut stream, cors, head_only);
         }
 
-        // Never prompt for a model without an API. Only a key holder can discover that.
-        let own = peer.is_loopback() && !page;
-        let api = desk.api.as_ref();
-        if !keyed() && (api.is_none() || !(own || desk.lets_in(peer)) || closed(socket)) {
-            return Refusal::NotFound.send(&mut stream, cors, head_only);
+        match route.access(parsed.headers, query, peer, local, &desk.key) {
+            Err(reason) => return reason.send(&mut stream, cors, head_only),
+            Ok(Access::Granted) => {}
+            Ok(Access::DeviceApproval) => {
+                // Never ask about a device when this model has no Realtime API.
+                if desk.api.is_none() || !desk.lets_in(peer) || closed(socket) {
+                    return Refusal::NotFound.send(&mut stream, cors, head_only);
+                }
+            }
         }
         // Lists need no seat. A text waits for the texts before it. A visitor never waits.
-        let (api, once) = match (route, api) {
+        let (api, once) = match (route, desk.api.as_ref()) {
             (Route::Models, api) => {
                 let data = api.map(|_| {
                     serde_json::json!({"id": MODEL, "object": "model", "created": 0, "owned_by": "boubou"})
@@ -1224,8 +1247,17 @@ fn answer(
         return relay(visitor, socket, api.address, request, once).map(|()| None);
     }
 
+    let text = |name| header(name).and_then(|h| std::str::from_utf8(h.value).ok());
+    let keyed = || {
+        let bearer = text("Authorization").and_then(|value| value.strip_prefix("Bearer "));
+        query
+            .split('&')
+            .filter_map(|pair| pair.strip_prefix("key="))
+            .chain(bearer)
+            .any(|given| same(given, &desk.key))
+    };
     let cors = if page { ANY_SITE } else { "" };
-    let home = own_page(text("Origin"), text("Host"), socket.local_addr()?.port());
+    let home = own_page(text("Origin"), text("Host"), local.port());
     let accept = header("Sec-WebSocket-Key").map(|key| derive_accept_key(key.value));
     let accept = match (method, path, accept) {
         ("GET", "/", None) if trusted => {
@@ -1455,9 +1487,23 @@ mod tests {
         address
     }
 
-    /// Tests connect from this computer, where only a web page is asked before it is let in:
-    /// one stands in for a robot on another device.
     const SITE: Option<&str> = Some("https://page.test");
+    const ROBOT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7));
+
+    /// Exercise the real prompt, saved addresses and relay over loopback sockets. Only the
+    /// two addresses normally reported by the accepted socket stand in for a private LAN.
+    fn lan(cache: &Path, api: Option<Api>) -> (Door, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let key = super::key(cache).unwrap();
+        let link = format!("http://{}/#{key}", listener.local_addr().unwrap());
+        let door = Door::listen(listener, cache, key, None, api, |stream, desk| {
+            let socket = stream.try_clone()?;
+            let local = SocketAddr::from(([192, 168, 1, 20], socket.local_addr()?.port()));
+            answer(stream, &socket, false, ROBOT, local, desk)
+        })
+        .unwrap();
+        (door, link)
+    }
 
     /// Connects as a robot or program would, with the key in the address or as an API key, or
     /// as a web page from `site`.
@@ -1916,6 +1962,15 @@ mod tests {
     }
 
     fn api_error(response: &str, status: u16, code: &str) {
+        let (head, _) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("Access-Control-Allow-Origin: *"));
+        assert!(head.contains(
+            "Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+        ));
+        api_refusal(response, status, code);
+    }
+
+    fn api_refusal(response: &str, status: u16, code: &str) {
         assert!(
             response.starts_with(&format!("HTTP/1.1 {status} ")),
             "{response}"
@@ -1923,17 +1978,19 @@ mod tests {
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
         assert!(head.contains("Content-Type: application/json"));
         assert!(head.contains("Cache-Control: no-store"));
-        assert!(head.contains("Access-Control-Allow-Origin: *"));
-        assert!(head.contains("Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Voice"));
+        assert_eq!(
+            head.contains("\r\nWWW-Authenticate: Bearer\r\n"),
+            status == 401
+        );
         let body: serde_json::Value = serde_json::from_str(body).unwrap();
         let error = &body["error"];
         assert_eq!(error["code"], code);
         assert_eq!(
             error["type"],
-            if status == 409 {
-                "conflict_error"
-            } else {
-                "invalid_request_error"
+            match status {
+                401 => "authentication_error",
+                409 => "conflict_error",
+                _ => "invalid_request_error",
             }
         );
         assert!(error["message"].as_str().is_some_and(|s| !s.is_empty()));
@@ -2086,15 +2143,20 @@ mod tests {
         fs::remove_dir_all(cache).unwrap();
         let link = links.realtime.unwrap();
         let key = key(&links.here);
-        assert_eq!(link.split("key=").nth(1), Some(key));
-        // Without the key, or with another, the person is asked first.
-        let wrong = || realtime(&link, "?key=wrong", Some("wrong"), SITE);
-        let (refused, asked) = asking(&door, || Ok(Some(false)), wrong);
-        assert_eq!(asked, IpAddr::from(Ipv4Addr::LOCALHOST));
-        assert_eq!(status(refused), 404);
-        let not_again = || panic!("Asked again about a robot that was turned away");
-        let (refused, _) = asking(&door, not_again, || realtime(&link, "", None, SITE));
-        assert_eq!(status(refused), 404);
+        assert!(link.split("key=").nth(1) == Some(key));
+        // Without a LAN address the web and native apps use the same URL.
+        let here = format!("http://{}/v1", address(&link));
+        let app = links.app.unwrap();
+        assert_eq!(app.here, here);
+        assert_eq!(app.elsewhere, here);
+        assert!(app.key == key);
+        assert_eq!(app.voice, "default");
+        for credential in [None, Some("wrong"), Some("unused"), Some("DUMMY")] {
+            assert_eq!(status(realtime(&link, "", credential, SITE)), 401);
+        }
+        assert_eq!(status(realtime(&link, "?key=wrong", Some(key), SITE)), 400);
+        assert_eq!(status(realtime(&link, "", Some("DUMMY"), None)), 401);
+        assert!(door.asks.try_recv().is_err());
         // A model without a Realtime API has nothing to offer them.
         let (_other, other) = local();
         let other_key = format!("?key={}", self::key(&other));
@@ -2106,6 +2168,10 @@ mod tests {
         own.close(None).unwrap();
         drop(own);
 
+        let mut sdk = once_free(|| realtime(&link, "", Some("unused"), None));
+        assert_eq!(sdk.read().unwrap().to_text().unwrap(), "created");
+        drop(sdk);
+
         let mut robot = once_free(|| realtime(&link, &format!("?model=any&key={key}"), None, None));
         assert_eq!(robot.read().unwrap().to_text().unwrap(), "created");
         robot.send("hello".into()).unwrap();
@@ -2114,6 +2180,10 @@ mod tests {
             status(plain(&links.here, key)),
             409,
             "One visitor at a time"
+        );
+        assert_eq!(
+            status(realtime(&link, &format!("?key={key}"), None, SITE)),
+            409
         );
         robot.close(None).unwrap();
         drop(robot);
@@ -2205,25 +2275,23 @@ mod tests {
     fn a_robot_without_the_key_talks_once_the_person_lets_it_in() {
         let cache = cache();
         let api = model_server();
-        let (door, links) = Door::bind(0, &cache, None, offers(api), None).unwrap();
-        let link = links.realtime.unwrap();
-        let port = address(&link).split(':').nth(1).unwrap();
-        assert_eq!(
-            links.bare.unwrap(),
-            (Ipv4Addr::LOCALHOST, port.parse().unwrap())
+        let (door, link) = lan(&cache, offers(api));
+        let (refused, asked) = asking(
+            &door,
+            || Ok(Some(false)),
+            || realtime(&link, "", None, None),
         );
-        // An app on this computer is told the API's address and the voice the list offers first.
-        // Without the network, a web app uses the same address, with the key.
-        let here = format!("http://127.0.0.1:{port}/v1");
-        let app = App {
-            elsewhere: here.clone(),
-            here,
-            key: key(&links.here).into(),
-            voice: "default".into(),
-        };
-        assert_eq!(links.app, Some(app));
+        assert_eq!(asked, ROBOT);
+        assert_eq!(status(refused), 404);
+        let not_again = || panic!("Asked again about a robot that was turned away");
+        let (refused, _) = asking(&door, not_again, || {
+            realtime(&link, "", Some("DUMMY"), None)
+        });
+        assert_eq!(status(refused), 404);
+
+        let (door, link) = lan(&cache, offers(api));
         // Settings that take only an address and a port, with an API key of the robot's own.
-        let robot = || realtime(&link, "", Some("DUMMY"), SITE);
+        let robot = || realtime(&link, "", Some("DUMMY"), None);
 
         // Unanswered, it is asked about again when it returns.
         let (unanswered, _) = asking(&door, || Ok(None), robot);
@@ -2233,8 +2301,7 @@ mod tests {
         // that stopped waiting does not take the seat from it.
         let (let_in, asked) = thread::scope(|scope| {
             let mut gave_up = TcpStream::connect(address(&link)).unwrap();
-            let request =
-                format!("GET /v1/realtime HTTP/1.1\r\nOrigin: https://page.test\r\n{UPGRADE}\r\n");
+            let request = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n");
             gave_up.write_all(request.as_bytes()).unwrap();
             let ask = door.asks.recv_timeout(Duration::from_secs(5)).unwrap();
             drop(gave_up);
@@ -2251,20 +2318,23 @@ mod tests {
             assert!(questions > 1);
             (back.join().unwrap(), peer)
         });
-        assert_eq!(asked, IpAddr::from(Ipv4Addr::LOCALHOST));
+        assert_eq!(asked, ROBOT);
         let mut socket = let_in.unwrap();
         assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
         drop(socket);
         assert_eq!(
             fs::read_to_string(cache.join("serve/allowed")).unwrap(),
-            "127.0.0.1\n"
+            format!("{ROBOT}\n")
         );
 
         // A later start lets it in without asking. The page still needs the key.
-        let (_later, later) = Door::bind(0, &cache, None, offers(api), None).unwrap();
-        let mut socket = realtime(&later.realtime.unwrap(), "", Some("DUMMY"), SITE).unwrap();
+        let (door, later) = lan(&cache, offers(api));
+        let mut socket = realtime(&later, "", Some("DUMMY"), None).unwrap();
         assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
-        assert_eq!(status(plain(&later.here, "")), 404);
+        assert_eq!(status(realtime(&later, "", None, None)), 409);
+        assert_eq!(status(realtime(&later, "", None, SITE)), 401);
+        assert_eq!(status(plain(&later, "")), 404);
+        assert!(door.asks.try_recv().is_err());
         fs::remove_dir_all(cache).unwrap();
     }
 
@@ -2321,7 +2391,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_key_holder_can_discover_that_liquid_has_no_api() {
+    fn admitted_clients_can_discover_that_liquid_has_no_api() {
         let (door, link) = local();
         let _phone = plain(&link, key(&link)).unwrap();
         let ask = |route: &str, credential: &str| {
@@ -2340,9 +2410,22 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(body).unwrap(),
             serde_json::json!({"object":"list", "data":[]})
         );
+        let host = address(&link);
+        let local = request(
+            &link,
+            &format!("GET /v1/models HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        );
+        assert!(local.starts_with("HTTP/1.1 200 OK") && local.ends_with(body));
+        let sdk = request(
+            &link,
+            &format!(
+                "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer unused\r\n\r\n"
+            ),
+        );
+        api_refusal(&sdk, 400, "unsupported_profile");
         for route in ["GET /v1/models", "POST /v1/audio/speech"] {
             let refused = ask(route, "wrong");
-            api_error(&refused, 404, "not_found");
+            api_error(&refused, 401, "invalid_api_key");
             assert!(!refused.contains("kokoro"));
         }
         for route in [
@@ -2400,15 +2483,20 @@ mod tests {
             program
         };
 
-        // The voices a text can name are listed under the same key. A page with another is
-        // asked about, and a program on this computer needs none.
+        // The voices a text can name are listed under the same key. A program here needs none.
         let list = |key: &str| format!("GET /v1/audio/voices?key={key} HTTP/1.1\r\n\r\n");
         let page = |asked: String| asked.replacen("\r\n", "\r\nOrigin: https://page.test\r\n", 1);
         for wrong in [post("wrong", ""), list("wrong")] {
-            let (unanswered, _) = asking(&door, || Ok(None), || request(link, &page(wrong)));
-            assert!(unanswered.starts_with("HTTP/1.1 404 "), "{unanswered}");
+            api_error(&request(link, &page(wrong)), 401, "invalid_api_key");
         }
-        let own = request(link, "GET /v1/audio/voices HTTP/1.1\r\n\r\n");
+        assert!(door.asks.try_recv().is_err());
+        let own = request(
+            link,
+            &format!(
+                "GET /v1/audio/voices HTTP/1.1\r\nHost: {}\r\n\r\n",
+                address(link)
+            ),
+        );
         assert!(
             own.starts_with("HTTP/1.1 200 OK\r\n") && own.ends_with(VOICES),
             "{own}"
@@ -2417,6 +2505,12 @@ mod tests {
         let wrong = request(link, &got);
         assert!(wrong.starts_with("HTTP/1.1 405 ") && !wrong.contains(ANY_SITE));
         let program = ask();
+        // A refusal never joins the line behind the active reading.
+        api_error(
+            &request(link, &page(post("wrong", ""))),
+            401,
+            "invalid_api_key",
+        );
         // The list needs no seat, so it is there while the voice reads.
         let listed = request(link, &list(key));
         let json = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n";
@@ -2470,7 +2564,8 @@ mod tests {
         let link = &links.here;
         let body = r#"{"input":"Hello.","response_format":"pcm","stream":true}"#;
         let post = format!(
-            "POST /v1/audio/speech HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/audio/speech HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            address(link),
             body.len()
         );
         let first = b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n\x01\x00\x02\x00\r\n";
@@ -2603,17 +2698,21 @@ mod tests {
             "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\n\r\n{recording}\r\n--b--\r\n"
         );
         let length = form.len();
-        let heard = request(
-            link,
-            &format!(
-                "POST /v1/audio/transcriptions HTTP/1.1\r\n{site}Authorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {length}\r\n\r\n{form}"
-            ),
+        let upload = format!(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\n{site}Authorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {length}\r\n\r\n{form}"
         );
+        let heard = request(link, &upload);
         let written = format!("HTTP/1.1 200 OK\r\n{API_CORS}Content-Type: application/json\r\n");
         assert!(
             heard.starts_with(&written) && heard.ends_with(r#"{"text":"Hi."}"#),
             "{heard}"
         );
+
+        // A native SDK can use the loopback address and its placeholder for both POSTs.
+        let host = format!("Host: {}\r\n", address(link));
+        let sdk = |head: &str| request(link, &head.replace(site, &host).replace(key, "unused"));
+        assert!(sdk(&post(site)).ends_with("RIFF"));
+        assert!(sdk(&upload).ends_with(r#"{"text":"Hi."}"#));
 
         // A program is answered as before, and so is a page whose key is wrong, readably.
         let own = request(link, &post(""));
@@ -2621,11 +2720,11 @@ mod tests {
             own.starts_with("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n"),
             "{own}"
         );
-        let own = request(link, "GET /v1/models HTTP/1.1\r\n\r\n");
+        let own = request(link, &format!("GET /v1/models HTTP/1.1\r\n{host}\r\n"));
         assert!(own.starts_with("HTTP/1.1 200 OK\r\n") && !own.contains(ANY_SITE));
         let wrong = models.replace(key, "wrong");
-        let (refused, _) = asking(&door, || Ok(None), || request(link, &wrong));
-        api_error(&refused, 404, "not_found");
+        api_error(&request(link, &wrong), 401, "invalid_api_key");
+        assert!(door.asks.try_recv().is_err());
     }
 
     #[test]
