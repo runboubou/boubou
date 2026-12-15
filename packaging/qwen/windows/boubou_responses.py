@@ -45,6 +45,22 @@ def _unique_fields(pairs):
     return fields
 
 
+def _check_usage(response):
+    usage = response.get("usage") if isinstance(response, dict) else None
+    if not isinstance(usage, dict):
+        raise ValueError("Missing response usage")
+    used = usage.get("output_tokens")
+    if type(used) is not int or used <= 0:
+        raise ValueError("Invalid output token count")
+    inputs = usage.get("input_tokens")
+    if "input_tokens" in usage and (type(inputs) is not int or inputs < 0):
+        raise ValueError("Invalid input token count")
+    if "total_tokens" in usage:
+        total = usage["total_tokens"]
+        if type(total) is not int or inputs is None or total != inputs + used:
+            raise ValueError("Conflicting token counts")
+
+
 def _check_calls(announced, calls, output):
     from openai.types.responses import ResponseFunctionToolCall
 
@@ -211,14 +227,16 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 if event.data == "[DONE]" and not event.event:
                     done = True
                     continue
-                # JSON decoding drops duplicate fields and SDK validation can
-                # coerce false, "0" and 0.0 to the same output index.
+                # Check indices and counts before the SDK coerces booleans,
+                # strings or floats to integers.
                 data = json.loads(event.data, object_pairs_hook=_unique_fields)
                 kind = data.get("type") if isinstance(data, dict) else None
                 if not isinstance(kind, str) or not kind or (event.event and event.event != kind):
                     raise ValueError("Conflicting stream event")
                 if "output_index" in data and type(data["output_index"]) is not int:
                     raise ValueError("Invalid output index")
+                if kind == "response.completed":
+                    _check_usage(data.get("response"))
                 yield event
             # A final event without its blank line stays in the SDK decoder.
             if self._event or self._data:
@@ -248,15 +266,26 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 # Keep the handler's local call IDs, history order and usage.
                 # Only calls and their trailing usage wait for confirmation.
                 pending = []
+                usage = None
                 try:
+                    limit = json.loads(api_response.response.request.content).get("max_output_tokens")
                     for event in super()._iter_stream_events(_checked_stream(api_response)):
-                        if isinstance(event, (ToolCall, Usage)):
+                        if isinstance(event, ToolCall):
                             pending.append(event)
                             continue
+                        if isinstance(event, Usage):
+                            usage = event
+                            continue
                         if isinstance(event, ProviderResponseEnd):
-                            for item in pending:
-                                if event.status == "completed" or isinstance(item, Usage):
-                                    yield item
+                            if event.status == "completed":
+                                # b11960 can mark a truncated call completed.
+                                if limit is not None and usage.output_tokens >= limit:
+                                    event.status = "incomplete"
+                                    event.reason = "max_output_tokens"
+                                else:
+                                    yield from pending
+                            if usage is not None:
+                                yield usage
                             # 1.1.0 copies provider errors into the voice response.
                             event.error = None
                         yield event
