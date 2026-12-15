@@ -47,6 +47,7 @@ const LOG_TAIL: usize = 4_000;
 
 const STATE_MARK: &str = "[context, not said by the user]";
 const EVENT_MARK: &str = "[event, not said by the user]";
+const SPEAK: &str = "boubou.link.speak";
 
 /// What BouBou answers a `hello` with.
 pub(crate) enum Ready {
@@ -223,6 +224,8 @@ struct Response {
 enum Target {
     Reply(ReplyTo),
     Ask(String),
+    /// Only play the audio. The game already has the final subtitle.
+    Fallback,
     /// A spoken reply may already have completed a call before cancellation arrived.
     Cancelled {
         settle_calls: bool,
@@ -233,6 +236,10 @@ enum Next {
     Event(Event),
     /// A reply to a turn, or a follow-up to a result, offering these tools.
     Reply(ReplyTo),
+    Fallback {
+        r#gen: u64,
+        text: String,
+    },
 }
 
 struct ReplyTo {
@@ -930,19 +937,24 @@ impl Epoch {
         }
     }
 
-    fn request(&mut self, target: Target, mut response: Value, out: &mut Out, deadline: Instant) {
+    fn expect_response(&mut self, target: Target, deadline: Instant) -> String {
         let request = self.request_id();
-        response["metadata"] = json!({"boubou_request": request});
-        out.runner
-            .push(json!({"type": "response.create", "event_id": request, "response": response}));
         self.response = Some(Response {
-            request: Some(request),
+            request: Some(request.clone()),
             id: None,
             target,
             text: String::new(),
             calls: Vec::new(),
             deadline,
         });
+        request
+    }
+
+    fn request(&mut self, target: Target, mut response: Value, out: &mut Out, deadline: Instant) {
+        let request = self.expect_response(target, deadline);
+        response["metadata"] = json!({"boubou_request": request});
+        out.runner
+            .push(json!({"type": "response.create", "event_id": request, "response": response}));
     }
 
     fn result(&mut self, outcome: Outcome, out: &mut Out, now: Instant) {
@@ -984,18 +996,19 @@ impl Epoch {
             self.next
                 .push_back(Next::Reply(ReplyTo { turn, r#gen, tools }));
         } else {
-            let text = self.fallback(1);
-            self.say(turn, r#gen, text, true);
+            self.fallback(turn, r#gen, 1);
         }
     }
 
-    /// The next line of the app's `no_answer` (0) or `refused` (1) lines, in turn.
-    fn fallback(&mut self, which: usize) -> String {
+    /// Pick once from no_answer (0) or refused (1). Keep the subtitle even
+    /// if playback is interrupted or synthesis fails.
+    fn fallback(&mut self, turn: String, r#gen: u64, which: usize) {
         let fallback = &self.hello.fallback;
         let lines = [&fallback.no_answer, &fallback.refused][which];
-        let line = lines[self.lines[which] % lines.len()].clone();
+        let text = lines[self.lines[which] % lines.len()].clone();
         self.lines[which] += 1;
-        line
+        self.say(turn, r#gen, text.clone(), true);
+        self.next.push_front(Next::Fallback { r#gen, text });
     }
 
     /// A `say` of a speech turn carries what was heard.
@@ -1022,6 +1035,15 @@ impl Epoch {
         }
         while let Some(next) = self.next.pop_front() {
             match next {
+                Next::Fallback { r#gen, text } => {
+                    if r#gen < self.r#gen {
+                        continue;
+                    }
+                    let request = self.expect_response(Target::Fallback, now + REPLY_LIMIT);
+                    out.runner
+                        .push(json!({"type": SPEAK, "event_id": request, "text": text}));
+                    return;
+                }
                 Next::Event(event) if event.r#gen >= self.r#gen => {
                     let facts = serde_json::to_string(&event.facts).expect("facts serialize");
                     let mut item = format!("{EVENT_MARK} {} {facts}", event.kind);
@@ -1106,27 +1128,33 @@ impl Epoch {
             } = self.speaking.take().expect("speaking");
             if heard && !cancelled {
                 out.note(format!("The reply to {turn} timed out"));
-                let text = self.fallback(0);
-                self.say(turn, r#gen, text, true);
+                // Automatic generation can be pending before response.created.
+                // There is no response ID or terminal event to wait for yet.
+                out.runner.push(json!({"type": "response.cancel"}));
+                self.fallback(turn, r#gen, 0);
             } else if !heard {
                 out.note(format!("Heard nothing in {turn}"));
             }
         }
+        self.expire_response(out, now);
+    }
+
+    fn expire_response(&mut self, out: &mut Out, now: Instant) {
         self.expire_ask(out, now);
-        if self
-            .response
-            .as_ref()
-            .is_some_and(|r| matches!(r.target, Target::Reply(_)) && now >= r.deadline)
-            && let Some(Target::Reply(reply)) = self.interrupt(out, now)
-        {
-            out.note(format!("The reply to {} timed out", reply.turn));
-            self.fail(reply, out);
+        if self.response.as_ref().is_some_and(|r| {
+            matches!(r.target, Target::Reply(_) | Target::Fallback) && now >= r.deadline
+        }) {
+            out.silence = true;
+            if let Some(Target::Reply(reply)) = self.interrupt(out, now) {
+                out.note(format!("The reply to {} timed out", reply.turn));
+                self.fail(reply, out);
+            }
         }
     }
 
     fn runner_event(&mut self, event: &Value, out: &mut Out, now: Instant) -> Option<Vec<i16>> {
         // A terminal or a delta may arrive after the deadline between two ticks.
-        self.expire_ask(out, now);
+        self.expire_response(out, now);
         let id = event["response_id"]
             .as_str()
             .or_else(|| event["response"]["id"].as_str());
@@ -1232,6 +1260,17 @@ impl Epoch {
             self.done(response, status, out, now);
             return None;
         }
+        if kind == "response.output_audio.delta"
+            && matches!(response.target, Target::Reply(_) | Target::Fallback)
+        {
+            let bytes = STANDARD.decode(event["delta"].as_str()?).ok()?;
+            let (samples, tail) = bytes.as_chunks::<2>();
+            if samples.is_empty() || !tail.is_empty() {
+                return None;
+            }
+            response.deadline = now + REPLY_LIMIT;
+            return Some(samples.iter().copied().map(i16::from_le_bytes).collect());
+        }
         if kind == "response.function_call_arguments.done"
             && matches!(
                 response.target,
@@ -1245,7 +1284,7 @@ impl Epoch {
             return None;
         }
         let reply = match &response.target {
-            Target::Cancelled { .. } => return None,
+            Target::Cancelled { .. } | Target::Fallback => return None,
             Target::Ask(_) => {
                 if kind == "response.output_text.delta" {
                     response.text += event["delta"].as_str()?;
@@ -1268,11 +1307,6 @@ impl Epoch {
                 self.say(turn, r#gen, text, false);
                 None
             }
-            "response.output_audio.delta" => {
-                let bytes = STANDARD.decode(event["delta"].as_str()?).ok()?;
-                let samples = bytes.as_chunks::<2>().0.iter();
-                Some(samples.copied().map(i16::from_le_bytes).collect())
-            }
             _ => None,
         }
     }
@@ -1284,6 +1318,12 @@ impl Epoch {
             calls,
             ..
         } = response;
+        if status != "completed" && matches!(target, Target::Reply(_) | Target::Fallback) {
+            out.silence = true;
+        }
+        if matches!(target, Target::Fallback) {
+            return;
+        }
         if let Target::Ask(id) = target {
             let answer = match status {
                 "completed" => Answer::Done { id, text },
@@ -1374,8 +1414,7 @@ impl Epoch {
     /// A runner error or a reply that does not come fails the turn, not the link.
     fn fail(&mut self, response: ReplyTo, out: &mut Out) {
         out.shown.push(Shown::ReplyDone);
-        let text = self.fallback(0);
-        self.say(response.turn, response.r#gen, text, true);
+        self.fallback(response.turn, response.r#gen, 0);
     }
 }
 
@@ -1444,9 +1483,8 @@ fn anonymous(text: &str) -> String {
     out + &text[from..]
 }
 
-/// A fresh random token, as `b` is.
-fn token() -> Result<String> {
-    let mut bytes = [0; 6];
+fn token<const N: usize>() -> Result<String> {
+    let mut bytes = [0; N];
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(crate::assets::hex(&bytes))
 }
@@ -1482,6 +1520,8 @@ pub(crate) fn folders(given: Vec<PathBuf>) -> Vec<PathBuf> {
 pub(crate) struct Game {
     folders: Vec<PathBuf>,
     link: Link,
+    /// A launcher secret, separate from the boot token the game sees.
+    pub(crate) runner_key: String,
     mailbox: Option<(PathBuf, Option<(u64, SystemTime)>)>,
     written: String,
     beat: Instant,
@@ -1491,7 +1531,7 @@ pub(crate) struct Game {
 
 impl Game {
     pub fn new(folders: Vec<PathBuf>, ready: Ready) -> Result<Self> {
-        let mut link = Link::new(token()?, ready);
+        let mut link = Link::new(token::<6>()?, ready);
         let names: Vec<_> = folders.iter().map(|f| f.display().to_string()).collect();
         link.out.shown.push(Shown::Note(format!(
             "Watching for a game in {}",
@@ -1500,6 +1540,7 @@ impl Game {
         Ok(Self {
             folders,
             link,
+            runner_key: token::<16>()?,
             mailbox: None,
             written: String::new(),
             beat: Instant::now(),
@@ -1511,8 +1552,8 @@ impl Game {
         self.linked.is_some()
     }
 
-    /// The live loop can lose the runner before the next mailbox write. Try once to
-    /// finish an outstanding ask, subject to the same delivery rules as any answer.
+    /// Runner loss can precede the next mailbox write, even for an already selected
+    /// fallback. Try once to deliver final messages under the usual mailbox rules.
     pub fn runner_failed(&mut self, now: Instant) {
         let (Some((folder, _)), Some(epoch)) = (&self.mailbox, &mut self.link.epoch) else {
             return;
@@ -1531,7 +1572,7 @@ impl Game {
         if epoch
             .waiting
             .iter()
-            .any(|body| matches!(body, Body::Answer(_)))
+            .any(|body| matches!(body, Body::Answer(_) | Body::Say(Say { done: true, .. })))
         {
             let _ = replace(folder, &epoch.file(now));
         }
@@ -1562,6 +1603,7 @@ impl Game {
     ) -> Result<bool> {
         let now = Instant::now();
         let (link, mailbox) = (&mut self.link, &mut self.mailbox);
+        let mut changed = false;
         // The mailbox is the folder whose `to_boubou.txt` changed last.
         let newest = self
             .folders
@@ -1579,6 +1621,8 @@ impl Game {
                 .as_ref()
                 .is_none_or(|(current, _)| current != folder)
         {
+            // A new mailbox gets a fresh session even if its epoch ID repeats.
+            changed = self.linked.is_some();
             link.close("the game moved to another folder");
             link.started = false;
             *mailbox = Some((folder.clone(), None));
@@ -1610,13 +1654,16 @@ impl Game {
             self.beat = now + HEARTBEAT;
         }
         let wanted = link.session().map(str::to_owned);
-        let mut changed = false;
         if let Some((server, session)) = talk {
-            if wanted != self.linked {
-                session.restart(server, wanted.is_some() || manual, stopped)?;
-                changed = true;
-                self.linked = wanted;
+            changed |= wanted != self.linked;
+            // Stop the old audio before waiting for a session or collecting new PCM.
+            let silence = std::mem::take(&mut link.out.silence);
+            if changed || (self.linked.is_some() && silence) {
                 speaker.clear(audio, panel)?;
+            }
+            if changed {
+                session.restart(server, wanted.is_some() || manual, stopped)?;
+                self.linked = wanted;
                 if self.linked.is_some() {
                     note(
                         panel,
@@ -1625,7 +1672,10 @@ impl Game {
                 }
             }
             if self.linked.is_some() {
-                for event in link.out.runner.drain(..) {
+                for mut event in link.out.runner.drain(..) {
+                    if event["type"] == SPEAK {
+                        event["key"] = json!(self.runner_key);
+                    }
                     session.send_event(event)?;
                 }
                 // As in the microphone loop, leave time for keys, heartbeats and deadlines.

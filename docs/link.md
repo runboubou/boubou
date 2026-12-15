@@ -20,7 +20,9 @@ Start `to_boubou.txt` with a line like this and end it with LF.
 
 - `tools` is an array, possibly empty. Each entry has a unique `name` matching `[A-Za-z0-9_-]{1,64}`, a non-empty one-line `description` and `parameters`, a JSON Schema with `"type":"object"`.
 - `voices` maps speech engines to voice names. Keys and values are non-empty strings. Use `{}` to keep the startup voice.
-- `fallback` has two non-empty arrays of non-empty strings. BouBou cycles through each separately. A failed or stalled spoken reply uses `no_answer`. A second refusal uses `refused`. These lines currently arrive as final `say` subtitles without synthesized audio.
+- `fallback` has two non-empty arrays of non-empty strings. BouBou cycles through each separately. A failed or stalled spoken reply uses `no_answer`. A second refusal uses `refused`.
+
+BouBou sends the selected line as the turn's final `say` and reads that same text aloud in the character's local voice. The line goes directly to speech synthesis, stays out of conversation history and triggers no model or tool call. You can interrupt it like any other reply. If local synthesis fails or is unavailable, the subtitle stays and BouBou makes no second attempt. Silent holds, cancelled replies and failed `ask` requests get no fallback.
 
 `welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum` or `too_long`. Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful.
 
@@ -86,7 +88,7 @@ Send an `ask` with a fresh non-empty string `id` and non-empty strings `instruct
 {"v":1,"e":"k3h9x0qa","s":3,"t":"answer","id":"a1","status":"done","text":"41"}
 ```
 
-One `ask` can be waiting or running per link. It waits for held speech, replies, outstanding calls, receipts and follow-ups. Once it starts, new replies wait and BouBou reports `idle`. It never speaks or displays this text, adds it to live history or automatically retries it. The app chooses when to ask, validates the answer and stores any memory.
+One `ask` can be waiting or running per link. It waits for held speech, replies, outstanding calls, receipts, follow-ups and fallback synthesis. Once it starts, new replies wait and BouBou reports `idle`. It never speaks or displays this text, adds it to live history or automatically retries it. The app chooses when to ask, validates the answer and stores any memory.
 
 Each `answer` repeats the request's `id`. Match by ID, since a second request can fail before the first finishes.
 
