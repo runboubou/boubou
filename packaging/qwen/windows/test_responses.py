@@ -21,6 +21,8 @@ import launch_llama
 
 
 class Fixture(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *args):
         pass
 
@@ -28,6 +30,8 @@ class Fixture(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.path, self.headers, body))
         mode = self.server.mode
+        if mode in ("drop", "partial", "bad-status", "bad-chunk"):
+            self.close_connection = True
         if mode == "drop":  # The complete POST arrived, but the client gets no response.
             return
         if mode in ("bad-status", "bad-chunk"):
@@ -121,6 +125,7 @@ class ResponsesTest(unittest.TestCase):
         for path, headers, body in self.http.requests:
             self.assertEqual((path, body["model"]), ("/v1/responses", "qwen"))
             self.assertEqual(headers.get_all("Authorization"), ["Bearer " + self.server.api_key])
+            self.assertEqual(headers["Connection"], "close")
             self.assertNotIn(self.server.api_key, repr(body))
             for name in ("OpenAI-Organization", "OpenAI-Project", "X-Extra"):
                 self.assertNotIn(name, headers)

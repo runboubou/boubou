@@ -55,6 +55,9 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 or "Authorization" in request.headers or json.loads(request.content).get("model") != "qwen"):
             raise ValueError("Expected a local Qwen Responses request")
         check_child()
+        # A server may close an idle connection just as the next turn starts.
+        # Use a fresh loopback socket instead of retrying an ambiguous POST.
+        request.headers["Connection"] = "close"
         request.headers.pop("OpenAI-Organization", None)
         request.headers.pop("OpenAI-Project", None)
         request.extensions["trace"] = authenticate
