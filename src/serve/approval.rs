@@ -337,14 +337,17 @@ impl Saved {
         // Merge with other starts under the same lock as the key. Never write the
         // in-memory map: it includes denials and approvals for this process only.
         let lock = lock_file(folder)?;
+        let mut retried = false;
         while let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
-            // A removal can be retried from the list. Never stall the terminal on it.
-            if !remember || error.kind() != ErrorKind::WouldBlock {
+            // Give an overlapping save one poll interval to finish. A longer
+            // wait for removal would stall the phone or the next question.
+            if error.kind() != ErrorKind::WouldBlock || (!remember && retried) {
                 return Err(error.into());
             }
             // A stalled writer must not keep the terminal busy after cancellation.
             ensure!(live(), "The robot left");
             std::thread::sleep(WAITING);
+            retried = true;
         }
         let mut saved = Self::read(folder)?;
         if remember {
