@@ -20,6 +20,31 @@ import boubou_responses
 import launch_llama
 
 
+def event(kind, **fields):
+    data = json.dumps({"type": kind, **fields})
+    return f"event: {kind}\ndata: {data}\n\n".encode()
+
+
+def terminal(kind="completed", **fields):
+    return event("response." + kind, response={"status": kind, **fields})
+
+
+CALL = {"type": "function_call", "id": "fc_a", "call_id": "call_a", "status": "completed",
+        "name": "lookup", "arguments": '{"label":"blue"}'}
+ITEM = event("response.output_item.done", output_index=0, item=CALL)
+COMPLETE = terminal(output=[CALL])
+DONE = b"data: [DONE]\n\n"
+
+
+def turn(config=None):
+    from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+    from speech_to_speech.pipeline.messages import GenerateResponseRequest
+
+    return GenerateResponseRequest(runtime_config=config or RuntimeConfig(), response={
+        "instructions": "fixture input", "output_modalities": ["text"],
+    })
+
+
 class Fixture(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -48,10 +73,10 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_header("Location", "/elsewhere")
             self.send_header("x-should-retry", "true")
             data = self.headers["Authorization"].encode()  # Never include this in diagnostics.
-        elif isinstance(mode, dict):
+        elif isinstance(mode, dict) or (body.get("stream") and isinstance(mode, bytes)):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            data = b"data: " + json.dumps(mode).encode() + b"\n\n"
+            data = mode if isinstance(mode, bytes) else b"data: " + json.dumps(mode).encode() + b"\n\n"
         elif body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -68,7 +93,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html" if mode == "html" else "application/json; charset=utf-8")
             data = mode if isinstance(mode, bytes) else b'{"object":"response","status":"completed","output":[]}'
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(len(data) + int(self.server.cut)))
         self.end_headers()
         self.wfile.write(data)
 
@@ -78,6 +103,7 @@ class ResponsesTest(unittest.TestCase):
         self.http = self.enterContext(HTTPServer(("127.0.0.1", 0), Fixture))
         self.http.requests = []
         self.http.mode = 200
+        self.http.cut = False
         self.http.resume = Event()
         worker = Thread(target=self.http.serve_forever, args=(0.01,))
         worker.start()
@@ -161,6 +187,138 @@ class ResponsesTest(unittest.TestCase):
                 with self.subTest(mode=mode), self.assertRaises(error):
                     list(model._iter_events(model._request("one turn", {})))
                 self.assertEqual([body["input"] for _, _, body in self.http.requests], ["one turn"])
+
+    def assert_rejected(self, model, data, status=None, *, cut=False):
+        import httpx
+        from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd, ToolCall
+        from speech_to_speech.pipeline.messages import EndOfResponse, LLMResponseChunk
+
+        self.http.requests.clear()
+        self.http.mode = data
+        self.http.cut = cut
+        with model._request("fixture input", {}) as stream:
+            if status:
+                end, = model._iter_events(stream)
+                self.assertIsInstance(end, ProviderResponseEnd)
+                self.assertEqual((end.status, end.error), (status, None))
+            else:
+                events = []
+                with self.assertRaises(httpx.RemoteProtocolError if cut else RuntimeError):
+                    events.extend(model._iter_events(stream))
+                self.assertFalse(any(isinstance(e, (ToolCall, ProviderResponseEnd)) for e in events))
+        self.assertEqual(len(self.http.requests), 1)
+
+        request = turn()
+        if status == "incomplete":
+            *chunks, end = model.process(request)
+            self.assertEqual((end.status, end.reason, end.error), ("incomplete", "max_output_tokens", None))
+        else:
+            with self.assertLogs("speech_to_speech", "ERROR") as logs:
+                *chunks, end = model.process(request)
+            self.assertTrue(end.error)
+            self.assertNotIn(self.server.api_key, end.error + str(logs.output))
+        self.assertIsInstance(end, EndOfResponse)
+        self.assertFalse(end.history.complete)
+        self.assertFalse(end.history.items)
+        self.assertFalse(any(c.tools for c in chunks if isinstance(c, LLMResponseChunk)))
+        self.assertEqual(len(self.http.requests), 2)
+
+        self.http.cut = False
+        self.http.mode = event("response.output_text.delta", delta="OK") + terminal() + DONE
+        text, end = model.process(turn(request.runtime_config))
+        self.assertEqual((text.text, end.status, end.error), ("OK", "completed", None))
+        self.assertEqual(len(self.http.requests), 3)
+
+    def test_missing_or_conflicting_endings_discard_calls(self):
+        failed = terminal("failed", error={"message": self.server.api_key})
+        incomplete = terminal("incomplete", incomplete_details={"reason": "max_output_tokens"})
+        with self.handler() as model:
+            for case, data in (
+                ("empty", b""),
+                ("text only", event("response.output_text.delta", delta="OK")),
+                ("item only", ITEM),
+                ("end marker", ITEM + DONE),
+                ("wrong status", ITEM + terminal(status="failed", output=[CALL])),
+                ("missing status", ITEM + event("response.completed", response={"output": [CALL]})),
+                ("error on success", ITEM + terminal(error={"message": self.server.api_key}, output=[CALL])),
+                ("incomplete on success", ITEM + terminal(incomplete_details={}, output=[CALL])),
+                ("changed ID", event("response.created", response={"id": "a"}) + ITEM + terminal(id="b", output=[CALL])),
+                ("duplicate", ITEM + COMPLETE + COMPLETE),
+                ("late failure", ITEM + COMPLETE + failed),
+                ("late success", ITEM + incomplete + COMPLETE),
+                ("cancelled", ITEM + event("response.cancelled") + COMPLETE),
+                ("late item", COMPLETE + ITEM),
+                ("after marker", ITEM + COMPLETE + DONE + failed),
+            ):
+                with self.subTest(case=case):
+                    self.assert_rejected(model, data)
+            for data in (ITEM, ITEM + COMPLETE, ITEM + COMPLETE + DONE):
+                with self.subTest(cut_after=len(data)):
+                    self.assert_rejected(model, data, cut=True)
+            self.assert_rejected(model, ITEM + failed, "failed")
+            self.assert_rejected(model, ITEM + event("error", message=self.server.api_key), "failed")
+            self.assert_rejected(model, ITEM + incomplete, "incomplete")
+
+    def test_completed_calls_keep_provider_order_and_follow_up_ids(self):
+        from openai.types.realtime.conversation_item import RealtimeConversationItemFunctionCallOutput
+        from speech_to_speech.LLM.base_openai_compatible_language_model import ToolCall
+
+        other = dict(CALL, id="fc_b", call_id="call_b", arguments='{"label":"red"}')
+        with self.handler() as model:
+            self.http.mode = (
+                event("response.created", response={"id": "resp_a", "status": "in_progress"})
+                + event("response.output_item.done", output_index=1, item=other) + ITEM
+                + terminal(id="resp_a", output=[CALL, other], usage={"input_tokens": 20, "output_tokens": 8})
+            )
+            with model._request("fixture input", {}) as stream:
+                first, second, usage, end = model._iter_events(stream)
+            self.assertIsInstance(first, ToolCall)
+            self.assertEqual([first.response_item.call_id, second.response_item.call_id], ["call_b", "call_a"])
+            self.assertEqual(end.history_item_order, [second.item.id, first.item.id])
+            self.assertEqual((usage.input_tokens, usage.output_tokens, end.status), (20, 8, "completed"))
+
+            self.http.mode = ITEM + COMPLETE
+            request = turn()
+            chunk, end = model.process(request)
+            call, = chunk.tools
+            self.assertEqual((call.name, call.arguments), (CALL["name"], CALL["arguments"]))
+            self.assertNotEqual(call.call_id, CALL["call_id"])
+            self.assertEqual(chunk.history.items[0].call_id, call.call_id)
+            self.assertTrue(end.history.complete)
+            self.assertEqual(end.history.item_order, (call.id,))
+            end.history.write(end.response_key)
+            end.history.clean_up(end.response_key)
+            chat = request.runtime_config.chat
+            chat.finalize_provisional_generation(end.response_key)
+            chat.add_item(RealtimeConversationItemFunctionCallOutput(
+                type="function_call_output", call_id=call.call_id, output="seven",
+            ))
+            self.http.mode = event("response.output_text.delta", delta="OK") + terminal()
+            text, end = model.process(turn(request.runtime_config))
+            self.assertEqual((text.text, end.input_tool_call_ids, end.error), ("OK", [call.call_id], None))
+            sent, result = self.http.requests[-1][2]["input"][-2:]
+            self.assertEqual(sent, CALL)
+            self.assertEqual((result["call_id"], result["output"]), ("call_a", "seven"))
+            self.assertEqual(len(self.http.requests), 4)
+
+    def test_cancellation_discards_pending_call(self):
+        from speech_to_speech.pipeline.cancel_scope import CancelScope
+
+        scope = CancelScope()
+        with self.handler(cancel_scope=scope) as model:
+            self.http.mode = ITEM + event("response.output_text.delta", delta="OK") + COMPLETE
+            messages = model.process(turn())
+            self.assertEqual(next(messages).text, "OK")
+            scope.cancel()
+            end, = messages
+            self.assertTrue(scope.is_stale(end.cancel_generation))
+            self.assertFalse(end.history.items)
+            scope.new_response()
+            self.http.mode = ITEM + COMPLETE
+            chunk, end = model.process(turn())
+            self.assertEqual(len(chunk.tools), 1)
+            self.assertTrue(end.history.complete)
+            self.assertEqual(len(self.http.requests), 3)
 
     def test_stream_errors_keep_server_details_out_of_diagnostics(self):
         from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig

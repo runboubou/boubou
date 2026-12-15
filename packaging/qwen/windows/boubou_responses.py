@@ -24,12 +24,48 @@ def _check_warmup(response):
         raise RuntimeError("The Windows model server did not complete warmup")
 
 
+def _checked_stream(events):
+    from openai.types.responses import (
+        ResponseCompletedEvent, ResponseErrorEvent, ResponseFailedEvent, ResponseIncompleteEvent,
+    )
+
+    # 1.1.0 invents a successful end on exhaustion. Only pass it a real
+    # terminal, after the SDK has finished reading the HTTP body.
+    endings = (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent, ResponseErrorEvent)
+    terminal = None
+    response_id = None
+    for event in events:
+        if terminal is not None:
+            raise ValueError("Unexpected event after response end")
+        response = getattr(event, "response", None)
+        if response is not None:
+            current_id = getattr(response, "id", None)
+            if response_id is not None and current_id != response_id:
+                raise ValueError("Response ID changed during generation")
+            response_id = current_id
+        if isinstance(event, endings):
+            terminal = event
+        elif event.type in ("response.cancelled", "response.error"):
+            raise ValueError("Unsuccessful model response")
+        else:
+            yield event
+    if terminal is None:
+        raise ValueError("Missing response end")
+    if isinstance(terminal, ResponseCompletedEvent):
+        response = getattr(terminal, "response", None)
+        if (getattr(response, "status", None) != "completed" or response.error is not None
+                or response.incomplete_details is not None):
+            raise ValueError("Conflicting completion status")
+    yield terminal
+
+
 @contextmanager
 def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, speculative_turns=None):
     """Warm up and yield the streaming handler inside launch_llama.launch()."""
     import httpx
     from openai import APIError, OpenAI
-    from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd
+    from openai._streaming import SSEDecoder
+    from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd, ToolCall, Usage
     from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
 
     match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/v1", server.base_url)
@@ -78,10 +114,24 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
             except httpx.RemoteProtocolError:
                 raise httpx.RemoteProtocolError("Invalid Windows model response") from None
 
+    class ModelDecoder(SSEDecoder):
+        def iter_bytes(self, chunks):
+            # OpenAI 2.28.0 stops at [DONE] even if the transfer is cut or
+            # another result follows. Let HTTPX check the rest of the body.
+            events = super().iter_bytes(chunks)
+            for event in events:
+                if event.data.startswith("[DONE]"):
+                    if event.data != "[DONE]" or next(events, None) is not None:
+                        raise ValueError("Invalid stream ending")
+                    return
+                yield event
+
     hooks = {"request": [prepare], "response": [check_response]}
     with ModelClient(trust_env=False, follow_redirects=False, event_hooks=hooks) as http:
         def client(**kwargs):
-            return OpenAI(**kwargs, http_client=http, max_retries=0, organization="", project="", webhook_secret="")
+            api = OpenAI(**kwargs, http_client=http, max_retries=0, organization="", project="", webhook_secret="")
+            api._make_sse_decoder = ModelDecoder
+            return api
 
         # 1.1.0 constructs its own client in setup and requests six retries in
         # warmup. Bind only these two methods, leaving other handlers untouched.
@@ -90,11 +140,19 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
             warmup = _bind(ResponsesApiModelHandler.warmup, WARMUP_MAX_RETRIES=0)
 
             def _iter_stream_events(self, api_response):
-                # 1.1.0 copies both provider messages and SDK exceptions into
-                # EndOfResponse.error, which can reach the voice client.
+                # Keep the handler's local call IDs, history order and usage.
+                # Only calls and their trailing usage wait for confirmation.
+                pending = []
                 try:
-                    for event in super()._iter_stream_events(api_response):
-                        if isinstance(event, ProviderResponseEnd) and event.status == "failed":
+                    for event in super()._iter_stream_events(_checked_stream(api_response)):
+                        if isinstance(event, (ToolCall, Usage)):
+                            pending.append(event)
+                            continue
+                        if isinstance(event, ProviderResponseEnd):
+                            for item in pending:
+                                if event.status == "completed" or isinstance(item, Usage):
+                                    yield item
+                            # 1.1.0 copies provider errors into the voice response.
                             event.error = None
                         yield event
                 except httpx.RemoteProtocolError:
