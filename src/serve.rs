@@ -84,7 +84,7 @@ const ASKING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How long a text waiting to be read listens to its program before it looks at the line again.
 const WAITING: Duration = Duration::from_millis(20);
 
-/// A connection from this computer, or an encrypted one from the network.
+/// A plain or TLS connection.
 trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
 
@@ -278,7 +278,7 @@ struct Links {
     /// The network address itself, when `network` is a name: for networks whose router does
     /// not let names point at local addresses.
     fallback: Option<String>,
-    /// With a required key, offer only encrypted Realtime links on the LAN.
+    /// The Realtime link uses WSS on the LAN.
     realtime: Option<String>,
     /// Where a LAN robot that takes only an address and a port connects, in the clear.
     bare: Option<(Ipv4Addr, u16)>,
@@ -579,7 +579,7 @@ impl Door {
             fallback: named.as_ref().and(by_address),
             realtime: api.as_ref().map(|_| match &named {
                 Some(name) => format!("wss://{name}:{port}/v1/realtime?key={key}"),
-                None if require_key && network.is_some() => {
+                None if network.is_some() => {
                     format!("wss://{reachable}:{port}/v1/realtime?key={key}")
                 }
                 None => format!("ws://{reachable}:{port}/v1/realtime?key={key}"),
@@ -948,31 +948,44 @@ fn own_page(origin: Option<&str>, host: Option<&str>, port: u16) -> bool {
         && origin.eq_ignore_ascii_case(&format!("http://{host}"))
 }
 
-/// Takes a new connection as HTTPS or plain HTTP and answers its request.
+/// What the socket and TLS session tell us, independently of any request headers.
+struct Transport {
+    peer: IpAddr,
+    local: SocketAddr,
+    encrypted: bool,
+}
+
 fn accept(stream: TcpStream, desk: &Arc<Desk>) -> Result<Option<Guest>> {
+    let peer = stream.peer_addr()?.ip();
+    let local = stream.local_addr()?;
+    accept_from(stream, peer, local, desk)
+}
+
+/// Takes a new connection as HTTPS or plain HTTP and answers its request.
+fn accept_from(
+    stream: TcpStream,
+    peer: IpAddr,
+    local: SocketAddr,
+    desk: &Arc<Desk>,
+) -> Result<Option<Guest>> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut first = [0];
     ensure!(stream.peek(&mut first)? == 1, "The connection closed");
     // A TLS connection opens with a handshake record, type 22.
     let identity = desk.identity.clone().filter(|_| first[0] == 22);
-    let peer = stream.peer_addr()?.ip();
-    let local = stream.local_addr()?;
-    let trusted = trusted(peer, identity.is_some()).context("Not from here")?;
+    let transport = Transport {
+        peer,
+        local,
+        encrypted: identity.is_some(),
+    };
     let socket = stream.try_clone()?;
     match identity {
         Some(identity) => {
             let session = ServerConnection::new(identity)?;
-            answer(
-                StreamOwned::new(session, stream),
-                &socket,
-                trusted,
-                peer,
-                local,
-                desk,
-            )
+            answer(StreamOwned::new(session, stream), &socket, transport, desk)
         }
-        None => answer(stream, &socket, trusted, peer, local, desk),
+        None => answer(stream, &socket, transport, desk),
     }
 }
 
@@ -1141,6 +1154,7 @@ enum Refusal {
     NotFound,
     Method(&'static str),
     Upgrade,
+    TlsRequired,
     InvalidKey,
     AmbiguousCredentials,
     UnsupportedProfile { require_key: bool },
@@ -1164,6 +1178,11 @@ impl Refusal {
                 "400 Bad Request",
                 "invalid_request",
                 "Use a WebSocket client for /v1/realtime and HTTP for other routes.",
+            ),
+            Self::TlsRequired => (
+                "403 Forbidden",
+                "tls_required",
+                "Use HTTPS or WSS to connect over the network.",
             ),
             Self::InvalidKey => (
                 "401 Unauthorized",
@@ -1191,6 +1210,7 @@ impl Refusal {
             ),
         };
         let kind = match self {
+            Self::TlsRequired => "permission_error",
             Self::InvalidKey => "authentication_error",
             Self::Busy => "conflict_error",
             _ => "invalid_request_error",
@@ -1237,15 +1257,15 @@ fn respond(
 }
 
 /// Serves the page and phone connection or handles an API request. `socket` is the
-/// connection underneath `stream`, from `peer` to `local`.
+/// connection underneath `stream`.
 fn answer(
     mut stream: impl Stream + 'static,
     socket: &TcpStream,
-    trusted: bool,
-    peer: IpAddr,
-    local: SocketAddr,
+    transport: Transport,
     desk: &Arc<Desk>,
 ) -> Result<Option<Guest>> {
+    let peer = transport.peer;
+    let trusted = trusted(peer, transport.encrypted).context("Not from here")?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut request = Vec::new();
     let mut headers;
@@ -1293,8 +1313,7 @@ fn answer(
         match route.access(
             parsed.headers,
             query,
-            peer,
-            local,
+            &transport,
             &desk.key,
             desk.require_key,
         ) {
@@ -1371,7 +1390,7 @@ fn answer(
             .any(|given| same(given, &desk.key))
     };
     let cors = if page { ANY_SITE } else { "" };
-    let home = own_page(text("Origin"), text("Host"), local.port());
+    let home = own_page(text("Origin"), text("Host"), transport.local.port());
     let accept = header("Sec-WebSocket-Key").map(|key| derive_accept_key(key.value));
     let accept = match (method, path, accept) {
         ("GET", "/", None) if trusted => {
@@ -1688,6 +1707,7 @@ mod tests {
 
     const SITE: Option<&str> = Some("https://page.test");
     const ROBOT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7));
+    const LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 20);
 
     /// Exercise the real prompt, saved addresses and relay over loopback sockets. Only the
     /// two addresses normally reported by the accepted socket stand in for a private LAN.
@@ -1696,12 +1716,18 @@ mod tests {
         let key = super::key(cache).unwrap();
         let link = format!("http://{}/#{key}", listener.local_addr().unwrap());
         let accept = |stream: TcpStream, desk: &Arc<Desk>| {
-            let socket = stream.try_clone()?;
-            let local = SocketAddr::from(([192, 168, 1, 20], socket.local_addr()?.port()));
-            answer(stream, &socket, false, ROBOT, local, desk)
+            let local = SocketAddr::from((LAN, stream.local_addr()?.port()));
+            accept_from(stream, ROBOT, local, desk)
         };
-        let door = Door::listen(listener, cache, key, require_key, None, api, accept).unwrap();
+        let tls = Some(identity(cache, LAN, None).unwrap());
+        let door = Door::listen(listener, cache, key, require_key, tls, api, accept).unwrap();
         (door, link)
+    }
+
+    fn lan_tls(cache: &Path, link: &str) -> impl Stream {
+        let root = fs::read(cache.join(format!("serve/{LAN}/certificate.der"))).unwrap();
+        let port = address(link).parse::<SocketAddr>().unwrap().port();
+        client(&root, IpAddr::from(LAN).into(), port)
     }
 
     /// Connects as a robot or program would, with the key in the address or as an API key, or
@@ -1740,10 +1766,14 @@ mod tests {
     }
 
     fn request(link: &str, text: &str) -> String {
-        let mut stream = TcpStream::connect(address(link)).unwrap();
+        let stream = TcpStream::connect(address(link)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+        exchange(stream, text)
+    }
+
+    fn exchange(mut stream: impl Stream, text: &str) -> String {
         // A refused request may be cut off while it is still being written.
         let _ = stream.write_all(text.as_bytes());
         let mut response = String::new();
@@ -1767,7 +1797,7 @@ mod tests {
         talk(link, key, TcpStream::connect(address(link)).unwrap())
     }
 
-    fn status(result: tungstenite::Result<Page>) -> u16 {
+    fn status<S>(result: tungstenite::Result<Page<S>>) -> u16 {
         match result {
             Err(tungstenite::Error::Http(response)) => response.status().as_u16(),
             other => panic!("Expected an HTTP refusal, got {:?}", other.map(drop)),
@@ -2117,14 +2147,22 @@ mod tests {
     }
 
     /// A TLS client that trusts only `root` and asks for `name`.
-    fn client(root: &[u8], name: rustls::pki_types::ServerName<'static>, port: u16) -> impl Stream {
+    fn client(
+        root: &[u8],
+        name: rustls::pki_types::ServerName<'static>,
+        port: u16,
+    ) -> StreamOwned<rustls::ClientConnection, TcpStream> {
         let mut trusted = rustls::RootCertStore::empty();
         trusted.add(root.to_vec().into()).unwrap();
         let config = rustls::ClientConfig::builder()
             .with_root_certificates(trusted)
             .with_no_client_auth();
         let session = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
-        StreamOwned::new(session, TcpStream::connect(("127.0.0.1", port)).unwrap())
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        StreamOwned::new(session, stream)
     }
 
     #[test]
@@ -2223,6 +2261,7 @@ mod tests {
             error["type"],
             match status {
                 401 => "authentication_error",
+                403 => "permission_error",
                 409 => "conflict_error",
                 _ => "invalid_request_error",
             }
@@ -2601,16 +2640,18 @@ mod tests {
     }
 
     #[test]
-    fn a_sender_already_uploading_receives_the_complete_authentication_error() {
+    fn a_sender_already_uploading_receives_the_complete_access_error() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
         let (door, links) = loopback(&cache, offers(server.local_addr().unwrap()), false);
+        let (network, link) = lan(&cache, offers(server.local_addr().unwrap()), false);
         fs::remove_dir_all(cache).unwrap();
-        let host = address(&links.here);
+        let here = address(&links.here);
         let data = [b'x'; 16 * 1024];
-        for (query, status, code) in [
-            ("", 401, "invalid_api_key"),
-            ("?key=wrong", 400, "ambiguous_credentials"),
+        for (host, query, status, code) in [
+            (here, "", 401, "invalid_api_key"),
+            (here, "?key=wrong", 400, "ambiguous_credentials"),
+            (address(&link), "", 403, "tls_required"),
         ] {
             let mut upload = TcpStream::connect(host).unwrap();
             upload
@@ -2625,7 +2666,7 @@ mod tests {
             // Some SDKs finish the whole upload before checking for an early refusal.
             for chunk in data.chunks(2048) {
                 upload.write_all(chunk).unwrap();
-                if status == 401 {
+                if status != 400 {
                     thread::sleep(Duration::from_millis(40));
                 }
             }
@@ -2635,6 +2676,7 @@ mod tests {
             api_error(&reply, status, code);
         }
         assert!(door.asks.try_recv().is_err());
+        assert!(network.asks.try_recv().is_err());
         server.set_nonblocking(true).unwrap();
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
@@ -2699,6 +2741,81 @@ mod tests {
     }
 
     #[test]
+    fn lan_requests_check_the_route_then_tls_before_keys_profile_or_capacity() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        for require_key in [false, true] {
+            for api in [None, offers(server.local_addr().unwrap())] {
+                let modular = api.is_some();
+                let (door, link) = lan(&cache, api, require_key);
+                door.allowed.add(ROBOT).unwrap();
+                let key = key(&link);
+                let tls = || lan_tls(&cache, &link);
+                let _phone = talk(&link, key, tls()).unwrap();
+                let web = "Origin: null\r\nX-Forwarded-Proto: https\r\n";
+                let auth = format!("Authorization: Bearer {key}\r\n");
+                let ask = |line: &str, headers: &str| {
+                    let head = format!("{line} HTTP/1.1\r\n{web}{headers}\r\n");
+                    let reply = request(&link, &head);
+                    assert!(!reply.contains(key) && !reply.contains("kokoro"));
+                    reply
+                };
+                api_error(&ask("GET /v1/missing", &auth), 404, "not_found");
+                api_error(
+                    &ask("GET /v1/audio/speech", &auth),
+                    405,
+                    "method_not_allowed",
+                );
+                api_error(&ask("GET /v1/realtime", &auth), 400, "invalid_request");
+                let preflight = ask("OPTIONS /v1/realtime?key=wrong", &auth);
+                assert!(preflight.starts_with("HTTP/1.1 204 "));
+                assert!(preflight.contains("Access-Control-Allow-Methods: GET\r\n"));
+                assert!(preflight.contains("Access-Control-Allow-Private-Network: true\r\n"));
+
+                for (line, fields) in [
+                    ("GET /v1/models", ""),
+                    ("GET /v1/audio/voices", ""),
+                    ("POST /v1/audio/speech", ""),
+                    ("POST /v1/audio/transcriptions", ""),
+                    ("GET /v1/realtime", UPGRADE),
+                ] {
+                    let headers = format!("{fields}{auth}");
+                    let with_key = format!("{line}?key={key}");
+                    for reply in [
+                        ask(line, &headers),
+                        ask(&with_key, fields),
+                        ask(&with_key, &headers),
+                    ] {
+                        api_error(&reply, 403, "tls_required");
+                    }
+                    let encrypted = |route: &str, fields: &str| {
+                        exchange(tls(), &format!("{route} HTTP/1.1\r\n{web}{fields}\r\n"))
+                    };
+                    api_error(
+                        &encrypted(&with_key, &headers),
+                        400,
+                        "ambiguous_credentials",
+                    );
+                    let reply = encrypted(line, &headers);
+                    match line {
+                        "GET /v1/models" => assert!(reply.starts_with("HTTP/1.1 200 ")),
+                        _ if !modular => api_error(&reply, 400, "unsupported_profile"),
+                        "GET /v1/audio/voices" => assert!(reply.ends_with(VOICES)),
+                        _ => api_error(&reply, 409, "busy"),
+                    }
+                }
+                let offer =
+                    format!("{UPGRADE}Sec-WebSocket-Protocol: realtime, {KEY_PROTOCOL}{key}\r\n");
+                api_error(&ask("GET /v1/realtime", &offer), 403, "tls_required");
+                assert!(door.asks.try_recv().is_err());
+            }
+        }
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
     fn require_key_skips_the_robot_prompt_and_preserves_saved_approvals() {
         let cache = cache();
         let server = model_server();
@@ -2711,11 +2828,20 @@ mod tests {
                 let (door, link) = lan(&cache, api, true);
                 assert_eq!(status(plain(&link, key(&link))), 404);
                 for credential in [None, Some("DUMMY"), Some("unused"), Some("wrong")] {
-                    assert_eq!(status(realtime(&link, "", credential, None)), 401);
+                    assert_eq!(status(realtime(&link, "", credential, None)), 403);
+                    let auth = credential
+                        .map_or(String::new(), |v| format!("Authorization: Bearer {v}\r\n"));
+                    let head = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}{auth}\r\n");
+                    api_refusal(
+                        &exchange(lan_tls(&cache, &link), &head),
+                        401,
+                        "invalid_api_key",
+                    );
                 }
                 let query = format!("?key={}", key(&link));
-                assert_eq!(status(realtime(&link, &query, Some(key(&link)), None)), 400);
-                let keyed = realtime(&link, &query, None, None);
+                assert_eq!(status(realtime(&link, &query, Some(key(&link)), None)), 403);
+                let url = format!("wss://{}/v1/realtime{query}", address(&link));
+                let keyed = handshake(url, lan_tls(&cache, &link));
                 if modular {
                     assert_eq!(keyed.unwrap().read().unwrap().to_text().unwrap(), "created");
                 } else {
@@ -2747,7 +2873,12 @@ mod tests {
             ] {
                 for auth in ["", "Authorization: Bearer DUMMY\r\n"] {
                     let head = format!("{route} HTTP/1.1\r\nHost: device\r\n{auth}\r\n");
-                    api_refusal(&request(&link, &head), 401, "invalid_api_key");
+                    api_refusal(&request(&link, &head), 403, "tls_required");
+                    api_refusal(
+                        &exchange(lan_tls(&cache, &link), &head),
+                        401,
+                        "invalid_api_key",
+                    );
                 }
             }
             for (query, extra) in [
@@ -2756,6 +2887,7 @@ mod tests {
                 ("", "Authorization: Bearer unused\r\n"),
                 ("", "Authorization: Bearer dummy\r\n"),
                 ("", "Authorization: Bearer wrong\r\n"),
+                ("", "X-Forwarded-Proto: https\r\n"),
                 (
                     "",
                     "Sec-WebSocket-Protocol: realtime, openai-insecure-api-key.DUMMY\r\n",
@@ -2767,18 +2899,23 @@ mod tests {
                 ),
             ] {
                 let head = format!("GET /v1/realtime{query} HTTP/1.1\r\n{UPGRADE}{extra}\r\n");
-                api_refusal(&request(&link, &head), 401, "invalid_api_key");
+                api_refusal(&request(&link, &head), 403, "tls_required");
+                api_refusal(
+                    &exchange(lan_tls(&cache, &link), &head),
+                    401,
+                    "invalid_api_key",
+                );
             }
-            assert_eq!(status(realtime(&link, "", Some("DUMMY"), SITE)), 401);
+            assert_eq!(status(realtime(&link, "", Some("DUMMY"), SITE)), 403);
             assert_eq!(
                 status(realtime(&link, "?key=wrong", Some("DUMMY"), None)),
-                400
+                403
             );
             assert!(door.asks.try_recv().is_err());
         }
         let (liquid, link) = lan(&cache, None, false);
         assert_eq!(status(realtime(&link, "", None, None)), 404);
-        assert_eq!(status(realtime(&link, "", Some("wrong"), None)), 401);
+        assert_eq!(status(realtime(&link, "", Some("wrong"), None)), 403);
         assert!(liquid.asks.try_recv().is_err());
         server.set_nonblocking(true).unwrap();
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
@@ -3022,7 +3159,7 @@ mod tests {
         let mut socket = realtime(&later, "", Some("DUMMY"), None).unwrap();
         assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
         assert_eq!(status(realtime(&later, "", None, None)), 409);
-        assert_eq!(status(realtime(&later, "", None, SITE)), 401);
+        assert_eq!(status(realtime(&later, "", None, SITE)), 403);
         assert_eq!(status(plain(&later, "")), 404);
         assert!(door.asks.try_recv().is_err());
         fs::remove_dir_all(cache).unwrap();
@@ -3481,7 +3618,7 @@ mod tests {
         assert_eq!(trusted("127.0.0.1", false), Some(true));
         for private in ["192.168.1.7", "10.0.0.9", "172.16.3.4"] {
             assert_eq!(trusted(private, true), Some(true), "{private}");
-            // Enough for a robot with the key, not for the page.
+            // Only a direct robot may request approval in the clear.
             assert_eq!(trusted(private, false), Some(false), "{private}");
         }
         for elsewhere in ["8.8.8.8", "100.100.1.1", "198.18.0.1", "2001:db8::1"] {
