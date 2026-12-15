@@ -1036,6 +1036,7 @@ enum Refusal {
     NotFound,
     Method(&'static str),
     Upgrade,
+    UnsupportedProfile,
     Busy,
 }
 
@@ -1056,6 +1057,11 @@ impl Refusal {
                 "400 Bad Request",
                 "invalid_request",
                 "Use a WebSocket client for /v1/realtime and HTTP for other routes.",
+            ),
+            Self::UnsupportedProfile => (
+                "400 Bad Request",
+                "unsupported_profile",
+                "This model has no voice API. Try boubou serve kokoro:82m --local.",
             ),
             Self::Busy => (
                 "409 Conflict",
@@ -1171,22 +1177,19 @@ fn answer(
             return Refusal::Upgrade.send(&mut stream, cors, head_only);
         }
 
-        // A program on this computer can connect directly. Web pages still need access.
+        // Never prompt for a model without an API. Only a key holder can discover that.
         let own = peer.is_loopback() && !page;
-        let Some(api) = desk
-            .api
-            .as_ref()
-            .filter(|_| keyed() || (own || desk.lets_in(peer)) && !closed(socket))
-        else {
+        let api = desk.api.as_ref();
+        if !keyed() && (api.is_none() || !(own || desk.lets_in(peer)) || closed(socket)) {
             return Refusal::NotFound.send(&mut stream, cors, head_only);
-        };
+        }
         // Lists need no seat. A text waits for the texts before it. A visitor never waits.
-        let once = match route {
-            Route::Models => {
-                let models = serde_json::json!({
-                    "object": "list",
-                    "data": [{"id": MODEL, "object": "model", "created": 0, "owned_by": "boubou"}],
+        let (api, once) = match (route, api) {
+            (Route::Models, api) => {
+                let data = api.map(|_| {
+                    serde_json::json!({"id": MODEL, "object": "model", "created": 0, "owned_by": "boubou"})
                 });
+                let models = serde_json::json!({"object": "list", "data": data.as_slice()});
                 return respond(
                     &mut stream,
                     "200 OK",
@@ -1195,7 +1198,8 @@ fn answer(
                     Some(&models.to_string()),
                 );
             }
-            Route::Voices => {
+            (_, None) => return Refusal::UnsupportedProfile.send(&mut stream, cors, head_only),
+            (Route::Voices, Some(api)) => {
                 return respond(
                     &mut stream,
                     "200 OK",
@@ -1204,8 +1208,8 @@ fn answer(
                     Some(&api.voices),
                 );
             }
-            Route::Speech | Route::Transcriptions => true,
-            Route::Realtime => false,
+            (Route::Speech | Route::Transcriptions, Some(api)) => (api, true),
+            (Route::Realtime, Some(api)) => (api, false),
         };
         let _turn = if once {
             socket.set_read_timeout(Some(WAITING))?;
@@ -2094,7 +2098,7 @@ mod tests {
         // A model without a Realtime API has nothing to offer them.
         let (_other, other) = local();
         let other_key = format!("?key={}", self::key(&other));
-        assert_eq!(status(realtime(&other, &other_key, None, None)), 404);
+        assert_eq!(status(realtime(&other, &other_key, None, None)), 400);
 
         // A program on this computer needs neither the key nor a question.
         let mut own = realtime(&link, "", None, None).unwrap();
@@ -2317,6 +2321,43 @@ mod tests {
     }
 
     #[test]
+    fn only_a_key_holder_can_discover_that_liquid_has_no_api() {
+        let (door, link) = local();
+        let _phone = plain(&link, key(&link)).unwrap();
+        let ask = |route: &str, credential: &str| {
+            request(
+                &link,
+                &format!(
+                    "{route} HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {credential}\r\n\r\n"
+                ),
+            )
+        };
+        let listed = ask("GET /v1/models", key(&link));
+        assert!(listed.starts_with("HTTP/1.1 200 OK"));
+        assert!(listed.contains("Cache-Control: no-store"));
+        let (_, body) = listed.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            serde_json::json!({"object":"list", "data":[]})
+        );
+        for route in ["GET /v1/models", "POST /v1/audio/speech"] {
+            let refused = ask(route, "wrong");
+            api_error(&refused, 404, "not_found");
+            assert!(!refused.contains("kokoro"));
+        }
+        for route in [
+            "GET /v1/audio/voices",
+            "POST /v1/audio/speech",
+            "POST /v1/audio/transcriptions",
+        ] {
+            let unvoiced = ask(route, key(&link));
+            api_error(&unvoiced, 400, "unsupported_profile");
+            assert!(unvoiced.contains("boubou serve kokoro:82m --local"));
+        }
+        assert!(door.asks.try_recv().is_err());
+    }
+
+    #[test]
     fn a_text_is_read_aloud_by_the_model_server_while_its_program_holds_the_seat() {
         // A stand-in for the model server's voice. Once let, it answers with what it was sent.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2375,13 +2416,6 @@ mod tests {
         let got = format!("GET /v1/audio/speech?key={key} HTTP/1.1\r\n\r\n");
         let wrong = request(link, &got);
         assert!(wrong.starts_with("HTTP/1.1 405 ") && !wrong.contains(ANY_SITE));
-        // A model without a voice of its own to ask.
-        let (_other, other) = local();
-        for asked in [post(self::key(&other), ""), list(self::key(&other))] {
-            let unvoiced = request(&other, &asked);
-            assert!(unvoiced.starts_with("HTTP/1.1 404 "), "{unvoiced}");
-        }
-
         let program = ask();
         // The list needs no seat, so it is there while the voice reads.
         let listed = request(link, &list(key));
