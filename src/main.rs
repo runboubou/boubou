@@ -516,6 +516,7 @@ fn run() -> Result<()> {
                         None,
                         manual,
                         voice.as_ref(),
+                        language.is_some(),
                         &pipeline,
                         mailboxes,
                     );
@@ -574,6 +575,7 @@ fn run() -> Result<()> {
                     Some(&door),
                     false,
                     voice.as_ref(),
+                    language.is_some(),
                     &pipeline,
                     Vec::new(),
                 ),

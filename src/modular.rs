@@ -800,6 +800,7 @@ pub fn run(
     door: Option<&crate::serve::Options>,
     manual: bool,
     voice: Option<&crate::profiles::Voice>,
+    explicit_language: bool,
     pipeline: &[String],
     mailboxes: Vec<PathBuf>,
 ) -> Result<()> {
@@ -841,11 +842,16 @@ pub fn run(
     }
     // Later options replace earlier ones: the voice replaces the model's own speaker, and
     // pipeline options replace both.
+    command.env_remove("BOUBOU_REPLY_LANGUAGE");
     if let Some(voice) = voice {
         if id.starts_with("qwen3-tts:") && cloned.iter().any(|(clone, _)| *clone == voice.0) {
             command.env("BOUBOU_VOICE", &voice.0);
         }
-        command.args(speech(id, voice, &cloned));
+        let (options, language) = speech(id, voice, &cloned, explicit_language);
+        command.args(options);
+        if let Some(language) = language {
+            command.env("BOUBOU_REPLY_LANGUAGE", language);
+        }
     }
     command
         .args(pipeline)
@@ -889,32 +895,29 @@ pub fn run(
     result
 }
 
-/// The runner's system prompt, upstream's default with Boubou's name, which `voice.py` extends
-/// the same way.
-const PROMPT: &str = "You are Boubou, a helpful and friendly AI voice assistant. You are polite, \
-                      respectful, and aim to provide concise responses of less than 20 words.";
-
-/// The pipeline options that make `voice` speak for `id` in its language. The runner finds a
-/// cloned voice by its name instead of a speaker option.
-fn speech(id: &str, voice: &profiles::Voice, cloned: &[profiles::Voice]) -> Vec<String> {
+/// The speech options and any fixed reply language that replaces the profile's default.
+fn speech(
+    id: &str,
+    voice: &profiles::Voice,
+    cloned: &[profiles::Voice],
+    explicit_language: bool,
+) -> (Vec<String>, Option<&'static str>) {
     let (name, language) = (voice.0.as_str(), voice.1);
     let lowercase = language.to_lowercase();
-    // Whether the language model is told the language, for a voice that speaks several.
-    let told;
-    let mut options = if id.starts_with("kokoro:") {
-        told = false;
+    let mut reply = Some(language);
+    let options = if id.starts_with("kokoro:") {
+        // On Whisper, Kokoro switches voices with the speaker's language.
+        if whisper(id) {
+            reply = None;
+        }
         // A Kokoro voice's first letter is its language code.
         vec!["--kokoro_voice", name, "--kokoro_lang_code", &name[..1]]
     } else if id.starts_with("kitten-tts:") {
-        told = false;
         vec!["--kitten_voice", name]
     } else if id.starts_with("pocket-tts:") {
         // The SDK finds a preset's voice state for the profile's config in the pinned snapshot.
-        // The profile's own prompt already names the config's language.
-        told = false;
         vec!["--pocket_tts_voice", name]
     } else if id.starts_with("phonon:") {
-        told = false;
         vec!["--phonon_tts_voice", name]
     } else if id.starts_with("supertonic:") {
         let code = profiles::SUPERTONIC_LANGUAGES
@@ -923,7 +926,6 @@ fn speech(id: &str, voice: &profiles::Voice, cloned: &[profiles::Voice]) -> Vec<
             .map_or("en", |(code, _)| *code);
         // Upstream reads each reply in the language Parakeet heard, and in this one when it
         // could not tell.
-        told = code != "en";
         vec![
             "--supertonic_tts_voice",
             name,
@@ -931,25 +933,21 @@ fn speech(id: &str, voice: &profiles::Voice, cloned: &[profiles::Voice]) -> Vec<
             code,
         ]
     } else {
-        // In its own language a speaker keeps its entry's way with languages; --language named
-        // any other. VoxCPM2 or OmniVoice reads a voice in a language Qwen3-TTS does not speak,
-        // so only the language model is told it.
-        let other = cloned.contains(voice) && reader(language) != Reader::Qwen;
-        told = other || !(profiles::VOICES.contains(&(name, language)) || cloned.contains(voice));
+        // The runner finds a cloned voice by its name instead of a speaker option.
         let mut options = Vec::new();
         if !cloned.iter().any(|(clone, _)| clone == name) {
             options.extend(["--qwen3_tts_speaker", name]);
         }
-        if told && !other {
+        if explicit_language {
             options.extend(["--qwen3_tts_language", &lowercase]);
+        } else if reader(language) == Reader::Qwen {
+            // Qwen speakers follow the profile unless --language was given. A clone read
+            // by VoxCPM2 or OmniVoice always needs its own language.
+            reply = None;
         }
         options
     };
-    let prompt = format!("{PROMPT} Always reply in {language}.");
-    if told {
-        options.extend(["--init_chat_prompt", &prompt]);
-    }
-    options.into_iter().map(String::from).collect()
+    (options.into_iter().map(String::from).collect(), reply)
 }
 
 /// What `boubou clone` prepares: Qwen3-TTS 0.6B Base weights, which clone, and Whisper, which
@@ -1094,72 +1092,78 @@ mod tests {
 
     #[test]
     fn a_voice_reaches_the_pipeline_with_its_language() {
-        let cloned = [("mom".to_owned(), "Chinese"), ("nok".to_owned(), "Thai")];
-        let speech = |id, name: &str, language| speech(id, &(name.to_owned(), language), &cloned);
-        let reply = |language| format!("{PROMPT} Always reply in {language}.");
+        let cache = std::env::temp_dir().join(format!("boubou-speech-{}", std::process::id()));
+        library::keep(&cache.join("voices"), "mom", "zh");
+        library::keep(&cache.join("voices"), "nok", "th");
+        let cloned = clones(&cache);
+        let options = |id, name, language, expected| {
+            let (model, voice) = profiles::Model::Modular(id)
+                .voiced(Some(name), language, &cache)
+                .unwrap();
+            let (options, reply) = speech(model.id(), &voice.unwrap(), &cloned, language.is_some());
+            assert_eq!(reply, expected, "{id} {name}");
+            options
+        };
         assert_eq!(
-            speech("kokoro:82m-whisper", "jf_alpha", "Japanese"),
-            ["--kokoro_voice", "jf_alpha", "--kokoro_lang_code", "j"]
+            options("kokoro:82m", "ef_dora", None, Some("Spanish")),
+            ["--kokoro_voice", "ef_dora", "--kokoro_lang_code", "e"]
         );
         assert_eq!(
-            speech("kitten-tts:mini-0.8", "Luna", "English"),
+            options("kokoro:82m-whisper", "ef_dora", None, None),
+            ["--kokoro_voice", "ef_dora", "--kokoro_lang_code", "e"]
+        );
+        assert_eq!(
+            options("kitten-tts:mini-0.8", "Luna", None, Some("English")),
             ["--kitten_voice", "Luna"]
         );
-        // The profile's own prompt names a Pocket TTS config's language.
         assert_eq!(
-            speech("pocket-tts:french_24l", "lola", "French"),
+            options("pocket-tts:french_24l", "lola", None, Some("French")),
             ["--pocket_tts_voice", "lola"]
         );
         assert_eq!(
-            speech("phonon:31m-en", "Old Mortlake", "English"),
+            options("phonon:31m-en", "Old Mortlake", None, Some("English")),
             ["--phonon_tts_voice", "Old Mortlake"]
         );
-        // Supertonic is told the language, and so is the language model unless it is English.
-        let english = [
-            "--supertonic_tts_voice",
-            "F1",
-            "--supertonic_tts_lang",
-            "en",
-        ];
-        assert_eq!(speech("supertonic:3", "F1", "English"), english);
-        let options = [
-            "--supertonic_tts_voice",
-            "M2",
-            "--supertonic_tts_lang",
-            "sv",
-        ];
         assert_eq!(
-            speech("supertonic:3", "M2", "Swedish"),
-            [&options[..], &["--init_chat_prompt", &reply("Swedish")]].concat()
+            options("supertonic:3", "F1", None, Some("English")),
+            [
+                "--supertonic_tts_voice",
+                "F1",
+                "--supertonic_tts_lang",
+                "en"
+            ]
         );
-        // A Qwen3-TTS speaker in its own language keeps its entry's way with languages.
+        assert_eq!(
+            options("supertonic:3", "M2", Some("sv"), Some("Swedish")),
+            [
+                "--supertonic_tts_voice",
+                "M2",
+                "--supertonic_tts_lang",
+                "sv"
+            ]
+        );
         let whisper = "qwen3-tts:0.6b-customvoice-whisper";
         let anna = ["--qwen3_tts_speaker", "Ono_Anna"];
-        assert_eq!(speech(whisper, "Ono_Anna", "Japanese"), anna);
-        assert!(speech(whisper, "mom", "Chinese").is_empty());
-        // VoxCPM2 reads a voice cloned in a language Qwen3-TTS does not speak: only the language
-        // model is told it.
+        // The same speaker follows the user unless --language pins a language, even her own.
+        assert_eq!(options(whisper, "ono_anna", None, None), anna);
+        for (code, language) in [("ja", "Japanese"), ("de", "German")] {
+            assert_eq!(
+                options(whisper, "ono_anna", Some(code), Some(language)),
+                [
+                    &anna[..],
+                    &["--qwen3_tts_language", &language.to_lowercase()]
+                ]
+                .concat()
+            );
+        }
+        assert!(options(whisper, "mom", None, None).is_empty());
         assert_eq!(
-            speech(whisper, "nok", "Thai"),
-            ["--init_chat_prompt", &reply("Thai")]
+            options(whisper, "mom", Some("de"), Some("German")),
+            ["--qwen3_tts_language", "german"]
         );
-        // In another, Qwen3-TTS and the language model are told which.
-        let german = ["--qwen3_tts_language", "german", "--init_chat_prompt"];
-        assert_eq!(
-            speech(whisper, "Ono_Anna", "German"),
-            [&anna[..], &german, &[&reply("German")]].concat()
-        );
-        assert_eq!(
-            speech(whisper, "mom", "German"),
-            [&german[..], &[&reply("German")]].concat()
-        );
-        // The prompt Boubou extends is the one the runner extends.
-        let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/qwen/voice.py");
-        let runner = fs::read_to_string(runner).unwrap();
-        let (_, prompt) = runner.split_once("PROMPT = (").unwrap();
-        let (prompt, _) = prompt.split_once(')').unwrap();
-        let prompt: String = prompt.split('"').skip(1).step_by(2).collect();
-        assert_eq!(prompt, PROMPT);
+        // A clone read by VoxCPM2 fixes the reply language without changing Qwen's options.
+        assert!(options(whisper, "nok", None, Some("Thai")).is_empty());
+        fs::remove_dir_all(&cache).unwrap();
     }
 
     #[test]
