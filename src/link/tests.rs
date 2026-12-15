@@ -1680,6 +1680,28 @@ fn reading() -> Game {
 }
 
 #[test]
+fn a_later_failure_without_audio_does_not_cut_off_the_previous_reading() {
+    let mut game = reading();
+    game.link.out.silence = false;
+    game.step(0);
+    assert_eq!(game.runner.played, [vec![1, -2]]);
+    // The device is still playing the first line when another event fails.
+    game.runner.replies.push_back(text_reply(""));
+    game.send(json!({"t":"event","id":"g2","gen":1,"kind":"bell","facts":{}}));
+    game.runner.events.back_mut().unwrap()["response"]["status"] = json!("failed");
+    game.step(0);
+    assert!(!game.link.out.silence);
+    assert_eq!(game.runner.readings.len(), 2);
+    // The second synthesis fails before its first sample.
+    game.runner.events.remove(1);
+    game.runner.events.back_mut().unwrap()["response"]["status"] = json!("failed");
+    game.step(0);
+    assert!(!game.link.out.silence);
+    assert_eq!(game.runner.played, [vec![1, -2]]);
+    assert_eq!(game.says().len(), 2);
+}
+
+#[test]
 fn a_failed_reading_keeps_the_subtitle_and_releases_waiting_work_once() {
     for status in ["failed", "cancelled", "rejected", "timeout"] {
         let mut game = reading();
@@ -1692,6 +1714,7 @@ fn a_failed_reading_keeps_the_subtitle_and_releases_waiting_work_once() {
             .extend([text_reply("Welcome."), text_reply("23")]);
         if status != "rejected" {
             game.link.runner_event(&created, game.now);
+            assert_eq!(game.link.runner_event(&audio, game.now), Some(vec![1, -2]));
         }
         if status == "timeout" {
             for _ in 0..29 {
@@ -1725,7 +1748,7 @@ fn a_failed_reading_keeps_the_subtitle_and_releases_waiting_work_once() {
             }
             game.link.runner_event(&end, game.now);
         }
-        assert!(game.link.out.silence);
+        assert_eq!(game.link.out.silence, status != "rejected");
         for _ in 0..3 {
             game.step(0);
             assert!(game.link.runner_event(&audio, game.now).is_none());

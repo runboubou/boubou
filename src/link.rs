@@ -216,6 +216,8 @@ struct Response {
     id: Option<String>,
     target: Target,
     text: String,
+    /// Until the first sample, queued playback belongs to an earlier reply.
+    audio_started: bool,
     /// Call id, name and arguments, as the model gave them.
     calls: Vec<(String, String, String)>,
     deadline: Instant,
@@ -944,6 +946,7 @@ impl Epoch {
             id: None,
             target,
             text: String::new(),
+            audio_started: false,
             calls: Vec::new(),
             deadline,
         });
@@ -1144,10 +1147,11 @@ impl Epoch {
 
     fn expire_response(&mut self, out: &mut Out, now: Instant) {
         self.expire_ask(out, now);
-        if self.response.as_ref().is_some_and(|r| {
-            matches!(r.target, Target::Reply(_) | Target::Fallback) && now >= r.deadline
-        }) {
-            out.silence = true;
+        if let Some(response) = &self.response
+            && matches!(response.target, Target::Reply(_) | Target::Fallback)
+            && now >= response.deadline
+        {
+            out.silence |= response.audio_started;
             if let Some(Target::Reply(reply)) = self.interrupt(out, now) {
                 out.note(format!("The reply to {} timed out", reply.turn));
                 self.fail(reply, out);
@@ -1229,6 +1233,7 @@ impl Epoch {
                         tools: speech.tools,
                     }),
                     text: String::new(),
+                    audio_started: false,
                     calls: Vec::new(),
                     deadline: now + REPLY_LIMIT,
                 });
@@ -1271,6 +1276,7 @@ impl Epoch {
             if samples.is_empty() || !tail.is_empty() {
                 return None;
             }
+            response.audio_started = true;
             response.deadline = now + REPLY_LIMIT;
             return Some(samples.iter().copied().map(i16::from_le_bytes).collect());
         }
@@ -1321,9 +1327,7 @@ impl Epoch {
             calls,
             ..
         } = response;
-        if status != "completed" && matches!(target, Target::Reply(_) | Target::Fallback) {
-            out.silence = true;
-        }
+        out.silence |= status != "completed" && response.audio_started;
         if matches!(target, Target::Fallback) {
             return;
         }
