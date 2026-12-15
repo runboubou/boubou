@@ -1066,9 +1066,8 @@ fn valid_protocols(headers: &[httparse::Header<'_>]) -> bool {
         if name.starts_with(KEY_PROTOCOL) {
             // Count repeated key offers with the other credentials after upgrade validation.
             keyed = true;
-        } else if name
-            .to_ascii_lowercase()
-            .starts_with("openai-insecure-api-key")
+        } else if name.eq_ignore_ascii_case("openai-insecure-api-key")
+            || name.to_ascii_lowercase().starts_with(KEY_PROTOCOL)
             || !names.insert(name)
         {
             return false;
@@ -2309,7 +2308,7 @@ mod tests {
         let offer = format!("openai-insecure-api-key.{key}");
         let standard = format!("Sec-WebSocket-Protocol: realtime, {offer}\r\n");
         let split = format!(
-            "Sec-WebSocket-Protocol: {offer}\r\nsec-websocket-protocol: realtime, example\r\n"
+            "Sec-WebSocket-Protocol: {offer}\r\nsec-websocket-protocol: realtime, openai-insecure-api-keyboard\r\n"
         );
         let bearer = format!("Authorization: Bearer {key}\r\n");
         let other = "sec-websocket-protocol: example\r\n";
