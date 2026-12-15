@@ -324,9 +324,9 @@ def check_provider(voice):
         voice["order_replies"](SimpleNamespace(handlers=[model, processor, speaker],
                                                text_prompt_queue=prompts, cancel_scope=scope))
 
-        def run():
+        def run(**options):
             scope.new_response()
-            response = dict(instructions="Say hello.", output_modalities=["text"])
+            response = dict(instructions="Say hello.", output_modalities=["text"], **options)
             prompts.put(GenerateResponseRequest(runtime_config=config, response=response))
             for output in model.process(prompts.get_nowait()):
                 yield output
@@ -370,6 +370,13 @@ def check_provider(voice):
 
             # Exercise each SDK's actual retry loop without contacting a server.
             client = model._streaming_client() if stream and hasattr(model, "_streaming_client") else model.client
+            with (patch.object(client._client, "send", side_effect=ReadError("Connection closed")) as send,
+                  patch.object(client, "_sleep_for_retry") as retry):
+                notes = {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "West wing."}]}
+                *_, end = run(conversation="none", tools=[], input=[notes])
+                assert end.error and send.call_count == 1 and not retry.called
+            # An isolated request leaves the next ordinary reply's retry policy intact.
             with (patch.object(client._client, "send", side_effect=ReadError("Connection closed")) as send,
                   patch.object(client, "_sleep_for_retry", side_effect=lambda **kw: scope.cancel()) as retry):
                 end, = run()
