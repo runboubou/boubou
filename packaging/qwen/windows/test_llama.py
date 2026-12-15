@@ -1,18 +1,121 @@
 """Exercise Windows llama.cpp packaging with tiny archives and no network."""
 
+import ctypes
 import hashlib
 import io
 import os
 import stat
+import traceback
 import unittest
 import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import build_llama
 import check_llama
+import cuda_device
+
+LUID = 0xFEDCBA9800001200
+GPU = "GPU-00112200-4455-6677-8899-aabbccddeeff"
+
+
+class CudaTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, SystemRoot="Windows"))
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        # Nonordinal handles, a matching LowPart, and two nodes on one adapter.
+        self.cards = {
+            84: (LUID ^ (1 << 32), 1 << 31, b"a" * 16),
+            17: (LUID, 1, b"b" * 16),
+            59: (LUID, 1 << 31, bytes.fromhex("00112200445566778899aabbccddeeff")),
+        }
+
+        self.system = Path(Path.cwd().anchor) / "TestOS" / "System32"
+
+        def directory(out, size):
+            out.value = str(self.system)
+            return len(out.value)
+
+        def write(out, data):
+            ctypes.memmove(out, data, len(data))
+            return 0
+
+        def luid(out, mask, device):
+            adapter, bits, _ = self.cards[device.value]
+            write(out, adapter.to_bytes(8, "little"))
+            return write(mask, bits.to_bytes(4, "little"))
+
+        self.kernel = SimpleNamespace(GetSystemDirectoryW=Mock(side_effect=directory))
+        self.api = {
+            "cuInit": Mock(return_value=0),
+            "cuDeviceGetCount": Mock(side_effect=lambda out: write(out, len(self.cards).to_bytes(4, "little"))),
+            "cuDeviceGet": Mock(side_effect=lambda out, i: write(out, list(self.cards)[i].to_bytes(4, "little"))),
+            "cuDeviceGetLuid": Mock(side_effect=luid),
+            "cuDeviceGetUuid_v2": Mock(side_effect=lambda out, dev: write(out, self.cards[dev.value][2])),
+        }
+
+        def load(name, winmode):
+            return self.kernel if name == "kernel32.dll" else SimpleNamespace(**self.api)
+
+        self.load = self.enterContext(patch("ctypes.WinDLL", side_effect=load, create=True))
+
+    def test_match_full_luid_and_node_in_either_order(self):
+        self.assertEqual(cuda_device.cuda_uuid(LUID, 31), GPU)
+        self.load.assert_has_calls([
+            call("kernel32.dll", winmode=0x800),
+            call(str(self.system / "nvcuda.dll"), winmode=0x800),
+        ])
+        self.api["cuInit"].assert_called_once_with(0)
+        self.cards = dict(reversed(self.cards.items()))
+        self.assertEqual(cuda_device.cuda_uuid(LUID, 31), GPU)
+        self.assertEqual(cuda_device.cuda_uuid(LUID, 0), "GPU-62626262-6262-6262-6262-626262626262")
+
+    def test_missing_ambiguous_or_invalid_identity(self):
+        target = self.cards[59]
+        for cards in (
+            {}, {17: self.cards[17], 84: self.cards[84]},
+            {59: target, 8: (LUID, 1 << 31, b"c" * 16)},
+            {59: target, 8: (LUID, 2, target[2])},
+            {59: (LUID, 1 << 31, bytes(16))},
+            {59: (LUID, (1 << 31) | 1, target[2])},
+            {59: (LUID, 0, target[2])}, {59: (0, 1 << 31, target[2])},
+        ):
+            with self.subTest(cards=cards), self.assertRaises(ValueError):
+                self.cards = cards
+                cuda_device.cuda_uuid(LUID, 31)
+
+    def test_missing_or_failed_driver_calls(self):
+        for name in list(self.api):
+            with self.subTest(name=name), patch.dict(self.api):
+                del self.api[name]
+                with self.assertRaisesRegex(ValueError, "unavailable"):
+                    cuda_device.cuda_uuid(LUID, 31)
+                self.api[name] = Mock(return_value=1)
+                with self.assertRaisesRegex(ValueError, "Could not"):
+                    cuda_device.cuda_uuid(LUID, 31)
+        for size in (0, 260):
+            with patch.object(self.kernel, "GetSystemDirectoryW", return_value=size), self.assertRaises(ValueError):
+                cuda_device.cuda_uuid(LUID, 31)
+        self.api["cuDeviceGetLuid"].side_effect = OSError(GPU)
+        self.load.side_effect = [self.kernel, SimpleNamespace(**self.api), self.kernel, OSError(GPU)]
+        for failure in ("call", "load"):
+            with self.subTest(failure=failure), self.assertRaisesRegex(ValueError, "unavailable") as error:
+                cuda_device.cuda_uuid(LUID, 31)
+            self.assertNotIn(GPU, "".join(traceback.format_exception(error.exception)))
+
+    def test_invalid_or_filtered_selection_never_loads_driver(self):
+        for luid, node in (
+            (None, 0), (0, 0), (-1, 0), (2**64, 0), (True, 0), ("123", 0),
+            (LUID, None), (LUID, -1), (LUID, 32), (LUID, False), (LUID, 1.0),
+        ):
+            with self.subTest(luid=luid, node=node), self.assertRaises(ValueError):
+                cuda_device.cuda_uuid(luid, node)
+        for value in ("", "0", GPU):
+            with patch.dict(os.environ, CUDA_VISIBLE_DEVICES=value), self.assertRaises(ValueError):
+                cuda_device.cuda_uuid(LUID, 31)
+        self.load.assert_not_called()
 
 
 def pin(data):
