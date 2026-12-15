@@ -18,7 +18,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use protocol::*;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -36,8 +36,8 @@ const STALE: Duration = Duration::from_secs(2);
 const FULL: usize = 8_192;
 /// A spoken reply may go this long without progress. An ask has this long in total.
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
-/// A lost cancellation acknowledgement ends the session rather than risking overlap.
-const CANCEL_LIMIT: Duration = Duration::from_secs(10);
+/// End a session that cannot confirm its inputs, settings or cancellation.
+const ACK_LIMIT: Duration = Duration::from_secs(10);
 /// How long after the release the runner may take to report speech it heard in a held turn.
 const NO_SPEECH: Duration = Duration::from_secs(2);
 const TURNS_KEPT: usize = 20;
@@ -156,8 +156,7 @@ struct Epoch {
     /// Keep a cancelled request here until the runner acknowledges it.
     response: Option<Response>,
     requests: u64,
-    /// Conversation items awaiting conversation.item.created.
-    receipts: HashSet<String>,
+    receipts: Vec<Receipt>,
     next: VecDeque<Next>,
     /// An app request waiting for speech, replies and tool results, with its deadline.
     ask: Option<(Ask, Instant)>,
@@ -193,6 +192,20 @@ struct GameStatus {
     paused: bool,
     state: Flat,
     offered: Vec<String>,
+}
+
+/// Items echo their ID. Session updates are acknowledged in order without a client ID.
+struct Receipt {
+    id: String,
+    kind: Write,
+    deadline: Instant,
+}
+
+#[derive(PartialEq)]
+enum Write {
+    Session,
+    Item,
+    DiscardedCall,
 }
 
 struct Response {
@@ -354,7 +367,7 @@ impl Link {
             model: None,
             error: refusal.clone(),
         };
-        if let (
+        let session = if let (
             Ready::Talk {
                 model,
                 tier,
@@ -373,10 +386,10 @@ impl Link {
             if let Some(voice) = hello.voices.get(engine) {
                 session["audio"] = json!({"output": {"voice": voice}});
             }
-            self.out
-                .runner
-                .push(json!({"type": "session.update", "session": session}));
-        }
+            Some(session)
+        } else {
+            None
+        };
         self.out.note(format!(
             "Epoch {} opened: {} {}, mod {}{}",
             message.e,
@@ -410,7 +423,7 @@ impl Link {
             r#gen: 0,
             response: None,
             requests: 0,
-            receipts: HashSet::new(),
+            receipts: Vec::new(),
             next: VecDeque::new(),
             ask: None,
             calls: HashMap::new(),
@@ -422,6 +435,9 @@ impl Link {
             items: HashMap::new(),
             understood: HashMap::new(),
         };
+        if let Some(session) = session {
+            epoch.write(Write::Session, session, &mut self.out, now);
+        }
         epoch.queue(Body::Welcome(welcome));
         self.epoch = Some(epoch);
     }
@@ -469,7 +485,7 @@ impl Link {
                 out.record(&event.id, input, now);
                 epoch.next.push_back(Next::Event(event));
             }
-            Body::Result(outcome) if talking => epoch.result(outcome, out),
+            Body::Result(outcome) if talking => epoch.result(outcome, out, now),
             Body::Ask(ask) if talking => epoch.ask(ask, now),
             Body::Report(report) => self.out.report = Some(report),
             body => out.note(format!(
@@ -489,12 +505,8 @@ impl Link {
             return self.close("the game stopped sending its status");
         }
         if epoch.talking {
-            if epoch
-                .response
-                .as_ref()
-                .is_some_and(|r| matches!(r.target, Target::Cancelled { .. }) && now >= r.deadline)
-            {
-                return self.close("the runner did not acknowledge cancellation");
+            if epoch.missing_ack(now) {
+                return self.close("the runner did not acknowledge a request");
             }
             epoch.expire(out, now);
             epoch.start_next(out, now);
@@ -560,6 +572,25 @@ impl Link {
         let (Some(epoch), out) = (&mut self.epoch, &mut self.out) else {
             return None;
         };
+        // A missing or rejected write leaves the conversation or tool selection uncertain.
+        // Never answer from a partial turn or retry an action in a new session.
+        if epoch.missing_ack(now) {
+            self.close("the runner did not acknowledge a request");
+            return None;
+        }
+        if event["type"] == "error"
+            && let Some(id) = event["error"]["event_id"].as_str()
+            && let Some(index) = epoch.receipts.iter().position(|receipt| receipt.id == id)
+        {
+            // Some runners roll back unfinished calls, others still need an output.
+            // Only a cleanup for such a call may find the call already gone.
+            if epoch.receipts.remove(index).kind != Write::DiscardedCall
+                || event["error"]["type"] != "invalid_conversation_item"
+            {
+                self.close("the runner rejected an item or session update");
+            }
+            return None;
+        }
         epoch.runner_event(event, out, now)
     }
 
@@ -666,25 +697,41 @@ fn user_message(text: &str) -> Value {
     json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
 }
 
+fn function_output(call: &str, output: &str) -> Value {
+    json!({"type": "function_call_output", "call_id": call, "output": output})
+}
+
 impl Epoch {
     fn request_id(&mut self) -> String {
         self.requests += 1;
         format!("boubou_{}_{}", self.e, self.requests)
     }
 
-    fn item(&mut self, mut item: Value, out: &mut Out) {
-        let id = self.request_id();
-        item["id"] = json!(id);
-        out.runner
-            .push(json!({"type": "conversation.item.create", "event_id": id, "item": item}));
-        self.receipts.insert(id);
+    fn missing_ack(&self, now: Instant) -> bool {
+        self.receipts.first().is_some_and(|r| now >= r.deadline)
+            || self
+                .response
+                .as_ref()
+                .is_some_and(|r| matches!(r.target, Target::Cancelled { .. }) && now >= r.deadline)
     }
 
-    fn output(&mut self, call: &str, output: &str, out: &mut Out) {
-        self.item(
-            json!({"type": "function_call_output", "call_id": call, "output": output}),
-            out,
-        );
+    fn write(&mut self, kind: Write, mut body: Value, out: &mut Out, now: Instant) {
+        let id = self.request_id();
+        out.runner.push(if kind == Write::Session {
+            json!({"type": "session.update", "event_id": id, "session": body})
+        } else {
+            body["id"] = json!(id);
+            json!({"type": "conversation.item.create", "event_id": id, "item": body})
+        });
+        self.receipts.push(Receipt {
+            id,
+            kind,
+            deadline: now + ACK_LIMIT,
+        });
+    }
+
+    fn output(&mut self, call: &str, output: &str, out: &mut Out, now: Instant) {
+        self.write(Write::Item, function_output(call, output), out, now);
     }
 
     /// Adds a message to send. A new `say` replaces any unacknowledged one of its turn, and a
@@ -766,7 +813,7 @@ impl Epoch {
             return None;
         }
         out.runner.push(json!({"type": "response.cancel"}));
-        response.deadline = now + CANCEL_LIMIT;
+        response.deadline = now + ACK_LIMIT;
         let settle_calls = matches!(response.target, Target::Reply(_));
         Some(std::mem::replace(
             &mut response.target,
@@ -801,8 +848,13 @@ impl Epoch {
         out.shown.push(Shown::Input(turn.input.clone()));
         out.record(&turn.id, turn.input.clone(), now);
         let state = serde_json::to_string(&turn.state).expect("state serializes");
-        self.item(user_message(&format!("{STATE_MARK} {state}")), out);
-        self.item(user_message(&turn.input), out);
+        self.write(
+            Write::Item,
+            user_message(&format!("{STATE_MARK} {state}")),
+            out,
+            now,
+        );
+        self.write(Write::Item, user_message(&turn.input), out, now);
         let tools = self.offered(&turn.offered);
         let (turn, r#gen) = (turn.id, turn.r#gen);
         self.next
@@ -826,9 +878,14 @@ impl Epoch {
                 (game.state.clone(), game.offered.clone())
             });
         let state = serde_json::to_string(&state).expect("state serializes");
-        self.item(user_message(&format!("{STATE_MARK} {state}")), out);
+        self.write(
+            Write::Item,
+            user_message(&format!("{STATE_MARK} {state}")),
+            out,
+            now,
+        );
         let tools = self.offered(&offered);
-        self.offer(&tools, out);
+        self.offer(&tools, out, now);
         self.speaking = Some(Speech {
             turn,
             r#gen: self.r#gen,
@@ -839,7 +896,7 @@ impl Epoch {
         });
     }
 
-    fn offer(&mut self, tools: &[String], out: &mut Out) {
+    fn offer(&mut self, tools: &[String], out: &mut Out, now: Instant) {
         if self.tools != tools {
             let entries: Vec<Value> = tools
                 .iter()
@@ -853,10 +910,12 @@ impl Epoch {
                     })
                 })
                 .collect();
-            out.runner.push(json!({
-                "type": "session.update",
-                "session": {"type": "realtime", "tools": entries},
-            }));
+            self.write(
+                Write::Session,
+                json!({"type": "realtime", "tools": entries}),
+                out,
+                now,
+            );
             self.tools = tools.to_vec();
         }
     }
@@ -876,7 +935,7 @@ impl Epoch {
         });
     }
 
-    fn result(&mut self, outcome: Outcome, out: &mut Out) {
+    fn result(&mut self, outcome: Outcome, out: &mut Out, now: Instant) {
         let Some(call) = self.calls.remove(&outcome.call) else {
             return out.note(format!("A result for an unknown call {}", outcome.call));
         };
@@ -886,7 +945,7 @@ impl Epoch {
             Some(reason) => format!("{status}: {reason}"),
             None => status.to_owned(),
         };
-        self.output(&outcome.call, &output, out);
+        self.output(&outcome.call, &output, out, now);
         if let Some(record) = out.turn(&call.turn) {
             record.result = output;
         }
@@ -955,7 +1014,7 @@ impl Epoch {
                     if let Some(call) = &event.call {
                         item += &format!(" (call {call})");
                     }
-                    self.item(user_message(&item), out);
+                    self.write(Write::Item, user_message(&item), out, now);
                     self.next.push_front(Next::Reply(ReplyTo {
                         turn: event.id,
                         r#gen: event.r#gen,
@@ -968,7 +1027,11 @@ impl Epoch {
                         // An event or follow-up can disable tools for just this reply.
                         json!({"tools": []})
                     } else {
-                        self.offer(&reply.tools, out);
+                        self.offer(&reply.tools, out, now);
+                        if !self.receipts.is_empty() {
+                            self.next.push_front(Next::Reply(reply));
+                            return;
+                        }
                         json!({})
                     };
                     return self.request(Target::Reply(reply), response, out, now + REPLY_LIMIT);
@@ -1081,8 +1144,16 @@ impl Epoch {
             self.understood.insert(turn, heard.into());
             return None;
         }
+        if kind == "session.updated" {
+            if let Some(index) = self.receipts.iter().position(|r| r.kind == Write::Session) {
+                self.receipts.remove(index);
+            }
+            return None;
+        }
         if kind == "conversation.item.created" {
-            self.receipts.remove(event["item"]["id"].as_str()?);
+            let id = event["item"]["id"].as_str()?;
+            self.receipts
+                .retain(|r| r.kind == Write::Session || r.id != id);
             return None;
         }
         let request = event["response"]["metadata"]["boubou_request"].as_str();
@@ -1116,7 +1187,9 @@ impl Epoch {
                     calls: Vec::new(),
                     deadline: now + REPLY_LIMIT,
                 });
-                if speech.cancelled {
+                // Held speech starts a response automatically. Suppress it too if
+                // its context or selected tools have not been confirmed.
+                if speech.cancelled || !self.receipts.is_empty() {
                     self.interrupt(out, now);
                 }
             }
@@ -1127,7 +1200,6 @@ impl Epoch {
             // do have one. Never include a runner's message (possibly app input) in a report.
             out.note("The runner reported an error.".into());
             let request = event["error"]["event_id"].as_str()?;
-            self.receipts.remove(request);
             if let Some(response) = self
                 .response
                 .take_if(|r| r.id.is_none() && r.request.as_deref() == Some(request))
@@ -1217,7 +1289,12 @@ impl Epoch {
                 "failed: the reply did not finish"
             };
             for (call, ..) in &calls {
-                self.output(call, output, out);
+                let kind = if status == "completed" {
+                    Write::Item
+                } else {
+                    Write::DiscardedCall
+                };
+                self.write(kind, function_output(call, output), out, now);
             }
             if !cancelled && let Target::Reply(reply) = target {
                 self.fail(reply, out);
@@ -1239,7 +1316,7 @@ impl Epoch {
         if let Some((call, name, arguments)) = calls.next() {
             match serde_json::from_str(&arguments) {
                 _ if !tools.contains(&name) => {
-                    self.output(&call, "refused: tool was not offered", out);
+                    self.output(&call, "refused: tool was not offered", out, now);
                     if !tools.is_empty() {
                         self.refused(turn, r#gen, tools);
                     }
@@ -1266,13 +1343,13 @@ impl Epoch {
                     self.queue(Body::Act(act));
                 }
                 _ => {
-                    self.output(&call, "refused: arguments are not a JSON object", out);
+                    self.output(&call, "refused: arguments are not a JSON object", out, now);
                     self.refused(turn, r#gen, tools);
                 }
             }
         }
         for (call, ..) in calls {
-            self.output(&call, "refused: one action at a time", out);
+            self.output(&call, "refused: one action at a time", out, now);
         }
     }
 
@@ -1533,7 +1610,9 @@ impl Game {
                 for event in link.out.runner.drain(..) {
                     session.send_event(event)?;
                 }
-                while let Some(event) = session.read()? {
+                // As in the microphone loop, leave time for keys, heartbeats and deadlines.
+                for _ in 0..64 {
+                    let Some(event) = session.read()? else { break };
                     if let Some(pcm) = link.runner_event(&event, Instant::now()) {
                         speaker.chunks.push_back(pcm);
                     }

@@ -95,6 +95,8 @@ impl Runner {
             match event["type"].as_str().unwrap() {
                 "session.update" => {
                     self.sessions.push(event["session"].clone());
+                    self.events
+                        .push_back(json!({"type": "session.updated", "session": event["session"]}));
                     if let Some(tools) = event["session"]["tools"].as_array() {
                         let name = |tool: &Value| tool["name"].as_str().unwrap().to_owned();
                         self.tools = tools.iter().map(name).collect();
@@ -137,11 +139,9 @@ impl Runner {
     /// Simulate the short round trips for items without finishing a model request.
     fn exchange(&mut self, link: &mut Link, now: Instant) {
         self.take(link);
-        while self
-            .events
-            .front()
-            .is_some_and(|e| e["type"] == "conversation.item.created")
-        {
+        while self.events.front().is_some_and(|e| {
+            e["type"] == "conversation.item.created" || e["type"] == "session.updated"
+        }) {
             link.runner_event(&self.events.pop_front().unwrap(), now);
             link.tick(now);
             self.take(link);
@@ -688,6 +688,104 @@ fn an_ask_waits_for_a_reply_the_tool_result_its_receipt_and_the_follow_up() {
 }
 
 #[test]
+fn rejected_inputs_settings_and_results_never_prompt_a_reply() {
+    for rejected in ["input", "tools", "event", "result"] {
+        let mut game = Game::new(
+            talk(),
+            vec![Reply {
+                tools: ALL,
+                text: "",
+                calls: &[("c1", "wait", "{}")],
+            }],
+        );
+        match rejected {
+            "event" => game.append(json!({"t":"event","id":"g1","gen":1,"kind":"bell","facts":{}})),
+            "result" => {
+                game.turn("g1", 1, "Wait.");
+                game.step(0);
+                game.append(json!({"t":"result","call":"c1","status":"done"}));
+            }
+            _ => game.append(
+                json!({"t":"turn","id":"g1","gen":1,"input":"Wait.","state":{},"offered":ALL}),
+            ),
+        }
+        game.append(ask("a"));
+        game.link.read(&game.file, game.now);
+        game.link.tick(game.now);
+        if rejected == "tools" {
+            game.runner.take(&mut game.link);
+            game.runner.deliver(&mut game.link, game.now);
+            game.link.tick(game.now);
+            assert_eq!(game.link.out.runner[0]["type"], "session.update");
+        }
+        let write = game.link.out.runner.pop().unwrap();
+        game.runner.exchange(&mut game.link, game.now);
+        assert!(game.runner.events.is_empty());
+        let error = json!({"type":"error","error":{"type":"invalid_conversation_item",
+            "event_id":write["event_id"],"message":"Private input."}});
+        game.link.runner_event(&error, game.now);
+        game.step(0);
+        assert!(
+            game.link.session().is_none() && game.mail().is_empty(),
+            "{rejected}"
+        );
+        assert_eq!(game.runner.responses, u32::from(rejected == "result"));
+        assert!(
+            game.link
+                .out
+                .log
+                .iter()
+                .all(|line| !line.contains("Private input."))
+        );
+    }
+}
+
+#[test]
+fn automatic_speech_cannot_act_before_its_tool_selection_is_confirmed() {
+    let mut game = Game::new(
+        talk(),
+        vec![Reply {
+            tools: ALL,
+            text: "Stale.",
+            calls: &[("c1", "wait", "{}")],
+        }],
+    );
+    game.status(0, false);
+    game.link.speech(game.now);
+    game.runner.take(&mut game.link);
+    let missing = game.runner.events.pop_back().unwrap();
+    assert_eq!(missing["type"], "session.updated");
+    let item = game.runner.speech_started();
+    game.runner.deliver(&mut game.link, game.now);
+    game.link.spoken(game.now);
+    game.runner.hear(&item, "Wait.");
+    game.step(0);
+    assert_eq!(game.runner.cancels, 1);
+    assert!(game.says().is_empty());
+    assert!(game.mail().iter().all(|message| message["t"] != "act"));
+}
+
+#[test]
+fn newer_receipts_and_heartbeats_do_not_extend_an_unacknowledged_input() {
+    let mut game = Game::new(talk(), vec![]);
+    game.append(json!({"t":"turn","id":"g1","gen":1,"input":"Hi.","state":{},"offered":[]}));
+    game.link.read(&game.file, game.now);
+    game.runner.take(&mut game.link);
+    let missing = game.runner.events.pop_back().unwrap();
+    for i in 1..=10 {
+        game.status(if i > 5 { 2 } else { 1 }, false);
+        if i == 5 {
+            game.turn("g2", 2, "Hello?");
+        }
+        assert!(game.link.session().is_some());
+        game.step(1_000);
+    }
+    game.link.runner_event(&missing, game.now);
+    assert!(game.link.session().is_none() && game.mail().is_empty());
+    assert_eq!(game.runner.responses, 0);
+}
+
+#[test]
 fn an_ask_arriving_during_a_hold_waits_for_the_spoken_reply() {
     let mut game = Game::new(talk(), vec![text_reply("Hi."), text_reply("23")]);
     game.link.speech(game.now);
@@ -1000,33 +1098,51 @@ fn a_missing_cancel_acknowledgement_ends_the_link_without_another_request() {
 
 #[test]
 fn a_call_completed_during_cancellation_is_settled_before_an_ask() {
-    let mut game = Game::new(
-        talk(),
-        vec![
-            Reply {
-                tools: ALL,
-                text: "",
-                calls: &[("c1", "follow", "{}")],
-            },
-            text_reply("23"),
-        ],
-    );
-    game.turn("g1", 1, "Follow me.");
-    // The runner already completed the call but the link hasn't read its events yet.
-    game.runner.active = None;
-    game.before_events(json!({"t":"cancel","gen":2}));
-    game.before_events(ask("a"));
-    game.step(0);
-    assert_eq!(
-        game.runner.outputs,
-        [("c1".into(), "cancelled: the player moved on".into())]
-    );
-    assert!(game.mail().iter().all(|message| message["t"] != "act"));
-    game.step(0);
-    assert_eq!(
-        game.answers(),
-        [json!({"id":"a","status":"done","text":"23"})]
-    );
+    for (status, rolled_back) in [
+        ("completed", false),
+        ("cancelled", false),
+        ("cancelled", true),
+    ] {
+        let mut game = Game::new(
+            talk(),
+            vec![
+                Reply {
+                    tools: ALL,
+                    text: "",
+                    calls: &[("c1", "follow", "{}")],
+                },
+                text_reply("23"),
+            ],
+        );
+        game.turn("g1", 1, "Follow me.");
+        // The runner already completed the call but the link hasn't read its events yet.
+        game.runner.active = None;
+        game.before_events(json!({"t":"cancel","gen":2}));
+        game.before_events(ask("a"));
+        let mut done = game.runner.events.pop_back().unwrap();
+        assert_eq!(done["type"], "response.done");
+        done["response"]["status"] = json!(status);
+        game.runner.deliver(&mut game.link, game.now);
+        game.link.runner_event(&done, game.now);
+        game.runner.take(&mut game.link);
+        if rolled_back {
+            let receipt = game.runner.events.pop_front().unwrap();
+            let error = json!({"type":"error","error":{"type":"invalid_conversation_item",
+            "event_id":receipt["item"]["id"]}});
+            game.link.runner_event(&error, game.now);
+        }
+        game.step(0);
+        assert_eq!(
+            game.runner.outputs,
+            [("c1".into(), "cancelled: the player moved on".into())]
+        );
+        assert!(game.mail().iter().all(|message| message["t"] != "act"));
+        game.step(0);
+        assert_eq!(
+            game.answers(),
+            [json!({"id":"a","status":"done","text":"23"})]
+        );
+    }
 }
 
 #[test]

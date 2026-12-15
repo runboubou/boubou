@@ -134,7 +134,9 @@ On a socket, wait for `session.updated`, each `conversation.item.created` receip
 {"type":"response.create","response":{"conversation":"none","output_modalities":["text"],"instructions":"Reply with the room number only.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"West wing.\nRoom 41."}]}],"tools":[]}}
 ```
 
-`conversation:"none"` prevents history writes. Explicit `input` prevents history reads. Explicit `instructions` and `tools` prevent inheritance. Collect `response.output_text.delta` for the ID from `response.created`. Only `response.done` with `completed` commits the answer. Discard output on `cancelled`, `failed` or `incomplete`. An error rejecting a create can arrive before any response ID is assigned. After cancellation wait for the terminal event, even if cancellation raced `response.created`. BouBou closes the link after ten seconds without that acknowledgement.
+`conversation:"none"` prevents history writes. Explicit `input` prevents history reads. Explicit `instructions` and `tools` prevent inheritance. Collect `response.output_text.delta` for the ID from `response.created`. Only `response.done` with `completed` commits the answer. Discard output on `cancelled`, `failed` or `incomplete`. An error rejecting a create can arrive before any response ID is assigned. After cancellation wait for the terminal event, even if cancellation raced `response.created`.
+
+The mailbox waits for the runner to confirm each session update and conversation item before requesting a reply. BouBou closes the link if the runner rejects the settings, input or action result, or if an update, item or cancellation goes unacknowledged for ten seconds. Start a fresh epoch after a disconnect. Never resend the unfinished work.
 
 ## Local reports
 
