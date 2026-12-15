@@ -480,16 +480,21 @@ def order_replies(unit):
             yield from terminal
             return
         with changed:
-            if stale(item.cancel_generation) or key == discarded:
+            # Direct readings can omit either field. An absent key does not
+            # identify a cancelled reply, and generation zero is a valid tag.
+            generation = item.cancel_generation if item.cancel_generation is not None else scope.generation
+            if stale(generation) or (key is not None and key == discarded):
                 return
             # Some voices sample the generation only after the speculative gate.
-            voice.cancel_scope = SimpleNamespace(generation=item.cancel_generation, is_stale=stale)
+            voice.cancel_scope = SimpleNamespace(generation=generation, is_stale=stale)
             stop_speech.clear()
         try:
             yield from speak(item)
         except Exception:
             start_cleanup(key)
             yield failure(item)
+        finally:
+            voice.cancel_scope = scope
 
     if isinstance(voice, PocketTTSHandler):
         finish_pocket_streams(voice, stop_speech, start_cleanup)

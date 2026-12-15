@@ -18,12 +18,13 @@ import numpy as np
 from speech_to_speech.api.openai_realtime import server
 from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 from speech_to_speech.baseHandler import BaseHandler
-from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse
+from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse, TTSInput
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 
 
 class Voice(BaseHandler):
     _initial_speaker, language, model, ref_text = "Aiden", "english", None, None
+    speaker = _initial_speaker
 
     def _supported_speakers(self):
         return ("Aiden", "Vivian")
@@ -32,15 +33,27 @@ class Voice(BaseHandler):
         return "custom_voice"
 
     def process(self, sentence):
-        return self.speaker
+        yield self.speaker
 
 
 async def check(named_voices):
-    voice = Voice(Event(), Queue(), Queue())
-    voice.cancel_scope = CancelScope()
-    unit = SimpleNamespace(handlers=[voice, BaseSTTHandler(Event(), Queue(), Queue())],
-                           output_queue=voice.queue_out, session=None, cancel_scope=voice.cancel_scope)
-    app = server.create_app(pool=[unit], stop_event=Event())
+    stop, scope = Event(), CancelScope()
+    voice = Voice(stop, Queue(), Queue())
+    voice.cancel_scope = scope
+    model = SimpleNamespace(stop_event=stop, queue_in=Queue(), queue_out=Queue(), process=None, _generate=None)
+    processor = SimpleNamespace(queue_in=model.queue_out, queue_out=voice.queue_in)
+    unit = SimpleNamespace(handlers=[BaseSTTHandler(stop, Queue(), Queue()), model, processor, voice],
+                           text_prompt_queue=model.queue_in, output_queue=voice.queue_out,
+                           session=None, cancel_scope=scope)
+    app = server.create_app(pool=[unit], stop_event=stop)
+
+    # A direct voice input may have neither a Realtime response key nor a generation.
+    for fields in ({}, {"response_key": "direct"}, {"cancel_generation": scope.generation}):
+        assert list(voice.process(TTSInput(text="Hello.", **fields))) == ["Aiden"]
+        assert voice.cancel_scope is scope
+    scope.cancel()
+    scope.reset()
+    assert not list(voice.process(TTSInput(text="Old.", cancel_generation=0)))
 
     def post(**fields):
         incoming, outgoing = asyncio.Queue(), asyncio.Queue()
@@ -69,7 +82,7 @@ async def check(named_voices):
         sentence, end = await take(), await take()
         assert isinstance(end, EndOfResponse)
         if named_voices:
-            assert voice.process(sentence) == "Vivian"
+            assert list(voice.process(sentence)) == ["Vivian"]
         emit(sentence, first)
         streaming = fields.get("stream")
         if streaming:
@@ -111,7 +124,7 @@ async def check(named_voices):
         next_sentence, next_end = await take(), await take()
         assert voice.should_process_input(next_sentence)
         if named_voices:
-            assert voice.process(next_sentence) == "Aiden"
+            assert list(voice.process(next_sentence)) == ["Aiden"]
         emit(sentence, first)
         emit(end, AUDIO_RESPONSE_DONE)
         emit(next_sentence, first)
@@ -148,5 +161,6 @@ async def check(named_voices):
 
 if __name__ == "__main__":
     entry = runpy.run_path(sys.argv[1])
+    entry["voice"].wait_for_speech()
     entry["voice"].read_aloud()
     asyncio.run(asyncio.wait_for(check("configure_server" in entry), timeout=20))
