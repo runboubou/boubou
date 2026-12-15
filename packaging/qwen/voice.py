@@ -363,6 +363,7 @@ def order_replies(unit):
     process, generate = model.process, model._generate
     stopped = model.stop_event
     active = discarded = timer = None
+    model_thread = None
 
     def put(item, *args, **kwargs):
         # The model can already have dequeued a request when the router flushes
@@ -398,32 +399,38 @@ def order_replies(unit):
             start_cleanup(active)
             changed.notify_all()
 
+    def cancelled():
+        return model.cancel_scope.is_stale(model.cancel_scope.generation)
+
     def generate_if_current(*args, **kwargs):
         # Prompt preparation can outlast the response it belongs to.
-        if not stale(model.cancel_scope.generation):
+        if not cancelled():
             return (yield from generate(*args, **kwargs))
 
-    def current_prompt(serialize):
-        # Responses serializes inside _generate. Both pins skip the provider
-        # request for an empty prompt, so recheck after copying the history.
-        def prepare(chat):
-            prompt = serialize(chat)
-            return [] if stale(model.cancel_scope.generation) else prompt
-        return prepare
+    def current_request(send):
+        def guarded(*args, **kwargs):
+            if threading.current_thread() is model_thread and cancelled():
+                raise RuntimeError("The response was cancelled.")
+            return send(*args, **kwargs)
+        return guarded
 
     def reply(request):
-        nonlocal active
+        nonlocal active, model_thread
         generation, key = request._queued_generation, request.response_key
+
+        def superseded(gen):
+            return (stale(gen) or key == discarded
+                    or not model._turn_is_latest(request.turn_id, request.turn_revision))
+
         with changed:
             while active is not None and not stale(generation):
                 changed.wait(0.05)
             if stale(generation):
                 return
             active = key
+            model_thread = threading.current_thread()
             # Keep the original generation even if interrupted during prompt setup.
-            model.cancel_scope = SimpleNamespace(
-                generation=generation, is_stale=lambda gen: stale(gen) or key == discarded,
-            )
+            model.cancel_scope = SimpleNamespace(generation=generation, is_stale=superseded)
 
         # The Linux Responses provider closes in a finally after yielding its end.
         # Forward the end only once the iterator has actually returned.
@@ -438,10 +445,14 @@ def order_replies(unit):
                     yield output
         except Exception:
             end = None
+        finally:
+            model_thread = None
+            model.cancel_scope = scope
         if not stopped.is_set():
             if end is None:
                 start_cleanup(key)
                 end = EndOfResponse(response_key=key, cancel_generation=generation,
+                                    turn_id=request.turn_id, turn_revision=request.turn_revision,
                                     error="The language model did not finish.")
             yield end
 
@@ -482,9 +493,26 @@ def order_replies(unit):
 
     if isinstance(voice, PocketTTSHandler):
         finish_pocket_streams(voice, stop_speech, start_cleanup)
-    if hasattr(model, "_serialize"):
-        model._serialize = current_prompt(model._serialize)
-        model._serialize_audio = current_prompt(model._serialize_audio)
+    if getattr(model, "backend", None) == "mlx":
+        consume = model._stream_tokens
+
+        def stream(tokens, generation, language, context, *args, **kwargs):
+            # The prompt and MLX lock are ready. Check before the lazy iterator
+            # runs its first inference.
+            if not model._check_stop(generation, context):
+                yield from consume(tokens, generation, language, context, *args, **kwargs)
+
+        model._stream_tokens = stream
+    if hasattr(model, "_request"):
+        # Responses finishes preparing input inside _generate. The SDK can
+        # also retry a failed POST after cancellation. Leave the separate
+        # history compaction thread alone even though it shares this client.
+        model._request = current_request(model._request)
+        model._request_audio = current_request(model._request_audio)
+        model.client._prepare_request = current_request(model.client._prepare_request)
+        if model.stream and hasattr(model, "_streaming_client"):
+            client = model._streaming_client()
+            client._prepare_request = current_request(client._prepare_request)
     speak = voice.process
     prompts.put, scope.cancel = put, interrupt
     model.process, model._generate, voice.process = reply, generate_if_current, synthesize

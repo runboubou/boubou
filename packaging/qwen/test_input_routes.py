@@ -296,15 +296,34 @@ async def check_tool_followups(results, order, *, followup=None):
 
 
 def check_provider(voice):
-    """Cancel during serialization, then finish a real Responses iterator before forwarding its end."""
+    """Stop after prompt preparation, at the MLX lock and during a provider retry."""
+    from contextlib import contextmanager
+    from httpx import ReadError
     from openai.types.responses import ResponseOutputMessage
+    from speech_to_speech.LLM import language_model
     from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
     from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest
 
-    scope, closed = CancelScope(), Event()
-    prompts, generated, sentences = Queue(), Queue(), Queue()
-    service = RealtimeService(text_prompt_queue=prompts)
-    config = service._state(service.register()).runtime_config
+    def wire(handler, **setup):
+        prompts, generated, sentences = Queue(), Queue(), Queue()
+        service = RealtimeService(text_prompt_queue=prompts)
+        config = service._state(service.register()).runtime_config
+        model = handler(Event(), prompts, generated, setup_kwargs=dict(device="cpu", cancel_scope=scope, **setup))
+        processor = SimpleNamespace(queue_in=generated, queue_out=sentences)
+        speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
+        voice["order_replies"](SimpleNamespace(handlers=[model, processor, speaker],
+                                               text_prompt_queue=prompts, cancel_scope=scope))
+
+        def run():
+            scope.new_response()
+            response = dict(instructions="Say hello.", output_modalities=["text"])
+            prompts.put(GenerateResponseRequest(runtime_config=config, response=response))
+            for output in model.process(prompts.get_nowait()):
+                yield output
+                if isinstance(output, EndOfResponse):
+                    assert list(speaker.process(output)) == [AUDIO_RESPONSE_DONE]
+
+        return model, run
 
     class Model(ResponsesApiModelHandler):
         def warmup(self):
@@ -316,30 +335,67 @@ def check_provider(voice):
                 scope.cancel()
             return prompt
 
-    with patch("speech_to_speech.LLM.base_openai_compatible_language_model.OpenAI") as client:
-        model = Model(Event(), prompts, generated, setup_kwargs=dict(device="cpu", stream=False, cancel_scope=scope))
-    post = client.return_value.responses.create
-    message = ResponseOutputMessage(id="msg_1", type="message", role="assistant", status="completed",
-                                    content=[dict(type="output_text", text="Hello.", annotations=[])])
-    post.return_value = SimpleNamespace(status="completed", output=[message], usage=None, close=closed.set)
-    processor = SimpleNamespace(queue_in=generated, queue_out=sentences)
-    speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
-    voice["order_replies"](SimpleNamespace(handlers=[model, processor, speaker],
-                                           text_prompt_queue=prompts, cancel_scope=scope))
-    for interrupt in (True, False):
-        response = dict(instructions="Say hello.", output_modalities=["text"])
-        prompts.put(GenerateResponseRequest(runtime_config=config, response=response))
-        outputs = model.process(prompts.get_nowait())
-        if not interrupt:
-            assert next(outputs).text == "Hello."
-        end = next(outputs)
-        assert isinstance(end, EndOfResponse)
+    scope, closed = CancelScope(), Event()
+    for stream in (False, True):
+        model, run = wire(Model, api_key="none", base_url="http://127.0.0.1:1/v1", stream=stream)
+        try:
+            interrupt = False
+            if not stream:
+                message = ResponseOutputMessage(id="msg_1", type="message", role="assistant", status="completed",
+                                                content=[dict(type="output_text", text="Hello.", annotations=[])])
+                reply = SimpleNamespace(status="completed", output=[message], usage=None, close=closed.set)
+                with patch.object(model.client.responses, "create", return_value=reply) as post:
+                    for interrupt in (True, False):
+                        outputs = run()
+                        if not interrupt:
+                            assert next(outputs).text == "Hello."
+                        end = next(outputs)
+                        assert isinstance(end, EndOfResponse)
+                        if interrupt:
+                            post.assert_not_called()
+                        else:
+                            post.assert_called_once()
+                            assert not end.error and closed.is_set()
+                        assert not list(outputs)
+
+            # Exercise each SDK's actual retry loop without contacting a server.
+            client = model._streaming_client() if stream and hasattr(model, "_streaming_client") else model.client
+            with (patch.object(client._client, "send", side_effect=ReadError("Connection closed")) as send,
+                  patch.object(client, "_sleep_for_retry", side_effect=lambda **kw: scope.cancel()) as retry):
+                end, = run()
+                assert end.error and send.call_count == retry.call_count == 1
+        finally:
+            model.cleanup()
+
+    class MLX(language_model.LanguageModelHandler):
+        def _load_model(self, *args):
+            self.model, self.gen_kwargs = object(), dict(max_new_tokens=8)
+            self.tokenizer = SimpleNamespace(apply_chat_template=lambda *a, **k: [1], encode=lambda s: [1])
+
+        def warmup(self):
+            pass
+
+    @contextmanager
+    def lock(**options):
         if interrupt:
-            post.assert_not_called()
-        else:
-            post.assert_called_once()
-            assert not end.error and closed.is_set()
-        assert not list(outputs) and list(speaker.process(end)) == [AUDIO_RESPONSE_DONE]
+            scope.cancel()
+        yield
+
+    def tokens(*args, **kwargs):
+        started.set()
+        yield "Hello."
+
+    started = Event()
+    model, run = wire(MLX, backend="mlx")
+    with (patch.object(language_model, "MLXLockContext", lock, create=True),
+          patch.object(language_model, "mlx_stream_generate", tokens, create=True),
+          patch("torch.mps.empty_cache")):
+        for interrupt in (True, False):
+            *parts, end = run()
+            assert isinstance(end, EndOfResponse) and not end.error
+            assert started.is_set() == (not interrupt)
+            if not interrupt:
+                assert parts[0].text == "Hello."
 
 
 async def check_interruptions(outcome):
