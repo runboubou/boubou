@@ -453,6 +453,19 @@ async def check_interruptions(outcome):
             if name in ("follow-up", "broken"):
                 yield LLMResponseChunk(**fields, text="stale")
 
+    class Processor(LMOutputProcessor):
+        drop_end = False
+
+        def process(self, item):
+            if isinstance(item, LLMResponseChunk):
+                if item.text == "processor error":
+                    raise ValueError("Invalid model output")
+                self.drop_end = item.text == "missing end"
+            if isinstance(item, EndOfResponse) and self.drop_end:
+                self.drop_end = False
+                return
+            yield from super().process(item)
+
     class Producer(Thread):
         def join(self, timeout=None):
             joining.set()
@@ -521,7 +534,7 @@ async def check_interruptions(outcome):
         output, text = Queue(), Queue()
     service = RealtimeService(text_prompt_queue=prompts, should_listen=listen)
     model = Model(stop, prompts, generated, setup_kwargs=dict(device="cpu", cancel_scope=scope))
-    processor = LMOutputProcessor(stop, generated, sentences, setup_kwargs=dict(text_output_queue=text))
+    processor = Processor(stop, generated, sentences, setup_kwargs=dict(text_output_queue=text))
     if hasattr(processor, "cancel_scope"):
         processor.cancel_scope = scope
     # Keep language detection out of this test on the older runner.
@@ -639,6 +652,8 @@ async def check_interruptions(outcome):
         await done(await create("cleanup error"), "failed")
         assert "speech cleanup error" not in log, log
         await done(await create("model error"), "failed")
+        await done(await create("processor error"), "failed")
+        await done(await create("missing end"), "failed")
         await done(await create("terminal error"), "failed")
         events = await done(await create("broken"), "failed")
         assert any(event["type"] == "error" for event in events)

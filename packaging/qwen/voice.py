@@ -348,6 +348,7 @@ def order_replies(unit):
     import threading
     from types import SimpleNamespace
 
+    from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
     from speech_to_speech.pipeline.events import ResponseFailedEvent
     from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
@@ -456,10 +457,31 @@ def order_replies(unit):
                                     error="The language model did not finish.")
             yield end
 
-    def failure(item):
-        return ResponseFailedEvent(message="Speech synthesis failed.", response_key=item.response_key,
+    def failure(item, message="Speech synthesis failed."):
+        return ResponseFailedEvent(message=message, response_key=item.response_key,
+                                   history=getattr(item, "history", None),
                                    cancel_generation=item.cancel_generation, turn_id=item.turn_id,
                                    turn_revision=item.turn_revision)
+
+    def prepare_output(item):
+        # BaseHandler logs processor errors and moves on. Losing a terminal
+        # here would strand the reply and any generation waiting behind it.
+        ending = isinstance(item, EndOfResponse)
+        try:
+            if not ending:
+                yield from prepare(item)
+                return
+            terminal = tuple(prepare(item))
+            if (terminal and isinstance(terminal[-1], EndOfResponse)) or item.response_key is None or stopped.is_set():
+                yield from terminal
+                return
+        except Exception:
+            pass
+        start_cleanup(item.response_key)
+        yield failure(item, "The model output could not be prepared.")
+        if ending:
+            processor._reset_response()
+            yield item
 
     def synthesize(item):
         nonlocal active, discarded, timer
@@ -471,6 +493,8 @@ def order_replies(unit):
                 terminal = tuple(speak(item))
             except Exception:
                 terminal = (failure(item), AUDIO_RESPONSE_DONE)
+            if not terminal and key is not None:
+                terminal = (failure(item), AUDIO_RESPONSE_DONE)
             with changed:
                 if key == active:
                     if timer is not None:
@@ -479,14 +503,18 @@ def order_replies(unit):
                     changed.notify_all()
             yield from terminal
             return
+
+        def interrupted(gen):
+            return stale(gen) or (key is not None and key == discarded)
+
         with changed:
             # Direct readings can omit either field. An absent key does not
             # identify a cancelled reply, and generation zero is a valid tag.
             generation = item.cancel_generation if item.cancel_generation is not None else scope.generation
-            if stale(generation) or (key is not None and key == discarded):
+            if interrupted(generation):
                 return
             # Some voices sample the generation only after the speculative gate.
-            voice.cancel_scope = SimpleNamespace(generation=generation, is_stale=stale)
+            voice.cancel_scope = SimpleNamespace(generation=generation, is_stale=interrupted)
             stop_speech.clear()
         try:
             yield from speak(item)
@@ -520,6 +548,8 @@ def order_replies(unit):
             client._prepare_request = current_request(client._prepare_request)
     speak = voice.process
     prompts.put, scope.cancel = put, interrupt
+    if isinstance(processor, LMOutputProcessor):
+        prepare, processor.process = processor.process, prepare_output
     model.process, model._generate, voice.process = reply, generate_if_current, synthesize
 
 
