@@ -82,6 +82,8 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             data = b'data: {"type":"response.output_text.delta","delta":"OK"}\n\n'
             end = b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+            if mode == "pending":
+                data, end = ITEM + data, COMPLETE
             self.send_header("Content-Length", str(len(data) + len(end)))
             self.end_headers()
             self.wfile.write(data)
@@ -227,11 +229,13 @@ class ResponsesTest(unittest.TestCase):
         self.http.mode = event("response.output_text.delta", delta="OK") + terminal() + DONE
         text, end = model.process(turn(request.runtime_config))
         self.assertEqual((text.text, end.status, end.error), ("OK", "completed", None))
+        self.assertTrue(end.history.complete)
         self.assertEqual(len(self.http.requests), 3)
 
     def test_missing_or_conflicting_endings_discard_calls(self):
         failed = terminal("failed", error={"message": self.server.api_key})
         incomplete = terminal("incomplete", incomplete_details={"reason": "max_output_tokens"})
+        created = event("response.created", response={"id": "a", "status": "in_progress"})
         with self.handler() as model:
             for case, data in (
                 ("empty", b""),
@@ -242,13 +246,19 @@ class ResponsesTest(unittest.TestCase):
                 ("missing status", ITEM + event("response.completed", response={"output": [CALL]})),
                 ("error on success", ITEM + terminal(error={"message": self.server.api_key}, output=[CALL])),
                 ("incomplete on success", ITEM + terminal(incomplete_details={}, output=[CALL])),
-                ("changed ID", event("response.created", response={"id": "a"}) + ITEM + terminal(id="b", output=[CALL])),
+                ("changed ID", created + ITEM + terminal(id="b", output=[CALL])),
+                ("blank ID", ITEM + terminal(id="", output=[CALL])),
+                ("wrong object", ITEM + terminal(object="error", output=[CALL])),
+                ("early failure", event("response.created", response={"status": "failed"}) + ITEM + COMPLETE),
+                ("event name", ITEM + COMPLETE.replace(b"event: response.completed", b"event: response.failed")),
                 ("duplicate", ITEM + COMPLETE + COMPLETE),
                 ("late failure", ITEM + COMPLETE + failed),
+                ("partial failure", ITEM + COMPLETE + failed[:-1]),
                 ("late success", ITEM + incomplete + COMPLETE),
                 ("cancelled", ITEM + event("response.cancelled") + COMPLETE),
                 ("late item", COMPLETE + ITEM),
                 ("after marker", ITEM + COMPLETE + DONE + failed),
+                ("partial after marker", ITEM + COMPLETE + DONE + failed[:-1]),
             ):
                 with self.subTest(case=case):
                     self.assert_rejected(model, data)
@@ -258,6 +268,35 @@ class ResponsesTest(unittest.TestCase):
             self.assert_rejected(model, ITEM + failed, "failed")
             self.assert_rejected(model, ITEM + event("error", message=self.server.api_key), "failed")
             self.assert_rejected(model, ITEM + incomplete, "incomplete")
+
+    def test_completed_output_must_confirm_each_streamed_call_once(self):
+        other = dict(CALL, id="fc_b", call_id="call_b")
+        second = event("response.output_item.done", output_index=1, item=other)
+        with self.handler() as model:
+            for case, data in (
+                ("missing output", ITEM + terminal()),
+                ("missing call", ITEM + terminal(output=[])),
+                ("missing item", COMPLETE),
+                ("extra call", ITEM + terminal(output=[CALL, other])),
+                ("reordered", ITEM + second + terminal(output=[other, CALL])),
+                ("duplicate index", ITEM + ITEM + COMPLETE),
+                ("duplicate output", ITEM + terminal(output=[CALL, CALL])),
+                ("wrong index", second + terminal(output=[other])),
+            ):
+                with self.subTest(case=case):
+                    self.assert_rejected(model, data)
+            for key in ("id", "call_id", "name", "arguments", "status"):
+                with self.subTest(changed=key):
+                    self.assert_rejected(model, ITEM + terminal(output=[{**CALL, key: "different"}]))
+                with self.subTest(missing=key):
+                    partial = {k: v for k, v in CALL.items() if k != key}
+                    item = event("response.output_item.done", output_index=0, item=partial)
+                    self.assert_rejected(model, item + terminal(output=[partial]))
+            for key in ("id", "call_id"):
+                with self.subTest(duplicate=key):
+                    duplicate = {**other, key: CALL[key]}
+                    repeated = event("response.output_item.done", output_index=1, item=duplicate)
+                    self.assert_rejected(model, ITEM + repeated + terminal(output=[CALL, duplicate]))
 
     def test_completed_calls_keep_provider_order_and_follow_up_ids(self):
         from openai.types.realtime.conversation_item import RealtimeConversationItemFunctionCallOutput
@@ -306,11 +345,13 @@ class ResponsesTest(unittest.TestCase):
 
         scope = CancelScope()
         with self.handler(cancel_scope=scope) as model:
-            self.http.mode = ITEM + event("response.output_text.delta", delta="OK") + COMPLETE
+            self.http.mode = "pending"
             messages = model.process(turn())
             self.assertEqual(next(messages).text, "OK")
             scope.cancel()
+            self.http.resume.set()
             end, = messages
+            self.assertTrue(self.http.unbuffered)
             self.assertTrue(scope.is_stale(end.cancel_generation))
             self.assertFalse(end.history.items)
             scope.new_response()

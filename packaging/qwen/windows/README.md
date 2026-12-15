@@ -140,6 +140,11 @@ from the voice credential. End the session if `server.process.poll()` returns
 an exit code. The inner context closes the client before the launcher
 reaps the server.
 
+Text deltas stream immediately. The handler releases tool calls only after
+the HTTP body ends cleanly and a single `response.completed` confirms the
+same calls at their original output indices. A failed or interrupted turn
+discards pending calls.
+
 The [loopback tests](test_responses.py) above also run the installed helper
 under `python311._pth` without weights or a GPU.
 

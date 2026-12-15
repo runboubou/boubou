@@ -24,9 +24,31 @@ def _check_warmup(response):
         raise RuntimeError("The Windows model server did not complete warmup")
 
 
+def _check_calls(calls, output):
+    from openai.types.responses import ResponseFunctionToolCall
+
+    # Compare original provider IDs and arguments. Calls may finish in
+    # a different order from their output slots.
+    if not isinstance(output, list):
+        raise ValueError("Invalid response output")
+    final = {i: item for i, item in enumerate(output) if isinstance(item, ResponseFunctionToolCall)}
+    if final != calls:
+        raise ValueError("Unconfirmed function call")
+    item_ids, call_ids = set(), set()
+    for item in calls.values():
+        fields = (item.id, item.call_id, item.name, item.arguments)
+        if item.status != "completed" or not all(isinstance(value, str) for value in fields):
+            raise ValueError("Incomplete function item")
+        if not item.id or not item.call_id or item.id in item_ids or item.call_id in call_ids:
+            raise ValueError("Ambiguous function call identity")
+        item_ids.add(item.id)
+        call_ids.add(item.call_id)
+
+
 def _checked_stream(events):
     from openai.types.responses import (
-        ResponseCompletedEvent, ResponseErrorEvent, ResponseFailedEvent, ResponseIncompleteEvent,
+        Response, ResponseCompletedEvent, ResponseErrorEvent, ResponseFailedEvent, ResponseFunctionToolCall,
+        ResponseIncompleteEvent, ResponseOutputItemDoneEvent,
     )
 
     # 1.1.0 invents a successful end on exhaustion. Only pass it a real
@@ -34,28 +56,48 @@ def _checked_stream(events):
     endings = (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent, ResponseErrorEvent)
     terminal = None
     response_id = None
+    indices = set()
+    calls = {}
     for event in events:
         if terminal is not None:
             raise ValueError("Unexpected event after response end")
         response = getattr(event, "response", None)
         if response is not None:
-            current_id = getattr(response, "id", None)
-            if response_id is not None and current_id != response_id:
+            if not isinstance(response, Response) or (
+                "object" in response.model_fields_set and response.object != "response"
+            ):
+                raise ValueError("Invalid response object")
+            if "id" in response.model_fields_set and (not isinstance(response.id, str) or not response.id):
+                raise ValueError("Invalid response ID")
+            if response_id is not None and response.id != response_id:
                 raise ValueError("Response ID changed during generation")
-            response_id = current_id
+            response_id = response.id
+            if not isinstance(event, endings) and (
+                response.status not in (None, "queued", "in_progress")
+                or response.error is not None or response.incomplete_details is not None
+            ):
+                raise ValueError("Conflicting response progress")
+        if isinstance(event, ResponseOutputItemDoneEvent):
+            index = event.output_index
+            if type(index) is not int or index < 0 or index in indices:
+                raise ValueError("Ambiguous output index")
+            indices.add(index)
+            if isinstance(event.item, ResponseFunctionToolCall):
+                calls[index] = event.item
         if isinstance(event, endings):
             terminal = event
-        elif event.type in ("response.cancelled", "response.error"):
+        elif event.type in ("response.canceled", "response.cancelled", "response.error"):
             raise ValueError("Unsuccessful model response")
         else:
             yield event
     if terminal is None:
         raise ValueError("Missing response end")
     if isinstance(terminal, ResponseCompletedEvent):
-        response = getattr(terminal, "response", None)
-        if (getattr(response, "status", None) != "completed" or response.error is not None
+        response = terminal.response
+        if (response is None or response.status != "completed" or response.error is not None
                 or response.incomplete_details is not None):
             raise ValueError("Conflicting completion status")
+        _check_calls(calls, response.output if "output" in response.model_fields_set else [])
     yield terminal
 
 
@@ -118,13 +160,19 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
         def iter_bytes(self, chunks):
             # OpenAI 2.28.0 stops at [DONE] even if the transfer is cut or
             # another result follows. Let HTTPX check the rest of the body.
-            events = super().iter_bytes(chunks)
-            for event in events:
+            done = False
+            for event in super().iter_bytes(chunks):
+                if done or (event.event and event.event != event.json().get("type")):
+                    raise ValueError("Conflicting stream event")
                 if event.data.startswith("[DONE]"):
-                    if event.data != "[DONE]" or next(events, None) is not None:
+                    if event.data != "[DONE]":
                         raise ValueError("Invalid stream ending")
-                    return
-                yield event
+                    done = True
+                else:
+                    yield event
+            # A final event without its blank line stays in the SDK decoder.
+            if self._event or self._data:
+                raise ValueError("Unfinished stream event")
 
     hooks = {"request": [prepare], "response": [check_response]}
     with ModelClient(trust_env=False, follow_redirects=False, event_hooks=hooks) as http:
