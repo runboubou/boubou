@@ -206,6 +206,7 @@ dependencies = [
  "dirs",
  "earshot",
  "flate2",
+ "form_urlencoded",
  "fs2",
  "hound",
  "httparse",

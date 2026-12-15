@@ -1,0 +1,202 @@
+//! Decide who may use a validated API route before looking at the model or any saved approval.
+
+use super::{Refusal, Route, same};
+use std::net::{IpAddr, SocketAddr};
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Access {
+    Granted,
+    DeviceApproval,
+}
+
+impl Route {
+    pub(super) fn access(
+        &self,
+        headers: &[httparse::Header<'_>],
+        query: &str,
+        peer: IpAddr,
+        local: SocketAddr,
+        key: &str,
+    ) -> Result<Access, Refusal> {
+        // Count even empty or malformed credentials. A valid key cannot excuse a second one.
+        let mut authorizations = headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case("Authorization"))
+            .flat_map(|h| h.value.split(|&byte| byte == b','));
+        let mut keys = form_urlencoded::parse(query.as_bytes())
+            .filter(|(name, _)| name == "key")
+            .map(|(_, value)| value);
+        let authorization = authorizations.next();
+        let query_key = keys.next();
+        if authorizations.next().is_some()
+            || keys.next().is_some()
+            || authorization.is_some() && query_key.is_some()
+        {
+            return Err(Refusal::AmbiguousCredentials);
+        }
+        let bearer = authorization.and_then(|value| {
+            let (scheme, token) = str::from_utf8(value).ok()?.split_once(' ')?;
+            scheme
+                .eq_ignore_ascii_case("Bearer")
+                .then(|| token.trim_start_matches(' '))
+        });
+        if bearer
+            .or(query_key.as_deref())
+            .is_some_and(|v| same(v, key))
+        {
+            return Ok(Access::Granted);
+        }
+
+        // Only a Bearer header can carry a placeholder. Match the original bytes so a
+        // malformed header cannot look like a client that sent nothing.
+        if query_key.is_some() || headers.iter().any(|h| requires_key(h.name)) {
+            return Err(Refusal::InvalidKey);
+        }
+        if matches!(authorization, None | Some(b"Bearer unused"))
+            && peer.is_loopback()
+            && local.ip().is_loopback()
+            && loopback_host(headers, local.port())
+        {
+            return Ok(Access::Granted);
+        }
+        let private = |ip| matches!(ip, IpAddr::V4(ip) if ip.is_private());
+        if matches!(self, Self::Realtime)
+            && matches!(authorization, None | Some(b"Bearer DUMMY"))
+            && private(peer)
+            && private(local.ip())
+        {
+            return Ok(Access::DeviceApproval);
+        }
+        Err(Refusal::InvalidKey)
+    }
+}
+
+fn requires_key(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "origin"
+            | "forwarded"
+            | "via"
+            | "x-forwarded"
+            | "x-real-ip"
+            | "x-client-ip"
+            | "true-client-ip"
+            | "cf-connecting-ip"
+    ) || name.starts_with("sec-fetch-")
+        || name.starts_with("forwarded-")
+        || name.starts_with("x-forwarded-")
+        || name.starts_with("proxy-")
+}
+
+fn loopback_host(headers: &[httparse::Header<'_>], port: u16) -> bool {
+    let mut hosts = headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("Host"));
+    let Some(host) = hosts.next().and_then(|h| str::from_utf8(h.value).ok()) else {
+        return false;
+    };
+    hosts.next().is_none()
+        && (host.eq_ignore_ascii_case(&format!("localhost:{port}"))
+            || host
+                .parse::<SocketAddr>()
+                .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() == port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use httparse::Header;
+
+    #[test]
+    fn a_local_app_needs_two_loopback_addresses_and_one_loopback_host_at_this_port() {
+        let here: SocketAddr = "127.0.0.1:2682".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.20:2682".parse().unwrap();
+        let check = |peer, local, host: &str| {
+            let headers = [Header {
+                name: "HOST",
+                value: host.as_bytes(),
+            }];
+            Route::Realtime.access(&headers, "", peer, local, "secret")
+        };
+        for host in [
+            "127.0.0.1:2682",
+            "127.0.0.2:2682",
+            "LocalHost:2682",
+            "[::1]:2682",
+        ] {
+            assert_eq!(check(here.ip(), here, host), Ok(Access::Granted), "{host}");
+            assert_eq!(check(here.ip(), lan, host), Err(Refusal::InvalidKey));
+            assert_eq!(check(lan.ip(), here, host), Err(Refusal::InvalidKey));
+        }
+        for host in [
+            "localhost",
+            "localhost:2683",
+            "localhost.test:2682",
+            "app@localhost:2682",
+            "192.168.1.20:2682",
+            "0.0.0.0:2682",
+            "127.1:2682",
+            "::1:2682",
+        ] {
+            assert_eq!(
+                check(here.ip(), here, host),
+                Err(Refusal::InvalidKey),
+                "{host}"
+            );
+        }
+        assert_eq!(
+            check(lan.ip(), lan, "device:2682"),
+            Ok(Access::DeviceApproval)
+        );
+        for outside in ["192.0.2.1:2682", "[2001:db8::1]:2682"] {
+            let other: SocketAddr = outside.parse().unwrap();
+            assert_eq!(
+                check(other.ip(), lan, "device:2682"),
+                Err(Refusal::InvalidKey)
+            );
+            assert_eq!(
+                check(lan.ip(), other, "device:2682"),
+                Err(Refusal::InvalidKey)
+            );
+        }
+    }
+
+    #[test]
+    fn browser_and_forwarding_headers_require_a_key_on_both_paths() {
+        for local in ["127.0.0.1:2682", "10.0.0.2:2682"] {
+            let local: SocketAddr = local.parse().unwrap();
+            let check = |name, value| {
+                let headers = [
+                    Header {
+                        name: "Host",
+                        value: b"localhost:2682",
+                    },
+                    Header { name, value },
+                ];
+                Route::Realtime.access(&headers, "", local.ip(), local, "secret")
+            };
+            for name in [
+                "oRiGin",
+                "Sec-Fetch-Site",
+                "sec-fetch-Mode",
+                "Sec-Fetch-User",
+                "Forwarded",
+                "x-FoRwarDed-For",
+                "X-Forwarded-Host",
+                "X-Forwarded-Proto",
+                "X-Real-IP",
+                "Via",
+                "True-Client-IP",
+                "CF-Connecting-IP",
+                "Proxy-Connection",
+            ] {
+                assert_eq!(check(name, b""), Err(Refusal::InvalidKey), "{name}");
+            }
+            assert_eq!(
+                check("Authorization", b"Bearer \xff"),
+                Err(Refusal::InvalidKey)
+            );
+        }
+    }
+}

@@ -39,7 +39,7 @@ Apple Silicon Mac with macOS 13.3+ and Node.js 18+. Allow microphone access, the
    npx boubou@beta run qwen3-tts:0.6b-customvoice --voice ono_anna
    ```
 
-4. **Talk from a phone or a robot.** `serve` shares the voice: a phone scans a QR code, a robot or app takes an address and a port. [Guides with pictures](https://runboubou.com/connect/)
+4. **Talk from a phone or a robot.** Scan a QR code with a phone or give a Realtime robot the address and port printed by `serve`. [Guides with pictures](https://runboubou.com/connect/)
 
    ```sh
    npx boubou@beta serve qwen3-tts:0.6b-customvoice
@@ -93,7 +93,9 @@ npx boubou@beta voices
 
 `serve` prints a browser link and a QR code for a phone on the same Wi-Fi; one client can use the conversation at a time. Keep the printed link private: it contains the access key. `--local` listens only on this computer. By default, `serve` requests a trusted certificate from `lan.runboubou.com`, whose name includes the host's local IP address; its private key stays on the host. `--local`, `--self-signed` or `--offline` avoids that service.
 
-Modular models also expose [OpenAI-compatible Realtime, speech and transcription endpoints](API.md) through `serve`. `POST /v1/audio/transcriptions` writes down a WAV, FLAC, Ogg or MP3 recording with the model's own speech recognition; the `-whisper` entries hear languages other than English. The speech endpoint reads in the `voice` a request names; `GET /v1/audio/voices`, with the same key, lists the names, the default first. Any other name reads in the voice `serve` started with. Texts sent together are read one after another, in the order they came. Prefer the printed HTTPS/WSS address; the HTTP/WS fallback is unencrypted. A program on the same computer connects without the key or a question; `serve` prints the values an app's OpenAI-compatible voice settings ask for. A web app, from any site, uses the printed HTTPS address with the key as its API key; `serve` answers the browser's cross-origin checks, and `GET /v1/models` lists `boubou`. A robot on another device, or a web page, that comes without the key is asked about in the terminal first, and the answer is remembered.
+Modular models also expose [OpenAI-compatible Realtime, speech and transcription endpoints](API.md) through `serve`. `GET /v1/models` lists `boubou`. `POST /v1/audio/transcriptions` writes down a WAV, FLAC, Ogg or MP3 recording with the model's own speech recognition. The `-whisper` entries hear languages other than English. The speech endpoint reads in the `voice` a request names. `GET /v1/audio/voices` lists the names, the default first. Any other name reads in the voice `serve` started with. Texts sent together are read one after another, in the order they came.
+
+Use the printed loopback URL for a native app on this computer. Leave the key blank or enter `unused` if the app requires one. Web apps and clients behind a proxy need the printed key. Only Realtime robots on the private LAN can use terminal approval. Prefer HTTPS or WSS on the network. HTTP and WS are unencrypted.
 
 Each model page on the website also lists its versions and how to [swap a component](https://runboubou.com/models/qwen3-tts/#swap-title) of a modular model. Use `npx boubou@beta --help` or `npx boubou@beta <command> --help` for every option.
 
