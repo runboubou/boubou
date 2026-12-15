@@ -282,7 +282,7 @@ impl Link {
             return vec![1];
         }
         let mut acted = Vec::new();
-        for line in lines {
+        for (index, &line) in lines.iter().enumerate() {
             let message = match Message::parse(line) {
                 Ok(message) => message,
                 Err(rule) => {
@@ -303,7 +303,9 @@ impl Link {
                 }
             };
             if matches!(message.body, Body::Hello(_)) {
-                if message.e != self.opened {
+                // Rereading an older hello before the current one must not reset
+                // handled sequence numbers and replay a turn or an ask.
+                if message.e != self.opened && last_hello(&lines[index + 1..]).is_none() {
                     acted.push(message.s);
                     self.open(message, now);
                 }

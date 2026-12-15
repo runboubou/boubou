@@ -1810,6 +1810,18 @@ fn a_file_left_by_a_game_that_quit_opens_no_epoch() {
     game.file += &format!("{hello}\n");
     game.step(0);
     assert_eq!(game.link.session(), Some("p8d2w6mf"));
+    // Rereading the old hello must not restart this epoch or repeat its request.
+    let mut ask = ask("a");
+    (ask["v"], ask["s"], ask["e"]) = (json!(1), json!(2), hello["e"].clone());
+    game.file += &format!("{ask}\n");
+    game.runner.replies.push_back(text_reply("Once."));
+    game.step(0);
+    game.step(0);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"Once."})]
+    );
+    assert_eq!(game.runner.responses, 1);
 }
 
 #[test]
