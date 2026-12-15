@@ -199,6 +199,23 @@ def local_model(model):
     http = None
     warmed = threading.Event()
 
+    def valid_warmup(reply):
+        # The SDK builds typed responses even when required fields are missing.
+        # The pinned handlers ask for a text greeting and discard the result.
+        if getattr(reply, "error", None) is not None:
+            return False
+        if isinstance(reply, Response):
+            return reply.status == "completed" and any(
+                item.type == "message" and item.role == "assistant" and item.status == "completed"
+                and any(part.type == "output_text" and part.text.strip() for part in item.content)
+                for item in reply.output
+            )
+        if isinstance(reply, ChatCompletion):
+            choice, = reply.choices
+            return (choice.finish_reason == "stop" and choice.message.role == "assistant"
+                    and bool(choice.message.content.strip()))
+        return False
+
     class Client(OpenAI):
         private_model_error = "The packaged language model request failed."
 
@@ -208,11 +225,8 @@ def local_model(model):
             try:
                 with private_request():
                     reply = super().request(*args, **kwargs)
-                # Both 1.1.0 handlers warm up first with a non-streaming SDK
-                # copy. They discard the result, even a failed HTTP 200.
                 if not warmed.is_set():
-                    if not ((isinstance(reply, Response) and reply.status == "completed")
-                            or (isinstance(reply, ChatCompletion) and reply.choices[0].finish_reason == "stop")):
+                    if not valid_warmup(reply):
                         raise ModelError("The packaged language model did not warm up.")
                     warmed.set()
                 return reply
@@ -229,6 +243,9 @@ def local_model(model):
                 return create(base_url=base_url, api_key=api_key)
             if http is None:
                 http = stack.enter_context(llama_server(model, warmed))
+            else:
+                # The pool builds and warms each handler in turn before serving.
+                warmed.clear()
             # The SDK's with_options() copies reuse this HTTP client. Explicit
             # empty values keep ambient provider credentials out of every copy.
             return Client(http_client=http, base_url="http://localhost/v1", api_key="",

@@ -80,11 +80,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n'
                                  b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n')
             return
-        if self.path == "/v1/chat/completions":
-            return self.reply({"choices": [{"message": {"content": "Hi"}, "finish_reason": "stop"}]})
         text = '{"user_summary":"asked","assistant_summary":"said"}'
-        self.reply({"status": "completed", "output": [{"type": "message", "role": "assistant", "id": "m",
-                    "content": [{"type": "output_text", "text": text, "annotations": []}]}]})
+        if self.path == "/v1/chat/completions":
+            message = {"role": "assistant", "content": text}
+            result = {"choices": [{"message": message, "finish_reason": "stop"}]}
+        else:
+            message = {"type": "message", "role": "assistant", "id": "m", "status": "completed",
+                       "content": [{"type": "output_text", "text": text, "annotations": []}]}
+            result = {"status": "completed", "output": [message]}
+        if record.name == "missing-output":
+            del message["content"]
+        if record.name == "conflicting-error":
+            result["error"] = {"message": "PRIVATE"}
+        self.reply(result)
 
 with UnixStreamServer(host, Handler) as server:
     server.serve_forever()
@@ -202,12 +210,18 @@ class Pipeline(Fixture):
             return cls(Event(), Queue(), Queue(), setup_kwargs=dict(
                 base_url=cuda.MODEL_URL, api_key="PRIVATE", model_name="qwen", compact_history=True, stream=False))
 
-        for mode in ("bad-warmup", "post-redirect", "failed-warmup"):
-            with self.subTest(mode):
-                with self.assertRaises(cuda.ModelError) as error, cuda.local_model(self.dir / mode):
-                    handler()
-                self.assertNotIn("PRIVATE", str(error.exception))
-                self.assertEqual(len((self.dir / mode).read_text().splitlines()), 2)
+        for cls in (ResponsesApiModelHandler, ChatCompletionsApiModelHandler):
+            for mode in ("bad-warmup", "post-redirect", "failed-warmup", "missing-output", "conflicting-error"):
+                with self.subTest(handler=cls.__name__, mode=mode), self.assertLogs(level="DEBUG") as logs:
+                    with self.assertRaises(cuda.ModelError) as error, cuda.local_model(self.dir / mode):
+                        handler(cls)
+                    self.assertNotIn("PRIVATE", str(error.exception) + "\n".join(logs.output))
+                    self.assertEqual(len((self.dir / mode).read_text().splitlines()), 2)
+        with cuda.local_model(self.dir / "pool"):
+            first = handler()
+            with patch.object(OpenAI, "request", return_value=None), self.assertRaises(cuda.ModelError):
+                handler()
+            first.cleanup()
         with cuda.local_model(self.dir / "unused"):
             with patch.object(cuda, "llama_server", side_effect=AssertionError):
                 custom = llm.OpenAI(api_key="explicit", base_url="http://localhost:1/v1")
@@ -220,15 +234,15 @@ class Pipeline(Fixture):
             with self.assertLogs(level="DEBUG") as logs, cuda.local_model(record):
                 model = handler(cls)
                 model._request([{"role": "user", "content": "Private text"}], {})
-                if cls is ResponsesApiModelHandler:
-                    summary = model.compactor([{"role": "user", "content": "Private history"}])
-                    self.assertEqual(summary.user_summary, "asked")
+                summary = model.compactor([{"role": "user", "content": "Private history"}])
+                self.assertEqual(summary.user_summary, "asked")
                 model.cleanup()
             for value in ("Private text", "Private history", "/proc/self/fd/", "http://localhost", "PRIVATE"):
                 self.assertNotIn(value, "\n".join(logs.output))
             self.assertIs(llm.OpenAI, OpenAI)
             lines = record.read_text().splitlines()[1:]
-            self.assertEqual(len(lines), 3 if cls is ResponsesApiModelHandler else 2)
+            path = "/v1/responses" if cls is ResponsesApiModelHandler else "/v1/chat/completions"
+            self.assertEqual([json.loads(line)[0] for line in lines], [path] * 3)
             self.assertNotIn("PRIVATE", "".join(lines))
             self.assertIn("Private text", lines[1])
 
