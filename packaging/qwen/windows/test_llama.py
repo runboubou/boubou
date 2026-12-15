@@ -78,10 +78,16 @@ class LlamaTest(unittest.TestCase):
     def test_interruption_after_extracting_server_cleans_up(self):
         self.archives()
         first = self.inputs[next(iter(build_llama.ARCHIVES))]
-        self.fetch.side_effect = [io.BytesIO(first), KeyboardInterrupt()]
-        with self.assertRaises(KeyboardInterrupt):
-            build_llama.build(self.output)
-        self.assertEqual(list(self.root.iterdir()), [])
+        alias = self.output / ".." / self.output.name
+        for output in (self.output, alias, self.output / "tmp" / ".."):
+            with self.subTest(output=output):
+                self.fetch.side_effect = [io.BytesIO(first), KeyboardInterrupt()]
+                with self.assertRaises(KeyboardInterrupt):
+                    build_llama.build(output)
+                self.assertEqual(list(self.root.iterdir()), [])
+        self.fetch.side_effect = self.download
+        build_llama.build(alias)
+        build_llama.verify(self.output)
 
     def test_missing_or_changed_member_never_publishes(self):
         self.archives(missing="cudart64_13.dll")

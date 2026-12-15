@@ -107,6 +107,11 @@ def download(url, path, size, digest):
 
 
 def build(output):
+    # Creating the parents of llama/../llama would publish an empty directory.
+    # Leave the final name untouched so lexists also catches dangling links.
+    if ".." in output.parts:
+        parent = output.parent.resolve()
+        output = parent.parent if output.name == ".." else parent / output.name
     if os.path.lexists(output):
         raise FileExistsError(f"llama.cpp output already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
