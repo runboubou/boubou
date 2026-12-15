@@ -307,6 +307,38 @@ class ResponsesTest(unittest.TestCase):
                     repeated = event("response.output_item.done", output_index=1, item=duplicate)
                     self.assert_rejected(model, ITEM + repeated + terminal(output=[CALL, duplicate]))
 
+    def test_completed_turn_must_agree_with_announced_calls_and_other_items(self):
+        started = dict(CALL, status="in_progress", arguments="")
+        added = event("response.output_item.added", output_index=0, item=started)
+        message = {"type": "message", "id": "msg_a", "status": "completed", "role": "assistant",
+                   "content": [{"type": "output_text", "text": "OK", "annotations": []}]}
+        text = event("response.output_item.done", output_index=1, item=message)
+        incomplete = dict(message, status="incomplete")
+        with self.handler() as model:
+            for case, data in (
+                ("abandoned call", added + terminal(output=[])),
+                ("late start", ITEM + added + COMPLETE),
+                ("two starts", added + added + ITEM + COMPLETE),
+                ("invalid output", ITEM + terminal(output=[CALL, None])),
+                ("incomplete message", ITEM + terminal(output=[CALL, incomplete])),
+                ("reused ID", ITEM + terminal(output=[CALL, dict(message, id=CALL["id"])])),
+            ):
+                with self.subTest(case=case):
+                    self.assert_rejected(model, data)
+            for field in ("id", "call_id", "name"):
+                with self.subTest(changed=field):
+                    changed = event("response.output_item.added", output_index=0, item={**started, field: "other"})
+                    self.assert_rejected(model, changed + ITEM + COMPLETE)
+            self.http.mode = added + ITEM + text + terminal(output=[CALL, message])
+            request = turn()
+            chunk, end = model.process(request)
+            call, = chunk.tools
+            self.assertTrue(end.history.complete)
+            end.history.write(end.response_key)
+            end.history.clean_up(end.response_key)
+            first, second = request.runtime_config.chat.buffer
+            self.assertEqual((first.id, second.type), (call.id, "message"))
+
     def test_completed_calls_keep_provider_order_and_follow_up_ids(self):
         from openai.types.realtime.conversation_item import RealtimeConversationItemFunctionCallOutput
         from speech_to_speech.LLM.base_openai_compatible_language_model import ToolCall

@@ -31,7 +31,7 @@ def _unique_fields(pairs):
     return fields
 
 
-def _check_calls(calls, output):
+def _check_calls(announced, calls, output):
     from openai.types.responses import ResponseFunctionToolCall
 
     # Compare original provider IDs and arguments. Calls may finish in
@@ -41,7 +41,19 @@ def _check_calls(calls, output):
     final = {i: item for i, item in enumerate(output) if isinstance(item, ResponseFunctionToolCall)}
     if final != calls:
         raise ValueError("Unconfirmed function call")
+    for index, start in announced.items():
+        call = calls.get(index)
+        if call is None or start.status not in (None, "in_progress", "completed") or any(
+            getattr(start, key) != getattr(call, key)
+            for key in ("id", "call_id", "name") if key in start.model_fields_set
+        ):
+            raise ValueError("Conflicting function call announcement")
     item_ids, call_ids = set(), set()
+    for item in output:
+        if not getattr(item, "type", None) or getattr(item, "status", None) not in (None, "completed"):
+            raise ValueError("Invalid completed output")
+        if not isinstance(item, ResponseFunctionToolCall) and isinstance(getattr(item, "id", None), str):
+            item_ids.add(item.id)
     for item in calls.values():
         fields = (item.id, item.call_id, item.name, item.arguments)
         if item.status != "completed" or not all(isinstance(value, str) for value in fields):
@@ -55,7 +67,7 @@ def _check_calls(calls, output):
 def _checked_stream(events):
     from openai.types.responses import (
         Response, ResponseCompletedEvent, ResponseErrorEvent, ResponseFailedEvent, ResponseFunctionToolCall,
-        ResponseIncompleteEvent, ResponseOutputItemDoneEvent,
+        ResponseIncompleteEvent, ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent,
     )
 
     # 1.1.0 invents a successful end on exhaustion. Only pass it a real
@@ -64,6 +76,7 @@ def _checked_stream(events):
     terminal = None
     response_id = None
     indices = set()
+    announced = {}
     calls = {}
     for event in events:
         if terminal is not None:
@@ -84,7 +97,12 @@ def _checked_stream(events):
                 or response.error is not None or response.incomplete_details is not None
             ):
                 raise ValueError("Conflicting response progress")
-        if isinstance(event, ResponseOutputItemDoneEvent):
+        if isinstance(event, ResponseOutputItemAddedEvent) and isinstance(event.item, ResponseFunctionToolCall):
+            index = event.output_index
+            if type(index) is not int or index < 0 or index in indices or index in announced:
+                raise ValueError("Ambiguous function call announcement")
+            announced[index] = event.item
+        elif isinstance(event, ResponseOutputItemDoneEvent):
             index = event.output_index
             if type(index) is not int or index < 0 or index in indices:
                 raise ValueError("Ambiguous output index")
@@ -104,7 +122,7 @@ def _checked_stream(events):
         if (response is None or response.status != "completed" or response.error is not None
                 or response.incomplete_details is not None):
             raise ValueError("Conflicting completion status")
-        _check_calls(calls, response.output if "output" in response.model_fields_set else [])
+        _check_calls(announced, calls, response.output if "output" in response.model_fields_set else [])
     yield terminal
 
 
