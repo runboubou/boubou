@@ -403,6 +403,7 @@ async def check_interruptions(outcome):
     from starlette.websockets import WebSocketState
     from speech_to_speech.api.openai_realtime import pipeline_unit
     from speech_to_speech.api.openai_realtime.transports import WebSocketTransport
+    from speech_to_speech.LLM.chat import CompactionResult, make_user_message
     from speech_to_speech.LLM.language_model import BaseLanguageModelHandler
     from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
     from speech_to_speech.pipeline.events import SpeechStartedEvent
@@ -413,6 +414,14 @@ async def check_interruptions(outcome):
     finish_model, release_decoder, release_producer = Event(), Event(), Event()
     cancelled, drained, joining = Event(), Event(), Event()
     preparing, resume, model_failed = Event(), Event(), Event()
+    compacting, finish_compaction = Event(), Event()
+
+    def compact(snapshot):
+        log.append("summary")
+        compacting.set()
+        assert finish_compaction.wait(5)
+        log.append("summary returned")
+        return CompactionResult(user_summary="Old turns", assistant_summary="Old replies")
 
     class Model(BaseLanguageModelHandler):
         def _load_model(self, *args):
@@ -534,6 +543,8 @@ async def check_interruptions(outcome):
         output, text = Queue(), Queue()
     service = RealtimeService(text_prompt_queue=prompts, should_listen=listen)
     model = Model(stop, prompts, generated, setup_kwargs=dict(device="cpu", cancel_scope=scope))
+    if outcome == "compact":
+        model.compactor = compact
     processor = Processor(stop, generated, sentences, setup_kwargs=dict(text_output_queue=text))
     if hasattr(processor, "cancel_scope"):
         processor.cancel_scope = scope
@@ -610,6 +621,25 @@ async def check_interruptions(outcome):
         await send("response.cancel")
         await done(request, "cancelled")
         resume.set()
+        if outcome == "compact":
+            # Start the runner's background summarizer during cancellation.
+            chat = service._state(session).runtime_config.chat
+            chat.size = 3
+            for name in ("One.", "Two.", "Three.", "Four."):
+                chat.add_item(make_user_message(name))
+            chat.trim_if_needed(model.compactor)
+            assert not await asyncio.to_thread(compacting.wait, 0.1)
+            release_decoder.set()
+            release_producer.set()
+            assert await asyncio.to_thread(compacting.wait, 3)
+            assert log.index("producer returned") < log.index("summary")
+            request = await create("after summary", **memory)
+            assert await asyncio.to_thread(dequeued.get, timeout=3) == "after summary"
+            finish_compaction.set()
+            await done(request, "completed")
+            assert log[-2:] == ["summary returned", "model after summary"], log
+            return
+
         request = await create("remember", **memory)
         assert await asyncio.to_thread(dequeued.get, timeout=3) == "remember"
         # Cancelling waiters must not restart the original cleanup deadline.
@@ -671,6 +701,7 @@ async def check_interruptions(outcome):
         finally:
             resume.set()
             finish_model.set()
+            finish_compaction.set()
             release_decoder.set()
             release_producer.set()
             stop.set()
@@ -698,5 +729,5 @@ if __name__ == "__main__":
     asyncio.run(push_to_talk())
     check_provider(voice)
     voice["wait_for_speech"]()
-    for outcome in ("release", "timeout", "shutdown"):
+    for outcome in ("release", "timeout", "shutdown", "compact"):
         asyncio.run(check_interruptions(outcome))

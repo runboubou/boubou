@@ -400,8 +400,42 @@ def order_replies(unit):
             start_cleanup(active)
             changed.notify_all()
 
+    def acquire(key, generation):
+        nonlocal active, model_thread
+        with changed:
+            while active is not None and not stale(generation):
+                changed.wait(0.05)
+            if stale(generation):
+                return False
+            active = key
+            model_thread = threading.current_thread()
+            return True
+
+    def release(key):
+        nonlocal active, discarded, timer
+        with changed:
+            if key == active:
+                if timer is not None:
+                    timer.cancel()
+                active = discarded = timer = None
+                changed.notify_all()
+
+    def compact_when_idle(snapshot):
+        # Rolling back a cancelled reply can trigger a deferred history
+        # summary on another thread. It uses the same model as a reply.
+        nonlocal model_thread
+        key, generation, session = object(), scope.generation, unit.session
+        if session is None or session.released_at is not None or not acquire(key, generation):
+            raise RuntimeError("History compaction was interrupted.")
+        try:
+            return compact(snapshot)
+        finally:
+            model_thread = None
+            release(key)
+
     def cancelled():
-        return model.cancel_scope.is_stale(model.cancel_scope.generation)
+        return (stopped.is_set() or (active is not None and active == discarded)
+                or model.cancel_scope.is_stale(model.cancel_scope.generation))
 
     def generate_if_current(*args, **kwargs):
         # Prompt preparation can outlast the response it belongs to.
@@ -416,22 +450,17 @@ def order_replies(unit):
         return guarded
 
     def reply(request):
-        nonlocal active, model_thread
+        nonlocal model_thread
         generation, key = request._queued_generation, request.response_key
 
         def superseded(gen):
             return (stale(gen) or key == discarded
                     or not model._turn_is_latest(request.turn_id, request.turn_revision))
 
-        with changed:
-            while active is not None and not stale(generation):
-                changed.wait(0.05)
-            if stale(generation):
-                return
-            active = key
-            model_thread = threading.current_thread()
-            # Keep the original generation even if interrupted during prompt setup.
-            model.cancel_scope = SimpleNamespace(generation=generation, is_stale=superseded)
+        if not acquire(key, generation):
+            return
+        # Keep the original generation even if interrupted during prompt setup.
+        model.cancel_scope = SimpleNamespace(generation=generation, is_stale=superseded)
 
         # The Linux Responses provider closes in a finally after yielding its end.
         # Forward the end only once the iterator has actually returned.
@@ -484,7 +513,6 @@ def order_replies(unit):
             yield item
 
     def synthesize(item):
-        nonlocal active, discarded, timer
         key = item.response_key
         if isinstance(item, EndOfResponse):
             # Even a cancelled reply's end passes through the same FIFO after
@@ -495,12 +523,7 @@ def order_replies(unit):
                 terminal = (failure(item), AUDIO_RESPONSE_DONE)
             if not terminal and key is not None:
                 terminal = (failure(item), AUDIO_RESPONSE_DONE)
-            with changed:
-                if key == active:
-                    if timer is not None:
-                        timer.cancel()
-                    active = discarded = timer = None
-                    changed.notify_all()
+            release(key)
             yield from terminal
             return
 
@@ -538,8 +561,7 @@ def order_replies(unit):
         model._stream_tokens = stream
     if hasattr(model, "_request"):
         # Responses finishes preparing input inside _generate. The SDK can
-        # also retry a failed POST after cancellation. Leave the separate
-        # history compaction thread alone even though it shares this client.
+        # also retry a failed POST after cancellation.
         model._request = current_request(model._request)
         model._request_audio = current_request(model._request_audio)
         model.client._prepare_request = current_request(model.client._prepare_request)
@@ -548,6 +570,9 @@ def order_replies(unit):
             client._prepare_request = current_request(client._prepare_request)
     speak = voice.process
     prompts.put, scope.cancel = put, interrupt
+    compact = getattr(model, "compactor", None)
+    if compact is not None:
+        model.compactor = compact_when_idle
     if isinstance(processor, LMOutputProcessor):
         prepare, processor.process = processor.process, prepare_output
     model.process, model._generate, voice.process = reply, generate_if_current, synthesize
