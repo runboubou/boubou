@@ -1259,13 +1259,31 @@ impl Epoch {
             return None;
         }
         let response = self.response.as_mut()?;
-        if response.id.as_deref() != Some(id?) {
+        let matches_id = response.id.as_deref() == Some(id?);
+        if kind == "response.done" {
+            let status = event["response"]["status"].as_str().unwrap_or_default();
+            // Both pins echo the request on response.done. If response.created
+            // was lost, settle readings and failures without accepting unseen model output.
+            let confirmed = response.id.is_none()
+                && request.is_some()
+                && response.request.as_deref() == request
+                && match response.target {
+                    Target::Fallback
+                    | Target::Cancelled {
+                        settle_calls: false,
+                    } => true,
+                    Target::Reply(_) | Target::Cancelled { settle_calls: true } => {
+                        matches!(status, "cancelled" | "failed" | "incomplete")
+                    }
+                    Target::Ask(_) => false,
+                };
+            if matches_id || confirmed {
+                let response = self.response.take().expect("matched response");
+                self.done(response, status, out, now);
+            }
             return None;
         }
-        if kind == "response.done" {
-            let response = self.response.take().expect("matched by id");
-            let status = event["response"]["status"].as_str().unwrap_or_default();
-            self.done(response, status, out, now);
+        if !matches_id {
             return None;
         }
         if kind == "response.output_audio.delta"

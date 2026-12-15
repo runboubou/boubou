@@ -132,7 +132,7 @@ impl Runner {
                         json!({"type":"response.created","response":{"id":id,"metadata":metadata}}),
                         json!({"type":"response.output_audio.delta","response_id":id,
                             "delta":STANDARD.encode([1, 0, 254, 255])}),
-                        json!({"type":"response.done","response":{"id":id,"status":"completed"}}),
+                        json!({"type":"response.done","response":{"id":id,"status":"completed","metadata":metadata}}),
                     ]);
                     self.active = Some(id);
                 }
@@ -1699,6 +1699,64 @@ fn a_later_failure_without_audio_does_not_cut_off_the_previous_reading() {
     assert!(!game.link.out.silence);
     assert_eq!(game.runner.played, [vec![1, -2]]);
     assert_eq!(game.says().len(), 2);
+}
+
+#[test]
+fn a_cancel_terminal_can_confirm_a_stalled_reply_before_its_create_receipt() {
+    let mut game = Game::new(talk(), vec![FOLLOW_CALL, text_reply("23")]);
+    game.turn("g1", 1, "Follow me.");
+    let late = game.runner.events.clone();
+    game.runner.events.clear();
+    for _ in 0..30 {
+        game.status(1, false);
+        game.step(1_000);
+    }
+    assert_eq!(game.runner.cancels, 1);
+    let mut end = game.runner.events.pop_front().unwrap();
+    let request = &late[0]["response"]["metadata"];
+    end["response"]["metadata"] = json!({"boubou_request":"other"});
+    game.link.runner_event(&end, game.now);
+    game.ask("a");
+    assert!(game.runner.readings.is_empty() && game.runner.asides.is_empty());
+    end["response"]["metadata"] = request.clone();
+    game.link.runner_event(&end, game.now);
+    game.step(0);
+    assert_eq!(game.runner.readings, ["Say that again?"]);
+    for event in late {
+        assert!(game.link.runner_event(&event, game.now).is_none());
+    }
+    game.step(0);
+    game.step(0);
+    assert_eq!(game.runner.played, [vec![1, -2]]);
+    assert_eq!(game.says(), game.runner.readings);
+    assert!(game.mail().iter().all(|message| message["t"] != "act"));
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"23"})]
+    );
+}
+
+#[test]
+fn matching_terminal_failures_without_create_receipts_release_a_waiting_ask() {
+    let mut game = Game::new(talk(), vec![text_reply("Discard."), text_reply("23")]);
+    game.send(json!({"t":"event","id":"g1","gen":1,"kind":"bell","facts":{}}));
+    game.before_events(ask("a"));
+    // Drop response.created for both the failed reply and the failed reading.
+    for _ in 0..2 {
+        let mut end = game.runner.events.pop_back().unwrap();
+        game.runner.events.clear();
+        end["response"]["status"] = json!("failed");
+        game.runner.events.push_back(end);
+        game.step(0);
+    }
+    game.step(0);
+    assert_eq!(game.runner.readings, ["Say that again?"]);
+    assert!(game.runner.played.is_empty());
+    assert_eq!(game.says(), game.runner.readings);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"23"})]
+    );
 }
 
 #[test]

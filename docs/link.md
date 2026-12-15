@@ -22,7 +22,9 @@ Start `to_boubou.txt` with a line like this and end it with LF.
 - `voices` maps speech engines to voice names. Keys and values are non-empty strings. Use `{}` to keep the startup voice.
 - `fallback` has two non-empty arrays of non-empty strings. BouBou cycles through each separately. A failed or stalled spoken reply uses `no_answer`. A second refusal uses `refused`.
 
-BouBou sends the selected line as the turn's final `say` and reads that same text aloud in the character's local voice. The line goes directly to speech synthesis, stays out of conversation history and triggers no model or tool call. You can interrupt it like any other reply. If local synthesis fails or is unavailable, the subtitle stays and BouBou makes no second attempt. Silent holds, cancelled replies and failed `ask` requests get no fallback.
+BouBou sends the selected line as the turn's final `say`. The reading waits for any active response to end and for the runner to confirm outstanding results. BouBou reads the exact text in the same local voice as an ordinary reply. The line goes directly to speech synthesis, stays out of conversation history and triggers no model or tool call.
+
+You can interrupt the reading like any other reply. If the link closes before playback, BouBou drops the reading. If local synthesis fails or is unavailable, the subtitle stays and BouBou makes no second attempt. Holds with no recognized words, cancelled replies and failed `ask` requests get no fallback.
 
 `welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum` or `too_long`. Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful.
 
