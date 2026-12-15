@@ -3684,11 +3684,17 @@ mod tests {
         assert!(ws.contains("Others on the network may hear") && ws.contains("Prefer WSS"));
         assert!(!wss.contains("unencrypted"));
         let mut input = approval::Input::default();
-        let report = b"\x1b[20;10R";
-        for split in 1..report.len() {
-            assert_eq!(input.read(&report[..split]), None);
-            assert_eq!(input.read(&report[split..]), None);
-            assert_eq!(input.read(b"\r"), Some(Decision::Deny));
+        for report in [
+            b"\x1b[20;10R".as_slice(),
+            b"\x9b20;10R",
+            b"\x1bOR",
+            b"\x8fR",
+        ] {
+            for split in 1..report.len() {
+                assert_eq!(input.read(&report[..split]), None);
+                assert_eq!(input.read(&report[split..]), None);
+                assert_eq!(input.read(b"\r"), Some(Decision::Deny));
+            }
         }
         assert_eq!(input.read(b"yR"), Some(Decision::UntilExit));
         assert_eq!(input.read(b"r"), Some(Decision::Remember));
@@ -3699,8 +3705,9 @@ mod tests {
         crate::tests::hang_up_with_input(
             "serve::tests::an_admission_prompt_ignores_old_keys_and_ends_on_terminal_close",
             // A terminal cursor report may arrive in the same read as a late key.
-            b"ryn\x1b[20;10RyR",
+            b"ryn\x1b[20;10RyR\x9b20;10",
             &[
+                ("waiting for the cursor report", b"R"),
                 ("waiting for a fresh key", b"\ryR"),
                 ("waiting to allow", b"Yr"),
                 ("waiting to remember", b"Ry"),
@@ -3715,6 +3722,7 @@ mod tests {
                 let temporary = queue_robot(&door, WSS);
                 let saved = queue_robot(&door, OTHER);
                 let _last = queue_robot(&door, Robot::realtime(OTHER.peer(), true));
+                let mut first = true;
                 let result = door.wait(&AtomicBool::new(false), || {
                     match door
                         .asks
@@ -3722,7 +3730,13 @@ mod tests {
                         .context("An old key answered the question")?
                         .1
                     {
-                        WS => eprintln!("waiting for a fresh key"),
+                        WS if std::mem::take(&mut first) => {
+                            eprintln!("waiting for the cursor report")
+                        }
+                        WS if matches!(*door.input.borrow(), approval::Input::Plain) => {
+                            eprintln!("waiting for a fresh key");
+                        }
+                        WS => {}
                         WSS => eprintln!("waiting to allow"),
                         OTHER => eprintln!("waiting to remember"),
                         _ => eprintln!("waiting for the next key"),

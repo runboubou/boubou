@@ -85,7 +85,8 @@ impl Decision {
     }
 }
 
-/// A cursor position report ends in R. It can span reads, even across prompts.
+/// A cursor position report or F3 can end in R. Track both the escape and
+/// single-byte forms of CSI and SS3 across reads, even across prompts.
 #[derive(Default)]
 pub(super) enum Input {
     #[default]
@@ -97,11 +98,13 @@ pub(super) enum Input {
 impl Input {
     pub(super) fn read(&mut self, keys: &[u8]) -> Option<Decision> {
         let &first = keys.first()?;
-        let plain = matches!(self, Self::Plain) && first != b'\x1b';
+        let plain = matches!(self, Self::Plain) && !matches!(first, b'\x1b' | 0x9b | 0x8f);
         for &key in keys {
             *self = match (&*self, key) {
                 (_, b'\x1b') => Self::Escape,
-                (Self::Escape, b'[' | b'O') | (Self::Control, 0x20..=0x3f) => Self::Control,
+                (_, 0x9b | 0x8f) | (Self::Escape, b'[' | b'O') | (Self::Control, 0x20..=0x3f) => {
+                    Self::Control
+                }
                 _ => Self::Plain,
             };
         }
