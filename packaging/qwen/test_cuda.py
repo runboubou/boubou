@@ -173,6 +173,34 @@ class Launch(Fixture):
 
 
 class Pipeline(Fixture):
+    def test_lost_model_stops_retries_and_late_requests(self):
+        from queue import Queue
+        from threading import Event
+        from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
+
+        with cuda.local_model(self.dir / "lost"):
+            model = ResponsesApiModelHandler(Event(), Queue(), Queue(), setup_kwargs=dict(
+                base_url=cuda.MODEL_URL, model_name="qwen", compact_history=True))
+            pid, _ = self.child("lost")
+            copy = model.client.with_options(max_retries=0)
+
+            def stop(**kwargs):
+                os.kill(pid, signal.SIGKILL)
+                os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
+            http = model.client._client
+            with patch.object(http, "send", wraps=http.send) as send:
+                with patch.object(model.client, "_sleep_for_retry", side_effect=stop) as retry:
+                    with self.assertRaises(cuda.ModelError):
+                        model._request([{"role": "user", "content": "drop reply"}], {})
+                    retry.assert_called_once()
+                    with self.assertRaises(cuda.ModelError):
+                        model.compactor([{"role": "user", "content": "Private history"}])
+                with self.assertRaises(cuda.ModelError):
+                    copy.responses.create(model="qwen", input="Late request")
+                send.assert_called_once()
+            model.cleanup()
+
     def test_in_flight_connection_cannot_send_to_the_next_launch(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event
@@ -189,7 +217,7 @@ class Pipeline(Fixture):
             return connect(backend, new, **kwargs)
 
         with ThreadPoolExecutor(1) as pool, patch.object(httpcore.SyncBackend, "connect_unix_socket", delayed):
-            with cuda.llama_server(self.dir / "old") as http:
+            with cuda.llama_server(self.dir / "old") as (http, _):
                 late = pool.submit(http.post, "http://localhost/v1/responses", json={"input": "Late request"})
                 self.assertTrue(paused.wait(5))
             with cuda.model_socket(self.dir / "new") as (new, _):

@@ -167,7 +167,7 @@ def llama_server(model, warmed=None):
     with model_socket(model, warmed) as (address, server), httpx.Client(
         transport=Transport(), trust_env=False, follow_redirects=False,
     ) as http:
-        yield http
+        yield http, server
 
 
 @contextmanager
@@ -196,7 +196,7 @@ def local_model(model):
     from speech_to_speech.LLM import base_openai_compatible_language_model as llm
 
     create = llm.OpenAI
-    http = None
+    http = server = None
     warmed = threading.Event()
 
     def valid_warmup(reply):
@@ -219,14 +219,18 @@ def local_model(model):
     class Client(OpenAI):
         private_model_error = "The packaged language model request failed."
 
-        def request(self, *args, **kwargs):
-            if http.is_closed:
+        def _prepare_request(self, request):
+            # The SDK calls this before every send, including retries on copies.
+            if http.is_closed or server.poll() is not None:
                 raise ModelError(self.private_model_error)
+            super()._prepare_request(request)
+
+        def request(self, *args, **kwargs):
             try:
                 with private_request():
                     reply = super().request(*args, **kwargs)
                 if not warmed.is_set():
-                    if not valid_warmup(reply):
+                    if server.poll() is not None or not valid_warmup(reply):
                         raise ModelError("The packaged language model did not warm up.")
                     warmed.set()
                 return reply
@@ -238,11 +242,11 @@ def local_model(model):
 
     with ExitStack() as stack:
         def client(*, base_url, api_key):
-            nonlocal http
+            nonlocal http, server
             if base_url != MODEL_URL:
                 return create(base_url=base_url, api_key=api_key)
             if http is None:
-                http = stack.enter_context(llama_server(model, warmed))
+                http, server = stack.enter_context(llama_server(model, warmed))
             else:
                 # The pool builds and warms each handler in turn before serving.
                 warmed.clear()
