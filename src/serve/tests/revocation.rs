@@ -333,6 +333,34 @@ fn the_terminal_can_revoke_an_idle_session_and_manage_another_during_its_retry()
 }
 
 #[test]
+fn a_second_key_cannot_turn_an_answer_into_a_revocation() {
+    crate::tests::hang_up_with_input(
+        "serve::tests::revocation::a_second_key_cannot_turn_an_answer_into_a_revocation",
+        b"",
+        &[
+            ("requests access without the key", b"YL1\r"),
+            ("answer received", b""),
+        ],
+        || {
+            let cache = cache();
+            let (door, _) = lan(&cache, offers(model_server()), false);
+            door.approvals.record(WS, Remember, || true)?;
+            let answer = queue_robot(&door, WSS);
+            let result = door.wait(&AtomicBool::new(false), || {
+                assert_eq!(door.approvals.get(WS), Some(Remember));
+                if let Ok(reply) = answer.try_recv() {
+                    assert_eq!(reply.unwrap().decision, UntilExit);
+                    eprintln!("answer received");
+                }
+                Ok(())
+            });
+            fs::remove_dir_all(cache)?;
+            result.map(drop)
+        },
+    );
+}
+
+#[test]
 fn an_abandoned_question_and_menu_typeahead_cannot_answer_a_new_caller() {
     crate::tests::hang_up_with_input(
         "serve::tests::revocation::an_abandoned_question_and_menu_typeahead_cannot_answer_a_new_caller",

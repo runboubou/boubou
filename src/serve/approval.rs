@@ -186,7 +186,9 @@ impl Input {
                 }
                 _ => Self::Plain,
             };
-            if plain && manage(key) {
+            // Only a menu command can consume more than the first key. In
+            // particular, typeahead after an answer must not start a revocation.
+            if plain && (index == 0 || action == Key::Menu) && manage(key) {
                 action = Key::Menu;
             } else if index == 0 && (plain || keys == b"\x1b") {
                 // Only the first fresh key can answer. A control sequence, menu
