@@ -97,3 +97,101 @@ fn loopback_host(headers: &[httparse::Header<'_>], port: u16) -> bool {
                 .parse::<SocketAddr>()
                 .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() == port))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use httparse::Header;
+
+    #[test]
+    fn a_local_app_needs_two_loopback_addresses_and_one_loopback_host_at_this_port() {
+        let here: SocketAddr = "127.0.0.1:2682".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.20:2682".parse().unwrap();
+        let check = |peer, local, host: &str| {
+            let headers = [Header {
+                name: "HOST",
+                value: host.as_bytes(),
+            }];
+            Route::Realtime.access(&headers, "", peer, local, "secret")
+        };
+        for host in [
+            "127.0.0.1:2682",
+            "127.0.0.2:2682",
+            "LocalHost:2682",
+            "[::1]:2682",
+        ] {
+            assert_eq!(check(here.ip(), here, host), Ok(Access::Granted), "{host}");
+            assert_eq!(check(here.ip(), lan, host), Err(Refusal::InvalidKey));
+            assert_eq!(check(lan.ip(), here, host), Err(Refusal::InvalidKey));
+        }
+        for host in [
+            "localhost",
+            "localhost:2683",
+            "localhost.test:2682",
+            "app@localhost:2682",
+            "192.168.1.20:2682",
+            "0.0.0.0:2682",
+            "127.1:2682",
+            "::1:2682",
+        ] {
+            assert_eq!(
+                check(here.ip(), here, host),
+                Err(Refusal::InvalidKey),
+                "{host}"
+            );
+        }
+        assert_eq!(
+            check(lan.ip(), lan, "device:2682"),
+            Ok(Access::DeviceApproval)
+        );
+        for outside in ["192.0.2.1:2682", "[2001:db8::1]:2682"] {
+            let other: SocketAddr = outside.parse().unwrap();
+            assert_eq!(
+                check(other.ip(), lan, "device:2682"),
+                Err(Refusal::InvalidKey)
+            );
+            assert_eq!(
+                check(lan.ip(), other, "device:2682"),
+                Err(Refusal::InvalidKey)
+            );
+        }
+    }
+
+    #[test]
+    fn browser_and_forwarding_headers_require_a_key_on_both_paths() {
+        for local in ["127.0.0.1:2682", "10.0.0.2:2682"] {
+            let local: SocketAddr = local.parse().unwrap();
+            let check = |name, value| {
+                let headers = [
+                    Header {
+                        name: "Host",
+                        value: b"localhost:2682",
+                    },
+                    Header { name, value },
+                ];
+                Route::Realtime.access(&headers, "", local.ip(), local, "secret")
+            };
+            for name in [
+                "oRiGin",
+                "Sec-Fetch-Site",
+                "sec-fetch-Mode",
+                "Sec-Fetch-User",
+                "Forwarded",
+                "x-FoRwarDed-For",
+                "X-Forwarded-Host",
+                "X-Forwarded-Proto",
+                "X-Real-IP",
+                "Via",
+                "True-Client-IP",
+                "CF-Connecting-IP",
+                "Proxy-Connection",
+            ] {
+                assert_eq!(check(name, b""), Err(Refusal::InvalidKey), "{name}");
+            }
+            assert_eq!(
+                check("Authorization", b"Bearer \xff"),
+                Err(Refusal::InvalidKey)
+            );
+        }
+    }
+}

@@ -2137,6 +2137,129 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_credential_never_falls_back_to_loopback_access() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        let (door, links) =
+            Door::bind(0, &cache, None, offers(server.local_addr().unwrap()), None).unwrap();
+        // A previous release could remember the local browser's address.
+        door.allowed.add(Ipv4Addr::LOCALHOST.into()).unwrap();
+        fs::remove_dir_all(cache).unwrap();
+        let link = &links.here;
+        let host = format!("Host: {}\r\n", address(link));
+        let read =
+            |fields: &str| request(link, &format!("GET /v1/models HTTP/1.1\r\n{fields}\r\n"));
+        for fields in [
+            "",
+            "Host: localhost\r\n",
+            &host.repeat(2),
+            "Host: app.test:2682\r\n",
+        ] {
+            api_refusal(&read(fields), 401, "invalid_api_key");
+        }
+        let post = |query: &str, headers: &str| {
+            let line = format!("POST /v1/audio/transcriptions{query} HTTP/1.1");
+            let reply = request(link, &format!("{line}\r\n{host}{headers}\r\n"));
+            assert!(!reply.contains(key(link)) && !reply.contains("redacted-test-value"));
+            reply
+        };
+        for auth in [
+            "",
+            "Basic unused",
+            "Bearer",
+            "Bearer  unused",
+            "Bearer Unused",
+            "Bearer DUMMY",
+            "Bearer redacted-test-value",
+        ] {
+            let headers = format!("Authorization: {auth}\r\n");
+            api_refusal(&post("", &headers), 401, "invalid_api_key");
+        }
+        for query in ["?key", "?key=", "?key=unused", "?key=DUMMY", "?k%65y=wrong"] {
+            api_refusal(&post(query, ""), 401, "invalid_api_key");
+        }
+        let key = key(link);
+        let url = format!("?key={key}");
+        let auth = format!("Authorization: Bearer {key}\r\n");
+        for reply in [
+            post(&url, &auth),
+            post("?key=wrong", &auth),
+            post(&url, "Authorization: Basic wrong\r\n"),
+            post(&format!("{url}&key={key}"), ""),
+            post(&format!("{url}&k%65y=wrong"), ""),
+            post("", &auth.repeat(2)),
+            post("", &format!("{auth}AUTHORIZATION: Bearer unused\r\n")),
+            post("", "Authorization: Bearer unused, Bearer wrong\r\n"),
+        ] {
+            api_refusal(&reply, 400, "ambiguous_credentials");
+        }
+        let _phone = plain(link, key).unwrap();
+        let web = "Origin: null\r\nSec-Fetch-Mode: cors\r\nForwarded: for=unknown\r\n";
+        api_error(&post("", web), 401, "invalid_api_key");
+        api_error(
+            &post(&url, &format!("{web}{auth}")),
+            400,
+            "ambiguous_credentials",
+        );
+        api_error(&post(&url, web), 409, "busy");
+        api_refusal(&post("", "Authorization: Bearer unused\r\n"), 409, "busy");
+        assert!(door.asks.try_recv().is_err());
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn only_a_direct_realtime_robot_can_use_device_approval() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        let (door, link) = lan(&cache, offers(server.local_addr().unwrap()));
+        for saved in [false, true] {
+            if saved {
+                door.allowed.add(ROBOT).unwrap();
+            }
+            for route in [
+                "GET /v1/models",
+                "GET /v1/audio/voices",
+                "POST /v1/audio/speech",
+                "POST /v1/audio/transcriptions",
+            ] {
+                for auth in ["", "Authorization: Bearer DUMMY\r\n"] {
+                    let head = format!("{route} HTTP/1.1\r\nHost: device\r\n{auth}\r\n");
+                    api_refusal(&request(&link, &head), 401, "invalid_api_key");
+                }
+            }
+            for (query, extra) in [
+                ("?key=DUMMY", ""),
+                ("?key=wrong", ""),
+                ("", "Authorization: Bearer unused\r\n"),
+                ("", "Authorization: Bearer dummy\r\n"),
+                ("", "Authorization: Bearer wrong\r\n"),
+                ("", "Sec-Fetch-Site: same-origin\r\n"),
+                (
+                    "",
+                    "X-Forwarded-For: 127.0.0.1\r\nAuthorization: Bearer DUMMY\r\n",
+                ),
+            ] {
+                let head = format!("GET /v1/realtime{query} HTTP/1.1\r\n{UPGRADE}{extra}\r\n");
+                api_refusal(&request(&link, &head), 401, "invalid_api_key");
+            }
+            assert_eq!(status(realtime(&link, "", Some("DUMMY"), SITE)), 401);
+            assert_eq!(
+                status(realtime(&link, "?key=wrong", Some("DUMMY"), None)),
+                400
+            );
+            assert!(door.asks.try_recv().is_err());
+        }
+        let (liquid, link) = lan(&cache, None);
+        assert_eq!(status(realtime(&link, "", None, None)), 404);
+        assert_eq!(status(realtime(&link, "", Some("wrong"), None)), 401);
+        assert!(liquid.asks.try_recv().is_err());
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
     fn robots_and_programs_are_carried_to_the_realtime_api() {
         let cache = cache();
         let (door, links) = Door::bind(0, &cache, None, offers(model_server()), None).unwrap();
