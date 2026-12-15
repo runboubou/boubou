@@ -70,17 +70,9 @@ def model_peer(sock, server):
     return sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED) == server.pid and server.poll() is None
 
 
-def ready_socket(server, node, stack):
-    # Pin the socket inode and remove its directory entry. A later connect
-    # cannot follow a replacement at the old name, even if llama.cpp exits.
-    address = None
+def ready_socket(server, address):
     while server.poll() is None:
         try:
-            if address is None:
-                fd = os.open(node, os.O_PATH | os.O_NOFOLLOW)
-                stack.callback(os.close, fd)
-                address = f"/proc/self/fd/{fd}"
-                node.unlink()
             with socket.socket(socket.AF_UNIX) as probe:
                 probe.settimeout(1)
                 probe.connect(address)
@@ -91,13 +83,50 @@ def ready_socket(server, node, stack):
                     response.begin()
                     if (response.status == 200 and json.loads(response.read(256)) == {"status": "ok"}
                             and server.poll() is None):
-                        return address
+                        return
                     if response.status != 503:
                         break
-        except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+        except (ConnectionRefusedError, TimeoutError):
             pass
         time.sleep(0.1)
     raise ModelError("Could not start the packaged language model.")
+
+
+def bind_model(model, ready, stack):
+    # Keep --host short and free of commas regardless of TMPDIR.
+    with TemporaryDirectory(dir="/tmp", prefix="boubou-") as directory:
+        env = {k: os.environ[k] for k in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER") if k in os.environ}
+        env["LD_LIBRARY_PATH"] = str(Path(sysconfig.get_paths()["purelib"], "nvidia/cu13/lib"))
+        server = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-S", "-c", START_MODEL, str(os.getpid()),
+             voice.RUNNER / "llama-b11960/llama-server", "-m", model, "--alias", "qwen", "--host", "model.sock",
+             "-ngl", "999", "-c", "32768", "-np", "1", "-fa", "on", "--reasoning", "off",
+             "--no-mmproj", "--no-webui", "--offline", "--log-disable"],
+            cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        stack.callback(stop_model, server)
+
+        # A per-read timeout alone cannot bound trickling health or warm-up replies.
+        def deadline():
+            if not ready.wait(START_TIMEOUT):
+                server.kill()
+
+        watch = threading.Thread(target=deadline, daemon=True)
+        watch.start()
+        stack.callback(watch.join)
+        stack.callback(ready.set)
+
+        # Pin the socket inode. Drop the name and directory before probing,
+        # even if the runner will be killed while the model is still loading.
+        while server.poll() is None:
+            try:
+                fd = os.open(Path(directory, "model.sock"), os.O_PATH | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                time.sleep(0.1)
+                continue
+            stack.callback(os.close, fd)
+            return f"/proc/self/fd/{fd}", server
+        raise ModelError("Could not start the packaged language model.")
 
 
 @contextmanager
@@ -105,28 +134,9 @@ def model_socket(model, warmed=None):
     """Serve the verified GGUF on a socket owned by this launch."""
     with ExitStack() as stack:
         try:
-            # Keep --host short and free of commas regardless of TMPDIR.
-            directory = stack.enter_context(TemporaryDirectory(dir="/tmp", prefix="boubou-"))
-            env = {k: os.environ[k] for k in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER") if k in os.environ}
-            env["LD_LIBRARY_PATH"] = str(Path(sysconfig.get_paths()["purelib"], "nvidia/cu13/lib"))
-            server = subprocess.Popen(
-                [sys.executable, "-I", "-B", "-S", "-c", START_MODEL, str(os.getpid()),
-                 voice.RUNNER / "llama-b11960/llama-server", "-m", model, "--alias", "qwen", "--host", "model.sock",
-                 "-ngl", "999", "-c", "32768", "-np", "1", "-fa", "on", "--reasoning", "off",
-                 "--no-mmproj", "--no-webui", "--offline", "--log-disable"],
-                cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            stack.callback(stop_model, server)
-            # A per-read timeout alone cannot bound trickling health or warm-up replies.
             ready = warmed or threading.Event()
-            stack.callback(ready.set)
-
-            def deadline():
-                if not ready.wait(START_TIMEOUT):
-                    server.kill()
-
-            threading.Thread(target=deadline, daemon=True).start()
-            address = ready_socket(server, Path(directory, "model.sock"), stack)
+            address, server = bind_model(model, ready, stack)
+            ready_socket(server, address)
             if warmed is None:
                 ready.set()
         except Exception:

@@ -7,7 +7,6 @@ import socket
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -29,7 +28,9 @@ host = sys.argv[sys.argv.index("--host") + 1]
 assert host.endswith(".sock") and "--port" not in sys.argv
 assert not any("PRIVATE" in value for value in [*sys.argv, *os.environ.values()])
 assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
-record.write_text(json.dumps([os.getpid(), os.getcwd(), host]) + "\n")
+work = Path.cwd()
+assert work.stat().st_mode & 0o777 == 0o700
+record.write_text(json.dumps([os.getpid(), str(work), host]) + "\n")
 print("PRIVATE " + str(record), file=sys.stderr, flush=True)
 if record.name == "exit":
     sys.exit(7)
@@ -45,6 +46,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path == "/health"
+        assert not work.exists()
         if record.name == "stalled":
             time.sleep(20)
         if record.name == "redirect":
@@ -116,10 +118,15 @@ class Launch(Fixture):
             pid, node = self.child("old")
             other, second = self.child("new")
             self.assertNotEqual(node, second)
-            self.assertEqual(node.parent.stat().st_mode & 0o777, 0o700)
-            self.assertFalse(node.exists())
+            self.assertFalse(node.parent.exists())
+            self.assertFalse(second.parent.exists())
+            # Reusing the name must neither receive traffic nor lose files
+            # when the original launch is cleaned up.
+            node.parent.mkdir(mode=0o700)
+            self.addCleanup(node.parent.rmdir)
             with socket.socket(socket.AF_UNIX) as replacement:
                 replacement.bind(str(node))
+                self.addCleanup(node.unlink)
                 replacement.listen()
                 os.kill(pid, signal.SIGKILL)
                 os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
@@ -128,19 +135,18 @@ class Launch(Fixture):
                     self.assertEqual(conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED), other)
                 with socket.socket(socket.AF_UNIX) as conn, self.assertRaises(ConnectionRefusedError):
                     conn.connect(old)
-            self.assertFalse(second.exists())
-        for child, path in ((pid, node), (other, second)):
-            self.assertFalse(path.parent.exists())
+        self.assertTrue(node.is_socket())
+        for child in (pid, other):
             with self.assertRaises(ChildProcessError):
                 os.waitpid(child, os.WNOHANG)
 
     def test_unrelated_listener_gets_no_probe(self):
         node = self.dir / "other.sock"
-        with socket.socket(socket.AF_UNIX) as other, ExitStack() as stack:
+        with socket.socket(socket.AF_UNIX) as other:
             other.bind(str(node))
             other.listen()
             with self.assertRaises(cuda.ModelError):
-                cuda.ready_socket(SimpleNamespace(pid=-1, poll=lambda: None), node, stack)
+                cuda.ready_socket(SimpleNamespace(pid=-1, poll=lambda: None), str(node))
             other.settimeout(1)
             with other.accept()[0] as peer:
                 self.assertEqual(peer.recv(1), b"")
