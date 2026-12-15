@@ -178,6 +178,55 @@ fn removing_an_approval_never_overwrites_a_file_in_place_of_the_lock() {
 }
 
 #[test]
+fn shared_cache_revocation_interrupts_a_blocked_relay() {
+    let cache = cache();
+    let approvals = Approvals::load(&cache);
+    let grant = approvals.record(WSS, Remember, || true).unwrap();
+    let other = Approvals::load(&cache);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    let visitor = socket.try_clone().unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = relay(
+                visitor,
+                &socket,
+                address,
+                vec![1],
+                false,
+                Some((&grant, &approvals)),
+            );
+        });
+        let (mut runner, _) = listener.accept().unwrap();
+        runner
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut byte = [0];
+        runner.read_exact(&mut byte).unwrap();
+        runner.write_all(&[1]).unwrap();
+        client.read_exact(&mut byte).unwrap();
+        // Model a stream waiting inside a read instead of returning to the
+        // relay loop. One exchange ensures the next read uses the long timeout.
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(&[2]).unwrap();
+        runner.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [2]);
+        other.revoke(WSS, Remember).unwrap();
+        assert_eq!(runner.read(&mut byte).unwrap(), 0);
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
+        assert!(!grant.allows());
+    });
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
 fn shared_cache_removals_reach_running_relays_and_preserve_concurrent_grants() {
     let cache = cache();
     let first = Approvals::load(&cache);

@@ -54,7 +54,9 @@ A waiting robot keeps its original 60-second deadline. Answer when the question 
 
 Revoking an approval ends the conversation using it, even when idle. A new keyless connection needs fresh consent. Other addresses, the other transport, phone calls and clients using the key keep their access.
 
-Temporary approvals apply to this process only. Revoking a remembered approval also removes its entry from `serve/grants.json`. Other running servers sharing this cache check for removals on admission and periodically during remembered sessions. Approvals added elsewhere appear as inactive here until restart or fresh local approval. If both lifetimes appear for the same address and transport, revoke each one you want to withdraw.
+Temporary approvals apply to this process only. Revoking a remembered approval also removes its entry from `serve/grants.json`. If both lifetimes appear for the same address and transport, revoke each one you want to withdraw.
+
+If several servers share a cache, revoke in the terminal hosting the conversation for an immediate disconnect. Other servers check for removals on admission and periodically during remembered sessions. Wait for those sessions to end before approving the same robot again. A server can miss a removal if the entry returns between checks. New entries added elsewhere stay inactive here until restart or fresh local approval.
 
 If removal fails, the remembered approval is inactive here but may still work in another process or after restart. If the cache is busy, press **L** and retry. For a file error, check the file and its owner-only permissions first. To clear all saved approvals, stop all instances of `serve`, move the file out of the cache and restart.
 

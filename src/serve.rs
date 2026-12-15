@@ -1642,7 +1642,7 @@ fn append_header(output: &mut Vec<u8>, h: &httparse::Header<'_>) {
 /// Carry the connection until either side closes. For a single HTTP request the model
 /// server closes when it has answered, which frees the seat.
 fn relay(
-    mut visitor: impl Stream,
+    visitor: impl Stream,
     socket: &TcpStream,
     api: SocketAddr,
     mut request: Vec<u8>,
@@ -1654,15 +1654,39 @@ fn relay(
         let headers = line.map_or(0, |end| end + 1);
         request.splice(headers..headers, *b"Connection: close\r\n");
     }
-    let mut server = TcpStream::connect_timeout(&api, Duration::from_secs(2))?;
-    // The owner can revoke while a prompt reply is in flight or the runner is
-    // connecting. Check the shared file too before forwarding the upgrade.
-    let remembered = robot.filter(|(a, _)| a.decision == Decision::Remember);
-    if let Some((_, approvals)) = remembered {
+    let server = TcpStream::connect_timeout(&api, Duration::from_secs(2))?;
+    let run = || {
+        let _session = robot.map(|(a, _)| a.attach(socket, &server)).transpose()?;
+        forward(visitor, socket, server, &request, once)
+    };
+    let Some((_, approvals)) = robot.filter(|(a, _)| a.decision == Decision::Remember) else {
+        return run();
+    };
+    // Either stream can block inside a read or a write. Check the cache
+    // independently, only while the single remembered session holds the seat.
+    thread::scope(|scope| {
+        let (_active, closed) = mpsc::channel::<()>();
+        thread::Builder::new().spawn_scoped(scope, move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                closed.recv_timeout(Duration::from_millis(250))
+            {
+                let _ = approvals.refresh();
+            }
+        })?;
+        // A removal during admission must stop even the initial upgrade.
         approvals.refresh()?;
-    }
-    let _session = robot.map(|(a, _)| a.attach(socket, &server)).transpose()?;
-    server.write_all(&request)?;
+        run()
+    })
+}
+
+fn forward(
+    mut visitor: impl Stream,
+    socket: &TcpStream,
+    mut server: TcpStream,
+    request: &[u8],
+    once: bool,
+) -> Result<()> {
+    server.write_all(request)?;
     // Each side is read in turn, for a few milliseconds at a time.
     for side in [socket, &server] {
         side.set_nodelay(true)?;
@@ -1675,17 +1699,9 @@ fn relay(
     }
     let mut buffer = [0; 16 * 1024];
     let mut carry = || -> io::Result<()> {
-        let mut checked = Instant::now();
         while pass(&mut visitor, &mut server, &mut buffer)?
             && pass(&mut server, &mut visitor, &mut buffer)?
-        {
-            if let Some((_, approvals)) = remembered
-                && checked.elapsed() >= Duration::from_millis(250)
-            {
-                let _ = approvals.refresh();
-                checked = Instant::now();
-            }
-        }
+        {}
         Ok(())
     };
     let ended = carry();
