@@ -106,6 +106,18 @@ def _check_calls(announced, calls, output):
         call_ids.add(item.call_id)
 
 
+def _check_tool(request, item):
+    choice = request.get("tool_choice", "auto")
+    if not item.name.strip() or choice not in ("auto", "required", {"type": "function", "name": item.name}):
+        raise ValueError("Function not enabled")
+    offered = [
+        tool for tool in request.get("tools") or []
+        if isinstance(tool, dict) and tool.get("type") == "function" and tool.get("name") == item.name
+    ]
+    if len(offered) != 1:
+        raise ValueError("Unknown or ambiguous function")
+
+
 def _checked_stream(events, limit):
     from openai.types.responses import (
         Response, ResponseCompletedEvent, ResponseErrorEvent, ResponseFailedEvent, ResponseFunctionToolCall,
@@ -286,7 +298,8 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 pending = []
                 usage = None
                 try:
-                    limit = json.loads(api_response.response.request.content).get("max_output_tokens")
+                    request = json.loads(api_response.response.request.content)
+                    limit = request.get("max_output_tokens")
                     for event in super()._iter_stream_events(_checked_stream(api_response, limit)):
                         if isinstance(event, ToolCall):
                             pending.append(event)
@@ -301,6 +314,9 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                                     event.status = "incomplete"
                                     event.reason = "max_output_tokens"
                                 else:
+                                    # Check the whole batch against this POST before releasing the first call.
+                                    for call in pending:
+                                        _check_tool(request, call.item)
                                     yield from pending
                             if usage is not None:
                                 yield usage

@@ -236,10 +236,32 @@ class ResponsesTest(unittest.TestCase):
                     list(model._iter_events(model._request("one turn", {})))
                 self.assertEqual([body["input"] for _, _, body in self.http.requests], ["one turn"])
 
+    def assert_no_call(self, model, request, *, incomplete=False):
+        from speech_to_speech.pipeline.messages import EndOfResponse, LLMResponseChunk
+
+        before = len(self.http.requests)
+        if incomplete:
+            *chunks, end = model.process(request)
+            self.assertEqual((end.status, end.reason, end.error), ("incomplete", "max_output_tokens", None))
+        else:
+            with self.assertLogs("speech_to_speech", "ERROR") as logs:
+                *chunks, end = model.process(request)
+            self.assertTrue(end.error)
+            self.assertNotIn(self.server.api_key, end.error + str(logs.output))
+        self.assertIsInstance(end, EndOfResponse)
+        if request.response.conversation == "none":
+            self.assertIsNone(end.history)
+        else:
+            self.assertFalse(end.history.complete)
+            self.assertFalse(end.history.items)
+        self.assertFalse(any(c.tools for c in chunks if isinstance(c, LLMResponseChunk)))
+        self.assertFalse(request.runtime_config.chat.has_pending_tool_calls())
+        self.assertFalse(request.runtime_config.chat.tool_output_call_ids())
+        self.assertEqual(len(self.http.requests), before + 1)
+
     def assert_rejected(self, model, data, status=None, *, cut=False):
         import httpx
         from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd, ToolCall
-        from speech_to_speech.pipeline.messages import EndOfResponse, LLMResponseChunk
 
         self.http.requests.clear()
         self.http.mode = data
@@ -257,19 +279,7 @@ class ResponsesTest(unittest.TestCase):
         self.assertEqual(len(self.http.requests), 1)
 
         request = turn(tools=[TOOL])
-        if status == "incomplete":
-            *chunks, end = model.process(request)
-            self.assertEqual((end.status, end.reason, end.error), ("incomplete", "max_output_tokens", None))
-        else:
-            with self.assertLogs("speech_to_speech", "ERROR") as logs:
-                *chunks, end = model.process(request)
-            self.assertTrue(end.error)
-            self.assertNotIn(self.server.api_key, end.error + str(logs.output))
-        self.assertIsInstance(end, EndOfResponse)
-        self.assertFalse(end.history.complete)
-        self.assertFalse(end.history.items)
-        self.assertFalse(any(c.tools for c in chunks if isinstance(c, LLMResponseChunk)))
-        self.assertEqual(len(self.http.requests), 2)
+        self.assert_no_call(model, request, incomplete=status == "incomplete")
 
         self.http.cut = False
         self.http.mode = event("response.output_text.delta", delta="OK") + terminal() + DONE
@@ -278,6 +288,33 @@ class ResponsesTest(unittest.TestCase):
         self.assertEqual(usage.output_tokens, 8)
         self.assertTrue(end.history.complete)
         self.assertEqual(len(self.http.requests), 3)
+
+    def test_only_functions_enabled_on_this_request_can_run(self):
+        from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+
+        other = dict(TOOL, name="Lookup")
+        config = RuntimeConfig(session={"type": "realtime", "tools": [TOOL, other]})
+        with self.handler() as model:
+            self.http.mode = ITEM + COMPLETE
+            for case, request in (
+                ("no tools", turn()),
+                ("empty override", turn(config, tools=[])),
+                ("isolated", turn(config, **ASK)),
+                ("different case", turn(config, tools=[other])),
+                ("duplicate", turn(config, tools=[TOOL, TOOL])),
+                ("disabled", turn(config, tool_choice="none")),
+                ("forced other", turn(config, tool_choice={"type": "function", "name": "Lookup"})),
+            ):
+                with self.subTest(case=case):
+                    self.assert_no_call(model, request)
+            config.session.tool_choice = "none"
+            self.assert_no_call(model, turn(config))
+            for choice in ("auto", "required", {"type": "function", "name": "lookup"}):
+                with self.subTest(choice=choice):
+                    chunk, _, end = model.process(turn(config, tool_choice=choice))
+                    self.assertEqual(self.http.requests[-1][2]["tool_choice"], choice)
+                    self.assertEqual([call.name for call in chunk.tools], ["lookup"])
+                    self.assertTrue(end.history.complete)
 
     def test_untrustworthy_usage_discards_calls(self):
         with self.handler() as model:
@@ -502,7 +539,7 @@ class ResponsesTest(unittest.TestCase):
                 + event("response.output_item.done", output_index=1, item=other) + ITEM
                 + terminal(id="resp_a", output=[CALL, other], usage={"input_tokens": 20, "output_tokens": 8})
             )
-            with model._request("fixture input", {}) as stream:
+            with model._request("fixture input", {"tools": [TOOL]}) as stream:
                 first, second, usage, end = model._iter_events(stream)
             self.assertIsInstance(first, ToolCall)
             self.assertEqual([first.response_item.call_id, second.response_item.call_id], ["call_b", "call_a"])
@@ -539,7 +576,7 @@ class ResponsesTest(unittest.TestCase):
         scope = CancelScope()
         with self.handler(cancel_scope=scope) as model:
             self.http.mode = "pending"
-            messages = model.process(turn())
+            messages = model.process(turn(tools=[TOOL]))
             self.assertEqual(next(messages).text, "OK")
             scope.cancel()
             self.http.resume.set()
@@ -549,7 +586,7 @@ class ResponsesTest(unittest.TestCase):
             self.assertFalse(end.history.items)
             scope.new_response()
             self.http.mode = ITEM + COMPLETE
-            chunk, _, end = model.process(turn())
+            chunk, _, end = model.process(turn(tools=[TOOL]))
             self.assertEqual(len(chunk.tools), 1)
             self.assertTrue(end.history.complete)
             self.assertEqual(len(self.http.requests), 3)
