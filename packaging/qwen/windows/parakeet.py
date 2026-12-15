@@ -1,7 +1,9 @@
 """Parakeet TDT 0.6B v3 files for the Windows T1 runner."""
 
 import hashlib
+import json
 import stat
+from pathlib import Path
 
 MODEL = "nvidia/parakeet-tdt-0.6b-v3"
 REVISION = "541d1f99c6b0c3cd0b11a95167540bb8edefd82b"
@@ -48,3 +50,41 @@ def bind_weights(state):
             raise ValueError(f"Incompatible Parakeet tensor: {key}")
     model.load_state_dict(state, strict=True, assign=True)
     return model
+
+
+def load_model(directory):
+    """Load one CPU recognizer directly from the installed, relocatable files."""
+    directory = Path(directory)
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise ValueError("Expected a Parakeet model directory")
+    index = directory / "manifest.json"
+    regular_file(index)
+    if json.loads(index.read_bytes()) != manifest(directory):
+        raise ValueError("Parakeet manifest mismatch")
+
+    from nano_parakeet.model import RelPositionalEncoding
+    from safetensors.torch import load_file
+    from sentencepiece import SentencePieceProcessor
+
+    model = bind_weights(load_file(directory / "model.safetensors", device="cpu"))
+    # nano-parakeet generates this non-persistent buffer. It is still on meta after assignment.
+    model.encoder.pos_enc = RelPositionalEncoding(model.encoder.pos_enc.d_model)
+    model.sp = SentencePieceProcessor(model_proto=(directory / "tokenizer.model").read_bytes())
+    model.eval()
+    model.warmup()
+    return model
+
+
+def install(directory):
+    """Bind the Windows runner's speech-to-speech 1.1.0 handler before pipeline setup."""
+    import nano_parakeet
+
+    directory = Path(directory).absolute()
+
+    def from_pretrained(model_name, device):
+        if model_name != MODEL or device != "cpu":
+            raise ValueError("Windows T1 requires Parakeet TDT 0.6B v3 on CPU")
+        return load_model(directory)
+
+    # The pinned handler imports this function inside _setup_nano_parakeet.
+    nano_parakeet.from_pretrained = from_pretrained
