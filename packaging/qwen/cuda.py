@@ -216,6 +216,12 @@ def local_model(model):
                     and bool(choice.message.content.strip()))
         return False
 
+    def redact_trace(_event, details):
+        # httpcore 1.0.9 logs these details after the trace callback. A bad
+        # chunk can put raw bytes in the exception long after request() returns.
+        if "exception" in details:
+            details["exception"] = type(details["exception"]).__name__
+
     class Client(OpenAI):
         private_model_error = "The packaged language model request failed."
 
@@ -224,6 +230,7 @@ def local_model(model):
             if http.is_closed or server.poll() is not None:
                 raise ModelError(self.private_model_error)
             super()._prepare_request(request)
+            request.extensions["trace"] = redact_trace
 
         def request(self, *args, **kwargs):
             try:

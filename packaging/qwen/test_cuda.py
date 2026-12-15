@@ -73,6 +73,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_response_only(200)
             self.send_header("Content-Type", "text/event-stream")
+            if "broken chunk" in str(body):
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"PRIVATE\r\n")
+                return
             self.end_headers()
             if "fail reply" in str(body):
                 self.wfile.write(b'data: {"type":"error","message":"PRIVATE"}\n\n')
@@ -312,6 +317,7 @@ class Pipeline(Fixture):
                             "content": [{"type": "input_text", "text": "Private notes"}]}])
             self.assertIsNone(run("Normal reply"))
             self.assertTrue(run("fail reply"))
+            self.assertTrue(run("broken chunk"))
             with patch.object(model.client, "_sleep_for_retry", side_effect=lambda **kw: scope.cancel()) as retry:
                 self.assertTrue(run("drop reply", **isolated))
                 retry.assert_not_called()
@@ -320,8 +326,9 @@ class Pipeline(Fixture):
             self.assertIsNone(run("Next reply", **isolated))
             model.cleanup()
         self.assertNotIn("Private notes", "\n".join(logs.output))
+        self.assertNotIn("PRIVATE", "\n".join(logs.output))
         lines = record.read_text().splitlines()[1:]
-        self.assertEqual(len(lines), 6)  # Warm-up and one POST per turn.
+        self.assertEqual(len(lines), 7)  # Warm-up and one POST per turn.
         self.assertNotIn("PRIVATE", "".join(lines))
 
 
