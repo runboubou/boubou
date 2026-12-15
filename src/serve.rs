@@ -842,7 +842,7 @@ impl Door {
         let decision = if known.is_some() {
             answer
         } else {
-            let live = || !stopped.load(Ordering::SeqCst) && waiting.iter().any(Waiter::live);
+            let live = || waiting.iter().any(Waiter::live) && !stopped.load(Ordering::SeqCst);
             let recorded = answer.map(|choice| self.approvals.record(robot, choice, live));
             let (mark, said) = match recorded {
                 Some(Ok(Decision::Deny)) => ('✗', "was denied until exit"),
@@ -3352,6 +3352,37 @@ mod tests {
         assert_eq!(fs::read(file).unwrap(), bytes);
         assert!(!cache.join("serve/grants.partial").exists());
         fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_robot_that_leaves_while_its_retry_is_checked_gets_no_temporary_decision() {
+        let (door, _) = local();
+        for choice in [Decision::UntilExit, Decision::Deny] {
+            let (answer, replies) = mpsc::channel();
+            let join = |connected| {
+                door.asks.join(
+                    WS,
+                    Waiter {
+                        until: Instant::now() + ASKING,
+                        connected,
+                        answer: answer.clone(),
+                    },
+                );
+            };
+            let connected = Arc::new(AtomicBool::new(true));
+            let first = connected.clone();
+            join(Box::new(move || first.load(Ordering::SeqCst)));
+            let ask = question(&door);
+            // Both connections close after the first passed its individual check.
+            join(Box::new(move || {
+                connected.store(false, Ordering::SeqCst);
+                false
+            }));
+            door.settle(ask, &AtomicBool::new(false), || Ok(Some(choice)))
+                .unwrap();
+            assert_eq!(door.approvals.get(WS), None);
+            assert!(!replies.try_recv().unwrap());
+        }
     }
 
     #[test]

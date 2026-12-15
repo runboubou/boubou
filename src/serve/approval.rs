@@ -260,6 +260,8 @@ impl Approvals {
     ) -> Result<Decision> {
         if decision == Decision::Remember {
             Saved::remember(&self.folder, robot, live)?;
+        } else {
+            ensure!(live(), "The robot left");
         }
         self.decisions.lock().unwrap().insert(robot, decision);
         Ok(decision)
