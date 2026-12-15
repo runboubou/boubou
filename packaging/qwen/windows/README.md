@@ -85,11 +85,6 @@ two model buffers. The CPU maps the 497.31 MiB input embedding. CUDA0
 holds at least 2,603.50 MiB, including a copy of that embedding for output.
 Confirm these sizes on the physical card before qualification.
 
-Use `with launch_llama.launch(server_dir, model_dir, luid=luid, node=node) as server:`
-for one session. Pass `server.base_url` and `server.api_key` to the Responses
-client in memory. Keep both out of logs and disable proxies and redirects.
-End the session if `server.process.poll()` returns an exit code.
-
 ## Stage and check the private Python
 
 Run the [builder](build_runtime.py) with Python 3.11, pip and network
@@ -119,6 +114,34 @@ Pocket or the speech handlers. It verifies the DLLs and NLTK data, limits
 NLTK to that directory, imports and returns the pipeline, and keeps the
 compiler cache outside the installation. Missing or damaged data stops
 startup even when the user has another copy.
+
+### Use the private model server
+
+After `boubou_speech.prepare()`, give the [Responses handler](boubou_responses.py)
+the live [launcher](launch_llama.py) result and the language model's
+`HandlerContext`. Keep both contexts open for the worker's lifetime.
+
+```python
+import boubou_responses
+import launch_llama
+
+with launch_llama.launch(server_dir, model_dir, luid=luid, node=node) as server:
+    with boubou_responses.handler(
+        server, context.stop_event, context.queue_in, context.queue_out,
+        cancel_scope=context.cancel_scope, speculative_turns=context.speculative_turns,
+    ) as model:
+        model.run()
+```
+
+Entering the inner context warms up `qwen` once. The handler streams
+subsequent calls to the same IPv4 loopback `/v1/responses` endpoint without
+proxies, redirects or retries. Keep the launch key in memory and separate
+from the voice credential. End the session if `server.process.poll()` returns
+an exit code. The inner context closes the client before the launcher
+reaps the server.
+
+The [loopback tests](test_responses.py) above also run the installed helper
+under `python311._pth` without weights or a GPU.
 
 ## Stage and check Pocket TTS, Silero and Smart Turn
 
