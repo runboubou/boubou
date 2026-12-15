@@ -29,7 +29,7 @@
   },
   {
     "why": "npc is not a field of turn",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"], "npc": "grace"}
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {}, "offered": [], "npc": "mara"}
   },
   {
     "why": "a game turn id starts with g",
@@ -42,6 +42,10 @@
   {
     "why": "at most 8 offered tools",
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]}
+  },
+  {
+    "why": "each tool is offered at most once",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {}, "offered": ["follow", "follow"]}
   },
   {
     "why": "say needs final",
@@ -102,6 +106,10 @@
   {
     "why": "a tool has no tier",
     "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}, "tier": 2}], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
+  },
+  {
+    "why": "tool names are unique",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1.0", "mod_version": "1.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [{"name": "follow", "description": "Follow closely.", "parameters": {"type": "object"}}, {"name": "follow", "description": "Follow at a distance.", "parameters": {"type": "object"}}], "voices": {}, "fallback": {"no_answer": ["Again?"], "refused": ["I can't."]}}
   },
   {
     "why": "a tool description is one line",

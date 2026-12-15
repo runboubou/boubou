@@ -95,6 +95,8 @@ npx boubou@beta voices
 
 Modular models also expose [OpenAI-compatible Realtime, speech and transcription endpoints](API.md) through `serve`. `GET /v1/models` lists `boubou`. `POST /v1/audio/transcriptions` writes down a WAV, FLAC, Ogg or MP3 recording with the model's own speech recognition. The `-whisper` entries hear languages other than English. The speech endpoint reads in the `voice` a request names. `GET /v1/audio/voices` lists the names, the default first. Any other name reads in the voice `serve` started with. Texts sent together are read one after another, in the order they came.
 
+Apps with file access can use the [local mailbox](docs/link.md) to talk to a modular model in `run` and handle its action requests.
+
 On a shared computer or behind a proxy, add `--require-key` to `serve`. Every API client then needs the printed key. By default, native apps using the printed loopback URL can omit the key. Web apps and clients behind a proxy always need it. LAN calls require HTTPS or WSS, except for direct, address-only Realtime robots approved in the terminal. See [API connections and key migration](API.md#choosing-a-connection).
 
 Each model page on the website also lists its versions and how to [swap a component](https://runboubou.com/models/qwen3-tts/#swap-title) of a modular model. Use `npx boubou@beta --help` or `npx boubou@beta <command> --help` for every option.

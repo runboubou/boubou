@@ -22,6 +22,7 @@
   {"v": 1, "e": "k3h9x0qa", "s": 7, "t": "status", "ack": 10, "b": "m2p7r4tz", "mode": "speaking"},
   {"v": 1, "e": "k3h9x0qa", "s": 11, "t": "status", "ack": 7, "gen": 2, "paused": true, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]},
   {"v": 1, "e": "k3h9x0qa", "s": 12, "t": "report", "note": "She promised to wait but walked off.", "turns": ["g1", "b1"], "mods": ["ExampleMod", "MapPack"], "log": "../../game.log"},
+  {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {}, "offered": ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"]},
   {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "signal_7", "facts": {"lit": true, "value": 2.5, "color": "red"}},
   {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "facts": {}, "call": "c7"},
   {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41."},
