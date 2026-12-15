@@ -977,7 +977,8 @@ mod tests {
         );
     }
 
-    struct ScriptedChat {
+    #[derive(Default)]
+    pub(super) struct ScriptedChat {
         responses: VecDeque<Vec<Output>>,
         current: std::vec::IntoIter<Output>,
     }

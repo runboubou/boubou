@@ -180,3 +180,231 @@ fn shared_cache_removals_reach_running_relays_and_preserve_concurrent_grants() {
     assert_eq!(later.get(OTHER), Some(Remember));
     fs::remove_dir_all(cache).unwrap();
 }
+
+fn manage(door: &Door, keys: &[u8]) -> String {
+    let mut lines = Vec::new();
+    for &key in keys {
+        assert!(
+            door.menu
+                .borrow_mut()
+                .key(key, &door.approvals, door.approvals_active, |line| lines
+                    .push(line.to_owned()))
+        );
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn list_numbers_keep_the_displayed_address_transport_and_lifetime() {
+    let cache = cache();
+    let (door, _) = lan(&cache, offers(model_server()), false);
+    door.approvals.record(WS, UntilExit, || true).unwrap();
+    door.approvals.record(WSS, Deny, || true).unwrap();
+    let other = Approvals::load(&cache);
+    other.record(WS, Remember, || true).unwrap();
+    other.record(OTHER, Remember, || true).unwrap();
+    let list = manage(&door, b"L");
+    assert!(list.contains(&format!("1. {WS} · temporary until exit")));
+    assert!(list.contains(&format!(
+        "2. {WS} · remembered until revoked, inactive this run"
+    )));
+    assert!(list.contains(&format!(
+        "3. {OTHER} · remembered until revoked, inactive this run"
+    )));
+    assert!(!list.contains("WSS"));
+    // The second row vanishes elsewhere. The same number must never revoke row three.
+    other.revoke(WS, Remember).unwrap();
+    manage(&door, b"2\r");
+    assert_eq!(other.get(OTHER), Some(Remember));
+    assert_eq!(door.approvals.get(WS), Some(UntilExit));
+    other.record(WS, Remember, || true).unwrap();
+    assert!(manage(&door, b"L0\r").contains("Unknown number"));
+    assert!(manage(&door, b"L\r").contains("No approval changed"));
+    assert!(manage(&door, b"L1\r").contains("Revoked the temporary approval"));
+    assert_eq!(door.approvals.get(WS), None);
+    assert_eq!(other.get(WS), Some(Remember));
+    assert_eq!(door.approvals.get(WSS), Some(Deny));
+
+    let (strict, _) = lan(&cache, offers(model_server()), true);
+    let list = manage(&strict, b"L");
+    assert_eq!(list.matches("inactive this run").count(), 2);
+    let lock = hold(&cache.join("serve")).unwrap();
+    let failure = manage(&strict, b"1\r");
+    assert!(failure.contains("Could not remove") && failure.contains("after restart"));
+    assert!(failure.contains("cache is busy"));
+    assert!(!failure.contains("Revoked"));
+    drop(lock);
+    assert!(manage(&strict, b"L2\x7f1\r").contains("Revoked the remembered approval"));
+    assert_eq!(other.get(WS), None);
+    assert_eq!(other.get(OTHER), Some(Remember));
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn a_damaged_file_cannot_be_overwritten_to_revoke_a_live_approval() {
+    let cache = cache();
+    let (door, link) = lan(&cache, offers(model_server()), false);
+    remember_both(&door.approvals);
+    let mut socket = robot(&cache, &link, false).unwrap();
+    assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
+    let file = cache.join("serve/grants.json");
+    let valid = fs::read(&file).unwrap();
+    fs::write(&file, "broken").unwrap();
+    let warning = manage(&door, b"L1\r");
+    assert!(warning.contains("Could not read") && warning.contains("Could not remove"));
+    assert!(!warning.contains("Revoked"));
+    disconnected(&mut socket);
+    assert_eq!(fs::read(&file).unwrap(), b"broken");
+    fs::write(&file, valid).unwrap();
+    assert_eq!(door.approvals.get(WS), None);
+    assert_eq!(door.approvals.get(WSS), Some(Remember));
+    let retry = manage(&door, b"L1\r");
+    assert!(retry.contains("inactive this run") && retry.contains("Revoked"));
+    assert_eq!(Approvals::load(&cache).get(WS), None);
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn the_terminal_can_revoke_an_idle_session_and_manage_another_during_its_retry() {
+    crate::tests::hang_up_with_input(
+        "serve::tests::revocation::the_terminal_can_revoke_an_idle_session_and_manage_another_during_its_retry",
+        b"",
+        &[
+            ("robot is idle", b"L"),
+            (
+                "1. 192.168.1.7 over WS (Realtime only) · temporary until exit",
+                b"1\rYR\x9b20;10",
+            ),
+            ("requests access without the key", b"R"),
+            ("cursor report consumed", b"L"),
+            (
+                "1. 192.168.1.7 over WSS (Realtime only) · remembered until revoked",
+                b"1\rRy",
+            ),
+            ("waiting for fresh consent", b"\r"),
+            ("retry denied", b""),
+        ],
+        || {
+            let cache = cache();
+            let (door, link) = lan(&cache, offers(model_server()), false);
+            door.approvals.record(WS, UntilExit, || true)?;
+            door.approvals.record(WSS, Remember, || true)?;
+            let mut socket = robot(&cache, &link, false)?;
+            assert_eq!(socket.read()?.to_text()?, "created");
+            let mut retry = None;
+            let result = door.wait(&AtomicBool::new(false), || {
+                match (door.approvals.get(WS), door.approvals.get(WSS)) {
+                    (Some(UntilExit), _) => eprintln!("robot is idle"),
+                    (None, Some(Remember)) if retry.is_none() => {
+                        disconnected(&mut socket);
+                        let mut back = TcpStream::connect(address(&link))?;
+                        write!(back, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n")?;
+                        assert_eq!(question(&door).1, WS);
+                        retry = Some(back);
+                    }
+                    (None, Some(Remember))
+                        if matches!(*door.input.borrow(), approval::Input::Plain) =>
+                    {
+                        eprintln!("cursor report consumed");
+                    }
+                    (None, Some(Remember)) => {}
+                    (None, None) => {
+                        assert_eq!(door.asks.next().unwrap().1, WS);
+                        eprintln!("waiting for fresh consent");
+                    }
+                    (Some(Deny), None) => {
+                        if let Some(back) = retry.take() {
+                            api_refusal(&exchange(back, ""), 403, "device_denied");
+                        }
+                        eprintln!("retry denied");
+                    }
+                    _ => panic!("A list command or cursor report answered the question"),
+                }
+                Ok(())
+            });
+            assert_eq!(door.approvals.get(WS), Some(Deny));
+            let later = Approvals::load(&cache);
+            assert_eq!(later.get(WS), None);
+            assert_eq!(later.get(WSS), None);
+            fs::remove_dir_all(cache)?;
+            result.map(drop)
+        },
+    );
+}
+
+#[test]
+fn an_abandoned_question_and_menu_typeahead_cannot_answer_a_new_caller() {
+    crate::tests::hang_up_with_input(
+        "serve::tests::revocation::an_abandoned_question_and_menu_typeahead_cannot_answer_a_new_caller",
+        b"L",
+        &[
+            ("replacement is waiting", b"\rRy"),
+            ("requests access without the key", b"Y"),
+            ("fresh answer received", b""),
+        ],
+        || {
+            let cache = cache();
+            let (door, link) = lan(&cache, offers(model_server()), false);
+            let mut original = TcpStream::connect(address(&link))?;
+            write!(original, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n")?;
+            let abandoned = question(&door);
+            let mut reply = None;
+            let result = door.wait(&AtomicBool::new(false), || {
+                if reply.is_none() {
+                    assert!(door.menu.borrow().open());
+                    leave_robot(&mut original)?;
+                    reply = Some(queue_robot(&door, WS));
+                    assert_ne!(question(&door), abandoned);
+                    eprintln!("replacement is waiting");
+                } else if let Some(decision) = door.approvals.get(WS) {
+                    assert_eq!(decision, UntilExit);
+                    eprintln!("fresh answer received");
+                }
+                Ok(())
+            });
+            assert!(reply.unwrap().try_recv()?.is_some());
+            assert!(!cache.join("serve/grants.json").exists());
+            fs::remove_dir_all(cache)?;
+            result.map(drop)
+        },
+    );
+}
+
+#[test]
+fn phone_controls_can_revoke_a_robot_without_ending_the_call() {
+    crate::tests::hang_up_with_input(
+        "serve::tests::revocation::phone_controls_can_revoke_a_robot_without_ending_the_call",
+        b"",
+        &[
+            ("Ctrl+C exits", b"\x1b"),
+            ("Paused", b"\r"),
+            ("Listening…", b"L"),
+            ("Type a number", b"1\r"),
+            ("Revoked the remembered approval", b""),
+        ],
+        || {
+            let cache = cache();
+            let (door, link) = lan(&cache, offers(model_server()), false);
+            remember_both(&door.approvals);
+            let mut page = talk(&link, key(&link), lan_tls(&cache, &link))?;
+            let stopped = AtomicBool::new(false);
+            let (mut audio, captured) = door.wait(&stopped, || Ok(()))?.unwrap().start();
+            let result = crate::live::converse(
+                crate::live::Model::liquid(&mut crate::tests::ScriptedChat::default()),
+                &mut audio,
+                &captured,
+                &stopped,
+                false,
+                None,
+                Some(&door),
+            );
+            assert_eq!(door.approvals.get(WS), None);
+            assert_eq!(door.approvals.get(WSS), Some(Remember));
+            assert!(page.read()?.to_text()?.contains("clear"));
+            audio.enqueue(&[17])?;
+            assert_eq!(page.read()?.into_data().as_ref(), [17, 0]);
+            fs::remove_dir_all(cache)?;
+            result
+        },
+    );
+}
