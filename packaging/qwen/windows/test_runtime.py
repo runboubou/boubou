@@ -13,12 +13,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import build_runtime
+import check_runtime
 
 
 class RuntimeBuildTest(unittest.TestCase):
     def setUp(self):
         self.parent = Path(self.enterContext(TemporaryDirectory()))
         self.output = self.parent / "runtime"
+        self.model = self.parent / "mul_1.onnx"
 
     def mock_inputs(self, *, missing=None):
         python = io.BytesIO()
@@ -50,6 +52,8 @@ class RuntimeBuildTest(unittest.TestCase):
                 archive.writestr("sklearn/_distributor_init.py", loader)
                 archive.writestr("sklearn/.libs/msvcp140.dll", "old")
                 archive.writestr("sklearn/.libs/vcomp140.dll", "old")
+            with zipfile.ZipFile(folder / "onnxruntime-test.whl", "w") as archive:
+                archive.writestr("onnxruntime/datasets/mul_1.onnx", "test graph")
 
         self.enterContext(patch("subprocess.run", side_effect=wheels))
 
@@ -100,6 +104,39 @@ class RuntimeBuildTest(unittest.TestCase):
         with patch("build_runtime.stage_crt", damage), self.assertRaisesRegex(ValueError, "SHA-256.*msvcp140_1.dll"):
             build_runtime.build(self.output)
         self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_graph_stays_outside_the_runtime(self):
+        self.mock_inputs()
+        build_runtime.build(self.output, self.model)
+        self.assertFalse(list(self.output.rglob("*.onnx")))
+        self.assertEqual(self.model.read_bytes(), b"test graph")
+
+    def test_interrupted_publication_cleans_up_both_outputs(self):
+        self.mock_inputs()
+        with patch.object(Path, "rename", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            build_runtime.build(self.output, self.model)
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_graph_cannot_collide_with_the_runtime_or_an_existing_file(self):
+        self.model.write_bytes(b"previous")
+        with patch("build_runtime.urlopen", side_effect=AssertionError):
+            with self.assertRaises(FileExistsError):
+                build_runtime.build(self.output, self.model)
+            for path in (self.output, self.output / "model.onnx"):
+                with self.assertRaises(ValueError):
+                    build_runtime.build(self.output, path)
+        self.assertEqual(self.model.read_bytes(), b"previous")
+        self.assertEqual(list(self.parent.iterdir()), [self.model])
+
+    def test_loaded_libraries_must_come_from_beside_python(self):
+        local = {self.output / name for name in build_runtime.REDIST}
+        other = self.parent / "msvcp140_1.dll"
+        missing = local - {self.output / other.name}
+        with patch("check_runtime.loaded_modules", return_value=local):
+            check_runtime.check_loaded_redist(self.output)
+        for modules in (missing, missing | {other}, local | {other}):
+            with patch("check_runtime.loaded_modules", return_value=modules), self.assertRaises(AssertionError):
+                check_runtime.check_loaded_redist(self.output)
 
     def test_existing_stage_survives(self):
         self.output.mkdir()

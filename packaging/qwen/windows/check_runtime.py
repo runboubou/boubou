@@ -1,10 +1,14 @@
-"""Run with the relocated Windows python.exe -I -B. No model files are needed."""
+"""Check relocated Windows CPU speech offline with python.exe -I -B."""
 
+import argparse
+import ctypes
+import hashlib
 import os
 import shutil
 import sys
 import sysconfig
 import tempfile
+from ctypes import wintypes
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,11 +22,13 @@ def check_broken_install(data, work):
         except error:
             assert "speech_to_speech.s2s_pipeline" not in sys.modules
         else:
-            raise AssertionError("Accepted invalid NLTK data")
+            raise AssertionError("Accepted a damaged runtime")
 
     # Damage a copy and offer the intact one as an external cache.
     copy = shutil.copytree(data, work / "nltk_data")
     with patch.object(sys, "executable", str(work / "python.exe")), patch.dict(os.environ, NLTK_DATA=str(data)):
+        for name in boubou_speech.REDIST:
+            shutil.copyfile(data.parent / name, work / name)
         for name in boubou_speech.DATA:
             resource = copy / name
             moved = resource.rename(work / "missing")
@@ -33,6 +39,12 @@ def check_broken_install(data, work):
                 stream.write(b"\xff")
             reject(ValueError)
             shutil.copyfile(data / file.relative_to(copy), file)
+        # A system installation could otherwise hide ONNX Runtime's missing dependency.
+        dll = work / "msvcp140_1.dll"
+        dll.unlink()
+        reject(FileNotFoundError)
+        dll.write_bytes(b"damaged")
+        reject(ValueError)
     shutil.rmtree(copy)
 
 
@@ -49,6 +61,7 @@ def check_speech(root, work):
     pipeline = boubou_speech.prepare()
     import nano_parakeet
     import nltk
+    import sklearn
     import torch
     import torchaudio
     from pocket_tts import TTSModel
@@ -73,7 +86,55 @@ def check_speech(root, work):
     assert args.tts_backend.config["voice"] == "alba"
 
 
-def main():
+def check_onnx(test_model):
+    import numpy as np
+    import onnxruntime as ort
+
+    if test_model is None:
+        return
+    with test_model.open("rb") as stream:
+        model = stream.read(131)  # One byte past the 130-byte graph to catch trailing data.
+    if hashlib.sha256(model).hexdigest() != "71f431c4e9321ec6fbeb158d02ed240459a7dcc98673fa79a4f439ce42efaf10":
+        raise ValueError("Expected mul_1.onnx from the locked ONNX Runtime wheel")
+    session = ort.InferenceSession(model, providers=["CPUExecutionProvider"])
+    assert session.get_providers() == ["CPUExecutionProvider"]
+    weights = np.arange(1, 7, dtype=np.float32).reshape(3, 2)
+    for x in (weights, -weights):
+        result, = session.run(["Y"], {"X": x})
+        np.testing.assert_array_equal(result, x * weights)
+    print("ONNX Runtime CPU multiplication passed.")
+
+
+def loaded_modules():
+    # A name-only lookup can hide a second copy loaded by absolute path.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.K32EnumProcessModules.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(wintypes.HMODULE), wintypes.DWORD, wintypes.LPDWORD,
+    ]
+    kernel.GetModuleFileNameW.argtypes = [wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+    modules = (wintypes.HMODULE * 4096)()
+    needed = wintypes.DWORD()
+    process = kernel.GetCurrentProcess()
+    if not kernel.K32EnumProcessModules(process, modules, ctypes.sizeof(modules), ctypes.byref(needed)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    assert needed.value <= ctypes.sizeof(modules)
+    buffer = ctypes.create_unicode_buffer(32768)
+    for handle in modules[:needed.value // ctypes.sizeof(wintypes.HMODULE)]:
+        length = kernel.GetModuleFileNameW(handle, buffer, len(buffer))
+        if not 0 < length < len(buffer):
+            raise ctypes.WinError(ctypes.get_last_error())
+        yield Path(buffer.value)
+
+
+def check_loaded_redist(root):
+    from boubou_speech import REDIST
+
+    loaded = {path for path in loaded_modules() if path.name.lower() in REDIST}
+    assert loaded == {root / name for name in REDIST}, loaded
+
+
+def main(test_model=None):
     root = Path(sys.executable).parent
     assert sys.platform == "win32" and sys.version_info[:3] == (3, 11, 18) and sys.maxsize > 2**32
     assert sys.flags.isolated and sys.dont_write_bytecode
@@ -92,6 +153,8 @@ def main():
                           XDG_CACHE_HOME=work, NLTK_DATA=work)
         with patch.object(os, "add_dll_directory", wraps=os.add_dll_directory) as add_dll:
             check_speech(root, Path(work))
+            check_onnx(test_model)
+            check_loaded_redist(root)
         assert add_dll.called and all(Path(call.args[0]).is_relative_to(root) for call in add_dll.call_args_list)
     assert not attempts, attempts
     changed = before.symmetric_difference(root.rglob("*"))
@@ -100,4 +163,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("test_model", nargs="?", type=Path, help="Run the CPU graph saved with --test-model")
+    main(parser.parse_args().test_model)

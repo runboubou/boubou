@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
@@ -78,11 +79,16 @@ def unpack_wheels(wheels, site):
         (init.parent / ".libs" / name).unlink()
 
 
-def build(output):
+def build(output, test_model=None):
     if output.exists():
         raise FileExistsError(f"Runtime output already exists: {output}")
+    if test_model is not None:
+        if test_model.resolve().is_relative_to(output.resolve()):
+            raise ValueError("The test model needs a path outside the runtime")
+        if test_model.exists():
+            raise FileExistsError(f"Test model already exists: {test_model}")
     output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=output.parent, prefix=".runtime-") as work:
+    with TemporaryDirectory(dir=output.parent, prefix=".runtime-") as work, ExitStack() as cleanup:
         stage = Path(work)
         python = stage / "python.tar.gz"
         download(PYTHON, PYTHON_SHA256, python)
@@ -106,10 +112,20 @@ def build(output):
                 archive.extractall(data / Path(name).parent)
         check_data(data)
         check_redist(root)
+        if test_model is not None:
+            wheel, = (stage / "wheels").glob("onnxruntime-*.whl")
+            with zipfile.ZipFile(wheel) as archive:
+                model = archive.read("onnxruntime/datasets/mul_1.onnx")
+            with test_model.open("xb") as stream:
+                cleanup.callback(test_model.unlink, missing_ok=True)
+                stream.write(model)
         root.rename(output)
+        cleanup.pop_all()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="New directory for the private Python")
-    build(parser.parse_args().output)
+    parser.add_argument("--test-model", type=Path, help="Save the ONNX wheel's test graph to a new file outside Python")
+    args = parser.parse_args()
+    build(args.output, args.test_model)
