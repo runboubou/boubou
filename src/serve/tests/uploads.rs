@@ -75,6 +75,64 @@ fn an_informational_reply_keeps_the_upload_open_until_the_final_response() {
 }
 
 #[test]
+fn a_refused_post_can_finish_writing_without_blocking_another_post() {
+    let cache = cache();
+    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (door, links) = loopback(&cache, offers(runner.local_addr().unwrap()), true);
+    fs::remove_dir_all(cache).unwrap();
+    let link = &links.here;
+    let mut phone = plain(link, key(link)).unwrap();
+    let mut remote = wait(&door);
+    let (_liquid, liquid) = local();
+    let upgrade = "Upgrade: websocket\r\n";
+    let probe = format!(
+        "POST /v1/audio/speech HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
+         Expect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+        key(link)
+    );
+    for (target, path, extra, status, code) in [
+        (link, "audio/transcriptions", "", 409, "busy"),
+        (&liquid, "audio/speech", "", 400, "unsupported_profile"),
+        (link, "missing", "", 404, "not_found"),
+        (link, "models", "", 405, "method_not_allowed"),
+        (link, "audio/speech", upgrade, 400, "invalid_request"),
+    ] {
+        for (framing, start, end) in [
+            ("Content-Length: 4096", "", ""),
+            ("Transfer-Encoding: chunked", "1000\r\n", "\r\n0\r\n\r\n"),
+        ] {
+            let mut client = TcpStream::connect(address(target)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                client,
+                "POST /v1/{path} HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
+                 {extra}{framing}\r\n\r\n{start}",
+                key(target)
+            )
+            .unwrap();
+            // The refusal has started. Leave it unread while another POST gets its turn.
+            assert_eq!(client.peek(&mut [0]).unwrap(), 1);
+            api_error(&request(link, &probe), 409, "busy");
+            for _ in 0..4 {
+                client.write_all(&[0; 1024]).unwrap();
+            }
+            client.write_all(end.as_bytes()).unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            api_error(&reply, status, code);
+        }
+    }
+    runner.set_nonblocking(true).unwrap();
+    assert_eq!(runner.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    remote.enqueue(&[1, 2]).unwrap();
+    assert_eq!(phone.read().unwrap().into_data().as_ref(), [1, 0, 2, 0]);
+    phone.close(None).unwrap();
+    once_free(|| plain(link, key(link)));
+}
+
+#[test]
 fn an_early_runner_refusal_releases_the_seat_and_survives_the_rest_of_the_upload() {
     let cache = cache();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
