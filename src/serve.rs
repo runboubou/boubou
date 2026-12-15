@@ -864,11 +864,15 @@ impl Door {
     }
 }
 
+fn lock_file(folder: &Path) -> Result<File> {
+    fs::create_dir_all(folder)?;
+    Ok(File::create(folder.join("lock"))?)
+}
+
 /// Makes `folder` and holds it until the returned file is dropped, so that two starts at once
 /// do not both write a secret there.
 fn hold(folder: &Path) -> Result<File> {
-    fs::create_dir_all(folder)?;
-    let lock = File::create(folder.join("lock"))?;
+    let lock = lock_file(folder)?;
     fs2::FileExt::lock_exclusive(&lock)?;
     Ok(lock)
 }
@@ -3347,6 +3351,40 @@ mod tests {
         assert_eq!(later.get(other), None);
         assert_eq!(fs::read(file).unwrap(), bytes);
         assert!(!cache.join("serve/grants.partial").exists());
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn an_expired_approval_frees_the_terminal_while_the_cache_is_locked() {
+        let cache = cache();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (door, link) = lan(&cache, offers(server.local_addr().unwrap()), false);
+        let mut client = robot_stream(&cache, &link, true);
+        write!(client, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n").unwrap();
+        let ask = question(&door);
+        let lock = hold(&cache.join("serve")).unwrap();
+        let (done, finished) = mpsc::channel();
+        thread::scope(|scope| {
+            let other = scope.spawn(move || {
+                let result = finished.recv_timeout(ASKING + Duration::from_secs(2));
+                drop(lock);
+                result
+            });
+            door.settle(ask, &AtomicBool::new(false), || {
+                Ok(Some(Decision::Remember))
+            })
+            .unwrap();
+            let _ = done.send(());
+            other
+                .join()
+                .unwrap()
+                .expect("Still waiting on the cache lock");
+        });
+        api_refusal(&exchange(client, ""), 403, "device_denied");
+        assert_eq!(door.approvals.get(WSS), None);
+        assert!(!cache.join("serve/grants.json").exists());
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         fs::remove_dir_all(cache).unwrap();
     }
 

@@ -1,6 +1,6 @@
 //! Terminal consent for a direct, keyless Realtime connection on the LAN.
 
-use super::{Ink, hold};
+use super::{Ink, WAITING, lock_file};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -161,10 +161,18 @@ impl Saved {
         Ok(saved)
     }
 
-    fn remember(folder: &Path, robot: Robot, live: impl FnOnce() -> bool) -> Result<()> {
+    fn remember(folder: &Path, robot: Robot, live: impl Fn() -> bool) -> Result<()> {
         // Merge with other starts under the same lock as the key. Never write the
         // in-memory map: it includes denials and approvals for this process only.
-        let _held = hold(folder)?;
+        let lock = lock_file(folder)?;
+        while let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
+            if error.kind() != ErrorKind::WouldBlock {
+                return Err(error.into());
+            }
+            // A stalled writer must not keep the terminal busy after cancellation.
+            ensure!(live(), "The robot left");
+            std::thread::sleep(WAITING);
+        }
         let mut saved = Self::read(folder)?;
         saved.grants.push(robot);
         saved.grants.sort_unstable();
@@ -178,9 +186,10 @@ impl Saved {
             .create_new(true)
             .mode(0o600)
             .open(&partial)?;
-        let commit = || -> Result<()> {
+        let mut commit = || -> Result<()> {
             file.write_all(&bytes)?;
-            // A concurrent start may have held the lock past the last deadline.
+            file.sync_all()?;
+            // The last caller may have left or timed out during the write.
             ensure!(live(), "The robot left");
             fs::rename(&partial, folder.join("grants.json"))?;
             Ok(())
@@ -247,7 +256,7 @@ impl Approvals {
         &self,
         robot: Robot,
         decision: Decision,
-        live: impl FnOnce() -> bool,
+        live: impl Fn() -> bool,
     ) -> Result<Decision> {
         if decision == Decision::Remember {
             Saved::remember(&self.folder, robot, live)?;
