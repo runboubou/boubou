@@ -187,6 +187,7 @@ class ResponsesTest(unittest.TestCase):
             check(turn(tools=[TOOL]), 256)
             check(turn(config, tools=[]), 128)
             check(turn(config, tool_choice="none"), 128)
+            check(turn(config, conversation="none", input=[]), 256)
             check(turn(config, **ASK), 1024)
             check(turn(config, **ASK, output_modalities=["audio"]), 128)
             check(turn(config), 256)
@@ -282,8 +283,9 @@ class ResponsesTest(unittest.TestCase):
         with self.handler() as model:
             missing = event("response.completed", response={"status": "completed", "output": [CALL]})
             self.assert_rejected(model, ITEM + missing)
-            for usage in (None, [], {}, {"input_tokens": 20}, dict(USAGE, total_tokens=29),
-                          dict(USAGE, total_tokens=28.0), dict(USAGE, input_tokens="20")):
+            for usage in (None, [], {}, {"input_tokens": 20}, {"output_tokens": 8, "total_tokens": 28},
+                          dict(USAGE, total_tokens=29), dict(USAGE, total_tokens=28.0),
+                          dict(USAGE, input_tokens="20"), dict(USAGE, input_tokens=-1, total_tokens=7)):
                 with self.subTest(usage=usage):
                     self.assert_rejected(model, ITEM + terminal(output=[CALL], usage=usage))
             for used in (None, False, True, 0, -1, "8", 8.0, 0.5):
@@ -298,19 +300,19 @@ class ResponsesTest(unittest.TestCase):
             for arguments in ("{", CALL["arguments"]):
                 call = dict(CALL, arguments=arguments)
                 item = event("response.output_item.done", output_index=0, item=call)
-                for used in (24, 25):
-                    with self.subTest(arguments=arguments, used=used):
+                for requested, used in ((None, 256), (1, 1), (24, 24), (24, 25)):
+                    with self.subTest(arguments=arguments, requested=requested, used=used):
                         self.http.requests.clear()
                         counts = {"input_tokens": 20, "output_tokens": used}
                         self.http.mode = item + terminal(output=[call], usage=counts)
-                        request = turn(tools=[TOOL], max_output_tokens=24)
+                        request = turn(tools=[TOOL], max_output_tokens=requested)
                         usage, end = model.process(request)
                         self.assertEqual(usage.output_tokens, used)
                         self.assertEqual((end.status, end.reason, end.error), ("incomplete", "max_output_tokens", None))
                         self.assertFalse(end.history.complete)
                         self.assertFalse(end.history.items)
                         (_, _, body), = self.http.requests
-                        self.assertEqual(body["max_output_tokens"], 24)
+                        self.assertEqual(body["max_output_tokens"], requested or 256)
 
             self.http.mode = event("response.output_text.delta", delta="OK") + terminal()
             text, _, end = model.process(turn(request.runtime_config, **ASK))
@@ -445,7 +447,7 @@ class ResponsesTest(unittest.TestCase):
                     changed = event("response.output_item.added", output_index=0, item={**started, field: "other"})
                     self.assert_rejected(model, changed + ITEM + COMPLETE)
             self.http.mode = added + ITEM + text + terminal(output=[CALL, message])
-            request = turn()
+            request = turn(tools=[TOOL], max_output_tokens=9)
             chunk, _, end = model.process(request)
             call, = chunk.tools
             self.assertTrue(end.history.complete)
@@ -473,7 +475,7 @@ class ResponsesTest(unittest.TestCase):
             self.assertEqual((usage.input_tokens, usage.output_tokens, end.status), (20, 8, "completed"))
 
             self.http.mode = ITEM + COMPLETE
-            request = turn()
+            request = turn(tools=[TOOL])
             chunk, _, end = model.process(request)
             call, = chunk.tools
             self.assertEqual((call.name, call.arguments), (CALL["name"], CALL["arguments"]))
