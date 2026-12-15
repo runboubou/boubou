@@ -3512,7 +3512,7 @@ mod tests {
                 }
                 let answer = match sent.starts_with(b"POST /v1/audio/transcriptions ") {
                     true => {
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"text\":\"Hi.\"}"
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"text\":\"Hi.\"}"
                     }
                     false => {
                         "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nBoubou-Voice: default\r\nContent-Length: 4\r\n\r\nRIFF"
@@ -3592,12 +3592,12 @@ mod tests {
         let upload = format!(
             "POST /v1/audio/transcriptions HTTP/1.1\r\n{site}Authorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {length}\r\n\r\n{form}"
         );
-        let heard = request(link, &upload);
-        let written = format!("HTTP/1.1 200 OK\r\n{API_CORS}Content-Type: application/json\r\n");
-        assert!(
-            heard.starts_with(&written) && heard.ends_with(r#"{"text":"Hi."}"#),
-            "{heard}"
+        let transcript = r#"{"text":"Hi."}"#;
+        let written = format!(
+            "HTTP/1.1 200 OK\r\n{API_CORS}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{transcript}",
+            transcript.len()
         );
+        assert_eq!(request(link, &upload), written);
 
         // A native SDK can use the loopback address and its placeholder for both POSTs.
         let host = format!("Host: {}\r\n", address(link));
@@ -3615,7 +3615,7 @@ mod tests {
             .replace(&format!("Authorization: Bearer {key}\r\n"), "")
             .replace("/speech ", &format!("/speech?k%65y={key} "));
         assert!(exchange(lan_tls(&cache, &lan_link), &legacy).ends_with("RIFF"));
-        assert!(exchange(lan_tls(&cache, &lan_link), &upload).ends_with(r#"{"text":"Hi."}"#));
+        assert_eq!(exchange(lan_tls(&cache, &lan_link), &upload), written);
         assert!(network.asks.try_recv().is_err());
         fs::remove_dir_all(cache).unwrap();
 
