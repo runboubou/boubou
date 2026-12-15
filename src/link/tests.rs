@@ -106,7 +106,11 @@ impl Runner {
                     self.outputs.push((call.into(), output.into()));
                 }
                 "conversation.item.create" => {
-                    let text = &event["item"]["content"][0]["text"];
+                    let item = &event["item"];
+                    assert_eq!(item["type"], "message");
+                    assert_eq!(item["role"], "user");
+                    assert_eq!(item["content"][0]["type"], "input_text");
+                    let text = &item["content"][0]["text"];
                     self.inputs.push(text.as_str().unwrap().into());
                 }
                 "response.create" => self.create(&event),
@@ -506,16 +510,55 @@ fn hello_opens_a_session_with_the_card_world_and_memory() {
     let ready = (&welcome["tier"], &welcome["model"], &welcome["voice"]);
     assert_eq!(ready, (&json!("T3"), &json!("qwen3.5-9b"), &json!(true)));
     let session = &game.runner.sessions[0];
-    let instructions = session["instructions"].as_str().unwrap();
-    for part in [
-        "You are Grace.",
-        "Rain all week.",
-        "gas station",
-        "- Sam hates rain.",
-    ] {
-        assert!(instructions.contains(part), "{part} in {instructions}");
-    }
+    // The game explains its events. The runner supplies the shared rules.
+    assert_eq!(
+        session["instructions"],
+        "You are Grace. Example background for the protocol vectors.\n\
+         How you speak: Short, dry and warm: one or two sentences.\n\
+         Boundaries: She says she is an AI when sincerely asked.\n\
+         The world: Rain all week.\nThe player's character is Sam Reed.\n\
+         What you remember: They met at the gas station.\n- Sam hates rain.\n\
+         coming_home means the player came back to you after that many game hours away: \
+         welcome them back, in other words than last_line. action_done tells how an action \
+         you started ended."
+    );
     assert_eq!(session["audio"]["output"]["voice"], "af_heart");
+}
+
+#[test]
+fn events_are_marked_and_leave_tools_available_for_the_next_turn() {
+    let reply = |tools, text, calls| Reply { tools, text, calls };
+    let replies = vec![
+        reply(ALL, "On my way.", &[("c1", "go_to_marker", "{}")]),
+        reply(&[], "I'm here.", &[]),
+        reply(&[], "Welcome home.", &[]),
+        reply(ALL, "Sure.", &[]),
+    ];
+    let mut game = Game::new(talk(), replies);
+    game.status(0, false);
+    game.turn("g1", 1, "Go to the marker.");
+    game.send(json!({"t": "result", "call": "c1", "status": "started"}));
+    game.send(json!({
+        "t": "event", "id": "g2", "gen": 1, "kind": "action_done",
+        "call": "c1", "facts": {"status": "done"}
+    }));
+    game.send(json!({
+        "t": "event", "id": "g3", "gen": 1, "kind": "coming_home",
+        "facts": {"hours": 3, "last_line": "You're back."}
+    }));
+    game.turn("g4", 2, "Follow me.");
+    assert_eq!(
+        game.runner.inputs,
+        [
+            r#"[context, not said by the user] {"health":100}"#,
+            "Go to the marker.",
+            r#"[event, not said by the user] action_done {"status":"done"} (call c1)"#,
+            r#"[event, not said by the user] coming_home {"hours":3,"last_line":"You're back."}"#,
+            r#"[context, not said by the user] {"health":100}"#,
+            "Follow me.",
+        ]
+    );
+    assert!(game.runner.replies.is_empty());
 }
 
 #[test]
@@ -977,8 +1020,10 @@ fn a_speech_turn_cancels_the_reply_and_answers_with_what_was_heard() {
     game.link.heartbeat(false, true);
     assert_eq!(game.mail().last().unwrap()["mode"], "listening");
     game.speak(Some("Give me a bandage."));
-    let state = format!("{STATE_MARK} {{\"bag\":\"bandage\"}}");
-    assert_eq!(game.runner.inputs.last(), Some(&state));
+    assert_eq!(
+        game.runner.inputs.last().unwrap(),
+        r#"[context, not said by the user] {"bag":"bandage"}"#
+    );
     let mail = game.mail();
     let act = mail.iter().find(|m| m["t"] == "act").expect("an act");
     assert_eq!(

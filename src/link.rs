@@ -46,8 +46,8 @@ const LOG_KEPT: usize = 200;
 /// Characters of the game's log in a report.
 const LOG_TAIL: usize = 4_000;
 
-const STATE_MARK: &str = "[game state, not said by the player]";
-const EVENT_MARK: &str = "[game event, not said by the player]";
+const STATE_MARK: &str = "[context, not said by the user]";
+const EVENT_MARK: &str = "[event, not said by the user]";
 
 /// What BouBou answers a `hello` with.
 pub(crate) enum Ready {
@@ -1263,14 +1263,9 @@ fn instructions(hello: &Hello) -> String {
     for fact in &hello.memory.facts {
         text += &format!("- {fact}\n");
     }
-    text + &format!(
-        "Messages that start with {STATE_MARK} or {EVENT_MARK} come from the game: use them, \
-         never read them out. Call a tool only when the player asks you, in their latest words, \
-         to do something it does that you are not already doing, and you agree. Otherwise just \
-         talk. If unsure whether a tool is needed, just speak. coming_home means the player came \
-         back to you after that many game hours away: welcome them back, in other words than \
-         last_line. action_done tells how an action you started ended."
-    )
+    text + "coming_home means the player came back to you after that many game hours away: \
+            welcome them back, in other words than last_line. action_done tells how an action \
+            you started ended."
 }
 
 /// The `e` and `s` of a line, read leniently, so a message that breaks a rule still counts.
