@@ -48,7 +48,9 @@ Only R saves an approval to the versioned, owner-only `serve/grants.json` in Bou
 
 ### Listing and revoking robot approvals
 
-Press **L** in the terminal running `serve`, even during a conversation or an approval question. Check the IPv4 address, WS or WSS, Realtime scope and lifetime. Type the number beside one approval and press **Enter** to revoke it. Press **Enter** alone to cancel. A waiting robot keeps its original 60-second deadline. Answer when the question appears again.
+Press **L** in the terminal running `serve`, even during a conversation or an approval question. Check the IPv4 address, WS or WSS, Realtime scope and lifetime. Type the number beside one approval and press **Enter** to revoke it. Press **Enter** alone to cancel. If a phone call starts or ends before you confirm, press **L** to select again.
+
+A waiting robot keeps its original 60-second deadline. Answer when the question appears again.
 
 Revoking an approval ends the conversation using it, even when idle. A new keyless connection needs fresh consent. Other addresses, the other transport, phone calls and clients using the key keep their access.
 

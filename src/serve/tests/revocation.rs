@@ -417,6 +417,31 @@ fn an_abandoned_question_and_menu_typeahead_cannot_answer_a_new_caller() {
 }
 
 #[test]
+fn enter_cannot_submit_a_selection_left_over_from_another_screen() {
+    let cache = cache();
+    let (door, link) = lan(&cache, offers(model_server()), false);
+    remember_both(&door.approvals);
+    manage(&door, b"L1");
+    let page = talk(&link, key(&link), lan_tls(&cache, &link)).unwrap();
+    let remote = wait(&door);
+    // The phone panel now assigns Enter to resuming the conversation.
+    assert!(!door.menu.borrow().open());
+    manage(&door, b"L2");
+    drop((page, remote));
+    let stopped = AtomicBool::new(false);
+    door.next_guest(&stopped, || {
+        assert!(!door.menu.borrow().open());
+        stopped.store(true, Ordering::SeqCst);
+        Ok(())
+    })
+    .unwrap();
+    for robot in [WS, WSS] {
+        assert_eq!(door.approvals.get(robot), Some(Remember));
+    }
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
 fn phone_controls_can_revoke_a_robot_without_ending_the_call() {
     crate::tests::hang_up_with_input(
         "serve::tests::revocation::phone_controls_can_revoke_a_robot_without_ending_the_call",

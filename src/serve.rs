@@ -848,13 +848,21 @@ impl Door {
         stopped: &AtomicBool,
         mut idle: impl FnMut() -> Result<()>,
     ) -> Result<Option<Guest>> {
+        // Enter changes meaning when the phone takes or leaves the screen.
+        let cancel_menu = || {
+            if self.menu.take().open() {
+                eprintln!("  No approval changed. {}\r", approval::MANAGE);
+            }
+        };
         if self.returning.replace(true) {
+            cancel_menu();
             let gone = "The browser disconnected. Open the link again to continue.";
             eprintln!("{}\r", Ink::detect().event('○', gone));
         }
         while !stopped.load(Ordering::SeqCst) {
             crate::update::notice();
             if let Ok(guest) = self.arrivals.recv_timeout(WAITING) {
+                cancel_menu();
                 return Ok(Some(guest));
             }
             idle()?;
