@@ -343,14 +343,14 @@ def finish_pocket_streams(voice, stop, on_failure):
     voice.process = speak
 
 
-def order_replies(unit):
+def order_replies(unit, link_line=None):
     """Admit one reply at a time. Its model and voice can still stream together."""
     import threading
     from types import SimpleNamespace
 
     from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
     from speech_to_speech.pipeline.events import ResponseFailedEvent
-    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest
+    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest, TTSInput
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
     from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
 
@@ -373,7 +373,13 @@ def order_replies(unit):
         # The model can already have dequeued a request when the router flushes
         # the queue. Neither pin tags the request until generation starts.
         if isinstance(item, GenerateResponseRequest):
-            item._queued_generation = scope.generation
+            if link_line is not None and (text := link_line.get()) is not None:
+                # The router reserved an out-of-band audio response. Replace the
+                # request before enqueueing it, keeping its identity and voice.
+                item = TTSInput(text=text, runtime_config=item.runtime_config, response=item.response,
+                                response_key=item.response_key, cancel_generation=scope.generation)
+            else:
+                item._queued_generation = scope.generation
         enqueue(item, *args, **kwargs)
 
     def stale(generation):
@@ -502,6 +508,15 @@ def order_replies(unit):
 
     def reply(request):
         nonlocal model_thread
+        if link_line is not None and isinstance(request, TTSInput):
+            # Wait on the worker, never on the socket loop. Skip the model and
+            # its output processor entirely. The voice releases this same key.
+            if acquire(request.response_key, request.cancel_generation):
+                model_thread = None
+                voice.queue_in.put(request)
+                voice.queue_in.put(EndOfResponse(response_key=request.response_key,
+                                                 cancel_generation=request.cancel_generation))
+            return
         generation, key = request._queued_generation, request.response_key
 
         def superseded(gen):
@@ -644,13 +659,60 @@ def order_replies(unit):
     model.process, model._generate, voice.process = track(reply), generate_if_current, track(synthesize)
 
 
-def wait_for_speech():
+def link_speech(key):
+    """Only the local game link can send a line straight to this session's voice."""
+    from contextvars import ContextVar
+    from hmac import compare_digest
+    from speech_to_speech.api.openai_realtime import websocket_router as router
+    from speech_to_speech.TTS.openai_compatible_handler import OpenAICompatibleTTSHandler
+
+    dispatch = router._dispatch_client_event
+    line = ContextVar("link_line", default=None)
+
+    async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        if raw.get("type") != "boubou.link.speak":
+            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        supplied, text, request = raw.get("key"), raw.get("text"), raw.get("event_id")
+        # Both pins use the OpenAI handler for all HTTP voices, including
+        # overrides of a local profile. Never send a fallback to one of them.
+        if (transport_kind != "websocket" or not isinstance(supplied, str) or not supplied.isascii()
+                or not compare_digest(supplied, key) or not isinstance(text, str) or not text
+                or not isinstance(request, str) or not request
+                or any(isinstance(handler, OpenAICompatibleTTSHandler) for handler in unit.handlers)):
+            unknown = {"type": raw["type"], "event_id": request}
+            return await dispatch(unit, session_id, unknown, transport, transport_kind=transport_kind)
+
+        # Use the runner's normal admission, cancellation, resampling and
+        # terminal events. Neither the line nor the key is response metadata.
+        event = {"type": "response.create", "event_id": request, "response": {
+            "conversation": "none", "input": [], "tools": [], "output_modalities": ["audio"],
+            "metadata": {"boubou_request": request},
+        }}
+        token = line.set(text)
+        try:
+            await dispatch(unit, session_id, event, transport)
+        finally:
+            line.reset(token)
+
+    router._dispatch_client_event = route
+    return line
+
+
+def wait_for_speech(link_key=None):
     from speech_to_speech.api.openai_realtime import server, websocket_router
     create_app = server.create_app
+    link_line = link_speech(link_key) if link_key else None
 
     def with_ordered_replies(pool, *args, **kwargs):
+        if link_key:
+            from speech_to_speech.pipeline.console import console
+            from speech_to_speech.pipeline.transcript_logging import set_log_transcripts
+            # Rust owns conversation output. Even a quiet Rich console can
+            # reject literal text as invalid markup before the voice reads it.
+            console.print = lambda *args, **kwargs: None
+            set_log_transcripts(False)
         for unit in pool:
-            order_replies(unit)
+            order_replies(unit, link_line)
         return create_app(pool, *args, **kwargs)
 
     server.create_app = websocket_router.create_app = with_ordered_replies
@@ -985,6 +1047,8 @@ def read_aloud():
 
 
 def run(command, model, cache, manifest, *extra):
+    # Take the launcher-only key before starting any child processes.
+    link_key = os.environ.pop("BOUBOU_LINK_KEY", None)
     # Keep model-name aliases and compiled caches outside the verified package.
     with TemporaryDirectory(prefix="boubou-qwen-") as work:
         work = Path(work)
@@ -1014,7 +1078,7 @@ def run(command, model, cache, manifest, *extra):
         preserve_qwen_user_turns()
         keep_heard_wide_text()
         disable_tool_prefetch()
-        wait_for_speech()
+        wait_for_speech(link_key)
         set_spoken_rules()
         end_input_on_request()
         read_aloud()

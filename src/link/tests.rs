@@ -73,6 +73,9 @@ struct Runner {
     inputs: Vec<String>,
     /// The out-of-band requests, as sent.
     asides: Vec<Value>,
+    /// Direct readings and what the link actually passed to playback.
+    readings: Vec<String>,
+    played: Vec<Vec<i16>>,
     sessions: Vec<Value>,
     /// Input audio items, one per held speech.
     items: u32,
@@ -120,6 +123,19 @@ impl Runner {
                     self.inputs.push(text.as_str().unwrap().into());
                 }
                 "response.create" => self.create(&event),
+                SPEAK => {
+                    assert!(self.active.is_none() && self.pending.is_empty());
+                    self.readings.push(event["text"].as_str().unwrap().into());
+                    let id = format!("reading_{}", self.readings.len());
+                    let metadata = json!({"boubou_request":event["event_id"]});
+                    self.events.extend([
+                        json!({"type":"response.created","response":{"id":id,"metadata":metadata}}),
+                        json!({"type":"response.output_audio.delta","response_id":id,
+                            "delta":STANDARD.encode([1, 0, 254, 255])}),
+                        json!({"type":"response.done","response":{"id":id,"status":"completed","metadata":metadata}}),
+                    ]);
+                    self.active = Some(id);
+                }
                 "response.cancel" => {
                     self.cancels += 1;
                     // The server ends the response at once and sends nothing more of it.
@@ -227,7 +243,9 @@ impl Runner {
                 "response.done" => self.active = None,
                 _ => {}
             }
-            link.runner_event(&event, now);
+            if let Some(pcm) = link.runner_event(&event, now) {
+                self.played.push(pcm);
+            }
             self.take(link);
         }
     }
@@ -1020,6 +1038,7 @@ fn ask_errors_and_unsuccessful_terminals_discard_partial_text() {
         );
         assert_eq!(game.runner.asides.len(), 2);
         assert!(game.says().is_empty());
+        assert!(game.runner.readings.is_empty() && game.runner.played.is_empty());
     }
 }
 
@@ -1154,6 +1173,23 @@ fn the_live_link_reports_runner_loss_once_even_while_an_ask_waits() {
         assert_eq!(link.out.runner[0]["type"], "session.update");
     }
     fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn losing_the_runner_while_sending_a_reading_still_writes_the_subtitle() {
+    let folder = std::env::temp_dir().join(format!("boubou-link-say-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let game = failed_event();
+    let mut live = super::Game::new(vec![folder.clone()], talk()).unwrap();
+    live.mailbox = Some((folder.clone(), None));
+    live.link = game.link;
+    live.runner_failed(game.now);
+    let file = fs::read_to_string(folder.join("to_game.json")).unwrap();
+    fs::remove_dir_all(folder).unwrap();
+    let mail: Vec<Value> = serde_json::from_str(&file).unwrap();
+    assert_eq!(mail[1]["text"], "Say that again?");
+    assert_eq!(mail[1]["final"], true);
+    assert!(!file.contains(&live.runner_key));
 }
 
 #[test]
@@ -1425,6 +1461,10 @@ fn a_runner_error_fails_one_turn_not_the_link() {
     (game.runner.events, game.runner.active) = Default::default();
     game.link.runner_event(&error, game.now);
     assert_eq!(game.says(), ["Say that again?"]);
+    game.step(0);
+    game.step(0);
+    assert_eq!(game.runner.readings, ["Say that again?"]);
+    assert_eq!(game.runner.played, [vec![1, -2]]);
     assert!(game.link.session().is_some());
     game.turn("g2", 2, "Hello?");
     game.step(100);
@@ -1449,6 +1489,8 @@ fn a_runner_error_for_a_cancelled_reply_says_nothing() {
     game.runner.take(&mut game.link);
     game.link.runner_event(&error, game.now);
     assert_eq!(game.says(), Vec::<String>::new());
+    game.step(0);
+    assert!(game.runner.readings.is_empty());
 }
 
 #[test]
@@ -1472,8 +1514,7 @@ fn a_reply_cancelled_before_the_runner_reports_it_is_cancelled_once() {
     assert_eq!(game.says(), ["Coming."]);
 }
 
-#[test]
-fn a_second_refusal_ends_the_turn_with_a_refused_line() {
+fn second_refusal_awaiting_receipt() -> Game {
     let give = &[("c1", "give_item", r#"{"item":"axe"}"#)];
     let again = &[("c2", "give_item", r#"{"item":"axe"}"#)];
     let replies = vec![
@@ -1496,10 +1537,28 @@ fn a_second_refusal_ends_the_turn_with_a_refused_line() {
         json!({"t": "result", "call": "c1", "status": "refused", "reason": "She has no axe."}),
     );
     game.step(100);
-    game.send(
+    game.append(
         json!({"t": "result", "call": "c2", "status": "refused", "reason": "She has no axe."}),
     );
+    game.link.read(&game.file, game.now);
+    game.link.tick(game.now);
+    game.runner.take(&mut game.link);
     assert_eq!(game.says(), ["I can't do that right now."]);
+    assert!(
+        game.runner.readings.is_empty(),
+        "wait for the result receipt"
+    );
+    game
+}
+
+#[test]
+fn a_second_refusal_ends_the_turn_with_a_refused_line() {
+    let mut game = second_refusal_awaiting_receipt();
+    game.step(0);
+    game.step(0);
+    assert_eq!(game.runner.readings, ["I can't do that right now."]);
+    assert_eq!(game.runner.played, [vec![1, -2]]);
+    assert_eq!(game.runner.responses, 2);
     let outputs = [
         ("c1", "refused: She has no axe."),
         ("c2", "refused: She has no axe."),
@@ -1507,6 +1566,362 @@ fn a_second_refusal_ends_the_turn_with_a_refused_line() {
     assert_eq!(
         game.runner.outputs,
         outputs.map(|(c, o)| (c.to_owned(), o.to_owned()))
+    );
+}
+
+#[test]
+fn a_reading_waiting_for_a_result_receipt_can_be_interrupted_or_abandoned() {
+    for stop in ["hold", "generation", "missing"] {
+        let mut game = second_refusal_awaiting_receipt();
+        match stop {
+            "hold" => {
+                game.link.speech(game.now);
+                game.link.spoken(game.now);
+                game.step(2_001);
+            }
+            "generation" => game.before_events(json!({"t":"cancel","gen":2})),
+            _ => {
+                game.runner.events.clear();
+                game.ask("a");
+                for _ in 0..10 {
+                    game.status(1, false);
+                    game.step(1_000);
+                }
+                assert!(game.link.session().is_none());
+            }
+        }
+        game.step(0);
+        assert_eq!(game.runner.responses, 2);
+        assert!(game.runner.readings.is_empty() && game.runner.played.is_empty());
+    }
+}
+
+#[test]
+fn each_fallback_rotates_once_and_only_its_audio_reaches_the_player() {
+    let mut hello = vectors("valid.json")[0].clone();
+    let lines = [
+        "  Again? Ça va.\n",
+        "No.",
+        "What?",
+        "Can't.",
+        "  Again? Ça va.\n",
+    ];
+    hello["fallback"] = json!({"no_answer": [lines[0], lines[2]], "refused": [lines[1], lines[3]]});
+    let mut game = Game::with_hello(talk(), vec![], hello);
+    for (i, line) in lines.iter().enumerate() {
+        let turn = format!("g{}", i + 1);
+        let generation = (i + 1) as u64;
+        if i % 2 == 0 {
+            game.runner.replies.push_back(Reply {
+                tools: ALL,
+                ..text_reply("Partial.")
+            });
+            game.turn(&turn, generation, "Hello?");
+            game.runner.events.back_mut().unwrap()["response"]["status"] = json!("failed");
+        } else {
+            for calls in [&[("a", "missing", "{}")], &[("b", "missing", "{}")]] {
+                game.runner.replies.push_back(Reply {
+                    tools: ALL,
+                    text: "",
+                    calls,
+                });
+            }
+            game.turn(&turn, generation, "Try it.");
+            game.step(0);
+        }
+        game.step(0);
+        let say = game.mail().pop().unwrap();
+        assert_eq!(say["turn"], turn);
+        assert_eq!(say["gen"], generation);
+        assert_eq!(say["text"], *line);
+        assert_eq!(say["final"], true);
+        let stale = game.runner.events.clone();
+        game.link
+            .runner_event(&game.runner.events.pop_front().unwrap(), game.now);
+        let id = game.runner.active.as_ref().unwrap();
+        for kind in [
+            "response.output_audio_transcript.delta",
+            "response.output_text.delta",
+            "response.function_call_arguments.done",
+        ] {
+            let extra = json!({"type":kind,"response_id":id,"delta":"Discard.",
+                "call_id":"c","name":"follow","arguments":"{}"});
+            game.link.runner_event(&extra, game.now);
+        }
+        game.step(0);
+        for event in stale {
+            assert!(game.link.runner_event(&event, game.now).is_none());
+        }
+        assert_eq!(game.mail().pop().unwrap(), say);
+    }
+    assert_eq!(game.runner.readings, lines);
+    assert_eq!(game.runner.played, vec![vec![1, -2]; lines.len()]);
+    assert_eq!(game.runner.responses, 7);
+    assert_eq!(game.runner.outputs.len(), 4);
+    assert!(game.runner.asides.is_empty());
+}
+
+/// The link has chosen the final subtitle, just before sending it to the voice.
+fn failed_event() -> Game {
+    let mut game = Game::new(talk(), vec![text_reply("Partial.")]);
+    game.send(json!({"t":"event","id":"g1","gen":1,"kind":"bell","facts":{}}));
+    game.runner.events.back_mut().unwrap()["response"]["status"] = json!("failed");
+    game.runner.deliver(&mut game.link, game.now);
+    game.link.tick(game.now);
+    assert_eq!(game.link.out.runner.last().unwrap()["type"], SPEAK);
+    game
+}
+
+fn reading() -> Game {
+    let mut game = failed_event();
+    game.runner.take(&mut game.link);
+    assert_eq!(game.runner.readings, ["Say that again?"]);
+    game
+}
+
+#[test]
+fn a_later_failure_without_audio_does_not_cut_off_the_previous_reading() {
+    let mut game = reading();
+    game.link.out.silence = false;
+    game.step(0);
+    assert_eq!(game.runner.played, [vec![1, -2]]);
+    // The device is still playing the first line when another event fails.
+    game.runner.replies.push_back(text_reply(""));
+    game.send(json!({"t":"event","id":"g2","gen":1,"kind":"bell","facts":{}}));
+    game.runner.events.back_mut().unwrap()["response"]["status"] = json!("failed");
+    game.step(0);
+    assert!(!game.link.out.silence);
+    assert_eq!(game.runner.readings.len(), 2);
+    // The second synthesis fails before its first sample.
+    game.runner.events.remove(1);
+    game.runner.events.back_mut().unwrap()["response"]["status"] = json!("failed");
+    game.step(0);
+    assert!(!game.link.out.silence);
+    assert_eq!(game.runner.played, [vec![1, -2]]);
+    assert_eq!(game.says().len(), 2);
+}
+
+#[test]
+fn a_cancel_terminal_can_confirm_a_stalled_reply_before_its_create_receipt() {
+    let mut game = Game::new(talk(), vec![FOLLOW_CALL, text_reply("23")]);
+    game.turn("g1", 1, "Follow me.");
+    let late = game.runner.events.clone();
+    game.runner.events.clear();
+    for _ in 0..30 {
+        game.status(1, false);
+        game.step(1_000);
+    }
+    assert_eq!(game.runner.cancels, 1);
+    let mut end = game.runner.events.pop_front().unwrap();
+    let request = &late[0]["response"]["metadata"];
+    end["response"]["metadata"] = json!({"boubou_request":"other"});
+    game.link.runner_event(&end, game.now);
+    game.ask("a");
+    assert!(game.runner.readings.is_empty() && game.runner.asides.is_empty());
+    end["response"]["metadata"] = request.clone();
+    game.link.runner_event(&end, game.now);
+    game.step(0);
+    assert_eq!(game.runner.readings, ["Say that again?"]);
+    for event in late {
+        assert!(game.link.runner_event(&event, game.now).is_none());
+    }
+    game.step(0);
+    game.step(0);
+    assert_eq!(game.runner.played, [vec![1, -2]]);
+    assert_eq!(game.says(), game.runner.readings);
+    assert!(game.mail().iter().all(|message| message["t"] != "act"));
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"23"})]
+    );
+}
+
+#[test]
+fn matching_terminal_failures_without_create_receipts_release_a_waiting_ask() {
+    let mut game = Game::new(talk(), vec![text_reply("Discard."), text_reply("23")]);
+    game.send(json!({"t":"event","id":"g1","gen":1,"kind":"bell","facts":{}}));
+    game.before_events(ask("a"));
+    // Drop response.created for both the failed reply and the failed reading.
+    for _ in 0..2 {
+        let mut end = game.runner.events.pop_back().unwrap();
+        game.runner.events.clear();
+        end["response"]["status"] = json!("failed");
+        game.runner.events.push_back(end);
+        game.step(0);
+    }
+    game.step(0);
+    assert_eq!(game.runner.readings, ["Say that again?"]);
+    assert!(game.runner.played.is_empty());
+    assert_eq!(game.says(), game.runner.readings);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"23"})]
+    );
+}
+
+#[test]
+fn a_failed_reading_keeps_the_subtitle_and_releases_waiting_work_once() {
+    for status in ["failed", "cancelled", "rejected", "timeout"] {
+        let mut game = reading();
+        let say = game.mail().pop().unwrap();
+        let created = game.runner.events.pop_front().unwrap();
+        let audio = game.runner.events.pop_front().unwrap();
+        let mut end = game.runner.events.pop_front().unwrap();
+        game.runner
+            .replies
+            .extend([text_reply("Welcome."), text_reply("23")]);
+        if status != "rejected" {
+            game.link.runner_event(&created, game.now);
+            assert_eq!(game.link.runner_event(&audio, game.now), Some(vec![1, -2]));
+        }
+        if status == "timeout" {
+            for _ in 0..29 {
+                game.status(1, false);
+                game.step(1_000);
+            }
+            // Neither empty nor truncated PCM can keep a stalled reading alive.
+            for delta in ["", "AA==", "AAAB"] {
+                let mut invalid = audio.clone();
+                invalid["delta"] = json!(delta);
+                assert!(game.link.runner_event(&invalid, game.now).is_none());
+            }
+        }
+        game.before_events(ask("a"));
+        game.before_events(json!({"t":"event","id":"g2","gen":1,"kind":"arrival","facts":{}}));
+        assert_eq!(game.runner.responses, 1);
+        game.link.out.silence = false;
+        if status == "timeout" {
+            game.now += Duration::from_secs(1);
+            assert!(game.link.runner_event(&audio, game.now).is_none());
+            game.runner.take(&mut game.link);
+            assert_eq!(game.runner.cancels, 1);
+            game.link.tick(game.now);
+            assert!(game.link.out.runner.is_empty(), "wait for cancellation");
+        } else {
+            game.runner.active = None;
+            end["response"]["status"] = json!(status);
+            if status == "rejected" {
+                end = json!({"type":"error","error":{"message":"Private failure.",
+                    "event_id":created["response"]["metadata"]["boubou_request"]}});
+            }
+            game.link.runner_event(&end, game.now);
+        }
+        assert_eq!(game.link.out.silence, status != "rejected");
+        for _ in 0..3 {
+            game.step(0);
+            assert!(game.link.runner_event(&audio, game.now).is_none());
+        }
+        assert!(game.mail().contains(&say));
+        assert_eq!(game.says(), ["Say that again?", "Welcome."]);
+        assert_eq!(
+            game.answers(),
+            [json!({"id":"a","status":"done","text":"23"})]
+        );
+        assert_eq!(game.runner.readings.len(), 1);
+        assert_eq!(game.runner.responses, 3);
+        assert!(game.runner.played.is_empty());
+        assert!(
+            game.link
+                .out
+                .log
+                .iter()
+                .all(|l| !l.contains("Private failure."))
+        );
+    }
+}
+
+#[test]
+fn a_new_hold_generation_or_epoch_stops_a_reading_and_drops_late_pcm() {
+    for stop in ["hold", "cancel", "epoch"] {
+        let mut game = reading();
+        let stale = game.runner.events.clone();
+        if stop != "cancel" {
+            game.link.runner_event(&stale[0], game.now);
+            assert_eq!(
+                game.link.runner_event(&stale[1], game.now),
+                Some(vec![1, -2])
+            );
+        }
+        game.before_events(ask("a"));
+        game.link.out.silence = false;
+        match stop {
+            "hold" => game.link.speech(game.now),
+            "cancel" => game.before_events(json!({"t":"cancel","gen":2})),
+            _ => {
+                game.runner.restart();
+                let mut hello = vectors("valid.json")[0].clone();
+                hello["e"] = json!("p8d2w6mf");
+                game.file = format!("{hello}\n");
+                game.step(0);
+            }
+        }
+        assert!(game.link.out.silence);
+        game.runner.take(&mut game.link);
+        game.step(0);
+        for event in stale {
+            assert!(game.link.runner_event(&event, game.now).is_none());
+        }
+        assert_eq!(game.runner.cancels, u32::from(stop != "epoch"));
+        if stop != "epoch" {
+            assert_eq!(game.answers(), [json!({"id":"a","status":"cancelled"})]);
+        }
+        assert_eq!(game.runner.readings.len(), 1);
+        assert!(game.runner.played.is_empty());
+    }
+}
+
+#[test]
+fn held_speech_keeps_its_transcript_when_the_automatic_reply_stalls() {
+    let mut game = Game::new(talk(), vec![text_reply("23")]);
+    game.link.speech(game.now);
+    game.runner.take(&mut game.link);
+    let item = game.runner.speech_started();
+    game.link.spoken(game.now);
+    game.runner.hear_only(&item, "Hello?");
+    for _ in 0..31 {
+        game.status(0, false);
+        game.step(1_000);
+    }
+    assert_eq!(game.runner.cancels, 1);
+    assert_eq!(game.runner.readings, ["Say that again?"]);
+    game.before_events(ask("a"));
+    game.step(0);
+    game.step(0);
+    let say = game.mail().into_iter().find(|m| m["t"] == "say").unwrap();
+    assert_eq!(
+        (say["turn"].as_str(), say["gen"].as_u64()),
+        (Some("b1"), Some(0))
+    );
+    assert_eq!(say["heard"], "Hello?");
+    assert_eq!(say["text"], game.runner.readings[0]);
+    assert_eq!(game.runner.played, [vec![1, -2]]);
+    assert_eq!(game.runner.responses, 1);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"23"})]
+    );
+}
+
+#[test]
+fn a_voice_detection_without_a_transcript_or_reply_stays_silent() {
+    let mut game = Game::new(talk(), vec![text_reply("23")]);
+    game.link.speech(game.now);
+    game.runner.take(&mut game.link);
+    // Both runners can discard a segment after just this one event.
+    game.runner.speech_started();
+    game.runner.deliver(&mut game.link, game.now);
+    game.link.spoken(game.now);
+    for _ in 0..32 {
+        game.status(0, false);
+        game.step(1_000);
+    }
+    assert!(game.runner.readings.is_empty() && game.runner.played.is_empty());
+    assert!(game.says().is_empty());
+    game.ask("a");
+    game.step(0);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"23"})]
     );
 }
 
@@ -1646,11 +2061,15 @@ fn a_reply_that_stops_or_never_comes_fails_its_turn() {
     // The runner starts the first reply and stops after its first words.
     game.runner.events.truncate(2);
     wait(&mut game);
+    assert_eq!(game.runner.readings, ["Say that again?"]);
     game.turn("g2", 1, "Still there?");
     // It never starts the second.
     game.runner.events.clear();
     wait(&mut game);
     assert_eq!(game.says(), ["Say that again?", "Say that again?"]);
+    // The second response never acquired an ID. Do not speak over unconfirmed work.
+    assert_eq!(game.runner.readings.len(), 1);
+    assert_eq!(game.runner.played, [vec![1, -2]]);
 }
 
 #[test]
@@ -1848,6 +2267,7 @@ fn a_hold_with_nothing_heard_leaves_the_next_turns_their_replies() {
         (&json!("Coming."), &json!("Follow me."))
     );
     assert_eq!(last("g1").expect("g1 answered")["text"], "Hi.");
+    assert!(game.runner.readings.is_empty() && game.runner.played.is_empty());
 }
 
 #[test]
@@ -1960,4 +2380,5 @@ fn speech_with_no_words_leaves_the_next_turn_its_reply() {
     game.turn("g1", 1, "Hello.");
     game.step(0);
     assert_eq!(game.says(), ["Hi there."]);
+    assert!(game.runner.readings.is_empty() && game.runner.played.is_empty());
 }

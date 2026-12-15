@@ -856,6 +856,16 @@ pub fn run(
     command
         .args(pipeline)
         .env("HF_HUB_OFFLINE", if hub { "0" } else { "1" });
+    // Never enable the link's private speech path on a public runner, even
+    // if the parent environment contains a key.
+    command.env_remove("BOUBOU_LINK_KEY");
+    let mut game = if door.is_none() {
+        let game = crate::link::Game::new(mailboxes, crate::link::Ready::modular(id))?;
+        command.env("BOUBOU_LINK_KEY", &game.runner_key);
+        Some(game)
+    } else {
+        None
+    };
     let (mut server, mut session) = {
         // A model that the Hub client fetches first can take long to arrive.
         chat::Server::start(
@@ -885,10 +895,7 @@ pub fn run(
             voice
                 .map_or_else(|| language(id), |(_, language)| (*language).into())
                 .trim_end_matches(" (Whisper)"),
-            Some(&mut crate::link::Game::new(
-                mailboxes,
-                crate::link::Ready::modular(id),
-            )?),
+            game.as_mut(),
         ),
     };
     crate::check_cancel(&stopped)?;
