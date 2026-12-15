@@ -70,6 +70,8 @@ const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
                         Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Voice, WWW-Authenticate\r\n";
 /// Far above a 20 ms frame or a playback report.
 const MAX_MESSAGE: usize = 1 << 16;
+/// Bound the initial request and the runner's WebSocket handshake response.
+const MAX_HTTP_HEAD: usize = 8192;
 /// Requests answered at once; a flood beyond this is turned away.
 const MAX_REQUESTS: usize = 32;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1027,7 +1029,6 @@ impl Route {
                     .iter()
                     .any(|h| h.name.to_ascii_lowercase().starts_with("sec-websocket-"));
         }
-        let mut protocols = HashSet::new();
         request.version == Some(1)
             && connection
             && one("Host").is_some_and(|host| {
@@ -1042,12 +1043,39 @@ impl Route {
             && one("Sec-WebSocket-Key").is_some_and(|key| {
                 key.len() == 24 && STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 16)
             })
-            && fields("Sec-WebSocket-Protocol")
-                .flat_map(|field| field.split(|&b| b == b','))
-                .map(<[u8]>::trim_ascii)
-                .all(|name| token(name) && protocols.insert(name))
+            && valid_protocols(request.headers)
             && fields("Sec-WebSocket-Extensions").all(valid_extensions)
     }
+}
+
+const KEY_PROTOCOL: &str = "openai-insecure-api-key.";
+
+fn protocols<'a>(headers: &'a [httparse::Header<'_>]) -> impl Iterator<Item = &'a str> {
+    headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("Sec-WebSocket-Protocol"))
+        .flat_map(|h| h.value.split(|&byte| byte == b','))
+        .map(|name| str::from_utf8(name.trim_ascii()).unwrap_or_default())
+}
+
+fn valid_protocols(headers: &[httparse::Header<'_>]) -> bool {
+    let mut names = HashSet::new();
+    let mut keyed = false;
+    for name in protocols(headers) {
+        if !token(name.as_bytes()) {
+            return false;
+        }
+        if name.starts_with(KEY_PROTOCOL) {
+            // Count repeated key offers with the other credentials after upgrade validation.
+            keyed = true;
+        } else if name.eq_ignore_ascii_case("openai-insecure-api-key")
+            || name.to_ascii_lowercase().starts_with(KEY_PROTOCOL)
+            || !names.insert(name)
+        {
+            return false;
+        }
+    }
+    !keyed || names.contains("realtime")
 }
 
 // Field names and WebSocket offers use the same HTTP token grammar.
@@ -1145,7 +1173,7 @@ impl Refusal {
             Self::AmbiguousCredentials => (
                 "400 Bad Request",
                 "ambiguous_credentials",
-                "Send one API key in the Authorization header or the URL.",
+                "Send the API key only once.",
             ),
             Self::UnsupportedProfile { require_key } => (
                 "400 Bad Request",
@@ -1225,7 +1253,7 @@ fn answer(
         let mut chunk = [0; 1024];
         let read = stream.read(&mut chunk)?;
         ensure!(
-            read > 0 && request.len() + read <= 8192 && Instant::now() < deadline,
+            read > 0 && request.len() + read <= MAX_HTTP_HEAD && Instant::now() < deadline,
             "Not an HTTP request"
         );
         request.extend_from_slice(&chunk[..read]);
@@ -1318,16 +1346,18 @@ fn answer(
             (Route::Speech | Route::Transcriptions, Some(api)) => (api, true),
             (Route::Realtime, Some(api)) => (api, false),
         };
+        let realtime = (!once).then(|| protocols(parsed.headers).any(|name| name == "realtime"));
         let _turn = if once {
             socket.set_read_timeout(Some(WAITING))?;
             Some(desk.turn(&mut stream, &mut request)?)
         } else {
+            request = realtime_request(query, parsed.headers, &request[head..]);
             None
         };
         let Some(_seat) = desk.seat() else {
             return Refusal::Busy.send(&mut stream, cors, head_only);
         };
-        let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()));
+        let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), realtime);
         return relay(visitor, socket, api.address, request, once).map(|()| None);
     }
 
@@ -1401,10 +1431,41 @@ fn finish_refused_upload(mut socket: &TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-/// Carries a connection to the model server's API byte for byte, from the request already
-/// read, until either side closes. The model server answers a robot's handshake itself. A
-/// text to read aloud is asked for `once`: the model server closes when it has answered,
-/// which frees the seat.
+/// The gateway owns authentication and subprotocols. Pass only the WebSocket handshake
+/// and extension offers to the runner, followed by any frames already read.
+fn realtime_request(query: &str, headers: &[httparse::Header<'_>], frames: &[u8]) -> Vec<u8> {
+    let mut request = b"GET /v1/realtime".to_vec();
+    let mut separator = b'?';
+    for pair in query.split('&') {
+        if form_urlencoded::parse(pair.as_bytes()).any(|(name, _)| name != "key") {
+            request.push(separator);
+            request.extend_from_slice(pair.as_bytes());
+            separator = b'&';
+        }
+    }
+    request.extend_from_slice(b" HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n");
+    for h in headers {
+        if matches!(
+            h.name.to_ascii_lowercase().as_str(),
+            "host" | "sec-websocket-key" | "sec-websocket-version" | "sec-websocket-extensions"
+        ) {
+            append_header(&mut request, h);
+        }
+    }
+    request.extend_from_slice(b"\r\n");
+    request.extend_from_slice(frames);
+    request
+}
+
+fn append_header(output: &mut Vec<u8>, h: &httparse::Header<'_>) {
+    output.extend_from_slice(h.name.as_bytes());
+    output.extend_from_slice(b": ");
+    output.extend_from_slice(h.value);
+    output.extend_from_slice(b"\r\n");
+}
+
+/// Carry the connection until either side closes. For a single HTTP request the model
+/// server closes when it has answered, which frees the seat.
 fn relay(
     mut visitor: impl Stream,
     socket: &TcpStream,
@@ -1460,22 +1521,55 @@ fn pass(from: &mut impl Read, to: &mut impl Write, buffer: &mut [u8]) -> io::Res
     }
 }
 
-/// A visitor's connection that adds `header` after the status line of what it is sent.
+/// Add CORS after the status line and negotiate the public WebSocket subprotocol once.
 struct Stamped<S: Write> {
     stream: S,
     header: Option<&'static [u8]>,
-    /// The start of the answer, until its status line is whole.
+    /// For WebSockets, whether the client offered the realtime subprotocol.
+    realtime: Option<bool>,
+    /// Buffer the status line for HTTP or the whole header for a WebSocket handshake.
     head: Vec<u8>,
 }
 
 impl<S: Write> Stamped<S> {
-    fn new(stream: S, header: Option<&'static [u8]>) -> Self {
-        let head = Vec::new();
+    fn new(stream: S, header: Option<&'static [u8]>, realtime: Option<bool>) -> Self {
         Self {
             stream,
             header,
-            head,
+            realtime,
+            head: Vec::new(),
         }
+    }
+
+    fn reply(&self) -> io::Result<Option<Vec<u8>>> {
+        let Some(end) = self.head.windows(2).position(|pair| pair == b"\r\n") else {
+            return Ok(None);
+        };
+        let (status, mut rest) = self.head.split_at(end + 2);
+        let mut reply = status.to_vec();
+        reply.extend_from_slice(self.header.unwrap_or_default());
+        if let Some(realtime) = self.realtime {
+            let mut fields = [httparse::EMPTY_HEADER; 64];
+            let mut response = httparse::Response::new(&mut fields);
+            // The first frames may arrive in the same read as the end of the handshake.
+            let header = &self.head[..self.head.len().min(MAX_HTTP_HEAD)];
+            let parsed = response.parse(header).map_err(io::Error::other)?;
+            let httparse::Status::Complete(head) = parsed else {
+                return Ok(None);
+            };
+            if realtime && response.code == Some(101) {
+                reply.extend_from_slice(b"Sec-WebSocket-Protocol: realtime\r\n");
+            }
+            for h in response.headers {
+                if !h.name.eq_ignore_ascii_case("Sec-WebSocket-Protocol") {
+                    append_header(&mut reply, h);
+                }
+            }
+            reply.extend_from_slice(b"\r\n");
+            rest = &self.head[head..];
+        }
+        reply.extend_from_slice(rest);
+        Ok(Some(reply))
     }
 }
 
@@ -1487,15 +1581,17 @@ impl<S: Read + Write> Read for Stamped<S> {
 
 impl<S: Write> Write for Stamped<S> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let Some(header) = self.header else {
+        if self.header.is_none() && self.realtime.is_none() {
             return self.stream.write(bytes);
-        };
+        }
         self.head.extend_from_slice(bytes);
-        if let Some(end) = self.head.windows(2).position(|pair| pair == b"\r\n") {
-            let rest = self.head.split_off(end + 2);
+        if let Some(reply) = self.reply()? {
             self.header = None;
-            self.stream
-                .write_all(&[&self.head, header, &rest].concat())?;
+            self.realtime = None;
+            self.head.clear();
+            self.stream.write_all(&reply)?;
+        } else if self.realtime.is_some() && self.head.len() >= MAX_HTTP_HEAD {
+            return Err(ErrorKind::InvalidData.into());
         }
         Ok(bytes.len())
     }
@@ -1508,7 +1604,7 @@ impl<S: Write> Write for Stamped<S> {
 impl<S: Write> Drop for Stamped<S> {
     /// An answer that ended inside its status line still reaches the visitor as it was.
     fn drop(&mut self) {
-        if self.header.is_some() && !self.head.is_empty() {
+        if self.header.is_some() && self.realtime.is_none() && !self.head.is_empty() {
             let _ = self.stream.write_all(&self.head);
             let _ = self.stream.flush();
         }
@@ -2207,6 +2303,155 @@ mod tests {
                            Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
 
     #[test]
+    fn realtime_negotiates_with_the_client_and_keeps_credentials_out_of_the_runner() {
+        use std::io::BufRead;
+        const FRAME: &[u8] = b"\x81\x82\x01\x02\x03\x04ik"; // Masked "hi".
+        const EXT: &str = "Sec-WebSocket-Extensions: permessage-deflate";
+        let cache = cache();
+        let key = super::key(&cache).unwrap();
+        let offer = format!("openai-insecure-api-key.{key}");
+        let standard = format!("Sec-WebSocket-Protocol: realtime, {offer}\r\n");
+        let split = format!(
+            "Sec-WebSocket-Protocol: {offer}\r\nsec-websocket-protocol: realtime, openai-insecure-api-keyboard\r\n"
+        );
+        let bearer = format!("Authorization: Bearer {key}\r\n");
+        let other = "sec-websocket-protocol: example\r\n";
+        let wait = Some(Duration::from_secs(5));
+        for (require_key, query, fields, browser, selected) in [
+            (false, "", standard, true, ""),
+            (true, "", split, true, other),
+            (true, "", bearer, false, other),
+            (true, &format!("&k%65y={key}"), String::new(), false, ""),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (door, links) =
+                loopback(&cache, offers(listener.local_addr().unwrap()), require_key);
+            let runner = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(wait).unwrap();
+                let mut reader = io::BufReader::new(&stream);
+                let mut sent = String::new();
+                while !sent.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut sent).unwrap(), 0);
+                }
+                let mut frame = [0; FRAME.len()];
+                reader.read_exact(&mut frame).unwrap();
+                assert_eq!(frame, FRAME);
+                let reply = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                     Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n{EXT}\r\n{selected}\r\n"
+                );
+                stream
+                    .write_all(&[reply.as_bytes(), b"\x81\x02hi"].concat())
+                    .unwrap();
+                sent
+            });
+            let mut client = TcpStream::connect(address(&links.here)).unwrap();
+            client.set_read_timeout(wait).unwrap();
+            let origin = if browser { "Origin: null\r\n" } else { "" };
+            let head = format!(
+                "GET /v1/realtime?model=boubou{query} HTTP/1.1\r\n{UPGRADE}{origin}{fields}\
+                 Cookie: private\r\n{EXT}; client_max_window_bits\r\n\r\n"
+            );
+            client
+                .write_all(&[head.as_bytes(), FRAME].concat())
+                .unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).unwrap();
+            assert!(reply.starts_with(b"HTTP/1.1 101 "));
+            let head = str::from_utf8(reply.strip_suffix(b"\r\n\r\n\x81\x02hi").unwrap()).unwrap();
+            assert!(!head.contains(&key) && !head.contains("example"));
+            let count = head
+                .to_ascii_lowercase()
+                .matches("sec-websocket-protocol:")
+                .count();
+            assert_eq!(count, usize::from(browser));
+            assert_eq!(head.contains("Sec-WebSocket-Protocol: realtime"), browser);
+            assert_eq!(head.contains(ANY_SITE), browser);
+            assert!(head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+            assert!(head.contains(EXT));
+            let sent = runner.join().unwrap();
+            assert!(sent.starts_with("GET /v1/realtime?model=boubou HTTP/1.1\r\n"));
+            assert!(sent.contains(&format!("{EXT}; client_max_window_bits\r\n")));
+            assert!(!sent.contains(&key));
+            for name in ["authorization:", "sec-websocket-protocol:", "cookie:"] {
+                assert!(!sent.to_ascii_lowercase().contains(name));
+            }
+            assert!(door.asks.try_recv().is_err());
+        }
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn realtime_checks_key_offers_before_profile_and_capacity() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        for require_key in [false, true] {
+            for api in [None, offers(server.local_addr().unwrap())] {
+                let modular = api.is_some();
+                let cache = cache();
+                let (door, links) = loopback(&cache, api, require_key);
+                fs::remove_dir_all(cache).unwrap();
+                let link = &links.here;
+                let key = key(link);
+                let upgrade = UPGRADE.replace("localhost", address(link));
+                let offer = format!("openai-insecure-api-key.{key}");
+                let send = |query: &str, headers: &str, protocols: &str| {
+                    let head = format!(
+                        "GET /v1/realtime{query} HTTP/1.1\r\n{upgrade}{headers}\
+                         Sec-WebSocket-Protocol: {protocols}\r\n\r\n"
+                    );
+                    let reply = request(link, &head);
+                    assert!(!reply.contains(key) && !reply.contains("openai-insecure-api-key"));
+                    assert!(!reply.contains("Sec-WebSocket-Protocol:"));
+                    reply
+                };
+                let site = "Origin: null\r\n";
+                let valid = format!("realtime, {offer}");
+                let talk = format!(
+                    "GET /talk HTTP/1.1\r\n{upgrade}{site}Sec-WebSocket-Protocol: {valid}\r\n\r\n"
+                );
+                assert!(request(link, &talk).starts_with("HTTP/1.1 404 "));
+                for bad in ["", "wrong", "unused", "DUMMY"] {
+                    let offered = format!("realtime, openai-insecure-api-key.{bad}");
+                    api_refusal(&send("", "", &offered), 401, "invalid_api_key");
+                }
+                let _phone = plain(link, key).unwrap();
+                for invalid in [
+                    &offer,
+                    "realtime, openai-insecure-api-key",
+                    "realtime, OpenAI-Insecure-API-Key.wrong",
+                    "realtime, two words",
+                ] {
+                    api_error(&send("", site, invalid), 400, "invalid_request");
+                }
+                let auth = format!("{site}Authorization: Bearer {key}\r\n");
+                let wrong = "openai-insecure-api-key.wrong";
+                let repeated = format!("{valid}\r\nSec-WebSocket-Protocol: {wrong}");
+                for reply in [
+                    send("", &auth, &valid),
+                    send(&format!("?k%65y={key}"), site, &valid),
+                    send("", site, &format!("{valid}, {offer}")),
+                    send("", site, &repeated),
+                ] {
+                    api_error(&reply, 400, "ambiguous_credentials");
+                }
+                let invalid = send("", site, &format!("realtime, {wrong}"));
+                api_error(&invalid, 401, "invalid_api_key");
+                api_error(&send("", site, "realtime"), 401, "invalid_api_key");
+                let reply = send("", site, &valid);
+                if modular {
+                    api_error(&reply, 409, "busy");
+                } else {
+                    api_error(&reply, 400, "unsupported_profile");
+                }
+                assert!(door.asks.try_recv().is_err());
+            }
+        }
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
     fn malformed_upgrades_never_reach_the_model_server() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
@@ -2511,6 +2756,10 @@ mod tests {
                 ("", "Authorization: Bearer unused\r\n"),
                 ("", "Authorization: Bearer dummy\r\n"),
                 ("", "Authorization: Bearer wrong\r\n"),
+                (
+                    "",
+                    "Sec-WebSocket-Protocol: realtime, openai-insecure-api-key.DUMMY\r\n",
+                ),
                 ("", "Sec-Fetch-Site: same-origin\r\n"),
                 (
                     "",
@@ -3175,23 +3424,52 @@ mod tests {
     }
 
     #[test]
-    fn the_header_follows_the_status_line_however_the_answer_arrives() {
-        let mut visitor = Stamped::new(Vec::new(), Some(API_CORS.as_bytes()));
-        for part in [
-            "HTTP/1.1 4",
-            "29 Too Many Requests\r",
-            "\nRetry-After: 1\r\nContent-Length: 2\r\n\r\n",
-            "{}",
-        ] {
-            visitor.write_all(part.as_bytes()).unwrap();
+    fn realtime_limits_the_reply_header_independently_of_frames_and_read_boundaries() {
+        let header = |len: usize| {
+            let line = "HTTP/1.1 101 Switching Protocols\r\nX-Note: ";
+            format!("{line}{}\r\n\r\n", "x".repeat(len - line.len() - 4))
+        };
+        let limit = MAX_HTTP_HEAD;
+        let mut reply = header(limit).into_bytes();
+        reply.extend_from_slice(b"\x81\x02hi");
+        let mut client = Stamped::new(Vec::new(), None, Some(false));
+        client.write_all(&reply).unwrap();
+        assert_eq!(client.stream, reply);
+
+        let large = header(limit + 1);
+        for split in [0, limit / 2, limit] {
+            let mut client = Stamped::new(Vec::new(), None, Some(true));
+            let (start, end) = large.as_bytes().split_at(split);
+            let error = client
+                .write_all(start)
+                .and_then(|_| client.write_all(end))
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(client.stream.is_empty());
         }
+    }
+
+    #[test]
+    fn the_header_follows_the_status_line_however_the_answer_arrives() {
         let expected = format!(
             "HTTP/1.1 429 Too Many Requests\r\n{API_CORS}Retry-After: 1\r\nContent-Length: 2\r\n\r\n{{}}"
         );
-        assert_eq!(String::from_utf8(visitor.stream.clone()).unwrap(), expected);
+        for realtime in [None, Some(true)] {
+            let mut visitor = Stamped::new(Vec::new(), Some(API_CORS.as_bytes()), realtime);
+            for part in [
+                "HTTP/1.1 4",
+                "29 Too Many Requests\r",
+                "\nRetry-After: 1\r\nContent-",
+                "Length: 2\r\n\r\n",
+                "{}",
+            ] {
+                visitor.write_all(part.as_bytes()).unwrap();
+            }
+            assert_eq!(visitor.stream, expected.as_bytes());
+        }
         // An answer cut off inside its status line still reaches the visitor.
         let mut cut = Vec::new();
-        let mut visitor = Stamped::new(&mut cut, Some(API_CORS.as_bytes()));
+        let mut visitor = Stamped::new(&mut cut, Some(API_CORS.as_bytes()), None);
         visitor.write_all(b"HTTP/1.1 5").unwrap();
         drop(visitor);
         assert_eq!(cut, b"HTTP/1.1 5");

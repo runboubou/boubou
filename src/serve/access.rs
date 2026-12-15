@@ -1,6 +1,7 @@
 //! Decide who may use a validated API route before looking at the model or any saved approval.
 
-use super::{Refusal, Route, same};
+use super::{KEY_PROTOCOL, Refusal, Route, protocols, same};
+use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 
 #[derive(Debug, PartialEq)]
@@ -24,14 +25,16 @@ impl Route {
             .iter()
             .filter(|h| h.name.eq_ignore_ascii_case("Authorization"))
             .flat_map(|h| h.value.split(|&byte| byte == b','));
+        let offered = protocols(headers).filter_map(|name| name.strip_prefix(KEY_PROTOCOL));
         let mut keys = form_urlencoded::parse(query.as_bytes())
             .filter(|(name, _)| name == "key")
-            .map(|(_, value)| value);
+            .map(|(_, value)| value)
+            .chain(offered.map(Cow::Borrowed));
         let authorization = authorizations.next();
-        let query_key = keys.next();
+        let key_value = keys.next();
         if authorizations.next().is_some()
             || keys.next().is_some()
-            || authorization.is_some() && query_key.is_some()
+            || authorization.is_some() && key_value.is_some()
         {
             return Err(Refusal::AmbiguousCredentials);
         }
@@ -42,7 +45,7 @@ impl Route {
                 .then(|| token.trim_start_matches(' '))
         });
         if bearer
-            .or(query_key.as_deref())
+            .or(key_value.as_deref())
             .is_some_and(|v| same(v, key))
         {
             return Ok(Access::Granted);
@@ -50,7 +53,7 @@ impl Route {
 
         // Only a Bearer header can carry a placeholder. Match the original bytes so a
         // malformed header cannot look like a client that sent nothing.
-        if require_key || query_key.is_some() || headers.iter().any(|h| requires_key(h.name)) {
+        if require_key || key_value.is_some() || headers.iter().any(|h| requires_key(h.name)) {
             return Err(Refusal::InvalidKey);
         }
         if matches!(authorization, None | Some(b"Bearer unused"))
