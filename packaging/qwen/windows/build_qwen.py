@@ -1,0 +1,55 @@
+"""Stage the pinned Windows T1 Qwen3.5-4B GGUF in a new directory."""
+
+import argparse
+import os
+import stat
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import qwen
+from parakeet import is_reparse_point
+
+
+def require_new(output):
+    if os.path.lexists(output):
+        raise FileExistsError(f"Qwen output already exists: {output}")
+
+
+def build(source, output):
+    if ".." in output.parts:
+        # A dangling link at model in model/tmp/.. would disappear on resolve.
+        for parent in output.parents:
+            if os.path.lexists(parent) and not parent.is_dir():
+                raise FileExistsError(f"Expected a directory: {parent}")
+        # Resolve links before .. and avoid creating model/../model as its own parent.
+        parent = output.parent.resolve()
+        output = parent.parent if output.name == ".." else parent / output.name
+    require_new(output)
+    info = source.lstat()
+    if not stat.S_ISREG(info.st_mode) or is_reparse_point(info):
+        raise ValueError(f"Expected a regular file: {source.name}")
+    if info.st_size != qwen.SIZE:
+        raise ValueError(f"Size mismatch: {source.name}")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent, prefix=".qwen-") as work:
+        stage = Path(work) / "model"
+        stage.mkdir()
+        with source.open("rb") as stream, (stage / qwen.NAME).open("xb") as target:
+            remaining = qwen.SIZE
+            while chunk := stream.read(min(remaining + 1, 1024**2)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError(f"Oversized GGUF: {source.name}")
+                target.write(chunk)
+        qwen.verify(stage)
+        require_new(output)
+        stage.rename(output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help=f"Local copy of {qwen.SOURCE}")
+    parser.add_argument("output", type=Path, help="New directory for qwen.gguf")
+    args = parser.parse_args()
+    build(args.source, args.output)

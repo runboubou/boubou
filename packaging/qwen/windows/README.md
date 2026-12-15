@@ -28,6 +28,27 @@ Use the verified directory as the server's working directory and omit
 `GGML_BACKEND_PATH` from its environment. This build searches both the
 executable directory and the working directory for backends.
 
+## Stage and check Qwen3.5-4B
+
+Save [Qwen3.5-4B-Q4_K_M.gguf](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf)
+as a regular file. Run [build_qwen.py](build_qwen.py) with Python 3.11 on
+Windows or Linux. Use a new directory outside the server directory. The
+builder checks the staged copy against the [pinned size and SHA-256](qwen.py)
+before publishing it as `qwen.gguf`.
+
+```powershell
+$win = "packaging/qwen/windows"
+$source = "$env:USERPROFILE\Downloads\Qwen3.5-4B-Q4_K_M.gguf"
+$model = "$env:TEMP\Moved model"
+python -B "$win/build_qwen.py" $source "$env:TEMP\model"
+Move-Item "$env:TEMP\model" $model
+python -X utf8 -B "$win/qwen.py" $model
+```
+
+Call `qwen.verify(model_dir)` before starting the server. It checks the
+installed bytes offline and returns the absolute path for `--model`.
+The command above prints that path only on success.
+
 ## Stage and check the private Python
 
 Run the [builder](build_runtime.py) with Python 3.11, pip and network
