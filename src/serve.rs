@@ -56,11 +56,11 @@ const GUIDE: &str = "https://runboubou.com/connect/robots/";
 /// The steps for any app on the same computer that has an OpenAI-compatible voice setting.
 const APPS: &str = "https://runboubou.com/connect/apps/";
 const APP_HERE: &str = if cfg!(target_os = "macos") {
-    "App on this Mac"
+    "Native app on this Mac"
 } else {
-    "App on this computer"
+    "Native app on this computer"
 };
-const APP_ELSEWHERE: &str = "Web app or another device";
+const APP_ELSEWHERE: &str = "Web app, proxy or another device";
 /// The one model `GET /v1/models` lists. The model server reads with the model it started with,
 /// whatever a text names.
 const MODEL: &str = "boubou";
@@ -250,7 +250,7 @@ struct Links {
     /// For robots and programs: encrypted by name, or in the clear by address, since they
     /// cannot check Boubou's own certificate.
     realtime: Option<String>,
-    /// Where robots and programs that take only an address and a port connect, in the clear.
+    /// Where a LAN robot that takes only an address and a port connects, in the clear.
     bare: Option<(Ipv4Addr, u16)>,
     /// For an app with an OpenAI-compatible voice setting.
     app: Option<App>,
@@ -316,24 +316,28 @@ impl Links {
             });
             section("Phone", body);
         }
-        if let (Some(link), Some((address, port))) = (&self.realtime, &self.bare) {
-            section(
-                "Robot or app",
-                vec![
-                    format!("{bold}1{reset}  In its settings, type these two:"),
+        if let Some(link) = &self.realtime {
+            let mut body = Vec::new();
+            if let Some((address, port)) = self.bare {
+                body.extend([
+                    "For a robot on the same network, enter these settings.".into(),
                     String::new(),
                     format!("   Address   {bold}{accent}{address}"),
                     format!("   Port      {bold}{accent}{port}"),
+                    "   API key   leave blank or enter DUMMY".into(),
                     String::new(),
-                    format!("{bold}2{reset}  Boubou then asks here before it lets it in. Press y."),
-                    String::new(),
+                    "When asked, press y to remember its address for Realtime only.".into(),
                     format!("{dim}Guide with pictures: {GUIDE}"),
-                    format!(
-                        "{dim}Takes one full address instead? This one carries the key, so Boubou does not ask:"
-                    ),
-                    format!("{dim}{link}"),
-                ],
-            );
+                    String::new(),
+                ]);
+            }
+            body.extend([
+                format!(
+                    "{dim}This WebSocket link includes the key. Use it without an API key header."
+                ),
+                format!("{dim}{link}"),
+            ]);
+            section("Realtime", body);
         }
         if let Some(app) = &self.app {
             section(
@@ -344,7 +348,7 @@ impl Links {
                     format!("   API URL   {bold}{accent}{}", app.here),
                     format!("   Model     {bold}{accent}{MODEL}"),
                     format!("   Voice     {bold}{accent}{}", app.voice),
-                    "   API key   leave it empty".into(),
+                    "   API key   leave blank or enter unused".into(),
                     String::new(),
                     format!("{dim}Step by step: {APPS}"),
                 ],
@@ -516,7 +520,7 @@ impl Door {
                 Some(name) => format!("wss://{name}:{port}/v1/realtime?key={key}"),
                 None => format!("ws://{reachable}:{port}/v1/realtime?key={key}"),
             }),
-            bare: api.as_ref().map(|_| (reachable, port)),
+            bare: api.as_ref().and(network).map(|address| (address, port)),
             app: api.as_ref().map(|api| {
                 // The list offers the voice that reads when a text names none first.
                 let voices = serde_json::from_str::<serde_json::Value>(&api.voices);
@@ -658,7 +662,7 @@ impl Door {
             false
         } else {
             let ink = Ink::detect();
-            let asks = format!("A robot or program at {peer} asks to talk without the key.");
+            let asks = format!("A device at {peer} asks to use Realtime without the key.");
             eprint!(
                 "{}\r\n     {}Let it in? [y/N]{} ",
                 ink.event('?', &asks),
@@ -685,7 +689,7 @@ impl Door {
             let (mark, said) = match answer {
                 Some(true) => {
                     self.allowed.add(peer)?;
-                    ('✓', "can talk without the key from now on")
+                    ('✓', "can use Realtime without the key from now on")
                 }
                 Some(false) => {
                     self.refused.borrow_mut().insert(peer);
@@ -2264,6 +2268,9 @@ mod tests {
         let cache = cache();
         let (door, links) = Door::bind(0, &cache, None, offers(model_server()), None).unwrap();
         fs::remove_dir_all(cache).unwrap();
+        let guide = links.guide(&Ink::default(), 80, &[]).join("\n");
+        assert!(links.bare.is_none());
+        assert!(!guide.contains("DUMMY") && !guide.contains("press y"));
         let link = links.realtime.unwrap();
         let key = key(&links.here);
         assert!(link.split("key=").nth(1) == Some(key));
@@ -2342,17 +2349,13 @@ mod tests {
         let plain = links.guide(&Ink::default(), 80, &[]).join("\n");
         assert!(!plain.contains('\x1b'));
         let at = |title: &str| plain.find(&format!("\n  {title}\n")).expect(title);
-        let order = [
-            "Phone",
-            "Robot or app",
-            APP_HERE,
-            APP_ELSEWHERE,
-            progress::HERE,
-        ];
+        let order = ["Phone", "Realtime", APP_HERE, APP_ELSEWHERE, progress::HERE];
         assert!(order.map(at).is_sorted(), "{plain}");
         assert!(plain.contains("\n     Address   192.168.1.20\n     Port      2682\n"));
+        assert!(plain.contains("API key   leave blank or enter DUMMY"));
+        assert!(plain.contains("remember its address for Realtime only"));
         // An app on this computer gets every value its voice settings ask for, and no question.
-        let app = "\n     API URL   http://127.0.0.1:2682/v1\n     Model     boubou\n     Voice     serena\n     API key   leave it empty\n";
+        let app = "\n     API URL   http://127.0.0.1:2682/v1\n     Model     boubou\n     Voice     serena\n     API key   leave blank or enter unused\n";
         assert!(plain.contains(app), "{plain}");
         // A web app, or one on another device, gets the address by name and the key.
         let elsewhere = "\n     API URL   https://name:2682/v1\n     API key   key\n";
@@ -2377,7 +2380,7 @@ mod tests {
             ..links
         };
         let offered = page.guide(&ink, 80, &[]).concat();
-        assert!(!offered.contains("Robot") && !offered.contains("App on"));
+        assert!(!offered.contains("Realtime") && !offered.contains(APP_HERE));
         assert!(!offered.contains(APP_ELSEWHERE));
     }
 
