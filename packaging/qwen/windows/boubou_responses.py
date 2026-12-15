@@ -66,8 +66,17 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
         if warming_up:
             _check_warmup(response)
 
+    class ModelClient(httpx.Client):
+        def send(self, request, **kwargs):
+            # HTTPX can include the server's raw status or chunk line in the
+            # exception chained to a failed request, even before warmup returns.
+            try:
+                return super().send(request, **kwargs)
+            except httpx.RemoteProtocolError:
+                raise httpx.RemoteProtocolError("Invalid Windows model response") from None
+
     hooks = {"request": [prepare], "response": [check_response]}
-    with httpx.Client(trust_env=False, follow_redirects=False, event_hooks=hooks) as http:
+    with ModelClient(trust_env=False, follow_redirects=False, event_hooks=hooks) as http:
         def client(**kwargs):
             return OpenAI(**kwargs, http_client=http, max_retries=0, organization="", project="", webhook_secret="")
 
@@ -85,6 +94,8 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                         if isinstance(event, ProviderResponseEnd) and event.status == "failed":
                             event.error = None
                         yield event
+                except httpx.RemoteProtocolError:
+                    raise httpx.RemoteProtocolError("Invalid Windows model stream") from None
                 except (APIError, ValueError):
                     raise RuntimeError("The Windows model stream failed") from None
 

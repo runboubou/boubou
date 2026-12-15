@@ -30,6 +30,15 @@ class Fixture(BaseHTTPRequestHandler):
         mode = self.server.mode
         if mode == "drop":  # The complete POST arrived, but the client gets no response.
             return
+        if mode in ("bad-status", "bad-chunk"):
+            detail = self.headers["Authorization"].encode()
+            if mode == "bad-status":
+                self.wfile.write(b"HTTP/1.1 invalid " + detail + b"\r\n\r\n")
+            else:
+                mime = b"text/event-stream" if body.get("stream") else b"application/json"
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: " + mime
+                                 + b"\r\nTransfer-Encoding: chunked\r\n\r\n" + detail + b"\r\n")
+            return
         if mode in (307, 429, 503):
             self.send_response(mode)
             self.send_header("Location", "/elsewhere")
@@ -119,7 +128,8 @@ class ResponsesTest(unittest.TestCase):
     def test_failed_warmup_closes_client_without_replay(self):
         import openai
 
-        for mode in (429, 503, 307, "drop", "html", b'{"object":"response","status":"failed","output":[]}',
+        for mode in (429, 503, 307, "drop", "html", "bad-status", "bad-chunk",
+                     b'{"object":"response","status":"failed","output":[]}',
                      b'{"object":"response","status":"incomplete","output":[]}', b'{"error":{}}', b"junk"):
             with self.subTest(mode=mode):
                 self.http.mode = mode
@@ -158,11 +168,12 @@ class ResponsesTest(unittest.TestCase):
         message = f"{prompt} {self.server.api_key}"
         with self.handler() as model:
             for event in (
+                "bad-chunk",
                 {"error": {"message": message}},
                 {"type": "error", "message": message, "sequence_number": 1},
                 {"type": "response.failed", "response": {"status": "failed", "error": {"message": message}}},
             ):
-                with self.subTest(event=event.get("type")):
+                with self.subTest(event=event if isinstance(event, str) else event.get("type")):
                     self.http.mode = event
                     self.http.requests.clear()
                     with self.assertLogs("speech_to_speech", "ERROR") as logs:
