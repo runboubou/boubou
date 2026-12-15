@@ -26,6 +26,7 @@ from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.VAD.vad_handler import VADHandler
 
 BOUNDARY = {"type": "boubou.input_audio_boundary"}
+LINK_KEY = "test-runner-key"
 
 
 class Detector:
@@ -423,8 +424,9 @@ async def check_interruptions(outcome):
     from speech_to_speech.LLM.chat import CompactionResult, make_user_message
     from speech_to_speech.LLM.language_model import BaseLanguageModelHandler
     from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
-    from speech_to_speech.pipeline.events import SpeechStartedEvent
-    from speech_to_speech.pipeline.messages import EndOfResponse, LLMResponseChunk
+    from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
+    from speech_to_speech.pipeline.messages import EndOfResponse, LLMResponseChunk, TTSInput
+    from speech_to_speech.TTS.kitten_tts_handler import KittenTTSHandler
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
 
     log, dequeued = [], Queue()
@@ -445,7 +447,11 @@ async def check_interruptions(outcome):
             pass
 
         def should_process_input(self, request):
-            dequeued.put(request.response.instructions)
+            if request.response is None:  # Automatic reply to held speech.
+                preparing.set()
+                assert resume.wait(5)
+                return super().should_process_input(request)
+            dequeued.put("reading" if isinstance(request, TTSInput) else request.response.instructions)
             if request.response.instructions == "dequeued":
                 assert resume.wait(5)
             return super().should_process_input(request)
@@ -546,9 +552,25 @@ async def check_interruptions(outcome):
             if isinstance(item, EndOfResponse) and log[-1] == "speech terminal error":
                 raise ValueError("Speech cleanup failed")
 
+    class Kitten(KittenTTSHandler):
+        """Use the real session voice selection and PCM path on both pins."""
+        def setup(self):
+            self.voice, self.blocksize = "startup", 512
+            self.cancel_scope, self.speculative_turns = scope, None
+            self.model = SimpleNamespace(voice_aliases={}, available_voices=["Bruno", "Luna"])
+
+        def _generate_audio(self, text, voice):
+            log.append((text, voice))
+            if text == "Private failure.":
+                raise ValueError(text)
+            return np.full(768, 0.25, dtype=np.float32)
+
+        def _generate_chunks(self, text, voice):
+            yield self._generate_audio(text, voice)
+
     stop, listen, scope = Event(), Event(), CancelScope()
     # Exercise backpressure during streaming and shutdown.
-    size = 1 if outcome in ("release", "shutdown", "timeout") else 0
+    size = 1 if outcome in ("release", "shutdown", "timeout", "link cancel", "link disconnect") else 0
     prompts, generated, sentences = Queue(), Queue(maxsize=size), Queue(maxsize=size)
     options = {}
     if hasattr(pipeline_unit, "OutputSignal"):
@@ -567,8 +589,12 @@ async def check_interruptions(outcome):
     # Keep language detection out of this test on the older runner.
     processor._observe_assistant_language = lambda text: None
     pocket = Pocket()
-    with patch.dict(sys.modules, pocket_tts=SimpleNamespace(TTSModel=SimpleNamespace(load_model=lambda **kw: pocket))):
-        speaker = Speaker(stop, sentences, output, setup_kwargs=dict(should_listen=listen, cancel_scope=scope))
+    if outcome == "link":
+        speaker = Kitten(stop, sentences, output)
+    else:
+        fake = SimpleNamespace(TTSModel=SimpleNamespace(load_model=lambda **kw: pocket))
+        with patch.dict(sys.modules, pocket_tts=fake):
+            speaker = Speaker(stop, sentences, output, setup_kwargs=dict(should_listen=listen, cancel_scope=scope))
     handlers = [model, processor, speaker]
     unit = pipeline_unit.PipelineUnit(index=0, service=service, cancel_scope=scope, should_listen=listen,
                                       response_playing=Event(), input_queue=Queue(), output_queue=output,
@@ -604,20 +630,116 @@ async def check_interruptions(outcome):
         assert all(event.get("response_id", response_id) == response_id for event in events), events
         return events
 
+    async def speak(name, line):
+        await send("boubou.link.speak", key=LINK_KEY, event_id=name, text=line)
+        event, = await until("response.created")
+        response = event["response"]
+        assert response["metadata"] == {"boubou_request": name}
+        assert response["conversation_id"] is None and LINK_KEY not in str(event)
+        return response["id"]
+
+    async def check_link(message):
+        from speech_to_speech.TTS.openai_compatible_handler import OpenAICompatibleTTSHandler
+
+        async def rejected(key, transport_kind="websocket"):
+            frame = dict(type="boubou.link.speak", key=key, event_id="unknown", text="Never read.")
+            await websocket_router._dispatch_client_event(unit, session, frame, transport, transport_kind=transport_kind)
+            error, = await until("error")
+            assert error["error"]["event_id"] == "unknown" and not log
+            assert "Never read." not in str(error) and LINK_KEY not in str(error)
+
+        for key in (None, "wrong", "é"):
+            await rejected(key)
+        await rejected(LINK_KEY, "webrtc")
+        unit.handlers.append(object.__new__(OpenAICompatibleTTSHandler))
+        await rejected(LINK_KEY)
+        unit.handlers.pop()
+
+        # A normal response with the same metadata still runs the model.
+        await send("session.update", session={"type": "realtime", "audio": {"output": {
+            "voice": "Luna", "format": {"type": "audio/pcm", "rate": 24000}}}})
+        await until("session.updated")
+        normal = await done(await create("normal", input=[message]), "completed")
+        await done(await create("model error"), "failed")
+
+        # A heard turn can stall before response.created. Its cancellation
+        # has no terminal event. The reading must queue without blocking here.
+        for event in (SpeechStartedEvent(), SpeechStoppedEvent(), TranscriptionCompletedEvent(transcript="Hello?")):
+            service.dispatch_pipeline_event(session, event)
+        assert await asyncio.to_thread(preparing.wait, 3)
+        state = service._state(session)
+        assert state.response_pending and not state.in_response
+        await send("response.cancel")
+        chat = state.runtime_config.chat
+        history = chat.to_responses_api_chat()
+        assert "Hello?" in str(history)
+        line = "  Say that again? Ça va. [/red]\n"
+        request = await speak("direct", line)
+        resume.set()
+        reading = await done(request, "completed")
+
+        def pcm(events):
+            return b"".join(base64.b64decode(e["delta"]) for e in events if e["type"] == "response.output_audio.delta")
+
+        assert len(pcm(reading)) == 768 * 2 and pcm(reading) == pcm(normal)
+        assert line.strip() not in str(reading) and LINK_KEY not in str(reading)
+        assert not any(e["type"].startswith("response.function_call") for e in reading)
+        failed = await done(await speak("failure", "Private failure."), "failed")
+        assert not pcm(failed) and "Private failure." not in str(failed)
+        assert log == ["model normal", ("normal", "Luna"), (line, "Luna"), ("Private failure.", "Luna")], log
+        assert chat.to_responses_api_chat() == history
+        events = await done(await create("next"), "completed")
+        assert pcm(events) == pcm(normal) and log[-2:] == ["model next", ("next", "Luna")]
+
     async def run(timer):
+        nonlocal session
         tool = dict(type="function", name="lookup", parameters=dict(type="object", properties={}))
         await send("session.update", session=dict(type="realtime", tools=[tool]))
         await until("session.updated")
         message = dict(type="message", role="user", content=[dict(type="input_text", text="Look it up.")])
+        if outcome == "link":
+            await check_link(message)
+            return
+        if outcome == "release":
+            # With no launcher key, even a correctly shaped frame is unknown.
+            await send("boubou.link.speak", key=LINK_KEY, event_id="unknown", text="Never read.")
+            error, = await until("error")
+            assert error["error"]["event_id"] == "unknown" and not log
         request = await create("lookup", input=[message])
         events = await done(request, "completed")
         assert events[-1]["response"]["output"][0]["call_id"] == "call_1"
         await send("conversation.item.create", item=dict(type="function_call_output", call_id="call_1", output="7"))
         await until("conversation.item.created")
-        request = await create("follow-up", tools=[])
+        reading = outcome in ("link cancel", "link disconnect")
+        request = await speak("direct", "follow-up") if reading else await create("follow-up", tools=[])
         await until("response.output_audio.delta")
-        assert log == ["model lookup", "model follow-up", "speech follow-up"], log
+        expected = ["model lookup"] + ([] if reading else ["model follow-up"])
+        assert log == expected + ["speech follow-up"], log
         finish_model.set()
+        if reading:
+            await send("boubou.link.speak", key=LINK_KEY, event_id="busy", text="Never read.")
+            error, = await until("error")
+            assert error["error"]["event_id"] == "busy" and "Never read." not in str(error)
+        if outcome == "link disconnect":
+            # With no VAD or STT in this fixture, pass SESSION_END to the first
+            # worker ourselves. The unit stays claimed until the voice drains.
+            previous = unit.session
+            websocket_router._release_session(unit, session)
+            prompts.put(unit.input_queue.get_nowait())
+            assert await asyncio.to_thread(cancelled.wait, 3)
+            release_decoder.set()
+            assert await asyncio.to_thread(joining.wait, 3)
+            assert unit.session is previous and not previous.drained.is_set()
+            release_producer.set()
+            await asyncio.wait_for(asyncio.gather(*websocket_router._release_tasks), 3)
+            assert previous.drained.is_set() and unit.session is None and wire.empty()
+            timer.return_value.cancel.assert_called_once()
+            session = service.register()
+            unit.session = pipeline_unit.SessionState(transport=transport, session_id=session)
+            events = await done(await create("next"), "completed")
+            assert any(event["type"] == "response.output_audio.delta" for event in events)
+            assert log[-2:] == ["model next", "speech next"], log
+            return
         if outcome == "shutdown":
             text.put(SpeechStartedEvent())
         else:
@@ -630,10 +752,16 @@ async def check_interruptions(outcome):
         # Cancel a memory request after the model thread takes it off the queue.
         memory = dict(conversation="none", output_modalities=["text"], tools=[], input=[message])
         request = await create("discard", **memory)
-        for name in ("lookup", "follow-up", "discard"):
+        for name in ("lookup", "reading" if reading else "follow-up", "discard"):
             assert await asyncio.to_thread(dequeued.get, timeout=3) == name
         await send("response.cancel")
         await done(request, "cancelled")
+        if reading:
+            request = await speak("waiting", "Never read.")
+            assert await asyncio.to_thread(dequeued.get, timeout=3) == "reading"
+            await send("response.cancel")
+            await done(request, "cancelled")
+            assert "speech Never read." not in log
         # A request can also be interrupted just before entering the handler.
         request = await create("dequeued", **memory)
         assert await asyncio.to_thread(dequeued.get, timeout=3) == "dequeued"
@@ -747,7 +875,7 @@ async def check_interruptions(outcome):
                 await asyncio.to_thread(thread.join, 3)
                 assert not thread.is_alive()
     assert "model discard" not in log and "model dequeued" not in log and "speech stale" not in log, log
-    if outcome != "release":
+    if outcome not in ("release", "link cancel"):
         assert "model remember" not in log, log
 
 
@@ -766,6 +894,12 @@ if __name__ == "__main__":
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
     check_provider(voice)
-    voice["wait_for_speech"]()
-    for outcome in ("release", "timeout", "shutdown", "shutdown timeout", "compact"):
+    from speech_to_speech.api.openai_realtime import server
+    with (patch.object(server, "create_app", server.create_app),
+          patch.object(websocket_router, "create_app", websocket_router.create_app)):
+        voice["wait_for_speech"]()
+        for outcome in ("release", "timeout", "shutdown", "shutdown timeout", "compact"):
+            asyncio.run(check_interruptions(outcome))
+    voice["wait_for_speech"](link_key=LINK_KEY)
+    for outcome in ("link", "link cancel", "link disconnect"):
         asyncio.run(check_interruptions(outcome))
