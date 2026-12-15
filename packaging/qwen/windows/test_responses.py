@@ -362,7 +362,12 @@ class ResponsesTest(unittest.TestCase):
             self.assertEqual(chunk.tools[0].arguments, CALL["arguments"])
             self.assertTrue(end.history.complete)
 
-    def test_parameter_numbers_and_literal_data(self):
+    def test_parameter_values_use_the_offered_schema(self):
+        local = {
+            "$id": "https://json-schema.org/draft/2020-12/meta/validation",
+            "$ref": "#/properties/maxItems",
+            "properties": {"maxItems": {"const": "local"}},
+        }
         with self.handler() as model:
             for constraint, valid, invalid in (
                 ({"type": "integer"}, "2.0", ("true", '"2"', "1.0000000000000001", "1e-500")),
@@ -370,6 +375,7 @@ class ResponsesTest(unittest.TestCase):
                 ({"multipleOf": 0.1}, "0.3", ("0.31",)),
                 ({"const": {"$ref": "note"}}, '{"$ref":"note"}', ("{}",)),
                 ({"enum": [{"$schema": "example"}]}, '{"$schema":"example"}', ("{}",)),
+                (local, '"local"', ("2",)),
             ):
                 tool = dict(TOOL, parameters={"type": "object", "properties": {"n": constraint}})
                 for value in (*invalid, valid):

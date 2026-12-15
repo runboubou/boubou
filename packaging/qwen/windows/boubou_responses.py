@@ -131,6 +131,9 @@ def _validate_parameters(schema, arguments):
     # Follow schema locations only. A pointer into literal data such as
     # const or examples could otherwise switch drafts during validation.
     root = DRAFT202012.create_resource(schema)
+    # Register nested IDs before jsonschema adds its bundled schemas. A
+    # fragment must still resolve within the tool if the IDs coincide.
+    registry = registry.with_resource(root.id() or "", root).crawl()
     pending = [(root, registry.resolver_with_root(root))]
     checked, targets = set(), set()
     while pending:
