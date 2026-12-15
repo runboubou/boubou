@@ -1133,7 +1133,7 @@ fn qwen_runner_preserves_user_turns_and_reaches_loopback_with_a_proxy() {
     let output = Command::new("python3")
         .args(["-I", "-B", "-c"])
         .arg(
-            r###"import json, os, runpy, sys, types, urllib.request
+            r###"import json, os, runpy, socket, sys, types, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1159,6 +1159,10 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
     try:
         def run_pipeline(command, argv):
             assert command == "serve"
+            assert "BOUBOU_RUNNER_FD" not in os.environ and "BOUBOU_RUNNER_SOCKET" not in os.environ
+            assert not os.get_inheritable(listener_fd)
+            assert not any("a" * 64 in value for value in [*argv, *os.environ.values()])
+            realtime.server.uvicorn.Server().run()
             # A model told no language still gets Boubou's name instead of upstream's prompt.
             prompt = argv[argv.index("--init_chat_prompt") + 1]
             assert prompt == voice["PROMPT"] and prompt.startswith("You are Boubou, "), prompt
@@ -1260,6 +1264,11 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         sys.modules["speech_to_speech.LLM"] = llm
         sys.modules["speech_to_speech.LLM.chat"] = chat
         realtime = MagicMock()
+        class FakeServer:
+            def run(self, sockets):
+                (listener,) = sockets
+                assert listener.fileno() == listener_fd
+        realtime.server.uvicorn.Server = FakeServer
         sys.modules["speech_to_speech.api.openai_realtime"] = realtime
         handlers = types.ModuleType("speech_to_speech.api.openai_realtime.handlers")
         handlers.__path__ = []
@@ -1299,6 +1308,14 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                 "profile": "qwen3-tts:1.7b-customvoice",
             }]))
             voice = runpy.run_path(sys.argv[1])
+            reader, writer = os.pipe()
+            with os.fdopen(writer, "wb") as stream:
+                stream.write(b"a" * 64)
+            listener = socket.socket()
+            listener.bind(("127.0.0.1", 0))
+            listener_fd = listener.detach()
+            os.set_inheritable(listener_fd, True)
+            os.environ.update(BOUBOU_RUNNER_FD=str(reader), BOUBOU_RUNNER_SOCKET=str(listener_fd))
             voice["run"]("serve", "qwen3-tts:1.7b-customvoice", cache, manifest, "--enable_lang_prompt")
         del ResponseHandler.maybe_start_tool_followup_prefetch
         try:

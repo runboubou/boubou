@@ -205,8 +205,15 @@ impl Drop for Turn<'_> {
 /// A model server's own API for robots and programs.
 pub struct Api {
     pub address: SocketAddr,
+    pub runner_key: String,
     /// What `GET /v1/audio/voices` answers: the voices a text to read aloud can name.
     pub voices: String,
+}
+
+impl Api {
+    fn authorize(&self, request: &mut Vec<u8>) {
+        write!(request, "Boubou-Runner-Key: {}\r\n", self.runner_key).unwrap();
+    }
 }
 
 /// Each upgrade has its own deadline, including time spent behind another question.
@@ -1521,7 +1528,7 @@ fn answer(
                 );
             }
             (Route::Speech | Route::Transcriptions, Some(api)) => {
-                let end = if let Some(post) = upload::Post::new(api.address, path, &parsed) {
+                let end = if let Some(post) = upload::Post::new(api, path, &parsed) {
                     socket.set_read_timeout(Some(WAITING))?;
                     let _turn = desk.turn(&mut stream, &mut request)?;
                     let Some(_seat) = desk.seat() else {
@@ -1545,7 +1552,7 @@ fn answer(
             (Route::Realtime, Some(api)) => api,
         };
         let realtime = protocols(parsed.headers).any(|name| name == "realtime");
-        request = realtime_request(query, parsed.headers, &request[head..]);
+        request = realtime_request(api, query, parsed.headers, &request[head..]);
         request.extend(early);
         if approval.as_ref().is_some_and(|a| !a.allows()) {
             return Refusal::DeviceDenied.send(&mut stream, cors, head_only);
@@ -1630,7 +1637,12 @@ fn finish_refused_upload(mut socket: &TcpStream) -> io::Result<()> {
 
 /// The gateway owns authentication and subprotocols. Pass only the WebSocket handshake
 /// and extension offers to the runner, followed by any frames already read.
-fn realtime_request(query: &str, headers: &[httparse::Header<'_>], frames: &[u8]) -> Vec<u8> {
+fn realtime_request(
+    api: &Api,
+    query: &str,
+    headers: &[httparse::Header<'_>],
+    frames: &[u8],
+) -> Vec<u8> {
     let mut request = b"GET /v1/realtime".to_vec();
     let mut separator = b'?';
     for pair in query.split('&') {
@@ -1641,6 +1653,7 @@ fn realtime_request(query: &str, headers: &[httparse::Header<'_>], frames: &[u8]
         }
     }
     request.extend_from_slice(b" HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n");
+    api.authorize(&mut request);
     for h in headers {
         if matches!(
             h.name.to_ascii_lowercase().as_str(),
@@ -1899,10 +1912,12 @@ mod tests {
     fn offers(address: SocketAddr) -> Option<Api> {
         Some(Api {
             address,
+            runner_key: RUNNER_KEY.into(),
             voices: VOICES.into(),
         })
     }
 
+    const RUNNER_KEY: &str = "private-runner-only";
     const VOICES: &str = r#"{"voices":[{"id":"default"}]}"#;
 
     /// A stand-in for a model server's Realtime API: it greets, then echoes.
@@ -2680,7 +2695,8 @@ mod tests {
             let origin = if browser { "Origin: null\r\n" } else { "" };
             let head = format!(
                 "GET /v1/realtime?model=boubou{query} HTTP/1.1\r\n{UPGRADE}{origin}{fields}\
-                 Cookie: private\r\n{EXT}; client_max_window_bits\r\n\r\n"
+                 Cookie: private\r\nBoubou-Runner-Key: client\r\nboubou-runner-key: forged\r\n\
+                 {EXT}; client_max_window_bits\r\n\r\n"
             );
             if fields.is_empty() && query.is_empty() {
                 // A robot may send its first frame while the approval prompt is open.
@@ -2704,6 +2720,7 @@ mod tests {
             assert!(reply.starts_with(b"HTTP/1.1 101 "));
             let head = str::from_utf8(reply.strip_suffix(b"\r\n\r\n\x81\x02hi").unwrap()).unwrap();
             assert!(!head.contains(&key) && !head.contains("example"));
+            assert!(!head.contains(RUNNER_KEY));
             let count = head
                 .to_ascii_lowercase()
                 .matches("sec-websocket-protocol:")
@@ -2716,6 +2733,13 @@ mod tests {
             let sent = runner.join().unwrap();
             assert!(sent.starts_with("GET /v1/realtime?model=boubou HTTP/1.1\r\n"));
             assert!(sent.contains(&format!("{EXT}; client_max_window_bits\r\n")));
+            assert!(sent.contains(&format!("\r\nBoubou-Runner-Key: {RUNNER_KEY}\r\n")));
+            assert_eq!(
+                sent.to_ascii_lowercase()
+                    .matches("boubou-runner-key:")
+                    .count(),
+                1
+            );
             assert!(!sent.contains(&key));
             for name in ["authorization:", "sec-websocket-protocol:", "cookie:"] {
                 assert!(!sent.to_ascii_lowercase().contains(name));
@@ -4088,7 +4112,7 @@ mod tests {
 
     #[test]
     fn a_text_is_read_aloud_by_the_model_server_while_its_program_holds_the_seat() {
-        // A stand-in for the model server's voice. Once let, it answers with what it was sent.
+        // A stand-in for the model server's voice. Keep the private request out of the reply.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let api = listener.local_addr().unwrap();
         let (received, arrived) = mpsc::channel();
@@ -4096,11 +4120,10 @@ mod tests {
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let sent = fixed_post(&stream);
-                received.send(()).unwrap();
+                received.send(sent).unwrap();
                 // The program, or the test, may have left.
                 let _ = finished.recv();
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", sent.len());
-                let _ = stream.write_all(&[head.as_bytes(), &sent].concat());
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nRIFF");
             }
         });
         let cache = cache();
@@ -4123,9 +4146,9 @@ mod tests {
         let ask = || {
             let program = send(&post(key, &body));
             let asked = arrived.recv_timeout(Duration::from_secs(5));
-            asked.expect("The seat was taken, or the model server never asked");
+            let sent = asked.expect("The seat was taken, or the model server never asked");
             assert_eq!(status(plain(link, key)), 409, "The voice is busy");
-            program
+            (program, sent)
         };
 
         // The voices a text can name are listed under the same key. A program here needs none.
@@ -4151,7 +4174,7 @@ mod tests {
         let got = format!("GET /v1/audio/speech?key={key} HTTP/1.1\r\n\r\n");
         let wrong = request(link, &got);
         assert!(wrong.starts_with("HTTP/1.1 405 ") && !wrong.contains(ANY_SITE));
-        let program = ask();
+        let (program, sent) = ask();
         // A refusal never joins the line behind the active reading.
         api_error(
             &request(link, &page(post("wrong", ""))),
@@ -4175,17 +4198,14 @@ mod tests {
         };
         let answer = read(program);
         // The model server was asked to answer once, and its answer came back whole.
-        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert_eq!(answer, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nRIFF");
         let expected = |route: &str, media: &str, body: &str| {
             format!(
-                "POST /v1/audio/{route} HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n{media}Content-Length: {}\r\n\r\n{body}",
+                "POST /v1/audio/{route} HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\nBoubou-Runner-Key: {RUNNER_KEY}\r\n{media}Content-Length: {}\r\n\r\n{body}",
                 body.len()
             )
         };
-        assert_eq!(
-            answer.split_once("\r\n\r\n").unwrap().1,
-            expected("speech", "", &body)
-        );
+        assert_eq!(sent, expected("speech", "", &body).as_bytes());
 
         // A reading or a recording waits behind the active text. A program that
         // leaves with most of its text still unread loses its place.
@@ -4198,7 +4218,7 @@ mod tests {
         );
         let upload = format!(
             "POST /v1/audio/transcriptions?client=app HTTP/1.1\r\nAuthorization: Bearer {key}\r\n\
-             X-Boubou-Key: private\r\n{media}Content-Length: {}\r\n\r\n{form}",
+             X-Boubou-Key: private\r\nBoubou-Runner-Key: forged\r\n{media}Content-Length: {}\r\n\r\n{form}",
             form.len()
         );
         let quiet = || arrived.recv_timeout(Duration::from_millis(300)).is_err();
@@ -4206,13 +4226,16 @@ mod tests {
             (post(key, second), expected("speech", "", second)),
             (upload, expected("transcriptions", media, &form)),
         ] {
-            let (reading, mut waiting) = (ask(), send(&request));
+            let ((reading, _), mut waiting) = (ask(), send(&request));
             waiting.write_all(b"extra bytes outside the body").unwrap();
             drop(send(&post(key, &body)));
             assert!(quiet(), "The second request did not wait for the first");
-            assert!(read(reading).ends_with(&body));
-            arrived.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert_eq!(read(waiting).split_once("\r\n\r\n").unwrap().1, wanted);
+            assert_eq!(read(reading), answer);
+            assert_eq!(
+                arrived.recv_timeout(Duration::from_secs(5)).unwrap(),
+                wanted.as_bytes()
+            );
+            assert_eq!(read(waiting), answer);
             assert!(quiet(), "A text nobody waits for was read");
         }
 
@@ -4328,7 +4351,7 @@ mod tests {
         let text = r#"{"model":"tts-1","voice":"alloy","input":"Hello"}"#;
         let check = |route: &str, media: &str, body: &str| {
             let expected = format!(
-                "POST /v1/audio/{route} HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n\
+                "POST /v1/audio/{route} HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\nBoubou-Runner-Key: {RUNNER_KEY}\r\n\
                  Content-Type: {media}\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );

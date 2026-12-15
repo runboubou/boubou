@@ -698,7 +698,59 @@ def link_speech(key):
     return line
 
 
-def wait_for_speech(link_key=None):
+def private_channel():
+    """Consume the launcher's pipe before loading models or starting llama.cpp."""
+    import socket
+
+    try:
+        with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
+            key = pipe.read(65)
+        listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
+        listener.set_inheritable(False)
+        if (re.fullmatch(b"[0-9a-f]{64}", key) and listener.family == socket.AF_INET
+                and listener.type == socket.SOCK_STREAM and listener.getsockname()[0] == "127.0.0.1"
+                and listener.getsockname()[1]):
+            return listener, key
+        listener.close()
+    except (KeyError, ValueError, OverflowError, OSError):
+        pass
+    raise RuntimeError("Cannot open the private voice channel. Start the model with Boubou.")
+
+
+def use_listener(listener):
+    """Both pinned Realtime servers call uvicorn.Server.run() once the models are ready."""
+    from types import SimpleNamespace
+    from speech_to_speech.api.openai_realtime import server
+
+    class Server(server.uvicorn.Server):
+        def run(self):
+            super().run(sockets=[listener])
+
+    server.uvicorn = SimpleNamespace(Server=Server, Config=server.uvicorn.Config)
+
+
+def runner_access(key):
+    """Check the raw header list before FastAPI reads a body or claims a session."""
+    from hmac import compare_digest
+
+    def protect(app):
+        async def dispatch(scope, receive, send):
+            if scope["type"] in ("http", "websocket"):
+                name = b"boubou-runner-key"
+                given = [value for field, value in scope["headers"] if field.lower() == name]
+                if len(given) != 1 or not compare_digest(given[0], key):
+                    if scope["type"] == "websocket":
+                        return await send({"type": "websocket.close", "code": 1008})
+                    await send({"type": "http.response.start", "status": 403,
+                                "headers": [(b"content-length", b"0")]})
+                    return await send({"type": "http.response.body", "body": b""})
+                scope["headers"] = [(k, v) for k, v in scope["headers"] if k.lower() != name]
+            return await app(scope, receive, send)
+        return dispatch
+    return protect
+
+
+def wait_for_speech(runner_key, link_key=None):
     from speech_to_speech.api.openai_realtime import server, websocket_router
     create_app = server.create_app
     link_line = link_speech(link_key) if link_key else None
@@ -713,7 +765,9 @@ def wait_for_speech(link_key=None):
             set_log_transcripts(False)
         for unit in pool:
             order_replies(unit, link_line)
-        return create_app(pool, *args, **kwargs)
+        app = create_app(pool, *args, **kwargs)
+        app.add_middleware(runner_access(runner_key))
+        return app
 
     server.create_app = websocket_router.create_app = with_ordered_replies
 
@@ -1047,10 +1101,10 @@ def read_aloud():
 
 
 def run(command, model, cache, manifest, *extra):
-    # Take the launcher-only key before starting any child processes.
+    listener, runner_key = private_channel()
     link_key = os.environ.pop("BOUBOU_LINK_KEY", None)
     # Keep model-name aliases and compiled caches outside the verified package.
-    with TemporaryDirectory(prefix="boubou-qwen-") as work:
+    with listener, TemporaryDirectory(prefix="boubou-qwen-") as work:
         work = Path(work)
         hub = work / "torch/hub"
         hub.mkdir(parents=True)
@@ -1078,7 +1132,8 @@ def run(command, model, cache, manifest, *extra):
         preserve_qwen_user_turns()
         keep_heard_wide_text()
         disable_tool_prefetch()
-        wait_for_speech(link_key)
+        use_listener(listener)
+        wait_for_speech(runner_key, link_key)
         set_spoken_rules()
         end_input_on_request()
         read_aloud()

@@ -219,6 +219,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shlex",
+ "socket2",
  "sonora",
  "tar",
  "tungstenite",

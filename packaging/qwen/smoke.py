@@ -5,6 +5,7 @@ import io
 import json
 import os
 import runpy
+import secrets
 import socket
 import subprocess
 import sys
@@ -26,16 +27,29 @@ def serve(model, cache, manifest, port):
 def check(model, cache, manifest):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
-        port = str(reserved.getsockname()[1])
+        exercise(model, cache, manifest, reserved)
+
+
+def exercise(model, cache, manifest, reserved):
+    port = str(reserved.getsockname()[1])
+    key = secrets.token_hex(32)
     command = [sys.executable, "-I", "-B", __file__, "--serve", model, cache, manifest, port]
     env = dict(os.environ, HTTPS_PROXY="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9",
                ALL_PROXY="http://127.0.0.1:9", NO_PROXY="localhost,127.0.0.1")
-    child = subprocess.Popen(command, env=env)
+    env.pop("BOUBOU_LINK_KEY", None)
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb"):
+        with os.fdopen(writer, "wb") as pipe:
+            pipe.write(key.encode("ascii"))
+        env.update(BOUBOU_RUNNER_FD=str(reader), BOUBOU_RUNNER_SOCKET=str(reserved.fileno()))
+        child = subprocess.Popen(command, env=env, pass_fds=(reader, reserved.fileno()))
     try:
         deadline = time.monotonic() + 480
         while child.poll() is None and time.monotonic() < deadline:
             try:
-                ws = connect(f"ws://127.0.0.1:{port}/v1/realtime", proxy=None, open_timeout=3)
+                sock = socket.create_connection(reserved.getsockname(), timeout=3)
+                ws = connect(f"ws://127.0.0.1:{port}/v1/realtime", sock=sock, proxy=None, open_timeout=3,
+                             additional_headers={"Boubou-Runner-Key": key})
                 break
             except (OSError, TimeoutError):
                 time.sleep(1)
@@ -67,6 +81,7 @@ def check(model, cache, manifest):
         # After the conversation, the same voice reads a text aloud.
         request = Request(f"http://127.0.0.1:{port}/v1/audio/speech", b'{"input": "Hello. Dinner is ready."}',
                           {"Content-Type": "application/json"})
+        request.add_unredirected_header("Boubou-Runner-Key", key)
         start = time.monotonic()
         with build_opener(ProxyHandler({})).open(request, timeout=180) as response:
             with wave.open(io.BytesIO(response.read())) as wav:
@@ -83,6 +98,7 @@ def check(model, cache, manifest):
                 b"Content-Type: audio/wav\r\n\r\n" + file.getvalue() + b"\r\n--b--\r\n")
         request = Request(f"http://127.0.0.1:{port}/v1/audio/transcriptions", form,
                           {"Content-Type": "multipart/form-data; boundary=b"})
+        request.add_unredirected_header("Boubou-Runner-Key", key)
         start = time.monotonic()
         with build_opener(ProxyHandler({})).open(request, timeout=180) as response:
             text = json.load(response)["text"]

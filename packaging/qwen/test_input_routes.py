@@ -897,9 +897,9 @@ if __name__ == "__main__":
     from speech_to_speech.api.openai_realtime import server
     with (patch.object(server, "create_app", server.create_app),
           patch.object(websocket_router, "create_app", websocket_router.create_app)):
-        voice["wait_for_speech"]()
+        voice["wait_for_speech"](b"a" * 64)
         for outcome in ("release", "timeout", "shutdown", "shutdown timeout", "compact"):
             asyncio.run(check_interruptions(outcome))
-    voice["wait_for_speech"](link_key=LINK_KEY)
+    voice["wait_for_speech"](b"a" * 64, link_key=LINK_KEY)
     for outcome in ("link", "link cancel", "link disconnect"):
         asyncio.run(check_interruptions(outcome))

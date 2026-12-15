@@ -21,6 +21,8 @@ from speech_to_speech.baseHandler import BaseHandler
 from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse, TTSInput
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 
+RUNNER_KEY = b"a" * 64
+
 
 class Voice(BaseHandler):
     _initial_speaker, language, model, ref_text = "Aiden", "english", None, None
@@ -36,6 +38,29 @@ class Voice(BaseHandler):
         yield self.speaker
 
 
+async def check_access(app):
+    async def unexpected_read():
+        raise AssertionError("An unauthenticated request reached the runner")
+
+    field = b"boubou-runner-key"
+    valid = (field, RUNNER_KEY)
+    old = (field, b"b" * 64)
+    public = (b"authorization", b"Bearer public")
+    for path in ("/v1/audio/speech", "/v1/audio/transcriptions", "/v1/realtime", "/v1/pool"):
+        kind = "websocket" if path == "/v1/realtime" else "http"
+        for headers in ([], [public], [old], [valid, old], [old, valid], [valid, (field.upper(), RUNNER_KEY)]):
+            events = asyncio.Queue()
+            await app({"type": kind, "path": path, "method": "POST", "headers": headers,
+                       "query_string": b"key=" + RUNNER_KEY}, unexpected_read, events.put)
+            if kind == "websocket":
+                assert events.get_nowait() == {"type": "websocket.close", "code": 1008}
+            else:
+                status = events.get_nowait()
+                assert status["status"] == 403 and RUNNER_KEY not in str(status).encode()
+                assert events.get_nowait()["body"] == b""
+            assert events.empty()
+
+
 async def check(named_voices):
     stop, scope = Event(), CancelScope()
     voice = Voice(stop, Queue(), Queue())
@@ -46,6 +71,8 @@ async def check(named_voices):
                            text_prompt_queue=model.queue_in, output_queue=voice.queue_out,
                            session=None, cancel_scope=scope)
     app = server.create_app(pool=[unit], stop_event=stop)
+    await check_access(app)
+    assert unit.session is None and voice.queue_in.empty()
 
     # A direct voice input may have neither a Realtime response key nor a generation.
     for fields in ({}, {"response_key": "direct"}, {"cancel_generation": scope.generation}):
@@ -58,7 +85,8 @@ async def check(named_voices):
     def post(**fields):
         incoming, outgoing = asyncio.Queue(), asyncio.Queue()
         scope = {"type": "http", "method": "POST", "path": "/v1/audio/speech", "query_string": b"",
-                 "headers": [(b"content-type", b"application/json")], "asgi": {"spec_version": "2.3"}}
+                 "headers": [(b"content-type", b"application/json"), (b"boubou-runner-key", RUNNER_KEY)],
+                 "asgi": {"spec_version": "2.3"}}
         incoming.put_nowait({"type": "http.request", "body": json.dumps(fields).encode()})
         return asyncio.create_task(app(scope, incoming.get, outgoing.put)), incoming, outgoing
 
@@ -161,6 +189,6 @@ async def check(named_voices):
 
 if __name__ == "__main__":
     entry = runpy.run_path(sys.argv[1])
-    entry["voice"].wait_for_speech()
+    entry["voice"].wait_for_speech(RUNNER_KEY)
     entry["voice"].read_aloud()
     asyncio.run(asyncio.wait_for(check("configure_server" in entry), timeout=20))

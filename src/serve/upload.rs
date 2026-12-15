@@ -1,6 +1,6 @@
 //! One audio POST. Only its body and the information needed to read it reach the runner.
 
-use super::{MAX_HTTP_HEAD, Stamped, Stream, receive, relay_timeouts};
+use super::{Api, MAX_HTTP_HEAD, Stamped, Stream, receive, relay_timeouts};
 use std::{
     io::{self, Write},
     net::{Shutdown, SocketAddr, TcpStream},
@@ -31,11 +31,7 @@ enum Next {
 }
 
 impl Post {
-    pub(super) fn new(
-        address: SocketAddr,
-        path: &str,
-        request: &httparse::Request<'_, '_>,
-    ) -> Option<Self> {
+    pub(super) fn new(api: &Api, path: &str, request: &httparse::Request<'_, '_>) -> Option<Self> {
         let field = |name: &str| {
             let mut values = request
                 .headers
@@ -44,9 +40,11 @@ impl Post {
             let first = values.next().map(|h| h.value);
             values.next().is_none().then_some(first)
         };
+        let address = api.address;
         let mut output =
             format!("POST {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n")
                 .into_bytes();
+        api.authorize(&mut output);
         if let Some(value) = field("Content-Type")? {
             output.extend_from_slice(b"Content-Type: ");
             output.extend_from_slice(value);
@@ -226,7 +224,11 @@ mod tests {
         let mut request = httparse::Request::new(&mut headers);
         request.parse(head.as_bytes()).unwrap().unwrap();
         let mut post = Post::new(
-            "127.0.0.1:0".parse().unwrap(),
+            &Api {
+                address: "127.0.0.1:0".parse().unwrap(),
+                runner_key: "test".into(),
+                voices: String::new(),
+            },
             request.path.unwrap(),
             &request,
         )

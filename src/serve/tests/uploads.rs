@@ -29,7 +29,7 @@ fn an_informational_reply_keeps_the_upload_open_until_the_final_response() {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let sent = format!(
-            "POST /v1/audio/speech HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{"
+            "POST /v1/audio/speech HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\nBoubou-Runner-Key: {RUNNER_KEY}\r\nContent-Length: 2\r\n\r\n{{"
         );
         expect(&mut runner, sent.as_bytes());
         let hints = b"HTTP/1.1 103 Early Hints\r\nX-Note: test\r\n\r\n";
@@ -74,7 +74,7 @@ fn an_early_runner_refusal_releases_the_seat_and_survives_the_rest_of_the_upload
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let sent = format!(
-            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n\
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\nBoubou-Runner-Key: {RUNNER_KEY}\r\n\
              Content-Length: 65536\r\n\r\n"
         );
         expect(&mut runner, sent.as_bytes());
@@ -143,6 +143,7 @@ fn chunked_posts_stream_one_body_and_keep_client_metadata_at_the_gateway() {
             let head = format!(
                 "POST /v1/audio/{route}{query} HTTP/1.1\r\nHost: app.test\r\n{auth}Origin: null\r\n\
                  Cookie: private\r\nProxy-Authorization: private\r\nX-Boubou-Internal-Key: private\r\n\
+                 boubou-runner-key: forged\r\nBoubou-Runner-Key: client\r\n\
                  Connection: keep-alive\r\nExpect: 100-Continue\r\ncontent-type: {media}\r\n\
                  Transfer-Encoding: Chunked\r\nTrailer: X-Note\r\n\r\n"
             );
@@ -158,7 +159,7 @@ fn chunked_posts_stream_one_body_and_keep_client_metadata_at_the_gateway() {
             client.write_all(first).unwrap();
             // The runner can start reading even before the end of the first chunk.
             let expected = format!(
-                "POST /v1/audio/{route} HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n\
+                "POST /v1/audio/{route} HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\nBoubou-Runner-Key: {RUNNER_KEY}\r\n\
                  Content-Type: {media}\r\nTransfer-Encoding: chunked\r\n\r\n{size:x}\r\n"
             );
             expect(&mut runner, expected.as_bytes());
@@ -263,7 +264,7 @@ fn an_incomplete_upload_ends_with_one_readable_error() {
         runner.set_read_timeout(wait).unwrap();
         client.write_all(prefix.as_bytes()).unwrap();
         let expected = format!(
-            "POST /v1/audio/speech HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n{framing}\r\n\r\n{prefix}"
+            "POST /v1/audio/speech HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\nBoubou-Runner-Key: {RUNNER_KEY}\r\n{framing}\r\n\r\n{prefix}"
         );
         expect(&mut runner, expected.as_bytes());
         if end.is_empty() {
