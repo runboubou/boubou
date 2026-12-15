@@ -68,6 +68,12 @@ Stop every `serve` process sharing the cache, remove only `serve/key` from that 
 
 Use the cache selected by `--cache-dir` or `BOUBOU_HOME`. The usual location is `~/Library/Caches/boubou` on macOS or `~/.cache/boubou` on Linux (`$XDG_CACHE_HOME/boubou` if set).
 
+## Audio POSTs
+
+Send JSON to `/audio/speech` and `multipart/form-data` with a `file` part to `/audio/transcriptions`. Let your HTTP client set a single `Content-Length` or use HTTP/1.1 chunked transfer. Boubou handles `Expect: 100-continue` when the request gets its turn.
+
+Boubou forwards one operation, its content type and the framed body to the local voice runner. The URL query and client credentials stay at the gateway. Keep secrets out of the body, which passes through unchanged.
+
 ## Browser Realtime
 
 Use the printed API URL as `apiURL` and enter the real `key` at runtime only on a page you trust. These WebSocket offers keep the key out of the URL and work with or without `--require-key`.
@@ -106,7 +112,7 @@ Boubou checks the route, method and upgrade, then the transport and credentials,
 |---|---|
 | 404 `not_found` | Check the path. For a robot without a key, check that the model offers Realtime. |
 | 405 `method_not_allowed` | Use the method in `Allow`. |
-| 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. |
+| 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check the body framing. |
 | 403 `tls_required` | Reconnect over HTTPS or WSS before sending a key on the LAN. |
 | 403 `device_denied` | Check the [terminal decision](#approving-a-robot). Time spent behind other prompts counts toward the deadline. Reconnect after a timeout or use WSS with the real key. |
 | 400 `ambiguous_credentials` | Send one key by Bearer header, WebSocket offer or query. Remove duplicates even if they agree. |
