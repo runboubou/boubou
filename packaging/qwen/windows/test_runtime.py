@@ -1,4 +1,4 @@
-"""Failure cases for staging. No downloads or model files are needed."""
+"""Test Windows runtime staging without downloads or model files."""
 
 import hashlib
 import io
@@ -6,6 +6,7 @@ import os
 import stat
 import tarfile
 import unittest
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -19,6 +20,39 @@ class RuntimeBuildTest(unittest.TestCase):
         self.parent = Path(self.enterContext(TemporaryDirectory()))
         self.output = self.parent / "runtime"
 
+    def mock_inputs(self, *, missing=None):
+        python = io.BytesIO()
+        with tarfile.open(fileobj=python, mode="w:gz") as archive:
+            archive.addfile(tarfile.TarInfo("python/python.exe"))
+            archive.addfile(tarfile.TarInfo("python/vcruntime140.dll"))
+        redist = io.BytesIO()
+        files = {}
+        with zipfile.ZipFile(redist, "w") as archive:
+            for name in build_runtime.REDIST:
+                files[name] = hashlib.sha256(name.encode()).hexdigest()
+                if name != missing:
+                    folder = "OpenMP" if name == "vcomp140.dll" else "CRT"
+                    archive.writestr(f"{build_runtime.REDIST_DIR}.{folder}/{name}", name)
+            archive.writestr("debug_nonredist/vcruntime140d.dll", "debug")
+        for package, key in ((python, "PYTHON_SHA256"), (redist, "REDIST_SHA256")):
+            self.enterContext(patch.object(build_runtime, key, hashlib.sha256(package.getvalue()).hexdigest()))
+            package.seek(0)
+        self.enterContext(patch("build_runtime.urlopen", side_effect=[python, redist]))
+        self.enterContext(patch.dict(build_runtime.REDIST, files))
+        self.enterContext(patch.object(build_runtime, "ARCHIVES", {}))
+        self.enterContext(patch("build_runtime.check_data"))
+
+        def wheels(command, check):
+            folder = command[-1]
+            folder.mkdir()
+            with zipfile.ZipFile(folder / "scikit_learn-test.whl", "w") as archive:
+                loader = 'if True:\n    libs_path = op.join(op.dirname(__file__), ".libs")'
+                archive.writestr("sklearn/_distributor_init.py", loader)
+                archive.writestr("sklearn/.libs/msvcp140.dll", "old")
+                archive.writestr("sklearn/.libs/vcomp140.dll", "old")
+
+        self.enterContext(patch("subprocess.run", side_effect=wheels))
+
     def test_bad_python_is_rejected_before_extraction(self):
         with (
             patch("build_runtime.urlopen", return_value=io.BytesIO(b"truncated")),
@@ -29,17 +63,41 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertEqual(list(self.parent.iterdir()), [])
 
     def test_interrupted_wheel_download_does_not_publish(self):
-        python = io.BytesIO()
-        with tarfile.open(fileobj=python, mode="w:gz") as archive:
-            archive.addfile(tarfile.TarInfo("python/python.exe"))
-        digest = hashlib.sha256(python.getvalue()).hexdigest()
-        python.seek(0)
-        with (
-            patch("build_runtime.urlopen", return_value=python),
-            patch.object(build_runtime, "PYTHON_SHA256", digest),
-            patch("subprocess.run", side_effect=KeyboardInterrupt),
-            self.assertRaises(KeyboardInterrupt),
-        ):
+        self.mock_inputs()
+        with patch("subprocess.run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            build_runtime.build(self.output)
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_only_app_local_release_dlls(self):
+        self.mock_inputs()
+        build_runtime.build(self.output)
+        names = {"msvcp140.dll", "msvcp140_1.dll", "vcomp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
+        self.assertEqual(set(self.output.rglob("*.dll")), {self.output / name for name in names})
+        for name in names:
+            self.assertEqual((self.output / name).read_bytes(), name.encode())
+        self.assertEqual(list(self.parent.iterdir()), [self.output])
+
+    def test_bad_redist_download_is_rejected(self):
+        self.mock_inputs()
+        with patch("build_runtime.REDIST_SHA256", "bad"), self.assertRaisesRegex(ValueError, "SHA-256.*Microsoft"):
+            build_runtime.build(self.output)
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_missing_dll_does_not_publish(self):
+        self.mock_inputs(missing="msvcp140_1.dll")
+        with self.assertRaisesRegex(KeyError, "msvcp140_1.dll"):
+            build_runtime.build(self.output)
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_damaged_staged_dll_does_not_publish(self):
+        self.mock_inputs()
+        stage = build_runtime.stage_crt
+
+        def damage(root):
+            stage(root)
+            (root / "msvcp140_1.dll").write_bytes(b"partial")
+
+        with patch("build_runtime.stage_crt", damage), self.assertRaisesRegex(ValueError, "SHA-256.*msvcp140_1.dll"):
             build_runtime.build(self.output)
         self.assertEqual(list(self.parent.iterdir()), [])
 

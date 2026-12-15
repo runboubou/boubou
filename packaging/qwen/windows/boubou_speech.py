@@ -11,11 +11,31 @@ from pathlib import Path
 
 from parakeet import is_reparse_point
 
+# Visual Studio 2026 x64 release DLLs, 14.52.37029.0.
+REDIST = {
+    "msvcp140.dll": "59d325227321d52b9a523ea401ce6787a5d59f78229a0ff3a6f124e5d3445685",
+    "msvcp140_1.dll": "1c6522f4d005539109aa040f063659704bfda94a224142f50942573cfbcf7ec9",
+    "vcomp140.dll": "294397f642d824a97de354aa625f993a97f34d729eca1bde56d5a897ae574888",
+    "vcruntime140.dll": "eb1ee979bf02324712346e5bdbfc59c785388bc50d18cc2688aae4b0734915a0",
+    "vcruntime140_1.dll": "a14b4a42a2c6df04d6d53a8340816023d953406f7f3d94996c7cab30c414ff63",
+}
+
 # SHA-256 over the sorted relative names and binary file digests in each pinned zip.
 DATA = {
     "tokenizers/punkt_tab": "c8826dbc8b867cb5d9482ebf7adb19a9fb1de4f206056eb936be31c2c974bcf8",
     "taggers/averaged_perceptron_tagger_eng": "23ec4dc45dceb41b05388544caa693adfcec99aa1f4f123fd056b7c7b93048ec",
 }
+
+
+def check_redist(root):
+    for name, expected in REDIST.items():
+        path = root / name
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or is_reparse_point(info):
+            raise ValueError(f"Invalid Visual C++ library: {name}")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise ValueError(f"Visual C++ SHA-256 mismatch: {name}")
 
 
 def check_data(root):
@@ -58,6 +78,7 @@ def prepare():
     root = Path(sys.executable).parent
     data = root / "nltk_data"
     check_data(data)
+    check_redist(root)
     # Even under -I, CPU torch adds user Python and NVIDIA tools directories to the DLL search path.
     os.environ.update(PYTHONUSERBASE=str(root), NVTOOLSEXT_PATH=str(root))
     sysconfig.get_config_vars()["userbase"] = str(root)  # May already be cached.
