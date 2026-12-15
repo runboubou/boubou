@@ -24,12 +24,115 @@ def _check_warmup(response):
         raise RuntimeError("The Windows model server did not complete warmup")
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate response field")
+    return fields
+
+
+def _check_calls(announced, calls, output):
+    from openai.types.responses import ResponseFunctionToolCall
+
+    # Compare original provider IDs and arguments. Calls may finish in
+    # a different order from their output slots.
+    if not isinstance(output, list):
+        raise ValueError("Invalid response output")
+    final = {i: item for i, item in enumerate(output) if isinstance(item, ResponseFunctionToolCall)}
+    if final != calls:
+        raise ValueError("Unconfirmed function call")
+    for index, start in announced.items():
+        call = calls.get(index)
+        if call is None or start.status not in (None, "in_progress", "completed") or any(
+            getattr(start, key) != getattr(call, key)
+            for key in ("id", "call_id", "name") if key in start.model_fields_set
+        ):
+            raise ValueError("Conflicting function call announcement")
+    item_ids, call_ids = set(), set()
+    for item in output:
+        if not getattr(item, "type", None) or getattr(item, "status", None) not in (None, "completed"):
+            raise ValueError("Invalid completed output")
+        if not isinstance(item, ResponseFunctionToolCall) and isinstance(getattr(item, "id", None), str):
+            item_ids.add(item.id)
+    for item in calls.values():
+        fields = (item.id, item.call_id, item.name, item.arguments)
+        if item.status != "completed" or not all(isinstance(value, str) for value in fields):
+            raise ValueError("Incomplete function item")
+        if not item.id or not item.call_id or item.id in item_ids or item.call_id in call_ids:
+            raise ValueError("Ambiguous function call identity")
+        item_ids.add(item.id)
+        call_ids.add(item.call_id)
+
+
+def _checked_stream(events):
+    from openai.types.responses import (
+        Response, ResponseCompletedEvent, ResponseErrorEvent, ResponseFailedEvent, ResponseFunctionToolCall,
+        ResponseIncompleteEvent, ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent,
+    )
+
+    # 1.1.0 invents a successful end on exhaustion. Only pass it a real
+    # terminal, after the SDK has finished reading the HTTP body.
+    endings = (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent, ResponseErrorEvent)
+    terminal = None
+    response_id = None
+    indices = set()
+    announced = {}
+    calls = {}
+    for event in events:
+        if terminal is not None:
+            raise ValueError("Unexpected event after response end")
+        response = getattr(event, "response", None)
+        if response is not None:
+            if not isinstance(response, Response) or (
+                "object" in response.model_fields_set and response.object != "response"
+            ):
+                raise ValueError("Invalid response object")
+            if "id" in response.model_fields_set and (not isinstance(response.id, str) or not response.id):
+                raise ValueError("Invalid response ID")
+            if response_id is not None and response.id != response_id:
+                raise ValueError("Response ID changed during generation")
+            response_id = response.id
+            if not isinstance(event, endings) and (
+                response.status not in (None, "queued", "in_progress")
+                or response.error is not None or response.incomplete_details is not None
+            ):
+                raise ValueError("Conflicting response progress")
+        if isinstance(event, ResponseOutputItemAddedEvent) and isinstance(event.item, ResponseFunctionToolCall):
+            index = event.output_index
+            if type(index) is not int or index < 0 or index in indices or index in announced:
+                raise ValueError("Ambiguous function call announcement")
+            announced[index] = event.item
+        elif isinstance(event, ResponseOutputItemDoneEvent):
+            index = event.output_index
+            if type(index) is not int or index < 0 or index in indices:
+                raise ValueError("Ambiguous output index")
+            indices.add(index)
+            if isinstance(event.item, ResponseFunctionToolCall):
+                calls[index] = event.item
+        if isinstance(event, endings):
+            terminal = event
+        elif event.type in ("response.canceled", "response.cancelled", "response.error"):
+            raise ValueError("Unsuccessful model response")
+        else:
+            yield event
+    if terminal is None:
+        raise ValueError("Missing response end")
+    if isinstance(terminal, ResponseCompletedEvent):
+        response = terminal.response
+        if (response is None or response.status != "completed" or response.error is not None
+                or response.incomplete_details is not None):
+            raise ValueError("Conflicting completion status")
+        _check_calls(announced, calls, response.output if "output" in response.model_fields_set else [])
+    yield terminal
+
+
 @contextmanager
 def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, speculative_turns=None):
     """Warm up and yield the streaming handler inside launch_llama.launch()."""
     import httpx
     from openai import APIError, OpenAI
-    from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd
+    from openai._streaming import SSEDecoder
+    from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd, ToolCall, Usage
     from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
 
     match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/v1", server.base_url)
@@ -78,10 +181,41 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
             except httpx.RemoteProtocolError:
                 raise httpx.RemoteProtocolError("Invalid Windows model response") from None
 
+    class ModelDecoder(SSEDecoder):
+        def decode(self, line):
+            if self._event is not None and line.partition(":")[0] == "event":
+                raise ValueError("Duplicate stream event name")
+            return super().decode(line)
+
+        def iter_bytes(self, chunks):
+            # OpenAI 2.28.0 stops at [DONE] even if the transfer is cut or
+            # another result follows. Let HTTPX check the rest of the body.
+            done = False
+            for event in super().iter_bytes(chunks):
+                if done:
+                    raise ValueError("Unexpected event after stream end")
+                if event.data == "[DONE]" and not event.event:
+                    done = True
+                    continue
+                # JSON decoding drops duplicate fields and SDK validation can
+                # coerce false, "0" and 0.0 to the same output index.
+                data = json.loads(event.data, object_pairs_hook=_unique_fields)
+                kind = data.get("type") if isinstance(data, dict) else None
+                if not isinstance(kind, str) or not kind or (event.event and event.event != kind):
+                    raise ValueError("Conflicting stream event")
+                if "output_index" in data and type(data["output_index"]) is not int:
+                    raise ValueError("Invalid output index")
+                yield event
+            # A final event without its blank line stays in the SDK decoder.
+            if self._event or self._data:
+                raise ValueError("Unfinished stream event")
+
     hooks = {"request": [prepare], "response": [check_response]}
     with ModelClient(trust_env=False, follow_redirects=False, event_hooks=hooks) as http:
         def client(**kwargs):
-            return OpenAI(**kwargs, http_client=http, max_retries=0, organization="", project="", webhook_secret="")
+            api = OpenAI(**kwargs, http_client=http, max_retries=0, organization="", project="", webhook_secret="")
+            api._make_sse_decoder = ModelDecoder
+            return api
 
         # 1.1.0 constructs its own client in setup and requests six retries in
         # warmup. Bind only these two methods, leaving other handlers untouched.
@@ -90,11 +224,19 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
             warmup = _bind(ResponsesApiModelHandler.warmup, WARMUP_MAX_RETRIES=0)
 
             def _iter_stream_events(self, api_response):
-                # 1.1.0 copies both provider messages and SDK exceptions into
-                # EndOfResponse.error, which can reach the voice client.
+                # Keep the handler's local call IDs, history order and usage.
+                # Only calls and their trailing usage wait for confirmation.
+                pending = []
                 try:
-                    for event in super()._iter_stream_events(api_response):
-                        if isinstance(event, ProviderResponseEnd) and event.status == "failed":
+                    for event in super()._iter_stream_events(_checked_stream(api_response)):
+                        if isinstance(event, (ToolCall, Usage)):
+                            pending.append(event)
+                            continue
+                        if isinstance(event, ProviderResponseEnd):
+                            for item in pending:
+                                if event.status == "completed" or isinstance(item, Usage):
+                                    yield item
+                            # 1.1.0 copies provider errors into the voice response.
                             event.error = None
                         yield event
                 except httpx.RemoteProtocolError:
