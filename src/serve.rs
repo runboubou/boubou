@@ -812,7 +812,7 @@ impl Door {
         stopped: &AtomicBool,
         idle: &mut impl FnMut() -> Result<()>,
     ) -> Result<Option<bool>> {
-        use crossterm::event::{Event, KeyCode, KeyModifiers};
+        use std::os::fd::AsFd;
         let _terminal = match crate::Terminal::enter() {
             Ok(terminal) => terminal,
             Err(error) => {
@@ -820,35 +820,38 @@ impl Door {
                 return Ok(Some(false));
             }
         };
-        // A late key may be in the terminal or already parsed by crossterm.
-        // Drain both before displaying a new question. Always honor Ctrl+C.
+        // Read directly from the terminal. A cursor report can hide a late key
+        // in crossterm's event queue until the next keypress.
+        let mut input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
         let mut shown = false;
         while !stopped.load(Ordering::SeqCst) && self.asks.next() == Some(ask) {
-            match crate::next_event(if shown { WAITING } else { Duration::ZERO })? {
-                Some(Event::Key(key)) => {
-                    if key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
-                    {
-                        stopped.store(true, Ordering::SeqCst);
-                        return Ok(None);
-                    }
-                    if shown {
-                        return Ok(Some(matches!(key.code, KeyCode::Char('y' | 'Y'))));
-                    }
+            if crate::terminal_input(if shown { WAITING } else { Duration::ZERO })? {
+                let mut keys = [0; 1024];
+                let read = input.read(&mut keys)?;
+                ensure!(read != 0, "The terminal closed.");
+                let keys = &keys[..read];
+                if keys.contains(&b'\x03') {
+                    // Ctrl+C takes precedence, even while draining old keys.
+                    stopped.store(true, Ordering::SeqCst);
+                    return Ok(None);
                 }
-                None if !shown => {
-                    let ink = Ink::detect();
-                    let peer = ask.1;
-                    let asks = format!("A device at {peer} asks to use Realtime without the key.");
-                    eprint!(
-                        "{}\r\n     {}Let it in? [y/N]{} ",
-                        ink.event('?', &asks),
-                        ink.bold,
-                        ink.reset
-                    );
-                    shown = true;
+                // Ignore terminal status reports.
+                if shown && !keys.starts_with(b"\x1b[") {
+                    return Ok(Some(matches!(keys[0], b'y' | b'Y')));
                 }
-                _ => idle()?,
+            } else if shown {
+                idle()?;
+            } else {
+                let ink = Ink::detect();
+                let peer = ask.1;
+                let asks = format!("A device at {peer} asks to use Realtime without the key.");
+                eprint!(
+                    "{}\r\n     {}Let it in? [y/N]{} ",
+                    ink.event('?', &asks),
+                    ink.bold,
+                    ink.reset
+                );
+                shown = true;
             }
         }
         Ok(None)
@@ -1943,6 +1946,19 @@ mod tests {
             assert!(Instant::now() < until, "Nobody was asked");
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    fn another_robot(door: &Door) -> Receiver<bool> {
+        let (answer, replies) = mpsc::channel();
+        door.asks.join(
+            Ipv4Addr::new(192, 168, 1, 8).into(),
+            Waiter {
+                until: Instant::now() + Duration::from_secs(5),
+                connected: Box::new(|| true),
+                answer,
+            },
+        );
+        replies
     }
 
     /// Visits without the key while the person answers as `decide` says, when asked.
@@ -3299,16 +3315,7 @@ mod tests {
                 }
             };
             // The request expires even if the person is still answering someone else.
-            let (answer, replies) = mpsc::channel();
-            let other = Ipv4Addr::new(192, 168, 1, 8).into();
-            door.asks.join(
-                other,
-                Waiter {
-                    until: Instant::now() + Duration::from_secs(5),
-                    connected: Box::new(|| true),
-                    answer,
-                },
-            );
+            let replies = another_robot(&door);
             let first = question(&door);
             let started = Instant::now();
             api_refusal(&visit(), 403, "device_denied");
@@ -3443,20 +3450,29 @@ mod tests {
     fn an_admission_prompt_ignores_old_keys_and_ends_on_terminal_close() {
         crate::tests::hang_up_with_input(
             "serve::tests::an_admission_prompt_ignores_old_keys_and_ends_on_terminal_close",
-            "waiting for a fresh key",
-            b"yn",
+            // A terminal cursor report may arrive in the same read as a late key.
+            b"yn\x1b[20;10Ry",
+            &[
+                ("waiting for a fresh key", b"ny"),
+                ("waiting for the next key", b""),
+            ],
             || {
                 let cache = cache();
                 let (door, link) = lan(&cache, offers(model_server()), false);
                 let mut robot = TcpStream::connect(address(&link))?;
                 write!(robot, "GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n")?;
                 let ask = question(&door);
+                let _other = another_robot(&door);
                 let result = door.wait(&AtomicBool::new(false), || {
-                    ensure!(
-                        door.asks.next() == Some(ask),
-                        "An old key answered the question"
-                    );
-                    eprintln!("waiting for a fresh key");
+                    if door.asks.next() == Some(ask) {
+                        eprintln!("waiting for a fresh key");
+                    } else {
+                        ensure!(
+                            door.refused.borrow().contains(&ROBOT) && door.asks.next().is_some(),
+                            "An old key answered the question"
+                        );
+                        eprintln!("waiting for the next key");
+                    }
                     Ok(())
                 });
                 fs::remove_dir_all(cache)?;
