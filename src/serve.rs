@@ -2192,6 +2192,7 @@ mod tests {
             "",
             "Basic unused",
             "Bearer",
+            "bearer unused",
             "Bearer  unused",
             "Bearer Unused",
             "Bearer DUMMY",
@@ -2204,6 +2205,10 @@ mod tests {
             api_refusal(&post(query, ""), 401, "invalid_api_key");
         }
         let key = key(link);
+        for scheme in ["bearer", "BeArEr", "Bearer  "] {
+            let fields = format!("{host}Origin: null\r\nAuthorization: {scheme} {key}\r\n");
+            assert!(read(&fields).starts_with("HTTP/1.1 200 OK"));
+        }
         let url = format!("?key={key}");
         let auth = format!("Authorization: Bearer {key}\r\n");
         for reply in [

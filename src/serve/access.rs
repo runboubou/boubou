@@ -34,7 +34,12 @@ impl Route {
         {
             return Err(Refusal::AmbiguousCredentials);
         }
-        let bearer = authorization.and_then(|v| str::from_utf8(v).ok()?.strip_prefix("Bearer "));
+        let bearer = authorization.and_then(|value| {
+            let (scheme, token) = str::from_utf8(value).ok()?.split_once(' ')?;
+            scheme
+                .eq_ignore_ascii_case("Bearer")
+                .then(|| token.trim_start_matches(' '))
+        });
         if bearer
             .or(query_key.as_deref())
             .is_some_and(|v| same(v, key))
