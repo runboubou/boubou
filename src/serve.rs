@@ -25,7 +25,7 @@ use std::{
     collections::{HashSet, VecDeque},
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
@@ -1201,7 +1201,13 @@ fn answer(
         }
 
         match route.access(parsed.headers, query, peer, local, &desk.key) {
-            Err(reason) => return reason.send(&mut stream, cors, head_only),
+            Err(reason) => {
+                reason.send(&mut stream, cors, head_only)?;
+                if method == "POST" {
+                    let _ = finish_refused_upload(socket);
+                }
+                return Ok(None);
+            }
             Ok(Access::Granted) => {}
             Ok(Access::DeviceApproval) => {
                 // Never ask about a device when this model has no Realtime API.
@@ -1304,6 +1310,21 @@ fn answer(
     let socket =
         WebSocket::from_partially_read(stream, request.split_off(head), Role::Server, Some(config));
     Ok(Some(Guest(socket, seat)))
+}
+
+/// Closing with unread upload bytes can reset the connection and hide the refusal from
+/// the SDK. Send EOF first, then briefly discard in-flight bytes without parsing the body.
+fn finish_refused_upload(mut socket: &TcpStream) -> io::Result<()> {
+    socket.shutdown(Shutdown::Write)?;
+    let until = Instant::now() + Duration::from_millis(100);
+    let mut discard = [0; 16 * 1024];
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        socket.set_read_timeout(Some(left))?;
+        if socket.read(&mut discard)? == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Carries a connection to the model server's API byte for byte, from the request already
@@ -2210,6 +2231,33 @@ mod tests {
         assert!(door.asks.try_recv().is_err());
         server.set_nonblocking(true).unwrap();
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn a_sender_already_uploading_receives_the_complete_authentication_error() {
+        let (door, link) = local();
+        let host = address(&link);
+        let data = "x".repeat(16 * 1024);
+        for (query, status, code) in [
+            ("", 401, "invalid_api_key"),
+            ("?key=wrong", 400, "ambiguous_credentials"),
+        ] {
+            let mut upload = TcpStream::connect(host).unwrap();
+            upload
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request = format!(
+                "POST /v1/audio/transcriptions{query} HTTP/1.1\r\nHost: {host}\r\n\
+                 Origin: null\r\nAuthorization: Bearer wrong\r\nContent-Length: {}\r\n\r\n{data}",
+                data.len()
+            );
+            upload.write_all(request.as_bytes()).unwrap();
+            // Read through EOF so a reset cannot masquerade as a complete HTTP response.
+            let mut reply = String::new();
+            upload.read_to_string(&mut reply).unwrap();
+            api_error(&reply, status, code);
+        }
+        assert!(door.asks.try_recv().is_err());
     }
 
     #[test]

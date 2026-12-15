@@ -9,7 +9,7 @@ The printed API URL already ends in `/v1`. Use the paths below relative to that 
 | GET with a WebSocket upgrade | `/realtime` | Start a conversation |
 
 - **Local native app.** Connect directly to the printed loopback address. Both ends of the connection must be on loopback, with one `Host` naming a loopback IP or `localhost` and the printed port. Omit the key or set the SDK API key to `unused` for `Authorization: Bearer unused`.
-- **Browser or proxy.** Use the real key even on this computer. Any `Origin` (including `null`), `Sec-Fetch-*` or forwarding header requires it. This also applies if your SDK adds those headers.
+- **Browser or proxy.** Use the real key even on this computer. Any `Origin` (including `null`), `Sec-Fetch-*` or forwarding header requires it. This includes SDK calls that use Node 24's built-in `fetch`, which sends `Sec-Fetch-Mode`.
 - **Realtime robot.** A device connecting directly over a private IPv4 LAN can omit the key or send `Authorization: Bearer DUMMY`. Approve its address in the terminal. Approval covers only Realtime. Listing models or voices and sending either audio POST require the real key.
 
 Boubou checks the route and credentials before asking for device approval or reserving the model. When the gateway refuses a request, read `error.code` in the JSON response. A `HEAD` response has no body. Errors from the model server can have a different format.
