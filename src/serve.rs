@@ -38,7 +38,7 @@ use std::{
 use tungstenite::{
     WebSocket,
     handshake::derive_accept_key,
-    http::uri::Authority,
+    http::{HeaderName, uri::Authority},
     protocol::{Role, WebSocketConfig},
 };
 
@@ -932,18 +932,26 @@ impl Route {
         let connection = fields("Connection")
             .flat_map(|value| value.split(|&byte| byte == b','))
             .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
-        if !matches!(self, Self::Realtime) {
-            return !connection
-                && request.headers.iter().all(|h| {
-                    !h.name.eq_ignore_ascii_case("Upgrade")
-                        && !h.name.to_ascii_lowercase().starts_with("sec-websocket-")
-                });
-        }
         let one = |name| {
             let mut fields = fields(name);
             let value = fields.next()?;
             fields.next().is_none().then_some(value)
         };
+        if !matches!(self, Self::Realtime) {
+            // Some native clients offer HTTP/2 on every request. Keep using HTTP/1.1.
+            let http = match fields("Upgrade").next() {
+                None => !connection,
+                Some(_) => {
+                    connection && one("Upgrade").is_some_and(|v| v.eq_ignore_ascii_case(b"h2c"))
+                }
+            };
+            return http
+                && !request
+                    .headers
+                    .iter()
+                    .any(|h| h.name.to_ascii_lowercase().starts_with("sec-websocket-"));
+        }
+        let mut protocols = HashSet::new();
         request.version == Some(1)
             && connection
             && one("Host").is_some_and(|host| {
@@ -958,7 +966,52 @@ impl Route {
             && one("Sec-WebSocket-Key").is_some_and(|key| {
                 key.len() == 24 && STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 16)
             })
+            && fields("Sec-WebSocket-Protocol")
+                .flat_map(|field| field.split(|&b| b == b','))
+                .map(<[u8]>::trim_ascii)
+                .all(|name| token(name) && protocols.insert(name))
+            && fields("Sec-WebSocket-Extensions").all(valid_extensions)
     }
+}
+
+// Field names and WebSocket offers use the same HTTP token grammar.
+fn token(value: &[u8]) -> bool {
+    HeaderName::from_bytes(value).is_ok()
+}
+
+fn valid_extensions(field: &[u8]) -> bool {
+    // RFC 6455 §9.1 requires even a quoted value to be a token after unescaping.
+    // A comma or semicolon can therefore only separate offers or parameters.
+    field.split(|&b| b == b',').all(|offer| {
+        let mut parts = offer.split(|&b| b == b';').map(<[u8]>::trim_ascii);
+        token(parts.next().unwrap())
+            && parts.all(|param| {
+                let Some(eq) = param.iter().position(|&b| b == b'=') else {
+                    return token(param);
+                };
+                if !token(param[..eq].trim_ascii()) {
+                    return false;
+                }
+                match param[eq + 1..].trim_ascii() {
+                    [b'"', quoted @ .., b'"'] => {
+                        let mut bytes = quoted.iter().copied();
+                        let mut value = Vec::new();
+                        while let Some(byte) = bytes.next() {
+                            if byte == b'\\' {
+                                let Some(escaped) = bytes.next() else {
+                                    return false;
+                                };
+                                value.push(escaped);
+                            } else {
+                                value.push(byte);
+                            }
+                        }
+                        token(&value)
+                    }
+                    value => token(value),
+                }
+            })
+    })
 }
 
 /// Permit known SDK headers without reflecting arbitrary names from a preflight.
@@ -1977,6 +2030,19 @@ mod tests {
             ("dGhlIHNhbXBsZSBub25jZQ==", "dGhlIHNhbXBsZSBub25jZQ!?"),
             ("dGhlIHNhbXBsZSBub25jZQ==", "AAAAAAAAAAAAAAAAAAAAAAAA"),
             ("ZQ==", "ZQ==\r\nSec-WebSocket-Key: extra"),
+            (
+                "ZQ==",
+                "ZQ==\r\nSec-WebSocket-Protocol: realtime, two words",
+            ),
+            ("ZQ==", "ZQ==\r\nSec-WebSocket-Protocol: realtime, realtime"),
+            (
+                "ZQ==",
+                "ZQ==\r\nSec-WebSocket-Extensions: permessage-deflate; =",
+            ),
+            (
+                "ZQ==",
+                "ZQ==\r\nSec-WebSocket-Extensions: ext; p=\"two words\"",
+            ),
         ] {
             api_error(
                 &request(link, &upgrade.replace(from, to)),
@@ -1989,6 +2055,20 @@ mod tests {
         api_error(&invalid, 400, "invalid_request");
         let _phone = plain(link, key(link)).unwrap();
         api_error(&request(link, &upgrade), 409, "busy");
+        let offered = format!(
+            "Sec-WebSocket-Protocol: realtime, example\r\n\
+            Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits, ext; p=\"x\"\r\n{UPGRADE}"
+        );
+        api_error(
+            &request(link, &upgrade.replace(UPGRADE, &offered)),
+            409,
+            "busy",
+        );
+        let http2 = format!(
+            "GET /v1/models HTTP/1.1\r\n{auth}Host: localhost\r\n\
+            Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n"
+        );
+        assert!(request(link, &http2).starts_with("HTTP/1.1 200 "));
         api_error(&request(link, &format!("{speech}\r\n")), 409, "busy");
         server.set_nonblocking(true).unwrap();
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
