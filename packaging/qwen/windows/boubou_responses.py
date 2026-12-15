@@ -6,6 +6,20 @@ from contextlib import contextmanager
 from types import FunctionType
 
 
+def _output_limit(turn, options):
+    if options.get("tools") and options.get("tool_choice") != "none":
+        limit = 256
+    elif not turn.wants_audio and turn.response.conversation == "none":
+        limit = 1024
+    else:
+        limit = 128
+
+    requested = getattr(turn.response, "max_output_tokens", None)
+    if requested is None:
+        requested = turn.runtime_config.session.max_output_tokens
+    return min(limit, requested) if type(requested) is int and requested > 0 else limit
+
+
 def _bind(method, **bindings):
     return FunctionType(method.__code__, {**method.__globals__, **bindings}, argdefs=method.__defaults__)
 
@@ -222,6 +236,13 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
         class WindowsResponses(ResponsesApiModelHandler):
             setup = _bind(ResponsesApiModelHandler.setup, OpenAI=client)
             warmup = _bind(ResponsesApiModelHandler.warmup, WARMUP_MAX_RETRIES=0)
+
+            def _generate(self, active_chat, original_chat, turn, optional_kwargs, **kwargs):
+                # 1.1.0 resolves tools and tool_choice here but drops the token
+                # limit. Direct audio input has its own Chat Completions hooks.
+                if "request_fn" not in kwargs:
+                    optional_kwargs["max_output_tokens"] = _output_limit(turn, optional_kwargs)
+                return super()._generate(active_chat, original_chat, turn, optional_kwargs, **kwargs)
 
             def _iter_stream_events(self, api_response):
                 # Keep the handler's local call IDs, history order and usage.

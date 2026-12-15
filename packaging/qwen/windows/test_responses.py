@@ -31,17 +31,21 @@ def terminal(kind="completed", **fields):
 
 CALL = {"type": "function_call", "id": "fc_a", "call_id": "call_a", "status": "completed",
         "name": "lookup", "arguments": '{"label":"blue"}'}
+TOOL = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+ASK = {"conversation": "none", "tools": [], "input": [
+    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Remember this."}]}
+]}
 ITEM = event("response.output_item.done", output_index=0, item=CALL)
 COMPLETE = terminal(output=[CALL])
 DONE = b"data: [DONE]\n\n"
 
 
-def turn(config=None):
+def turn(config=None, **overrides):
     from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
     from speech_to_speech.pipeline.messages import GenerateResponseRequest
 
     return GenerateResponseRequest(runtime_config=config or RuntimeConfig(), response={
-        "instructions": "fixture input", "output_modalities": ["text"],
+        "instructions": "fixture input", "output_modalities": ["text"], **overrides,
     })
 
 
@@ -157,6 +161,44 @@ class ResponsesTest(unittest.TestCase):
             self.assertNotIn(self.server.api_key, repr(body))
             for name in ("OpenAI-Organization", "OpenAI-Project", "X-Extra"):
                 self.assertNotIn(name, headers)
+
+    def test_limits_follow_the_resolved_turn_on_the_wire(self):
+        from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+        from speech_to_speech.pipeline.messages import GenerateResponseRequest
+
+        config = RuntimeConfig(session={"type": "realtime", "instructions": "fixture", "tools": [TOOL]})
+        with self.handler() as model:
+            warmup, = self.http.requests
+            self.assertNotIn("max_output_tokens", warmup[2])
+            self.http.mode = terminal()
+
+            def check(request, limit):
+                self.http.requests.clear()
+                *_, end = model.process(request)
+                self.assertEqual((end.status, end.error), ("completed", None))
+                (_, _, body), = self.http.requests
+                self.assertEqual(body["max_output_tokens"], limit)
+
+            check(GenerateResponseRequest(runtime_config=config), 256)
+            check(turn(), 128)
+            check(turn(tools=[TOOL]), 256)
+            check(turn(config, tools=[]), 128)
+            check(turn(config, tool_choice="none"), 128)
+            check(turn(config, **ASK), 1024)
+            check(turn(config, **ASK, output_modalities=["audio"]), 128)
+            check(turn(config), 256)
+            config.session.tool_choice = "none"
+            check(turn(config), 128)
+            check(turn(config, tool_choice="auto"), 256)
+
+            config.session.max_output_tokens = 32
+            check(GenerateResponseRequest(runtime_config=config), 32)
+            check(turn(config, **ASK), 32)
+            check(turn(config, max_output_tokens=16), 16)
+            check(turn(config, max_output_tokens=64), 64)
+            check(turn(config, max_output_tokens="inf"), 128)
+            check(turn(config, max_output_tokens=4096, **ASK), 1024)
+            check(turn(config), 32)
 
     def test_failed_warmup_closes_client_without_replay(self):
         import openai
