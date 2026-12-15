@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import os
 import stat
 import unittest
 import zipfile
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import build_llama
+import check_llama
 
 
 def pin(data):
@@ -98,21 +100,69 @@ class LlamaTest(unittest.TestCase):
             build_llama.build(self.output)
         self.assertEqual(list(self.root.iterdir()), [])
 
-    def test_missing_damaged_or_extra_files_after_relocation(self):
+    def test_missing_damaged_or_extra_files_stop_before_launch(self):
         self.archives()
         build_llama.build(self.output)
         moved = self.output.rename(self.root / "Moved")
+        self.enterContext(patch("subprocess.run", side_effect=AssertionError))
         for path in list(moved.iterdir()):
             path.unlink()
             with self.subTest(missing=path.name), self.assertRaises(FileNotFoundError):
-                build_llama.verify(moved)
+                check_llama.check(moved)
             path.write_bytes(b"x" * len(path.name))
             with self.subTest(changed=path.name), self.assertRaisesRegex(ValueError, "SHA-256"):
-                build_llama.verify(moved)
+                check_llama.check(moved)
             path.write_bytes(path.name.encode())
         (moved / "ggml-cpu-extra.dll").touch()
         with self.assertRaisesRegex(ValueError, "Unexpected.*ggml-cpu-extra"):
-            build_llama.verify(moved)
+            check_llama.check(moved)
+
+    def test_server_uses_the_moved_directory_and_a_clean_environment(self):
+        self.archives()
+        build_llama.build(self.output)
+        moved = self.output.rename(self.root / "Moved 推理")
+        cpu = moved / "ggml-cpu-x64.dll"
+        version = SimpleNamespace(stderr="version: 0.8.0-dev (build 11960, commit 8642541b2)\n")
+        report = SimpleNamespace(stdout="Available devices:\n  (none)\n", stderr=(
+            "E ggml_cuda_init: failed to initialize CUDA: no driver\n"
+            f"I load_backend: loaded CUDA backend from {moved / 'ggml-cuda.dll'}\n"
+            f"I load_backend: loaded CPU backend from {cpu}\n"
+        ))
+        with (
+            patch.dict(os.environ, SystemRoot="Windows", GGML_BACKEND_PATH="other", LLAMA_ARG_MODEL="external"),
+            patch("subprocess.run", side_effect=[version, report]) as run,
+            patch("check_llama.check_libraries") as libraries,
+            patch("builtins.print"),
+        ):
+            check_llama.check(moved)
+        libraries.assert_called_once_with(moved, cpu)
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0][0], moved / "llama-server.exe")
+            self.assertEqual(call.kwargs["cwd"], moved)
+            self.assertEqual(call.kwargs["env"]["PATH"], "")
+            self.assertNotIn("GGML_BACKEND_PATH", call.kwargs["env"])
+            self.assertNotIn("LLAMA_ARG_MODEL", call.kwargs["env"])
+        for log in (
+            report.stderr.replace("loaded CUDA", "missing CUDA"),
+            report.stderr.replace(str(cpu), str(self.root / cpu.name)),
+            report.stderr.replace("ggml_cuda_init", "unknown"),
+        ):
+            with self.assertRaises(ValueError):
+                check_llama.check_devices(moved, SimpleNamespace(stdout=report.stdout, stderr=log))
+
+    def test_an_external_cuda_library_cannot_hide_a_missing_one(self):
+        cpu = self.output / "ggml-cpu-x64.dll"
+        dlls = {self.output / name for name in build_llama.FILES
+                if name.endswith(".dll") and not name.startswith("ggml-cpu-")} | {cpu}
+        missing = dlls - {self.output / "cudart64_13.dll"}
+        external = self.root / "cudart64_13.dll"
+        for paths in (missing, missing | {external}, dlls | {external}):
+            with (
+                patch("ctypes.WinDLL", create=True),
+                patch("check_llama.loaded_modules", side_effect=[[], paths]),
+                self.assertRaisesRegex(ValueError, "cudart64_13.dll"),
+            ):
+                check_llama.check_libraries(self.output, cpu)
 
     def test_links_and_windows_reparse_points(self):
         self.archives()

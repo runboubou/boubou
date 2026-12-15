@@ -1,0 +1,45 @@
+name: Qwen Windows llama.cpp
+
+on:
+  pull_request:
+    paths:
+      - 'packaging/qwen/windows/*_llama.py'
+      - 'packaging/qwen/windows/boubou_speech.py'
+      - 'packaging/qwen/windows/build_runtime.py'
+      - 'packaging/qwen/windows/check_runtime.py'
+      - 'packaging/qwen/windows/parakeet.py'
+      - 'packaging/qwen/windows/pocket.py'
+      - 'packaging/qwen/windows/vad.py'
+      - '.github/workflows/qwen-windows-llama.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qwen-windows-llama-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  server:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Test server packaging without downloads
+        run: python -I -B -m unittest discover -s packaging/qwen/windows -p 'test_llama.py' -v
+      - name: Stage llama.cpp and the matching CUDA and Visual C++ libraries
+        run: python -B packaging/qwen/windows/build_llama.py "$env:RUNNER_TEMP\llama"
+      - name: Check the relocated server and native backends after a fresh start
+        run: |
+          $server = "$env:RUNNER_TEMP\Moved 推理"
+          Move-Item -LiteralPath "$env:RUNNER_TEMP\llama" -Destination $server
+          foreach ($attempt in 1..2) {
+            python -X utf8 -B packaging/qwen/windows/check_llama.py $server
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
