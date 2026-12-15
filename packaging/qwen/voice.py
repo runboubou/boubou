@@ -688,8 +688,11 @@ def set_reply_language(rule):
     from speech_to_speech.LLM import text_prompt, voice_prompt
 
     def with_language(build):
-        def prompt(*args, language_name=None, **kwargs):
-            text = build(*args, language_name=language_name, **kwargs)
+        def prompt(session_prompt, *, language_name=None, **kwargs):
+            # Both builders strip the session prompt. Insert the app's original
+            # text after formatting, leaving the tools and channel rules alone.
+            template = build("{session_prompt}", language_name=language_name, **kwargs)
+            text = template.replace("{session_prompt}", session_prompt, 1)
             return text if language_name else f"{text.rstrip()}\n- {rule}\n"
         return prompt
 
