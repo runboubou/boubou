@@ -295,6 +295,25 @@ class ResponsesTest(unittest.TestCase):
             duplicate = COMPLETE.replace(b'"output_tokens":', b'"output_tokens": 256, "output_tokens":')
             self.assert_rejected(model, ITEM + duplicate)
 
+    def test_server_cannot_change_the_requested_limit(self):
+        with self.handler() as model:
+            # The eight reported tokens would exhaust the server's lower limit.
+            self.assert_rejected(model, ITEM + terminal(output=[CALL], max_output_tokens=8))
+            # A full event lets the SDK coerce "256" to the requested integer.
+            response = {"id": "a", "object": "response", "model": "qwen", "created_at": 1, "output": [],
+                        "status": "in_progress", "parallel_tool_calls": False, "tools": [], "tool_choice": "auto"}
+            for reported in (8, "256", 256.0):
+                with self.subTest(reported=reported):
+                    created = event("response.created", sequence_number=1,
+                                    response=dict(response, max_output_tokens=reported))
+                    self.assert_rejected(model, created + ITEM + terminal(id="a", output=[CALL]))
+            for limit in (8, 9):
+                self.http.mode = ITEM + terminal(output=[CALL], max_output_tokens=limit)
+                *chunks, usage, end = model.process(turn(tools=[TOOL], max_output_tokens=limit))
+                self.assertEqual((len(chunks), usage.output_tokens), (int(limit > 8), 8))
+                self.assertEqual(end.status, "completed" if limit > 8 else "incomplete")
+                self.assertIsNone(end.error)
+
     def test_completion_must_agree_with_other_output_counts(self):
         def completion(predicted, reasoning):
             usage = dict(USAGE, output_tokens_details={"reasoning_tokens": reasoning})

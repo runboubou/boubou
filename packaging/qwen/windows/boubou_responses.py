@@ -106,7 +106,7 @@ def _check_calls(announced, calls, output):
         call_ids.add(item.call_id)
 
 
-def _checked_stream(events):
+def _checked_stream(events, limit):
     from openai.types.responses import (
         Response, ResponseCompletedEvent, ResponseErrorEvent, ResponseFailedEvent, ResponseFunctionToolCall,
         ResponseIncompleteEvent, ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent,
@@ -134,6 +134,8 @@ def _checked_stream(events):
             if response_id is not None and response.id != response_id:
                 raise ValueError("Response ID changed during generation")
             response_id = response.id
+            if limit is not None and response.max_output_tokens not in (None, limit):
+                raise ValueError("Conflicting output token limit")
             if not isinstance(event, endings) and (
                 response.status not in (None, "queued", "in_progress")
                 or response.error is not None or response.incomplete_details is not None
@@ -247,6 +249,10 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                     raise ValueError("Conflicting stream event")
                 if "output_index" in data and type(data["output_index"]) is not int:
                     raise ValueError("Invalid output index")
+                response = data.get("response")
+                reported = response.get("max_output_tokens") if isinstance(response, dict) else None
+                if reported is not None and type(reported) is not int:
+                    raise ValueError("Invalid output token limit")
                 if kind == "response.completed":
                     _check_usage(data)
                 yield event
@@ -281,7 +287,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 usage = None
                 try:
                     limit = json.loads(api_response.response.request.content).get("max_output_tokens")
-                    for event in super()._iter_stream_events(_checked_stream(api_response)):
+                    for event in super()._iter_stream_events(_checked_stream(api_response, limit)):
                         if isinstance(event, ToolCall):
                             pending.append(event)
                             continue
