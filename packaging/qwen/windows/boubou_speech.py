@@ -24,15 +24,22 @@ def check_data(root):
             info = path.lstat()
             if not stat.S_ISDIR(info.st_mode) or is_reparse_point(info):
                 raise ValueError(f"Invalid NLTK directory: {name}")
+        # Python 3.11's rglob can descend into Windows junctions. Check each directory first.
+        folders, files = [directory], []
+        while folders:
+            for path in folders.pop().iterdir():
+                info = path.lstat()
+                if is_reparse_point(info) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                    raise ValueError(f"Invalid NLTK file: {name}")
+                if stat.S_ISDIR(info.st_mode):
+                    folders.append(path)
+                else:
+                    files.append(path)
         digest = hashlib.sha256()
-        for path in sorted(directory.rglob("*"), key=Path.as_posix):
-            info = path.lstat()
-            if is_reparse_point(info) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
-                raise ValueError(f"Invalid NLTK file: {name}")
-            if stat.S_ISREG(info.st_mode):
-                digest.update(path.relative_to(directory).as_posix().encode())
-                with path.open("rb") as stream:
-                    digest.update(hashlib.file_digest(stream, "sha256").digest())
+        for path in sorted(files, key=Path.as_posix):
+            digest.update(path.relative_to(directory).as_posix().encode())
+            with path.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
         if digest.hexdigest() != expected:
             raise ValueError(f"NLTK SHA-256 mismatch: {name}")
 
@@ -47,8 +54,11 @@ def _missing(name):
 
 
 def prepare():
-    data = Path(sys.executable).parent / "nltk_data"
+    root = Path(sys.executable).parent
+    data = root / "nltk_data"
     check_data(data)
+    # Even under -I, CPU torch adds user Python and NVIDIA tools directories to the DLL search path.
+    os.environ.update(PYTHONUSERBASE=str(root), NVTOOLSEXT_PATH=str(root))
     os.environ.update(NLTK_DATA=str(data), HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
                       TORCHINDUCTOR_CACHE_DIR=_compiler_cache().name)
     import nltk

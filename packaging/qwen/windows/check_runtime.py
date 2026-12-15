@@ -40,6 +40,10 @@ def check_speech(root, work):
 
     data = root / "nltk_data"
     check_broken_install(data, work)
+    other = work / "other"
+    (other / "Library/bin").mkdir(parents=True)
+    (other / "bin/x64").mkdir(parents=True)
+    os.environ.update(PYTHONUSERBASE=str(other), NVTOOLSEXT_PATH=str(other))
     pipeline = boubou_speech.prepare()
     import nano_parakeet
     import nltk
@@ -84,7 +88,9 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         os.environ.update(USERPROFILE=work, HOME=work, HF_HOME=work, HF_HUB_CACHE=work, TORCH_HOME=work,
                           XDG_CACHE_HOME=work, NLTK_DATA=work)
-        check_speech(root, Path(work))
+        with patch.object(os, "add_dll_directory", wraps=os.add_dll_directory) as add_dll:
+            check_speech(root, Path(work))
+        assert add_dll.called and all(Path(call.args[0]).is_relative_to(root) for call in add_dll.call_args_list)
     assert not attempts, attempts
     changed = before.symmetric_difference(root.rglob("*"))
     assert not changed, [path.relative_to(root) for path in changed]

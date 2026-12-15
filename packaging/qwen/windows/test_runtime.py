@@ -2,10 +2,13 @@
 
 import hashlib
 import io
+import os
+import stat
 import tarfile
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import build_runtime
@@ -47,3 +50,23 @@ class RuntimeBuildTest(unittest.TestCase):
         with patch("build_runtime.urlopen", side_effect=AssertionError), self.assertRaises(FileExistsError):
             build_runtime.build(self.output)
         self.assertEqual(python.read_bytes(), b"installed")
+
+    def test_nltk_rejects_a_junction_before_listing_it(self):
+        junction = self.output / "tokenizers/punkt_tab/english"
+        junction.mkdir(parents=True)
+        lstat = Path.lstat
+
+        def metadata(path):
+            if path == junction:
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return lstat(path)
+
+        with (
+            patch.object(Path, "lstat", metadata),
+            patch("os.scandir", wraps=os.scandir) as scan,
+            patch("os.listdir", wraps=os.listdir) as listing,
+            self.assertRaisesRegex(ValueError, "Invalid NLTK"),
+        ):
+            build_runtime.check_data(self.output)
+        for call in scan.call_args_list + listing.call_args_list:
+            self.assertNotEqual(Path(call.args[0]), junction)
