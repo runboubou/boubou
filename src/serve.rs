@@ -1312,14 +1312,14 @@ fn answer(
     Ok(Some(Guest(socket, seat)))
 }
 
-/// Closing with unread upload bytes can reset the connection and hide the refusal from
-/// the SDK. Send EOF first, then briefly discard in-flight bytes without parsing the body.
+/// A client may finish sending before it reads the refusal. Send EOF immediately and
+/// discard in-flight bytes without parsing them. Bound both idle and total drain time.
 fn finish_refused_upload(mut socket: &TcpStream) -> io::Result<()> {
     socket.shutdown(Shutdown::Write)?;
-    let until = Instant::now() + Duration::from_millis(100);
+    let until = Instant::now() + Duration::from_secs(30);
     let mut discard = [0; 16 * 1024];
     while let Some(left) = until.checked_duration_since(Instant::now()) {
-        socket.set_read_timeout(Some(left))?;
+        socket.set_read_timeout(Some(left.min(Duration::from_secs(2))))?;
         if socket.read(&mut discard)? == 0 {
             break;
         }
@@ -2240,9 +2240,13 @@ mod tests {
 
     #[test]
     fn a_sender_already_uploading_receives_the_complete_authentication_error() {
-        let (door, link) = local();
-        let host = address(&link);
-        let data = "x".repeat(16 * 1024);
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        let (door, links) =
+            Door::bind(0, &cache, None, offers(server.local_addr().unwrap()), None).unwrap();
+        fs::remove_dir_all(cache).unwrap();
+        let host = address(&links.here);
+        let data = [b'x'; 16 * 1024];
         for (query, status, code) in [
             ("", 401, "invalid_api_key"),
             ("?key=wrong", 400, "ambiguous_credentials"),
@@ -2253,16 +2257,25 @@ mod tests {
                 .unwrap();
             let request = format!(
                 "POST /v1/audio/transcriptions{query} HTTP/1.1\r\nHost: {host}\r\n\
-                 Origin: null\r\nAuthorization: Bearer wrong\r\nContent-Length: {}\r\n\r\n{data}",
+                 Origin: null\r\nAuthorization: Bearer wrong\r\nContent-Length: {}\r\n\r\n",
                 data.len()
             );
             upload.write_all(request.as_bytes()).unwrap();
+            // Some SDKs finish the whole upload before checking for an early refusal.
+            for chunk in data.chunks(2048) {
+                upload.write_all(chunk).unwrap();
+                if status == 401 {
+                    thread::sleep(Duration::from_millis(40));
+                }
+            }
             // Read through EOF so a reset cannot masquerade as a complete HTTP response.
             let mut reply = String::new();
             upload.read_to_string(&mut reply).unwrap();
             api_error(&reply, status, code);
         }
         assert!(door.asks.try_recv().is_err());
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 
     #[test]
