@@ -249,11 +249,12 @@ impl Options {
 struct Links {
     here: String,
     network: Option<String>,
+    key: String,
+    require_key: bool,
     /// The network address itself, when `network` is a name: for networks whose router does
     /// not let names point at local addresses.
     fallback: Option<String>,
-    /// For robots and programs: encrypted by name, or in the clear by address, since they
-    /// cannot check Boubou's own certificate.
+    /// With a required key, offer only encrypted Realtime links on the LAN.
     realtime: Option<String>,
     /// Where a LAN robot that takes only an address and a port connects, in the clear.
     bare: Option<(Ipv4Addr, u16)>,
@@ -263,11 +264,10 @@ struct Links {
 
 /// What an app with an OpenAI-compatible voice setting types.
 struct App {
-    /// The API's address for a program on this computer, which needs no key.
+    /// The API's address for a program on this computer.
     here: String,
     /// Its address for a web app or another device, by name where there is one, with the key.
     elsewhere: String,
-    key: String,
     /// The voice a text reads in when it names none.
     voice: String,
 }
@@ -344,7 +344,29 @@ impl Links {
             ]);
             section("Realtime", body);
         }
-        if let Some(app) = &self.app {
+        if self.require_key {
+            let mut body = vec![
+                "Use this key in every API client, even on this computer.".into(),
+                String::new(),
+                format!("   API key   {bold}{accent}{}", self.key),
+            ];
+            if let Some(app) = &self.app {
+                body.push(format!("   API URL   {bold}{accent}{}", app.here));
+                if self.network.is_some() {
+                    body.push(format!("   LAN URL   {bold}{accent}{}", app.elsewhere));
+                }
+                body.extend([
+                    format!("   Model     {bold}{accent}{MODEL}"),
+                    format!("   Voice     {bold}{accent}{}", app.voice),
+                ]);
+            } else {
+                body.push("This model supports only GET /v1/models.".into());
+            }
+            body.push(format!(
+                "{dim}For HTTP requests, send Authorization: Bearer <key>."
+            ));
+            section("API", body);
+        } else if let Some(app) = &self.app {
             section(
                 APP_HERE,
                 vec![
@@ -365,7 +387,7 @@ impl Links {
                     "Type the same, with this address and the key:".into(),
                     String::new(),
                     format!("   API URL   {bold}{accent}{}", app.elsewhere),
-                    format!("   API key   {bold}{accent}{}", app.key),
+                    format!("   API key   {bold}{accent}{}", self.key),
                 ],
             );
         }
@@ -524,6 +546,8 @@ impl Door {
         let by_address = network.map(|address| format!("https://{address}:{port}/#{key}"));
         let links = Links {
             here: format!("http://127.0.0.1:{port}/#{key}"),
+            key: key.clone(),
+            require_key,
             network: match &named {
                 Some(name) => Some(format!("https://{name}:{port}/#{key}")),
                 None => by_address.clone(),
@@ -531,9 +555,16 @@ impl Door {
             fallback: named.as_ref().and(by_address),
             realtime: api.as_ref().map(|_| match &named {
                 Some(name) => format!("wss://{name}:{port}/v1/realtime?key={key}"),
+                None if require_key && network.is_some() => {
+                    format!("wss://{reachable}:{port}/v1/realtime?key={key}")
+                }
                 None => format!("ws://{reachable}:{port}/v1/realtime?key={key}"),
             }),
-            bare: api.as_ref().and(network).map(|address| (address, port)),
+            bare: api
+                .as_ref()
+                .and(network)
+                .filter(|_| !require_key)
+                .map(|address| (address, port)),
             app: api.as_ref().map(|api| {
                 // The list offers the voice that reads when a text names none first.
                 let voices = serde_json::from_str::<serde_json::Value>(&api.voices);
@@ -550,7 +581,6 @@ impl Door {
                 App {
                     here,
                     elsewhere,
-                    key: key.clone(),
                     voice: voice.unwrap_or("default".into()),
                 }
             }),
@@ -2488,7 +2518,7 @@ mod tests {
         let app = links.app.unwrap();
         assert_eq!(app.here, here);
         assert_eq!(app.elsewhere, here);
-        assert!(app.key == key);
+        assert!(links.key == key);
         assert_eq!(app.voice, "default");
         for credential in [None, Some("wrong"), Some("unused"), Some("DUMMY")] {
             assert_eq!(status(realtime(&link, "", credential, SITE)), 401);
@@ -2543,6 +2573,8 @@ mod tests {
     fn the_guide_sets_the_phone_apart_from_what_a_robot_types() {
         let links = Links {
             here: "http://127.0.0.1:2682/#key".into(),
+            key: "key".into(),
+            require_key: false,
             network: Some("https://name:2682/#key".into()),
             fallback: Some("https://192.168.1.20:2682/#key".into()),
             realtime: Some("wss://name:2682/v1/realtime?key=key".into()),
@@ -2550,7 +2582,6 @@ mod tests {
             app: Some(App {
                 here: "http://127.0.0.1:2682/v1".into(),
                 elsewhere: "https://name:2682/v1".into(),
-                key: "key".into(),
                 voice: "serena".into(),
             }),
         };
@@ -2591,6 +2622,45 @@ mod tests {
         let offered = page.guide(&ink, 80, &[]).concat();
         assert!(!offered.contains("Realtime") && !offered.contains(APP_HERE));
         assert!(!offered.contains(APP_ELSEWHERE));
+    }
+
+    #[test]
+    fn require_key_guide_shows_the_key_without_offering_exceptions() {
+        let cache = cache();
+        let api = model_server();
+        for (network, api) in [
+            (None, None),
+            (None, offers(api)),
+            (Some(Ipv4Addr::LOCALHOST), offers(api)),
+        ] {
+            let modular = api.is_some();
+            let (_, links) = Door::bind(0, &cache, network, api, None, true).unwrap();
+            let guide = links.guide(&Ink::default(), 80, &[]).join("\n");
+            let key = key(&links.here);
+            assert!(guide.contains(&format!("API key   {key}")));
+            assert!(guide.contains("Bearer"));
+            for hint in ["leave blank", "unused", "DUMMY", "press y", GUIDE, APPS] {
+                assert!(!guide.contains(hint), "{hint}");
+            }
+            if modular {
+                let host = address(&links.here);
+                assert!(guide.contains(&format!("API URL   http://{host}/v1")));
+                let scheme = if network.is_some() { "wss" } else { "ws" };
+                assert!(guide.contains(&format!("{scheme}://{host}/v1/realtime?key={key}")));
+                assert_eq!(guide.contains("ws://"), network.is_none());
+                if let Some(address) = network {
+                    let cert = fs::read(cache.join("serve/127.0.0.1/certificate.der")).unwrap();
+                    let port = host.parse::<SocketAddr>().unwrap().port();
+                    let tls = client(&cert, IpAddr::from(address).into(), port);
+                    let mut socket = handshake(links.realtime.unwrap(), tls).unwrap();
+                    assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
+                }
+            } else {
+                assert!(guide.contains("GET /v1/models"));
+                assert!(!guide.contains("Realtime"));
+            }
+        }
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]
