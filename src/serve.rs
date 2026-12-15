@@ -1466,17 +1466,25 @@ fn answer(
     if path == "/v1" || path.starts_with("/v1/") {
         let cors = if page { API_CORS } else { "" };
         let head_only = method == "HEAD";
+        let is_post = method == "POST";
+        let refuse = |reason: Refusal, stream| {
+            let reply = reason.send(stream, cors, head_only)?;
+            if is_post {
+                let _ = finish_refused_upload(socket);
+            }
+            Ok(reply)
+        };
         let Some((expected, route)) = Route::at(path) else {
-            return Refusal::NotFound.send(&mut stream, cors, head_only);
+            return refuse(Refusal::NotFound, &mut stream);
         };
         if method == "OPTIONS" {
             return preflight(&mut stream, expected);
         }
         if method != expected {
-            return Refusal::Method(expected).send(&mut stream, cors, head_only);
+            return refuse(Refusal::Method(expected), &mut stream);
         }
         if !route.accepts_upgrade(&parsed) {
-            return Refusal::Upgrade.send(&mut stream, cors, head_only);
+            return refuse(Refusal::Upgrade, &mut stream);
         }
 
         let mut early = Vec::new();
@@ -1487,23 +1495,17 @@ fn answer(
             &desk.key,
             desk.require_key,
         ) {
-            Err(reason) => {
-                reason.send(&mut stream, cors, head_only)?;
-                if method == "POST" {
-                    let _ = finish_refused_upload(socket);
-                }
-                return Ok(None);
-            }
+            Err(reason) => return refuse(reason, &mut stream),
             Ok(Access::Granted) => None,
             Ok(Access::DeviceApproval(robot)) => {
                 // Never ask about a device when this model has no Realtime API.
                 if desk.api.is_none() {
-                    return Refusal::NotFound.send(&mut stream, cors, head_only);
+                    return refuse(Refusal::NotFound, &mut stream);
                 }
                 let allowed;
                 (stream, allowed) = desk.lets_in(robot, stream, socket, &mut early)?;
                 if allowed.is_none() {
-                    return Refusal::DeviceDenied.send(&mut stream, cors, head_only);
+                    return refuse(Refusal::DeviceDenied, &mut stream);
                 }
                 allowed
             }
@@ -1524,10 +1526,10 @@ fn answer(
                 );
             }
             (_, None) => {
-                return Refusal::UnsupportedProfile {
+                let reason = Refusal::UnsupportedProfile {
                     require_key: desk.require_key,
-                }
-                .send(&mut stream, cors, head_only);
+                };
+                return refuse(reason, &mut stream);
             }
             (Route::Voices, Some(api)) => {
                 return respond(
@@ -1541,24 +1543,24 @@ fn answer(
             (Route::Speech | Route::Transcriptions, Some(api)) => {
                 let end = if let Some(post) = upload::Post::new(api, path, &parsed) {
                     socket.set_read_timeout(Some(WAITING))?;
-                    let _turn = desk.turn(&mut stream, &mut request)?;
+                    let turn = desk.turn(&mut stream, &mut request)?;
                     let Some(_seat) = desk.seat() else {
-                        return Refusal::Busy.send(&mut stream, cors, head_only);
+                        drop(turn);
+                        return refuse(Refusal::Busy, &mut stream);
                     };
                     post.relay(&mut stream, socket, &request[head..], cors)?
                 } else {
                     upload::End::BadFraming
                 };
-                match end {
-                    upload::End::Done => return Ok(None),
-                    upload::End::EarlyReply => {}
-                    upload::End::BadFraming => {
-                        Refusal::Framing.send(&mut stream, cors, head_only)?;
+                // The turn and seat are free even if the client is still writing.
+                return match end {
+                    upload::End::Done => Ok(None),
+                    upload::End::BadFraming => refuse(Refusal::Framing, &mut stream),
+                    upload::End::EarlyReply => {
+                        let _ = finish_refused_upload(socket);
+                        Ok(None)
                     }
-                }
-                // Release the runner and seat before draining a client that is still writing.
-                let _ = finish_refused_upload(socket);
-                return Ok(None);
+                };
             }
             (Route::Realtime, Some(api)) => api,
         };
@@ -1566,10 +1568,10 @@ fn answer(
         request = realtime_request(api, query, parsed.headers, &request[head..]);
         request.extend(early);
         if approval.as_ref().is_some_and(|a| !a.allows()) {
-            return Refusal::DeviceDenied.send(&mut stream, cors, head_only);
+            return refuse(Refusal::DeviceDenied, &mut stream);
         }
         let Some(_seat) = desk.seat() else {
-            return Refusal::Busy.send(&mut stream, cors, head_only);
+            return refuse(Refusal::Busy, &mut stream);
         };
         let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), Some(realtime));
         let robot = approval.as_deref().map(|a| (a, desk.approvals.as_ref()));

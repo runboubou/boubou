@@ -72,7 +72,9 @@ Use the cache selected by `--cache-dir` or `BOUBOU_HOME`. The usual location is 
 
 ## Audio POSTs
 
-Send JSON to `/audio/speech` and `multipart/form-data` with a `file` part to `/audio/transcriptions`. Let your HTTP client set a single `Content-Length` or use HTTP/1.1 chunked transfer. Boubou handles `Expect: 100-continue` when the request gets its turn.
+Send JSON to `/audio/speech` and `multipart/form-data` with a `file` part to `/audio/transcriptions`. Let your HTTP client set a single `Content-Length` or use HTTP/1.1 chunked transfer.
+
+With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets its turn. If you receive a [final error](#request-errors) first, skip the body. If the upload has started, stop sending when you receive the error.
 
 Boubou forwards one operation, its content type and the framed body to the local voice runner. The URL query and client credentials stay at the gateway. Keep secrets out of the body, which passes through unchanged.
 
