@@ -257,11 +257,29 @@ impl Message {
         let (Some(v @ 1..), Some(s @ 1..), Some(Value::String(e))) = (v, s, e) else {
             return Err("the envelope needs v, e and s, with v and s from 1".into());
         };
-        // Serde otherwise reads null as an absent optional field, such as an event's call.
-        if object.get("t").and_then(Value::as_str) != Some("hello")
-            && object.values().any(Value::is_null)
-        {
+        // Serde also accepts positional arrays for structs, objects for unit variants
+        // and null for absent fields. The wire format has just one spelling of each.
+        if object.get("t").and_then(Value::as_str) == Some("hello") {
+            if !object.get("fallback").is_some_and(Value::is_object)
+                || !object
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| tools.iter().all(Value::is_object))
+            {
+                return Err("fallback and each tool must be objects".into());
+            }
+        } else if object.values().any(Value::is_null) {
             return Err("omit optional fields instead of sending null".into());
+        } else if ["t", "tier", "mode", "status", "reason"]
+            .iter()
+            .any(|key| object.get(*key).is_some_and(|value| !value.is_string()))
+            || object
+                .get("error")
+                .is_some_and(|error| !error["code"].is_string())
+        {
+            return Err(
+                "message types, tiers, modes, statuses, reasons and codes are strings".into(),
+            );
         }
         let body: Body =
             serde_json::from_value(Value::Object(object)).map_err(|error| error.to_string())?;
@@ -339,10 +357,7 @@ impl Message {
                     welcome.voice.is_some(),
                     welcome.text.is_some(),
                     welcome.tier.is_some(),
-                    welcome
-                        .model
-                        .as_ref()
-                        .is_some_and(|model| !model.is_empty()),
+                    welcome.model.is_some(),
                 ];
                 match &welcome.error {
                     Some(error) => rule(
@@ -351,7 +366,10 @@ impl Message {
                             && !ready.iter().any(|&field| field),
                         "a welcome carries capabilities or an error, not both",
                     ),
-                    None => rule(ready.iter().all(|&field| field), "a welcome is complete"),
+                    None => rule(
+                        ready.iter().all(|&field| field) && welcome.model.as_deref() != Some(""),
+                        "a welcome is complete",
+                    ),
                 }
             }
             Body::Turn(turn) => {

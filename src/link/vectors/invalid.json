@@ -92,12 +92,32 @@
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}}
   },
   {
+    "why": "welcome error is an object",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": ["too_long", "Shorten instructions."]}
+  },
+  {
+    "why": "even an empty model field cannot accompany a welcome error",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "model": "", "error": {"code": "too_long", "fix": "Shorten instructions."}}
+  },
+  {
+    "why": "welcome error code is a string",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": {"too_long": null}, "fix": "Shorten instructions."}}
+  },
+  {
     "why": "unknown welcome error code",
     "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "oops", "fix": "?"}}
   },
   {
     "why": "a welcome carries capabilities or an error, not both",
     "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "error": {"code": "not_ready", "fix": "Wait."}}
+  },
+  {
+    "why": "fallback is an object",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "world", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": [["Again?"], ["I can't."]]}
+  },
+  {
+    "why": "each tool is an object",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "world", "name": "Mara", "instructions": "Speak briefly.", "tools": [["wait", "Wait.", {"type": "object"}]], "voices": {}, "fallback": {"no_answer": ["Again?"], "refused": ["I can't."]}}
   },
   {
     "why": "a fallback list cannot be empty",
@@ -246,6 +266,10 @@
   {
     "why": "a failed answer contains no text",
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "answer", "id": "a2", "status": "failed", "reason": "busy", "text": "41"}
+  },
+  {
+    "why": "a failure reason is a string",
+    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "answer", "id": "a1", "status": "failed", "reason": {"busy": null}}
   },
   {
     "why": "unknown failure reason",
