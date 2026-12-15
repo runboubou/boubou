@@ -1,8 +1,11 @@
 """Use the private Windows T1 server for one speech handler's lifetime."""
 
 import json
+import math
 import re
 from contextlib import contextmanager
+from decimal import Decimal
+from fractions import Fraction
 from types import FunctionType
 
 
@@ -106,6 +109,49 @@ def _check_calls(announced, calls, output):
         call_ids.add(item.call_id)
 
 
+def _decimal(text):
+    # Keep bounds and multipleOf exact. Bound the power of ten before
+    # constructing a denominator, even for tiny values like 1e-999999999.
+    value = Decimal(text)
+    if not math.isfinite(value) or abs(value.as_tuple().exponent) > 1024:
+        raise ValueError("Unsupported function number")
+    number = Fraction(value)
+    return number.numerator if number.denominator == 1 else number
+
+
+def _validate_parameters(schema, arguments):
+    from jsonschema import Draft202012Validator as Validator
+    from referencing import Registry
+    from referencing.jsonschema import DRAFT202012
+
+    # Use the same offline registry for the bundled meta-schema and the tool.
+    registry = Registry()
+    Validator(Validator.META_SCHEMA, registry=registry, format_checker=Validator.FORMAT_CHECKER).validate(schema)
+
+    # Follow schema locations only. A pointer into literal data such as
+    # const or examples could otherwise switch drafts during validation.
+    root = DRAFT202012.create_resource(schema)
+    pending = [(root, registry.resolver_with_root(root))]
+    checked, targets = set(), set()
+    while pending:
+        resource, resolver = pending.pop()
+        current = resource.contents
+        checked.add(id(current))
+        if isinstance(current, bool):
+            continue
+        if "$schema" in current and current["$schema"].removesuffix("#") != Validator.META_SCHEMA["$id"]:
+            raise ValueError("Unsupported schema draft")
+        for key in ("$ref", "$dynamicRef"):
+            if key in current:
+                if not current[key].startswith("#"):
+                    raise ValueError("External schema reference")
+                targets.add(id(resolver.lookup(current[key]).contents))
+        pending.extend((child, resolver.in_subresource(child)) for child in resource.subresources())
+    if not targets <= checked:
+        raise ValueError("Reference outside parameter schemas")
+    Validator(schema, registry=registry).validate(arguments)
+
+
 def _check_tool(request, item):
     choice = request.get("tool_choice", "auto")
     if not item.name.strip() or choice not in ("auto", "required", {"type": "function", "name": item.name}):
@@ -116,6 +162,18 @@ def _check_tool(request, item):
     ]
     if len(offered) != 1:
         raise ValueError("Unknown or ambiguous function")
+    schema = offered[0].get("parameters")
+    try:
+        arguments = json.loads(item.arguments, object_pairs_hook=_unique_fields,
+                               parse_int=_decimal, parse_float=_decimal, parse_constant=_decimal)
+        if not isinstance(arguments, dict) or not isinstance(schema, dict):
+            raise ValueError("Expected object arguments and a parameter schema")
+        # Reject lone surrogates after decoding, without rewriting the call.
+        json.dumps(arguments, ensure_ascii=False, default=str).encode("utf-8")
+        _validate_parameters(schema, arguments)
+    except Exception:
+        # Schema, reference and validation errors can include the input.
+        raise ValueError("Invalid function arguments") from None
 
 
 def _checked_stream(events, limit):
@@ -298,7 +356,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 pending = []
                 usage = None
                 try:
-                    request = json.loads(api_response.response.request.content)
+                    request = json.loads(api_response.response.request.content, parse_float=_decimal)
                     limit = request.get("max_output_tokens")
                     for event in super()._iter_stream_events(_checked_stream(api_response, limit)):
                         if isinstance(event, ToolCall):
