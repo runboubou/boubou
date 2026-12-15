@@ -7,11 +7,12 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
-from boubou_speech import check_data
+from boubou_speech import REDIST, check_data, check_redist
 
 HERE = Path(__file__).resolve().parent
 PYTHON = (
@@ -19,6 +20,13 @@ PYTHON = (
     "cpython-3.11.18%2B20261026-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 )
 PYTHON_SHA256 = "67215a7bf1643e33d01b17ee3f1e91a8b0b39163746855ee02594bf0608f68b4"
+# Visual Studio 18.13.1 catalog, Microsoft.VC.14.52.CRT.Redist.X64.base 14.52.37029.
+REDIST_SHA256 = "40d09d7e3ee369b84c7fb47cb76e773c54f2614e24d72fbcbf38a3821f67f86b"
+REDIST_URL = (
+    "https://download.visualstudio.microsoft.com/download/pr/aad09a18-fd5d-45d3-91e5-9fc87e932d9f/"
+    f"{REDIST_SHA256}/Microsoft.VC.14.52.CRT.Redist.X64.base.vsix"
+)
+REDIST_DIR = "Contents/VC/Redist/MSVC/14.52.37025/x64/Microsoft.VC145"
 NLTK = "https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/"
 ARCHIVES = {
     "tokenizers/punkt_tab": "e57f64187974277726a3417ca6f181ec5403676c717672eef6a748a7b20e0106",
@@ -32,6 +40,16 @@ def download(url, expected, path):
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
             raise ValueError(f"SHA-256 mismatch: {url}")
+
+
+def stage_crt(root):
+    package = root.parent / "redist.vsix"
+    download(REDIST_URL, REDIST_SHA256, package)
+    with zipfile.ZipFile(package) as archive:
+        # Replace Python's older vcruntime pair. Only read the five release DLLs.
+        for name in REDIST:
+            folder = "OpenMP" if name == "vcomp140.dll" else "CRT"
+            (root / name).write_bytes(archive.read(f"{REDIST_DIR}.{folder}/{name}"))
 
 
 def unpack_wheels(wheels, site):
@@ -50,12 +68,30 @@ def unpack_wheels(wheels, site):
             archive.extractall(site, (name for name in archive.namelist()
                                       if ".data/" not in name and not name.endswith((".pyc", ".onnx"))))
 
+    # scikit-learn preloads its own older DLLs by absolute path, even with an app-local CRT.
+    init = site / "sklearn/_distributor_init.py"
+    source = init.read_bytes()
+    old = b'    libs_path = op.join(op.dirname(__file__), ".libs")'
+    if source.count(old) != 1:
+        raise ValueError("Unexpected scikit-learn DLL loader")
+    init.write_bytes(source.replace(old, b"    import sys\r\n    libs_path = op.dirname(sys.executable)"))
+    for name in ("msvcp140.dll", "vcomp140.dll"):
+        (init.parent / ".libs" / name).unlink()
 
-def build(output):
+
+def build(output, test_model=None):
     if output.exists():
         raise FileExistsError(f"Runtime output already exists: {output}")
+    if test_model is not None:
+        # mkdir can create a parent that resolve() drops at a later "..".
+        for path, other in ((output, test_model), (test_model, output)):
+            target = other.resolve()
+            if any(part.resolve().is_relative_to(target) for part in (path, *path.parents)):
+                raise ValueError("The test model and runtime paths must not overlap")
+        if test_model.exists():
+            raise FileExistsError(f"Test model already exists: {test_model}")
     output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=output.parent, prefix=".runtime-") as work:
+    with TemporaryDirectory(dir=output.parent, prefix=".runtime-") as work, ExitStack() as cleanup:
         stage = Path(work)
         python = stage / "python.tar.gz"
         download(PYTHON, PYTHON_SHA256, python)
@@ -66,6 +102,7 @@ def build(output):
         root = stage / "python"
         site = root / "Lib/site-packages"
         unpack_wheels(stage / "wheels", site)
+        stage_crt(root)
         # Ignore PYTHONPATH, the registry, user packages and executable .pth files.
         (root / "python311._pth").write_bytes(b"Lib\nDLLs\nLib\\site-packages\n")
         for script in ("boubou_speech.py", "parakeet.py"):
@@ -77,10 +114,21 @@ def build(output):
             with zipfile.ZipFile(package) as archive:
                 archive.extractall(data / Path(name).parent)
         check_data(data)
+        check_redist(root)
+        if test_model is not None:
+            wheel, = (stage / "wheels").glob("onnxruntime-*.whl")
+            with zipfile.ZipFile(wheel) as archive:
+                model = archive.read("onnxruntime/datasets/mul_1.onnx")
+            with test_model.open("xb") as stream:
+                cleanup.callback(test_model.unlink, missing_ok=True)
+                stream.write(model)
         root.rename(output)
+        cleanup.pop_all()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="New directory for the private Python")
-    build(parser.parse_args().output)
+    parser.add_argument("--test-model", type=Path, help="Save the ONNX wheel's test graph to a new file outside Python")
+    args = parser.parse_args()
+    build(args.output, args.test_model)

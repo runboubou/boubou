@@ -26,14 +26,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      - name: Stage the private Python
-        run: python -B packaging/qwen/windows/build_runtime.py "$env:RUNNER_TEMP\stage"
-      - name: Move the runtime and check offline imports
+      - name: Stage the private Python and Visual C++ libraries
+        run: python -B packaging/qwen/windows/build_runtime.py "$env:RUNNER_TEMP\stage" --test-model "$env:RUNNER_TEMP\mul_1.onnx"
+      - name: Check relocated DLLs, offline imports and ONNX CPU inference
         run: |
           $runtime = "$env:RUNNER_TEMP\Moved 语音"
           Move-Item -LiteralPath "$env:RUNNER_TEMP\stage" -Destination $runtime
           $env:PYTHONPATH = "$env:GITHUB_WORKSPACE\packaging\qwen\windows"
-          & "$runtime\python.exe" -I -B packaging/qwen/windows/check_runtime.py
+          & "$runtime\python.exe" -I -B packaging/qwen/windows/check_runtime.py "$env:RUNNER_TEMP\mul_1.onnx"
       - name: Test staging and recognition without model weights
         run: |
           & "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B -m unittest discover -s packaging/qwen/windows -v

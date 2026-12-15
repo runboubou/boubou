@@ -2,27 +2,48 @@
 
 ## Stage and check the private Python
 
-Run the builder with Python 3.11 and pip on Windows or Linux. Use a new
-output directory. The builder verifies the interpreter, the [Windows
-wheels](requirements.lock) and both NLTK archives before unpacking them.
-It publishes the directory in one rename. No model weights are required.
+Run the [builder](build_runtime.py) with Python 3.11, pip and network
+access on Windows or Linux. Use new output paths. It verifies the
+interpreter, [Windows wheels](requirements.lock), Microsoft redistributable
+and both NLTK archives before unpacking them. It publishes the runtime
+in one rename. Neither the build nor these checks need speech model weights.
 
 On Windows, run these checks in PowerShell from the repository root.
 
 ```powershell
 $win = "packaging/qwen/windows"
 $runtime = "$env:TEMP\Moved speech"
-python -B "$win/build_runtime.py" "$env:TEMP\stage"
+$graph = "$env:TEMP\mul_1.onnx"
+python -B "$win/build_runtime.py" "$env:TEMP\stage" --test-model $graph
 Move-Item "$env:TEMP\stage" $runtime
-& "$runtime\python.exe" -I -B "$win/check_runtime.py"
+& "$runtime\python.exe" -I -B "$win/check_runtime.py" $graph
 & "$runtime\python.exe" -I -B -m unittest discover -s $win
 ```
 
+The check verifies loaded DLL paths and runs two offline CPU calculations
+with a 130-byte example from the locked ONNX Runtime wheel. Omit
+`--test-model` when building for distribution. The graph stays outside the runtime.
+
 In the private interpreter, call `boubou_speech.prepare()` before importing
-Pocket or the speech handlers. It verifies the installed NLTK data, limits
+Pocket or the speech handlers. It verifies the DLLs and NLTK data, limits
 NLTK to that directory, imports and returns the pipeline, and keeps the
 compiler cache outside the installation. Missing or damaged data stops
 startup even when the user has another copy.
+
+## Visual C++ deployment
+
+The builder pins Microsoft's Visual Studio 2026 x64 REDIST VSIX and
+verifies [five DLLs by SHA-256](boubou_speech.py) from release 14.52.37029.
+It replaces Python's older pair beside `python.exe` and redirects
+scikit-learn's CRT and OpenMP preloads there. Players need no installer,
+administrator rights, developer tools or PATH changes for these DLLs.
+
+Before release, verify the publisher's [license and REDIST rights](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution#visual-c-runtime-files),
+notices and signatures for every shipped file, including the wheels' private
+`msvcp140-*.dll` dependencies. Test offline on a clean Windows 11 standard
+account. [Local deployment](https://learn.microsoft.com/en-us/cpp/windows/choosing-a-deployment-method)
+leaves servicing to BouBou. Track Microsoft fixes, update the VSIX and DLL
+hashes together, rebuild and repeat the relocated checks.
 
 ## Convert Parakeet
 
