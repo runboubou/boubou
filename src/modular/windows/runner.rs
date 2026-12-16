@@ -1,23 +1,25 @@
-//! Own one verified T1 process tree below the Realtime session.
+//! Own one verified T1 process tree and its private Realtime session.
 //! Neither a successful handoff nor a live process means the service is ready.
 
 mod process;
 mod socket;
 
-use super::verify;
+use super::{connection::Connection, verify};
 use anyhow::{Context, Result, bail, ensure};
 use process::{Job, Process, random_hex};
+use serde_json::Value;
 use socket::Reservation;
 use std::{
     fs::File,
-    io::Write,
-    net::SocketAddr,
+    io::{ErrorKind, Write},
+    net::{SocketAddr, TcpStream},
     path::{Path, absolute},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 pub(crate) struct Adapter {
@@ -114,23 +116,70 @@ impl Owner {
         self.check().map(|_| ())
     }
 
-    /// Check liveness before using the endpoint. Only the session reads the socket.
+    /// Configure one session on the existing launch. Allow up to five minutes
+    /// for local model loading in the caller's startup budget.
+    pub(crate) fn connect(&mut self, patience: Duration) -> Result<()> {
+        self.check()?;
+        let run = self.running.as_mut().unwrap();
+        ensure!(
+            run.connection.is_none(),
+            "The T1 session is already connected."
+        );
+        match run.connect(patience) {
+            Ok(connection) => {
+                run.connection = Some(connection);
+                Ok(())
+            }
+            Err(error) => {
+                self.stop()?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Check liveness before using the endpoint. Only the owner reads the socket.
     pub(crate) fn check(&mut self) -> Result<&Endpoint> {
         let run = self.running.as_ref().context("No T1 runner.")?;
-        if run.child.stopping()
-            || run.watcher.is_finished()
-            || !matches!(run.child.process.wait(0), Ok(None))
-        {
+        if let Err(error) = run.check() {
             self.stop()?;
-            bail!("The T1 runner stopped.");
+            return Err(error);
         }
         Ok(&self.running.as_ref().unwrap().endpoint)
     }
 
+    pub(crate) fn read(&mut self) -> Result<Option<Value>> {
+        self.exchange(Connection::read)
+    }
+
+    pub(crate) fn send_event(&mut self, event: Value) -> Result<()> {
+        self.exchange(|connection| connection.send_event(event))
+    }
+
+    fn exchange<T>(&mut self, exchange: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        self.check()?;
+        let connection = self
+            .running
+            .as_mut()
+            .unwrap()
+            .connection
+            .as_mut()
+            .context("No configured T1 session.")?;
+        let result = exchange(connection);
+        if result.is_err() {
+            self.stop()?;
+        } else {
+            self.check()?;
+        }
+        result
+    }
+
     pub(crate) fn stop(&mut self) -> Result<()> {
-        let Some(run) = self.running.take() else {
+        let Some(mut run) = self.running.take() else {
             return Ok(());
         };
+        if let Some(connection) = run.connection.take() {
+            connection.shutdown();
+        }
         run.child.stop.store(true, Ordering::Release);
         run.watcher
             .join()
@@ -148,6 +197,7 @@ struct Running {
     child: Arc<Child>,
     watcher: JoinHandle<Result<()>>,
     endpoint: Endpoint,
+    connection: Option<Connection>,
 }
 
 impl Running {
@@ -185,7 +235,59 @@ impl Running {
             child,
             watcher,
             endpoint,
+            connection: None,
         })
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(
+            !self.child.cancelled.load(Ordering::Acquire),
+            "T1 session cancelled."
+        );
+        ensure!(
+            !self.child.stopping()
+                && !self.watcher.is_finished()
+                && matches!(self.child.process.wait(0), Ok(None)),
+            "The T1 runner stopped."
+        );
+        Ok(())
+    }
+
+    fn connect(&self, patience: Duration) -> Result<Connection> {
+        let deadline = Instant::now()
+            .checked_add(patience)
+            .context("Invalid T1 startup budget.")?;
+        let address = self.endpoint.address;
+        let attempt = Duration::from_millis(200);
+        let stream = loop {
+            self.check()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "Timed out waiting for the T1 listener."
+            );
+            match TcpStream::connect_timeout(&address, remaining.min(attempt)) {
+                Ok(stream) => break stream,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionRefused | ErrorKind::TimedOut
+                    ) =>
+                {
+                    thread::sleep(attempt.min(deadline.saturating_duration_since(Instant::now())));
+                }
+                Err(_) => bail!("Cannot connect to the private T1 listener."),
+            }
+        };
+        let negotiation = deadline.min(Instant::now() + Duration::from_secs(10));
+        Connection::connect(
+            stream,
+            address,
+            &self.endpoint.runner_key,
+            Some(30_000),
+            Some(negotiation),
+            || self.check(),
+        )
     }
 }
 

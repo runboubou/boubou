@@ -49,10 +49,12 @@ It prints the verified file count on success and exits nonzero on failure.
 It leaves the installation untouched and never starts the runner. Catalog
 trust, setup and repair are separate from this lab check.
 
-### Test runner ownership without models
+### Test runner ownership and Realtime without models
 
 Run these checks from the repository root with Windows x64 Python 3.11
-and the MSVC toolchain. They need no GPU, speech packages or model files.
+and the MSVC toolchain. The driver uses pip to download the hash-pinned
+`websockets` wheel from [the Windows lock](requirements.lock) for the
+isolated fixture. The tests need no GPU, speech packages or model files.
 
 ```powershell
 cargo test --locked --target x86_64-pc-windows-msvc --bin boubou
@@ -63,8 +65,11 @@ The [driver](../../../.github/scripts/check_windows_runner.py) builds the
 Rust test executable, or accepts its path as the only argument. It stages
 the [real entry point](boubou_runner.py) with a stand-in service and a
 descendant holding a second port. It checks ordinary shutdown, startup
-failure and cancellation, forced cleanup, runner and host crashes, and
-reuse in one host. The unrelated control process must survive each case.
+failure and cancellation, forced cleanup, and runner and host crashes.
+The Realtime cases check 24 kHz session setup, delayed listening, a typed
+reply, and retirement after a refusal, missing or incorrect acknowledgement,
+cancellation or runner exit. The same host starts a fresh session after each
+failure. The unrelated control process must survive every case.
 
 ## Review the unpacked runner offline
 

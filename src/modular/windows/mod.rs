@@ -2,6 +2,11 @@
 
 pub(crate) mod verify;
 
+#[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
+#[path = "../chat/connection.rs"]
+mod connection;
+
 // The CLI currently exposes the read-only installation check alone.
 #[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
