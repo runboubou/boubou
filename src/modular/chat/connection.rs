@@ -1,6 +1,7 @@
 //! One authenticated connection to the private modular runner.
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -236,6 +237,15 @@ impl Connection {
     pub(super) fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.0.get_ref().stream.peer_addr()
     }
+}
+
+pub(crate) fn audio_append(samples: impl Iterator<Item = i16>) -> Value {
+    let bytes: Vec<_> = samples.flat_map(i16::to_le_bytes).collect();
+    json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(bytes)})
+}
+
+pub(crate) fn audio_boundary() -> Value {
+    json!({"type":"boubou.input_audio_boundary"})
 }
 
 fn message(value: Value) -> Message {

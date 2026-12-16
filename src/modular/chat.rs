@@ -28,7 +28,7 @@ use std::{
 };
 mod connection;
 
-use connection::Connection;
+use connection::{Connection, audio_append, audio_boundary};
 
 /// One append per 100 ms bounds the message rate without noticeably delaying turns.
 const APPEND_SAMPLES: usize = 1_600;
@@ -423,12 +423,8 @@ impl Session {
     }
 
     fn append(&mut self, samples: usize) -> Result<()> {
-        let bytes: Vec<u8> = self
-            .outgoing
-            .drain(..samples)
-            .flat_map(i16::to_le_bytes)
-            .collect();
-        self.send_event(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(bytes)}))
+        let event = audio_append(self.outgoing.drain(..samples));
+        self.send_event(event)
     }
 
     /// Ends the input at a microphone change or a push-to-talk release. The runner makes the
@@ -438,7 +434,7 @@ impl Session {
         if !self.outgoing.is_empty() {
             self.append(self.outgoing.len())?;
         }
-        self.send_event(json!({"type":"boubou.input_audio_boundary"}))
+        self.send_event(audio_boundary())
     }
 
     /// Cancels the reply being generated, if any. Playback is cleared by the caller.

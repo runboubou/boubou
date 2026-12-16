@@ -412,3 +412,17 @@ fn bounds_upgrade_creation_and_acknowledgement() {
         }
     }
 }
+
+#[test]
+fn private_audio_events_preserve_pcm16_and_boundary() {
+    let append = audio_append([i16::MIN, -1, 0, 1, i16::MAX].into_iter());
+    assert_eq!(append["type"], "input_audio_buffer.append");
+    assert_eq!(
+        STANDARD.decode(append["audio"].as_str().unwrap()).unwrap(),
+        [0, 128, 255, 255, 0, 0, 1, 0, 255, 127]
+    );
+    assert_eq!(
+        audio_boundary(),
+        json!({"type":"boubou.input_audio_boundary"})
+    );
+}
