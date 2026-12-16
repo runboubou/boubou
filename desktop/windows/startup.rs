@@ -51,12 +51,12 @@ pub(super) fn command() -> io::Result<String> {
 /// points it at `command`, so a moved or updated copy still starts.
 pub(super) fn launch(keys: &Keys, command: &str) -> io::Result<()> {
     let first = read(&keys.own, OFFERED, RRF_RT_ANY)?.is_none();
+    if first {
+        // Remember the offer before making it: if this fails, no later launch can repeat it.
+        write(&keys.own, OFFERED, REG_DWORD, &1u32.to_ne_bytes())?;
+    }
     if first || read(&keys.run, NAME, RRF_RT_REG_SZ)?.is_some() {
         turn_on(keys, command)?;
-    }
-    if first {
-        let one = 1u32.to_ne_bytes();
-        write(&keys.own, OFFERED, REG_DWORD, &one)?;
     }
     Ok(())
 }
