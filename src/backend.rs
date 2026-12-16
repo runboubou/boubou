@@ -128,7 +128,22 @@ exec "$@" </dev/null
         Ok(socket)
     }
 
+    // If the engine died before the first probe, a live listener cannot be
+    // ours. A full accept queue must not block cleanup or count as a refusal.
+    fn abandoned_socket(&self) -> Option<Metadata> {
+        let socket = self.check().ok()?;
+        let probe =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).ok()?;
+        probe.set_nonblocking(true).ok()?;
+        let address = socket2::SockAddr::unix(self.path()).ok()?;
+        let error = probe.connect(&address).err()?;
+        (error.kind() == io::ErrorKind::ConnectionRefused).then_some(socket)
+    }
+
     fn remove(&self) {
+        if self.bound.get().is_none() {
+            let _ = self.bound.set(self.abandoned_socket());
+        }
         if self.check().is_ok() {
             let _ = fs::remove_file(self.path());
         }
@@ -831,6 +846,26 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
         assert!(libc::WIFSTOPPED(status));
         lose_owner(&backend);
         fixture.assert_stopped();
+    }
+
+    #[test]
+    fn cleanup_before_the_first_probe_leaves_a_live_listener_alone() {
+        use std::os::unix::net::UnixListener;
+        let socket = PrivateSocket::new().unwrap();
+        let path = socket.path();
+        let listener = UnixListener::bind(&path).unwrap();
+        socket.remove();
+        assert!(path.exists());
+        drop(listener);
+        drop(socket);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+
+        let socket = PrivateSocket::new().unwrap();
+        let path = socket.path();
+        drop(UnixListener::bind(&path).unwrap());
+        drop(socket);
+        assert!(!path.parent().unwrap().exists());
     }
 
     #[test]
