@@ -4,6 +4,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
 import re
 import stat
 import tarfile
@@ -49,12 +50,19 @@ def staged_files(root):
             if stat.S_ISDIR(info.st_mode):
                 folders.append(path)
             elif directory != root and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                files.append((relative, info.st_size))
+                files.append((relative, info))
             else:
                 raise ValueError(f"Unexpected runner entry: {relative}")
     if {name.partition("/")[0] for name, _ in files} != COMPONENTS:
         raise ValueError("Missing or empty T1 component")
     return sorted(files)
+
+
+def check_staged_file(name, original, current):
+    if (not stat.S_ISREG(current.st_mode) or is_reparse_point(current) or current.st_nlink != 1
+            or not os.path.samestat(original, current) or original.st_size != current.st_size
+            or original.st_mtime_ns != current.st_mtime_ns):
+        raise ValueError(f"Staged file changed while packing: {name}")
 
 
 class MemberWriter:
@@ -74,7 +82,7 @@ class MemberWriter:
         return written
 
 
-def write_member(stream, archive, root, name, size, last):
+def write_member(stream, archive, source, name, size, last):
     offset = stream.tell()
     encoded = MemberWriter(stream, archive)
     digest = hashlib.sha256()
@@ -83,14 +91,13 @@ def write_member(stream, archive, root, name, size, last):
     info.size = size
     with gzip.GzipFile(filename="", mode="wb", fileobj=encoded, compresslevel=3, mtime=0) as member:
         member.write(info.tobuf(format=tarfile.PAX_FORMAT))
-        with (root / name).open("rb") as source:
-            remaining = size
-            while remaining and (chunk := source.read(min(remaining, 1024**2))):
-                digest.update(chunk)
-                member.write(chunk)
-                remaining -= len(chunk)
-            if remaining or source.read(1):
-                raise ValueError(f"Size changed while packing: {name}")
+        remaining = size
+        while remaining and (chunk := source.read(min(remaining, 1024**2))):
+            digest.update(chunk)
+            member.write(chunk)
+            remaining -= len(chunk)
+        if remaining or source.read(1):
+            raise ValueError(f"Size changed while packing: {name}")
         member.write(b"\0" * (-size % tarfile.BLOCKSIZE))
         if last:
             # Keep the tar terminator inside the final range so every byte is indexed.
@@ -109,11 +116,18 @@ def write_archive(root, output):
     archive = hashlib.sha256()
     entries = []
     with (output / "runner.tar.gz").open("xb") as stream:
-        for i, (name, size) in enumerate(files):
-            entries.append(write_member(stream, archive, root, name, size, i == len(files) - 1))
+        for i, (name, info) in enumerate(files):
+            path = root / name
+            # Packing can take minutes. Check the path before opening it and the
+            # actual file handle before and after streaming its contents.
+            check_staged_file(name, info, path.lstat())
+            with path.open("rb") as source:
+                check_staged_file(name, info, os.fstat(source.fileno()))
+                entries.append(write_member(stream, archive, source, name, info.st_size, i == len(files) - 1))
+                check_staged_file(name, info, os.fstat(source.fileno()))
         index = {
             "version": 1, "profile": "T1", "size": stream.tell(), "sha256": archive.hexdigest(),
-            "installed_size": sum(size for _, size in files), "entries": entries,
+            "installed_size": sum(info.st_size for _, info in files), "entries": entries,
         }
     with (output / "index.json").open("x", encoding="utf-8", newline="\n") as stream:
         json.dump(index, stream, indent=2)

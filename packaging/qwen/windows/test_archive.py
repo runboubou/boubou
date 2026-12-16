@@ -113,11 +113,10 @@ class ArchiveTest(unittest.TestCase):
         tell = stream.tell
         with (
             patch.object(stream, "tell", side_effect=lambda: prior + tell()),
-            patch.object(Path, "open", return_value=source),
             patch.object(source, "read", wraps=source.read) as read,
         ):
             entry = build_archive.write_member(
-                stream, hashlib.sha256(), self.root, "model/qwen.gguf", len(data), True
+                stream, hashlib.sha256(), source, "model/qwen.gguf", len(data), True
             )
         self.assertEqual((entry["offset"], entry["compressed_size"]), (prior, tell()))
         self.assertEqual(entry["sha256"], sha256(data))
@@ -126,10 +125,39 @@ class ArchiveTest(unittest.TestCase):
     def test_changed_size_stops_packing(self):
         for size in (3, 2_740_937_888):
             stream = io.BytesIO()
+            source = io.BytesIO(FILES["model/qwen.gguf"])
             with self.subTest(size=size), self.assertRaisesRegex(ValueError, "Size changed"):
-                build_archive.write_member(stream, hashlib.sha256(), self.root, "model/qwen.gguf", size, False)
+                build_archive.write_member(stream, hashlib.sha256(), source, "model/qwen.gguf", size, False)
             header = gzip.decompress(stream.getvalue())[:512]
             self.assertEqual(tarfile.TarInfo.frombuf(header, "ascii", "strict").size, size)
+
+    def test_same_size_replacement_at_open_is_rejected(self):
+        target = self.root / "model/qwen.gguf"
+        other = self.work / "other"
+        other.write_bytes(b"TEST")
+        timestamp = target.stat().st_mtime_ns
+        os.utime(other, ns=(timestamp, timestamp))
+        original_open = Path.open
+
+        def substitute(path, *args, **kwargs):
+            if path == target:
+                other.replace(target)
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", substitute), self.assertRaisesRegex(ValueError, "changed"):
+            self.pack()
+
+    @unittest.skipUnless(os.name == "posix", "No Windows symlink privileges required")
+    def test_link_to_the_original_file_is_rejected_after_scan(self):
+        target = self.root / "model/qwen.gguf"
+        files = build_archive.staged_files(self.root)
+        original = target.rename(self.work / "other")
+        target.symlink_to(original)
+        with (
+            patch("build_archive.staged_files", return_value=files),
+            self.assertRaisesRegex(ValueError, "changed"),
+        ):
+            self.pack()
 
     def test_extra_missing_or_empty_component(self):
         graph = self.root / "mul_1.onnx"
