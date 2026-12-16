@@ -307,8 +307,10 @@ def exercise(case, host):
             # An accepted connection can keep an exclusive address in TIME_WAIT.
             # Check the Realtime listener directly after both processes exit.
             with socket.socket() as probe:
-                probe.settimeout(1)
-                assert probe.connect_ex((LOOPBACK, int(port))) == 10061
+                # Windows can retry the SYN before reporting WSAECONNREFUSED.
+                probe.settimeout(5)
+                result = probe.connect_ex((LOOPBACK, int(port)))
+                assert result == 10061, f"{name}: expected WSAECONNREFUSED, got {result}"
         else:
             check_port(port, occupied=False)
     assert (case / "calls").read_bytes() == b"x"
