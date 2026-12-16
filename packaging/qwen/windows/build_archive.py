@@ -7,7 +7,7 @@ import json
 import re
 import stat
 import tarfile
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import build_llama
@@ -19,6 +19,7 @@ import build_vad
 from parakeet import is_reparse_point
 
 COMPONENTS = {"py", "llm", "model", "stt", "tts", "vad"}
+DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]")
 
 
 def staged_files(root):
@@ -35,12 +36,13 @@ def staged_files(root):
             relative = path.relative_to(root).as_posix()
             if directory == root and name not in COMPONENTS:
                 raise ValueError(f"Unexpected component: {name}")
-            # Only the pinned filenames' alphabet. Exclude short-name aliases (~) and streams (:).
+            # The pinned alphabet excludes streams and short-name aliases. COM1  .md is still a device.
+            key = name.upper()
             if (not re.fullmatch(r"[a-zA-Z0-9_+.() -]{1,255}", name)
-                    or name.endswith((" ", ".")) or PureWindowsPath(name).is_reserved()
-                    or name.lower() in seen):
+                    or name.endswith((" ", ".")) or key in seen
+                    or DEVICE.fullmatch(key.partition(".")[0].rstrip(" "))):
                 raise ValueError(f"Unsafe Windows path: {relative}")
-            seen.add(name.lower())
+            seen.add(key)
             info = path.lstat()
             if is_reparse_point(info):
                 raise ValueError(f"Reparse point: {relative}")

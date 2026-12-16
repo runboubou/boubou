@@ -154,7 +154,10 @@ class ArchiveTest(unittest.TestCase):
             if path == self.root / "py":
                 yield path / name
 
-        names = ("lib", "PYTHON.EXE", "aux.dat", "LPT1 .txt", "foo.", "foo ", "foo:bar", "PROGRA~1", "a?b")
+        names = (
+            "lib", "PYTHON.EXE", "foo.", "foo ", "foo:bar", "PROGRA~1", "a?b",
+            "aux.dat", "CON .txt", "prn", "NuL", "COM1  .md", "lpt9.py", "COM¹", "CONOUT$",
+        )
         for name in names:
             with (
                 self.subTest(name=name),
@@ -162,6 +165,10 @@ class ArchiveTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "Unsafe"),
             ):
                 self.pack()
+
+        for name in ("context.py", "auxiliary.dll", "COM10", ".libs"):
+            (self.root / "py" / name).touch()
+        self.pack()
 
     def test_links_reparse_points_and_special_files(self):
         lstat = Path.lstat
