@@ -124,16 +124,18 @@ def build(gguf, nemo, output):
     output = build_qwen.new_output(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".t1-") as work:
-        root = Path(work) / "runner"
-        root.mkdir()
-        build_qwen.build(gguf, root / "model")
-        build_parakeet.build(nemo, root / "stt")
-        build_runtime.build(root / "py")
-        build_llama.build(root / "llm")
-        build_pocket.build(root / "tts")
-        build_vad.build(root / "vad")
         pair = Path(work) / "pair"
-        write_archive(root, pair)
+        # Remove the large staged tree before committing the pair. If interrupted,
+        # the outer cleanup gets another chance to finish the removal.
+        with TemporaryDirectory(dir=work, prefix="") as runner:
+            root = Path(runner)
+            build_qwen.build(gguf, root / "model")
+            build_parakeet.build(nemo, root / "stt")
+            build_runtime.build(root / "py")
+            build_llama.build(root / "llm")
+            build_pocket.build(root / "tts")
+            build_vad.build(root / "vad")
+            write_archive(root, pair)
         build_qwen.require_new(output)
         build_qwen.publish(pair, output)
 

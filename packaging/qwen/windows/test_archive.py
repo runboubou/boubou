@@ -248,6 +248,24 @@ class ArchiveBuildTest(unittest.TestCase):
         build_archive.build(self.gguf, self.nemo, output)
         self.assertTrue((self.output / "index.json").is_file())
 
+    def test_interrupted_stage_cleanup_allows_a_clean_retry(self):
+        unlink = os.unlink
+
+        def interrupt_once(path, *args, **kwargs):
+            nonlocal interrupted
+            if not interrupted and Path(path).name == "data":
+                interrupted = True
+                raise error
+            return unlink(path, *args, **kwargs)
+
+        for error in (KeyboardInterrupt, OSError):
+            interrupted = False
+            with self.subTest(error=error), patch("os.unlink", interrupt_once), self.assertRaises(error):
+                build_archive.build(self.gguf, self.nemo, self.output)
+            self.assertEqual(list(self.work.iterdir()), [])
+        build_archive.build(self.gguf, self.nemo, self.output)
+        self.assertTrue((self.output / "index.json").is_file())
+
     @unittest.skipUnless(sys.platform in ("linux", "win32"), "Windows and Linux builders")
     def test_another_writer_wins_after_the_final_check(self):
         publish = build_archive.build_qwen.publish
