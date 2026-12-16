@@ -79,6 +79,15 @@ def unpack_wheels(wheels, site):
         (init.parent / ".libs" / name).unlink()
 
 
+def stage_scripts(site):
+    for script in (
+        "boubou_realtime.py", "boubou_responses.py", "boubou_speech.py", "parakeet.py", "pocket.py", "vad.py",
+        "launch_llama.py", "cuda_device.py", "qwen.py", "build_llama.py", "build_runtime.py",
+    ):
+        shutil.copyfile(HERE / script, site / script)
+    shutil.copyfile(HERE.parent / "voice.py", site / "boubou_voice.py")
+
+
 def build(output, test_model=None):
     if output.exists():
         raise FileExistsError(f"Runtime output already exists: {output}")
@@ -105,9 +114,7 @@ def build(output, test_model=None):
         stage_crt(root)
         # Ignore PYTHONPATH, the registry, user packages and executable .pth files.
         (root / "python311._pth").write_bytes(b"Lib\nDLLs\nLib\\site-packages\n")
-        for script in ("boubou_speech.py", "parakeet.py", "pocket.py", "vad.py", "boubou_responses.py",
-                       "launch_llama.py", "cuda_device.py", "qwen.py", "build_llama.py", "build_runtime.py"):
-            shutil.copyfile(HERE / script, site / script)
+        stage_scripts(site)
         data = root / "nltk_data"
         for name, digest in ARCHIVES.items():
             package = stage / "nltk.zip"
