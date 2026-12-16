@@ -113,6 +113,7 @@ fn instant_at(nanos: u128) -> Result<StreamInstant, CaptureError> {
 
 struct Interval {
     start: StreamInstant,
+    ceiling: Option<StreamInstant>,
     end: Option<StreamInstant>,
     accepted_through: u128,
 }
@@ -120,6 +121,7 @@ struct Interval {
 impl Interval {
     fn set_end(&mut self, end: StreamInstant, rate: usize) -> Result<(), CaptureError> {
         if end < self.start
+            || self.ceiling.is_some_and(|ceiling| end > ceiling)
             || self.end.is_some_and(|known| known != end)
             || end.as_nanos() * (rate as u128) < self.accepted_through
         {
@@ -195,13 +197,22 @@ impl Converter {
     /// timestamp quantization and device timestamp uncertainty. The converter's
     /// packet continuity tolerance is separate from those bounds.
     /// If either bound cannot be established, call `discard` and drop all provisional PCM.
-    fn begin(&mut self, start: StreamInstant) {
+    fn begin(
+        &mut self,
+        start: StreamInstant,
+        ceiling: Option<StreamInstant>,
+    ) -> Result<(), CaptureError> {
         self.discard();
+        if ceiling.is_some_and(|ceiling| ceiling < start) {
+            return Err(CaptureError::InvalidInterval);
+        }
         self.interval = Some(Interval {
             start,
+            ceiling,
             end: None,
             accepted_through: 0,
         });
+        Ok(())
     }
 
     /// Returns the exclusive capture watermark on the adjusted sample clock, rounded down.
@@ -210,7 +221,7 @@ impl Converter {
     /// Use the same conservative release bound here and in `finish` whenever it is known.
     /// Once supplied, the end is fixed. A late release before an admitted sample's end
     /// on either the reported or adjusted clock invalidates the interval.
-    /// The owner supplies the hold deadline and bounds its sink.
+    /// An unconfirmed interval is clipped at its ceiling. The owner bounds its sink.
     /// A callback tagged with a different source is ignored.
     fn push<T: SizedSample>(
         &mut self,
@@ -268,7 +279,7 @@ impl Converter {
             .saturating_sub(earliest_start)
             .div_ceil(NANOS_PER_SECOND))
         .min(frames as u128) as usize;
-        let last = interval.end.map_or(frames, |edge| {
+        let last = interval.end.or(interval.ceiling).map_or(frames, |edge| {
             ((edge.as_nanos() * scaled_rate).saturating_sub(latest_start) / NANOS_PER_SECOND)
                 .min(frames as u128) as usize
         });
