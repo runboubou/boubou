@@ -44,12 +44,30 @@ class RuntimeBuildTest(unittest.TestCase):
         self.enterContext(patch.object(build_runtime, "ARCHIVES", {}))
         self.enterContext(patch("build_runtime.check_data"))
 
+        # Expect the same bytes regardless of wheel order, timestamps or compression.
+        self.packed = {"h11/__init__.py": b"", "openai/__init__.py": b"version = 1", "openai/py.typed": b""}
+        deps = io.BytesIO()
+        with zipfile.ZipFile(deps, "w") as archive:
+            for name, data in self.packed.items():
+                entry = zipfile.ZipInfo(name)
+                entry.create_system = 3
+                archive.writestr(entry, data)
+        self.enterContext(patch.object(build_runtime, "DEPS_SHA256", hashlib.sha256(deps.getvalue()).hexdigest()))
+
         def wheels(command, check):
             folder = command[-1]
             folder.mkdir()
+            with zipfile.ZipFile(folder / "openai-test.whl", "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("openai/py.typed", b"")
+                archive.writestr("openai/__init__.py", self.packed["openai/__init__.py"])
+                archive.writestr("openai-test.dist-info/METADATA", b"Version: 1")
+                archive.writestr("openai-test.dist-info/licenses/LICENSE", b"notice")
+            with zipfile.ZipFile(folder / "h11-test.whl", "w") as archive:
+                archive.writestr("h11/__init__.py", b"")
             with zipfile.ZipFile(folder / "scikit_learn-test.whl", "w") as archive:
                 loader = 'if True:\n    libs_path = op.join(op.dirname(__file__), ".libs")'
                 archive.writestr("sklearn/_distributor_init.py", loader)
+                archive.writestr("sklearn/example.pyd", "native")
                 archive.writestr("sklearn/.libs/msvcp140.dll", "old")
                 archive.writestr("sklearn/.libs/vcomp140.dll", "old")
             with zipfile.ZipFile(folder / "onnxruntime-test.whl", "w") as archive:
@@ -70,6 +88,39 @@ class RuntimeBuildTest(unittest.TestCase):
         self.mock_inputs()
         with patch("subprocess.run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             build_runtime.build(self.output)
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_relocated_private_zip(self):
+        self.mock_inputs()
+        build_runtime.build(self.output)
+        root = self.output.rename(self.parent / "Moved 语音")
+        self.assertEqual((root / "python311._pth").read_bytes(), b"Lib\nDLLs\ndeps.zip\nLib\\site-packages\n")
+        with zipfile.ZipFile(root / "deps.zip") as archive:
+            self.assertEqual(archive.namelist(), list(self.packed))
+            for name, data in self.packed.items():
+                self.assertEqual(archive.read(name), data)
+        site = root / "Lib/site-packages"
+        self.assertFalse((site / "openai").exists())
+        self.assertFalse((site / "h11").exists())
+        self.assertEqual((site / "sklearn/example.pyd").read_bytes(), b"native")
+        self.assertEqual((site / "openai-test.dist-info/METADATA").read_bytes(), b"Version: 1")
+        self.assertEqual((site / "openai-test.dist-info/licenses/LICENSE").read_bytes(), b"notice")
+
+    def test_interrupted_zip_does_not_publish(self):
+        self.mock_inputs()
+
+        def interrupt(wheels, site, deps):
+            deps.writestr("h11/__init__.py", b"")
+            raise KeyboardInterrupt
+
+        with patch("build_runtime.unpack_wheels", interrupt), self.assertRaises(KeyboardInterrupt):
+            build_runtime.build(self.output, self.model)
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_wrong_zip_digest_does_not_publish(self):
+        self.mock_inputs()
+        with patch("build_runtime.DEPS_SHA256", "bad"), self.assertRaisesRegex(ValueError, "SHA-256.*deps.zip"):
+            build_runtime.build(self.output, self.model)
         self.assertEqual(list(self.parent.iterdir()), [])
 
     def test_only_app_local_release_dlls(self):
