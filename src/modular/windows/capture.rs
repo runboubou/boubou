@@ -13,6 +13,8 @@ const MAX_INPUT_BLOCK: usize = 960;
 // Cap work per callback at one second of native audio.
 const MAX_PACKET_SECONDS: usize = 1;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
+// WASAPI reports capture timestamps in 100 ns units. Device timestamp accuracy
+// needs an independent bound.
 const WASAPI_TICK_NS: u128 = 100;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,8 +190,11 @@ impl Converter {
         })
     }
 
-    /// The owner supplies edge times from the stream clock, adjusted inward for any
-    /// uncertainty in mapping the accepted edges to that clock.
+    /// The owner supplies conservative press and release bounds in the stream clock.
+    /// Move press later and release earlier to account for clock mapping, capture
+    /// timestamp quantization and device timestamp uncertainty. The converter's
+    /// packet continuity tolerance is separate from those bounds.
+    /// If either bound cannot be established, call `discard` and drop all provisional PCM.
     fn begin(&mut self, start: StreamInstant) {
         self.discard();
         self.interval = Some(Interval {
@@ -202,8 +207,10 @@ impl Converter {
     /// Returns the exclusive capture watermark on the adjusted sample clock, rounded down.
     /// The nonblocking sink holds PCM locally until finish succeeds and drops provisional
     /// PCM on cancellation, input loss, a new begin, or an active interval error.
-    /// Once supplied, the end is fixed. A release before any admitted sample's end
-    /// invalidates the interval. The owner supplies the hold deadline and bounds its sink.
+    /// Use the same conservative release bound here and in `finish` whenever it is known.
+    /// Once supplied, the end is fixed. A late release before an admitted sample's end
+    /// on either the reported or adjusted clock invalidates the interval.
+    /// The owner supplies the hold deadline and bounds its sink.
     /// A callback tagged with a different source is ignored.
     fn push<T: SizedSample>(
         &mut self,
@@ -359,6 +366,7 @@ impl Converter {
     }
 
     /// Drain the filter only after capture reached the confirmed end of the interval.
+    /// Use the conservative release bound described in `begin`. On error, drop all provisional PCM.
     fn finish(
         &mut self,
         end: StreamInstant,

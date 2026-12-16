@@ -436,23 +436,27 @@ fn clips_both_edges_before_filtering_even_with_late_delivery() {
 }
 
 #[test]
-fn keeps_only_complete_native_frames_between_fractional_edges() {
+fn owner_insets_uncertain_press_and_release_before_admission() {
     let mut converter = begin(config(16_000, 1, SampleFormat::I16));
-    let end = at(4 * 62_500 - 1);
-    converter.begin(at(1));
-    let mut output = Vec::new();
-    converter
-        .push(
-            SOURCE,
-            &[11_i16, 22, 33, 44],
-            &callback(0, 70_000_000),
-            Some(end),
-            collect(&mut output),
-        )
-        .unwrap();
-    converter.finish(end, collect(&mut output)).unwrap();
-    assert_eq!(output[0].0, at(62_500));
-    assert!(output[0].1 == [22, 33]);
+    let source = [11_i16, 22, 33, 44];
+    // The nominal edges coincide with sample boundaries. The second case uses a
+    // synthetic uncertainty bound of 100 ns supplied by the stream owner.
+    for (inset, first, expected) in [(0, 0, &source[..]), (100, 62_500, &source[1..3])] {
+        let end = at(4 * 62_500 - inset);
+        converter.begin(at(inset));
+        let mut output = Vec::new();
+        converter
+            .push(
+                SOURCE,
+                &source,
+                &callback(0, 70_000_000),
+                Some(end),
+                collect(&mut output),
+            )
+            .unwrap();
+        converter.finish(end, collect(&mut output)).unwrap();
+        assert_eq!(output, [(at(first), expected.to_vec())]);
+    }
 }
 
 #[test]
@@ -460,10 +464,12 @@ fn smoothing_never_admits_uncertain_edge_samples() {
     for rate in RATES {
         let frames = rate / 100;
         let mut converter = begin(config(rate as u32, 1, SampleFormat::F32));
-        let mut packet = vec![0.0; frames];
+        let mut packet = vec![0.0; frames + 1];
         for (capture, press, release, marker, clipped) in [
             (10_000_000, 10_000_000, 20_000_000, 0, false),
             (10_000_000, 10_000_000, 20_000_000, frames - 1, false),
+            (10_000_100, 10_000_100, 20_000_100, 0, true),
+            (9_999_900, 9_999_900, 19_999_900, frames - 1, true),
             (9_999_900, 10_000_000, 20_000_000, 0, true),
             (9_999_800, 9_999_900, 19_999_900, 0, true),
             (10_000_100, 10_000_000, 20_000_000, frames - 1, true),
@@ -474,7 +480,7 @@ fn smoothing_never_admits_uncertain_edge_samples() {
             converter
                 .push(
                     SOURCE,
-                    &packet,
+                    &packet[..frames],
                     &callback(0, 0),
                     Some(end),
                     |_| unreachable!(),
@@ -483,6 +489,7 @@ fn smoothing_never_admits_uncertain_edge_samples() {
             // An excluded non-finite sample must never reach downmix.
             packet[marker] = if clipped { f32::NAN } else { 1.0 };
             let mut output = Vec::new();
+            // The extra silent frame lets the adjusted watermark reach either release.
             converter
                 .push(
                     SOURCE,
@@ -589,7 +596,16 @@ fn accepts_empty_taps_but_requires_a_watermark_for_nonempty_intervals() {
 #[test]
 fn late_release_invalidates_the_whole_interval() {
     let mut converter = begin(config(48_000, 1, SampleFormat::I16));
-    for (skew, release_in_callback) in [(0, false), (0, true), (100, false), (200, true)] {
+    for (capture, release, release_in_callback) in [
+        (20_000_000, 29_999_999, false),
+        (20_000_000, 29_999_999, true),
+        // The owner confirms a nominal 30 ms release with a 100 ns inward bound.
+        (20_000_000, 29_999_900, false),
+        (20_000_000, 29_999_900, true),
+        (20_000_100, 30_000_099, false),
+        (20_000_200, 30_000_199, true),
+        (19_999_900, 29_999_900, false),
+    ] {
         let mut provisional = Vec::new();
         converter.begin(at(0));
         converter
@@ -605,19 +621,19 @@ fn late_release_invalidates_the_whole_interval() {
             .push(
                 SOURCE,
                 &[1_i16; 480],
-                &callback(20_000_000 + skew, 0),
+                &callback(capture, 0),
                 None,
                 collect(&mut provisional),
             )
             .unwrap();
         assert_eq!(provisional.len(), 1);
-        let end = at(29_999_999 + skew);
+        let end = at(release);
         let result = if release_in_callback {
             converter
                 .push(
                     SOURCE,
                     &[0_i16; 480],
-                    &callback(30_000_000 + skew, 0),
+                    &callback(capture + 10_000_000, 0),
                     Some(end),
                     |_| unreachable!(),
                 )
