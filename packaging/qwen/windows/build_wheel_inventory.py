@@ -155,16 +155,19 @@ def metadata(archive, wheel, files):
     return headers, directory
 
 
+def save_notice(texts, name, data):
+    if not data.strip():
+        raise ValueError(f"Empty notice: {name}")
+    digest = hashlib.sha256(data).hexdigest()
+    target = texts / digest
+    if not target.exists():
+        target.write_bytes(data)
+    return {"size": len(data), "sha256": digest}
+
+
 def notices(archive, files, headers, directory, texts):
     def collect(member):
-        data = archive.read(member)
-        if not data.strip():
-            raise ValueError(f"Empty notice: {member}")
-        digest = hashlib.sha256(data).hexdigest()
-        target = texts / digest
-        if not target.exists():
-            target.write_bytes(data)
-        return {"member": member, "size": len(data), "sha256": digest}
+        return {"member": member, **save_notice(texts, member, archive.read(member))}
 
     folders = [f"{directory}/licenses"]
     # Older metadata occurs both in the modern layout and directly under .dist-info.
@@ -324,20 +327,24 @@ def inventory(wheels, root, report):
     }
 
 
-def build(wheels, root, output):
+def publish_inventory(output, collect, *inputs):
     output = build_qwen.new_output(output)
-    if any(output.resolve().is_relative_to(path.resolve()) for path in (wheels, root)):
-        raise ValueError("Keep the inventory outside the wheels and private Python")
+    if any(output.resolve().is_relative_to(path.resolve()) for path in inputs):
+        raise ValueError("Keep the inventory outside its inputs")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".inventory-") as work:
         report = Path(work) / "report"
         report.mkdir()
-        data = inventory(wheels, root, report)
+        data = collect(*inputs, report)
         with (report / "inventory.json").open("x", encoding="utf-8", newline="\n") as stream:
             json.dump(data, stream, indent=2)
             stream.write("\n")
         build_qwen.require_new(output)
         build_qwen.publish(report, output)
+
+
+def build(wheels, root, output):
+    publish_inventory(output, inventory, wheels, root)
 
 
 if __name__ == "__main__":

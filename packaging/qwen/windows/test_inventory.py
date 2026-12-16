@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import tarfile
 import unittest
 import zipfile
@@ -13,7 +14,12 @@ import boubou_speech
 import build_inventory
 import build_llama
 import build_runtime
-from test_wheel_inventory import TERMS, sha256
+import build_wheel_inventory
+import parakeet
+import pocket
+import qwen
+import vad
+from test_wheel_inventory import TERMS, sha256, snapshot
 
 
 class InventoryTest(unittest.TestCase):
@@ -23,14 +29,26 @@ class InventoryTest(unittest.TestCase):
         self.sources = self.work / "sources"
         self.sources.mkdir()
         self.root = self.work / "runner"
+        self.output = self.work / "review"
         self.python_sources()
-        for folder in ("model", "stt", "tts", "vad"):
-            self.install(f"{folder}/file", b"fixture")
+        self.packages()
+        self.server()
+        self.models()
 
     def install(self, name, data):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
+        return len(data), sha256(data)
+
+    def interpreter(self, files):
+        package = self.sources / "python.tar.gz"
+        with tarfile.open(package, "w:gz") as archive:
+            for name, data in files.items():
+                member = tarfile.TarInfo("python/" + name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        self.enterContext(patch.object(build_runtime, "PYTHON_SHA256", sha256(package.read_bytes())))
 
     def python_sources(self):
         files = {
@@ -41,16 +59,11 @@ class InventoryTest(unittest.TestCase):
         for name, data in files.items():
             self.install("py/" + name, data)
         self.install("py/python311._pth", b"Lib\nDLLs\ndeps.zip\nLib\\site-packages\n")
-        package = self.sources / "python.tar.gz"
-        with tarfile.open(package, "w:gz") as archive:
-            for name in ("Lib/site-packages/pip.py", "Lib/ensurepip/install.py", "Scripts/pip.exe",
-                         "vcruntime140.dll", "vcruntime140_1.dll"):
-                files[name] = b"old"
-            for name, data in files.items():
-                member = tarfile.TarInfo("python/" + name)
-                member.size = len(data)
-                archive.addfile(member, io.BytesIO(data))
-        self.enterContext(patch.object(build_runtime, "PYTHON_SHA256", sha256(package.read_bytes())))
+        for name in ("Lib/site-packages/pip.py", "Lib/ensurepip/install.py", "Scripts/pip.exe",
+                     "vcruntime140.dll", "vcruntime140_1.dll"):
+            files[name] = b"old"
+        self.python_files = files
+        self.interpreter(files)
 
         package = self.sources / "redist.vsix"
         with zipfile.ZipFile(package, "w") as archive:
@@ -77,10 +90,76 @@ class InventoryTest(unittest.TestCase):
             self.enterContext(patch.dict(build_runtime.ARCHIVES, {key: sha256(package.read_bytes())}))
             self.enterContext(patch.dict(boubou_speech.DATA, {key: checksum}))
 
+    def packages(self):
+        self.wheels = self.work / "wheels"
+        self.wheels.mkdir()
+        lock = self.work / "requirements.lock"
+        deps = self.root / "py/deps.zip"
+        with zipfile.ZipFile(deps, "w") as packed, lock.open("w") as pins:
+            for name in ("nano_parakeet", "h11"):
+                wheel = self.wheels / f"{name}-1-py3-none-any.whl"
+                files = {
+                    f"{name}-1.dist-info/METADATA": (
+                        f"Metadata-Version: 2.4\nName: {name}\nVersion: 1\nLicense-File: LICENSE\n"
+                    ).encode(),
+                    f"{name}-1.dist-info/WHEEL": b"Tag: py3-none-any\n",
+                    f"{name}-1.dist-info/licenses/LICENSE": TERMS,
+                }
+                if name == "h11":
+                    files["h11/__init__.py"] = b"raise AssertionError"
+                else:
+                    files["nano_parakeet/tokenizer.model"] = b"tokenizer.model"
+                    files["nano_parakeet/model.PYD"] = b"native"
+                with zipfile.ZipFile(wheel, "w") as archive:
+                    for path, data in files.items():
+                        archive.writestr(path, data)
+                        if path.startswith("h11/"):
+                            packed.writestr(path, data)
+                        else:
+                            self.install(f"py/Lib/site-packages/{path}", data)
+                pins.write(f"{name}==1 --hash=sha256:{sha256(wheel.read_bytes())}\n")
+        self.enterContext(patch.object(build_wheel_inventory, "LOCK", lock))
+        self.enterContext(patch.object(build_runtime, "DEPS_SHA256", sha256(deps.read_bytes())))
+        build_runtime.stage_scripts(self.root / "py/Lib/site-packages")
+
+    def server(self):
+        server = {name: self.install("llm/" + name, name.encode()) for name in (
+            "llama-server.exe", "ggml-cpu-x64.dll", "libomp.dll", "LICENSE-LLVM-OpenMP",
+        )}
+        cuda = {"cudart.dll": self.install("llm/cudart.dll", b"cuda")}
+        crt = {name: (len(name), sha256(name.encode())) for name in build_llama.CRT}
+        files = {**server, **cuda, **crt, "LICENSE-llama.cpp": self.install("llm/LICENSE-llama.cpp", TERMS)}
+        archives = {
+            "server.zip": (1, sha256(b"s"), server, ""),
+            "cuda.zip": (1, sha256(b"c"), cuda, ""),
+            build_runtime.REDIST_URL: (1, build_runtime.REDIST_SHA256, crt, ""),
+        }
+        self.enterContext(patch.multiple(build_llama, FILES=files, ARCHIVES=archives, CUDA=cuda))
+
+    def models(self):
+        size, digest = self.install("model/" + qwen.NAME, b"GGUF")
+        self.enterContext(patch.multiple(qwen, SIZE=size, SHA256=digest))
+        converted = {n: self.install(f"stt/{n}", n.encode())[1] for n in parakeet.SHA256}
+        self.enterContext(patch.dict(parakeet.SHA256, converted))
+        manifest = parakeet.manifest(self.root / "stt")
+        self.install("stt/manifest.json", (json.dumps(manifest, indent=2) + "\n").encode())
+        tts = {n: (*pin[:2], *self.install("tts/" + n, n.encode())) for n, pin in pocket.FILES.items()}
+        self.enterContext(patch.dict(pocket.FILES, tts))
+        self.enterContext(patch.dict(vad.FILES, {n: self.install("vad/" + n, n.encode()) for n in vad.FILES}))
+
+    def build(self):
+        build_inventory.build(self.wheels, self.sources, self.root, self.output)
+
+    def reject(self, reason):
+        with self.assertRaisesRegex((ValueError, FileNotFoundError), reason):
+            self.build()
+        self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.work.glob(".inventory-*")))
+
     def test_python_selection_and_shared_runtime(self):
         runner = build_inventory.Runner(self.root)
         runner.python(self.sources)
-        self.assertEqual(set(runner.entries), {p for p in runner.files if p.startswith(("py/", "llm/"))})
+        self.assertNotIn("py/Lib/ensurepip/install.py", runner.entries)
         self.assertEqual(runner.entries["py/python.exe"]["member"], "python/python.exe")
         self.assertEqual(runner.entries["py/python311._pth"]["generated_by"], "build_runtime.py")
         for name in ("vcruntime140.dll", "vcruntime140_1.dll"):
@@ -109,3 +188,120 @@ class InventoryTest(unittest.TestCase):
         (self.sources / "redist.vsix").unlink()
         with self.assertRaisesRegex(ValueError, "sources"):
             build_inventory.Runner(self.root).python(self.sources)
+
+    def test_exact_coverage_and_provenance(self):
+        self.build()
+        data = json.loads((self.output / "inventory.json").read_bytes())
+        self.assertEqual((data["profile"], data["review"]), ("T1", "pending"))
+        actual = [(e["path"], e["size"], e["sha256"]) for e in data["entries"]]
+        self.assertEqual(actual, sorted((p.as_posix(), len(b), sha256(b)) for p, b in snapshot(self.root).items()))
+        entries = {item["path"]: item for item in data["entries"]}
+        self.assertEqual(data["native_files"], [e for p, e in entries.items()
+                                                if Path(p).suffix.lower() in (".exe", ".dll", ".pyd")])
+        self.assertEqual(entries["llm/libomp.dll"]["owner"], "LLVM OpenMP")
+        self.assertEqual(entries["llm/cudart.dll"]["owner"], "CUDA")
+        self.assertEqual(entries["llm/ggml-cpu-x64.dll"]["owner"], "llama.cpp")
+        self.assertEqual(entries["llm/LICENSE-llama.cpp"]["source"], build_llama.LICENSE_URL)
+        self.assertEqual(entries["py/deps.zip"]["packed"], {"h11-1-py3-none-any.whl": 1})
+        self.assertEqual(entries["py/Lib/site-packages/boubou_voice.py"]["source"], "packaging/qwen/voice.py")
+        self.assertEqual(entries["stt/tokenizer.model"]["owner"], "nano_parakeet-1-py3-none-any.whl")
+        self.assertEqual(entries["stt/tokenizer.model"]["member"], "nano_parakeet/tokenizer.model")
+        self.assertIn("converted_by", entries["stt/model.safetensors"])
+        components = data["components"]
+        self.assertEqual(components[parakeet.MODEL]["sha256"], parakeet.SOURCE_SHA256)
+        for name, (_, revision, _, _) in pocket.FILES.items():
+            self.assertEqual(components[entries["tts/" + name]["owner"]]["revision"], revision)
+        old = self.work / "wheels-only"
+        build_wheel_inventory.build(self.wheels, self.root / "py", old)
+        self.assertEqual(data["wheels"], json.loads((old / "inventory.json").read_bytes()))
+
+    def test_verbatim_notices_and_pending_gaps_survive_relocation(self):
+        before = snapshot(self.work)
+        self.build()
+        data = json.loads((self.output / "inventory.json").read_bytes())
+        components = data["components"]
+        self.assertIn("NLTK punkt_tab", data["without_license_file"])
+        self.assertIn("CUDA", data["without_license_file"])
+        self.assertNotIn("CPython", data["without_license_file"])
+        licenses = (
+            "py/LICENSE.txt", "py/tcl/tk8.6/license.terms", "py/tcl/tk8.6/demos/license.terms",
+            "llm/LICENSE-LLVM-OpenMP", "llm/LICENSE-llama.cpp",
+        )
+        candidates = ("py/Lib/ctypes/macholib/README.ctypes", "py/nltk_data/tokenizers/punkt_tab/README")
+        for field, names in (("license_files", licenses), ("notice_candidates", candidates)):
+            texts = [t for component in components.values() for t in component[field]]
+            self.assertCountEqual([t["path"] for t in texts], names)
+            for item in texts:
+                self.assertEqual((self.output / "texts" / item["sha256"]).read_bytes(),
+                                 (self.root / item["path"]).read_bytes())
+        self.assertEqual(len(snapshot(self.output / "texts")), 4)
+        first = self.output.rename(self.work / "first")
+        self.assertEqual(before, {k: v for k, v in snapshot(self.work).items() if k.parts[0] != "first"})
+        self.sources = self.sources.rename(self.work / "sources moved")
+        self.root = self.root.rename(self.work / "Moved runner")
+        self.build()
+        self.assertEqual(snapshot(first), snapshot(self.output))
+
+    def test_changed_files_and_noncanonical_generated_manifest(self):
+        for name in (
+            "py/Lib/os.py", "py/python311._pth", "py/vcruntime140.dll", "llm/vcruntime140.dll",
+            "py/nltk_data/tokenizers/punkt_tab/README", "llm/LICENSE-llama.cpp", "llm/cudart.dll",
+            "model/qwen.gguf", "vad/silero.jit", "tts/tokenizer.json", "stt/tokenizer.model",
+            "stt/model.safetensors", "py/Lib/site-packages/boubou_runner.py", "py/deps.zip",
+        ):
+            path = self.root / name
+            data = path.read_bytes()
+            path.write_bytes(b"!" + data[1:])
+            with self.subTest(name=name):
+                self.reject("SHA-256|Changed")
+            path.write_bytes(data)
+        path = self.root / "stt/manifest.json"
+        path.write_bytes(path.read_bytes().replace(b"\n", b" "))
+        self.reject("SHA-256")
+
+    def test_missing_extra_and_ambiguous_installed_files(self):
+        for name in ("py/LICENSE.txt", "py/python.exe", "stt/manifest.json", "tts/alba.safetensors"):
+            path = self.root / name
+            data = path.read_bytes()
+            path.unlink()
+            with self.subTest(name=name):
+                self.reject("Missing")
+            path.write_bytes(data)
+        for name in ("py/old.dll", "py/Scripts/pip.exe", "stt/extra", "tts/extra", "vad/extra"):
+            self.install(name, b"")
+            with self.subTest(name=name):
+                self.reject("Unexpected")
+            (self.root / name).unlink()
+        package = self.sources / "redist.vsix"
+        with zipfile.ZipFile(package, "a") as archive:
+            archive.writestr(f"{build_runtime.REDIST_DIR}.CRT/MSVCP140.dll", b"alias")
+        with patch.object(build_runtime, "REDIST_SHA256", sha256(package.read_bytes())):
+            self.reject("ambiguous Visual")
+
+    def test_equal_bytes_cannot_claim_a_generated_file_twice(self):
+        self.interpreter({**self.python_files, "python311._pth": (self.root / "py/python311._pth").read_bytes()})
+        self.reject("Ambiguous installed file")
+
+    def test_no_publication_after_replacement_or_interruption(self):
+        verify = vad.verify
+
+        def replace(directory):
+            verify(directory)
+            new = self.work / "replacement"
+            new.write_bytes(b"python")
+            new.replace(self.root / "py/python.exe")
+
+        with patch.object(vad, "verify", replace):
+            self.reject("changed")
+        for folder in (self.root / "py", self.sources, self.wheels):
+            with self.assertRaisesRegex(ValueError, "outside"):
+                build_inventory.build(self.wheels, self.sources, self.root, folder / "new")
+            self.assertFalse((folder / "new").exists())
+        with patch("json.dump", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.build()
+        self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.work.glob(".inventory-*")))
+        self.output.mkdir()
+        with self.assertRaises(FileExistsError):
+            self.build()
+        self.assertEqual(list(self.output.iterdir()), [])

@@ -1,5 +1,6 @@
 """Account for every installed file in an unpacked Windows T1 runner offline."""
 
+import argparse
 import io
 import json
 import re
@@ -11,13 +12,24 @@ from urllib.parse import unquote
 import build_archive
 import build_llama
 import build_runtime
+import build_vad
 import build_wheel_inventory as wheels
+import parakeet
+import pocket
+import qwen
+import vad
+
+LICENSE_FILES = (
+    "llm/LICENSE-LLVM-OpenMP", "llm/LICENSE-llama.cpp", "py/LICENSE.txt",
+    "py/tcl/tk8.6/demos/license.terms", "py/tcl/tk8.6/license.terms",
+)
+CANDIDATES = ("py/Lib/ctypes/macholib/README.ctypes", "py/nltk_data/tokenizers/punkt_tab/README")
 
 
-def origin(url, digest, version=None):
-    if version is None:
-        version = re.search(r"/([0-9a-f]{40})/", url)[1]
-    return {"source": url, "revision": version, "sha256": digest}
+def origin(url, digest, revision=None):
+    if revision is None:
+        revision, = re.findall(r"/([0-9a-f]{40})/", url)
+    return {"source": url, "revision": revision, "sha256": digest}
 
 
 class Runner:
@@ -82,14 +94,20 @@ class Runner:
 
     def redist(self, package, replaced):
         with wheels.checked_archive(package, build_runtime.REDIST_SHA256) as archive:
-            version = json.loads(archive.read("manifest.json"))["version"]
+            # Only these selected VSIX members map into the runner. The rest
+            # include packaging metadata outside the runner's path alphabet.
+            def selected(name):
+                matches = [item for item in archive.infolist() if item.filename.upper() == name.upper()]
+                if [item.orig_filename for item in matches] != [name]:
+                    raise ValueError(f"Missing or ambiguous Visual C++ member: {name}")
+                return matches[0]
+
+            version = json.loads(archive.read(selected("manifest.json")))["version"]
             self.components["Visual C++"] = origin(build_runtime.REDIST_URL, build_runtime.REDIST_SHA256, version)
             for name in build_runtime.REDIST:
                 folder = "OpenMP" if name == "vcomp140.dll" else "CRT"
                 member = f"{build_runtime.REDIST_DIR}.{folder}/{name}"
-                if [n for n in archive.namelist() if n.upper() == member.upper()] != [member]:
-                    raise ValueError(f"Missing or ambiguous Visual C++ library: {name}")
-                with archive.open(member) as source:
+                with archive.open(selected(member)) as source:
                     content = wheels.fingerprint(source)
                 details = {"replaces": replaced[name]} if name in replaced else {}
                 self.match(f"py/{name}", "Visual C++", content, member=member, **details)
@@ -108,3 +126,123 @@ class Runner:
                         self.match(f"py/nltk_data/{parent}/{member}", owner, wheels.fingerprint(source),
                                    member=member)
         build_runtime.check_data(self.root / "py/nltk_data")
+
+    def packages(self, report):
+        # Keep each packed member under its wheel. Count the container just once.
+        packed = {}
+        for dist in report["distributions"]:
+            wheel = dist["wheel"]
+            for item in dist["installed"]:
+                if "member" in item:
+                    packed[wheel] = packed.get(wheel, 0) + 1
+                    continue
+                content = item.copy()
+                path = content.pop("path")
+                self.record(f"py/{path}", wheel, **content)
+                # build_parakeet.convert copies this resource from nano-parakeet.
+                if path == f"{wheels.SITE}/nano_parakeet/tokenizer.model":
+                    if wheels.canonical(dist["name"]) != "nano-parakeet":
+                        raise ValueError("Unexpected owner of the Parakeet tokenizer")
+                    self.match("stt/tokenizer.model", wheel, content, member="nano_parakeet/tokenizer.model")
+        self.record("py/deps.zip", "BouBou", self.files["py/deps.zip"].st_size,
+                    report["deps_zip_sha256"], generated_by="build_runtime.py", packed=packed)
+        for item in report["helpers"]:
+            name = Path(item["path"]).name
+            source = "voice.py" if name == "boubou_voice.py" else f"windows/{name}"
+            self.record("py/" + item["path"], "BouBou", item["size"], item["sha256"],
+                        source=f"packaging/qwen/{source}")
+
+    def server(self):
+        build_llama.verify(self.root / "llm")
+        release = build_llama.RELEASE.rstrip("/").rsplit("/", 1)[1]
+        for url, (_, digest, files, prefix) in build_llama.ARCHIVES.items():
+            if url == build_runtime.REDIST_URL:  # Both copies were checked against the VSIX.
+                continue
+            for name in files:
+                owner = "CUDA" if name in build_llama.CUDA else "llama.cpp"
+                if name in ("libomp.dll", "LICENSE-LLVM-OpenMP"):
+                    owner = "LLVM OpenMP"
+                self.components[owner] = origin(url, digest, release)
+                self.record(f"llm/{name}", owner, *build_llama.FILES[name], member=prefix + name)
+        self.record("llm/LICENSE-llama.cpp", "llama.cpp", *build_llama.FILES["LICENSE-llama.cpp"],
+                    source=build_llama.LICENSE_URL)
+
+    def models(self):
+        qwen.verify(self.root / "model")
+        self.components["Qwen3.5-4B Q4_K_M"] = origin(qwen.SOURCE, qwen.SHA256)
+        self.record("model/" + qwen.NAME, "Qwen3.5-4B Q4_K_M", qwen.SIZE, qwen.SHA256)
+
+        model = parakeet.MODEL
+        url = f"https://huggingface.co/{model}/resolve/{parakeet.REVISION}/{model.split('/')[1]}.nemo"
+        self.components[model] = origin(url, parakeet.SOURCE_SHA256)
+        manifest = parakeet.manifest(self.root / "stt")
+        self.record("stt/model.safetensors", model, **manifest["files"]["model.safetensors"],
+                    converted_by="build_parakeet.py", member="./model_weights.ckpt")
+        data = (json.dumps(manifest, indent=2) + "\n").encode()
+        self.match("stt/manifest.json", model, wheels.fingerprint(io.BytesIO(data)), generated_by="build_parakeet.py")
+
+        pocket.verify(self.root / "tts")
+        for name, (source, revision, size, digest) in pocket.FILES.items():
+            owner = f"Pocket TTS {name}"
+            url = f"https://huggingface.co/{pocket.REPO}/resolve/{revision}/languages/{source}"
+            self.components[owner] = origin(url, digest, revision)
+            self.record(f"tts/{name}", owner, size, digest)
+
+        vad.verify(self.root / "vad")
+        for name, (size, digest) in vad.FILES.items():
+            owner = "Silero VAD" if name == vad.SILERO else "Smart Turn"
+            self.components[owner] = origin(build_vad.URLS[name], digest)
+            self.record(f"vad/{name}", owner, size, digest)
+
+    def finish(self, report, texts):
+        if extra := self.files.keys() - self.entries.keys():
+            raise ValueError(f"Unexpected installed file: {min(extra)}")
+        for component in self.components.values():
+            component.update(license_files=[], notice_candidates=[])
+        for field, names in (("license_files", LICENSE_FILES), ("notice_candidates", CANDIDATES)):
+            for name in names:
+                if name not in self.entries:
+                    raise ValueError(f"Missing notice: {name}")
+                entry = self.entries[name]
+                text = wheels.save_notice(texts, name, (self.root / name).read_bytes())
+                if text["sha256"] != entry["sha256"]:
+                    raise ValueError(f"Changed notice: {name}")
+                self.components[entry["owner"]][field].append({"path": name, **text})
+
+        # A long verification can outlive a file or even a whole staged tree.
+        current = dict(build_archive.staged_files(self.root))
+        if current.keys() != self.files.keys():
+            raise ValueError("Runner files changed during inventory")
+        for name, info in current.items():
+            build_archive.check_staged_file(name, self.files[name], info)
+        entries = [self.entries[name] for name in current]
+        return {
+            "version": 1, "profile": "T1", "review": "pending", "wheels": report,
+            "components": self.components, "entries": entries,
+            "without_license_file": [name for name, item in self.components.items() if not item["license_files"]],
+            "native_files": [item for item in entries if item["path"].lower().endswith((".dll", ".exe", ".pyd"))],
+        }
+
+
+def inventory(wheel_dir, sources, root, report):
+    runner = Runner(root)
+    runner.python(sources)
+    packages = wheels.inventory(wheel_dir, root / "py", report)
+    runner.packages(packages)
+    runner.server()
+    runner.models()
+    return runner.finish(packages, report / "texts")
+
+
+def build(wheel_dir, sources, root, output):
+    wheels.publish_inventory(output, inventory, wheel_dir, sources, root)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("wheels", type=Path, help="Directory containing exactly the locked wheels")
+    parser.add_argument("sources", type=Path, help="Directory with the pinned Python, VSIX and NLTK archives")
+    parser.add_argument("runner_root", type=Path, help="Unpacked T1 directory with all six components")
+    parser.add_argument("output", type=Path, help="New directory for the review inventory")
+    args = parser.parse_args()
+    build(args.wheels, args.sources, args.runner_root, args.output)
