@@ -18,7 +18,7 @@ from http.client import HTTPConnection
 from http.server import HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Thread, current_thread
+from threading import Event, Thread
 from unittest.mock import Mock, patch
 
 
@@ -231,6 +231,7 @@ def check_service(case, options):
                 async def forward(event):
                     if event["type"] == "lifespan.startup.complete":
                         assert not listening() and len(workers) == 6
+                        assert all(thread.is_alive() for thread in workers)
                         if case == "lifespan":
                             raise RuntimeError("private-fixture")
                     if event["type"] == "lifespan.shutdown.complete":
@@ -242,27 +243,27 @@ def check_service(case, options):
                 await app(scope, receive, forward)
 
             runner = replace(runner, app=channel)
-            for index, handler in enumerate(runner.unit.handlers):
-                def work(run=handler.run, index=index):
-                    workers.append(current_thread())
-                    if index == 0 and case in ("return", "raise", "stuck"):
-                        release.wait()
-                        if case == "raise":
-                            raise RuntimeError("private-fixture")
-                        return
-                    run()
+            if case in ("return", "raise", "stuck"):
+                def work():
+                    release.wait()
+                    if case == "raise":
+                        raise RuntimeError("private-fixture")
 
-                handler.run = work
+                runner.unit.handlers[0].run = work
             try:
                 yield runner
             finally:
                 cleaned.append(sock.fileno() == -1 and runner.stop_event.is_set()
-                               and all(not thread.is_alive() for thread in workers))
+                               and all(thread.ident is not None and not thread.is_alive() for thread in workers))
 
     def launch(*args, **kwargs):
         thread = Thread(*args, **kwargs)
-        if case == "partial" and runner is not None and kwargs["args"][0] is runner.unit.handlers[3]:
-            thread.start = Mock(side_effect=RuntimeError("private-fixture"))
+        if runner is not None:
+            if case == "partial" and kwargs["args"][0] is runner.unit.handlers[3]:
+                thread.start = Mock(side_effect=RuntimeError("private-fixture"))
+            else:
+                # Thread.start() may return before the target gets its first timeslice.
+                workers.append(thread)
         return thread
 
     def wait_for(ready, timeout):
