@@ -13,9 +13,9 @@ pub(super) const MAX_SPEECH_BODY: u64 = 64 * 1024;
 pub(super) const MAX_TRANSCRIPTION_BODY: u64 = 26 * 1024 * 1024;
 /// How long an unfinished body may go without a byte from the client. Waiting in line does not count.
 pub(super) const UPLOAD_IDLE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
-/// How long the runner may go without a byte once it has the whole body.
-/// Tests keep this above the queue wait, so a held turn outlasts a waiter's timeout.
-pub(super) const RUNNER_IDLE: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 300 });
+/// How long a response the runner has started may go without a byte. Before it starts, a reply
+/// that is not streamed sends nothing until the work is done, so only the runner can see progress.
+pub(super) const RUNNER_IDLE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 
 pub(super) struct Post<'a> {
     api: &'a Api,
@@ -36,8 +36,6 @@ pub(super) enum End {
     TooLarge,
     /// The body stopped arriving before it was complete.
     UploadTimeout,
-    /// The runner stayed silent before starting its response.
-    RunnerTimeout,
     /// The runner stayed silent partway through its response. Closing shows the reply is cut short.
     Stalled,
 }
@@ -156,14 +154,11 @@ impl<'a> Post<'a> {
         let mut client = Stamped::new(stream, Some(cors.as_bytes()), None);
         let mut early_reply = false;
         let mut buffer = [0; 16 * 1024];
-        // When the client last sent body bytes, and when the runner last had everything it needed
-        // or sent a reply byte.
+        // When the client last sent body bytes, counting from its turn rather than its arrival,
+        // and when the runner last sent part of a response it has started.
         let mut uploaded = Instant::now();
-        let mut answered = None;
+        let mut replied = None;
         loop {
-            if answered.is_none() && (early_reply || self.complete()) {
-                answered = Some(Instant::now());
-            }
             if self.complete() && !self.output.is_empty() {
                 // A program can send its whole body and leave while waiting for its turn.
                 // The bytes it left behind are still readable, so its end shows only after
@@ -194,11 +189,11 @@ impl<'a> Post<'a> {
                 Err(error) => return Err(error),
             };
             if !reply.is_empty() {
-                if answered.is_some() {
-                    answered = Some(Instant::now());
-                }
                 client.write_all(reply)?;
                 client.flush()?;
+                if client.final_started() {
+                    replied = Some(Instant::now());
+                }
                 if client.final_started() && !self.complete() && !early_reply {
                     // No more request bytes will follow. The runner may wait for EOF
                     // before closing its side of the response.
@@ -217,22 +212,16 @@ impl<'a> Post<'a> {
                 client.head.clear();
                 return Ok(self.failure());
             } else if bytes.is_some_and(|b| !b.is_empty()) {
+                // Over TLS this counts a record once it is complete, not each byte of it.
                 uploaded = Instant::now();
             }
-            let stalled = match answered {
-                Some(since) => since.elapsed() > RUNNER_IDLE,
-                None => uploaded.elapsed() > UPLOAD_IDLE,
-            };
-            if stalled {
-                if client.final_started() {
+            if let Some(since) = replied {
+                if since.elapsed() > RUNNER_IDLE {
                     return Ok(End::Stalled);
                 }
+            } else if !self.complete() && uploaded.elapsed() > UPLOAD_IDLE {
                 client.head.clear();
-                return Ok(if answered.is_some() {
-                    End::RunnerTimeout
-                } else {
-                    End::UploadTimeout
-                });
+                return Ok(End::UploadTimeout);
             }
         }
     }
