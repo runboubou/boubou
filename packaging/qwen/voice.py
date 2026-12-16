@@ -1070,10 +1070,10 @@ def read_aloud():
 
     import numpy as np
     import soundfile
+    import soxr
     from fastapi import HTTPException, Request
     from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
     from nltk import sent_tokenize
-    from scipy.signal import resample_poly
     from starlette.datastructures import UploadFile
     from starlette.exceptions import HTTPException as StarletteHTTPException
     from starlette.formparsers import MultiPartException
@@ -1431,18 +1431,36 @@ def read_aloud():
             finally:
                 await form.close()
 
-        def transcribe(recording, response_format):
+        def decode(recording):
+            """Return the recording as one 16 kHz channel, the way the pipeline hears it, or a refusal."""
+            unreadable = invalid("file", "Send the recording as WAV, FLAC, Ogg or MP3.", "invalid_audio")
             try:
-                samples, rate = soundfile.read(recording, dtype="float32", always_2d=True)
+                source = soundfile.SoundFile(recording)
             except Exception:
-                return invalid("file", "Send the recording as WAV, FLAC, Ogg or MP3.", "invalid_audio")
-            if not len(samples):
+                return unreadable
+            with source:
+                rate = source.samplerate
+                # Decode in blocks of at most 1 Mi samples, so memory follows the 16 kHz result
+                # rather than the source.
+                size, frames, pieces = max(1, (1 << 20) // source.channels), 0, []
+                resampler = soxr.ResampleStream(rate, 16000, 1, dtype="float32") if rate != 16000 else None
+                try:
+                    while len(block := source.read(size, dtype="float32", always_2d=True)):
+                        frames += len(block)
+                        block = block.mean(axis=1)
+                        pieces.append(resampler.resample_chunk(block) if resampler else block)
+                except Exception:
+                    return unreadable
+            if not frames:
                 return invalid("file", "The recording has no audio frames.", "empty_audio")
-            # The pipeline hears one channel at 16 kHz.
-            samples = samples.mean(axis=1)
-            if rate != 16000:
-                common = math.gcd(16000, rate)
-                samples = resample_poly(samples, 16000 // common, rate // common).astype(np.float32)
+            if resampler:
+                pieces.append(resampler.resample_chunk(np.empty(0, np.float32), last=True))
+            return np.concatenate(pieces)
+
+        def transcribe(recording, response_format):
+            samples = decode(recording)
+            if not isinstance(samples, np.ndarray):
+                return samples
             # Parakeet and MLX Whisper log a failed recognition and return empty text.
             errors = []
             listener = logging.Handler(logging.ERROR)
