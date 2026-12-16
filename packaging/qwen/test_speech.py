@@ -260,7 +260,7 @@ async def check_transcriptions(app, unit):
     await refused("file", "invalid_audio", 400, ("file", "a.wav", b"RIFF not really audio"))
     await refused("file", "empty_audio", 400, ("file", "a.wav", wav_bytes(0)))
 
-    # Limits: 25 MiB of file, 600 decoded seconds and 384 kHz, each checked before recognition.
+    # Limits: 25 MiB of file, 600 decoded seconds, 192 kHz and 8 channels, each checked before recognition.
     largest = wav_bytes(6553589, 48000, 2)
     assert len(largest) == 25 * 1024 * 1024
     await refused("file", "file_too_large", 413, ("file", "a.wav", largest + b"\0"))
@@ -276,19 +276,41 @@ async def check_transcriptions(app, unit):
     unknown = bytearray(wav_bytes(limit + 1, 2000))
     # A WAV header with no length, as a streaming writer leaves it.
     unknown[4:8] = unknown[40:44] = b"\xff\xff\xff\xff"
-    with patch.object(soundfile.SoundFile, "read", counted):
+    # A header that understates the length does not shorten the count.
+    with patch.object(soundfile.SoundFile, "read", counted), \
+            patch.object(soundfile.SoundFile, "frames", property(lambda source: 1)):
         for body in (wav_bytes(limit + 1, 2000), bytes(unknown), wav_bytes(2 * limit, 2000, 3)):
             reads.clear()
             await refused("file", "audio_too_long", 413, ("file", "long.wav", body))
             # Decoding stops at the block that passes the limit, and no block exceeds 1 Mi samples.
             assert all(0 < asked <= 1 << 20 for asked, _ in reads), reads
             assert sum(got for _, got in reads) <= limit + (1 << 20), reads
-    await refused("file", "invalid_audio", 400, ("file", "a.wav", wav_bytes(10, 384001)))
-    for body, frames in ((largest, 2184530), (wav_bytes(limit, 2000), 600 * 16000), (wav_bytes(384, 384000), 16)):
+    await refused("file", "invalid_audio", 400, ("file", "a.wav", wav_bytes(10, 192001)))
+    await refused("file", "invalid_audio", 400, ("file", "a.wav", wav_bytes(10, 16000, 9)))
+    # One frame at 48 kHz rounds to no samples at 16 kHz.
+    await refused("file", "empty_audio", 400, ("file", "a.wav", wav_bytes(1, 48000)))
+    for body, frames, level in ((largest, 2184530, 2000), (wav_bytes(limit, 2000), 600 * 16000, 1000),
+                                (wav_bytes(192, 192000), 16, None), (wav_bytes(1600, 16000, 8), 1600, 8000)):
         heard.clear()
         head, content = await post(*multipart(("file", "a.wav", body)))
         assert head["status"] == 200, content
         assert len(heard) == 1 and abs(len(heard[0].audio) - frames) <= 1, len(heard[0].audio)
+        if level:
+            # Resampling rings for a few hundred samples at each end.
+            edge = min(1000, frames // 8)
+            middle = heard[0].audio[edge:-edge] * 32768
+            assert np.allclose(middle, level, atol=1), (frames, middle.min(), middle.max())
+
+    # An MP3 longer than one decoding block decodes as it would in one read.
+    tone = (0.3 * np.sin(np.arange(70 * 16000) * (2 * np.pi * 440 / 16000))).astype(np.float32)
+    mp3 = io.BytesIO()
+    soundfile.write(mp3, tone, 16000, format="MP3")
+    whole = soundfile.read(io.BytesIO(mp3.getvalue()), dtype="float32")[0]
+    heard.clear()
+    head, content = await post(*multipart(("file", "a.mp3", mp3.getvalue())))
+    assert head["status"] == 200, content
+    assert len(heard[0].audio) == len(whole) > 1 << 20
+    assert np.allclose(heard[0].audio, whole, atol=1e-6), np.abs(heard[0].audio - whole).max()
 
     # Neutral settings and unrelated metadata, even repeated, are accepted in any order.
     stereo = ("file", "b.wav", wav_bytes(4800, 48000, 2))
