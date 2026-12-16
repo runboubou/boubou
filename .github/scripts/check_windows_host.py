@@ -24,15 +24,16 @@ def check(exe, work):
     pin = hashlib.sha256(index.read_bytes()).hexdigest()
     runner = stage.rename(private / "moved runner")
 
-    def command(root=runner, manifest=index, digest=pin):
-        return [exe, "verify", root, manifest, "--index-sha256", digest]
+    def command(root=runner, manifest=index, digest=pin, verb="verify"):
+        return [exe, verb, root, manifest, "--index-sha256", digest]
 
     def run(args, expected):
-        result = subprocess.run(args, capture_output=True)
+        result = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL)
         if b"private" in result.stdout + result.stderr:
             raise AssertionError("The host printed a private path")
         if result.returncode != expected:
             raise AssertionError(f"Expected status {expected}, received {result.returncode}")
+        return result
 
     def junction(link, target):
         subprocess.run(["cmd", "/d", "/c", "mklink", "/J", link, target],
@@ -59,6 +60,27 @@ def check(exe, work):
     junction(alias, runner)
     run(command(root=alias), 1)
     run(command(), 0)
+
+    # `run` verifies the installation before it selects an adapter or opens audio.
+    run([exe, "run"], 2)
+    run([exe, "run", "--help"], 0)
+    run(command(verb="run") + ["--decision-model", private / "missing"], 2)
+
+    # CI has no NVIDIA adapter or audio output, so the reason, not the status, shows
+    # that verification refused the installation.
+    def refused(args, *reasons):
+        last = run(args, 1).stderr.splitlines()[-1]
+        if last not in [b"boubou: " + reason.encode() for reason in reasons]:
+            raise AssertionError("run must refuse the installation before it starts")
+
+    refused(command(digest="0" * 64, verb="run"),
+            "The T1 index does not match the trusted digest.")
+    python.write_bytes(b"PYTHON")
+    refused(command(verb="run"), "The installed T1 runner does not match the index.")
+    python.write_bytes(FILES["py/python.exe"])
+    refused(command(root=alias, verb="run"), "Expected a local T1 runner.",
+            "The installed T1 runner does not match the index.")
+
     original = (runner / "py").rename(work / "original")
     junction(runner / "py", original)
     run(command(), 1)

@@ -33,21 +33,42 @@ fn main() -> std::process::ExitCode {
             #[arg(long, value_name = "DIR")]
             decision_model: Option<PathBuf>,
         },
+        /// Talk with a verified Windows T1 runner by typing. Replies are spoken.
+        Run {
+            runner: PathBuf,
+            index: PathBuf,
+            /// SHA-256 of the index from a trusted source.
+            #[arg(long, value_name = "DIGEST")]
+            index_sha256: String,
+        },
     }
 
-    let Cli::Verify {
-        runner,
-        index,
-        index_sha256,
-        decision_model,
-    } = match Cli::try_parse() {
-        Ok(args) => args,
+    let (runner, index, index_sha256, decision_model) = match Cli::try_parse() {
+        Ok(Cli::Verify {
+            runner,
+            index,
+            index_sha256,
+            decision_model,
+        }) => (runner, index, index_sha256, decision_model),
+        Ok(Cli::Run {
+            runner,
+            index,
+            index_sha256,
+        }) => {
+            return match windows::console::run(&runner, &index, &index_sha256) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    let _ = writeln!(std::io::stderr(), "boubou: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Err(help) if !help.use_stderr() => help.exit(),
         Err(_) => {
             // Parser errors can include the argument that failed.
             let _ = writeln!(
                 std::io::stderr(),
-                "Usage: boubou verify <RUNNER> <INDEX> --index-sha256 <DIGEST> [--decision-model <DIR>]"
+                "Usage: boubou verify <RUNNER> <INDEX> --index-sha256 <DIGEST> [--decision-model <DIR>]\n       boubou run <RUNNER> <INDEX> --index-sha256 <DIGEST>"
             );
             return ExitCode::from(2);
         }
