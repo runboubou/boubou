@@ -1291,8 +1291,10 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         # never does.
         for name in ("fastapi", "fastapi.responses", "nltk", "numpy", "scipy", "scipy.signal",
                      "soundfile", "speech_to_speech.api", "speech_to_speech.pipeline",
+                     "speech_to_speech.pipeline.console", "speech_to_speech.pipeline.events",
                      "speech_to_speech.pipeline.messages", "speech_to_speech.STT",
                      "speech_to_speech.STT.base_stt_handler",
+                     "speech_to_speech.TTS", "speech_to_speech.TTS.qwen3_tts_handler",
                      "speech_to_speech.api.openai_realtime.handlers.audio",
                      "speech_to_speech.pipeline.speculative_turns", "speech_to_speech.VAD",
                      "speech_to_speech.VAD.vad_handler"):
