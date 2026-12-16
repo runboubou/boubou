@@ -30,3 +30,7 @@ mod playback;
 #[cfg(any(windows, all(test, target_os = "linux")))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod reply;
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod turn;
