@@ -53,27 +53,6 @@ fn instant() -> FakeSink {
     }
 }
 
-#[derive(Default)]
-struct Script {
-    events: VecDeque<Result<Value, &'static str>>,
-    sent: Vec<Value>,
-}
-
-impl Runner for Script {
-    fn read(&mut self) -> Result<Option<Value>> {
-        match self.events.pop_front() {
-            Some(Ok(event)) => Ok(Some(event)),
-            Some(Err(message)) => Err(anyhow!(message)),
-            None => Ok(None),
-        }
-    }
-
-    fn send_event(&mut self, event: Value) -> Result<()> {
-        self.sent.push(event);
-        Ok(())
-    }
-}
-
 #[test]
 fn the_request_is_one_typed_message_and_a_spoken_reply_without_tools() {
     assert_eq!(

@@ -1,0 +1,278 @@
+use super::*;
+use crate::windows::playback::PlaybackError;
+use crate::windows::turn::{FakeSink, Script, request};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+fn reply(id: &str, words: &[&str], pcm: &[i16]) -> Vec<Result<Value, &'static str>> {
+    let mut events = vec![json!({"type":"response.created","response":{"id":id}})];
+    let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+    events.push(
+        json!({"type":"response.output_audio.delta","response_id":id,
+        "delta":STANDARD.encode(bytes)}),
+    );
+    events.extend(words.iter().map(|word| {
+        json!({"type":"response.output_audio_transcript.delta","response_id":id,"delta":word})
+    }));
+    events.push(json!({"type":"response.done","response":{"id":id,"status":"completed"}}));
+    events.into_iter().map(Ok).collect()
+}
+
+/// Lines typed before the input closed.
+fn typed(lines: &[&str]) -> Receiver<io::Result<String>> {
+    let (send, receive) = mpsc::channel();
+    for line in lines {
+        send.send(Ok(line.to_string())).unwrap();
+    }
+    receive
+}
+
+fn instant() -> FakeSink {
+    FakeSink {
+        instant: true,
+        ..FakeSink::default()
+    }
+}
+
+fn talk(
+    runner: &mut impl Runner,
+    sink: &mut impl Sink,
+    input: &Receiver<io::Result<String>>,
+) -> (Result<()>, String) {
+    let mut out = Vec::new();
+    let result = converse(
+        &mut Conversation::new(Instant::now()),
+        runner,
+        sink,
+        input,
+        &mut out,
+        Instant::now,
+    );
+    (result, String::from_utf8(out).unwrap())
+}
+
+/// A speaker that plays one sample each time the conversation looks at it.
+#[derive(Clone, Default)]
+struct Draining(Rc<Cell<usize>>);
+
+impl Sink for Draining {
+    fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
+        self.0.set(self.0.get() + pcm.len());
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<(), PlaybackError> {
+        self.0.set(0);
+        Ok(())
+    }
+
+    fn pending_samples(&self) -> Result<usize, PlaybackError> {
+        let pending = self.0.get();
+        self.0.set(pending.saturating_sub(1));
+        Ok(pending)
+    }
+
+    fn check(&self) -> Result<(), PlaybackError> {
+        Ok(())
+    }
+}
+
+/// Answers each `response.create` with the next reply, and records how much
+/// reply audio was still queued whenever an event was sent.
+struct Watched {
+    script: Script,
+    replies: VecDeque<Vec<Result<Value, &'static str>>>,
+    speaker: Draining,
+    queued_at_send: Vec<usize>,
+}
+
+impl Runner for Watched {
+    fn read(&mut self) -> Result<Option<Value>> {
+        self.script.read()
+    }
+
+    fn send_event(&mut self, event: Value) -> Result<()> {
+        self.queued_at_send.push(self.speaker.0.get());
+        if event["type"] == "response.create" {
+            let reply = self.replies.pop_front().unwrap_or_default();
+            self.script.events.extend(reply);
+        }
+        self.script.send_event(event)
+    }
+}
+
+#[test]
+fn each_line_gets_its_spoken_reply_in_order() {
+    let mut runner = Script::default();
+    runner
+        .events
+        .extend(reply("a", &["One", ", two."], &[1; 3_000]));
+    runner.events.extend(reply("b", &["Yes."], &[-1; 10]));
+    let mut sink = instant();
+    let (result, out) = talk(&mut runner, &mut sink, &typed(&["Count to two.", "Again."]));
+    result.unwrap();
+    assert_eq!(out, "One, two.\nYes.\n");
+    assert_eq!(
+        runner.sent,
+        [request("Count to two."), request("Again.")].concat()
+    );
+    assert_eq!(sink.played, [vec![1; 3_000], vec![-1; 10]].concat());
+}
+
+#[test]
+fn a_line_typed_during_a_reply_waits_until_it_has_played() {
+    let speaker = Draining::default();
+    let mut runner = Watched {
+        script: Script::default(),
+        replies: [
+            reply("a", &["One."], &[1; 40]),
+            reply("b", &["Two."], &[2; 40]),
+        ]
+        .into(),
+        speaker: speaker.clone(),
+        queued_at_send: Vec::new(),
+    };
+    // Both lines were typed before the first reply arrived.
+    let (result, out) = talk(
+        &mut runner,
+        &mut speaker.clone(),
+        &typed(&["First.", "Second."]),
+    );
+    result.unwrap();
+    assert_eq!(out, "One.\nTwo.\n");
+    assert_eq!(runner.queued_at_send, [0; 4]);
+    assert_eq!(
+        runner.script.sent,
+        [request("First."), request("Second.")].concat()
+    );
+    assert!(runner.script.events.is_empty());
+}
+
+#[test]
+fn the_end_of_input_lets_the_last_reply_finish_playing() {
+    let speaker = Draining::default();
+    let mut runner = Script::default();
+    runner.events.extend(reply("a", &["Bye."], &[3; 100]));
+    let (result, out) = talk(&mut runner, &mut speaker.clone(), &typed(&["Bye."]));
+    result.unwrap();
+    assert_eq!(out, "Bye.\n");
+    assert_eq!(speaker.0.get(), 0);
+    assert!(runner.events.is_empty());
+
+    // Input that ends at once sends nothing.
+    let mut runner = Script::default();
+    let (result, out) = talk(&mut runner, &mut instant(), &typed(&[]));
+    result.unwrap();
+    assert_eq!(out, "");
+    assert!(runner.sent.is_empty());
+}
+
+#[test]
+fn blank_lines_send_nothing_and_lines_are_trimmed() {
+    let mut runner = Script::default();
+    runner.events.extend(reply("a", &["Hi."], &[]));
+    let (result, out) = talk(&mut runner, &mut instant(), &typed(&["", "   ", " Hi\r"]));
+    result.unwrap();
+    assert_eq!(runner.sent, request("Hi"));
+    assert_eq!(out, "Hi.\n");
+}
+
+#[test]
+fn an_input_error_ends_in_fixed_words() {
+    let (send, input) = mpsc::channel();
+    send.send(Err(io::Error::other("private-typed-text")))
+        .unwrap();
+    let mut runner = Script::default();
+    let (result, _) = talk(&mut runner, &mut instant(), &input);
+    assert_eq!(result.unwrap_err().to_string(), "Cannot read typed input.");
+    assert!(runner.sent.is_empty());
+}
+
+#[test]
+fn detected_speech_marks_the_reply_interrupted() {
+    let mut runner = Script::default();
+    let speech = json!({"type":"input_audio_buffer.speech_started"});
+    let mut events = reply("a", &["One"], &[1; 10]);
+    events.insert(3, Ok(speech));
+    events.insert(
+        4,
+        Ok(json!({"type":"response.output_audio_transcript.delta",
+        "response_id":"a","delta":", two."})),
+    );
+    runner.events.extend(events);
+    let (result, out) = talk(&mut runner, &mut FakeSink::default(), &typed(&["Count."]));
+    result.unwrap();
+    assert_eq!(out, "One [interrupted]\n");
+}
+
+#[test]
+fn runner_errors_end_the_conversation_unchanged() {
+    let mut runner = Script::default();
+    runner
+        .events
+        .extend(reply("a", &["One"], &[1; 10]).into_iter().take(3));
+    runner.events.push_back(Err("The T1 runner stopped."));
+    let (result, out) = talk(&mut runner, &mut instant(), &typed(&["private-typed-text"]));
+    assert_eq!(result.unwrap_err().to_string(), "The T1 runner stopped.");
+    assert_eq!(out, "One");
+}
+
+#[test]
+fn a_reply_that_never_comes_fails_after_the_stall_bound() {
+    let mut runner = Script::default();
+    let start = Instant::now();
+    let mut ticks = 0;
+    let clock = || {
+        ticks += 1;
+        start + Duration::from_secs(ticks)
+    };
+    let mut out = Vec::new();
+    let error = converse(
+        &mut Conversation::new(start),
+        &mut runner,
+        &mut instant(),
+        &typed(&["Hello."]),
+        &mut out,
+        clock,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The voice reply stopped making progress. Restart the conversation."
+    );
+    assert!(out.is_empty());
+}
+
+/// Refuses every write, as a closed console does.
+struct Closed;
+
+impl Write for Closed {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_closed_console_ends_the_conversation() {
+    let mut runner = Script::default();
+    runner.events.extend(reply("a", &["One."], &[]));
+    let result = converse(
+        &mut Conversation::new(Instant::now()),
+        &mut runner,
+        &mut instant(),
+        &typed(&["First.", "Second."]),
+        &mut Closed,
+        Instant::now,
+    );
+    assert!(result.is_err());
+    assert_eq!(runner.sent, request("First."));
+}
