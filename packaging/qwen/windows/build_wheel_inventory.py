@@ -20,6 +20,7 @@ LOCK = build_runtime.HERE / "requirements.lock"
 SITE = "Lib/site-packages"
 LOADER = "sklearn/_distributor_init.py"
 REMOVED = {"sklearn/.libs/msvcp140.dll", "sklearn/.libs/vcomp140.dll"}
+NOTICE = re.compile(r"licen[cs]e|copying|notice|copyright|third[-_. ]?party", re.IGNORECASE)
 
 
 def canonical(name):
@@ -98,11 +99,41 @@ def metadata(archive, wheel, files):
     if (headers.defects or len(headers.get_all("Name", [])) != 1
             or len(headers.get_all("Metadata-Version", [])) != 1
             or not re.fullmatch(r"[0-9]+\.[0-9]+", headers["Metadata-Version"])
+            or len(headers.get_all("License-Expression", [])) > 1
             or canonical(headers["Name"]) != canonical(name) or headers.get_all("Version") != [version]):
         raise ValueError(f"Wheel metadata mismatch: {wheel}")
     if canonical(name) == "scikit-learn" and not REMOVED.union({LOADER}).issubset(files):
         raise ValueError("Missing scikit-learn preload files")
-    return headers
+    return headers, path.rsplit("/", 1)[0]
+
+
+def notices(archive, files, headers, directory, texts):
+    def collect(member):
+        data = archive.read(member)
+        if not data.strip():
+            raise ValueError(f"Empty notice: {member}")
+        digest = hashlib.sha256(data).hexdigest()
+        target = texts / digest
+        if not target.exists():
+            target.write_bytes(data)
+        return {"member": member, "size": len(data), "sha256": digest}
+
+    folders = [f"{directory}/licenses"]
+    # Older metadata occurs both in the modern layout and directly under .dist-info.
+    if tuple(map(int, headers["Metadata-Version"].split("."))) < (2, 4):
+        folders.append(directory)
+    declared = []
+    for reference in headers.get_all("License-File", []):
+        matches = [f"{folder}/{reference}" for folder in folders if f"{folder}/{reference}" in files]
+        if len(matches) != 1:
+            raise ValueError(f"Missing or ambiguous License-File in {directory}: {reference}")
+        declared.append({"reference": reference, **collect(matches[0])})
+    resolved = {item["member"] for item in declared}
+    candidates = [
+        collect(name) for name in files
+        if name not in resolved and NOTICE.search(name.rsplit("/", 1)[-1])
+    ]
+    return declared, candidates
 
 
 def fingerprint(stream):
@@ -193,23 +224,31 @@ def reconcile(root, expected):
         raise ValueError(f"Missing installed file: {expected[min(expected)][0]}")
 
 
-def inventory(wheels, root, work):
-    expected, distributions, native = {}, [], []
+def inventory(wheels, root, report):
+    texts = report / "texts"
+    texts.mkdir()
+    expected, distributions, native, undeclared = {}, [], [], []
     for archive, wheel, requirement, digest in locked_wheels(wheels):
         files = members(archive, allow_directories=True)
-        headers = metadata(archive, wheel, files)
+        headers, directory = metadata(archive, wheel, files)
         name = headers["Name"]
+        declared, candidates = notices(archive, files, headers, directory, texts)
         installed, omitted = installed_files(archive, files, expected)
         distributions.append({
             "name": name, "version": headers["Version"], "requirement": requirement,
-            "wheel": wheel, "sha256": digest, "installed": installed, "omitted": omitted,
+            "wheel": wheel, "sha256": digest, "metadata_version": headers["Metadata-Version"],
+            "license_expression": headers.get("License-Expression"), "license_files": declared,
+            "notice_candidates": candidates, "installed": installed, "omitted": omitted,
         })
-        for item in installed:
-            if item.get("member", item["path"]).lower().endswith((".dll", ".pyd", ".exe")):
-                native.append({"distribution": name, **item})
+        binaries = [
+            item for item in installed if item.get("member", item["path"]).lower().endswith((".dll", ".pyd", ".exe"))
+        ]
+        native.extend({"distribution": name, **item} for item in binaries)
+        if not declared:
+            undeclared.append({"distribution": name, "native_files": len(binaries)})
 
     helpers = []
-    with TemporaryDirectory(dir=work) as scripts:
+    with TemporaryDirectory(dir=report.parent) as scripts:
         build_runtime.stage_scripts(Path(scripts))
         for path in sorted(Path(scripts).iterdir(), key=lambda p: p.name):
             with path.open("rb") as stream:
@@ -217,7 +256,8 @@ def inventory(wheels, root, work):
     reconcile(root, expected)
     return {
         "version": 1, "profile": "T1", "review": "pending", "deps_zip_sha256": build_runtime.DEPS_SHA256,
-        "distributions": distributions, "native_files": native, "helpers": helpers,
+        "without_license_file": undeclared, "distributions": distributions,
+        "native_files": native, "helpers": helpers,
     }
 
 
@@ -229,7 +269,7 @@ def build(wheels, root, output):
     with TemporaryDirectory(dir=output.parent, prefix=".inventory-") as work:
         report = Path(work) / "report"
         report.mkdir()
-        data = inventory(wheels, root, work)
+        data = inventory(wheels, root, report)
         with (report / "inventory.json").open("x", encoding="utf-8", newline="\n") as stream:
             json.dump(data, stream, indent=2)
             stream.write("\n")
