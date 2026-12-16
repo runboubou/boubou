@@ -134,6 +134,24 @@ fn enter_submits_only_audio_captured_during_the_recording() {
 }
 
 #[test]
+fn a_release_before_any_audio_ends_the_recording_without_audio() {
+    let start = Instant::now();
+    let end = start + Duration::from_millis(5);
+    let mut input = recording(start, Some(end));
+    let mut panel = Panel::new(true);
+    assert!(
+        matches!(input.frame(frame(end + Duration::from_millis(15), 1), &mut panel).unwrap(), Some(Segment::End(pcm)) if pcm.is_empty())
+    );
+    assert!(!input.active());
+    assert!(
+        input
+            .frame(frame(end + Duration::from_millis(35), 2), &mut panel)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn a_route_change_ends_captured_speech_but_never_submits_an_empty_turn() {
     let now = Instant::now();
     let mut panel = Panel::new(false);
@@ -409,4 +427,50 @@ fn the_shared_flag_stops_the_loop_when_the_controls_never_answer() {
     assert_eq!(controls.pass, 4);
     assert!(device.queued.is_empty(), "stopping clears playback");
     assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
+}
+
+#[test]
+fn a_scripted_tap_sends_nothing_and_the_next_press_starts_a_new_turn() {
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
+    let mut chat = Chat(log.clone());
+    let mut device = Speakers::default();
+    let (frames, captured) = std::sync::mpsc::channel();
+    let stopped = AtomicBool::new(false);
+    let mut controls = script(|pass| match pass {
+        // Press and release before any audio arrives.
+        0 | 1 => Some(Intent::Talk),
+        2 => {
+            after_release(&frames, 1);
+            None
+        }
+        3..6 => None,
+        // This press starts a turn rather than releasing the tap.
+        6 => Some(Intent::Talk),
+        7 => {
+            send(&frames, Instant::now(), 2);
+            None
+        }
+        8 => Some(Intent::Talk),
+        9 => {
+            after_release(&frames, 3);
+            None
+        }
+        10..14 => None,
+        _ => Some(Intent::Stop),
+    });
+    drive(
+        Model::liquid(&mut chat),
+        &mut device,
+        &captured,
+        &stopped,
+        true,
+        None,
+        &mut controls,
+    )
+    .unwrap();
+
+    let log = log.borrow();
+    assert_eq!(log.appended, [2; FRAME]);
+    assert_eq!(log.finished, 1);
+    assert_eq!(device.played, [1; 10]);
 }

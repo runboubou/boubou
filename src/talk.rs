@@ -29,7 +29,8 @@ pub enum Note {
     Recording,
     /// Manual mode: the recording went to a runner, which answers only speech it heard.
     Sent,
-    NoAudioYet,
+    /// Manual mode: the key was released before any audio arrived.
+    NothingRecorded,
     InputQueueFull,
     ContextCleared,
     Thinking,
@@ -114,9 +115,7 @@ impl Panel {
                 Note::Resumed => "\r\nListening…\r\n",
                 Note::Interrupted => "\r\n[Interrupted]\r\n",
                 Note::Recording => "\r\nRecording… Press Enter to send.\r\n",
-                Note::NoAudioYet => {
-                    "\r\nNo audio received yet. Keep recording, then press Enter to send.\r\n"
-                }
+                Note::NothingRecorded => "\r\nNothing recorded. Press Enter to try again.\r\n",
                 Note::InputQueueFull => "\r\nInput queue full. Try again after a reply.\r\n",
                 Note::ContextCleared => "\r\n[Earlier conversation context cleared.]\r\n",
                 Note::Thinking => "\r\nThinking…\r\n",
@@ -150,9 +149,10 @@ impl Panel {
                 live.end_line();
             }
             Note::Sent => live.mic = Mic::Idle,
-            Note::NoAudioYet => live.commit(&format!(
-                "{DIM}No audio yet. Keep talking, then press ↵ to send."
-            )),
+            Note::NothingRecorded => {
+                live.mic = Mic::Idle;
+                live.commit(&format!("{DIM}Nothing recorded. Press ↵ to try again."));
+            }
             Note::InputQueueFull => {
                 live.commit(&format!("{DIM}Input queue full. Try again after a reply."))
             }
