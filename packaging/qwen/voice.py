@@ -971,9 +971,9 @@ def read_aloud():
     voices = {v["id"]: v["name"] for v in json.loads(catalog)["voices"]} if catalog else {"default": None}
     default = next(iter(voices))
 
-    def invalid(param, message, code="invalid_request"):
+    def invalid(param, message, code="invalid_request", status=400):
         error = {"type": "invalid_request_error", "code": code, "param": param, "message": message}
-        return JSONResponse({"error": error}, status_code=400, headers={"Cache-Control": "no-store"})
+        return JSONResponse({"error": error}, status_code=status, headers={"Cache-Control": "no-store"})
 
     def wait_for_idle(unit):
         # A conversation or reading that just disconnected can still be releasing the pipeline.
@@ -1098,25 +1098,25 @@ def read_aloud():
                     await super().stream_response(send)
 
         @app.post("/v1/audio/speech")
-        async def speech(body: Request):
+        async def speech(request: Request):
+            media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+            if not re.fullmatch(r"application/(?:[^/,\s]+\+)?json", media):
+                return invalid(None, "Send speech with Content-Type: application/json.", "unsupported_media_type", 415)
             # A dict would silently discard repeated controls. Only the outer
             # object selects a voice, whatever fields SDK metadata may contain.
-            media = body.headers.get("content-type", "").partition(";")[0].strip().lower()
-            if not re.fullmatch(r"application/(?:[^/]+\+)?json", media):
-                return invalid(None, "Send a JSON object with Content-Type: application/json.")
             try:
-                pairs = json.loads(await body.body(), object_pairs_hook=tuple)
+                pairs = json.loads(await request.body(), object_pairs_hook=tuple)
             except (ValueError, RecursionError):
                 pairs = None
             if not isinstance(pairs, tuple):
                 return invalid(None, "Send a JSON object.")
-            request = {}
+            fields = {}
             for key, value in pairs:
-                if key in ("voice", "strict_voice") and key in request:
+                if key in ("voice", "strict_voice") and key in fields:
                     return invalid(key, f"Send {key} only once.")
-                request[key] = value
-            text, wanted = request.get("input"), request.get("response_format", "wav")
-            stream = request.get("stream", False)
+                fields[key] = value
+            text, wanted = fields.get("input"), fields.get("response_format", "wav")
+            stream = fields.get("stream", False)
             if not isinstance(text, str) or not text.strip():
                 raise HTTPException(400, "Put the text to read in `input`.")
             if wanted not in ("wav", "pcm"):
@@ -1124,7 +1124,7 @@ def read_aloud():
             if not isinstance(stream, bool):
                 raise HTTPException(400, "Set `stream` to true or false.")
 
-            name, strict = request.get("voice", ""), request.get("strict_voice", False)
+            name, strict = fields.get("voice", ""), fields.get("strict_voice", False)
             if not isinstance(name, str):
                 return invalid("voice", "Set voice to a listed ID string.")
             if not isinstance(strict, bool):

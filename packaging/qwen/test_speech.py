@@ -107,11 +107,12 @@ async def check(named_voices, folder, language="english"):
     scope.reset()
     assert not list(voice.process(TTSInput(text="Old.", cancel_generation=0)))
 
-    def post(raw=None, **fields):
+    def post(raw=None, media=b"application/json", **fields):
         incoming, outgoing = asyncio.Queue(), asyncio.Queue()
         scope = {"type": "http", "method": "POST", "path": "/v1/audio/speech", "query_string": b"",
-                 "headers": [(b"content-type", b"application/json"), (b"boubou-runner-key", RUNNER_KEY)],
-                 "asgi": {"spec_version": "2.3"}}
+                 "headers": [(b"boubou-runner-key", RUNNER_KEY)], "asgi": {"spec_version": "2.3"}}
+        if media is not None:
+            scope["headers"].append((b"content-type", media))
         incoming.put_nowait({"type": "http.request", "body": raw or json.dumps(fields).encode()})
         return asyncio.create_task(app(scope, incoming.get, outgoing.put)), incoming, outgoing
 
@@ -125,19 +126,21 @@ async def check(named_voices, folder, language="english"):
         assert head["status"] == 200
         assert [value for k, value in head["headers"] if k.lower() == b"boubou-voice"] == [name.lower().encode()]
 
-    async def refused(param, code="invalid_request", **fields):
+    async def refused(param, code="invalid_request", status=400, **fields):
         task, _, received = post(input="Hello.", **fields)
         await task
         assert voice.queue_in.empty()
         head = received.get_nowait()
         headers = dict(head["headers"])
-        assert head["status"] == 400 and headers[b"cache-control"] == b"no-store"
+        assert head["status"] == status and headers[b"cache-control"] == b"no-store"
         assert headers[b"content-type"] == b"application/json" and b"boubou-voice" not in headers
         error = json.loads(received.get_nowait()["body"])["error"]
         assert error["type"] == "invalid_request_error" and error["code"] == code
         assert error["param"] == param and error["message"] and received.empty()
         return error
 
+    for media in (None, b"text/plain", b"application/octet-stream", b"text/foo+json"):
+        await refused(None, "unsupported_media_type", 415, media=media, strict_voice=True)
     missing = await refused("voice", "voice_not_found", strict_voice=True)
     for name in ("", " \t", "private", "typo", "Aiden", "default", "Kiki", f" {startup[0]} "):
         assert await refused("voice", "voice_not_found", voice=name, strict_voice=True, stream=True) == missing
@@ -148,6 +151,7 @@ async def check(named_voices, folder, language="english"):
     await refused("strict_voice", strict_voice="false")
     await refused("voice", raw=br'{"input":"Hi.","voice":"private","vo\u0069ce":"Vivian"}')
     await refused("strict_voice", raw=b'{"input":"Hi.","strict_voice":true,"strict_voice":false}')
+    await refused("strict_voice", raw=b'{"input":"Hi.","strict_voice":true,"strict_voice":true}')
 
     task, client, _ = post(input="Already skipped.", stream=True)
     client.put_nowait({"type": "http.disconnect"})
@@ -184,7 +188,8 @@ async def check(named_voices, folder, language="english"):
     for fields in ({"stream": True, "response_format": "pcm"}, {"stream": True},
                    {"stream": False, "response_format": "pcm"}, {}):
         name = ("Vivian" if fields.get("stream") else "Serena") if named_voices else "Kiki"
-        task, _, received = post(input="Hello.", voice=name.swapcase(), strict_voice=True,
+        media = b"Application/JSON; charset=utf-8" if fields.get("stream") else b"application/vnd.test+json"
+        task, _, received = post(input="Hello.", voice=name.swapcase(), strict_voice=True, media=media,
                                  model="boubou", metadata={"voice": None, "strict_voice": 0}, **fields)
         sentence, end = await take(), await take()
         assert isinstance(end, EndOfResponse)
@@ -290,13 +295,19 @@ if __name__ == "__main__":
             lookup = Mock(wraps=entry["cloned"])
             entry["configure_server"].__globals__["cloned"] = lookup
         entry["voice"].wait_for_speech(RUNNER_KEY)
-        # A subset deliberately omits one of Qwen's built-in speakers.
-        names = ["Ryan", "Vivian", "Serena"] if named else ["Kiki"]
-        catalog = {"voices": [{"id": name.lower(), "name": name} for name in names]}
-        os.environ["BOUBOU_PUBLIC_VOICES"] = json.dumps(catalog)
-        entry["voice"].read_aloud()
-        assert "BOUBOU_PUBLIC_VOICES" not in os.environ
-        asyncio.run(asyncio.wait_for(check(named, Path(directory)), timeout=20))
+
+        def launch(names, *languages):
+            catalog = {"voices": [{"id": name.lower(), "name": name} for name in names]}
+            os.environ["BOUBOU_PUBLIC_VOICES"] = json.dumps(catalog)
+            with patch.object(server, "create_app", server.create_app):
+                entry["voice"].read_aloud()
+                assert "BOUBOU_PUBLIC_VOICES" not in os.environ
+                for language in languages:
+                    case = check(len(names) > 1, Path(directory), language)
+                    asyncio.run(asyncio.wait_for(case, timeout=20))
+
+        launch(["Kiki"], "english")
         if named:
-            asyncio.run(asyncio.wait_for(check(named, Path(directory), "german"), timeout=20))
+            # A subset deliberately omits one of Qwen's built-in speakers.
+            launch(["Ryan", "Vivian", "Serena"], "english", "german")
             lookup.assert_not_called()
