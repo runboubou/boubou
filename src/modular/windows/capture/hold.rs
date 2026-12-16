@@ -23,7 +23,8 @@ pub(in crate::windows) enum EndReason {
     Limit,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+#[derive(Eq, PartialEq)]
 pub(in crate::windows) struct Recording<'a> {
     pub press: Press,
     pub start: StreamInstant,
@@ -34,7 +35,8 @@ pub(in crate::windows) struct Recording<'a> {
     pub capacity_limited: bool,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+#[derive(Eq, PartialEq)]
 pub(in crate::windows) enum Outcome<'a> {
     Pending,
     Recording(Recording<'a>),
@@ -97,7 +99,6 @@ struct Active {
     press: Press,
     started_at: Instant,
     deadline: Instant,
-    observed_at: Instant,
     start: StreamInstant,
     ceiling: StreamInstant,
     release: Option<Release>,
@@ -105,8 +106,11 @@ struct Active {
 }
 
 impl Active {
-    fn time_error(&self, now: Instant) -> Option<CaptureError> {
-        if now < self.observed_at || self.release.is_some_and(|release| now < release.at) {
+    fn time_error(&self, now: Instant, processed_through: Option<Instant>) -> Option<CaptureError> {
+        if now < self.started_at
+            || processed_through.is_some_and(|previous| now < previous)
+            || self.release.is_some_and(|release| now < release.at)
+        {
             return Some(CaptureError::InvalidClock);
         }
         let endpoint = self
@@ -122,19 +126,13 @@ impl Active {
     }
 }
 
-struct AwaitingRelease {
-    press: Press,
-    deadline: Instant,
-    start: StreamInstant,
-}
-
 pub(in crate::windows) struct Hold {
     converter: Converter,
     storage: Storage,
     last_sequence: Option<u64>,
-    polled_through: Option<Instant>,
+    processed_through: Option<Instant>,
     active: Option<Active>,
-    awaiting_release: Option<AwaitingRelease>,
+    awaiting_release: Option<Press>,
     discarded: Option<(Press, Option<CaptureError>)>,
 }
 
@@ -144,7 +142,7 @@ impl Hold {
             converter: Converter::new(source, config).map_err(SetupError::Config)?,
             storage: Storage::new().map_err(SetupError::Storage)?,
             last_sequence: None,
-            polled_through: None,
+            processed_through: None,
             active: None,
             awaiting_release: None,
             discarded: None,
@@ -153,7 +151,14 @@ impl Hold {
 
     /// The caller maps the original press and original press plus 30 seconds to
     /// conservative stream bounds independently. Both bounds account for uncertainty.
-    /// Cancel the affected press if the bounds cannot be established.
+    /// Cancel the affected press if the bounds cannot be established. `started_at`
+    /// is the original event time, which can precede a processing tick.
+    ///
+    /// `Ok(false)` means the stream or sequence is stale, or this owner is still
+    /// awaiting the release of an automatically completed press. Suppressed
+    /// sequences are consumed. Only a fresh genuine press may start a hold.
+    /// A fresh press that reaches interval validation supersedes any pending
+    /// discard notification, even if its own bounds fail validation.
     pub fn begin(
         &mut self,
         press: Press,
@@ -171,8 +176,7 @@ impl Hold {
         self.last_sequence = Some(press.sequence);
         if self
             .awaiting_release
-            .as_ref()
-            .is_some_and(|waiting| waiting.press.owner == press.owner)
+            .is_some_and(|waiting| waiting.owner == press.owner)
         {
             return Ok(false);
         }
@@ -180,14 +184,12 @@ impl Hold {
         self.awaiting_release = None;
         self.discarded = None;
         self.storage.clear();
-        if self.polled_through.is_some_and(|poll| started_at < poll)
-            || previous.is_some_and(|active| {
-                started_at
-                    < active
-                        .release
-                        .map_or(active.started_at, |release| release.at)
-            })
-        {
+        if previous.is_some_and(|active| {
+            started_at
+                < active
+                    .release
+                    .map_or(active.started_at, |release| release.at)
+        }) {
             self.converter.discard();
             return Err(CaptureError::InvalidClock);
         }
@@ -195,12 +197,20 @@ impl Hold {
             self.converter.discard();
             return Err(CaptureError::InvalidClock);
         };
+        // WASAPI and Windows Instant derive elapsed time from QPC. Their origins
+        // can differ, and the owner has already inset both bounds for uncertainty.
+        if ceiling
+            .checked_duration_since(start)
+            .is_none_or(|span| span > MAX_HOLD)
+        {
+            self.converter.discard();
+            return Err(CaptureError::InvalidInterval);
+        }
         self.converter.begin(start, Some(ceiling))?;
         self.active = Some(Active {
             press,
             started_at,
             deadline,
-            observed_at: started_at,
             start,
             ceiling,
             release: None,
@@ -209,7 +219,8 @@ impl Hold {
         Ok(true)
     }
 
-    /// `now` is the current processing time, separate from CPAL's stream timestamps.
+    /// `now` is the current processing time, monotonic across pushes and polls.
+    /// CPAL's stream timestamps describe when the audio was captured and delivered.
     pub fn push<T: SizedSample>(
         &mut self,
         press: Press,
@@ -222,11 +233,11 @@ impl Hold {
         let Some(active) = self.active.as_mut().filter(|active| active.press == press) else {
             return;
         };
-        if let Some(error) = active.time_error(now) {
+        if let Some(error) = active.time_error(now, self.processed_through) {
             self.discard(press, Some(error));
             return;
         }
-        active.observed_at = now;
+        self.processed_through = Some(now);
         let storage = &mut self.storage;
         match self
             .converter
@@ -240,11 +251,10 @@ impl Hold {
     }
 
     /// `at` is the original monotonic release time and `bound` is its conservative
-    /// stream-clock mapping. Both survive queuing unchanged.
+    /// stream-clock mapping. Both survive queuing unchanged. After automatic
+    /// completion, a matching release re-arms the owner regardless of either time.
     pub fn release(&mut self, press: Press, at: Instant, bound: StreamInstant) {
-        if self.awaiting_release.as_ref().is_some_and(|waiting| {
-            waiting.press == press && at >= waiting.deadline && bound >= waiting.start
-        }) {
+        if self.awaiting_release == Some(press) {
             self.awaiting_release = None;
             return;
         }
@@ -255,14 +265,14 @@ impl Hold {
         if active.release == Some(release) {
             return;
         }
-        if at < active.started_at
-            || self.polled_through.is_some_and(|poll| at < poll)
-            || active.release.is_some()
-            || self
-                .converter
-                .confirm_end(bound.min(active.ceiling))
-                .is_err()
-        {
+        let end = bound.min(active.ceiling);
+        let valid_span = at
+            .checked_duration_since(active.started_at)
+            .is_some_and(|elapsed| {
+                end.checked_duration_since(active.start)
+                    .is_some_and(|span| span <= elapsed.min(MAX_HOLD))
+            });
+        if active.release.is_some() || !valid_span || self.converter.confirm_end(end).is_err() {
             self.discard(press, Some(CaptureError::InvalidInterval));
             return;
         }
@@ -279,11 +289,7 @@ impl Hold {
     }
 
     fn discard(&mut self, press: Press, error: Option<CaptureError>) {
-        if self
-            .awaiting_release
-            .as_ref()
-            .is_some_and(|waiting| waiting.press == press)
-        {
+        if self.awaiting_release == Some(press) {
             self.awaiting_release = None;
         }
         if self
@@ -298,20 +304,22 @@ impl Hold {
         }
     }
 
-    /// Poll independently of callbacks. Apply queued owner edges and invalidations
-    /// through `now` first. Polling at the deadline confirms the key was still held
-    /// and eligible through that deadline unless a release was already applied.
+    /// Poll independently of callbacks with monotonic processing time.
+    /// Before polling at or past the deadline with no applied release, the owner
+    /// must confirm the press remained held and eligible through the deadline,
+    /// including applying all relevant queued control edges and invalidations.
+    /// This poll can return the auto-limit recording, which is consumed once.
     pub fn poll(&mut self, now: Instant) -> Outcome<'_> {
-        if self.polled_through.is_none_or(|previous| now >= previous) {
-            self.polled_through = Some(now);
+        if let Some(active) = &self.active
+            && let Some(error) = active.time_error(now, self.processed_through)
+        {
+            self.discard(active.press, Some(error));
         }
-        if let Some(active) = &mut self.active {
-            if let Some(error) = active.time_error(now) {
-                let press = active.press;
-                self.discard(press, Some(error));
-            } else {
-                active.observed_at = now;
-            }
+        if self
+            .processed_through
+            .is_none_or(|previous| now >= previous)
+        {
+            self.processed_through = Some(now);
         }
         if let Some((press, error)) = self.discarded.take() {
             return Outcome::Discarded(press, error);
@@ -344,11 +352,7 @@ impl Hold {
             return Outcome::Discarded(active.press, Some(error));
         }
         if active.release.is_none() {
-            self.awaiting_release = Some(AwaitingRelease {
-                press: active.press,
-                deadline: active.deadline,
-                start: active.start,
-            });
+            self.awaiting_release = Some(active.press);
         }
         if storage.samples.iter().all(|&sample| sample == 0) {
             storage.clear();

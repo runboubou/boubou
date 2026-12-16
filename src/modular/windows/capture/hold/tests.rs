@@ -116,15 +116,16 @@ fn rejects_late_reversed_and_contradictory_release() {
         assert!(hold.storage.samples.is_empty());
     }
     for (second_at, second_bound) in [
-        (base + ms(21), at(CEILING_NS + 1)),
-        (base + ms(20), at(CEILING_NS + 2)),
+        (base + MAX_HOLD + ms(1), at(CEILING_NS + 1)),
+        (base + MAX_HOLD, at(CEILING_NS + 2)),
     ] {
         let mut hold = hold(16_000);
         hold.begin(PRESS, base, at(0), at(CEILING_NS)).unwrap();
-        hold.release(PRESS, base + ms(20), at(CEILING_NS + 1));
+        hold.release(PRESS, base + MAX_HOLD, at(CEILING_NS + 1));
+        assert_eq!(hold.poll(base + MAX_HOLD), Outcome::Pending);
         hold.release(PRESS, second_at, second_bound);
         assert_eq!(
-            hold.poll(base + ms(21)),
+            hold.poll(base + MAX_HOLD + ms(1)),
             Outcome::Discarded(PRESS, Some(CaptureError::InvalidInterval))
         );
     }
@@ -182,12 +183,21 @@ fn press_identity_survives_repeat_replacement_and_same_stream_stale_work() {
         hold.input_lost(stale);
         assert_eq!(hold.begin(stale, base + ms(27), at(0), ceiling), Ok(false));
     }
+    let fresh = Press {
+        sequence: 5,
+        ..other_owner
+    };
+    assert_eq!(
+        hold.begin(Press { source: 3, ..fresh }, base + ms(28), at(0), ceiling),
+        Ok(false)
+    );
     hold.release(other_owner, base + ms(47), at(20_000_000));
     hold.push(other_owner, &[2_i16; 320], &callback(0, 0), base + ms(47));
     assert!(matches!(
         hold.poll(base + ms(47)),
         Outcome::Recording(recording) if recording.press == other_owner && recording.samples == [2; 320]
     ));
+    assert_eq!(hold.begin(fresh, base + ms(48), at(0), ceiling), Ok(true));
 }
 
 #[test]
@@ -236,14 +246,20 @@ fn expiry_is_checked_before_accepting_a_packet_or_exposing_completed_audio() {
         }
     }
 
-    // The late dispatch uses the original break time even on the first owner poll.
-    let mut hold = hold(16_000);
-    hold.begin(PRESS, base, at(0), at(CEILING_NS)).unwrap();
-    hold.release(PRESS, base + ms(20), at(20_000_000));
-    assert_eq!(
-        hold.poll(base + ms(120)),
-        Outcome::Discarded(PRESS, Some(CaptureError::DrainExpired))
-    );
+    // A queued break preserves its original expiry even after an intervening poll.
+    for malformed in [false, true] {
+        let mut hold = hold(16_000);
+        hold.begin(PRESS, base, at(0), at(CEILING_NS)).unwrap();
+        assert_eq!(hold.poll(base + ms(119)), Outcome::Pending);
+        hold.release(PRESS, base + ms(20), at(20_000_000));
+        if malformed {
+            hold.push(PRESS, &[] as &[i16], &callback(0, 0), base + ms(120));
+        }
+        assert_eq!(
+            hold.poll(base + ms(120)),
+            Outcome::Discarded(PRESS, Some(CaptureError::DrainExpired))
+        );
+    }
 }
 
 #[test]
@@ -283,12 +299,12 @@ fn limit_needs_owner_confirmation_and_matching_release_before_the_next_press() {
         hold.cancel(stale);
         hold.input_lost(stale);
     }
-    hold.release(PRESS, deadline - ms(1), ceiling);
     assert_eq!(
         hold.begin(next, deadline + ms(1), ceiling, ceiling),
         Ok(false)
     );
-    hold.release(PRESS, deadline + ms(1), ceiling);
+    // Even an earlier queued break with a bound before the start re-arms.
+    hold.release(PRESS, deadline - ms(1), at(start - 1));
     assert_eq!(hold.poll(deadline + ms(1)), Outcome::Pending);
     assert_eq!(
         hold.begin(next, deadline + ms(1), ceiling, ceiling),
@@ -346,28 +362,149 @@ fn limit_drains_and_a_coincident_release_keeps_its_earlier_safe_bound() {
 }
 
 #[test]
-fn poll_requires_ordered_owner_events_and_rejects_reversed_processing_time() {
+fn queued_press_and_release_keep_original_times_across_polls() {
     let base = Instant::now();
     let mut hold = hold(16_000);
-    hold.begin(PRESS, base, at(0), at(CEILING_NS)).unwrap();
     assert_eq!(hold.poll(base + ms(10)), Outcome::Pending);
-    hold.release(PRESS, base + ms(9), at(9_000_000));
     assert_eq!(
-        hold.poll(base + ms(11)),
-        Outcome::Discarded(PRESS, Some(CaptureError::InvalidInterval))
+        hold.begin(PRESS, base + ms(5), at(0), at(CEILING_NS)),
+        Ok(true)
     );
+    assert_eq!(hold.poll(base + ms(30)), Outcome::Pending);
+    hold.release(PRESS, base + ms(25), at(20_000_000));
+    let mut packet = [7_i16; 321];
+    packet[320] = 99;
+    hold.push(PRESS, &packet, &callback(0, 0), base + ms(31));
+    assert!(matches!(
+        hold.poll(base + ms(31)),
+        Outcome::Recording(recording) if recording.samples == [7; 320]
+    ));
+    hold.release(PRESS, base + ms(25), at(20_000_000));
+    assert_eq!(hold.poll(base + ms(32)), Outcome::Pending);
+}
 
+#[test]
+fn rejects_processing_before_a_poll_push_or_applied_release() {
+    let base = Instant::now();
+    for (reverse_push, applied_release) in [(true, false), (false, false), (false, true)] {
+        let mut capture = hold(16_000);
+        capture.begin(PRESS, base, at(0), at(CEILING_NS)).unwrap();
+        capture.push(PRESS, &[7_i16; 320], &callback(0, 0), base + ms(18));
+        let outcome = if reverse_push {
+            assert_eq!(capture.poll(base + ms(20)), Outcome::Pending);
+            capture.push(PRESS, &[8_i16], &callback(20_000_000, 0), base + ms(19));
+            capture.poll(base + ms(21))
+        } else {
+            if applied_release {
+                capture.release(PRESS, base + ms(20), at(20_000_000));
+            } else {
+                capture.push(PRESS, &[8_i16], &callback(20_000_000, 0), base + ms(20));
+            }
+            capture.poll(base + ms(19))
+        };
+        assert_eq!(
+            outcome,
+            Outcome::Discarded(PRESS, Some(CaptureError::InvalidClock))
+        );
+    }
+
+    let mut capture = hold(16_000);
+    assert_eq!(capture.poll(base + ms(20)), Outcome::Pending);
+    capture.begin(PRESS, base, at(0), at(CEILING_NS)).unwrap();
+    assert_eq!(
+        capture.poll(base + ms(19)),
+        Outcome::Discarded(PRESS, Some(CaptureError::InvalidClock))
+    );
+}
+
+#[test]
+fn fresh_press_supersedes_an_unpolled_discard() {
+    let base = Instant::now();
+    let mut capture = hold(16_000);
     let next = Press {
         sequence: 2,
         ..PRESS
     };
-    hold.begin(next, base + ms(12), at(0), at(CEILING_NS))
-        .unwrap();
-    hold.push(next, &[7_i16; 320], &callback(0, 0), base + ms(32));
+    capture.begin(PRESS, base, at(0), at(CEILING_NS)).unwrap();
+    capture.cancel(PRESS);
+    assert_eq!(capture.begin(PRESS, base, at(0), at(CEILING_NS)), Ok(false));
     assert_eq!(
-        hold.poll(base + ms(31)),
-        Outcome::Discarded(next, Some(CaptureError::InvalidClock))
+        capture.begin(next, base + ms(1), at(0), at(CEILING_NS)),
+        Ok(true)
     );
+    assert_eq!(capture.poll(base + ms(1)), Outcome::Pending);
+    capture.release(next, base + ms(1), at(0));
+    assert_eq!(capture.poll(base + ms(1)), Outcome::Empty(next));
+}
+
+#[test]
+fn rejects_mapped_spans_longer_than_the_physical_hold() {
+    let base = Instant::now();
+    let stream_start = 1_000_000_000;
+    let start = at(stream_start);
+    let mut capture = hold(16_000);
+    for (sequence, overrun) in [(1, 1), (2, 10_000_000)] {
+        let press = Press { sequence, ..PRESS };
+        assert_eq!(
+            capture.begin(press, base, start, at(stream_start + CEILING_NS + overrun)),
+            Err(CaptureError::InvalidInterval)
+        );
+        capture.push(
+            press,
+            &[99_i16; 160],
+            &callback(stream_start + CEILING_NS, 0),
+            base + MAX_HOLD,
+        );
+        assert_eq!(capture.poll(base + MAX_HOLD), Outcome::Pending);
+    }
+
+    let mut capture = hold(16_000);
+    let mut packet = [99_i16; 320];
+    packet[..80].fill(0);
+    for (sequence, physical_ms, mapped_ns) in [
+        (1, 0, 20_000_000),
+        (2, 5, 20_000_000),
+        (3, 5, 5_000_001),
+        (4, 5, 4_937_500),
+    ] {
+        let press = Press { sequence, ..PRESS };
+        let started_at = base + ms(30 * sequence);
+        let end = at(stream_start + mapped_ns);
+        capture
+            .begin(press, started_at, start, at(stream_start + CEILING_NS))
+            .unwrap();
+        capture.release(press, started_at + ms(physical_ms), end);
+        if sequence == 4 {
+            packet[..79].fill(7);
+            packet[79] = 99;
+        }
+        capture.push(
+            press,
+            &packet,
+            &callback(stream_start, 0),
+            started_at + ms(20),
+        );
+        let outcome = capture.poll(started_at + ms(20));
+        if sequence == 4 {
+            assert_eq!(
+                outcome,
+                Outcome::Recording(Recording {
+                    press,
+                    start,
+                    end,
+                    samples: &[7; 79],
+                    frame_times: &[start],
+                    reason: EndReason::Released,
+                    capacity_limited: false,
+                })
+            );
+        } else {
+            assert_eq!(
+                outcome,
+                Outcome::Discarded(press, Some(CaptureError::InvalidInterval))
+            );
+        }
+    }
 }
 
 #[test]
@@ -550,7 +687,7 @@ fn malformed_packets_and_discontinuity_discard_filter_history_and_pcm() {
     packet[975] = f32::NAN;
     hold.begin(final_press, base + ms(400), start, at(CEILING_NS))
         .unwrap();
-    hold.release(final_press, base + ms(420), end);
+    hold.release(final_press, base + ms(421), end);
     hold.push(final_press, &packet, &info, base + ms(440));
 
     let mut reference = Converter::new(SOURCE, &config).unwrap();
@@ -591,26 +728,32 @@ fn preserves_the_bounded_prefix_when_push_or_finish_runs_out_of_storage() {
         };
         let started_at = base + ms(index as u64 * 31_000);
         let deadline = started_at + MAX_HOLD;
-        // Stretch the supplied stream-clock interval to force storage saturation.
-        let end = at((MAX_SAMPLES + extra) as u64 * NATIVE_PERIOD);
+        let end = at(CEILING_NS);
         hold.begin(press, started_at, at(0), end).unwrap();
-        for second in 0..30 {
+        // Advance the packet clock by 100 ns less than nominal for enough
+        // intervals to admit exactly the requested surplus within 30 seconds.
+        let compressed_intervals =
+            ((MAX_SAMPLES - 30 * OUTPUT_RATE + extra) as u64) * (NATIVE_PERIOD / 100) + 1;
+        let capture_at =
+            |packet: u64| packet * 2 * NATIVE_PERIOD - packet.min(compressed_intervals) * 100;
+        for packet in 0.. {
+            let capture = capture_at(packet);
+            let input = if packet < (MAX_SAMPLES / 2) as u64 {
+                [11_i16, 13]
+            } else {
+                [99_i16; 2]
+            };
             hold.push(
                 press,
-                &[11_i16; OUTPUT_RATE],
-                &callback(second * 1_000_000_000, 0),
-                started_at + ms((second + 1) * 1000),
+                &input,
+                &callback(capture, 2 * NATIVE_PERIOD),
+                started_at + Duration::from_nanos(capture + 2 * NATIVE_PERIOD),
             );
+            if capture + 2 * NATIVE_PERIOD >= CEILING_NS {
+                break;
+            }
         }
-        let count = MAX_SAMPLES - 30 * OUTPUT_RATE + extra;
-        let mut tail = [13_i16; OUTPUT_FRAME + 1];
-        tail[MAX_SAMPLES - 30 * OUTPUT_RATE..].fill(99);
-        hold.push(
-            press,
-            &tail[..count],
-            &callback(CEILING_NS, 0),
-            deadline + ms(21),
-        );
+        assert_eq!(hold.converter.accepted, (MAX_SAMPLES + extra) as u128);
         assert_eq!(hold.storage.capacity_limited, extra >= 64);
         if cancel {
             hold.cancel(press);
@@ -624,8 +767,22 @@ fn preserves_the_bounded_prefix_when_push_or_finish_runs_out_of_storage() {
             };
             assert_eq!(recording.samples.len(), MAX_SAMPLES);
             assert_eq!(recording.frame_times.len(), MAX_FRAMES);
-            assert_eq!(recording.frame_times.last(), Some(&at(CEILING_NS)));
-            assert_eq!(recording.samples.last(), Some(&13));
+            assert_eq!(recording.end, end);
+            assert_eq!(recording.reason, EndReason::Limit);
+            let (pairs, remainder) = recording.samples.as_chunks::<2>();
+            assert!(remainder.is_empty());
+            assert!(pairs.iter().all(|pair| *pair == [11, 13]));
+            assert!(
+                recording
+                    .frame_times
+                    .iter()
+                    .copied()
+                    .eq(std::iter::once(at(0)).chain(
+                        (1..MAX_FRAMES).map(|frame| {
+                            at(capture_at((frame * OUTPUT_FRAME / 2) as u64) + 100)
+                        })
+                    ))
+            );
             assert_eq!(recording.capacity_limited, extra != 0);
             hold.release(press, deadline + ms(22), end);
         }
