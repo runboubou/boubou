@@ -47,16 +47,35 @@ impl Version {
         Self::of(path.symlink_metadata()?)
     }
 
-    fn read(&self, path: &Path) -> Result<Vec<u8>> {
+    fn open(&self, path: &Path) -> Result<fs::File> {
         let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         ensure!(*self == Self::of(file.metadata()?)?, CHANGED);
+        Ok(file)
+    }
+
+    fn read(&self, path: &Path) -> Result<Vec<u8>> {
+        let file = self.open(path)?;
         let mut bytes = Vec::with_capacity(self.length as usize);
         file.take(self.length + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 == self.length, CHANGED);
         Ok(bytes)
+    }
+
+    // A write through a memory mapping can leave both timestamps unchanged.
+    // Compare against the bytes we inspected without allocating a second copy.
+    fn verify(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut file = self.open(path)?;
+        let mut buffer = [0; 16 * 1024];
+        for expected in bytes.chunks(buffer.len()) {
+            let actual = &mut buffer[..expected.len()];
+            file.read_exact(actual)?;
+            ensure!(actual == expected, CHANGED);
+        }
+        ensure!(file.read(&mut buffer[..1])? == 0, CHANGED);
+        Ok(())
     }
 }
 
@@ -208,6 +227,12 @@ pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
         voice.language,
         reader,
     ))?;
+    audio
+        .verify(&wav, &bytes)
+        .context("Cannot confirm the voice recording")?;
+    words
+        .verify(&metadata, &raw)
+        .context("Cannot confirm the reference words")?;
     check_names(&folder, name)?;
     ensure!(
         select()? == (folder, setting) && versions()? == (audio, words),
@@ -237,6 +262,22 @@ pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn verification_checks_the_last_byte_even_when_file_attributes_match() {
+    let path = std::env::temp_dir().join(format!("boubou-verify-{}", std::process::id()));
+    let mut snapshot = vec![0; 64 * 1024 + 1];
+    fs::File::create_new(&path)
+        .unwrap()
+        .set_len(snapshot.len() as u64)
+        .unwrap();
+    let version = Version::at(&path).unwrap();
+    version.verify(&path, &snapshot).unwrap();
+    *snapshot.last_mut().unwrap() = 1;
+    let result = version.verify(&path, &snapshot);
+    fs::remove_file(path).unwrap();
+    assert_eq!(result.unwrap_err().to_string(), CHANGED);
 }
 
 #[test]
