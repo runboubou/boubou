@@ -128,6 +128,38 @@ async def push_to_talk():
     assert runner.vad.iterator.min_silence_samples == 16000 * 30
 
 
+async def link_holds():
+    """Delay VAD until two spoken holds and an intervening silent tap have all ended."""
+    runner = Runner()
+    hold = {"type": "boubou.link.hold", "event_id": "first", "key": LINK_KEY}
+    await runner.dispatch(hold)  # Still automatic.
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {"input": {
+        "turn_detection": {"type": "server_vad", "interrupt_response": True,
+                           "silence_duration_ms": 30000, "create_response": False}}}}})
+    await runner.dispatch(dict(hold, key="wrong"))
+    assert runner.unit.input_queue.empty()
+    for tag, value in (("first", 1000), ("tap", 0), ("last", -1000)):
+        await runner.dispatch(dict(hold, event_id=tag))
+        await runner.append(value, 16 * 512)
+        await runner.dispatch(BOUNDARY)
+    sent = [event.type for call in runner.transport.send_events.await_args_list for event in call.args[0]]
+    assert sent == ["error", "session.updated", "error"], sent
+
+    turns, wire = runner.run()
+    started = [e.model_dump() for e in wire if e.type == "input_audio_buffer.speech_started"]
+    assert [event["boubou_hold"] for event in started] == ["first", "last"]
+    assert len(turns) == 2 and LINK_KEY not in str(wire)
+    for turn, start, words in zip(turns, started, ("First.", "Last.")):
+        events = runner.service.dispatch_pipeline_event(runner.session, TranscriptionCompletedEvent(
+            transcript=words, turn_id=turn.turn_id, turn_revision=turn.turn_revision))
+        heard, = (e for e in events if e.type == "conversation.item.input_audio_transcription.completed")
+        assert (heard.item_id, heard.transcript) == (start["item_id"], words)
+    assert runner.service.text_prompt_queue.empty()
+    await runner.dispatch({"type": "response.create", "response": {"metadata": {"boubou_request": "pass"}}})
+    request = runner.service.text_prompt_queue.get_nowait()
+    assert request.turn_id == turns[-1].turn_id and runner.service.text_prompt_queue.empty()
+
+
 def check_marked_items(voice):
     voice["preserve_qwen_user_turns"]()
     chat = Chat(10)
@@ -963,5 +995,6 @@ if __name__ == "__main__":
         for outcome in ("public", "release", "timeout", "shutdown", "shutdown timeout", "compact"):
             asyncio.run(check_interruptions(outcome))
     voice["wait_for_speech"](b"a" * 64, link_key=LINK_KEY)
+    asyncio.run(link_holds())
     for outcome in ("link", "link cancel", "link disconnect"):
         asyncio.run(check_interruptions(outcome))

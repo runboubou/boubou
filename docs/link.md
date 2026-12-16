@@ -68,7 +68,7 @@ The app and BouBou exchange `status` with the common `ack` and the following fie
 
 | Sender | Fields |
 | --- | --- |
-| App | `gen`, `paused` (boolean), `state` and `offered` |
+| App | `gen`, `paused` (boolean), `state` and `offered`. A negotiated v2 session can add a [speech review](#answer-a-question-from-the-app). |
 | BouBou | `b` and `mode`, one of `idle`, `listening`, `thinking` or `speaking` |
 
 After each successful `welcome`, send current state and offers in a `status` that acknowledges it. BouBou queues a `status` on the tick that reads the first such unpaused update, even with no offers, and schedules the next periodic heartbeat for one second later. A typed turn carries its own state and offers.
@@ -77,7 +77,7 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. A higher genera
 
 | Message | Fields and handling |
 | --- | --- |
-| App → `turn` | `id`, raised `gen`, non-empty `input` (the user's words), `state` and `offered`. Use one counter `g1`, `g2`, … for all turns and events in the epoch. |
+| App → `turn` | `id`, raised `gen`, non-empty `input` (the user's words), `state` and `offered`. Use one counter `g1`, `g2`, … for all turns and events in the epoch. A negotiated v2 session can add a [typed reply](#answer-a-question-from-the-app). |
 | App → `event` | `id`, current `gen`, `kind` matching `[a-z0-9_]{1,64}`, `facts` and optionally the non-empty `call` it concerns. Explain event names in the instructions. The reply offers no tools. |
 | App → `cancel` | Raised `gen`. Use it when the user stops a reply or gives a new command outside the conversation. |
 | BouBou → `say` | `turn`, `gen`, cumulative `text` and boolean `final`. Replace the subtitle as text grows. A cancelled reply can end without a final subtitle. Only speech turns include `heard`, the transcript available so far. A speech reply containing only an action sends `say` with empty text and `final: false` before `act` so the app can check the request. |
@@ -107,6 +107,28 @@ Use `reply` on a v2 `done` or `failed` result when the wording matters. A schedu
 The app supplies one nonblank line of up to 256 Unicode characters, without ASCII control characters or line separators. Choose text that is safe to read aloud. The normal reason rules still apply. Only the status and reason go into the tool result. After its receipt, a current turn gets one final `say` and the local voice reads that line without another model decision. An interruption stops playback. Failed synthesis leaves the subtitle in place. If `reply` is absent, the model answers as usual.
 
 This option does not require the decision model. It cannot start a turn, speak for an unknown call or control another session. v1 and Realtime clients keep their existing result formats.
+
+### Answer a question from the app
+
+An app can answer a direct question from its own data. For example, a timetable app can look up a departure and supply the exact time. Keep private records in the app. Check who asked, what they asked for and whether the answer is safe to read aloud.
+
+Request `"app_reply":true` in a v2 `hello`. Wait for `"app_reply":true` in the successful `welcome` on the current boot and epoch. Omit the flag to keep ordinary behavior. Older hosts can ignore the request. Without confirmation, omit both `turn.reply` and `status.review`. This option is independent of the decision model.
+
+**Typed question.** Include the original words, no offers and one `reply`. Omit `reply` to use ordinary generation.
+
+```json
+{"v":2,"e":"k3h9x0qa","s":3,"t":"turn","id":"g1","gen":1,"input":"When is the ferry?","state":{},"offered":[],"reply":"At nine."}
+```
+
+**Held speech.** Opting in adds one mailbox exchange to each recognized hold. After release, BouBou sends an empty non-final `say` with the transcript in `heard`. Acknowledge it promptly in `status`. Use the same generation and speech turn. The example answers speech turn `b1` received at sequence 7.
+
+```json
+{"v":2,"e":"k3h9x0qa","s":8,"t":"status","ack":7,"gen":1,"paused":false,"state":{},"offered":[],"review":{"turn":"b1","reply":"At nine."}}
+```
+
+To let the model answer, send `"review":{"turn":"b1"}`. BouBou uses the transcript and the offers from the start of the hold. Never resubmit the words as a typed turn. Repeat the same review on heartbeats until BouBou acknowledges the first one carrying it or the turn ends. BouBou accepts it once, within five seconds of numbering the transcript. New input, cancellation, a new session or expiry invalidates the review. A missing review cannot authorize a reply or an action.
+
+Use the same [one-line limit and playback rules](#an-exact-reply-to-a-result) as a result. The original question enters the session once. The supplied line goes to the final subtitle and local voice, outside the language model's history. No tool runs. Both mailbox files can contain the question and answer.
 
 ## Isolated text
 
@@ -155,6 +177,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | `hello.voices` and `hello.fallback` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |
 | `state` | A separate user `input_text` starting with `[context, not said by the user]` followed by the JSON object |
 | `turn.input` or held speech | A user `message` with `input_text`, or input audio |
+| v2 `hello.app_reply` | The private link verifies `audio.input.turn_detection.create_response:false` before confirming support. When the app hands a spoken question back, BouBou sends `response.create` in the same conversation. |
 | `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts and optional `(call ID)`. Request a response with `tools:[]` and `tool_choice:"none"`. |
 | `say` | `response.output_audio_transcript.delta` or `response.output_text.delta`, with audio in `response.output_audio.delta` |
 | `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. For a `done` or `failed` follow-up, use the same response overrides as for an event. |

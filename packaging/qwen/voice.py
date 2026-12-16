@@ -737,24 +737,64 @@ def keep_startup_voice(dispatch):
 
 
 def link_speech(key):
-    """Only the local game link can send a line straight to this session's voice."""
+    """Authenticate the local game link's held inputs and direct readings."""
     from contextvars import ContextVar
     from hmac import compare_digest
     from speech_to_speech.api.openai_realtime import websocket_router as router
+    from speech_to_speech.api.openai_realtime.service import RealtimeService
+    from speech_to_speech.pipeline.events import PipelineEvent, SpeechStartedEvent
     from speech_to_speech.TTS.openai_compatible_handler import OpenAICompatibleTTSHandler
+    from speech_to_speech.VAD.vad_handler import VADHandler
+
+    class Hold(PipelineEvent):
+        type: str = "boubou.link.hold"
+        session: str
+        request: str
+
+    # A short hold can finish before the VAD sees a single sample. Keep its
+    # marker in both FIFOs, ordered with PCM and then with speech_started.
+    forward = VADHandler.process_pipeline_event
+    publish = RealtimeService.dispatch_pipeline_event
+
+    def pass_hold(vad, event):
+        if isinstance(event, Hold):
+            vad.text_output_queue.put(event)
+            return ()
+        return forward(vad, event)
+
+    def tag_start(service, conn_id, event):
+        if isinstance(event, Hold):
+            if event.session == conn_id:
+                service._state(conn_id)._boubou_hold = event.request
+            return []
+        events = publish(service, conn_id, event)
+        if isinstance(event, SpeechStartedEvent):
+            hold = getattr(service._state(conn_id), "_boubou_hold", None)
+            for message in events:
+                if hold and message.type == "input_audio_buffer.speech_started":
+                    message.boubou_hold = hold
+        return events
+
+    VADHandler.process_pipeline_event = pass_hold
+    RealtimeService.dispatch_pipeline_event = tag_start
 
     dispatch = router._dispatch_client_event
     line = ContextVar("link_line", default=None)
 
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
-        if raw.get("type") != "boubou.link.speak":
+        kind = raw.get("type")
+        if kind not in ("boubou.link.speak", "boubou.link.hold"):
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
         supplied, text, request = raw.get("key"), raw.get("text"), raw.get("event_id")
+        valid = (transport_kind == "websocket" and isinstance(supplied, str) and supplied.isascii()
+                 and compare_digest(supplied, key) and isinstance(request, str) and request)
+        if (valid and kind == "boubou.link.hold"
+                and not unit.service._state(session_id).runtime_config.create_response_enabled):
+            unit.input_queue.put(Hold(session=session_id, request=request))
+            return
         # Both pins use the OpenAI handler for all HTTP voices, including
         # overrides of a local profile. Never send a fallback to one of them.
-        if (transport_kind != "websocket" or not isinstance(supplied, str) or not supplied.isascii()
-                or not compare_digest(supplied, key) or not isinstance(text, str) or not text
-                or not isinstance(request, str) or not request
+        if (not valid or kind != "boubou.link.speak" or not isinstance(text, str) or not text
                 or any(isinstance(handler, OpenAICompatibleTTSHandler) for handler in unit.handlers)):
             unknown = {"type": raw["type"], "event_id": request}
             return await dispatch(unit, session_id, unknown, transport, transport_kind=transport_kind)

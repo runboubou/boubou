@@ -455,8 +455,10 @@ pub(crate) fn drive(
                         } else {
                             Key::Down
                         };
-                        if let (Key::Down, Some(game)) = (&key, &mut game) {
-                            game.speech(now);
+                        if let (Key::Down, Some(game), Model::Modular(_, session)) =
+                            (&key, &mut game, &mut model)
+                        {
+                            game.speech(now, session)?;
                         }
                         push_to_talk(
                             key,

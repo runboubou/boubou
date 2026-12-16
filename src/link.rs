@@ -43,6 +43,8 @@ const ACK_LIMIT: Duration = Duration::from_secs(10);
 const DECISION_LIMIT: Duration = Duration::from_secs(40);
 /// How long after the release the runner may take to report speech it heard in a held turn.
 const NO_SPEECH: Duration = Duration::from_secs(2);
+/// A missing review is not permission to answer.
+const REVIEW_LIMIT: Duration = Duration::from_secs(5);
 const TURNS_KEPT: usize = 20;
 const LOG_KEPT: usize = 200;
 /// Characters of the game's log in a report.
@@ -51,6 +53,7 @@ const LOG_TAIL: usize = 4_000;
 const STATE_MARK: &str = "[context, not said by the user]";
 const EVENT_MARK: &str = "[event, not said by the user]";
 const SPEAK: &str = "boubou.link.speak";
+const HOLD: &str = "boubou.link.hold";
 
 /// What BouBou answers a `hello` with.
 pub(crate) enum Ready {
@@ -185,14 +188,17 @@ struct Epoch {
     understood: HashMap<String, String>,
 }
 
-/// A speech turn the runner has not answered yet. It answers by itself once the held speech
-/// ends, if it heard any.
+/// A held turn awaiting transcription, review or the runner's automatic reply.
 struct Speech {
     turn: String,
+    /// Reviewed inputs must carry this hold's marker from the runner's VAD.
+    hold: Option<String>,
     r#gen: u64,
     tools: Vec<String>,
     heard: bool,
     released: Option<Instant>,
+    /// The sequence number and deadline of the published transcript.
+    review: Option<(u64, Instant)>,
     /// A higher generation came: its answer is cancelled when it starts.
     cancelled: bool,
 }
@@ -250,7 +256,7 @@ enum Next {
     /// A reply to a turn, or a follow-up to a result, offering these tools.
     Reply(ReplyTo),
     Reading {
-        /// Fallbacks already have a subtitle. App lines wait for the result receipt.
+        /// Fallbacks already have a subtitle. App lines wait for the input or result receipt.
         subtitle_for: Option<String>,
         r#gen: u64,
         text: String,
@@ -262,6 +268,24 @@ struct ReplyTo {
     r#gen: u64,
     tools: Vec<String>,
     correction: bool,
+}
+
+impl Next {
+    fn answer(turn: String, r#gen: u64, tools: Vec<String>, reply: Option<String>) -> Self {
+        match reply {
+            Some(text) => Self::Reading {
+                subtitle_for: Some(turn),
+                r#gen,
+                text,
+            },
+            None => Self::Reply(ReplyTo {
+                turn,
+                r#gen,
+                tools,
+                correction: false,
+            }),
+        }
+    }
 }
 
 impl Link {
@@ -438,6 +462,7 @@ impl Link {
             model: None,
             error: refusal.clone(),
             decision_model: None,
+            app_reply: None,
         };
         let session = if let (
             Ready::Talk {
@@ -458,6 +483,9 @@ impl Link {
                 });
                 if let Some(voice) = hello.voices.get(engine) {
                     session["audio"] = json!({"output": {"voice": voice}});
+                }
+                if hello.app_reply.is_some() {
+                    session["audio"]["input"]["turn_detection"] = reviewed_detection();
                 }
                 session
             })
@@ -565,9 +593,10 @@ impl Link {
         epoch.expire_ask(out, now);
         match message.body {
             Body::Status(status) if status.b.is_none() => {
-                epoch.see(status.r#gen.unwrap_or_default(), out, now);
+                let r#gen = status.r#gen.unwrap_or_default();
+                epoch.see(r#gen, out, now);
                 epoch.heard = now;
-                epoch.game = Some(GameStatus {
+                let game = GameStatus {
                     at: now,
                     ack: if status.ack < epoch.next_s {
                         status.ack
@@ -577,8 +606,14 @@ impl Link {
                     paused: status.paused == Some(true),
                     state: status.state.unwrap_or_default(),
                     offered: epoch.offered(&status.offered.unwrap_or_default()),
-                });
-                epoch.sent.retain(|message| message.s > status.ack);
+                };
+                if let Some(review) = status.review
+                    && !game.paused
+                {
+                    epoch.review(review, r#gen, game.ack, now);
+                }
+                epoch.sent.retain(|message| message.s > game.ack);
+                epoch.game = Some(game);
             }
             Body::Cancel(cancel) => epoch.see(cancel.r#gen, out, now),
             Body::Turn(turn) if talking => epoch.turn(turn, out, now),
@@ -629,15 +664,15 @@ impl Link {
         }
     }
 
-    /// The held speech went to the runner, which answers it if it heard speech.
+    /// The held speech went to the runner. A transcript alone cannot release the hold.
     pub fn spoken(&mut self, now: Instant) {
         if let (Some(epoch), out) = (&mut self.epoch, &mut self.out)
             && let Some(speech) = &mut epoch.speaking
             && speech.released.is_none()
         {
             speech.released = Some(now);
-            out.record(&speech.turn, String::new(), now);
-            epoch.understood.insert(speech.turn.clone(), String::new());
+            let input = epoch.understood.entry(speech.turn.clone()).or_default();
+            out.record(&speech.turn, input.clone(), now);
         }
     }
 
@@ -670,6 +705,7 @@ impl Link {
             paused: None,
             state: None,
             offered: None,
+            review: None,
         }));
     }
 
@@ -687,10 +723,44 @@ impl Link {
             self.close("the runner did not acknowledge a request");
             return None;
         }
+        if event["type"] == "session.updated" {
+            let session = &event["session"];
+            if let Some(id) = &epoch.runner_session
+                && session["id"] != *id
+            {
+                return None;
+            }
+            if epoch.hello.app_reply.is_some() {
+                let detection = &session["audio"]["input"]["turn_detection"];
+                let required = reviewed_detection();
+                if session["id"].as_str().is_none_or(str::is_empty)
+                    || required
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .any(|(k, v)| &detection[k] != v)
+                {
+                    self.close("the runner did not confirm manual replies for held speech");
+                    return None;
+                }
+            }
+        } else if event["type"] == "response.created"
+            && epoch.hello.app_reply.is_some()
+            && !event["response"]["metadata"]["boubou_request"].is_string()
+        {
+            self.close("the runner answered before the game requested a reply");
+            return None;
+        }
         if event["type"] == "error"
             && let Some(id) = event["error"]["event_id"].as_str()
-            && let Some(index) = epoch.receipts.iter().position(|receipt| receipt.id == id)
         {
+            if epoch.speaking.as_ref().and_then(|s| s.hold.as_deref()) == Some(id) {
+                self.close("the runner rejected the held input");
+                return None;
+            }
+            let Some(index) = epoch.receipts.iter().position(|receipt| receipt.id == id) else {
+                return epoch.runner_event(event, out, now);
+            };
             // Some runners roll back unfinished calls, others still need an output.
             // Only a cleanup for such a call may find the call already gone.
             let kind = epoch.receipts.remove(index).kind;
@@ -771,6 +841,16 @@ impl Link {
 }
 
 impl Out {
+    fn send(&mut self, session: &mut Session, key: &str) -> Result<()> {
+        for mut event in self.runner.drain(..) {
+            if matches!(event["type"].as_str(), Some(SPEAK | HOLD)) {
+                event["key"] = json!(key);
+            }
+            session.send_event(event)?;
+        }
+        Ok(())
+    }
+
     fn note(&mut self, line: String) {
         crate::trace("link", format_args!("{line}"));
         if self.log.len() == LOG_KEPT {
@@ -814,6 +894,12 @@ fn user_message(text: &str) -> Value {
     json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
 }
 
+/// Keep the private connection's full push-to-talk window when replacing turn detection.
+fn reviewed_detection() -> Value {
+    json!({"type":"server_vad", "interrupt_response":true, "create_response":false,
+           "silence_duration_ms":crate::voice::MAX_TURN_SAMPLES / 16})
+}
+
 fn function_output(call: &str, output: &str) -> Value {
     json!({"type": "function_call_output", "call_id": call, "output": output})
 }
@@ -825,16 +911,12 @@ impl Epoch {
 
     fn confirm(&mut self, strategy: DecisionStatus) {
         self.welcome.decision_model = Some(strategy);
+        self.welcome.app_reply = self.hello.app_reply;
         self.queue(Body::Welcome(self.welcome.clone()));
     }
 
     fn updated(&mut self, event: &Value, out: &mut Out, now: Instant) {
         let session = &event["session"];
-        if let Some(id) = &self.runner_session
-            && session["id"] != *id
-        {
-            return;
-        }
         let actual = &session["decision_model"];
         let receipt = self
             .receipts
@@ -852,6 +934,7 @@ impl Epoch {
             return;
         }
         let Some(receipt) = receipt else { return };
+        self.runner_session = session["id"].as_str().map(String::from);
         let requested = match self.hello.decision_model {
             Some(DecisionRequest::Enabled) => DecisionStatus::Enabled,
             Some(DecisionRequest::Disabled) | None => DecisionStatus::Disabled,
@@ -872,7 +955,6 @@ impl Epoch {
             // A fresh native session also works with a runner predating the extension.
             self.confirm(DecisionStatus::Disabled);
         } else {
-            self.runner_session = session["id"].as_str().map(String::from);
             self.write(
                 Write::Decision,
                 json!({"type":"realtime","decision_model":requested,"tools":[],"tool_choice":"auto"}),
@@ -887,10 +969,8 @@ impl Epoch {
         if let Some(game) = &mut self.game {
             game.offered.clear();
         }
-        if let Some(speech) = &mut self.speaking
-            && !speech.tools.is_empty()
-        {
-            speech.cancelled = true;
+        if self.speaking.as_ref().is_some_and(|s| !s.tools.is_empty()) {
+            self.cancel_speech();
         }
         if matches!(self.response.as_ref().map(|r| &r.target), Some(Target::Reply(reply)) if !reply.tools.is_empty())
         {
@@ -980,6 +1060,13 @@ impl Epoch {
                 if let Body::Welcome(welcome) = &body {
                     self.awaiting_state = (self.talking && welcome.error.is_none()).then_some(s);
                 }
+                if let Body::Say(say) = &body
+                    && let Some(speech) = &mut self.speaking
+                    && say.turn == speech.turn
+                    && self.welcome.app_reply.is_some()
+                {
+                    speech.review = Some((s, now + REVIEW_LIMIT));
+                }
                 self.sent.push(Message { v, e, s, body });
                 self.next_s += 1;
                 line = ascii(&self.sent);
@@ -1015,9 +1102,6 @@ impl Epoch {
             self.r#gen = r#gen;
             out.silence = true;
             self.cancel(out, now);
-            if let Some(speech) = &mut self.speaking {
-                speech.cancelled = true;
-            }
         }
     }
 
@@ -1057,6 +1141,7 @@ impl Epoch {
 
     fn cancel(&mut self, out: &mut Out, now: Instant) {
         self.expire_ask(out, now);
+        self.cancel_speech();
         if let Some((ask, _)) = self.ask.take() {
             self.queue(Body::Answer(Answer::Cancelled { id: ask.id }));
         }
@@ -1078,7 +1163,10 @@ impl Epoch {
     }
 
     fn turn(&mut self, turn: Turn, out: &mut Out, now: Instant) {
-        if turn.r#gen < self.r#gen {
+        if turn.r#gen < self.r#gen
+            || (turn.reply.is_some()
+                && (self.welcome.app_reply.is_none() || turn.r#gen == self.r#gen))
+        {
             return;
         }
         self.see(turn.r#gen, out, now);
@@ -1092,17 +1180,15 @@ impl Epoch {
             now,
         );
         self.write(Write::Item, user_message(&turn.input), out, now);
-        let tools = self.offered(&turn.offered);
-        let (turn, r#gen) = (turn.id, turn.r#gen);
-        self.next.push_back(Next::Reply(ReplyTo {
-            turn,
-            r#gen,
-            tools,
-            correction: false,
-        }));
+        self.next.push_back(Next::answer(
+            turn.id,
+            turn.r#gen,
+            self.offered(&turn.offered),
+            turn.reply,
+        ));
     }
 
-    /// A speech turn: the runner creates its response by itself once the held speech ends.
+    /// A speech turn takes its state and offers at key-down.
     fn speech(&mut self, out: &mut Out, now: Instant) {
         out.silence = true;
         self.cancel(out, now);
@@ -1115,6 +1201,10 @@ impl Epoch {
         }
         self.speeches += 1;
         let turn = format!("b{}", self.speeches);
+        let hold = self.welcome.app_reply.map(|_| self.request_id());
+        if let Some(id) = &hold {
+            out.runner.push(json!({"type": HOLD, "event_id": id}));
+        }
         let (state, offered) = self
             .game
             .as_ref()
@@ -1132,12 +1222,51 @@ impl Epoch {
         self.offer(&tools, out, now);
         self.speaking = Some(Speech {
             turn,
+            hold,
             r#gen: self.r#gen,
             tools,
             heard: false,
             released: None,
+            review: None,
             cancelled: false,
         });
+    }
+
+    fn cancel_speech(&mut self) {
+        if self.welcome.app_reply.is_some() {
+            // No automatic response is pending, so there is nothing to cancel on the runner.
+            self.take_speech();
+        } else if let Some(speech) = &mut self.speaking {
+            speech.cancelled = true;
+        }
+    }
+
+    fn take_speech(&mut self) -> Option<Speech> {
+        let speech = self.speaking.take()?;
+        self.items.retain(|_, turn| turn != &speech.turn);
+        let keep = |body: &Body| !matches!(body, Body::Say(s) if s.turn == speech.turn);
+        self.waiting.retain(keep);
+        self.sent.retain(|m| keep(&m.body));
+        Some(speech)
+    }
+
+    fn review(&mut self, review: Review, r#gen: u64, ack: u64, now: Instant) {
+        if let Some(speech) = &self.speaking
+            && speech.turn == review.turn
+            && speech.r#gen == r#gen
+            && speech
+                .review
+                .is_some_and(|(s, until)| ack >= s && now < until)
+        {
+            let speech = self.take_speech().expect("reviewed speech");
+            // No event may insert a new user item ahead of the reviewed transcript.
+            self.next.push_front(Next::answer(
+                speech.turn,
+                speech.r#gen,
+                speech.tools,
+                review.reply,
+            ));
+        }
     }
 
     fn offer(&mut self, tools: &[String], out: &mut Out, now: Instant) {
@@ -1267,11 +1396,21 @@ impl Epoch {
     /// Finish the previous response, including cancellations, and collect every tool
     /// result and item receipt before creating another. A waiting ask goes last.
     fn start_next(&mut self, out: &mut Out, now: Instant) {
-        if self.speaking.is_some()
-            || self.response.is_some()
-            || !self.calls.is_empty()
-            || !self.receipts.is_empty()
-        {
+        if self.response.is_some() || !self.calls.is_empty() || !self.receipts.is_empty() {
+            return;
+        }
+        if let Some(speech) = &self.speaking {
+            if self.welcome.app_reply.is_some()
+                && speech.released.is_some()
+                && speech.review.is_none()
+                && self.waiting.is_empty()
+                && self
+                    .understood
+                    .get(&speech.turn)
+                    .is_some_and(|text| !text.is_empty())
+            {
+                self.say(speech.turn.clone(), speech.r#gen, String::new(), false);
+            }
             return;
         }
         while let Some(next) = self.next.pop_front() {
@@ -1371,7 +1510,14 @@ impl Epoch {
     /// A reply that does not come, or stops coming, fails its turn. A held turn in which the
     /// runner heard nothing gets no answer.
     fn expire(&mut self, out: &mut Out, now: Instant) {
-        if let Some(Speech {
+        if let Some((_, until)) = self.speaking.as_ref().and_then(|s| s.review) {
+            if now >= until {
+                self.take_speech();
+                let note = "The game did not review this turn in time. Try again.".to_owned();
+                out.note(note.clone());
+                out.shown.push(Shown::Note(note));
+            }
+        } else if let Some(Speech {
             heard,
             released: Some(released),
             ..
@@ -1383,8 +1529,8 @@ impl Epoch {
                 r#gen,
                 cancelled,
                 ..
-            } = self.speaking.take().expect("speaking");
-            if heard && !cancelled {
+            } = self.take_speech().expect("speaking");
+            if heard && !cancelled && self.welcome.app_reply.is_none() {
                 // Automatic generation can be pending before response.created.
                 // There is no response ID or terminal event to wait for yet.
                 out.runner.push(json!({"type": "response.cancel"}));
@@ -1392,7 +1538,7 @@ impl Epoch {
             // A detector can open an item that never yields any words.
             if self.understood.get(&turn).is_none_or(String::is_empty) {
                 out.note(format!("Heard nothing in {turn}"));
-            } else if !cancelled {
+            } else if !cancelled && self.welcome.app_reply.is_none() {
                 out.note(format!("The reply to {turn} timed out"));
                 self.fallback(turn, r#gen, 0);
             }
@@ -1423,7 +1569,12 @@ impl Epoch {
         let kind = event["type"].as_str().unwrap_or_default();
         let item = event["item_id"].as_str();
         if kind == "input_audio_buffer.speech_started" {
-            if let (Some(speech), Some(item)) = (&mut self.speaking, item) {
+            if let (Some(speech), Some(item)) = (&mut self.speaking, item)
+                && speech
+                    .hold
+                    .as_ref()
+                    .is_none_or(|id| !speech.heard && event["boubou_hold"] == *id)
+            {
                 speech.heard = true;
                 self.items.insert(item.into(), speech.turn.clone());
             }
@@ -1435,7 +1586,7 @@ impl Epoch {
             let turn = item.and_then(|item| self.items.remove(item))?;
             let heard = event["transcript"].as_str().unwrap_or_default().trim();
             // The runner answers no speech it could not put into words.
-            if heard.is_empty() {
+            if end == "failed" || heard.is_empty() {
                 if self.speaking.take_if(|s| s.turn == turn).is_some() {
                     out.note(format!("Heard nothing in {turn}"));
                 }
@@ -1671,7 +1822,10 @@ impl Epoch {
                     }
                     // The call may be the entire reply. Send the transcript first
                     // so the app can check the request against the proposed target.
-                    if silent && self.understood.contains_key(&reply.turn) {
+                    if silent
+                        && self.welcome.app_reply.is_none()
+                        && self.understood.contains_key(&reply.turn)
+                    {
                         self.say(reply.turn.clone(), reply.r#gen, String::new(), false);
                     }
                     let act = Act {
@@ -1932,11 +2086,21 @@ impl Game {
     }
 
     /// Push to talk began.
-    pub fn speech(&mut self, now: Instant) {
+    pub fn speech(&mut self, now: Instant, session: &mut Session) -> Result<()> {
         self.link.speech(now);
+        // The next capture can send PCM before the next mailbox tick.
+        if self
+            .link
+            .epoch
+            .as_ref()
+            .is_some_and(|e| e.welcome.app_reply.is_some())
+        {
+            self.link.out.send(session, &self.runner_key)?;
+        }
+        Ok(())
     }
 
-    /// The held speech went to the runner, which answers it by itself.
+    /// The held speech went to the runner.
     pub fn spoken(&mut self, now: Instant) {
         self.link.spoken(now);
     }
@@ -2031,12 +2195,7 @@ impl Game {
                 self.linked = wanted;
             }
             if self.linked.is_some() {
-                for mut event in link.out.runner.drain(..) {
-                    if event["type"] == SPEAK {
-                        event["key"] = json!(self.runner_key);
-                    }
-                    session.send_event(event)?;
-                }
+                link.out.send(session, &self.runner_key)?;
                 // As in the microphone loop, leave time for keys, heartbeats and deadlines.
                 for _ in 0..64 {
                     let Some(event) = session.read()? else { break };
