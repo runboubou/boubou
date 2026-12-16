@@ -2,7 +2,6 @@
 
 import importlib.util
 import json
-import logging
 import os
 import re
 import sys
@@ -1060,6 +1059,7 @@ def read_aloud():
     and hands a recording to the pipeline's speech recognition as the voice detector would.
     """
     import asyncio
+    import logging
     import math
     import queue
     import struct
@@ -1446,7 +1446,9 @@ def read_aloud():
             # Parakeet and MLX Whisper log a failed recognition and return empty text.
             errors = []
             listener = logging.Handler(logging.ERROR)
-            listener.emit = errors.append
+            # A Realtime session can claim the unit meanwhile and log on the same logger from its own thread.
+            caller = threading.get_ident()
+            listener.emit = lambda record: record.thread == caller and errors.append(record)
             log = logging.getLogger(type(ears).__module__)
             wait_for_idle(unit)
             take_turn(unit)
