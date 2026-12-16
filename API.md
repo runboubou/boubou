@@ -147,7 +147,7 @@ Send a JSON object with `Content-Type: application/json` to `/audio/speech` and 
 
 For speech, encode the JSON as UTF-8, use only finite numbers and send each field at most once. Put up to 4,096 Unicode code points of nonblank text in `input`, counting surrounding spaces. Set `response_format` to `wav` (default) or `pcm`, and `stream` to a boolean. Boubou refuses reading controls it cannot apply with `400 unsupported_parameter`. Only `speed: 1`, blank `instructions` and `stream_format: "audio"` are accepted, and these keep a buffered reading unless `stream` is `true`. A string `model` selects nothing.
 
-For transcription, send one `file` part and each setting at most once. Boubou ignores other text fields. Set `response_format` to `json` (default), `text` or `verbose_json`. Boubou refuses settings it cannot apply with `400 unsupported_parameter`: a language hint, a prompt, a temperature other than 0, `stream=true`, timestamp granularities, `include`, chunking and speaker references. Blank `language` and `prompt`, `temperature=0` and `stream=false` are accepted. A string `model` selects nothing. If recognition fails, Boubou returns `500 inference_failed`, never empty text. This includes a recognizer that logs an error and returns no text.
+For transcription, send one `file` part and each setting at most once. Boubou ignores other text fields. The file can be up to 25 MiB and 600 seconds of decoded audio, sampled at up to 192 kHz with up to 8 channels. Boubou counts frames as it decodes them and stops decoding at the limit. Set `response_format` to `json` (default), `text` or `verbose_json`. Boubou refuses settings it cannot apply with `400 unsupported_parameter`: a language hint, a prompt, a temperature other than 0, `stream=true`, timestamp granularities, `include`, chunking and speaker references. Blank `language` and `prompt`, `temperature=0` and `stream=false` are accepted. A string `model` selects nothing. If recognition fails, Boubou returns `500 inference_failed`, never empty text. This includes a recognizer that logs an error and returns no text.
 
 With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets its turn. If you receive a [final error](#request-errors) first, skip the body. If the upload has started, stop sending when you receive the error.
 
@@ -249,7 +249,7 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 | 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check body framing. For speech, send a UTF-8 JSON object with finite numbers and each field at most once. For transcription, send valid multipart with one `file` part and each setting at most once. Correct the type of the field in `error.param`, such as `voice` as a string and `strict_voice` as a boolean. |
 | 400 `invalid_input` | Put nonblank text in `input`. |
 | 400 `invalid_format` | Set `response_format` to `wav` or `pcm` for speech, or `json`, `text` or `verbose_json` for transcription. |
-| 400 `invalid_audio` | Send the recording as WAV, FLAC, Ogg or MP3 in the `file` part. |
+| 400 `invalid_audio` | Send the recording as WAV, FLAC, Ogg or MP3 in the `file` part, sampled at up to 192 kHz with up to 8 channels. |
 | 400 `empty_audio` | Send a recording that contains audio frames. Silence is fine. |
 | 400 `unsupported_parameter` | Omit the field in `error.param` or use its default, such as `speed: 1`. |
 | 400 `voice_not_found` | Choose an ID from [the current voice list](#voice-access) before requesting strict matching. |
@@ -264,6 +264,8 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 | 409 `busy` | Wait for the active request or conversation to finish. |
 | 413 `body_too_large` | Keep speech JSON within 64 KiB and the whole transcription upload within 26 MiB. |
 | 413 `input_too_long` | Split the text into readings of at most 4,096 characters. |
+| 413 `file_too_large` | Send a recording file of at most 25 MiB. |
+| 413 `audio_too_long` | Split the recording into parts of at most 600 seconds. |
 | 429 `queue_full` | Eight audio POSTs are already waiting. Retry after the seconds in `Retry-After`. |
 | 503 `queue_timeout` | The POST waited 30 seconds without its turn and was not started. Try again later. |
 | 500 `inference_failed` | Speech synthesis failed before audio was sent, or recognition failed. Ask the owner to check the voice or recognition model before trying again. |

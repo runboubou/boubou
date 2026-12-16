@@ -1070,10 +1070,10 @@ def read_aloud():
 
     import numpy as np
     import soundfile
+    import soxr
     from fastapi import HTTPException, Request
     from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
     from nltk import sent_tokenize
-    from scipy.signal import resample_poly
     from starlette.datastructures import UploadFile
     from starlette.exceptions import HTTPException as StarletteHTTPException
     from starlette.formparsers import MultiPartException
@@ -1096,6 +1096,13 @@ def read_aloud():
     default = next(iter(voices))
     # A reading takes at most this many Unicode code points.
     MAX_INPUT_CHARS = 4096
+    # A transcription takes one file part of at most 25 MiB that decodes to at most 600 seconds.
+    MAX_FILE_BYTES = 25 * 1024 * 1024
+    MAX_SECONDS = 600
+    # Decoding costs grow with rate times channels, which a small compressed file can make large.
+    # These bounds cover hi-res stereo and 7.1 recordings.
+    MAX_RATE = 192000
+    MAX_CHANNELS = 8
 
     def invalid(param, message, code="invalid_request", status=400):
         kind = "server_error" if status >= 500 else "invalid_request_error"
@@ -1404,6 +1411,8 @@ def read_aloud():
                 file = fields.get("file")
                 if not isinstance(file, UploadFile):
                     return invalid("file", "Send the recording in a file part named file.")
+                if file.size > MAX_FILE_BYTES:
+                    return invalid("file", "Send a recording file of at most 25 MiB.", "file_too_large", 413)
                 for key in settings:
                     if not isinstance(fields.get(key, ""), str):
                         return invalid(key, f"Send {key} as a text field.")
@@ -1431,18 +1440,46 @@ def read_aloud():
             finally:
                 await form.close()
 
-        def transcribe(recording, response_format):
+        def decode(recording):
+            """Return the recording as one 16 kHz channel, the way the pipeline hears it, or a refusal."""
+            unreadable = invalid("file", "Send the recording as WAV, FLAC, Ogg or MP3.", "invalid_audio")
             try:
-                samples, rate = soundfile.read(recording, dtype="float32", always_2d=True)
+                source = soundfile.SoundFile(recording)
             except Exception:
-                return invalid("file", "Send the recording as WAV, FLAC, Ogg or MP3.", "invalid_audio")
-            if not len(samples):
+                return unreadable
+            with source:
+                rate = source.samplerate
+                if rate > MAX_RATE or source.channels > MAX_CHANNELS:
+                    return invalid("file", "Send audio sampled at up to 192 kHz with up to 8 channels.",
+                                   "invalid_audio")
+                # soundfile seeks back to its own count after each read of a seekable file. On MP3 that
+                # seek restarts the decoder and garbles the next block, so read straight through instead.
+                source.seekable = lambda: False
+                # Decode in blocks of at most 1 Mi samples, so memory follows the 16 kHz result
+                # rather than the source.
+                size, frames, pieces = max(1, (1 << 20) // source.channels), 0, []
+                resampler = soxr.ResampleStream(rate, 16000, 1, dtype="float32") if rate != 16000 else None
+                try:
+                    while len(block := source.read(size, dtype="float32", always_2d=True)):
+                        frames += len(block)
+                        if frames > MAX_SECONDS * rate:
+                            return invalid("file", f"Send at most {MAX_SECONDS} seconds of audio.",
+                                           "audio_too_long", 413)
+                        block = block.mean(axis=1)
+                        pieces.append(resampler.resample_chunk(block) if resampler else block)
+                except Exception:
+                    return unreadable
+            if resampler:
+                pieces.append(resampler.resample_chunk(np.empty(0, np.float32), last=True))
+            # A few frames at a high rate can round to no samples at 16 kHz.
+            if not frames or not sum(map(len, pieces)):
                 return invalid("file", "The recording has no audio frames.", "empty_audio")
-            # The pipeline hears one channel at 16 kHz.
-            samples = samples.mean(axis=1)
-            if rate != 16000:
-                common = math.gcd(16000, rate)
-                samples = resample_poly(samples, 16000 // common, rate // common).astype(np.float32)
+            return np.concatenate(pieces)
+
+        def transcribe(recording, response_format):
+            samples = decode(recording)
+            if not isinstance(samples, np.ndarray):
+                return samples
             # Parakeet and MLX Whisper log a failed recognition and return empty text.
             errors = []
             listener = logging.Handler(logging.ERROR)
