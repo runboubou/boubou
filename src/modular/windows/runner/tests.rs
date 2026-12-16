@@ -34,12 +34,11 @@ fn finish<'a>(hold: &'a mut Hold, press: Press, now: Instant, pcm: &[i16]) -> Re
     let end = pcm.len() as u64 * PERIOD_NS;
     let stopped = now + Duration::from_nanos(end);
     assert!(end <= HOLD_NS);
-    if end < HOLD_NS {
-        // The release can precede the callback carrying the final sample.
-        hold.release(press, stopped, StreamInstant::from_nanos(end));
-    }
     for (i, chunk) in pcm.chunks(16_000).enumerate() {
         let offset = i as u64 * 1_000_000_000;
+        if end < HOLD_NS && offset + chunk.len() as u64 * PERIOD_NS == end {
+            hold.release(press, stopped, StreamInstant::from_nanos(end));
+        }
         push(hold, press, now, offset, chunk);
     }
     let Outcome::Recording(recording) = hold.poll(stopped) else {
@@ -126,8 +125,9 @@ fn finalized_holds_require_a_current_one_use_authorization() {
     let mut pcm = vec![i16::MIN; 480_000];
     pcm[8_000..40_000].fill(0);
     pcm[479_999] = i16::MAX;
-    let tail = vec![-19, 7, i16::MAX];
-    let (mut session, peer) = paired_session(vec![pcm.clone(), tail.clone()]);
+    let mut manual_pcm = vec![-19; 16_001];
+    manual_pcm[16_000] = i16::MAX;
+    let (mut session, peer) = paired_session(vec![pcm.clone(), manual_pcm.clone()]);
     let now = Instant::now();
     let mut hold = capture();
     let current = start_hold(&mut session, &mut hold, now);
@@ -138,6 +138,20 @@ fn finalized_holds_require_a_current_one_use_authorization() {
     wrong_owner.owner += 1;
     let mut wrong_source = press;
     wrong_source.source += 1;
+    assert!(
+        session
+            .begin_hold(
+                &mut hold,
+                wrong_source.source,
+                now,
+                StreamInstant::ZERO,
+                StreamInstant::from_nanos(HOLD_NS),
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(session.expected.as_ref().unwrap().press(), press);
+    assert!(!current.revoked.load(Ordering::Acquire));
     for wrong in [
         wrong_owner,
         wrong_source,
@@ -169,11 +183,24 @@ fn finalized_holds_require_a_current_one_use_authorization() {
             .unwrap(),
         Delivery::Written
     );
-    let next = now + Duration::from_secs(30);
-    hold.release(press, next, StreamInstant::from_nanos(HOLD_NS));
-    assert!(matches!(hold.poll(next), Outcome::Pending));
+    let limit = now + Duration::from_secs(30);
 
     let mut prior = capture();
+    for (i, current_press) in [None, Some(press)].into_iter().enumerate() {
+        let started = limit + Duration::from_secs(i as u64);
+        let permit = start_hold(&mut session, &mut prior, started);
+        assert!(!permit.revoked.load(Ordering::Acquire));
+        let recording = finish(&mut prior, permit.press(), started, &[54]);
+        assert_eq!(
+            session
+                .send_recording(recording, || current_press, &|| Ok(()))
+                .unwrap(),
+            Delivery::Discarded
+        );
+        assert!(session.expected.is_none());
+    }
+
+    let next = limit + Duration::from_secs(2);
     let revoked = start_hold(&mut session, &mut prior, next);
     let recording = finish(&mut prior, revoked.press(), next, &[56]);
     assert_eq!(
@@ -191,30 +218,63 @@ fn finalized_holds_require_a_current_one_use_authorization() {
     );
     assert!(session.expected.is_none());
 
-    let superseded = start_hold(&mut session, &mut prior, next);
-    let old_recording = finish(&mut prior, superseded.press(), next, &[57]);
-    let last = start_hold(&mut session, &mut hold, next);
+    let later = next + Duration::from_secs(1);
+    let superseded = start_hold(&mut session, &mut prior, later);
+    let old_recording = finish(&mut prior, superseded.press(), later, &[57]);
+    let mut newer = capture();
+    let last = start_hold(&mut session, &mut newer, later);
+    assert!(superseded.revoked.load(Ordering::Acquire));
+    // The full-length hold still awaits its release while the newer permit is live.
+    assert!(
+        session
+            .begin_hold(
+                &mut hold,
+                SOURCE,
+                later,
+                StreamInstant::ZERO,
+                StreamInstant::from_nanos(HOLD_NS),
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(session.expected.as_ref().unwrap().press(), last.press());
+    assert!(!last.revoked.load(Ordering::Acquire));
+    hold.release(press, later, StreamInstant::from_nanos(HOLD_NS));
+    assert!(matches!(hold.poll(later), Outcome::Pending));
     assert_eq!(
         session
             .send_recording(old_recording, || Some(last.press()), &|| Ok(()))
             .unwrap(),
         Delivery::Discarded
     );
-    let recording = finish(&mut hold, last.press(), next, &tail);
+    let recording = finish(&mut newer, last.press(), later, &manual_pcm);
+    assert!(
+        prior
+            .begin(
+                last.press(),
+                later,
+                StreamInstant::ZERO,
+                StreamInstant::from_nanos(HOLD_NS),
+            )
+            .unwrap()
+    );
+    let duplicate = finish(&mut prior, last.press(), later, &[59]);
     assert_eq!(
         session
             .send_recording(recording, || Some(last.press()), &|| Ok(()))
             .unwrap(),
         Delivery::Written
     );
-
-    let stale_launch = start_hold(&mut session, &mut hold, next + Duration::from_secs(1));
-    let old_recording = finish(
-        &mut hold,
-        stale_launch.press(),
-        next + Duration::from_secs(1),
-        &[58],
+    assert_eq!(
+        session
+            .send_recording(duplicate, || Some(last.press()), &|| Ok(()))
+            .unwrap(),
+        Delivery::Discarded
     );
+
+    let restarted = later + Duration::from_secs(2);
+    let stale_launch = start_hold(&mut session, &mut hold, restarted);
+    let old_recording = finish(&mut hold, stale_launch.press(), restarted, &[58]);
     session
         .connection
         .send_event(serde_json::json!({"type":"fixture.finished"}))
