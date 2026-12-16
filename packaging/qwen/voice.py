@@ -1099,8 +1099,10 @@ def read_aloud():
     # A transcription takes one file part of at most 25 MiB that decodes to at most 600 seconds.
     MAX_FILE_BYTES = 25 * 1024 * 1024
     MAX_SECONDS = 600
-    # Above this rate a short file could still decode to too many frames.
-    MAX_RATE = 384000
+    # Decoding costs grow with rate times channels, which a small compressed file can make large.
+    # These bounds cover hi-res stereo and 7.1 recordings.
+    MAX_RATE = 192000
+    MAX_CHANNELS = 8
 
     def invalid(param, message, code="invalid_request", status=400):
         kind = "server_error" if status >= 500 else "invalid_request_error"
@@ -1447,10 +1449,15 @@ def read_aloud():
                 return unreadable
             with source:
                 rate = source.samplerate
-                if rate > MAX_RATE:
-                    return invalid("file", "Send audio sampled at 384 kHz or less.", "invalid_audio")
+                if rate > MAX_RATE or source.channels > MAX_CHANNELS:
+                    return invalid("file", "Send audio sampled at up to 192 kHz with up to 8 channels.",
+                                   "invalid_audio")
+                # soundfile seeks back to its own count after each read of a seekable file. On MP3 that
+                # seek restarts the decoder and garbles the next block, so read straight through instead.
+                # Reading then also runs to the real end, not to the length the header estimates.
+                source.seekable = lambda: False
                 # Decode in blocks of at most 1 Mi samples, so memory follows the 16 kHz result
-                # rather than the source. Count decoded frames: MP3 and Ogg headers only estimate them.
+                # rather than the source.
                 size, frames, pieces = max(1, (1 << 20) // source.channels), 0, []
                 resampler = soxr.ResampleStream(rate, 16000, 1, dtype="float32") if rate != 16000 else None
                 try:
@@ -1463,10 +1470,11 @@ def read_aloud():
                         pieces.append(resampler.resample_chunk(block) if resampler else block)
                 except Exception:
                     return unreadable
-            if not frames:
-                return invalid("file", "The recording has no audio frames.", "empty_audio")
             if resampler:
                 pieces.append(resampler.resample_chunk(np.empty(0, np.float32), last=True))
+            # A few frames at a high rate can round to no samples at 16 kHz.
+            if not frames or not sum(map(len, pieces)):
+                return invalid("file", "The recording has no audio frames.", "empty_audio")
             return np.concatenate(pieces)
 
         def transcribe(recording, response_format):
