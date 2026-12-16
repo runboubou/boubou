@@ -63,6 +63,14 @@ If the owner starts `serve` with a cloned voice or supplies a reference recordin
 
 For apps and phones, remove any reference recording options and restart `serve` with a built-in voice or omit `--voice`. To talk with a clone on the Mac, use the local `run` command printed by `boubou voices`.
 
+#### Inspect a local voice
+
+Run `boubou voices --inspect NAME` with the clone's lowercase name. Use `--voices-dir PATH` to check a different folder. Inspection works offline without loading a model, accepting terms, moving files or repairing the library. It grants no access. Exporting a voice includes its recording and reference words.
+
+Add `--json` for one object with `language` (code), `reader` (Qwen3-TTS, VoxCPM2 or OmniVoice), `terms` (the OmniVoice notice or `null`), `entry_id`, `revision`, `grants_access` and `export_includes`. Keep both identifiers local. Neither is an API voice ID or a credential.
+
+Compare both values to check a selection. The ID identifies the named recording on this computer. The revision covers the recording, exact reference words, language, reader and changes to either file. Copies and restored files need a fresh selection, even with identical contents. Use a complete WAV and its matching JSON, both regular files without links. If either is missing, invalid or changing, the command exits nonzero and explains the problem on stderr. Wait for sync to finish before retrying.
+
 ## Choosing a connection
 
 Connect only to the address printed by `boubou serve`. The modular voice runner uses a separate loopback port and a fresh credential on each launch. Boubou supplies it after admitting the request. The [packaged Linux language model](packaging/qwen/README.md#x86-64-linux-with-an-nvidia-gpu), LFM3 Audio and LFM3 Omni each use a private Unix socket per launch and expose no TCP port. The public API key and robot approvals work only at the gateway.

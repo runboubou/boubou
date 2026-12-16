@@ -87,6 +87,8 @@ npx boubou@beta clone
 npx boubou@beta voices
 ```
 
+Use [`voices --inspect NAME`](API.md#inspect-a-local-voice) to check one clone's reader, terms and revision without changing the library.
+
 `clone` opens a page in your browser on the Mac. Record yourself reading a sentence or upload a clip. Preview the voice, give it a name, then talk with it on this Mac using the `run` command printed by `voices`. Your library stays private from phones and API clients, even with the API key.
 
 The first time, `clone` downloads Qwen3-TTS Base weights, which clone, and Whisper, which writes down what a clip says. A Mac with about 24 GB of memory or more clones with the 1.7B weights, which misread fewer words; others use the 0.6B ones. Voices in 20 more languages, such as Arabic, Hindi, Thai and Vietnamese, are read by VoxCPM2 (Apache-2.0), which Boubou downloads (3.2 GB) the first time such a voice speaks; a conversation with one hears through Whisper and replies in its language. Voices in the other 70 languages Whisper hears, such as Cantonese, Ukrainian and Persian, are read by OmniVoice, whose model allows noncommercial use only (CC BY-NC 4.0): they speak once you accept its terms on the clone page or with `voices --accept-noncommercial`, which Boubou records on this computer. The commands `voices` prints use the same size. The page checks each take before you save it: whether the voice is faint, distorted or noisy, how much of it is speech, and whether it says the words it should. `voices --check <wav>` checks a file the same way.

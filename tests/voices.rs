@@ -1,0 +1,245 @@
+//! Exercise the real CLI with a private home and a generated three-second recording.
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+struct Home(PathBuf);
+
+fn checksum(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl Home {
+    fn new(test: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("boubou-inspect-{test}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+
+    fn data(&self) -> PathBuf {
+        self.0.join(if cfg!(target_os = "macos") {
+            "Library/Application Support/boubou"
+        } else {
+            ".local/share/boubou"
+        })
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_boubou"))
+            .env_clear()
+            .env("HOME", &self.0)
+            .env("BOUBOU_HOME", self.0.join("cache"))
+            .arg("voices")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn inspect(&self, name: &str) -> Value {
+        let out = self.run(&["--inspect", name, "--json"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn rejects(&self, args: &[&str]) {
+        let out = self.run(args);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}");
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert!(!message.trim().is_empty());
+        assert!(!message.contains(self.0.to_str().unwrap()) && !message.contains("private"));
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tone(folder: &Path) {
+    fs::create_dir_all(folder).unwrap();
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut wav = hound::WavWriter::create(folder.join("sample.wav"), spec).unwrap();
+    for i in 0..48000 {
+        wav.write_sample(((i as f32 * 0.1).sin() * 8000.0) as i16)
+            .unwrap();
+    }
+    wav.finalize().unwrap();
+    fs::write(
+        folder.join("sample.json"),
+        r#"{"text":"private","language":"en"}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn inspection_reports_the_reader_without_moving_repairing_or_accepting_anything() {
+    let home = Home::new("reader");
+    let cache = home.0.join("cache/voices");
+    tone(&cache);
+    home.rejects(&["--inspect", "sample"]);
+    assert!(cache.join("sample.wav").exists() && cache.join("sample.json").exists());
+    assert!(!home.data().exists());
+
+    let folder = home.0.join("private library");
+    tone(&folder);
+    fs::create_dir_all(home.data()).unwrap();
+    fs::write(
+        home.data().join("voices-folder"),
+        format!("{}\n", folder.display()),
+    )
+    .unwrap();
+    let checksum = checksum(&fs::read(folder.join("sample.wav")).unwrap());
+    for (code, reader) in [("en", "Qwen3-TTS"), ("th", "VoxCPM2"), ("yue", "OmniVoice")] {
+        let words = json!({"text":"private", "language":code}).to_string();
+        fs::write(folder.join("sample.json"), &words).unwrap();
+        let inspected = home.inspect("sample");
+        assert_eq!(inspected["language"], code);
+        assert_eq!(inspected["reader"], reader);
+        assert_eq!(inspected["grants_access"], false);
+        assert_eq!(
+            inspected["export_includes"],
+            json!(["recording", "reference_words"])
+        );
+        assert_eq!(inspected["terms"].is_null(), code != "yue");
+        assert_eq!(inspected.as_object().unwrap().len(), 7);
+        let out = home.run(&["--inspect=sample"]);
+        assert!(out.status.success() && out.stderr.is_empty());
+        let shown = String::from_utf8(out.stdout).unwrap();
+        assert!(shown.contains(reader) && shown.contains("grants no access"));
+        assert!(shown.contains("recording and reference words"));
+        for field in ["entry_id", "revision"] {
+            let id = inspected[field].as_str().unwrap();
+            assert!(!id.is_empty() && shown.contains(id));
+        }
+        assert_ne!(inspected["entry_id"], inspected["revision"]);
+        for display in [&shown, &inspected.to_string()] {
+            assert!(!display.contains("private") && !display.contains(&checksum));
+            assert_eq!(display.contains("CC BY-NC 4.0"), code == "yue");
+        }
+        assert_eq!(
+            fs::read_to_string(folder.join("sample.json")).unwrap(),
+            words
+        );
+    }
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 2);
+    assert!(!home.data().join("noncommercial.json").exists());
+}
+
+#[test]
+fn copies_edits_and_identical_restores_do_not_reuse_a_selection() {
+    let home = Home::new("revision");
+    let folder = home.data().join("voices");
+    tone(&folder);
+    let original = home.inspect("sample");
+    for ext in ["wav", "json"] {
+        fs::copy(
+            folder.join(format!("sample.{ext}")),
+            folder.join(format!("copy.{ext}")),
+        )
+        .unwrap();
+    }
+    assert_eq!(home.inspect("sample"), original);
+    let copy = home.inspect("copy");
+    assert_ne!(original["entry_id"], copy["entry_id"]);
+    assert_ne!(original["revision"], copy["revision"]);
+
+    let mut previous = original.clone();
+    for (text, language) in [("private ", "en"), ("private ", "fr"), ("private ", "th")] {
+        fs::write(
+            folder.join("sample.json"),
+            json!({ "text": text, "language": language }).to_string(),
+        )
+        .unwrap();
+        let edited = home.inspect("sample");
+        assert_eq!(edited["entry_id"], original["entry_id"]);
+        assert_ne!(edited["revision"], previous["revision"]);
+        previous = edited;
+    }
+    for ext in ["json", "wav"] {
+        let path = folder.join(format!("sample.{ext}"));
+        fs::copy(&path, folder.join("restored")).unwrap();
+        fs::rename(folder.join("restored"), path).unwrap();
+        let restored = home.inspect("sample");
+        assert_ne!(restored["revision"], previous["revision"]);
+        previous = restored;
+    }
+    for ext in ["wav", "json"] {
+        fs::rename(
+            folder.join(format!("copy.{ext}")),
+            folder.join(format!("sample.{ext}")),
+        )
+        .unwrap();
+    }
+    let restored = home.inspect("sample");
+    assert_ne!(restored["entry_id"], original["entry_id"]);
+    assert_ne!(restored["revision"], original["revision"]);
+}
+
+#[test]
+fn inspection_rejects_partial_sync_invalid_input_and_other_actions() {
+    let home = Home::new("reject");
+    let folder = home.data().join("voices");
+    tone(&folder);
+    let inspect = || home.rejects(&["--inspect", "sample", "--json"]);
+    let wav = folder.join("sample.wav");
+    let words = folder.join("sample.json");
+    let complete = fs::read(&wav).unwrap();
+    for size in [44, 84, complete.len() - 2] {
+        fs::write(&wav, &complete[..size]).unwrap();
+        inspect();
+    }
+    fs::write(&wav, &complete).unwrap();
+    let sum = checksum(&complete);
+    fs::write(
+        &words,
+        json!({"text":"private", "language":"en", "sha256":sum}).to_string(),
+    )
+    .unwrap();
+    home.inspect("sample");
+    fs::rename(&wav, folder.join("renamed.wav")).unwrap();
+    home.rejects(&["--inspect", "renamed"]);
+    assert!(words.exists() && !folder.join("renamed.json").exists());
+    symlink("renamed.wav", &wav).unwrap();
+    inspect();
+    fs::remove_file(&wav).unwrap();
+    fs::rename(folder.join("renamed.wav"), &wav).unwrap();
+    for invalid in [
+        r#"{"text":"private""#,
+        r#"{"text":" ","language":"en"}"#,
+        r#"{"text":"private","language":"zu"}"#,
+        r#"{"text":"private","language":"en","sha256":"wrong"}"#,
+    ] {
+        fs::write(&words, invalid).unwrap();
+        inspect();
+    }
+    for args in [
+        &["--inspect", "../private"][..],
+        &["--inspect", "ryan"],
+        &["--inspect", "sample", "--export", "private"],
+        &["--inspect", "sample", "--folder", "private"],
+        &["--inspect", "sample", "--accept-noncommercial", "--yes"],
+    ] {
+        home.rejects(args);
+    }
+}

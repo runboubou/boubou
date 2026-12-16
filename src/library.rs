@@ -14,6 +14,9 @@ use std::{
     sync::OnceLock,
 };
 
+mod inspect;
+pub use inspect::inspect;
+
 /// The Qwen3-TTS entry the commands for a voice start, and whose size of Base weights reads
 /// cloned voices on this computer: see `model_for`.
 pub fn model() -> &'static str {
@@ -367,26 +370,17 @@ fn misnamed(stem: &str) -> Option<String> {
     built_in(stem).then(|| format!("{stem} is a built-in voice. Rename it, such as {stem}-2.wav."))
 }
 
-/// Why a recording cannot be a voice, if it cannot: a WAV of 3 to 30 seconds.
-fn unusable(wav: impl Read) -> Option<String> {
-    let Ok(reader) = hound::WavReader::new(io::BufReader::new(wav)) else {
-        return Some("Boubou cannot read this WAV file. Export it again as a 16-bit WAV.".into());
-    };
+/// Read the header and check for a WAV of 3 to 30 seconds.
+fn recording(wav: impl Read) -> Result<hound::WavReader<impl Read>, String> {
+    let reader = hound::WavReader::new(io::BufReader::new(wav))
+        .map_err(|_| "Boubou cannot read this WAV file. Export it again as a 16-bit WAV.")?;
     let seconds = f64::from(reader.duration()) / f64::from(reader.spec().sample_rate.max(1));
-    (!(3.0..=30.0).contains(&seconds))
-        .then(|| format!("It lasts {seconds:.0} s. Give 3 to 30 seconds of one voice."))
-}
-
-/// A voice's words and the code of its language, from its `.json`.
-fn words(json: &[u8]) -> Option<(String, &'static str)> {
-    let words: Value = serde_json::from_slice(json).ok()?;
-    let text = words["text"]
-        .as_str()
-        .filter(|text| !text.trim().is_empty())?;
-    let (code, _) = LANGUAGES
-        .iter()
-        .find(|(code, _)| words["language"] == *code)?;
-    Some((text.to_owned(), code))
+    if !(3.0..=30.0).contains(&seconds) {
+        return Err(format!(
+            "It lasts {seconds:.0} s. Give 3 to 30 seconds of one voice."
+        ));
+    }
+    Ok(reader)
 }
 
 fn digest(content: &[u8]) -> String {
@@ -403,6 +397,20 @@ pub struct Voice {
 }
 
 impl Voice {
+    fn from_words(name: String, words: &Value) -> Option<Self> {
+        let text = words["text"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())?;
+        let (language, _) = LANGUAGES
+            .iter()
+            .find(|(code, _)| words["language"] == *code)?;
+        Some(Self {
+            name,
+            language,
+            text: text.to_owned(),
+        })
+    }
+
     /// The language's name, as `--language` and the voice lists give it.
     pub fn speaks(&self) -> &'static str {
         LANGUAGES
@@ -475,8 +483,9 @@ pub fn scan(folder: &Path) -> Scan {
                 .push((file.clone(), format!("Rename it {lower}, in lowercase.")));
             continue;
         }
-        if let Some(hint) =
-            fs::File::open(folder.join(wav)).map_or_else(|error| Some(error.to_string()), unusable)
+        if let Err(hint) = fs::File::open(folder.join(wav))
+            .map_err(|error| error.to_string())
+            .and_then(recording)
         {
             found.attention.push((wav.clone(), hint));
             continue;
@@ -485,12 +494,12 @@ pub fn scan(folder: &Path) -> Scan {
             found.unheard.push(stem);
             continue;
         };
-        match fs::read(folder.join(json)).ok().as_deref().and_then(words) {
-            Some((text, language)) => found.voices.push(Voice {
-                name: stem,
-                language,
-                text,
-            }),
+        let voice = fs::read(folder.join(json))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|words| Voice::from_words(stem, &words));
+        match voice {
+            Some(voice) => found.voices.push(voice),
             None => {
                 let hint = "Boubou cannot read these words. Delete this file, and the clone page writes them down again.";
                 found.attention.push((json.clone(), hint.into()));
@@ -712,7 +721,7 @@ pub fn import(folder: &Path, zip: &Path) -> Result<Imported> {
             found.skipped.push((format!("{stem}.json"), hint.into()));
             continue;
         };
-        if let Some(hint) = unusable(wav.as_slice()) {
+        if let Err(hint) = recording(wav.as_slice()) {
             found.skipped.push((format!("{stem}.wav"), hint));
             continue;
         }

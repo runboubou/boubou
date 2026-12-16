@@ -1,0 +1,156 @@
+//! Read just the selected pair. Neither migration nor the editor's repairs belong here.
+
+use super::{LARGEST, NOTICE, Voice, built_in, data, digest, kept, named, recording};
+use crate::modular::{Reader, reader};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+const CHANGED: &str =
+    "The voice changed during inspection. Wait for both files to finish syncing and try again.";
+
+#[derive(PartialEq, Serialize)]
+struct Version {
+    file: (u64, u64, Option<SystemTime>),
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Version {
+    fn of(meta: fs::Metadata) -> Result<Self> {
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "Use regular voice files without links."
+        );
+        ensure!(meta.len() <= LARGEST, "A voice file exceeds 64 MiB.");
+        Ok(Self {
+            file: (meta.dev(), meta.ino(), meta.created().ok()),
+            length: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    fn read(&self, path: &Path) -> Result<Vec<u8>> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        ensure!(*self == Self::of(file.metadata()?)?, CHANGED);
+        let mut bytes = Vec::with_capacity(self.length as usize);
+        file.take(self.length + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 == self.length, CHANGED);
+        Ok(bytes)
+    }
+}
+
+fn opaque(fields: impl Serialize) -> Result<String> {
+    Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(serde_json::to_vec(&fields)?)))
+}
+
+pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
+    ensure!(
+        named(name) && !built_in(name),
+        "Choose a cloned voice by its lowercase library name."
+    );
+    let folder = match chosen {
+        Some(folder) => folder,
+        None => kept(&data()?),
+    };
+    let wav = folder.join(format!("{name}.wav"));
+    let metadata = folder.join(format!("{name}.json"));
+    // Check both names before either read and again after consuming both files. A
+    // replacement can leave an open handle pointing to the old, unchanged bytes.
+    let versions = || -> Result<_> {
+        Ok((
+            Version::of(
+                wav.symlink_metadata()
+                    .context("Cannot find the voice recording. Check the name and folder.")?,
+            )?,
+            Version::of(
+                metadata
+                    .symlink_metadata()
+                    .context("Missing reference words. Wait for the voice to finish syncing.")?,
+            )?,
+        ))
+    };
+    let (audio, words) = versions()?;
+    let bytes = audio
+        .read(&wav)
+        .context("Cannot read the voice recording")?;
+    let raw = words
+        .read(&metadata)
+        .context("Cannot read the reference words")?;
+    let mut samples = recording(bytes.as_slice()).map_err(anyhow::Error::msg)?;
+    ensure!(
+        hound::read_wave_header(&mut bytes.as_slice())? == audio.length
+            && samples.spec().sample_rate > 0
+            && match samples.spec().sample_format {
+                hound::SampleFormat::Int => samples.samples::<i32>().all(|s| s.is_ok()),
+                hound::SampleFormat::Float => samples
+                    .samples::<f32>()
+                    .all(|s| s.is_ok_and(f32::is_finite)),
+            },
+        "Incomplete or invalid WAV. Restore the complete recording and try again."
+    );
+    let info: Value = serde_json::from_slice(&raw)
+        .context("Invalid voice metadata. Check the reference words and language")?;
+    let voice = Voice::from_words(name.to_owned(), &info)
+        .context("The voice needs reference words and a supported language code.")?;
+    let sum = digest(&bytes);
+    ensure!(
+        info.get("sha256").is_none_or(|saved| saved == &sum),
+        "The recording and reference words do not match. Restore the matching pair."
+    );
+    let (reader, terms) = match reader(voice.speaks()) {
+        Reader::Qwen => ("Qwen3-TTS", None),
+        Reader::VoxCpm => ("VoxCPM2", None),
+        Reader::OmniVoice => ("OmniVoice", Some(NOTICE)),
+    };
+    let entry_id = opaque(("entry", unsafe { libc::geteuid() }, name, audio.file))?;
+    let revision = opaque((
+        "revision",
+        &entry_id,
+        &audio,
+        &words,
+        sum,
+        &voice.text,
+        voice.language,
+        reader,
+    ))?;
+    ensure!(versions()? == (audio, words), CHANGED);
+    if json {
+        println!(
+            "{}",
+            json!({
+                "entry_id": entry_id, "revision": revision, "language": voice.language,
+                "reader": reader, "terms": terms, "grants_access": false,
+                "export_includes": ["recording", "reference_words"],
+            })
+        );
+    } else {
+        println!(
+            "Language  {} ({})\nReader    {reader}",
+            voice.speaks(),
+            voice.language
+        );
+        if let Some(terms) = terms {
+            println!("Terms required before use\n{terms}");
+        }
+        println!("Local ID  {entry_id}\nRevision  {revision}");
+        println!(
+            "Inspection grants no access. An export includes the recording and reference words."
+        );
+    }
+    Ok(())
+}
