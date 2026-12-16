@@ -256,7 +256,6 @@ struct Runner {
     tools: Vec<String>,
     decision_model: Option<Value>,
     detection: Option<Value>,
-    hold: Option<Value>,
     /// Events the link has not received yet.
     events: VecDeque<Value>,
     active: Option<String>,
@@ -274,6 +273,7 @@ struct Runner {
     sessions: Vec<Value>,
     /// Input audio items, one per held speech.
     items: u32,
+    hold: Option<String>,
 }
 
 impl Runner {
@@ -281,8 +281,8 @@ impl Runner {
     fn restart(&mut self) {
         (self.tools, self.events, self.active) = Default::default();
         self.decision_model = None;
-        self.detection = None;
         self.hold = None;
+        self.detection = None;
         self.pending.clear();
     }
 
@@ -335,8 +335,8 @@ impl Runner {
                     let text = &item["content"][0]["text"];
                     self.inputs.push(text.as_str().unwrap().into());
                 }
+                HOLD => self.hold = Some(event["event_id"].as_str().unwrap().to_owned()),
                 "response.create" => self.create(&event),
-                HOLD => self.hold = Some(event["event_id"].clone()),
                 SPEAK => {
                     assert!(self.active.is_none() && self.pending.is_empty());
                     self.readings.push(event["text"].as_str().unwrap().into());
@@ -439,27 +439,13 @@ impl Runner {
     fn speech_started(&mut self) -> String {
         self.items += 1;
         let item = format!("item_{}", self.items);
-        let mut event = json!({"type": "input_audio_buffer.speech_started", "item_id": item});
-        if let Some(id) = &self.hold {
-            event["boubou_hold"] = id.clone();
-        }
-        self.events.push_back(event);
+        self.events
+            .push_back(json!({"type": "input_audio_buffer.speech_started", "item_id": item, "boubou_hold": self.hold.as_ref().expect("press before PCM")}));
         item
     }
 
-    /// The held speech ended: the server transcribes it and may answer by itself.
+    /// Transcription does not start generation until Link accepts it.
     fn hear(&mut self, item: &str, heard: &str) {
-        self.hear_only(item, heard);
-        if self
-            .detection
-            .as_ref()
-            .is_none_or(|td| td["create_response"] != false)
-        {
-            self.create(&json!({"response": {}}));
-        }
-    }
-
-    fn hear_only(&mut self, item: &str, heard: &str) {
         self.events.push_back(json!({
             "type": "conversation.item.input_audio_transcription.completed",
             "item_id": item, "transcript": heard,
@@ -801,6 +787,7 @@ impl Game {
         self.link.spoken(self.now);
         if let (Some(item), Some(heard)) = (item, heard) {
             self.runner.hear(&item, heard);
+            self.step(0);
         }
         self.step(0);
     }
@@ -1002,7 +989,7 @@ fn a_typed_app_reply_requires_negotiation_but_not_the_decision_model() {
         Game::with_hello(talk(), vec![], examples["hello"].clone()),
     ] {
         plain.send(turn.clone());
-        assert!(plain.runner.detection.is_none() && plain.runner.inputs.is_empty());
+        assert!(plain.runner.inputs.is_empty());
         assert!(plain.runner.readings.is_empty());
     }
 
@@ -1069,8 +1056,8 @@ fn one_held_input_needs_release_a_final_transcript_and_its_own_ack() {
     game.link.speech(game.now);
     game.runner.take(&mut game.link);
     let item = game.runner.speech_started();
-    game.runner.hear_only("unknown", "Wrong input.");
-    game.runner.hear_only(&item, "What color?");
+    game.runner.hear("unknown", "Wrong input.");
+    game.runner.hear(&item, "What color?");
     game.step(0);
     assert!(game.mail().iter().all(|m| m["t"] != "say"));
     game.link.spoken(game.now);
@@ -1168,10 +1155,10 @@ fn a_late_transcript_or_review_cannot_cross_a_hold_or_boot() {
     game.runner.take(&mut game.link);
     let current = game.runner.speech_started();
     game.link.spoken(game.now);
-    game.runner.hear_only(&old, "Old input.");
+    game.runner.hear(&old, "Old input.");
     game.step(0);
     assert!(game.mail().iter().all(|m| m["t"] != "say"));
-    game.runner.hear_only(&current, "Current input.");
+    game.runner.hear(&current, "Current input.");
     game.step(0);
     let mut decision = review(&mut game);
     assert_eq!(decision["review"]["turn"], "b2");
@@ -1200,15 +1187,15 @@ fn a_delayed_speech_start_cannot_assign_an_old_command_to_a_new_hold() {
     game.link.speech(game.now);
     game.runner.take(&mut game.link);
     game.link.spoken(game.now);
-    game.runner.hear_only(&old, "Old intent.");
+    game.runner.hear(&old, "Old intent.");
     game.runner
         .events
         .push_back(json!({"type":"input_audio_buffer.speech_started","item_id":"untagged"}));
-    game.runner.hear_only("untagged", "Unknown intent.");
+    game.runner.hear("untagged", "Unknown intent.");
     game.step(0);
     assert!(game.mail().iter().all(|m| m["t"] != "say"));
     let current = game.runner.speech_started();
-    game.runner.hear_only(&current, "New intent.");
+    game.runner.hear(&current, "New intent.");
     game.step(0);
     let say = game.mail().pop().unwrap();
     assert_eq!(say["turn"], "b2");
@@ -1617,7 +1604,7 @@ fn rejected_inputs_settings_and_results_never_prompt_a_reply() {
 }
 
 #[test]
-fn automatic_speech_cannot_act_before_its_tool_selection_is_confirmed() {
+fn held_speech_waits_for_its_tool_selection_before_requesting_a_reply() {
     let mut game = Game::new(
         talk(),
         vec![Reply {
@@ -1636,9 +1623,12 @@ fn automatic_speech_cannot_act_before_its_tool_selection_is_confirmed() {
     game.link.spoken(game.now);
     game.runner.hear(&item, "Wait.");
     game.step(0);
-    assert_eq!(game.runner.cancels, 1);
+    assert_eq!(game.runner.responses, 0);
     assert!(game.says().is_empty());
     assert!(game.mail().iter().all(|message| message["t"] != "act"));
+    game.runner.events.push_back(missing);
+    game.step(0);
+    assert_eq!(game.runner.responses, 1);
 }
 
 #[test]
@@ -1673,6 +1663,7 @@ fn an_ask_arriving_during_a_hold_waits_for_the_spoken_reply() {
     game.step(0);
     assert!(game.runner.asides.is_empty());
     game.runner.hear(&item, "Hello.");
+    game.step(0); // Request the spoken reply.
     game.step(0);
     game.step(0);
     assert_eq!(game.says(), ["Hi."]);
@@ -1741,6 +1732,7 @@ fn a_result_after_key_down_settles_the_call_without_retrying_it() {
     game.runner.deliver(&mut game.link, game.now);
     game.link.spoken(game.now);
     game.runner.hear(&item, "Stop.");
+    game.step(0); // Request the spoken reply.
     game.step(0);
     game.step(0);
     assert_eq!(
@@ -3049,7 +3041,8 @@ fn hello_passes_on_only_the_apps_instructions_and_selected_voice() {
         game.runner.sessions,
         [json!({
             "type": "realtime", "instructions": instructions, "tools": [],
-            "audio": {"output": {"voice": "af_heart"}}
+            "audio": {"input": {"turn_detection": {"type":"server_vad","interrupt_response":true,
+                      "create_response":false,"silence_duration_ms":30000}}, "output": {"voice": "af_heart"}}
         })]
     );
     assert!(
@@ -3058,7 +3051,7 @@ fn hello_passes_on_only_the_apps_instructions_and_selected_voice() {
 
     hello["voices"] = json!({});
     let game = Game::with_hello(talk(), vec![], hello);
-    assert!(game.runner.sessions[0].get("audio").is_none());
+    assert!(game.runner.sessions[0]["audio"].get("output").is_none());
 }
 
 #[test]
@@ -3679,13 +3672,18 @@ fn a_new_hold_generation_or_epoch_stops_a_reading_and_drops_late_pcm() {
 }
 
 #[test]
-fn held_speech_keeps_its_transcript_when_the_automatic_reply_stalls() {
-    let mut game = Game::new(talk(), vec![text_reply("23")]);
+fn held_speech_keeps_its_transcript_when_the_reply_stalls() {
+    let mut game = Game::new(talk(), vec![text_reply("Unsent"), text_reply("23")]);
     game.link.speech(game.now);
     game.runner.take(&mut game.link);
     let item = game.runner.speech_started();
     game.link.spoken(game.now);
-    game.runner.hear_only(&item, "Hello?");
+    game.runner.hear(&item, "Hello?");
+    game.step(0);
+    let created = game.runner.events.pop_front().unwrap();
+    assert_eq!(created["type"], "response.created");
+    game.link.runner_event(&created, game.now);
+    game.runner.events.clear();
     for _ in 0..31 {
         game.status(0, false);
         game.step(1_000);
@@ -3703,7 +3701,7 @@ fn held_speech_keeps_its_transcript_when_the_automatic_reply_stalls() {
     assert_eq!(say["heard"], "Hello?");
     assert_eq!(say["text"], game.runner.readings[0]);
     assert_eq!(game.runner.played, [vec![1, -2]]);
-    assert_eq!(game.runner.responses, 1);
+    assert_eq!(game.runner.responses, 2);
     assert_eq!(
         game.answers(),
         [json!({"id":"a","status":"done","text":"23"})]
@@ -4155,7 +4153,11 @@ fn a_fresh_epoch_opens_before_or_after_the_inherited_advertisement_expires() {
         runner.exchange(&mut link, now);
         assert_eq!(
             runner.sessions,
-            [json!({"type":"realtime","instructions":"Fresh instructions.","tools":[]})]
+            [
+                json!({"type":"realtime","instructions":"Fresh instructions.","tools":[],
+                 "audio":{"input":{"turn_detection":{"type":"server_vad","interrupt_response":true,
+                 "create_response":false,"silence_duration_ms":30000}}}})
+            ]
         );
         let mut fresh_ask = ask("fresh");
         (fresh_ask["v"], fresh_ask["e"], fresh_ask["s"]) = (json!(1), hello["e"].clone(), json!(2));
@@ -4369,12 +4371,16 @@ fn a_spoken_answer_the_player_moved_on_from_is_cancelled() {
         let mut game = Game::new(talk(), vec![stale, reply("Stopping.")]);
         game.status(0, false);
         game.link.speech(game.now);
+        game.runner.take(&mut game.link);
         let item = game.runner.speech_started();
         game.runner.deliver(&mut game.link, game.now);
         game.link.spoken(game.now);
-        // The player types before the runner answers what it heard.
-        game.turn("g1", 1, "Stop.");
         game.runner.hear(&item, "Follow me.");
+        game.step(0);
+        // The player types before the runner's pending answer is delivered.
+        game.before_events(
+            json!({"t":"turn","id":"g1","gen":1,"input":"Stop.","state":{},"offered":ALL}),
+        );
         game.step(0);
         game.step(0);
         let mail = game.mail();
@@ -4416,6 +4422,97 @@ fn a_file_left_by_a_game_that_quit_opens_no_epoch() {
 }
 
 #[test]
+fn a_rejected_private_hold_cannot_become_an_automatic_reply() {
+    let mut game = Game::new(talk(), vec![]);
+    game.link.speech(game.now);
+    game.runner.exchange(&mut game.link, game.now);
+    let id = game.runner.hold.as_deref().unwrap();
+    let rejected = json!({"type":"error","error":{"event_id":id}});
+    game.link.runner_event(&rejected, game.now);
+    assert!(game.link.session().is_none());
+    assert!(game.mail().is_empty());
+    assert_eq!(game.runner.responses, 0);
+}
+
+#[test]
+fn late_audio_cannot_borrow_a_new_hold_or_its_actions() {
+    for version in [1, 2] {
+        let example = vectors("v2.json");
+        let mut game = if version == 2 {
+            let mut game = v2_pending(&example, vec![V2_CALL]);
+            game.step(0);
+            game
+        } else {
+            Game::new(talk(), vec![FOLLOW_CALL])
+        };
+        let mut status = example["offer"].clone();
+        status["gen"] = json!(3);
+        status["offered"] = json!([]);
+        game.send(status.clone());
+        game.link.speech(game.now);
+        game.runner.exchange(&mut game.link, game.now);
+        let first = game.runner.hold.clone().unwrap();
+        game.link.spoken(game.now);
+
+        // VAD is still draining the first recording when a silent tap gets new permissions.
+        status["offered"] = if version == 2 {
+            json!(["follow"])
+        } else {
+            json!(ALL)
+        };
+        game.send(status);
+        game.link.speech(game.now);
+        game.runner.exchange(&mut game.link, game.now);
+        assert_ne!(game.runner.hold.as_ref(), Some(&first));
+        game.link.spoken(game.now);
+        for (id, marker) in [("first", json!(first)), ("unknown", Value::Null)] {
+            game.runner
+                .events
+                .push_back(json!({"type":"input_audio_buffer.speech_started",
+                "item_id":id, "boubou_hold":marker}));
+            game.runner.hear(id, "Follow me.");
+        }
+        game.step(0);
+        assert_eq!(game.runner.responses, 0);
+        // Even an automatic response from the old session has no matching request.
+        for e in [
+            json!({"type":"response.created","response":{"id":"old"}}),
+            json!({"type":"response.function_call_arguments.done","response_id":"old","call_id":"old","name":"follow","arguments":"{}"}),
+            json!({"type":"response.done","response":{"id":"old","status":"completed"}}),
+        ] {
+            assert!(game.link.runner_event(&e, game.now).is_none());
+        }
+        game.step(0);
+        assert!(
+            game.mail()
+                .iter()
+                .all(|m| m["t"] != "say" && m["t"] != "act")
+        );
+
+        // The next valid hold can still use its own offers, but only once released.
+        game.link.speech(game.now);
+        game.runner.exchange(&mut game.link, game.now);
+        let live = game.runner.speech_started();
+        game.runner.hear(&live, "Follow me.");
+        game.step(0);
+        assert_eq!(game.runner.responses, 0);
+        game.link.spoken(game.now);
+        game.step(0);
+        game.step(0);
+        let mail = game.mail();
+        let calls: Vec<_> = mail.iter().filter(|m| m["t"] == "act").collect();
+        assert_eq!(calls.len(), 1, "{mail:?}");
+        assert_eq!(calls[0]["turn"], "b3");
+        assert_eq!(calls[0]["name"], "follow");
+        assert_eq!(calls[0]["gen"], 3);
+        assert!(
+            mail.iter()
+                .any(|m| m["t"] == "say" && m["turn"] == "b3" && m["heard"] == "Follow me.")
+        );
+    }
+}
+
+#[test]
 fn a_tap_after_speech_cancels_the_answer_still_coming() {
     let reply = |text| Reply {
         tools: ALL,
@@ -4425,10 +4522,11 @@ fn a_tap_after_speech_cancels_the_answer_still_coming() {
     let mut game = Game::new(talk(), vec![reply("Following you.")]);
     game.status(0, false);
     game.link.speech(game.now);
+    game.runner.take(&mut game.link);
     let item = game.runner.speech_started();
     game.runner.deliver(&mut game.link, game.now);
     game.link.spoken(game.now);
-    game.runner.hear_only(&item, "Follow me.");
+    game.runner.hear(&item, "Follow me.");
     game.step(500);
     // A tap before the runner's answer to b1 starts.
     game.link.speech(game.now);
@@ -4442,7 +4540,6 @@ fn a_tap_after_speech_cancels_the_answer_still_coming() {
     assert_eq!(cancels, 1);
     game.runner.take(&mut game.link);
     game.link.spoken(game.now);
-    game.runner.create(&json!({"response": {}}));
     game.step(500);
     game.step(0);
     assert!(
@@ -4462,11 +4559,12 @@ fn speech_with_no_words_leaves_the_next_turn_its_reply() {
     let mut game = Game::new(talk(), vec![reply("Hi there.")]);
     game.status(0, false);
     game.link.speech(game.now);
+    game.runner.take(&mut game.link);
     let item = game.runner.speech_started();
     game.runner.deliver(&mut game.link, game.now);
     game.link.spoken(game.now);
     // A cough: the runner transcribes nothing and answers nothing.
-    game.runner.hear_only(&item, "");
+    game.runner.hear(&item, "");
     game.step(0);
     game.turn("g1", 1, "Hello.");
     game.step(0);

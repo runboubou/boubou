@@ -86,7 +86,7 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. A higher genera
 
 `state` and `facts` are flat objects with string, number or boolean values. `offered` is an array of up to eight distinct tool names. Only matching functions from `hello.tools` are offered.
 
-Press Enter in BouBou to start speaking and Enter again to send. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou uses `state` and `offered` from the latest app status. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply.
+Press Enter in BouBou to start speaking and Enter again to send. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
 
 Check the generation, function, arguments, permissions and current app state before acting. Execute each call at most once in an epoch. Return one `result` per `act`. BouBou forwards the result as a string, waits for its receipt, then handles the status as follows.
 

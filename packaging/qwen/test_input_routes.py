@@ -152,12 +152,35 @@ async def link_holds():
     for turn, start, words in zip(turns, started, ("First.", "Last.")):
         events = runner.service.dispatch_pipeline_event(runner.session, TranscriptionCompletedEvent(
             transcript=words, turn_id=turn.turn_id, turn_revision=turn.turn_revision))
-        heard, = (e for e in events if e.type == "conversation.item.input_audio_transcription.completed")
-        assert (heard.item_id, heard.transcript) == (start["item_id"], words)
+        heard, = (e for e in events if e.type.startswith("conversation.item.input_audio_transcription."))
+        assert heard.item_id == start["item_id"]
+        if turn is turns[-1]:
+            assert heard.transcript == words
+        else:
+            assert heard.type.endswith(".failed")
     assert runner.service.text_prompt_queue.empty()
     await runner.dispatch({"type": "response.create", "response": {"metadata": {"boubou_request": "pass"}}})
     request = runner.service.text_prompt_queue.get_nowait()
     assert request.turn_id == turns[-1].turn_id and runner.service.text_prompt_queue.empty()
+    assert [item.content[0].text for item in runner.chat.copy().buffer] == ["Last."]
+
+    # A typed request can also supersede a hold after VAD but before its transcription.
+    runner = Runner()
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {"input": {
+        "turn_detection": {"type": "server_vad", "create_response": False}}}}})
+    await runner.dispatch(hold)
+    await runner.append(1000, 16 * 512)
+    await runner.dispatch(BOUNDARY)
+    (old,), _ = runner.run()
+    await runner.dispatch({"type": "conversation.item.create", "item": {"type": "message", "role": "user",
+        "id": "typed", "content": [{"type": "input_text", "text": "Stop."}]}})
+    runner.service.dispatch_pipeline_event(runner.session, TranscriptionCompletedEvent(
+        transcript="Follow me.", turn_id=old.turn_id, turn_revision=old.turn_revision))
+    await runner.dispatch({"type": "response.create", "response": {"metadata": {"boubou_request": "new"}}})
+    request = runner.service.text_prompt_queue.get_nowait()
+    assert [(item.id, item.content[0].text) for item in request.runtime_config.chat.copy().buffer] == [("typed", "Stop.")]
+    state = runner.service._state(runner.session)
+    assert not state.current_input_item_id and not state.pending_input_terminals
 
 
 def check_marked_items(voice):
