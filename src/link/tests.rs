@@ -2009,6 +2009,7 @@ fn live_stop_joins_the_writer_before_clearing_audio() {
     struct CheckClear<'a> {
         staged: &'a Receiver<()>,
         clears: usize,
+        fail_check: bool,
         quiet: Quiet,
     }
 
@@ -2028,12 +2029,18 @@ fn live_stop_joins_the_writer_before_clearing_audio() {
         }
 
         fn check_error(&self) -> Result<()> {
+            anyhow::ensure!(!self.fail_check, "test audio check failed");
             self.quiet.check_error()
         }
 
         fn pending_samples(&self) -> usize {
             self.quiet.pending_samples()
         }
+    }
+
+    enum Failure {
+        Check,
+        Clear,
     }
 
     let examples = vectors("valid.json");
@@ -2043,13 +2050,16 @@ fn live_stop_joins_the_writer_before_clearing_audio() {
         .iter()
         .find(|value| value["t"] == "act")
         .unwrap();
-    for (external, fail_clear, answer) in [
-        (false, false, true),
-        (false, true, true),
-        (true, false, true),
-        (true, true, true),
-        (false, true, false),
+    for (external, failure, answer) in [
+        (false, None, true),
+        (false, Some(Failure::Clear), true),
+        (true, None, true),
+        (true, Some(Failure::Clear), true),
+        (false, Some(Failure::Clear), false),
+        (false, Some(Failure::Check), true),
     ] {
+        let fail_check = matches!(&failure, Some(Failure::Check));
+        let fail_clear = matches!(&failure, Some(Failure::Clear));
         let mut game = Game::new(talk(), vec![text_reply("41")]);
         if answer {
             game.ask("a");
@@ -2086,6 +2096,7 @@ fn live_stop_joins_the_writer_before_clearing_audio() {
         let mut audio = CheckClear {
             staged: &staged,
             clears: 0,
+            fail_check,
             quiet: Quiet { fail_clear },
         };
         let result = live::drive(
@@ -2097,12 +2108,22 @@ fn live_stop_joins_the_writer_before_clearing_audio() {
             Some(&mut live),
             &mut controls,
         );
-        assert!(stopped.load(Ordering::SeqCst));
-        assert_eq!(controls.calls, usize::from(!external));
-        assert_eq!(audio.clears, 1);
-        if fail_clear {
-            assert_eq!(result.unwrap_err().to_string(), "test audio clear failed");
+        assert_eq!(
+            staged.try_recv(),
+            Err(TryRecvError::Disconnected),
+            "writer still running after drive returned"
+        );
+        assert_eq!(stopped.load(Ordering::SeqCst), !fail_check);
+        assert_eq!(controls.calls, usize::from(!external && !fail_check));
+        assert_eq!(audio.clears, usize::from(!fail_check));
+        if let Some(failure) = failure {
+            let expected = match failure {
+                Failure::Check => "test audio check failed",
+                Failure::Clear => "test audio clear failed",
+            };
+            assert_eq!(result.unwrap_err().to_string(), expected);
             assert_eq!(fs::read_to_string(&path).unwrap(), sentinel);
+            assert!(!folder.join("to_game.json.tmp").exists());
             live.runner_failed(Instant::now());
         } else {
             result.unwrap();

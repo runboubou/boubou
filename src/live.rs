@@ -370,9 +370,19 @@ pub(crate) fn drive(
     captured: &Receiver<CaptureFrame>,
     stopped: &AtomicBool,
     manual: bool,
-    mut game: Option<&mut Game>,
+    mut owner: Option<&mut Game>,
     controls: &mut dyn Controls,
 ) -> Result<()> {
+    struct StopWriting<'a>(Option<&'a mut Game>);
+
+    impl Drop for StopWriting<'_> {
+        fn drop(&mut self) {
+            if let Some(game) = &mut self.0 {
+                game.stop_writing();
+            }
+        }
+    }
+
     let mut panel = Panel::new(manual);
     panel.note(Note::Intro);
     let mut input = Input::new(manual);
@@ -382,6 +392,9 @@ pub(crate) fn drive(
         Model::Liquid(..) => "Liquid",
         Model::Modular(..) => "Qwen",
     };
+    // Join before the panel can block on stderr during error cleanup.
+    let mut writing = StopWriting(owner.as_deref_mut());
+    let mut game = writing.0.as_deref_mut();
     while !stopped.load(Ordering::SeqCst) {
         audio.check_error()?;
         if let Model::Modular(server, _) = &mut model {
@@ -522,12 +535,9 @@ pub(crate) fn drive(
         model.submit(!input.active(), !speaker.playing(audio), &mut panel)?;
         panel.tick(audio.pending_samples());
     }
-    // No pending mailbox retry may run while the device and runner shut down.
-    if let Some(game) = &mut game {
-        game.stop_writing();
-    }
+    drop(writing);
     audio.clear()?;
-    if let Some(game) = game {
+    if let Some(game) = owner {
         game.finish(None);
     }
     Ok(())
