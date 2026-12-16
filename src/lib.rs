@@ -229,6 +229,31 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+/// Ctrl+C at the command line. The handler is process-wide, so it is installed once and each
+/// command shares its flag. A caller that owns its own lifetime passes its own stop flag instead.
+fn interrupted() -> Result<Arc<AtomicBool>> {
+    static FLAG: std::sync::Mutex<Option<Arc<AtomicBool>>> = std::sync::Mutex::new(None);
+    shared_flag(&FLAG, |flag| {
+        ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
+        Ok(())
+    })
+}
+
+/// The flag in `slot`, installing its only source the first time.
+fn shared_flag(
+    slot: &std::sync::Mutex<Option<Arc<AtomicBool>>>,
+    install: impl FnOnce(Arc<AtomicBool>) -> Result<()>,
+) -> Result<Arc<AtomicBool>> {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(flag) = &*slot {
+        return Ok(flag.clone());
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    install(flag.clone())?;
+    *slot = Some(flag.clone());
+    Ok(flag)
+}
+
 fn check_cancel(stopped: &AtomicBool) -> Result<()> {
     if stopped.load(Ordering::SeqCst) {
         return Err(Cancelled.into());
@@ -507,9 +532,7 @@ fn run() -> Result<()> {
             };
             let input = media::Input::new(model, &file, &question)?;
             let files = assets::prepare(model, &cache, offline)?;
-            let stopped = Arc::new(AtomicBool::new(false));
-            let flag = stopped.clone();
-            ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
+            let stopped = interrupted()?;
             let _progress = progress::Progress::new("Answering the media question locally", None);
             input.answer(&files, &cache, &question, &stopped)
         }
@@ -566,6 +589,7 @@ fn run() -> Result<()> {
                         language.is_some(),
                         &pipeline,
                         mailboxes,
+                        &*interrupted()?,
                     );
                 }
             };
@@ -637,6 +661,7 @@ fn run() -> Result<()> {
                     language.is_some(),
                     &pipeline,
                     None,
+                    &*interrupted()?,
                 ),
             }
         }
@@ -655,9 +680,7 @@ fn with_liquid(
     converse: impl FnOnce(&mut dyn Conversation, &AtomicBool) -> Result<()>,
 ) -> Result<()> {
     let files = assets::prepare(model, cache, offline)?;
-    let stopped = Arc::new(AtomicBool::new(false));
-    let flag = stopped.clone();
-    ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
+    let stopped = interrupted()?;
     check_cancel(&stopped)?;
     let backend = backend::Backend::start(&files, cache, &stopped)?;
     let result = match model.protocol {
@@ -940,6 +963,29 @@ fn from_browser(
 mod tests {
     use super::*;
     use std::{collections::VecDeque, fs, sync::atomic::AtomicU64};
+
+    #[test]
+    fn the_stop_source_is_installed_once_and_every_caller_shares_its_flag() {
+        let slot = std::sync::Mutex::new(None);
+        let mut installs = 0;
+        assert!(
+            shared_flag(&slot, |_| {
+                installs += 1;
+                bail!("refused")
+            })
+            .is_err()
+        );
+        let first = shared_flag(&slot, |_| {
+            installs += 1;
+            Ok(())
+        })
+        .unwrap();
+        let second = shared_flag(&slot, |_| unreachable!("installed twice")).unwrap();
+        assert_eq!(installs, 2, "a failed install is retried");
+        assert!(Arc::ptr_eq(&first, &second));
+        first.store(true, Ordering::SeqCst);
+        assert!(check_cancel(&second).unwrap_err().is::<Cancelled>());
+    }
 
     /// Close a real terminal under a separate process, without a controlling-terminal SIGHUP
     /// to hide a stuck reader. The child must leave through the hang-up error, not a signal.
