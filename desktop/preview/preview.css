@@ -22,7 +22,7 @@ button:focus-visible, select:focus-visible, input:focus-visible {
 }
 button:active { filter: brightness(.95) }
 h1,h2,h3,p { margin: 0; text-wrap: pretty }
-header, footer, .brand, .switch, .caption, .arrows, .actions, .bar, .summary, .taskbar {
+header, footer, .brand, .switch, .caption, .arrows, .actions, .bar, .taskbar {
   display: flex; align-items: center;
 }
 header { height: 92px; border-bottom: 1px solid var(--line); gap: 16px }
@@ -135,11 +135,26 @@ progress::-webkit-progress-value { background: #146bcb; border-radius: 6px }
 .tray .mark { width: 16px; height: 16px; object-fit: contain }
 .tray[aria-expanded=true] { background: #17202b18 }
 [data-os=mac] .tray { width: 28px; height: 28px }
-.menu { display: grid; position: absolute; bottom: 51px; right: 15px; width: min(260px,92%); padding: 6px }
-.summary { flex-wrap: wrap; justify-content: space-between; padding: 8px 12px 10px; gap: 4px; font-size: 14px }
-.summary small { font-size: 13px; color: #505966 }
-hr { margin: 4px 0; border: none; height: 1px; background: #d9dde2 }
-.item { text-align: left; padding: 9px 12px; min-height: 37px; border-radius: 5px; justify-content: space-between; font-size: 14px; font-weight: 450 }
+.menu {
+  display: grid; grid-template-columns: minmax(0,1fr); position: absolute; bottom: 51px; right: 15px;
+  width: min(272px,94%); padding: 6px;
+}
+.summary {
+  display: grid; grid-template-columns: auto minmax(0,1fr); align-items: center; gap: 8px;
+  margin: 0 5px 5px; padding: 9px 7px 11px; border-bottom: 1px solid #dbe0e6;
+}
+.summary strong { font-size: 15px; font-weight: 660; letter-spacing: -.32px }
+.summary small { font-size: 13px; line-height: 20px; font-weight: 500; text-align: right; color: #57606b }
+.summary .ready, .summary .connected { display: flex; align-items: center; justify-content: end; gap: 6px }
+.ready::after, .connected::after { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #8c98a7 }
+.summary .connected { color: #127554 }
+.connected::after { background: #17986b }
+hr { margin: 5px 6px; border: none; height: 1px; background: #dbe0e6 }
+.item { text-align: left; padding: 8px 12px; min-height: 36px; border-radius: 5px; justify-content: space-between; font-size: 14px; font-weight: 450 }
+.item svg { width: 16px; height: 16px; flex-shrink: 0 }
+.status-row { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 12px }
+.client { text-align: right; color: #5c6471; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.app-name { overflow-wrap: anywhere }
 body[data-os=mac] .desktop {
   font-family: -apple-system, system-ui, sans-serif;
   background: radial-gradient(ellipse 85% 94% at 7% 112%, #7a636e 0 50%, transparent 50.3%),
@@ -154,6 +169,7 @@ body[data-os=mac] .desktop {
 .lights span:last-child { background: #2acb43 }
 [data-os=mac] .menu { top: 38px; bottom: auto; background: #fffaf4f7; border-radius: 12px }
 [data-os=mac] .item:hover { color: white; background: #1264c9 }
+[data-os=mac] .item:hover .client { color: inherit }
 [data-os=mac] .taskbar { top: 0; bottom: auto; background: #fff8ebba; height: 32px }
 @media (max-width: 900px) {
   main { display: block; padding: 18px 0 25px }
@@ -204,5 +220,6 @@ body[data-os=mac] .desktop {
 }
 @media (forced-colors: active) {
   button { border: 1px solid ButtonText }
+  .ready::after, .connected::after { background: CanvasText }
   [aria-pressed=true], [aria-current=step] { outline: 2px solid Highlight }
 }

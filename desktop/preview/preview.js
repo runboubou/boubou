@@ -8,12 +8,17 @@ const icon = path => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none
 const download = icon('<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>');
 const tick = icon('<path d="m4 13 5 5L20 6"/>');
 const file = icon('<path d="M5 3h9l5 5v13H5zM14 3v6h5M9 14h6m-6 3h4"/>');
-let mac, scene, currentStep, timer;
+const sampleApps = new Map([
+  ['connected', 'Example App'],
+  ['long-name', 'Example Studio for Collaborative Projects']
+]);
+let mac, scene, currentStep, timer, connection;
 let progress, voice, autoStart, kept, phase, paused, attention;
 const still = new URLSearchParams(location.search).has('still');
 
 function reset(isMac) {
   mac = isMac;
+  connection = null;
   voice = false;
   autoStart = !mac;
   kept = false;
@@ -100,17 +105,21 @@ function amount() {
 function menu() {
   const login = mac ? 'Open at Login' : 'Start with Windows';
   const busy = phase || attention;
-  const summary = attention ? 'Setup needs attention' : paused ? 'Download paused' : phase ? 'Setup in progress' : 'Ready';
+  const state = connection ? 'Connected' : 'Ready';
+  const summary = attention ? 'Setup needs attention' : paused ? 'Download paused' : phase ? 'Setup in progress' : state;
   return `<div class="menu">
-    <div class="summary"><strong>BouBou</strong><small>${summary}</small></div>
-    ${button(attention || (phase ? 'setup' : 'done'), busy ? 'Show setup' : 'Show status', 'item')}
+    <div class="summary"><strong>BouBou</strong>
+      <small class="${busy ? '' : state.toLowerCase()}">${summary}</small>
+    </div>
+    ${busy ? button(attention || 'setup', 'Show setup', 'item') :
+      button('done', 'Show status<span class="client" dir="auto"></span>', 'item status-row')}
     ${mac || busy ? '' : action('voice', 'Voice input' + (voice ? tick : ''), 'item')}
     <hr>
     <button data-action="login" aria-pressed="${autoStart}" class="item">${login} ${autoStart ? tick : ''}</button>
     ${busy ? '' : `${button('reports', 'Open reports folder', 'item')}
     ${button('notices', 'Licenses', 'item')}
-    ${button('updates', 'Check for updates', 'item')}
-    ${mac ? button('remove', 'Remove downloaded files…', 'item') : ''}`}
+    ${button(connection ? 'linked' : 'updates', 'Check for updates', 'item')}
+    ${mac ? button(connection ? 'in-use' : 'remove', 'Remove downloaded files…', 'item') : ''}`}
     <hr>${button('reopen', 'Quit BouBou', 'item')}
   </div>`;
 }
@@ -158,6 +167,8 @@ function screen(id) {
     case 'background':
       return [phase || attention ? 2 : 4, 'Running in the background', `Select the toucan next to the clock in the ${place}.`, desktop('')];
     case 'done':
+      if (connection) return [4, 'Connected', 'Show status reveals the full app name.',
+        desktop(windowBox('Connected', '<p class="app-name" dir="auto"></p>', button('background', 'Close', 'secondary')))];
       return [3, 'Setup complete', 'Apps connect separately when they need BouBou.',
         desktop(windowBox('BouBou is ready', `<p>Use the toucan in the ${place} to manage BouBou.</p>`,
           button('background', 'Close', 'secondary')))];
@@ -178,12 +189,16 @@ function screen(id) {
     case 'repair':
       return panel(mac ? 'A file needs repair' : 'A voice file needs repair', 'Download 6.2 MB to replace this file. Other files stay intact.', action('repair', 'Repair', 'primary'), 'Only the damaged file is replaced.');
     case 'menu':
-      return [4, mac ? 'Menu bar' : 'System tray', 'Select the toucan to open or dismiss this menu.', desktop(menu(), true)];
+      return [4, mac ? 'Menu bar' : 'System tray',
+        connection ? 'Select Show status for the full name. Choose Ready to connect to simulate a disconnect.' :
+          'Select the toucan to open or dismiss this menu.', desktop(menu(), true)];
     case 'login':
       return panel('Open at Login is off', 'To start BouBou when you sign in, allow it in System Settings under Login Items.', button('menu', 'Done'), 'You can always open BouBou from Applications.');
     case 'voice':
       return panel('Voice input is off', 'You can still type. To speak, allow microphone access for desktop apps in Windows Settings.',
         button('menu', 'Not now', 'secondary') + action('restore-mic', 'Open Settings', 'primary'), 'Typing still works if access is denied.');
+    case 'in-use':
+      return panel('BouBou is in use', 'End the current session before removing files.', button('menu', 'Done'), 'Keep active files available until the session ends.');
     case 'linked':
       return panel('Updates can wait', 'BouBou will check again when the current session ends.', button('menu', 'Done'), 'Updates wait until BouBou is idle.');
     case 'restored':
@@ -219,9 +234,12 @@ function show(id) {
   currentStep = step;
   scene = id;
   document.body.dataset.os = mac ? 'mac' : 'windows';
-  const route = `#${mac ? 'mac' : 'windows'}/${scene}`;
+  const selection = id === 'menu' && connection ? connection : id;
+  const route = `#${mac ? 'mac' : 'windows'}/${selection}`;
   if (location.hash !== route) history.replaceState(null, '', route);
   stage.innerHTML = html;
+  const name = $('.client, .app-name');
+  if (name) name.textContent = sampleApps.get(connection) || '';
   $('#scene-title').textContent = title;
   $('#note').textContent = note;
   document.querySelectorAll('#platform button').forEach(button =>
@@ -232,10 +250,12 @@ function show(id) {
   $('nav').scrollLeft = selected.offsetLeft - $('nav').offsetLeft - 10;
   const options = [...$('#scenario').options];
   for (const option of options) option.disabled = !option.value || !available(option.value);
-  $('#scenario').value = options.some(option => option.value === scene) ? scene : '';
+  const setupMenu = id === 'menu' && (phase || attention);
+  $('#scenario').value = !setupMenu && options.some(option => option.value === selection) ? selection : '';
   if ($('.lights, .close')) $('.lights, .close').setAttribute('aria-label', 'Close window');
   if ($('[data-action="voice"]')) $('[data-action="voice"]').setAttribute('aria-pressed', voice);
-  $('#announce').textContent = id === 'setup' ? $('.window h3').textContent : title;
+  const status = id === 'menu' ? $('.summary small').textContent : id === 'setup' ? $('.window h3').textContent : title;
+  $('#announce').textContent = name?.textContent ? `${status}, ${name.textContent}` : status;
 }
 
 function available(id) {
@@ -254,6 +274,7 @@ function go(id) {
       paused = false;
     }
   }
+  if (id === 'reopen' || id === 'web') connection = null;
   if (id === 'remove') kept = false;
   if (id === 'login') autoStart = false;
   if (id === 'voice') voice = false;
@@ -298,28 +319,41 @@ function begin(start, offset = 0) {
   schedule();
 }
 
+// A review scenario can jump straight to a healthy installation.
+function choose(id) {
+  connection = sampleApps.has(id) ? id : null;
+  if (connection || id === 'menu') {
+    phase = attention = null;
+    paused = false;
+    id = 'menu';
+  }
+  go(id);
+}
+
 function navigate() {
   const [os, id] = location.hash.slice(1).split('/');
   reset(os === 'mac');
-  go(id || 'web');
+  choose(id || 'web');
 }
 
-$('#scenario').onchange = event => go(event.target.value);
+$('#scenario').onchange = event => choose(event.target.value);
 document.addEventListener('click', event => {
   const control = event.target.closest('button');
   if (!control) return;
   const {goto: target, action: intent, os} = control.dataset;
   if (target) {
+    if (control.closest('nav') && target !== 'menu') connection = null;
     go(target);
     if (control.classList.contains('tray')) $('.menu .item, .tray').focus({preventScroll: true});
   }
   if (os && os !== document.body.dataset.os) {
+    const selected = connection || scene;
     reset(os === 'mac');
-    go(scene);
+    choose(selected);
   }
   switch (intent) {
     case 'reset': reset(mac); go('web'); break;
-    case 'back': go(choices[Math.max(0, currentStep - 1)]); break;
+    case 'back': choose(choices[Math.max(0, currentStep - 1)]); break;
     case 'next': go(choices[(currentStep + 1) % choices.length]); break;
     case 'open': mac ? go('move') : begin('check'); break;
     case 'check': begin('check', scene === 'space' ? progress : 0); break;
