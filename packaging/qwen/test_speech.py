@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import logging
 import os
 import runpy
 import sys
@@ -177,7 +178,8 @@ def wav_bytes(frames, rate=16000, channels=1):
     out = io.BytesIO()
     with wave.open(out, "wb") as wav:
         wav.setparams((channels, 2, rate, 0, "NONE", "NONE"))
-        wav.writeframes(np.full(frames * channels, 1000, dtype="<i2").tobytes())
+        # Channels differ so a downmix that keeps one of them is caught.
+        wav.writeframes(np.tile(np.arange(1000, 1000 + 2000 * channels, 2000, dtype="<i2"), frames).tobytes())
     return out.getvalue()
 
 
@@ -190,7 +192,7 @@ async def check_transcriptions(app, unit):
         heard.append(item)
         if isinstance(outcome, Exception):
             raise outcome
-        yield from outcome
+        yield from outcome() if callable(outcome) else outcome
 
     ears.process = recognize
 
@@ -223,7 +225,8 @@ async def check_transcriptions(app, unit):
             assert not heard, parts
 
     text_body = multipart(recording)[1]
-    for media in (None, b"application/json", b"application/x-www-form-urlencoded", b"text/plain"):
+    mixed = multipart()[0].replace(b"multipart/form-data", b"Multipart/Form-Data")
+    for media in (None, b"application/json", b"application/x-www-form-urlencoded", b"text/plain", mixed):
         await refused(None, "unsupported_media_type", 415, media=media, body=text_body)
     nameless = b"--boubou-test-boundary\r\nContent-Disposition: form-data\r\n\r\nx\r\n--boubou-test-boundary--\r\n"
     for media, body in ((multipart()[0], nameless), (b"multipart/form-data", text_body)):
@@ -247,36 +250,57 @@ async def check_transcriptions(app, unit):
     await refused("stream", "unsupported_parameter", 400, recording, ("stream", "true"))
     for value in ("True", "1", "", "yes"):
         await refused("stream", "invalid_request", 400, recording, ("stream", value))
-    for key in ("timestamp_granularities[]", "timestamp_granularities", "include[]", "chunking_strategy",
-                "known_speaker_names[]", "known_speaker_references[]"):
+    for key in ("timestamp_granularities[]", "timestamp_granularities", "include[]", "include", "chunking_strategy",
+                "known_speaker_names[]", "known_speaker_names", "known_speaker_references[]",
+                "known_speaker_references"):
         await refused(key, "unsupported_parameter", 400, recording, (key, "word"), (key, "segment"))
     await refused("file", "invalid_audio", 400, ("file", "a.wav", b"RIFF not really audio"))
     await refused("file", "empty_audio", 400, ("file", "a.wav", wav_bytes(0)))
 
-    # Neutral settings and unrelated metadata are accepted, in any order.
-    for parts, expected in (
-        ((recording,), {"text": "Park Street."}),
+    # Neutral settings and unrelated metadata, even repeated, are accepted in any order.
+    stereo = ("file", "b.wav", wav_bytes(4800, 48000, 2))
+    for parts, expected, level in (
+        ((recording,), {"text": "Park Street."}, 1000),
         ((("model", "whisper-1"), ("language", " "), ("prompt", ""), ("temperature", "0.0"), ("stream", "false"),
-          ("response_format", "json"), ("metadata", "ignored"), recording), {"text": "Park Street."}),
+          ("response_format", "json"), ("tags[]", "a"), ("tags[]", "b"), recording), {"text": "Park Street."}, 1000),
         ((recording, ("response_format", "verbose_json")),
-         {"task": "transcribe", "language": "en", "duration": 0.1, "text": "Park Street."}),
-        ((("file", "b.wav", wav_bytes(4800, 48000, 2)), ("response_format", "text")), "Park Street."),
+         {"task": "transcribe", "language": "en", "duration": 0.1, "text": "Park Street."}, 1000),
+        ((stereo, ("response_format", "text")), "Park Street.", 2000),
+        ((stereo, ("response_format", "verbose_json")),
+         {"task": "transcribe", "language": "en", "duration": 0.1, "text": "Park Street."}, 2000),
     ):
         heard.clear()
         head, content = await post(*multipart(*parts))
         assert head["status"] == 200, (parts, content)
         assert (content.decode() if isinstance(expected, str) else json.loads(content)) == expected
         assert len(heard) == 1 and heard[0].mode == "final" and len(heard[0].audio) == 1600
+        audio = heard[0].audio
+        assert audio.dtype == np.float32 and np.allclose(audio[200:-200], level / 32768, atol=1e-4), parts
+
+    log = logging.getLogger(BaseSTTHandler.__module__)
+
+    def logged(text):
+        # Shipped recognizers log a failure and then yield empty text.
+        log.error("PRIVATE")
+        yield Transcription(text=text)
 
     # A failure is never reported as silence, and the next request still works.
-    for failure in (RuntimeError("PRIVATE"), [TranscriptionFailure(message="PRIVATE")]):
+    for failure in (RuntimeError("PRIVATE"), [TranscriptionFailure(message="PRIVATE")],
+                    [Transcription(text="Park Street."), TranscriptionFailure(message="PRIVATE")],
+                    lambda: logged(" ")):
         outcome = failure
         heard.clear()
         await refused(None, "inference_failed", 500, recording)
         assert len(heard) == 1
+    # A logged side failure, such as language detection, keeps the text.
+    outcome = lambda: logged("Park Street.")
+    assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
     outcome = []
     heard.clear()
     assert json.loads((await post(*multipart(recording)))[1]) == {"text": ""}
+    verbose = multipart(recording, ("response_format", "verbose_json"))
+    assert json.loads((await post(*verbose))[1]) == {"task": "transcribe", "language": "", "duration": 0.1,
+                                                     "text": ""}
     outcome = [Transcription(text=" Park Street. ", language_code="en-auto")]
     heard.clear()
     assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
