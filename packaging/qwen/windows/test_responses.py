@@ -385,6 +385,9 @@ class ResponsesTest(unittest.TestCase):
                 ({"const": {"$ref": "note"}}, '{"$ref":"note"}', ("{}",)),
                 ({"enum": [{"$schema": "example"}]}, '{"$schema":"example"}', ("{}",)),
                 (local, '"local"', ("2",)),
+                ({"$ref": "#/properties/n/definitions/a~1b~0c/prefixItems/%30",
+                  "definitions": {"a/b~c": {"prefixItems": [{"const": 7}]}}},
+                 "7", ("8",)),
             ):
                 tool = dict(TOOL, parameters={"type": "object", "properties": {"n": constraint}})
                 for value in (*invalid, valid):
@@ -429,6 +432,13 @@ class ResponsesTest(unittest.TestCase):
                 {"$ref": "https://json-schema.org/draft/2020-12/schema"},
                 {"$defs": {"a": {"$id": "same"}, "b": {"$id": "same"}}},
                 {"$ref": "#x", "$defs": {"a": {"$anchor": "x"}, "b": {"$dynamicAnchor": "x"}}},
+                {"$ref": "#/examples/0", "examples": [True], "additionalProperties": True},
+                {"$ref": "#/prefixItems/-1", "prefixItems": [True]},
+                {"$ref": "#/prefixItems/%2D1", "prefixItems": [True]},
+                {"$ref": "#/prefixItems/+0", "prefixItems": [True]},
+                {"$ref": "#/prefixItems/00", "prefixItems": [True]},
+                {"$ref": "#/$defs/~2", "$defs": {"~2": {}}},
+                {"$ref": "#/$defs/%xz", "$defs": {"%xz": {}}},
                 {"allOf": [{"$schema": "http://json-schema.org/draft-07/schema#"}]},
                 {"$ref": "#/examples/0", "examples": [{"$schema": "http://json-schema.org/draft-07/schema#"}]},
             ):

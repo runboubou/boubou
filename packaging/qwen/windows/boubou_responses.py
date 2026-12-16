@@ -7,6 +7,17 @@ from contextlib import contextmanager
 from decimal import Decimal
 from fractions import Fraction
 from types import FunctionType
+from urllib.parse import unquote
+
+
+# Only Draft 2020-12 schema locations can be targets. The resolver also
+# accepts Python indexes like -1, and a literal true can look like a schema.
+_SCHEMA_POINTER = re.compile(
+    r"#(?:/(?:\$defs|definitions|properties|patternProperties|dependentSchemas)/(?:[^~/]|~[01])*"
+    r"|/(?:prefixItems|allOf|anyOf|oneOf)/(?:0|[1-9][0-9]*)"
+    r"|/(?:additionalProperties|contains|contentSchema|else|if|items|not|propertyNames|then"
+    r"|unevaluatedItems|unevaluatedProperties))+"
+)
 
 
 def _output_limit(turn, options):
@@ -128,18 +139,14 @@ def _validate_parameters(schema, arguments):
     registry = Registry()
     Validator(Validator.META_SCHEMA, registry=registry, format_checker=Validator.FORMAT_CHECKER).validate(schema)
 
-    # Follow schema locations only. A pointer into literal data such as
-    # const or examples could otherwise switch drafts during validation.
     root = DRAFT202012.create_resource(schema)
     # Register nested IDs before jsonschema adds its bundled schemas. A
     # fragment must still resolve within the tool if the IDs coincide.
     registry = registry.with_resource(root.id() or "", root).crawl()
     pending = [(root, registry.resolver_with_root(root))]
-    checked, targets = set(), set()
     while pending:
         resource, resolver = pending.pop()
         current = resource.contents
-        checked.add(id(current))
         if isinstance(current, bool):
             continue
         if "$schema" in current and current["$schema"].removesuffix("#") != Validator.META_SCHEMA["$id"]:
@@ -153,12 +160,13 @@ def _validate_parameters(schema, arguments):
                 raise ValueError("Ambiguous schema anchor")
         for key in ("$ref", "$dynamicRef"):
             if key in current:
-                if not current[key].startswith("#"):
-                    raise ValueError("External schema reference")
-                targets.add(id(resolver.lookup(current[key]).contents))
+                ref = current[key]
+                if not ref.startswith("#") or re.search(r"%(?![0-9a-fA-F]{2})", ref):
+                    raise ValueError("Invalid local schema reference")
+                if ref.startswith("#/") and not _SCHEMA_POINTER.fullmatch(unquote(ref, errors="strict")):
+                    raise ValueError("Invalid schema pointer")
+                resolver.lookup(ref)
         pending.extend((child, resolver.in_subresource(child)) for child in resource.subresources())
-    if not targets <= checked:
-        raise ValueError("Reference outside parameter schemas")
     Validator(schema, registry=registry).validate(arguments)
 
 
