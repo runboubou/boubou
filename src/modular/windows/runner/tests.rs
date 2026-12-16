@@ -1,5 +1,6 @@
 use super::*;
 use crate::windows::capture::hold::Outcome;
+use crate::windows::reply::{Reply, ReplyEvent};
 use cpal::{InputCallbackInfo, InputStreamTimestamp, SampleFormat, SupportedBufferSize};
 use std::net::Ipv4Addr;
 
@@ -628,18 +629,32 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
     let response = response?;
     assert_eq!(response["type"], "response.created");
     assert_eq!(response["response"]["id"], "fixture-answer");
-    let mut answer = String::new();
-    for _ in 0..2 {
-        let delta = next(owner)?;
-        assert_eq!(delta["type"], "response.output_text.delta");
-        assert_eq!(delta["response_id"], "fixture-answer");
-        answer.push_str(delta["delta"].as_str().unwrap());
+    let mut reply = Reply::default();
+    assert_eq!(reply.process(&response)?, None);
+    assert!(reply.busy());
+    let mut events = Vec::new();
+    while events.last() != Some(&ReplyEvent::Done) {
+        let event = next(owner)?;
+        if event["type"] == "response.done" {
+            assert_eq!(event["response"]["id"], "fixture-answer");
+            assert_eq!(event["response"]["status"], "completed");
+        } else {
+            assert_eq!(event["type"], "response.output_text.delta");
+            assert_eq!(event["response_id"], "fixture-answer");
+        }
+        if let Some(event) = reply.process(&event)? {
+            events.push(event);
+        }
     }
-    let done = next(owner)?;
-    assert_eq!(done["type"], "response.done");
-    assert_eq!(done["response"]["id"], "fixture-answer");
-    assert_eq!(done["response"]["status"], "completed");
-    assert_eq!(answer, "One, two.");
+    assert_eq!(
+        events,
+        [
+            ReplyEvent::Text("One".into()),
+            ReplyEvent::Text(", two.".into()),
+            ReplyEvent::Done
+        ]
+    );
+    assert!(!reply.busy());
     assert!(owner.read()?.is_none());
     owner.stop()
 }
