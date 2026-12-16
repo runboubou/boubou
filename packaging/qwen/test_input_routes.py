@@ -133,9 +133,10 @@ async def link_holds():
     runner = Runner()
     hold = {"type": "boubou.link.hold", "event_id": "first", "key": LINK_KEY}
     await runner.dispatch(hold)  # Still automatic.
-    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {"input": {
-        "turn_detection": {"type": "server_vad", "interrupt_response": True,
-                           "silence_duration_ms": 30000, "create_response": False}}}}})
+    manual = {"type": "session.update", "session": {"type": "realtime", "audio": {"input": {
+        "turn_detection": {"type": "server_vad", "interrupt_response": False,
+                           "silence_duration_ms": 30000, "create_response": False}}}}}
+    await runner.dispatch(manual)
     await runner.dispatch(dict(hold, key="wrong"))
     assert runner.unit.input_queue.empty()
     for tag, value in (("first", 1000), ("tap", 0), ("last", -1000)):
@@ -164,22 +165,23 @@ async def link_holds():
     assert request.turn_id == turns[-1].turn_id and runner.service.text_prompt_queue.empty()
     assert [item.content[0].text for item in runner.chat.copy().buffer] == ["Last."]
 
-    # A typed request can also supersede a hold after VAD but before its transcription.
+    # Neither the old onset nor its transcript may cancel or replace a newer typed reply.
     runner = Runner()
-    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {"input": {
-        "turn_detection": {"type": "server_vad", "create_response": False}}}}})
+    await runner.dispatch(manual)
     await runner.dispatch(hold)
     await runner.append(1000, 16 * 512)
     await runner.dispatch(BOUNDARY)
-    (old,), _ = runner.run()
     await runner.dispatch({"type": "conversation.item.create", "item": {"type": "message", "role": "user",
         "id": "typed", "content": [{"type": "input_text", "text": "Stop."}]}})
+    await runner.dispatch({"type": "response.create", "response": {"metadata": {"boubou_request": "new"}}})
+    state = runner.service._state(runner.session)
+    assert state.in_response
+    (old,), _ = runner.run()
     runner.service.dispatch_pipeline_event(runner.session, TranscriptionCompletedEvent(
         transcript="Follow me.", turn_id=old.turn_id, turn_revision=old.turn_revision))
-    await runner.dispatch({"type": "response.create", "response": {"metadata": {"boubou_request": "new"}}})
+    assert state.in_response, "Delayed audio cancelled the typed reply"
     request = runner.service.text_prompt_queue.get_nowait()
     assert [(item.id, item.content[0].text) for item in request.runtime_config.chat.copy().buffer] == [("typed", "Stop.")]
-    state = runner.service._state(runner.session)
     assert not state.current_input_item_id and not state.pending_input_terminals
 
 

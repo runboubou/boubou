@@ -455,10 +455,10 @@ impl Link {
                 if let Some(voice) = hello.voices.get(engine) {
                     session["audio"] = json!({"output": {"voice": voice}});
                 }
-                // The runner must not answer a delayed transcription by itself. Link
-                // requests a reply only after matching it to the current key press.
+                // Link interrupts at key-down and requests a reply after transcription.
+                // A delayed speech event must neither cancel nor start a newer reply.
                 session["audio"]["input"]["turn_detection"] = json!({
-                    "type":"server_vad", "interrupt_response":true, "create_response":false,
+                    "type":"server_vad", "interrupt_response":false, "create_response":false,
                     "silence_duration_ms": crate::voice::MAX_TURN_SAMPLES / 16
                 });
                 session
