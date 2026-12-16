@@ -147,6 +147,8 @@ Send a JSON object with `Content-Type: application/json` to `/audio/speech` and 
 
 For speech, encode the JSON as UTF-8, use only finite numbers and send each field at most once. Put up to 4,096 Unicode code points of nonblank text in `input`, counting surrounding spaces. Set `response_format` to `wav` (default) or `pcm`, and `stream` to a boolean. Boubou refuses reading controls it cannot apply with `400 unsupported_parameter`. Only `speed: 1`, blank `instructions` and `stream_format: "audio"` are accepted, and these keep a buffered reading unless `stream` is `true`. A string `model` selects nothing.
 
+For transcription, send one `file` part and each text field at most once. Set `response_format` to `json` (default), `text` or `verbose_json`. Boubou refuses settings it cannot apply with `400 unsupported_parameter`: a language hint, a prompt, a temperature other than 0, `stream=true`, timestamp granularities, `include`, chunking and speaker references. Blank `language` and `prompt`, `temperature=0` and `stream=false` are accepted. A string `model` selects nothing. If recognition fails, Boubou returns `500 inference_failed`, never empty text.
+
 With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets its turn. If you receive a [final error](#request-errors) first, skip the body. If the upload has started, stop sending when you receive the error.
 
 Audio POSTs take turns in arrival order. Up to eight can wait behind the active one. A ninth gets `429 queue_full` with `Retry-After: 1`, and a POST still waiting after 30 seconds gets `503 queue_timeout`. Neither reaches the voice runner, so you can send the request again. While a Realtime visit or phone call is live, an audio POST gets `409 busy` instead of waiting.
@@ -244,12 +246,14 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 |---|---|
 | 404 `not_found` | Check the path. For a robot without a key, check that the model offers Realtime. |
 | 405 `method_not_allowed` | Use the method in `Allow`. |
-| 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check body framing. For speech, send a UTF-8 JSON object with finite numbers and each field at most once. Correct the type of the field in `error.param`, such as `voice` as a string and `strict_voice` as a boolean. |
+| 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check body framing. For speech, send a UTF-8 JSON object with finite numbers and each field at most once. For transcription, send valid multipart with one `file` part and each text field at most once. Correct the type of the field in `error.param`, such as `voice` as a string and `strict_voice` as a boolean. |
 | 400 `invalid_input` | Put nonblank text in `input`. |
-| 400 `invalid_format` | Set `response_format` to `wav` or `pcm`. |
+| 400 `invalid_format` | Set `response_format` to `wav` or `pcm` for speech, or `json`, `text` or `verbose_json` for transcription. |
+| 400 `invalid_audio` | Send the recording as WAV, FLAC, Ogg or MP3 in the `file` part. |
+| 400 `empty_audio` | Send a recording that contains audio frames. Silence is fine. |
 | 400 `unsupported_parameter` | Omit the field in `error.param` or use its default, such as `speed: 1`. |
 | 400 `voice_not_found` | Choose an ID from [the current voice list](#voice-access) before requesting strict matching. |
-| 415 `unsupported_media_type` | Set `Content-Type: application/json` on a speech request. |
+| 415 `unsupported_media_type` | Set `Content-Type: application/json` on a speech request and `multipart/form-data` on a transcription. |
 | 403 `tls_required` | Reconnect over HTTPS or WSS before sending a key on the LAN. |
 | 403 `voice_access_denied` | Ask the owner to [restart with a built-in voice](#voice-access). Changing keys or requesting another voice cannot enable speech. |
 | 403 `device_denied` | Check the [terminal decision](#approving-a-robot). Time spent behind other prompts counts toward the deadline. Reconnect after a timeout or use WSS with the real key. |
@@ -262,7 +266,7 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 | 413 `input_too_long` | Split the text into readings of at most 4,096 characters. |
 | 429 `queue_full` | Eight audio POSTs are already waiting. Retry after the seconds in `Retry-After`. |
 | 503 `queue_timeout` | The POST waited 30 seconds without its turn and was not started. Try again later. |
-| 500 `inference_failed` | Speech synthesis failed before audio was sent. Ask the owner to check the voice model before requesting another reading. |
+| 500 `inference_failed` | Speech synthesis failed before audio was sent, or recognition failed. Ask the owner to check the voice or recognition model before trying again. |
 
 For both audio POSTs, disable automatic retries in the OpenAI SDK (`max_retries=0` in Python or `maxRetries: 0` in JavaScript). If the reply is lost, the work may already have started.
 
