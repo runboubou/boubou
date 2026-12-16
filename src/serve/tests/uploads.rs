@@ -760,3 +760,73 @@ fn announced_lengths_over_the_route_limit_never_reach_the_runner() {
         drop((upstream, client));
     }
 }
+
+#[test]
+fn chunked_payload_over_the_route_limit_stops_before_the_runner_has_a_request() {
+    let cache = cache();
+    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_door, links) = loopback(&cache, offers(runner.local_addr().unwrap()), false);
+    fs::remove_dir_all(cache).unwrap();
+    let link = &links.here;
+    let limit = MAX_SPEECH_BODY as usize;
+    let post = |chunks: &str| {
+        format!(
+            "POST /v1/audio/speech HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
+             Transfer-Encoding: chunked\r\n\r\n{chunks}",
+            key(link)
+        )
+    };
+    let chunk = |size: usize| {
+        format!(
+            "{size:x};padding={}\r\n{}\r\n",
+            "0".repeat(64),
+            "x".repeat(size)
+        )
+    };
+    let send = |text: String| {
+        let link = link.clone();
+        thread::spawn(move || request(&link, &text))
+    };
+
+    // Exactly the limit, with chunk metadata on top, is relayed whole.
+    let whole = chunk(limit / 2).repeat(2) + "0\r\n\r\n";
+    let client = send(post(&whole));
+    let mut upstream = runner_connection(&runner);
+    let mut sent = Vec::new();
+    let mut buffer = [0; 16 * 1024];
+    while !sent.ends_with(b"\r\n0\r\n\r\n") {
+        let read = upstream.read(&mut buffer).unwrap();
+        assert_ne!(read, 0);
+        sent.extend_from_slice(&buffer[..read]);
+    }
+    upstream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+        .unwrap();
+    drop(upstream);
+    assert!(client.join().unwrap().ends_with("OK"));
+
+    // One byte more is refused. The runner never sees the final chunk.
+    let over = chunk(limit - 1) + &chunk(2) + "0\r\n\r\n";
+    let client = send(post(&over));
+    let mut partial = Vec::new();
+    runner_connection(&runner)
+        .read_to_end(&mut partial)
+        .unwrap();
+    let refused = format!("\r\n{:x}\r\n", 2);
+    assert!(
+        !partial
+            .windows(refused.len())
+            .any(|w| w == refused.as_bytes())
+    );
+    assert!(!partial.ends_with(b"0\r\n\r\n"));
+    api_error(&client.join().unwrap(), 413, "body_too_large");
+
+    // A chunk announcing too much with the head is refused before the runner hears of it,
+    // even when its size is too large to count.
+    for size in [format!("{:x}", limit + 1), "1".repeat(20)] {
+        let reply = request(link, &post(&format!("{size}\r\nx")));
+        api_error(&reply, 413, "body_too_large");
+    }
+    runner.set_nonblocking(true).unwrap();
+    assert_eq!(runner.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}

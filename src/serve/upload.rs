@@ -231,7 +231,16 @@ impl<'a> Post<'a> {
                     {
                         return None;
                     }
-                    let size = u64::from_str_radix(str::from_utf8(digits).ok()?, 16).ok()?;
+                    if !digits.iter().all(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                    let digits = str::from_utf8(digits).ok()?;
+                    let size = u64::from_str_radix(digits, 16).unwrap_or(u64::MAX);
+                    // Refuse before forwarding any of a chunk that passes the limit.
+                    self.announced = self.announced.saturating_add(size);
+                    if self.too_large() {
+                        return None;
+                    }
                     if size == 0 {
                         self.next = Next::Trailers;
                     } else {

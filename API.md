@@ -141,7 +141,7 @@ Use the cache selected by `--cache-dir` or `BOUBOU_HOME`. The usual location is 
 
 ## Audio POSTs
 
-Send a JSON object with `Content-Type: application/json` to `/audio/speech` and `multipart/form-data` with a `file` part to `/audio/transcriptions`. Let your HTTP client set a single `Content-Length` or use HTTP/1.1 chunked transfer. A speech body can be up to 64 KiB and a transcription body up to 26 MiB, including multipart framing. A larger `Content-Length` gets `413 body_too_large` before the request waits or reaches the voice runner.
+Send a JSON object with `Content-Type: application/json` to `/audio/speech` and `multipart/form-data` with a `file` part to `/audio/transcriptions`. Let your HTTP client set a single `Content-Length` or use HTTP/1.1 chunked transfer. A speech body can be up to 64 KiB and a transcription body up to 26 MiB, including multipart framing. A larger `Content-Length` gets `413 body_too_large` before the request waits or reaches the voice runner. A chunked upload gets the same error once its data passes the limit.
 
 With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets its turn. If you receive a [final error](#request-errors) first, skip the body. If the upload has started, stop sending when you receive the error.
 
