@@ -93,6 +93,13 @@ interpreter, [Windows wheels](requirements.lock), Microsoft redistributable
 and both NLTK archives before unpacking them. It publishes the runtime
 in one rename. Neither the build nor these checks need speech model weights.
 
+The interpreter imports packages listed in `ZIP_PACKAGES` from `deps.zip`
+beside `python.exe`. Update `DEPS_SHA256` when changing the packed wheels.
+The builder and the check below verify this digest. Native modules, wheel
+metadata and notices stay loose. Transformers, NLTK, SymPy and NetworkX
+need filesystem paths for source or data. Keep pytz loose too because
+it opens each zone file when building its list of time zones.
+
 On Windows, run these checks in PowerShell from the repository root.
 
 ```powershell

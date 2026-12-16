@@ -123,6 +123,18 @@ class RuntimeBuildTest(unittest.TestCase):
             build_runtime.build(self.output, self.model)
         self.assertEqual(list(self.parent.iterdir()), [])
 
+    def test_check_rejects_damaged_or_missing_zip(self):
+        self.mock_inputs()
+        build_runtime.build(self.output)
+        path = self.output / "deps.zip"
+        check_runtime.check_dependencies(self.output)
+        path.write_bytes(path.read_bytes().replace(b"version = 1", b"version = 0"))
+        with self.assertRaisesRegex(ValueError, "SHA-256.*deps.zip"):
+            check_runtime.check_dependencies(self.output)
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            check_runtime.check_dependencies(self.output)
+
     def test_only_app_local_release_dlls(self):
         self.mock_inputs()
         build_runtime.build(self.output)
