@@ -153,7 +153,7 @@ With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets it
 
 Audio POSTs take turns in arrival order. Up to eight can wait behind the active one. A ninth gets `429 queue_full` with `Retry-After: 1`, and a POST still waiting after 30 seconds gets `503 queue_timeout`. Neither reaches the voice runner, so you can send the request again. While a Realtime visit or phone call is live, an audio POST gets `409 busy` instead of waiting.
 
-Once a POST has its turn, it must keep moving. If the body stops for 30 seconds before it is complete, Boubou answers `408 upload_timeout` and the voice runner never gets the request. Time spent waiting in line does not count. Once the body is complete, if the voice runner sends nothing for 300 seconds, Boubou answers `504 runner_timeout`. If audio has already started, Boubou closes the connection instead, so a streamed reply ends without its last chunk. Either way the next POST in line gets its turn.
+Once a POST has its turn, its body must keep moving. If the body stops for 30 seconds before it is complete, Boubou answers `408 upload_timeout` and the voice runner never gets the whole request. Time spent waiting in line does not count. A reply that is not streamed, and every transcription, arrives only when the work is done, so Boubou waits for it. Once a reply has started, if it stops for 300 seconds, Boubou closes the connection, so a streamed reply ends without its last chunk.
 
 Boubou forwards one operation, its content type and the framed body to the local voice runner. The URL query and client credentials stay at the gateway. Keep secrets out of the body, which passes through unchanged.
 
@@ -264,14 +264,13 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 | 401 `invalid_api_key` | Use the key printed by `serve`. The two placeholders work only in Bearer headers under the default rules above. |
 | 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. |
 | 409 `busy` | Wait for the active request or conversation to finish. |
-| 408 `upload_timeout` | Keep sending the body without a 30-second pause. The voice runner did not get the request, so you can send it again. |
 | 413 `body_too_large` | Keep speech JSON within 64 KiB and the whole transcription upload within 26 MiB. |
 | 413 `input_too_long` | Split the text into readings of at most 4,096 characters. |
 | 413 `file_too_large` | Send a recording file of at most 25 MiB. |
 | 413 `audio_too_long` | Split the recording into parts of at most 600 seconds. |
 | 429 `queue_full` | Eight audio POSTs are already waiting. Retry after the seconds in `Retry-After`. |
 | 503 `queue_timeout` | The POST waited 30 seconds without its turn and was not started. Try again later. |
-| 504 `runner_timeout` | The voice runner sent nothing for 300 seconds after the body. The work may still be running. Ask the owner to check the runner before trying again. |
+| 408 `upload_timeout` | Keep sending the body without a 30-second pause. The voice runner did not get the whole request, so you can send it again. |
 | 500 `inference_failed` | Speech synthesis failed before audio was sent, or recognition failed. Ask the owner to check the voice or recognition model before trying again. |
 
 For both audio POSTs, disable automatic retries in the OpenAI SDK (`max_retries=0` in Python or `maxRetries: 0` in JavaScript). If the reply is lost, the work may already have started.
