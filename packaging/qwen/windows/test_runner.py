@@ -80,8 +80,10 @@ if __name__ == "boubou_realtime":
 
     sys.addaudithook(no_shell)
     assert platform.win32_ver()[1] == ".".join(map(str, sys.getwindowsversion().platform_version))
+    import h11
     from _installed_realtime import check_reservation
 
+    assert Path(h11.__file__).is_relative_to(Path(boubou_runner.__file__).parents[2] / "deps.zip")
     if Path.cwd().name in ("closed", "closed-listener"):
         # Lose the owner after a complete handoff but before entering serve().
         Path("importing").touch()
@@ -124,7 +126,7 @@ class WindowsRunnerTest(unittest.TestCase):
         # in a disposable copy of the interpreter, keeping the real command line.
         for path in (runtime / "pythonw.exe", *runtime.glob("*.dll")):
             shutil.copyfile(path, cls.py / path.name)
-        paths = (runtime / "Lib", runtime / "DLLs", cls.py, runtime / "Lib/site-packages")
+        paths = (runtime / "Lib", runtime / "DLLs", runtime / "deps.zip", cls.py, runtime / "Lib/site-packages")
         (cls.py / "python311._pth").write_text("\n".join(map(str, paths)), encoding="utf-8")
         shutil.copyfile(runtime / "Lib/site-packages/boubou_realtime.py", cls.py / "_installed_realtime.py")
         shutil.copyfile(__file__, cls.py / "boubou_realtime.py")

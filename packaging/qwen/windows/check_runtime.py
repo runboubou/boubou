@@ -9,10 +9,29 @@ import sys
 import sysconfig
 import tempfile
 from ctypes import wintypes
+from importlib import import_module, metadata, resources
 from pathlib import Path
 from queue import Queue
 from threading import Event
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+from build_runtime import ZIP_PACKAGES, check_dependencies
+
+
+def check_imports(root):
+    site = root / "Lib/site-packages"
+    for name in sorted(ZIP_PACKAGES):
+        module = import_module(name)
+        assert Path(module.__file__).is_relative_to(root / "deps.zip"), module
+        assert not (site / name).exists(), name
+    import openai
+    from openai.types.responses import ResponseOutputText
+
+    assert metadata.version("openai") == openai.__version__
+    assert ResponseOutputText(type="output_text", text="ok", annotations=[]).text == "ok"
+    with resources.files("tzdata.zoneinfo.America").joinpath("New_York").open("rb") as stream:
+        ZoneInfo.from_file(stream)
 
 
 def check_broken_install(data, work, vad_dir):
@@ -229,6 +248,7 @@ def main(test_model=None, pocket_dir=None, vad_dir=None):
     assert sys.platform == "win32" and sys.version_info[:3] == (3, 11, 18) and sys.maxsize > 2**32
     assert sys.flags.isolated and sys.dont_write_bytecode
     assert all(Path(path).is_relative_to(root) for path in sys.path), sys.path
+    check_dependencies(root)
     before = set(root.rglob("*"))
     attempts = []
 
@@ -243,6 +263,7 @@ def main(test_model=None, pocket_dir=None, vad_dir=None):
                           XDG_CACHE_HOME=work, NLTK_DATA=work)
         with patch.object(os, "add_dll_directory", wraps=os.add_dll_directory) as add_dll:
             check_speech(root, Path(work), pocket_dir, vad_dir)
+            check_imports(root)
             check_onnx(test_model)
             check_loaded_redist(root)
         assert add_dll.called and all(Path(call.args[0]).is_relative_to(root) for call in add_dll.call_args_list)

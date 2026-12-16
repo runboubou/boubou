@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -13,6 +14,7 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 from boubou_speech import REDIST, check_data, check_redist
+from parakeet import is_reparse_point
 
 HERE = Path(__file__).resolve().parent
 PYTHON = (
@@ -32,6 +34,13 @@ ARCHIVES = {
     "tokenizers/punkt_tab": "e57f64187974277726a3417ca6f181ec5403676c717672eef6a748a7b20e0106",
     "taggers/averaged_perceptron_tagger_eng": "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b",
 }
+# Whole import packages only. Some pure wheels still open files relative to __file__.
+ZIP_PACKAGES = {
+    "accelerate", "anyio", "einops", "fastapi", "filelock", "h11", "httpcore", "httpx", "idna",
+    "mpmath", "narwhals", "openai", "packaging", "pydantic", "pygments", "rich", "starlette",
+    "tzdata", "uvicorn",
+}
+DEPS_SHA256 = "ae3b559d01825b84cf5a4db3e3a026e6a375c39db2202478ff1d03649868ec70"
 
 
 def download(url, expected, path):
@@ -52,21 +61,39 @@ def stage_crt(root):
             (root / name).write_bytes(archive.read(f"{REDIST_DIR}.{folder}/{name}"))
 
 
-def unpack_wheels(wheels, site):
+def check_dependencies(root):
+    path = root / "deps.zip"
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or is_reparse_point(info):
+        raise ValueError("Expected a regular file: deps.zip")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != DEPS_SHA256:
+            raise ValueError("SHA-256 mismatch: deps.zip")
+
+
+def unpack_wheels(wheels, site, deps):
     # The lock already includes Windows dependencies. pip would evaluate markers on the build host.
     subprocess.run([
         sys.executable, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "download",
         "--platform", "win_amd64", "--python-version", "3.11", "--implementation", "cp", "--abi", "cp311",
         "--only-binary=:all:", "--require-hashes", "--no-deps", "-r", HERE / "requirements.lock", "-d", wheels,
     ], check=True)
-    for wheel in wheels.iterdir():
+    for wheel in sorted(wheels.iterdir(), key=lambda path: path.name):
         if wheel.suffix != ".whl":
             raise ValueError(f"Expected a Windows wheel: {wheel.name}")
         with zipfile.ZipFile(wheel) as archive:
             # These wheels store all imports at the root. Skip numba's script, SymPy's
             # man page and ONNX Runtime's example models. No console scripts are needed.
-            archive.extractall(site, (name for name in archive.namelist()
-                                      if ".data/" not in name and not name.endswith((".pyc", ".onnx"))))
+            for name in sorted(archive.namelist()):
+                if ".data/" in name or name.endswith(("/", ".pyc", ".onnx")):
+                    continue
+                if name.partition("/")[0] in ZIP_PACKAGES:
+                    # ZipInfo fixes the timestamp and stores bytes without a host-specific compressor.
+                    entry = zipfile.ZipInfo(name)
+                    entry.create_system = 3  # Same ZIP header on Windows and Linux.
+                    deps.writestr(entry, archive.read(name))
+                else:
+                    archive.extract(name, site)
 
     # scikit-learn preloads its own older DLLs by absolute path, even with an app-local CRT.
     init = site / "sklearn/_distributor_init.py"
@@ -111,10 +138,12 @@ def build(output, test_model=None):
             archive.extractall(stage, members, filter="data")
         root = stage / "python"
         site = root / "Lib/site-packages"
-        unpack_wheels(stage / "wheels", site)
+        with zipfile.ZipFile(root / "deps.zip", "x") as deps:
+            unpack_wheels(stage / "wheels", site, deps)
+        check_dependencies(root)
         stage_crt(root)
         # Ignore PYTHONPATH, the registry, user packages and executable .pth files.
-        (root / "python311._pth").write_bytes(b"Lib\nDLLs\nLib\\site-packages\n")
+        (root / "python311._pth").write_bytes(b"Lib\nDLLs\ndeps.zip\nLib\\site-packages\n")
         stage_scripts(site)
         data = root / "nltk_data"
         for name, digest in ARCHIVES.items():
