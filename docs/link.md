@@ -46,6 +46,8 @@ Write compact ASCII JSON with no spaces outside strings and one LF per line. Rea
 - **BouBou to app.** BouBou writes `to_game.json.tmp` and replaces `to_game.json` with one line containing all unacknowledged messages in order, or `[]`. It retries a failed rename every 20 ms for up to 500 ms. A later write includes undelivered messages.
 - BouBou assigns `s` on adding a message to the array. Only `status` can be added while the array already occupies at least 8,192 bytes, or the app's latest status indicates a pause or is over two seconds old. Other messages wait in order. A single message can take the array past the threshold. A new `say` replaces an unacknowledged `say` for that turn.
 
+BouBou records delivery only after replacement succeeds. A background writer retries a failed temporary file write on the same schedule as a failed rename. After the first 500 ms, it keeps retrying either failure every 200 ms while BouBou watches the mailbox. Each retry uses the latest array, including `[]`, and preserves message sequence numbers.
+
 ## Turns and actions
 
 The app and BouBou exchange `status` with the common `ack` and the following fields.
@@ -100,7 +102,7 @@ Each `answer` repeats the request's `id`. Match by ID, since a second request ca
 | `cancelled` | None. A higher generation or new held speech cancels even before the request starts. |
 | `failed` | `reason` is `busy` (another request is pending), `too_long`, `timeout` or `error` (runner failure). |
 
-The 30-second deadline starts when BouBou handles the request. Queue time counts and partial output never extends it. A timeout or cancellation discards partial and late output. If the runner connection breaks, BouBou tries to deliver a failure before exiting. If the app or session disconnects, discard unfinished work. No reply is guaranteed across disconnection.
+The 30-second deadline starts when BouBou handles the request. Queue time counts and partial output never extends it. A timeout or cancellation discards partial and late output. If the runner connection breaks, BouBou makes a final attempt to deliver ready answers, including a failure for an unfinished request, and final subtitles without sending another action proposal. If the app or session disconnects, discard unfinished work. No reply is guaranteed across disconnection.
 
 ### Content limit
 
