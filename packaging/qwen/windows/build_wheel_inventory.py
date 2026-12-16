@@ -1,0 +1,246 @@
+"""Reconcile the locked Windows wheels with a staged T1 private Python offline."""
+
+import argparse
+import hashlib
+import json
+import re
+import stat
+import zipfile
+from email.parser import Parser
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import unquote
+
+import build_qwen
+import build_runtime
+from build_archive import DEVICE
+from parakeet import is_reparse_point
+
+LOCK = build_runtime.HERE / "requirements.lock"
+SITE = "Lib/site-packages"
+LOADER = "sklearn/_distributor_init.py"
+REMOVED = {"sklearn/.libs/msvcp140.dll", "sklearn/.libs/vcomp140.dll"}
+
+
+def canonical(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def check_path(path, directory=False):
+    info = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(info.st_mode) or is_reparse_point(info):
+        raise ValueError(f"Unexpected package entry: {path.name}")
+
+
+def locked_wheels(wheels):
+    """Accept just the two pin formats used by the T1 lock, including the CPU wheel URLs."""
+    pins = {}
+    for line in LOCK.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(
+            r"(([\w.-]+)(?:\[pocket\])?(?:==([\w.+]+)| @ (https://\S+))) --hash=sha256:([0-9a-f]{64})",
+            line, re.ASCII,
+        )
+        if not match or canonical(match[2]) in pins:
+            raise ValueError(f"Invalid or duplicate wheel pin: {line}")
+        requirement, name, version, url, digest = match.groups()
+        pins[canonical(name)] = requirement, version, url, digest
+    if not pins:
+        raise ValueError("Empty wheel lock")
+
+    check_path(wheels, directory=True)
+    for path in sorted(wheels.iterdir(), key=lambda p: p.name):
+        check_path(path)
+        wheel = re.fullmatch(r"([\w.]+)-([\w.+]+)-[\w.]+-[\w.]+-[\w.]+\.whl", path.name, re.ASCII)
+        if not wheel or canonical(wheel[1]) not in pins:
+            raise ValueError(f"Unexpected wheel: {path.name}")
+        requirement, version, url, digest = pins.pop(canonical(wheel[1]))
+        if (url and unquote(url.rsplit("/", 1)[-1]) != path.name) or (version and version != wheel[2]):
+            raise ValueError(f"Wheel does not match pin: {path.name}")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError(f"SHA-256 mismatch: {path.name}")
+            with zipfile.ZipFile(stream) as archive:
+                yield archive, path.name, requirement, digest
+    if pins:
+        raise ValueError(f"Missing wheel: {min(pins)}")
+
+
+def members(archive, *, allow_directories=False):
+    files = []
+    seen = set()
+    for entry in archive.infolist():
+        name = entry.filename
+        parts = name.removesuffix("/").split("/")
+        kind = stat.S_IFDIR if entry.is_dir() else stat.S_IFREG
+        key = name.removesuffix("/").upper()
+        if (entry.orig_filename != name or key in seen
+                or stat.S_IFMT(entry.external_attr >> 16) not in (0, kind)
+                or (entry.is_dir() and (not allow_directories or entry.file_size))
+                or any(not re.fullmatch(r"[a-zA-Z0-9_+.() -]{1,255}", part)
+                       or part.endswith((" ", ".")) or DEVICE.fullmatch(part.upper().partition(".")[0].rstrip(" "))
+                       for part in parts)):
+            raise ValueError(f"Unsafe or duplicate ZIP entry: {name}")
+        seen.add(key)
+        if not entry.is_dir():
+            files.append(name)
+    return sorted(files)
+
+
+def metadata(archive, wheel, files):
+    name, version = wheel.split("-")[:2]
+    path = f"{name}-{version}.dist-info/METADATA"
+    if [f for f in files if re.fullmatch(r"[^/]+\.dist-info/METADATA", f)] != [path]:
+        raise ValueError(f"Missing or ambiguous METADATA: {wheel}")
+    headers = Parser().parsestr(archive.read(path).decode("utf-8"), headersonly=True)
+    if (headers.defects or len(headers.get_all("Name", [])) != 1
+            or len(headers.get_all("Metadata-Version", [])) != 1
+            or not re.fullmatch(r"[0-9]+\.[0-9]+", headers["Metadata-Version"])
+            or canonical(headers["Name"]) != canonical(name) or headers.get_all("Version") != [version]):
+        raise ValueError(f"Wheel metadata mismatch: {wheel}")
+    if canonical(name) == "scikit-learn" and not REMOVED.union({LOADER}).issubset(files):
+        raise ValueError("Missing scikit-learn preload files")
+    return headers
+
+
+def fingerprint(stream):
+    digest = hashlib.sha256()
+    size = 0
+    while chunk := stream.read(1024**2):
+        digest.update(chunk)
+        size += len(chunk)
+    return {"size": size, "sha256": digest.hexdigest()}
+
+
+def expect(expected, name, content, packed=False):
+    # A loose copy can shadow an import in deps.zip. Give each Windows path one owner.
+    if name.upper() in expected:
+        raise ValueError(f"Ambiguous package file: {name}")
+    expected[name.upper()] = name, packed, content
+    location = {"path": "deps.zip", "member": name} if packed else {"path": f"{SITE}/{name}"}
+    return {**location, **content}
+
+
+def omission(name):
+    if name in REMOVED:
+        return "app-local runtime"
+    if ".data/" in name:
+        return "wheel data"
+    if name.endswith(".pyc"):
+        return "bytecode"
+    if name.endswith(".onnx"):
+        return "example model"
+
+
+def installed_files(archive, files, expected):
+    installed, omitted = [], []
+    for name in files:
+        with archive.open(name) as stream:
+            source = fingerprint(stream)
+        if reason := omission(name):
+            omitted.append({"member": name, "reason": reason, **source})
+        elif name == LOADER:
+            # Reproduce the one preload edit in build_runtime.unpack_wheels.
+            original = archive.read(name)
+            old = b'    libs_path = op.join(op.dirname(__file__), ".libs")'
+            if original.count(old) != 1:
+                raise ValueError("Unexpected scikit-learn DLL loader")
+            edited = original.replace(old, b"    import sys\r\n    libs_path = op.dirname(sys.executable)")
+            content = {"size": len(edited), "sha256": hashlib.sha256(edited).hexdigest()}
+            installed.append({**expect(expected, name, content), "original": source})
+        else:
+            packed = name.partition("/")[0] in build_runtime.ZIP_PACKAGES
+            installed.append(expect(expected, name, source, packed))
+    return installed, omitted
+
+
+def reconcile(root, expected):
+    def check(name, stream, packed=False):
+        item = expected.pop(name.upper(), None)
+        if not item or item[:2] != (name, packed):
+            raise ValueError(f"Unexpected installed file: {name}")
+        if fingerprint(stream) != item[2]:
+            raise ValueError(f"Changed installed file: {name}")
+
+    site = root / SITE
+    for directory in (root, root / "Lib", site):
+        check_path(directory, directory=True)
+    build_runtime.check_dependencies(root)
+    with zipfile.ZipFile(root / "deps.zip") as archive:
+        for name in members(archive):
+            with archive.open(name) as stream:
+                check(name, stream, packed=True)
+
+    folders = [site]
+    while folders:
+        seen = set()
+        for path in folders.pop().iterdir():
+            info = path.lstat()
+            name = path.relative_to(site).as_posix()
+            if is_reparse_point(info) or path.name.upper() in seen:
+                raise ValueError(f"Unexpected package entry: {name}")
+            seen.add(path.name.upper())
+            if stat.S_ISDIR(info.st_mode):
+                folders.append(path)
+            elif stat.S_ISREG(info.st_mode):
+                with path.open("rb") as stream:
+                    check(name, stream)
+            else:
+                raise ValueError(f"Unexpected package entry: {name}")
+    if expected:
+        raise ValueError(f"Missing installed file: {expected[min(expected)][0]}")
+
+
+def inventory(wheels, root, work):
+    expected, distributions, native = {}, [], []
+    for archive, wheel, requirement, digest in locked_wheels(wheels):
+        files = members(archive, allow_directories=True)
+        headers = metadata(archive, wheel, files)
+        name = headers["Name"]
+        installed, omitted = installed_files(archive, files, expected)
+        distributions.append({
+            "name": name, "version": headers["Version"], "requirement": requirement,
+            "wheel": wheel, "sha256": digest, "installed": installed, "omitted": omitted,
+        })
+        for item in installed:
+            if item.get("member", item["path"]).lower().endswith((".dll", ".pyd", ".exe")):
+                native.append({"distribution": name, **item})
+
+    helpers = []
+    with TemporaryDirectory(dir=work) as scripts:
+        build_runtime.stage_scripts(Path(scripts))
+        for path in sorted(Path(scripts).iterdir(), key=lambda p: p.name):
+            with path.open("rb") as stream:
+                helpers.append(expect(expected, path.name, fingerprint(stream)))
+    reconcile(root, expected)
+    return {
+        "version": 1, "profile": "T1", "review": "pending", "deps_zip_sha256": build_runtime.DEPS_SHA256,
+        "distributions": distributions, "native_files": native, "helpers": helpers,
+    }
+
+
+def build(wheels, root, output):
+    output = build_qwen.new_output(output)
+    if any(output.resolve().is_relative_to(path.resolve()) for path in (wheels, root)):
+        raise ValueError("Keep the inventory outside the wheels and private Python")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent, prefix=".inventory-") as work:
+        report = Path(work) / "report"
+        report.mkdir()
+        data = inventory(wheels, root, work)
+        with (report / "inventory.json").open("x", encoding="utf-8", newline="\n") as stream:
+            json.dump(data, stream, indent=2)
+            stream.write("\n")
+        build_qwen.require_new(output)
+        build_qwen.publish(report, output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("wheels", type=Path, help="Directory containing exactly the locked wheels")
+    parser.add_argument("private_py", type=Path, help="Staged py/ directory containing deps.zip and Lib")
+    parser.add_argument("output", type=Path, help="New directory for the review inventory")
+    args = parser.parse_args()
+    build(args.wheels, args.private_py, args.output)
