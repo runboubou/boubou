@@ -57,6 +57,8 @@ The app and BouBou exchange `status` with the common `ack` and the following fie
 | App | `gen`, `paused` (boolean), `state` and `offered` |
 | BouBou | `b` and `mode`, one of `idle`, `listening`, `thinking` or `speaking` |
 
+After each successful `welcome`, send current state and offers in a `status` that acknowledges it. BouBou queues a `status` on the tick that reads the first such unpaused update, even with no offers, and schedules the next periodic heartbeat for one second later. A typed turn carries its own state and offers.
+
 The app starts `gen` at 0. Raise it for each typed turn or stop. A higher generation in any `turn`, `cancel`, `event` or `status` stops playback and cancels any current response and any waiting `ask`. Drop old `say` and `act` messages and still return `cancelled` for each dropped act. Cancellation cannot undo an action.
 
 | Message | Fields and handling |
