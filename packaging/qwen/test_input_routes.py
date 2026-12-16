@@ -589,7 +589,7 @@ async def check_interruptions(outcome):
     # Keep language detection out of this test on the older runner.
     processor._observe_assistant_language = lambda text: None
     pocket = Pocket()
-    if outcome == "link":
+    if outcome in ("public", "link"):
         speaker = Kitten(stop, sentences, output)
     else:
         fake = SimpleNamespace(TTSModel=SimpleNamespace(load_model=lambda **kw: pocket))
@@ -637,6 +637,44 @@ async def check_interruptions(outcome):
         assert response["metadata"] == {"boubou_request": name}
         assert response["conversation_id"] is None and LINK_KEY not in str(event)
         return response["id"]
+
+    async def check_public_voice(message):
+        state = service._state(session)
+        tool = dict(type="function", name="voice", parameters={"type": "object", "properties": {
+            "voice": {"type": "string"}}})
+        output = {"format": {"type": "audio/pcm", "rate": 24000}, "voice": None}
+        await send("session.update", session=dict(type="realtime", instructions="Original.", tools=[tool],
+                                                  audio={"output": output}))
+        updated, = await until("session.updated")
+        assert updated["session"]["tools"][0]["parameters"] == tool["parameters"]
+        before = state.runtime_config.session.model_dump()
+        assert before["audio"]["output"]["format"]["rate"] == 24000
+        await send("session.update", event_id="transcribe", session=dict(type="transcription", voice="Luna"))
+        event, = await until("error")
+        assert event["error"]["type"] == "invalid_session_type" and event["error"]["event_id"] == "transcribe"
+
+        for kind, field, settings in (("session.update", "session", {"type": "realtime", "tools": []}),
+                                      ("response.create", "response", {"input": [message]})):
+            for value in ("Luna", {"id": "Bruno"}, "", False, {}):
+                for path, selector in (("audio.output.voice", {"audio": {"output": {"voice": value}}}),
+                                       ("voice", {"voice": value})):
+                    body = dict(settings, instructions="Never apply.", **selector)
+                    await send(kind, event_id="client", **{field: body})
+                    event, = await until("error")
+                    error = event["error"]
+                    assert event["event_id"] and event["event_id"] != "client" and error["event_id"] == "client"
+                    assert error["type"] == "invalid_request_error" and error["code"] == "unsupported_parameter"
+                    assert error["param"] == field + "." + path and "Omit" in error["message"]
+                    assert all(text not in str(event) for text in ("Luna", "Bruno", "Never apply."))
+                    assert state.runtime_config.session.model_dump() == before
+                    assert not state.in_response and not state.response_pending and state.current_response_key is None
+                    assert prompts.empty() and dequeued.empty() and not log
+
+        for name, fields in (("normal", {}), ("next", {"audio": {"output": {"voice": None}}})):
+            events = await done(await create(name, input=[message], tools=[tool], **fields), "completed")
+            assert any(event["type"] == "response.output_audio.delta" for event in events)
+            assert events[-1]["response"]["audio"]["output"]["voice"] is None
+        assert log == ["model normal", ("normal", "startup"), "model next", ("next", "startup")]
 
     async def check_link(message):
         from speech_to_speech.TTS.openai_compatible_handler import OpenAICompatibleTTSHandler
@@ -697,6 +735,9 @@ async def check_interruptions(outcome):
         await send("session.update", session=dict(type="realtime", tools=[tool]))
         await until("session.updated")
         message = dict(type="message", role="user", content=[dict(type="input_text", text="Look it up.")])
+        if outcome == "public":
+            await check_public_voice(message)
+            return
         if outcome == "link":
             await check_link(message)
             return
@@ -896,9 +937,10 @@ if __name__ == "__main__":
     check_provider(voice)
     from speech_to_speech.api.openai_realtime import server
     with (patch.object(server, "create_app", server.create_app),
-          patch.object(websocket_router, "create_app", websocket_router.create_app)):
+          patch.object(websocket_router, "create_app", websocket_router.create_app),
+          patch.object(websocket_router, "_dispatch_client_event", websocket_router._dispatch_client_event)):
         voice["wait_for_speech"](b"a" * 64)
-        for outcome in ("release", "timeout", "shutdown", "shutdown timeout", "compact"):
+        for outcome in ("public", "release", "timeout", "shutdown", "shutdown timeout", "compact"):
             asyncio.run(check_interruptions(outcome))
     voice["wait_for_speech"](b"a" * 64, link_key=LINK_KEY)
     for outcome in ("link", "link cancel", "link disconnect"):

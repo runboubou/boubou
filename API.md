@@ -116,6 +116,14 @@ Once connected, `socket.protocol` is `realtime`. Wait for `session.created` befo
 
 See the [Realtime mapping](docs/link.md#realtime-mapping) for app context, events and an isolated text request that neither reads nor changes the conversation.
 
+## Realtime voice
+
+Public Realtime conversations use the voice selected when Boubou started. You can set audio formats, instructions and tools. Omit `audio.output.voice` and the legacy `voice` field in both `session.update` and `response.create`. A `null` voice has the same effect as omitting it.
+
+A name, custom voice object or other non-null value rejects the entire event. No settings change and no reply starts. The `error` event carries `error.code` of `unsupported_parameter`, the full field path in `error.param` (for example, `response.audio.output.voice`) and your event ID in `error.event_id` if supplied. Remove the field and resend on the same connection.
+
+Separate [HTTP readings](#audio-posts) and the [local game link](docs/link.md#realtime-mapping) keep their own voice choices.
+
 ## Realtime tool results
 
 On modular profiles, your client decides whether to request a follow-up. When you receive `response.function_call_arguments.done`, wait for the matching `response.done` with status `completed` before acting. Check the call against the final output and execute it at most once per `call_id` in the session.

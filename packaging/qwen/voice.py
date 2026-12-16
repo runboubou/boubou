@@ -663,6 +663,36 @@ def order_replies(unit, link_line=None):
     model.process, model._generate, voice.process = track(reply), generate_if_current, track(synthesize)
 
 
+def keep_startup_voice(dispatch):
+    """Reject public voice choices before the runner merges settings or queues a reply."""
+    def voice_field(raw):
+        kind = raw.get("type")
+        if kind not in ("session.update", "response.create"):
+            return None
+        field = "session" if kind == "session.update" else "response"
+        settings = raw.get(field)
+        if not isinstance(settings, dict) or (field == "session" and settings.get("type") == "transcription"):
+            return None  # Let the runner report invalid_session_type.
+        audio = settings.get("audio")
+        output = audio.get("output") if isinstance(audio, dict) else None
+        if isinstance(output, dict) and output.get("voice") is not None:
+            return field + ".audio.output.voice"
+        if settings.get("voice") is not None:
+            return field + ".voice"
+
+    async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        param = voice_field(raw) if transport_kind == "websocket" else None
+        if param is None:
+            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        event = unit.service.make_error("Omit the voice field to use the startup voice.", "invalid_request_error")
+        event.error.code, event.error.param = "unsupported_parameter", param
+        if isinstance(raw.get("event_id"), str):
+            event.error.event_id = raw["event_id"]
+        await transport.send_events([event])
+
+    return route
+
+
 def link_speech(key):
     """Only the local game link can send a line straight to this session's voice."""
     from contextvars import ContextVar
@@ -757,7 +787,11 @@ def runner_access(key):
 def wait_for_speech(runner_key, link_key=None):
     from speech_to_speech.api.openai_realtime import server, websocket_router
     create_app = server.create_app
-    link_line = link_speech(link_key) if link_key else None
+    link_line = None
+    if link_key:
+        link_line = link_speech(link_key)
+    else:
+        websocket_router._dispatch_client_event = keep_startup_voice(websocket_router._dispatch_client_event)
 
     def with_ordered_replies(pool, *args, **kwargs):
         if link_key:
