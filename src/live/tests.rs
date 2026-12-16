@@ -158,3 +158,255 @@ fn a_route_change_ends_captured_speech_but_never_submits_an_empty_turn() {
         matches!(input.frame(frame(now, 3), &mut panel).unwrap(), Some(Segment::Start(pcm)) if pcm == [3; 5 * FRAME])
     );
 }
+
+/// A conversation whose log the test keeps after the loop borrows it.
+#[derive(Default)]
+struct Log {
+    appended: Vec<i16>,
+    finished: usize,
+    paused: usize,
+    outputs: VecDeque<Output>,
+}
+
+struct Chat(std::rc::Rc<std::cell::RefCell<Log>>);
+
+impl Conversation for Chat {
+    fn busy(&self) -> bool {
+        false
+    }
+    fn ready_for_audio(&mut self) -> Result<bool> {
+        Ok(true)
+    }
+    fn append_audio(&mut self, samples: &[i16]) -> Result<()> {
+        self.0.borrow_mut().appended.extend(samples);
+        Ok(())
+    }
+    fn finish_audio(&mut self) -> Result<()> {
+        let mut log = self.0.borrow_mut();
+        log.finished += 1;
+        log.outputs.push_back(Output::Audio(vec![1; 10]));
+        log.outputs.push_back(Output::Done);
+        Ok(())
+    }
+    fn interrupt(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    fn poll(&mut self) -> Result<Option<Output>> {
+        Ok(self.0.borrow_mut().outputs.pop_front())
+    }
+    fn end_input_without_response(&mut self) -> Result<()> {
+        self.0.borrow_mut().paused += 1;
+        Ok(())
+    }
+    fn end_visit(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Keeps everything the loop played, even after it clears the device.
+#[derive(Default)]
+struct Speakers {
+    queued: VecDeque<i16>,
+    played: Vec<i16>,
+}
+
+impl Device for Speakers {
+    fn enqueue(&mut self, pcm: &[i16]) -> Result<()> {
+        self.queued.extend(pcm);
+        self.played.extend(pcm);
+        Ok(())
+    }
+    fn clear(&mut self) -> Result<()> {
+        self.queued.clear();
+        Ok(())
+    }
+    fn pending_samples(&self) -> usize {
+        self.queued.len()
+    }
+    fn check_error(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Scripted controls with no terminal: each pass of the loop runs the next step.
+struct Script<F: FnMut(usize) -> Option<Intent>> {
+    pass: usize,
+    step: F,
+}
+
+impl<F: FnMut(usize) -> Option<Intent>> Controls for Script<F> {
+    fn next(&mut self, _panel: &mut Panel) -> Result<Option<Intent>> {
+        self.pass += 1;
+        Ok((self.step)(self.pass - 1))
+    }
+}
+
+fn script(
+    step: impl FnMut(usize) -> Option<Intent>,
+) -> Script<impl FnMut(usize) -> Option<Intent>> {
+    Script { pass: 0, step }
+}
+
+fn send(frames: &std::sync::mpsc::Sender<CaptureFrame>, captured_at: Instant, sample: i16) {
+    frames
+        .send(CaptureFrame::Samples(frame(captured_at, sample)))
+        .unwrap();
+}
+
+/// Ends a release: the first frame captured strictly after it closes the recording.
+fn after_release(frames: &std::sync::mpsc::Sender<CaptureFrame>, sample: i16) {
+    std::thread::sleep(Duration::from_millis(1));
+    send(frames, Instant::now(), sample);
+}
+
+#[test]
+fn the_terminal_maps_only_ctrl_c_esc_and_enter() {
+    use crossterm::event::KeyEvent;
+    let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+    let ctrl = KeyModifiers::CONTROL;
+    let none = KeyModifiers::NONE;
+    assert_eq!(intent(key(KeyCode::Char('c'), ctrl)), Some(Intent::Stop));
+    assert_eq!(intent(key(KeyCode::Esc, none)), Some(Intent::Pause));
+    assert_eq!(intent(key(KeyCode::Enter, none)), Some(Intent::Talk));
+    assert_eq!(intent(key(KeyCode::Char('c'), none)), None);
+    assert_eq!(intent(key(KeyCode::Char('x'), ctrl)), None);
+    assert_eq!(intent(key(KeyCode::Char(' '), none)), None);
+    assert_eq!(intent(Event::Resize(80, 24)), None);
+}
+
+#[test]
+fn scripted_push_to_talk_sends_only_the_held_audio_and_plays_the_reply_without_a_terminal() {
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
+    let mut chat = Chat(log.clone());
+    let mut device = Speakers::default();
+    let (frames, captured) = std::sync::mpsc::channel();
+    let stopped = AtomicBool::new(false);
+    let before_press = Instant::now();
+    let mut controls = script(|pass| match pass {
+        // Nothing is held yet.
+        0 => {
+            send(&frames, Instant::now(), 1);
+            None
+        }
+        // Captured before the press but read after it.
+        1 => {
+            send(&frames, before_press, 1);
+            Some(Intent::Talk)
+        }
+        2 => {
+            send(&frames, Instant::now(), 2);
+            None
+        }
+        3 => {
+            send(&frames, Instant::now(), 3);
+            None
+        }
+        4 => Some(Intent::Talk),
+        5 => {
+            after_release(&frames, 4);
+            None
+        }
+        6..10 => None,
+        _ => Some(Intent::Stop),
+    });
+    drive(
+        Model::liquid(&mut chat),
+        &mut device,
+        &captured,
+        &stopped,
+        true,
+        None,
+        &mut controls,
+    )
+    .unwrap();
+
+    assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
+    assert!(stopped.load(Ordering::SeqCst));
+    let log = log.borrow();
+    let held: Vec<i16> = [vec![2; FRAME], vec![3; FRAME]].concat();
+    assert_eq!(log.appended, held);
+    assert_eq!(log.finished, 1);
+    assert_eq!(device.played, [1; 10]);
+    assert!(device.queued.is_empty(), "stopping clears playback");
+}
+
+#[test]
+fn a_scripted_pause_ignores_audio_and_replies_until_talk_resumes() {
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
+    let mut chat = Chat(log.clone());
+    let mut device = Speakers::default();
+    let (frames, captured) = std::sync::mpsc::channel();
+    let stopped = AtomicBool::new(false);
+    let mut controls = script(|pass| match pass {
+        0 => Some(Intent::Pause),
+        // While paused: a late reply and fresh audio are both dropped.
+        1 => {
+            log.borrow_mut()
+                .outputs
+                .push_back(Output::Audio(vec![9; 10]));
+            send(&frames, Instant::now(), 5);
+            None
+        }
+        // A second pause changes nothing.
+        2 => Some(Intent::Pause),
+        // Resumes and, in manual mode, presses.
+        3 => Some(Intent::Talk),
+        4 => {
+            send(&frames, Instant::now(), 6);
+            None
+        }
+        5 => Some(Intent::Talk),
+        6 => {
+            after_release(&frames, 7);
+            None
+        }
+        7..10 => None,
+        _ => Some(Intent::Stop),
+    });
+    drive(
+        Model::liquid(&mut chat),
+        &mut device,
+        &captured,
+        &stopped,
+        true,
+        None,
+        &mut controls,
+    )
+    .unwrap();
+
+    let log = log.borrow();
+    assert_eq!(log.paused, 1);
+    assert_eq!(log.appended, [6; FRAME]);
+    assert_eq!(log.finished, 1);
+    assert_eq!(device.played, [1; 10]);
+}
+
+#[test]
+fn the_shared_flag_stops_the_loop_when_the_controls_never_answer() {
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
+    let mut chat = Chat(log.clone());
+    let mut device = Speakers::default();
+    device.queued.extend([8; 4]);
+    let (_frames, captured) = std::sync::mpsc::channel();
+    let stopped = AtomicBool::new(false);
+    let mut controls = script(|pass| {
+        if pass == 3 {
+            stopped.store(true, Ordering::SeqCst);
+        }
+        None
+    });
+    drive(
+        Model::liquid(&mut chat),
+        &mut device,
+        &captured,
+        &stopped,
+        false,
+        None,
+        &mut controls,
+    )
+    .unwrap();
+
+    assert_eq!(controls.pass, 4);
+    assert!(device.queued.is_empty(), "stopping clears playback");
+    assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
+}
