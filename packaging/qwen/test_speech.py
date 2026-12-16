@@ -276,7 +276,7 @@ async def check_transcriptions(app, unit):
     unknown = bytearray(wav_bytes(limit + 1, 2000))
     # A WAV header with no length, as a streaming writer leaves it.
     unknown[4:8] = unknown[40:44] = b"\xff\xff\xff\xff"
-    # A header that understates the length does not shorten the count.
+    # The limit counts decoded frames, not the length soundfile reports.
     with patch.object(soundfile.SoundFile, "read", counted), \
             patch.object(soundfile.SoundFile, "frames", property(lambda source: 1)):
         for body in (wav_bytes(limit + 1, 2000), bytes(unknown), wav_bytes(2 * limit, 2000, 3)):

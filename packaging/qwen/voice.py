@@ -1454,7 +1454,6 @@ def read_aloud():
                                    "invalid_audio")
                 # soundfile seeks back to its own count after each read of a seekable file. On MP3 that
                 # seek restarts the decoder and garbles the next block, so read straight through instead.
-                # Reading then also runs to the real end, not to the length the header estimates.
                 source.seekable = lambda: False
                 # Decode in blocks of at most 1 Mi samples, so memory follows the 16 kHz result
                 # rather than the source.
