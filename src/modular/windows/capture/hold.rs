@@ -14,7 +14,35 @@ const DRAIN_WAIT: Duration = Duration::from_millis(100);
 pub(in crate::windows) struct Press {
     pub owner: u64,
     pub source: u64,
-    pub sequence: u64,
+    sequence: u64,
+}
+
+#[cfg(windows)]
+pub(in crate::windows) fn next_identity() -> anyhow::Result<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut id = NEXT.load(Ordering::Relaxed);
+    loop {
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("T1 input identities exhausted."))?;
+        match NEXT.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(id),
+            Err(actual) => id = actual,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Press {
+    pub(in crate::windows) fn issue(owner: u64, source: u64) -> anyhow::Result<Self> {
+        Ok(Self {
+            owner,
+            source,
+            sequence: next_identity()?,
+        })
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -26,13 +54,20 @@ pub(in crate::windows) enum EndReason {
 #[cfg_attr(test, derive(Debug))]
 #[derive(Eq, PartialEq)]
 pub(in crate::windows) struct Recording<'a> {
-    pub press: Press,
-    pub start: StreamInstant,
-    pub end: StreamInstant,
-    pub samples: &'a [i16],
-    pub frame_times: &'a [StreamInstant],
-    pub reason: EndReason,
-    pub capacity_limited: bool,
+    press: Press,
+    start: StreamInstant,
+    end: StreamInstant,
+    samples: &'a [i16],
+    frame_times: &'a [StreamInstant],
+    reason: EndReason,
+    capacity_limited: bool,
+}
+
+#[cfg(windows)]
+impl<'a> Recording<'a> {
+    pub(in crate::windows) fn into_audio(self) -> (Press, &'a [i16]) {
+        (self.press, self.samples)
+    }
 }
 
 #[cfg_attr(test, derive(Debug))]

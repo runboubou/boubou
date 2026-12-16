@@ -56,6 +56,8 @@ impl Connection {
             read_until: deadline.map(poll_until),
             #[cfg(any(windows, test))]
             write_until: None,
+            #[cfg(all(windows, test))]
+            after_flush: None,
         };
         check_until(upgrade_until, upgrade)?;
         let mut handshake = tungstenite::client(request, wire);
@@ -261,6 +263,11 @@ impl Connection {
         let _ = self.0.get_ref().stream.shutdown(Shutdown::Both);
     }
 
+    #[cfg(all(windows, test))]
+    pub(crate) fn after_next_flush(&mut self, notify: impl FnOnce() + Send + 'static) {
+        self.0.get_mut().after_flush = Some(Box::new(notify));
+    }
+
     #[cfg(all(unix, test))]
     pub(super) fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.0.get_ref().stream.peer_addr()
@@ -354,6 +361,8 @@ struct Wire<S = TcpStream> {
     read_until: Option<Instant>,
     #[cfg(any(windows, test))]
     write_until: Option<Instant>,
+    #[cfg(all(windows, test))]
+    after_flush: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl<S: Read> Read for Wire<S> {
@@ -378,7 +387,12 @@ impl<S: Write> Write for Wire<S> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        self.stream.flush()?;
+        #[cfg(all(windows, test))]
+        if let Some(notify) = self.after_flush.take() {
+            notify();
+        }
+        Ok(())
     }
 }
 

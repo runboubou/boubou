@@ -470,6 +470,8 @@ fn write_socket<F: FnMut(&[u8]) -> io::Result<usize>>(write: F) -> WebSocket<Wir
             },
             read_until: None,
             write_until: None,
+            #[cfg(windows)]
+            after_flush: None,
         },
         tungstenite::protocol::Role::Client,
         None,

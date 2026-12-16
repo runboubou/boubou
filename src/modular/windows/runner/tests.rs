@@ -1,5 +1,240 @@
 use super::*;
+use crate::windows::capture::hold::Outcome;
+use cpal::{InputCallbackInfo, InputStreamTimestamp, SampleFormat, SupportedBufferSize};
 use std::net::Ipv4Addr;
+
+const SOURCE: u64 = 2;
+const PERIOD_NS: u64 = 62_500;
+const HOLD_NS: u64 = 30_000_000_000;
+
+fn capture_from(source: u64) -> Hold {
+    let config = cpal::SupportedStreamConfig::new(
+        1,
+        16_000,
+        SupportedBufferSize::Unknown,
+        SampleFormat::I16,
+    );
+    Hold::new(source, &config).unwrap()
+}
+
+fn capture() -> Hold {
+    capture_from(SOURCE)
+}
+
+fn push(hold: &mut Hold, press: Press, now: Instant, offset: u64, pcm: &[i16]) {
+    let end = offset + pcm.len() as u64 * PERIOD_NS;
+    let info = InputCallbackInfo::new(InputStreamTimestamp {
+        capture: StreamInstant::from_nanos(offset),
+        callback: StreamInstant::from_nanos(end),
+    });
+    hold.push(press, pcm, &info, now + Duration::from_nanos(end));
+}
+
+fn finish<'a>(hold: &'a mut Hold, press: Press, now: Instant, pcm: &[i16]) -> Recording<'a> {
+    let end = pcm.len() as u64 * PERIOD_NS;
+    let stopped = now + Duration::from_nanos(end);
+    assert!(end <= HOLD_NS);
+    if end < HOLD_NS {
+        // The release can precede the callback carrying the final sample.
+        hold.release(press, stopped, StreamInstant::from_nanos(end));
+    }
+    for (i, chunk) in pcm.chunks(16_000).enumerate() {
+        let offset = i as u64 * 1_000_000_000;
+        push(hold, press, now, offset, chunk);
+    }
+    let Outcome::Recording(recording) = hold.poll(stopped) else {
+        panic!("The synthetic hold did not finalize");
+    };
+    recording
+}
+
+fn start_hold(session: &mut Configured, hold: &mut Hold, now: Instant) -> PressPermit {
+    session
+        .begin_hold(
+            hold,
+            SOURCE,
+            now,
+            StreamInstant::ZERO,
+            StreamInstant::from_nanos(HOLD_NS),
+        )
+        .unwrap()
+        .unwrap()
+}
+
+fn paired_session(expected: Vec<Vec<i16>>) -> (Configured, JoinHandle<()>) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::json;
+    use std::net::TcpListener;
+    use tungstenite::Message;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        let session = json!({"type":"session.created","session":{"id":"fixture-audio"}});
+        ws.send(Message::Text(session.to_string().into())).unwrap();
+        let update: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        let ack = json!({"type":"session.updated","session":{
+            "id":"fixture-audio","audio":update["session"]["audio"]
+        }});
+        ws.send(Message::Text(ack.to_string().into())).unwrap();
+        for pcm in expected {
+            for chunk in pcm.chunks(8_000) {
+                let event: Value =
+                    serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(event["type"], "input_audio_buffer.append");
+                let bytes = STANDARD.decode(event["audio"].as_str().unwrap()).unwrap();
+                assert!(
+                    bytes
+                        .into_iter()
+                        .eq(chunk.iter().flat_map(|sample| sample.to_le_bytes()))
+                );
+            }
+            assert_eq!(
+                ws.read().unwrap().to_text().unwrap(),
+                r#"{"type":"boubou.input_audio_boundary"}"#
+            );
+        }
+        let event: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(event["type"], "fixture.finished");
+    });
+    let connection = Connection::connect(
+        TcpStream::connect(address).unwrap(),
+        address,
+        "private-fixture-audio",
+        Some(30_000),
+        Some(Instant::now() + Duration::from_secs(5)),
+        || Ok(()),
+    )
+    .unwrap();
+    (
+        Configured {
+            connection,
+            identity: next_identity().unwrap(),
+            expected: None,
+        },
+        server,
+    )
+}
+
+#[test]
+fn finalized_holds_require_a_current_one_use_authorization() {
+    let mut pcm = vec![i16::MIN; 480_000];
+    pcm[8_000..40_000].fill(0);
+    pcm[479_999] = i16::MAX;
+    let tail = vec![-19, 7, i16::MAX];
+    let (mut session, peer) = paired_session(vec![pcm.clone(), tail.clone()]);
+    let now = Instant::now();
+    let mut hold = capture();
+    let current = start_hold(&mut session, &mut hold, now);
+    assert!(matches!(hold.poll(now), Outcome::Pending));
+
+    let press = current.press();
+    let mut wrong_owner = press;
+    wrong_owner.owner += 1;
+    let mut wrong_source = press;
+    wrong_source.source += 1;
+    for wrong in [
+        wrong_owner,
+        wrong_source,
+        Press::issue(press.owner, press.source).unwrap(),
+    ] {
+        let mut stale = capture_from(wrong.source);
+        assert!(
+            stale
+                .begin(
+                    wrong,
+                    now,
+                    StreamInstant::ZERO,
+                    StreamInstant::from_nanos(HOLD_NS)
+                )
+                .unwrap()
+        );
+        let recording = finish(&mut stale, wrong, now, &[55]);
+        assert_eq!(
+            session
+                .send_recording(recording, || Some(press), &|| Ok(()))
+                .unwrap(),
+            Delivery::Discarded
+        );
+    }
+    let recording = finish(&mut hold, press, now, &pcm);
+    assert_eq!(
+        session
+            .send_recording(recording, || Some(press), &|| Ok(()))
+            .unwrap(),
+        Delivery::Written
+    );
+    let next = now + Duration::from_secs(30);
+    hold.release(press, next, StreamInstant::from_nanos(HOLD_NS));
+    assert!(matches!(hold.poll(next), Outcome::Pending));
+
+    let mut prior = capture();
+    let revoked = start_hold(&mut session, &mut prior, next);
+    let recording = finish(&mut prior, revoked.press(), next, &[56]);
+    assert_eq!(
+        session
+            .send_recording(
+                recording,
+                || {
+                    revoked.revoke();
+                    Some(revoked.press())
+                },
+                &|| Ok(())
+            )
+            .unwrap(),
+        Delivery::Discarded,
+    );
+    assert!(session.expected.is_none());
+
+    let superseded = start_hold(&mut session, &mut prior, next);
+    let old_recording = finish(&mut prior, superseded.press(), next, &[57]);
+    let last = start_hold(&mut session, &mut hold, next);
+    assert_eq!(
+        session
+            .send_recording(old_recording, || Some(last.press()), &|| Ok(()))
+            .unwrap(),
+        Delivery::Discarded
+    );
+    let recording = finish(&mut hold, last.press(), next, &tail);
+    assert_eq!(
+        session
+            .send_recording(recording, || Some(last.press()), &|| Ok(()))
+            .unwrap(),
+        Delivery::Written
+    );
+
+    let stale_launch = start_hold(&mut session, &mut hold, next + Duration::from_secs(1));
+    let old_recording = finish(
+        &mut hold,
+        stale_launch.press(),
+        next + Duration::from_secs(1),
+        &[58],
+    );
+    session
+        .connection
+        .send_event(serde_json::json!({"type":"fixture.finished"}))
+        .unwrap();
+    drop(session);
+    peer.join().unwrap();
+
+    let (mut replacement, peer) = paired_session(vec![]);
+    assert_eq!(
+        replacement
+            .send_recording(old_recording, || Some(stale_launch.press()), &|| Ok(()))
+            .unwrap(),
+        Delivery::Discarded
+    );
+    replacement
+        .connection
+        .send_event(serde_json::json!({"type":"fixture.finished"}))
+        .unwrap();
+    peer.join().unwrap();
+}
 
 #[test]
 fn cancelled_start_does_not_read_an_index_or_claim_a_runner() {
@@ -87,6 +322,86 @@ fn wait(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn fixture_hold(owner: &mut Owner, hold: &mut Hold, now: Instant) -> Result<PressPermit> {
+    owner
+        .begin_hold(
+            hold,
+            SOURCE,
+            now,
+            StreamInstant::ZERO,
+            StreamInstant::from_nanos(HOLD_NS),
+        )?
+        .context("The fixture press was not accepted.")
+}
+
+fn discarded_fixture_holds(owner: &mut Owner) -> Result<()> {
+    use crate::windows::capture::CaptureError;
+
+    let mut hold = capture();
+    let base = Instant::now();
+    for (i, mode) in ["cancelled", "lost", "expired", "gap", "silence"]
+        .into_iter()
+        .enumerate()
+    {
+        let started = base + Duration::from_secs(i as u64);
+        let permit = fixture_hold(owner, &mut hold, started)?;
+        let press = permit.press();
+        let release = started + Duration::from_millis(20);
+        let end = StreamInstant::from_nanos(20_000_000);
+        hold.release(press, release, end);
+        assert!(matches!(hold.poll(release), Outcome::Pending));
+        match mode {
+            "cancelled" => {
+                hold.cancel(press);
+                assert!(matches!(hold.poll(release), Outcome::Discarded(_, None)));
+            }
+            "lost" => {
+                hold.input_lost(press);
+                assert!(matches!(
+                    hold.poll(release),
+                    Outcome::Discarded(_, Some(CaptureError::InputUnavailable))
+                ));
+            }
+            "expired" => {
+                assert!(matches!(
+                    hold.poll(release + Duration::from_millis(100)),
+                    Outcome::Discarded(_, Some(CaptureError::DrainExpired))
+                ));
+            }
+            "gap" => {
+                push(&mut hold, press, release, 0, &[13]);
+                push(&mut hold, press, release, 1_000_000, &[13]);
+                assert!(matches!(
+                    hold.poll(release + Duration::from_millis(20)),
+                    Outcome::Discarded(_, Some(CaptureError::Discontinuity))
+                ));
+            }
+            "silence" => {
+                push(&mut hold, press, release, 0, &[0; 320]);
+                assert!(matches!(
+                    hold.poll(release + Duration::from_millis(20)),
+                    Outcome::Empty(_)
+                ));
+            }
+            _ => unreachable!(),
+        }
+        permit.revoke();
+        assert!(matches!(
+            hold.poll(release + Duration::from_millis(100)),
+            Outcome::Pending
+        ));
+    }
+    let started = base + Duration::from_secs(5);
+    let permit = fixture_hold(owner, &mut hold, started)?;
+    let recording = finish(&mut hold, permit.press(), started, &[13]);
+    permit.revoke();
+    assert_eq!(
+        owner.send_recording(recording, || Some(permit.press()))?,
+        Delivery::Discarded
+    );
+    Ok(())
+}
+
 fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -> Result<()> {
     use serde_json::{Value, json};
     use std::{
@@ -124,6 +439,26 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
     let secrets = &[key.as_str(), link.as_str(), "private-fixture", "Moved 语音"];
     assert!(owner.read().is_err());
     assert!(owner.send_event(Value::Null).is_err());
+    if name == "session-recording" {
+        let mut hold = capture();
+        let press = Press::issue(next_identity()?, SOURCE)?;
+        let now = Instant::now();
+        assert!(
+            hold.begin(
+                press,
+                now,
+                StreamInstant::ZERO,
+                StreamInstant::from_nanos(HOLD_NS)
+            )
+            .unwrap()
+        );
+        let recording = finish(&mut hold, press, now, &[17]);
+        failure(
+            owner.send_recording(recording, || Some(press)).map(drop),
+            "No configured T1 session.",
+            secrets,
+        );
+    }
     let started = Instant::now();
     fs::write(case.join("connecting"), [])?;
     let budget = Duration::from_secs(5);
@@ -158,6 +493,63 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         assert!(started.elapsed() >= Duration::from_millis(350));
     }
     assert!(owner.connect(budget).is_err());
+    if name == "session-recording-revoked" {
+        let mut hold = capture();
+        let started = Instant::now();
+        let permit = fixture_hold(owner, &mut hold, started)?;
+        let hook_permit = permit.clone();
+        let prefix = case.join("audio-prefix");
+        owner
+            .running
+            .as_mut()
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .connection
+            .after_next_flush(move || {
+                // Synchronize after a real append is flushed and observed, before
+                // the next write. The peer sends no acknowledgement on the socket.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !prefix.exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "The fixture did not observe the audio prefix."
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                hook_permit.revoke();
+            });
+        let recording = finish(&mut hold, permit.press(), started, &[23; 8_001]);
+        let result = owner.send_recording(recording, || Some(permit.press()));
+        failure(result.map(drop), "Private audio write revoked", secrets);
+        return Ok(());
+    }
+    if matches!(
+        name,
+        "session-recording" | "session-after-recording-revoked"
+    ) {
+        discarded_fixture_holds(owner)?;
+        let mut hold = capture();
+        let short = [i16::MIN, -1, 0, 1, i16::MAX];
+        let long = [29; 8_001];
+        let takes: &[&[i16]] = if name == "session-recording" {
+            &[&short, &long]
+        } else {
+            &[&[31]]
+        };
+        let base = Instant::now();
+        for (i, pcm) in takes.iter().enumerate() {
+            let now = base + Duration::from_secs(i as u64);
+            let permit = fixture_hold(owner, &mut hold, now)?;
+            let recording = finish(&mut hold, permit.press(), now, pcm);
+            assert_eq!(
+                owner.send_recording(recording, || Some(permit.press()))?,
+                Delivery::Written
+            );
+        }
+        assert_eq!(next(owner)?["type"], "fixture.queued");
+    }
     owner.send_event(json!({"type":"conversation.item.create","item":{
         "type":"message","id":"fixture-question","role":"user",
         "content":[{"type":"input_text","text":"Count to two."}]
