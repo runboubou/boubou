@@ -88,6 +88,10 @@ const CERTIFICATE_DAYS: u32 = 397;
 const ASKING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How often to recheck a connection waiting for approval or for its turn to read aloud.
 const WAITING: Duration = Duration::from_millis(20);
+/// Audio POSTs that can wait behind the active one.
+const MAX_WAITING: usize = 8;
+/// How long an audio POST can wait for its turn. Tests wait out the limit.
+const QUEUE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 
 /// A plain or TLS connection.
 trait Stream: Read + Write + Send {}
@@ -101,6 +105,8 @@ struct Desk {
     require_key: bool,
     /// Set while someone is talking, or a text is being read aloud.
     seated: AtomicBool,
+    /// Set while the seat belongs to a conversation, which no audio POST waits behind.
+    visiting: AtomicBool,
     /// The texts to read aloud, by the thread that answers each, in the order they came. The
     /// first is being read. A program sends the sentences of a reply together.
     line: Mutex<VecDeque<ThreadId>>,
@@ -113,8 +119,10 @@ struct Desk {
 }
 
 impl Desk {
-    fn seat(self: &Arc<Self>) -> Option<Seat> {
-        (!self.seated.swap(true, Ordering::SeqCst)).then(|| Seat(Arc::clone(self)))
+    fn seat(self: &Arc<Self>, visit: bool) -> Option<Seat> {
+        let seat = (!self.seated.swap(true, Ordering::SeqCst)).then(|| Seat(Arc::clone(self)))?;
+        self.visiting.store(visit, Ordering::SeqCst);
+        Some(seat)
     }
 
     /// Keep the connection available for a final check when the person answers, even
@@ -173,13 +181,31 @@ impl Desk {
     }
 
     /// Waits until the texts that came before this one are read, keeping in `request` what
-    /// its program still sends. Fails once the program stops waiting.
-    fn turn(&self, program: &mut impl Read, request: &mut Vec<u8>) -> Result<Turn<'_>> {
+    /// its program still sends. Fails once the program stops waiting. A full line or a long
+    /// wait refuses the request.
+    fn turn(
+        &self,
+        program: &mut impl Read,
+        request: &mut Vec<u8>,
+    ) -> Result<Result<Turn<'_>, Refusal>> {
         let me = thread::current().id();
-        self.line.lock().unwrap().push_back(me);
+        {
+            let mut line = self.line.lock().unwrap();
+            if self.visiting.load(Ordering::SeqCst) {
+                return Ok(Err(Refusal::Busy));
+            }
+            if line.len() > MAX_WAITING {
+                return Ok(Err(Refusal::QueueFull));
+            }
+            line.push_back(me);
+        }
         let turn = Turn(self);
+        let until = Instant::now() + QUEUE_WAIT;
         let mut buffer = [0; 1024];
         while self.line.lock().unwrap().front() != Some(&me) {
+            if Instant::now() >= until {
+                return Ok(Err(Refusal::QueueTimeout));
+            }
             if request.len() > MAX_MESSAGE {
                 // Longer than any text. The rest stays unread, and so does a goodbye.
                 thread::sleep(WAITING);
@@ -187,7 +213,7 @@ impl Desk {
                 ensure!(pass(program, request, &mut buffer)?, "The program left");
             }
         }
-        Ok(turn)
+        Ok(Ok(turn))
     }
 }
 
@@ -391,6 +417,7 @@ struct Seat(Arc<Desk>);
 
 impl Drop for Seat {
     fn drop(&mut self) {
+        self.0.visiting.store(false, Ordering::SeqCst);
         self.0.seated.store(false, Ordering::SeqCst);
     }
 }
@@ -696,6 +723,9 @@ pub struct Door {
     approvals_active: bool,
     input: RefCell<approval::Input>,
     menu: RefCell<approval::Menu>,
+    /// Lets tests see the line without holding a request's place.
+    #[cfg(test)]
+    desk: Weak<Desk>,
 }
 
 impl Door {
@@ -829,12 +859,15 @@ impl Door {
             key,
             require_key,
             seated: AtomicBool::new(false),
+            visiting: AtomicBool::new(false),
             line: Mutex::default(),
             identity,
             service,
             approvals: approvals.clone(),
             asks: Arc::downgrade(&asks),
         });
+        #[cfg(test)]
+        let weak = Arc::downgrade(&desk);
         let (admitted, arrivals) = mpsc::channel();
         thread::Builder::new()
             .name("boubou-serve".into())
@@ -862,6 +895,8 @@ impl Door {
             approvals_active,
             input: RefCell::default(),
             menu: RefCell::default(),
+            #[cfg(test)]
+            desk: weak,
         })
     }
 
@@ -1411,6 +1446,8 @@ enum Refusal {
     AmbiguousCredentials,
     UnsupportedProfile { require_key: bool },
     Busy,
+    QueueFull,
+    QueueTimeout,
 }
 
 impl Refusal {
@@ -1480,16 +1517,29 @@ impl Refusal {
                 "busy",
                 "Wait for the current request or conversation to finish.",
             ),
+            Self::QueueFull => (
+                "429 Too Many Requests",
+                "queue_full",
+                "Too many requests are waiting. Retry after the time in Retry-After.",
+            ),
+            Self::QueueTimeout => (
+                "503 Service Unavailable",
+                "queue_timeout",
+                "The request waited too long for its turn. Try again later.",
+            ),
         };
         let kind = match self {
             Self::TlsRequired | Self::DeviceDenied | Self::VoiceAccessDenied => "permission_error",
             Self::InvalidKey => "authentication_error",
             Self::Busy => "conflict_error",
+            Self::QueueFull => "rate_limit_error",
+            Self::QueueTimeout => "server_error",
             _ => "invalid_request_error",
         };
         let headers = match self {
             Self::Method(method) => format!("{cors}Allow: {method}\r\n"),
             Self::InvalidKey => format!("{cors}WWW-Authenticate: Bearer\r\n"),
+            Self::QueueFull => format!("{cors}Retry-After: 1\r\n"),
             _ => cors.into(),
         };
         let body = (!head_only).then(|| {
@@ -1653,8 +1703,11 @@ fn answer(
             (Route::Speech | Route::Transcriptions, Service::Modular(api)) => {
                 let end = if let Some(post) = upload::Post::new(api, path, &parsed) {
                     socket.set_read_timeout(Some(WAITING))?;
-                    let turn = desk.turn(&mut stream, &mut request)?;
-                    let Some(_seat) = desk.seat() else {
+                    let turn = match desk.turn(&mut stream, &mut request)? {
+                        Ok(turn) => turn,
+                        Err(reason) => return refuse(reason, &mut stream),
+                    };
+                    let Some(_seat) = desk.seat(false) else {
                         drop(turn);
                         return refuse(Refusal::Busy, &mut stream);
                     };
@@ -1693,7 +1746,7 @@ fn answer(
         if approval.as_ref().is_some_and(|a| !a.allows()) {
             return refuse(Refusal::DeviceDenied, &mut stream);
         }
-        let Some(_seat) = desk.seat() else {
+        let Some(_seat) = desk.seat(true) else {
             return refuse(Refusal::Busy, &mut stream);
         };
         let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), Some(realtime));
@@ -1739,7 +1792,7 @@ fn answer(
         }
         _ => return respond(&mut stream, "404 Not Found", "text/html", cors, Some("")),
     };
-    let Some(seat) = desk.seat() else {
+    let Some(seat) = desk.seat(true) else {
         return respond(&mut stream, "409 Conflict", "text/html", cors, Some(""));
     };
     write!(
@@ -2739,6 +2792,8 @@ mod tests {
                 401 => "authentication_error",
                 403 => "permission_error",
                 409 => "conflict_error",
+                429 => "rate_limit_error",
+                500.. => "server_error",
                 _ => "invalid_request_error",
             }
         );

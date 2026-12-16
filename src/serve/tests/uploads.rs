@@ -400,3 +400,289 @@ fn an_incomplete_upload_ends_with_one_readable_error() {
     once_free(|| plain(link, key(link)));
     fs::remove_dir_all(cache).unwrap();
 }
+
+#[test]
+fn an_upload_left_behind_in_the_line_never_completes_at_the_runner() {
+    let cache = cache();
+    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = runner.local_addr().unwrap();
+    let (_door, links) = loopback(&cache, offers(api), false);
+    fs::remove_dir_all(cache).unwrap();
+    let link = &links.here;
+    // Fail rather than hang if the gateway never contacts the runner.
+    runner.set_nonblocking(true).unwrap();
+    let accept = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match runner.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "The runner was never contacted");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+    };
+    let connect = |request: &str| {
+        let mut client = TcpStream::connect(address(link)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        client
+    };
+    let answer = |mut runner: TcpStream, mut client: TcpStream| {
+        runner
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            .unwrap();
+        drop(runner);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+    };
+    let post = |framing: &str| {
+        format!(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nAuthorization: Bearer {}\r\n{framing}\r\n",
+            key(link)
+        )
+    };
+    let forwarded = |framing: &str| {
+        format!(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n\
+             Boubou-Runner-Key: {RUNNER_KEY}\r\n{framing}\r\n"
+        )
+    };
+    // More than the gateway keeps for a waiting upload, yet within the socket buffers,
+    // so the whole body is already sent when its program leaves.
+    let body = "x".repeat(MAX_MESSAGE + MAX_MESSAGE / 2);
+    let size = body.len();
+    let fixed = format!("Content-Length: {size}\r\n");
+    let chunked = "Transfer-Encoding: chunked\r\n";
+    let chunks = format!("{size:x}\r\n{body}\r\n0\r\n\r\n");
+    for (sent, expected) in [
+        (post(&fixed) + &body, forwarded(&fixed) + &body),
+        (post(chunked) + &chunks, forwarded(chunked) + &chunks),
+        // Bytes after the body are dropped and cannot hide that the program left.
+        (
+            post(&fixed) + &body + &"\r\n".repeat(MAX_MESSAGE / 8),
+            forwarded(&fixed) + &body,
+        ),
+    ] {
+        // An empty reading holds the seat.
+        let reading = connect(&post("Content-Length: 0\r\n"));
+        let mut first = accept();
+        expect(&mut first, forwarded("Content-Length: 0\r\n").as_bytes());
+        drop(connect(&sent));
+        // Let the gateway take what it keeps for a waiting upload.
+        thread::sleep(Duration::from_millis(300));
+        answer(first, reading);
+
+        // The runner hears all but the last byte, then the gateway goes.
+        let mut abandoned = Vec::new();
+        accept().read_to_end(&mut abandoned).unwrap();
+        assert_eq!(abandoned, &expected.as_bytes()[..expected.len() - 1]);
+
+        // A program that stays sends the same request to the end.
+        let staying = connect(&sent);
+        let mut next = accept();
+        expect(&mut next, expected.as_bytes());
+        answer(next, staying);
+    }
+}
+
+/// A runner stand-in that records each forwarded request and answers when told. It stops
+/// once dropped.
+struct QueuedRunner {
+    address: SocketAddr,
+    arrived: Receiver<String>,
+    answers: Option<Sender<()>>,
+}
+
+impl QueuedRunner {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (received, arrived) = mpsc::channel();
+        let (answer, answers) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if let Err(mpsc::TryRecvError::Disconnected) = answers.try_recv() {
+                    return;
+                }
+                let sent = String::from_utf8(fixed_post(&stream)).unwrap();
+                if received.send(sent).is_err() || answers.recv().is_err() {
+                    return;
+                }
+                let _ = (&stream).write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+            }
+        });
+        Self {
+            address,
+            arrived,
+            answers: Some(answer),
+        }
+    }
+
+    fn received(&self) -> String {
+        self.arrived.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    fn answer(&self) {
+        self.answers.as_ref().unwrap().send(()).unwrap();
+    }
+}
+
+impl Drop for QueuedRunner {
+    fn drop(&mut self) {
+        self.answers = None;
+        let _ = TcpStream::connect(self.address);
+    }
+}
+
+/// Waits until `count` audio POSTs hold or wait for a turn.
+fn line_holds(door: &Door, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while door.desk.upgrade().unwrap().line.lock().unwrap().len() != count {
+        assert!(Instant::now() < deadline, "The line never held {count}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn read_reply(client: &TcpStream) -> String {
+    let mut reply = String::new();
+    let mut client = client;
+    client.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn eight_posts_wait_their_turn_and_a_ninth_is_told_to_retry() {
+    let cache = cache();
+    let runner = QueuedRunner::new();
+    let (door, links) = loopback(&cache, offers(runner.address), false);
+    fs::remove_dir_all(cache).unwrap();
+    let link = &links.here;
+    let post = |n: usize, extra: &str| {
+        let body = format!(r#"{{"input":"Reading {n}."}}"#);
+        format!(
+            "POST /v1/audio/speech HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
+             {extra}Content-Length: {}\r\n\r\n{body}",
+            key(link),
+            body.len()
+        )
+    };
+    let connect = |n| {
+        let mut client = TcpStream::connect(address(link)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(post(n, "").as_bytes()).unwrap();
+        client
+    };
+    let served = |n: usize, client: TcpStream| {
+        let sent = runner.received();
+        assert!(sent.ends_with(&format!(r#""Reading {n}."}}"#)), "{sent}");
+        runner.answer();
+        let reply = read_reply(&client);
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with("OK"));
+    };
+
+    let active = connect(0);
+    assert!(runner.received().ends_with(r#""Reading 0."}"#));
+    line_holds(&door, 1);
+    let waiting: Vec<_> = (1..=MAX_WAITING)
+        .map(|n| {
+            let client = connect(n);
+            line_holds(&door, n + 1);
+            client
+        })
+        .collect();
+    for extra in ["", "Expect: 100-continue\r\n"] {
+        let full = request(link, &post(99, extra));
+        api_error(&full, 429, "queue_full");
+        assert!(full.contains("\r\nRetry-After: 1\r\n"), "{full}");
+        assert!(!full.contains("100 Continue"), "{full}");
+    }
+    line_holds(&door, MAX_WAITING + 1);
+    // Reads need no place in the line.
+    let models = format!(
+        "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+        key(link)
+    );
+    assert!(request(link, &models).starts_with("HTTP/1.1 200 "));
+    runner.answer();
+    assert!(read_reply(&active).ends_with("OK"));
+    // The refused requests never reached the runner, and the rest keep their order.
+    for (n, client) in (1..).zip(waiting) {
+        served(n, client);
+    }
+    served(MAX_WAITING + 1, connect(MAX_WAITING + 1));
+}
+
+#[test]
+fn a_post_waits_only_behind_posts_and_not_too_long() {
+    let cache = cache();
+    let runner = QueuedRunner::new();
+    let (door, links) = loopback(&cache, offers(runner.address), false);
+    fs::remove_dir_all(cache).unwrap();
+    let link = &links.here;
+    let post = format!(
+        "POST /v1/audio/transcriptions HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
+         Content-Length: 2\r\n\r\nab",
+        key(link)
+    );
+
+    // Behind a conversation, every POST is busy at once, however many arrive together.
+    let mut phone = plain(link, key(link)).unwrap();
+    let remote = wait(&door);
+    {
+        let desk = door.desk.upgrade().unwrap();
+        let turn = desk.turn(&mut io::empty(), &mut Vec::new()).unwrap();
+        assert!(matches!(turn, Err(Refusal::Busy)));
+    }
+    let burst: Vec<_> = (0..MAX_WAITING + 4)
+        .map(|_| {
+            let post = post.clone();
+            let link = link.clone();
+            thread::spawn(move || request(&link, &post))
+        })
+        .collect();
+    for reply in burst {
+        api_error(&reply.join().unwrap(), 409, "busy");
+    }
+    phone.close(None).unwrap();
+    drop((phone, remote));
+    line_holds(&door, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while door.desk.upgrade().unwrap().seated.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "The visit never left");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // Behind another POST, a waiter gives up after the queue deadline.
+    let active = TcpStream::connect(address(link)).unwrap();
+    (&active).write_all(post.as_bytes()).unwrap();
+    runner.received();
+    let started = Instant::now();
+    let timeout = request(link, &post);
+    assert!(started.elapsed() >= QUEUE_WAIT, "{:?}", started.elapsed());
+    api_error(&timeout, 503, "queue_timeout");
+    assert!(!timeout.contains("\r\nRetry-After:"));
+    // The active request was unaffected, and the line is free again.
+    line_holds(&door, 1);
+    runner.answer();
+    assert!(read_reply(&active).ends_with("OK"));
+    let next = thread::spawn({
+        let (link, post) = (link.clone(), post.clone());
+        move || request(&link, &post)
+    });
+    runner.received();
+    runner.answer();
+    assert!(next.join().unwrap().ends_with("OK"));
+}

@@ -147,6 +147,8 @@ Send a JSON object with `Content-Type: application/json` to `/audio/speech` and 
 
 With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets its turn. If you receive a [final error](#request-errors) first, skip the body. If the upload has started, stop sending when you receive the error.
 
+Audio POSTs take turns in arrival order. Up to eight can wait behind the active one. A ninth gets `429 queue_full` with `Retry-After: 1`, and a POST still waiting after 30 seconds gets `503 queue_timeout`. Neither reaches the voice runner, so you can send the request again. While a Realtime visit or phone call is live, an audio POST gets `409 busy` instead of waiting.
+
 Boubou forwards one operation, its content type and the framed body to the local voice runner. The URL query and client credentials stay at the gateway. Keep secrets out of the body, which passes through unchanged.
 
 ### Completing a reading
@@ -251,6 +253,8 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 | 401 `invalid_api_key` | Use the key printed by `serve`. The two placeholders work only in Bearer headers under the default rules above. |
 | 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. |
 | 409 `busy` | Wait for the active request or conversation to finish. |
+| 429 `queue_full` | Eight audio POSTs are already waiting. Retry after the seconds in `Retry-After`. |
+| 503 `queue_timeout` | The POST waited 30 seconds without its turn and was not started. Try again later. |
 | 500 `inference_failed` | Speech synthesis failed before audio was sent. Ask the owner to check the voice model before requesting another reading. |
 
 For both audio POSTs, disable automatic retries in the OpenAI SDK (`max_retries=0` in Python or `maxRetries: 0` in JavaScript). If the reply is lost, the work may already have started.
