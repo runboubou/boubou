@@ -213,6 +213,8 @@ fn greeting_extensions_depend_on_the_reader_and_wire_versions() {
 fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     let mut hello = vectors("valid.json")[1].clone();
     hello["decision_model"] = json!("enabled");
+    hello["app_reply"] = json!(true);
+    hello["tool_choice"] = json!(true);
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     game.link.heartbeat(false, false);
     let mail = game.mail();
@@ -221,6 +223,8 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert_eq!(welcome["model"], "qwen3.5-9b");
     assert!(welcome.get("error").is_none());
     assert!(welcome.get("decision_model").is_none());
+    assert!(welcome.get("app_reply").is_none());
+    assert!(welcome.get("tool_choice").is_none());
     let status = mail.iter().find(|value| value["t"] == "status").unwrap();
     assert_eq!(status["v"], 1);
 
@@ -253,6 +257,7 @@ struct Reply {
 #[derive(Default)]
 struct Runner {
     replies: VecDeque<Reply>,
+    named: VecDeque<&'static str>,
     tools: Vec<String>,
     decision_model: Option<Value>,
     detection: Option<Value>,
@@ -391,6 +396,13 @@ impl Runner {
             if reply.tools.is_empty() {
                 assert_eq!(response["tools"], json!([]));
                 assert_eq!(response["tool_choice"], "none");
+            } else if let Some(name) = self.named.pop_front() {
+                assert_eq!(
+                    response["tool_choice"],
+                    json!({"type":"function","name":name})
+                );
+                assert_eq!(reply.tools, [name]);
+                assert!(response["tools"].is_array());
             } else {
                 assert!(response.get("tool_choice").is_none());
                 assert!(response.get("tools").is_none());
@@ -979,6 +991,140 @@ fn review(game: &mut Game) -> Value {
     assert!(!say["heard"].as_str().unwrap().is_empty());
     json!({"t":"status","ack":say["s"],"gen":say["gen"],"paused":false,
            "state":{},"offered":[],"review":{"turn":say["turn"]}})
+}
+
+fn choosing_game(replies: Vec<Reply>, named: &[&'static str]) -> Game {
+    let mut hello = vectors("v2.json")["hello"].clone();
+    hello["tools"] = vectors("valid.json")[0]["tools"].clone();
+    hello["app_reply"] = json!(true);
+    hello["tool_choice"] = json!(true);
+    let mut game = Game::with_hello(talk(), replies, hello);
+    let welcome = &game.mail()[0];
+    assert_eq!(welcome["decision_model"], "enabled");
+    assert_eq!(welcome["app_reply"], true);
+    assert_eq!(welcome["tool_choice"], true);
+    game.runner.named.extend(named);
+    game
+}
+
+#[test]
+fn tool_choice_applies_to_one_input_and_leaves_arguments_to_the_model() {
+    let item = Reply {
+        tools: &["give_item"],
+        text: "",
+        calls: &[("c9", "give_item", r#"{"item":"water"}"#)],
+    };
+    let mut game = choosing_game(vec![item, text_reply("Good."), FOLLOW_CALL], &["give_item"]);
+    let turn = json!({"t":"turn","id":"g1","gen":1,"input":"Pass me some water.",
+        "state":{},"offered":ALL,"tool_choice":{"type":"function","name":"give_item"}});
+    game.send(turn.clone());
+    game.send(turn);
+    let act = game.mail().into_iter().find(|m| m["t"] == "act").unwrap();
+    assert_eq!(act["name"], "give_item");
+    assert_eq!(act["args"], json!({"item":"water"}));
+    assert_eq!(game.runner.inputs.last().unwrap(), "Pass me some water.");
+    assert_eq!(game.runner.responses, 1);
+    game.send(json!({"t":"result","call":"c9","status":"done","reply":"Here."}));
+    game.step(0);
+    assert_eq!(game.runner.readings, ["Here."]);
+    game.send(json!({"t":"turn","id":"g2","gen":2,"input":"How are you?",
+        "state":{},"offered":ALL,"tool_choice":"none"}));
+    game.step(0);
+    assert!(game.says().contains(&"Good.".to_string()));
+    game.turn("g3", 3, "Follow me.");
+    game.step(0);
+    assert!(
+        game.mail()
+            .iter()
+            .any(|m| m["turn"] == "g3" && m["name"] == "follow")
+    );
+    assert_eq!(game.runner.responses, 3);
+}
+
+#[test]
+fn tool_choice_limits_the_held_turn_and_its_one_correction() {
+    let other = Reply {
+        calls: &[("c2", "wait", "{}")],
+        ..V2_CALL
+    };
+    let mut game = choosing_game(vec![V2_CALL, other], &["follow", "follow"]);
+    game.status(1, false);
+    game.speak(Some("Follow me."));
+    let mut decision = review(&mut game);
+    decision["review"]["tool_choice"] = json!({"type":"function","name":"follow"});
+    game.send(decision.clone());
+    game.send(decision);
+    assert_eq!(game.runner.responses, 1);
+    let act = &game.mail()[0];
+    assert_eq!(act["turn"], "b1");
+    assert_eq!(act["name"], "follow");
+    game.send(json!({"t":"result","call":"c1","status":"refused","reason":"Try again."}));
+    game.step(0);
+    game.step(0);
+    assert_eq!(game.runner.responses, 2);
+    assert_eq!(game.runner.outputs[1].1, "refused: tool was not offered");
+    assert!(!game.mail().iter().any(|m| m["call"] == "c2"));
+    assert!(!game.runner.readings.is_empty());
+}
+
+#[test]
+fn tool_choice_cannot_borrow_a_new_offer_or_reopen_a_hold() {
+    let mut game = choosing_game(vec![], &[]);
+    game.send(vectors("v2.json")["offer"].clone());
+    game.speak(Some("Wait."));
+    let pass = review(&mut game);
+    let mut wrong = pass.clone();
+    wrong["offered"] = json!(ALL);
+    wrong["review"]["tool_choice"] = json!({"type":"function","name":"wait"});
+    game.send(wrong);
+    game.send(pass);
+    game.speak(Some("Follow me."));
+    let mut late = review(&mut game);
+    late["review"]["tool_choice"] = json!({"type":"function","name":"follow"});
+    game.send(json!({"t":"cancel","gen":2}));
+    game.send(late);
+    assert_eq!(game.runner.responses, 0);
+    assert!(game.mail().iter().all(|m| m["t"] != "act"));
+}
+
+#[test]
+fn tool_choice_needs_live_mutual_confirmation_and_known_tools() {
+    let mut turn = vectors("v2.json")["turn"].clone();
+    turn["tool_choice"] = json!({"type":"function","name":"follow"});
+    let mut legacy = turn.clone();
+    legacy["v"] = json!(1);
+    assert!(Message::parse_for(&legacy.to_string(), 1).is_err());
+    let mut ordinary = reviewed_game(vec![]);
+    turn["gen"] = json!(2);
+    ordinary.send(turn.clone());
+    ordinary.speak(Some("Follow."));
+    let mut speech = review(&mut ordinary);
+    speech["review"]["tool_choice"] = json!("none");
+    ordinary.send(speech);
+    assert_eq!(ordinary.runner.responses, 0);
+
+    let mut game = choosing_game(vec![V2_CALL], &["follow"]);
+    game.send(
+        json!({"t":"turn","id":"g1","gen":1,"state":{},"input":"Hello.","offered":["missing"],
+        "tool_choice":{"type":"function","name":"missing"}}),
+    );
+    game.turn("g1", 1, "Hello.");
+    assert!(game.runner.inputs.is_empty());
+    turn["id"] = json!("g2");
+    game.send(turn.clone());
+    game.link.runner_event(
+        &json!({"type":"session.updated","session":{"id":"live","decision_model":"disabled",
+                 "audio":{"input":{"turn_detection":game.runner.detection}}}}),
+        game.now,
+    );
+    let loss = game.mail().pop().unwrap();
+    assert_eq!(loss["decision_model"], "unavailable");
+    assert!(loss.get("tool_choice").is_none());
+    turn["gen"] = json!(3);
+    game.send(turn);
+    assert_eq!(game.runner.responses, 1);
+    assert_eq!(game.runner.cancels, 1);
+    assert!(game.mail().iter().all(|m| m["t"] != "act"));
 }
 
 #[test]
