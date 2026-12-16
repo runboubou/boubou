@@ -1,0 +1,231 @@
+//! One icon in the notification area and its menu. A hidden top-level window owns both. It is
+//! not a message-only window, so it still hears Explorer announce a new taskbar.
+
+use std::{
+    io, mem, ptr,
+    sync::atomic::{AtomicU32, Ordering},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Shell::{
+            NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETFOCUS,
+            NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
+            NOTIFYICONDATAW, Shell_NotifyIconW,
+        },
+        WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+            DestroyWindow, DispatchMessageW, GetMessageW, IDI_APPLICATION, LoadIconW, MF_GRAYED,
+            MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+            RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+            TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
+            WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
+        },
+    },
+};
+
+/// Tests and a second launch find the owner by this class.
+const CLASS: &str = "BouBou.Desktop";
+/// What assistive technology and the tooltip call the icon.
+const NAME: &str = "BouBou menu";
+const ICON_ID: u32 = 1;
+const ICON_EVENT: u32 = WM_APP + 1;
+const QUIT: usize = 1;
+/// Enter or Space on the focused icon.
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+
+/// Explorer broadcasts this after it restarts, when every icon must be added again.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+/// Shows the icon and runs the message loop until Quit or the end of the session.
+pub(super) fn run() -> io::Result<()> {
+    let class = wide(CLASS);
+    // SAFETY: every pointer passed below refers to a live, NUL-terminated buffer or a zeroed
+    // structure of the declared size, and the window procedure matches WNDPROC.
+    unsafe {
+        let instance = GetModuleHandleW(ptr::null());
+        let window_class = WNDCLASSEXW {
+            cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            lpszClassName: class.as_ptr(),
+            ..mem::zeroed()
+        };
+        if RegisterClassExW(&window_class) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            Ordering::Relaxed,
+        );
+        let title = wide("BouBou");
+        let window = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            instance,
+            ptr::null(),
+        );
+        if window.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // Without a taskbar yet, the icon appears when Explorer announces one.
+        add_icon(window);
+        let mut message: MSG = mem::zeroed();
+        loop {
+            match GetMessageW(&mut message, ptr::null_mut(), 0, 0) {
+                0 => return Ok(()),
+                -1 => return Err(io::Error::last_os_error()),
+                _ => {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn procedure(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Windows calls this on the window's own thread with a valid handle.
+    unsafe {
+        match message {
+            ICON_EVENT => {
+                // Version 4 puts the event in the low word and the anchor point in `wparam`.
+                let event = (lparam as u32) & 0xffff;
+                if matches!(event, WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT) {
+                    let at = POINT {
+                        x: (wparam & 0xffff) as i16 as i32,
+                        y: ((wparam >> 16) & 0xffff) as i16 as i32,
+                    };
+                    show_menu(window, at);
+                }
+                0
+            }
+            WM_CLOSE => {
+                DestroyWindow(window);
+                0
+            }
+            WM_ENDSESSION if wparam != 0 => {
+                remove_icon(window);
+                0
+            }
+            WM_DESTROY => {
+                remove_icon(window);
+                PostQuitMessage(0);
+                0
+            }
+            _ if message != 0 && message == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+                add_icon(window);
+                0
+            }
+            _ => DefWindowProcW(window, message, wparam, lparam),
+        }
+    }
+}
+
+/// The compact menu: the name, then Quit. Escape or a click elsewhere dismisses it.
+unsafe fn show_menu(window: HWND, at: POINT) {
+    // SAFETY: the menu is created, shown and destroyed here, on the window's thread.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let name = wide("BouBou");
+        let quit = wide("Quit BouBou");
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, name.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(menu, MF_STRING, QUIT, quit.as_ptr());
+        // A notification-area menu must belong to the foreground window to close when the
+        // person clicks elsewhere.
+        SetForegroundWindow(window);
+        let chosen = TrackPopupMenuEx(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
+            at.x,
+            at.y,
+            window,
+            ptr::null(),
+        );
+        PostMessageW(window, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        if chosen as usize == QUIT {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+        } else {
+            // Return keyboard focus to the icon after Escape.
+            notify(window, NIM_SETFOCUS, |_| {});
+        }
+    }
+}
+
+unsafe fn add_icon(window: HWND) {
+    // SAFETY: the stock application icon needs no instance and is never destroyed.
+    unsafe {
+        let icon = LoadIconW(ptr::null_mut(), IDI_APPLICATION);
+        notify(window, NIM_ADD, |data| {
+            data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+            data.uCallbackMessage = ICON_EVENT;
+            data.hIcon = icon;
+            let tip = wide(NAME);
+            data.szTip[..tip.len()].copy_from_slice(&tip);
+        });
+        notify(window, NIM_SETVERSION, |data| {
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        });
+    }
+}
+
+unsafe fn remove_icon(window: HWND) {
+    // SAFETY: deleting an icon that is already gone only fails.
+    unsafe { notify(window, NIM_DELETE, |_| {}) };
+}
+
+unsafe fn notify(
+    window: HWND,
+    action: NOTIFY_ICON_MESSAGE,
+    fill: impl FnOnce(&mut NOTIFYICONDATAW),
+) {
+    // SAFETY: a zeroed NOTIFYICONDATAW with its size and owner set is a valid request.
+    unsafe {
+        let mut data: NOTIFYICONDATAW = mem::zeroed();
+        data.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = window;
+        data.uID = ICON_ID;
+        fill(&mut data);
+        Shell_NotifyIconW(action, &data);
+    }
+}
+
+/// UTF-16 with the terminating NUL that Windows expects.
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_icon_name_fits_its_tooltip_with_room_for_the_terminator() {
+        let tip = wide(NAME);
+        assert!(tip.len() <= 128);
+        assert_eq!(tip.last(), Some(&0));
+        assert_eq!(
+            String::from_utf16_lossy(&tip[..tip.len() - 1]),
+            "BouBou menu"
+        );
+    }
+}
