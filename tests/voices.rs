@@ -147,6 +147,28 @@ fn inspection_reports_the_reader_without_moving_repairing_or_accepting_anything(
 }
 
 #[test]
+fn a_damaged_setting_never_selects_a_same_named_default() {
+    let home = Home::new("setting");
+    let folder = home.data().join("voices");
+    tone(&folder);
+    let setting = home.data().join("voices-folder");
+    for bad in [b"private".as_slice(), b"", b"/\xff"] {
+        fs::write(&setting, bad).unwrap();
+        home.rejects(&["--inspect", "sample"]);
+    }
+    fs::remove_file(&setting).unwrap();
+    fs::create_dir(&setting).unwrap();
+    home.rejects(&["--inspect", "sample"]);
+    let out = home.run(&[
+        "--voices-dir",
+        folder.to_str().unwrap(),
+        "--inspect",
+        "sample",
+    ]);
+    assert!(out.status.success());
+}
+
+#[test]
 fn copies_edits_and_identical_restores_do_not_reuse_a_selection() {
     let home = Home::new("revision");
     let folder = home.data().join("voices");
@@ -164,7 +186,12 @@ fn copies_edits_and_identical_restores_do_not_reuse_a_selection() {
     assert_ne!(original["entry_id"], copy["entry_id"]);
     assert_ne!(original["revision"], copy["revision"]);
 
-    let mut previous = original.clone();
+    let wav = folder.join("sample.wav");
+    let mut changed = fs::read(&wav).unwrap();
+    changed[44] ^= 1;
+    fs::write(&wav, changed).unwrap();
+    let mut previous = home.inspect("sample");
+    assert_ne!(previous["revision"], original["revision"]);
     for (text, language) in [("private ", "en"), ("private ", "fr"), ("private ", "th")] {
         fs::write(
             folder.join("sample.json"),

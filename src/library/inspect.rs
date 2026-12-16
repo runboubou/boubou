@@ -1,6 +1,8 @@
 //! Read just the selected pair. Neither migration nor the editor's repairs belong here.
 
-use super::{LARGEST, NOTICE, Voice, built_in, data, digest, kept, named, recording};
+use super::{
+    LARGEST, NOTICE, SETTING, Voice, built_in, data, digest, named, recording, saved_path,
+};
 use crate::modular::{Reader, reader};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -9,7 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
+    io::{ErrorKind, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::SystemTime,
@@ -30,7 +32,7 @@ impl Version {
     fn of(meta: fs::Metadata) -> Result<Self> {
         ensure!(
             meta.is_file() && meta.nlink() == 1,
-            "Use regular voice files without links."
+            "Use regular files without links."
         );
         ensure!(meta.len() <= LARGEST, "A voice file exceeds 64 MiB.");
         Ok(Self {
@@ -39,6 +41,10 @@ impl Version {
             modified: (meta.mtime(), meta.mtime_nsec()),
             changed: (meta.ctime(), meta.ctime_nsec()),
         })
+    }
+
+    fn at(path: &Path) -> Result<Self> {
+        Self::of(path.symlink_metadata()?)
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>> {
@@ -54,6 +60,20 @@ impl Version {
     }
 }
 
+// Only an absent setting selects the default. A damaged setting might otherwise
+// direct the owner to a different recording with the same name.
+fn saved_folder() -> Result<PathBuf> {
+    let data = data()?;
+    let setting = data.join(SETTING);
+    let version = match setting.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(data.join("voices")),
+        other => Version::of(other?)?,
+    };
+    let bytes = version.read(&setting)?;
+    ensure!(Version::at(&setting)? == version, CHANGED);
+    saved_path(std::str::from_utf8(&bytes)?).context("Expected an absolute folder")
+}
+
 fn opaque(fields: impl Serialize) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(serde_json::to_vec(&fields)?)))
 }
@@ -63,25 +83,23 @@ pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
         named(name) && !built_in(name),
         "Choose a cloned voice by its lowercase library name."
     );
-    let folder = match chosen {
-        Some(folder) => folder,
-        None => kept(&data()?),
+    let select = || {
+        chosen
+            .clone()
+            .map_or_else(saved_folder, Ok)
+            .context("Cannot read the saved voice folder. Choose one with --voices-dir")
     };
+    let folder = select()?;
     let wav = folder.join(format!("{name}.wav"));
     let metadata = folder.join(format!("{name}.json"));
     // Check both names before either read and again after consuming both files. A
     // replacement can leave an open handle pointing to the old, unchanged bytes.
     let versions = || -> Result<_> {
         Ok((
-            Version::of(
-                wav.symlink_metadata()
-                    .context("Cannot find the voice recording. Check the name and folder.")?,
-            )?,
-            Version::of(
-                metadata
-                    .symlink_metadata()
-                    .context("Missing reference words. Wait for the voice to finish syncing.")?,
-            )?,
+            Version::at(&wav)
+                .context("Cannot find the voice recording. Check the name and folder")?,
+            Version::at(&metadata)
+                .context("Missing reference words. Wait for the voice to finish syncing")?,
         ))
     };
     let (audio, words) = versions()?;
@@ -128,7 +146,10 @@ pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
         voice.language,
         reader,
     ))?;
-    ensure!(versions()? == (audio, words), CHANGED);
+    ensure!(
+        select()? == folder && versions()? == (audio, words),
+        CHANGED
+    );
     if json {
         println!(
             "{}",

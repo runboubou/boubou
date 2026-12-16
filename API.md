@@ -69,7 +69,9 @@ Run `boubou voices --inspect NAME` with the clone's lowercase name. Use `--voice
 
 Add `--json` for one object with `language` (code), `reader` (Qwen3-TTS, VoxCPM2 or OmniVoice), `terms` (the OmniVoice notice or `null`), `entry_id`, `revision`, `grants_access` and `export_includes`. Keep both identifiers local. Neither is an API voice ID or a credential.
 
-Compare both values to check a selection. The ID identifies the named recording on this computer. The revision covers the recording, exact reference words, language, reader and changes to either file. Copies and restored files need a fresh selection, even with identical contents. Use a complete WAV and its matching JSON, both regular files without links. If either is missing, invalid or changing, the command exits nonzero and explains the problem on stderr. Wait for sync to finish before retrying.
+Compare both values to check a selection. The ID identifies the named recording on this computer. The revision covers the recording, exact reference words, language, reader and changes to either file. Copies and restored files need a fresh selection, even with identical contents.
+
+Use a WAV lasting 3 to 30 seconds and its matching JSON. Both must be regular files without links, up to 64 MiB each. Boubou checks the recording against a saved checksum when present. It cannot verify what was said. If the folder setting or either file is invalid or changing, the command exits nonzero and explains the problem on stderr. Wait for sync to finish or specify the folder explicitly.
 
 ## Choosing a connection
 

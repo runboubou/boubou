@@ -108,9 +108,13 @@ fn data() -> Result<PathBuf> {
 fn kept(data: &Path) -> PathBuf {
     fs::read_to_string(data.join(SETTING))
         .ok()
-        .map(|text| PathBuf::from(text.trim_end_matches('\n')))
-        .filter(|chosen| chosen.is_absolute())
+        .and_then(|text| saved_path(&text))
         .unwrap_or_else(|| data.join("voices"))
+}
+
+fn saved_path(text: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(text.trim_end_matches('\n'));
+    path.is_absolute().then_some(path)
 }
 
 /// Chooses the folder for this run: `chosen`, or the one kept in Boubou's data folder. Voices that
