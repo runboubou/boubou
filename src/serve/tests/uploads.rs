@@ -838,12 +838,17 @@ fn speech_head(link: &str, framing: &str) -> String {
     )
 }
 
-/// Reads the whole reply, and how long it took to end.
-fn timed_reply(client: &mut TcpStream) -> (String, Duration) {
-    let started = Instant::now();
+fn read_all(client: &mut TcpStream) -> String {
     let mut reply = Vec::new();
     client.read_to_end(&mut reply).unwrap();
-    (String::from_utf8_lossy(&reply).into(), started.elapsed())
+    String::from_utf8_lossy(&reply).into()
+}
+
+fn ok(reply: &str) {
+    assert!(
+        reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with("\r\n\r\nOK"),
+        "{reply}"
+    );
 }
 
 #[test]
@@ -852,23 +857,34 @@ fn a_stalled_upload_times_out_and_a_slow_one_finishes() {
     let runner = TcpListener::bind("127.0.0.1:0").unwrap();
     let (_door, links) = loopback(&cache, offers(runner.local_addr().unwrap()), false);
     let link = &links.here;
-    for (framing, part) in [
-        ("Content-Length: 4", "{}"),
-        ("Transfer-Encoding: chunked", "4\r\n{}"),
-        ("Transfer-Encoding: chunked", "4\r\n{}\"}\r\n"),
+    for (framing, part, forwarded) in [
+        ("Content-Length: 4", "{}", "{}"),
+        ("Transfer-Encoding: chunked", "4\r\n{}", "4\r\n{}"),
+        (
+            "Transfer-Encoding: chunked",
+            "4\r\n{}{}\r\n",
+            "4\r\n{}{}\r\n",
+        ),
     ] {
         let mut client = TcpStream::connect(address(link)).unwrap();
         client.set_read_timeout(Some(UPLOAD_IDLE * 4)).unwrap();
+        // The gateway's clock starts after this write, so the measured wait is never shorter.
+        let started = Instant::now();
         write!(client, "{}{part}", speech_head(link, framing)).unwrap();
         let mut held = runner_connection(&runner);
-        let (reply, waited) = timed_reply(&mut client);
-        assert!(waited >= UPLOAD_IDLE.mul_f32(0.9), "{waited:?}");
+        let reply = read_all(&mut client);
+        let waited = started.elapsed();
+        assert!(
+            waited > UPLOAD_IDLE && waited < UPLOAD_IDLE * 3,
+            "{waited:?}"
+        );
         api_error(&reply, 408, "upload_timeout");
-        // The runner never gets a whole request.
+        // The runner gets the head and the partial body, never a whole request.
         let mut sent = Vec::new();
         held.read_to_end(&mut sent).unwrap();
+        let sent = String::from_utf8(sent).unwrap();
         assert!(
-            sent.ends_with(b"{}") || sent.ends_with(b"{}\"}\r\n"),
+            sent.ends_with(&format!("{framing}\r\n\r\n{forwarded}")),
             "{sent:?}"
         );
     }
@@ -884,8 +900,8 @@ fn a_stalled_upload_times_out_and_a_slow_one_finishes() {
         .unwrap();
     let held = runner_connection(&runner);
     let started = Instant::now();
-    for byte in body.as_bytes().chunks(3) {
-        client.write_all(byte).unwrap();
+    for bytes in body.as_bytes().chunks(3) {
+        client.write_all(bytes).unwrap();
         thread::sleep(UPLOAD_IDLE.mul_f32(0.6));
     }
     assert!(started.elapsed() > UPLOAD_IDLE * 2);
@@ -894,58 +910,84 @@ fn a_stalled_upload_times_out_and_a_slow_one_finishes() {
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
         .unwrap();
     drop(held);
-    let (reply, _) = timed_reply(&mut client);
-    assert!(
-        reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with("OK"),
-        "{reply}"
-    );
+    ok(&read_all(&mut client));
     fs::remove_dir_all(cache).unwrap();
 }
 
 #[test]
-fn a_silent_runner_times_out_or_its_reply_is_cut_short() {
+fn time_in_line_does_not_count_toward_an_upload_timeout() {
+    let cache = cache();
+    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (door, links) = loopback(&cache, offers(runner.local_addr().unwrap()), false);
+    let link = &links.here;
+    let mut first = TcpStream::connect(address(link)).unwrap();
+    first
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(first, "{}{{}}", speech_head(link, "Content-Length: 2")).unwrap();
+    let held = runner_connection(&runner);
+    assert!(fixed_post(&held).ends_with(b"{}"));
+    // The second POST sends half its body, then waits in line well past the upload limit.
+    let mut second = TcpStream::connect(address(link)).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(second, "{}{{", speech_head(link, "Content-Length: 2")).unwrap();
+    line_holds(&door, 2);
+    thread::sleep(UPLOAD_IDLE * 2);
+    (&held)
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+        .unwrap();
+    drop(held);
+    ok(&read_all(&mut first));
+    let held = runner_connection(&runner);
+    second.write_all(b"}").unwrap();
+    assert!(fixed_post(&held).ends_with(b"{}"));
+    (&held)
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+        .unwrap();
+    drop(held);
+    ok(&read_all(&mut second));
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn a_started_reply_that_stalls_is_cut_short_but_a_slow_runner_is_waited_for() {
     let cache = cache();
     let runner = TcpListener::bind("127.0.0.1:0").unwrap();
     let (_door, links) = loopback(&cache, offers(runner.local_addr().unwrap()), false);
     let link = &links.here;
     let audio = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\x01\x00\r\n";
-    for answer in ["", "HTTP/1.1 20", audio] {
-        let mut client = TcpStream::connect(address(link)).unwrap();
-        client.set_read_timeout(Some(RUNNER_IDLE * 2)).unwrap();
-        write!(client, "{}{{}}", speech_head(link, "Content-Length: 2")).unwrap();
-        let mut held = runner_connection(&runner);
-        assert!(fixed_post(&held).ends_with(b"{}"));
-        held.write_all(answer.as_bytes()).unwrap();
-        let (reply, waited) = timed_reply(&mut client);
-        assert!(waited >= RUNNER_IDLE.mul_f32(0.9), "{waited:?}");
-        if answer == audio {
-            // The client sees the stream end without its last chunk.
-            let cut = audio.replacen("\r\n", &format!("\r\n{API_CORS}"), 1);
-            assert_eq!(reply, cut);
-        } else {
-            // Never an unfinished runner status line in front of the error.
-            api_error(&reply, 504, "runner_timeout");
-        }
-        held.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        assert_eq!(held.read(&mut [0]).unwrap(), 0);
-    }
-    // Each byte resets the clock, so a slow reply that keeps moving finishes.
     let mut client = TcpStream::connect(address(link)).unwrap();
-    client.set_read_timeout(Some(RUNNER_IDLE * 3)).unwrap();
+    client.set_read_timeout(Some(RUNNER_IDLE * 4)).unwrap();
     write!(client, "{}{{}}", speech_head(link, "Content-Length: 2")).unwrap();
     let mut held = runner_connection(&runner);
     assert!(fixed_post(&held).ends_with(b"{}"));
     let started = Instant::now();
+    held.write_all(audio.as_bytes()).unwrap();
+    let reply = read_all(&mut client);
+    let waited = started.elapsed();
+    assert!(
+        waited > RUNNER_IDLE && waited < RUNNER_IDLE * 3,
+        "{waited:?}"
+    );
+    // The client sees the stream end without its last chunk.
+    assert_eq!(reply, audio.replacen("\r\n", &format!("\r\n{API_CORS}"), 1));
+    assert_eq!(held.read(&mut [0]).unwrap(), 0);
+
+    // Work that is not streamed sends nothing until it is done, so silence before a reply
+    // starts is not a stall. Once it starts, each byte resets the clock.
+    let mut client = TcpStream::connect(address(link)).unwrap();
+    client.set_read_timeout(Some(RUNNER_IDLE * 6)).unwrap();
+    write!(client, "{}{{}}", speech_head(link, "Content-Length: 2")).unwrap();
+    let mut held = runner_connection(&runner);
+    assert!(fixed_post(&held).ends_with(b"{}"));
+    thread::sleep(RUNNER_IDLE.mul_f32(1.5));
     for part in ["HTTP/1.1 200 OK\r\n", "Content-Length: 2\r\n\r\n", "OK"] {
-        thread::sleep(RUNNER_IDLE.mul_f32(0.6));
         held.write_all(part.as_bytes()).unwrap();
+        thread::sleep(RUNNER_IDLE.mul_f32(0.6));
     }
     drop(held);
-    let (reply, _) = timed_reply(&mut client);
-    assert!(started.elapsed() > RUNNER_IDLE);
-    assert!(
-        reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with("OK"),
-        "{reply}"
-    );
+    ok(&read_all(&mut client));
     fs::remove_dir_all(cache).unwrap();
 }
