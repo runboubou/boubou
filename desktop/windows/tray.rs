@@ -240,13 +240,15 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
                 PostMessageW(window, WM_CLOSE, 0, 0);
             }
             START_WITH_WINDOWS => toggle_startup(window, &keys, startup),
-            // Escape or a click elsewhere.
+            // A click elsewhere already moved the foreground where the person wanted it. After
+            // Escape, BouBou still has it: give it back to the window a second launch came
+            // from, or to the icon.
+            _ if GetForegroundWindow() != window => {}
             _ => match from {
-                From::Icon => notify(window, NIM_SETFOCUS, |_| {}),
                 From::Launch if !previous.is_null() && previous != window => {
                     SetForegroundWindow(previous);
                 }
-                From::Launch => {}
+                From::Icon | From::Launch => notify(window, NIM_SETFOCUS, |_| {}),
             },
         }
     }
