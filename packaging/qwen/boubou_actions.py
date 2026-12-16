@@ -52,7 +52,11 @@ def idle(state):
                 or state.pending_input_terminals or uncommitted or cfg.chat.has_pending_tool_calls())
 
 
-def negotiate(dispatch, load):
+def handled(items):
+    return {item.id: (None, None) for item in items if getattr(item, "role", None) == "user"}
+
+
+def negotiate(dispatch, load, *, link=False):
     """Check raw choices before either upstream parser can discard or reject a named choice."""
     gate = threading.Lock()
 
@@ -104,7 +108,8 @@ def negotiate(dispatch, load):
             try:
                 model = getattr(state, "_boubou_decider", None)
                 if model is None:
-                    model = await asyncio.wait_for(asyncio.to_thread(prepare), timeout=30)
+                    # Link must free the old socket within the host's 15-second reconnect window.
+                    model = await asyncio.wait_for(asyncio.to_thread(prepare), timeout=10 if link else 30)
                 if model is None:
                     raise RuntimeError("No local model")
             except Exception:
@@ -119,8 +124,7 @@ def negotiate(dispatch, load):
                     if event.type == "session.updated" and getattr(event.session, "decision_model", None) == strategy:
                         # Legacy handlers echo unknown session fields. They cannot emit this outer receipt.
                         # Enabling after interruption must not revive an old request.
-                        cfg._boubou_handled = {item.id: (None, None) for item in cfg.chat.copy().buffer
-                                              if getattr(item, "role", None) == "user"}
+                        cfg._boubou_handled = handled(cfg.chat.copy().buffer)
                         # Pipeline workers retain their last input. Only the connection owns weights.
                         state._boubou_decider = model
                         cfg._boubou_decider = weakref.ref(model) if model is not None else None
@@ -135,16 +139,18 @@ def negotiate(dispatch, load):
 def latest(config, context_mark, event_mark, turn_id, revision):
     """Snapshot the latest user item once. Events and tool outputs cannot become commands."""
     items = config.chat.copy().buffer
+    seen = getattr(config, "_boubou_handled", {})
+    # Deleting the latest item must never revive a superseded command.
+    config._boubou_handled = handled(items)
     if not items or getattr(items[-1], "role", None) != "user":
         return None
     user = items[-1]
-    seen = getattr(config, "_boubou_handled", {})
     if user.id in seen:
+        config._boubou_handled[user.id] = seen[user.id]
         prior, version = seen[user.id]
         # A revised transcript replaces the same chat item before it is committed.
         if turn_id is None or turn_id != prior or revision is None or version is None or revision <= version:
             return None
-    config._boubou_handled = {item.id: seen[item.id] for item in items if item.id in seen}
     config._boubou_handled[user.id] = (turn_id, revision)
 
     def text(item):
@@ -287,11 +293,24 @@ def _decimal(text):
     return number.numerator if number.denominator == 1 else number
 
 
+def _exact_numbers(value):
+    # Realtime has already decoded schema decimals as floats. Compare the
+    # decimal spelling sent to the model with the exact argument values.
+    if isinstance(value, float):
+        return _decimal(str(value))
+    if isinstance(value, dict):
+        return {key: _exact_numbers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_exact_numbers(item) for item in value]
+    return value
+
+
 def _validate_parameters(schema, arguments):
     from jsonschema import Draft202012Validator as Validator
     from referencing import Registry
     from referencing.jsonschema import DRAFT202012
 
+    schema = _exact_numbers(schema)
     # Use the same offline registry for the bundled meta-schema and the tool.
     registry = Registry()
     Validator(Validator.META_SCHEMA, registry=registry, format_checker=Validator.FORMAT_CHECKER).validate(schema)

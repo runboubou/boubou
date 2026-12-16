@@ -837,7 +837,9 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
         device = {"darwin": "mps", "linux": "cuda", "win32": "cpu"}[sys.platform]
         return local_module("boubou_decision").Decider(decision_dir, device, gate=gate)
 
-    websocket_router._dispatch_client_event = actions.negotiate(websocket_router._dispatch_client_event, load_decider)
+    websocket_router._dispatch_client_event = actions.negotiate(
+        websocket_router._dispatch_client_event, load_decider, link=bool(link_key)
+    )
     link_line = None
     if link_key:
         link_line = link_speech(link_key)

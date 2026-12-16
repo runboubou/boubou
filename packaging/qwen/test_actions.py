@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from speech_to_speech.api.openai_realtime import websocket_router
 from speech_to_speech.api.openai_realtime.service import RealtimeService
@@ -150,6 +150,35 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(actions.resolve(self.pending(link=True, metadata=correction))[1], "auto")
         self.assertEqual(self.model.score.call_count, 2)
 
+    async def test_deleting_a_withdrawal_does_not_revive_the_previous_request(self):
+        await self.dispatch(decision_model="enabled")
+        await self.dispatch(tools=[TALK])
+        chat = self.cfg.chat
+        chat.add_item(make_user_message("Start the speaker."))
+        withdrawal = chat.add_item(make_user_message("Never mind."))
+        self.pending()  # Cancel before the worker receives this turn.
+        chat.delete_item(withdrawal.id)
+        self.model.score.return_value = (0.9, 0)
+        self.assertEqual(actions.resolve(self.pending()), ([], "none"))
+        self.model.score.assert_not_called()
+        chat.add_item(make_user_message("Start the speaker."))
+        self.assertEqual(actions.resolve(self.pending()), ([TALK], "assisted"))
+
+    async def test_link_load_times_out_before_the_host_gives_up_reconnecting(self):
+        deadlines = []
+
+        async def stalled(load, timeout):
+            load.close()
+            deadlines.append(timeout)
+            raise TimeoutError
+
+        self.route = actions.negotiate(websocket_router._dispatch_client_event, self.load, link=True)
+        with patch("asyncio.wait_for", stalled):
+            event = await self.dispatch(decision_model="enabled")
+        self.assertEqual(event.error.code, "decision_model_unavailable")
+        self.assertLess(deadlines[0], 15)
+        self.assertTrue((await self.dispatch(decision_model="disabled")).decision_model_confirmed)
+
     async def test_timed_out_score_blocks_reloading_until_the_worker_finishes(self):
         from concurrent.futures import Future
         from boubou_decision import Decider
@@ -214,6 +243,16 @@ class Decisions(unittest.TestCase):
                     '<code>lookup(n=2)', '<tool_call>{"name":"lookup"'):
             with self.subTest(block=bad), self.assertRaises(ValueError):
                 next(native(first + bad))
+
+    def test_decimal_limits_match_the_numbers_on_the_wire(self):
+        def parse(number, **limits):
+            schema = {"type": "object", "properties": {"n": {"type": "number", **limits}}}
+            return actions.parse('{"lookup":{"n":' + number + '}}', [dict(LOOKUP, parameters=schema)], "required")
+
+        with self.assertRaises(ValueError):
+            parse("0.1", exclusiveMaximum=0.1)
+        self.assertEqual(parse("0.1", minimum=0.1).name, "lookup")
+        self.assertEqual(parse("0.3", multipleOf=0.1).name, "lookup")
 
     def test_one_complete_allowed_call_or_a_spoken_answer(self):
         parse = lambda text: actions.parse(text, [LOOKUP, TALK], "assisted")

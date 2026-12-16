@@ -155,7 +155,7 @@ On a socket, wait for `session.updated`, each `conversation.item.created` receip
 
 `conversation:"none"` prevents history writes. Explicit `input` prevents history reads. Explicit `instructions`, `tools` and `tool_choice` prevent inheritance. Collect `response.output_text.delta` for the ID from `response.created`. Only `response.done` with `completed` commits the answer. Discard output on `cancelled`, `failed` or `incomplete`. An error rejecting a create can arrive before any response ID is assigned. After cancellation wait for the terminal event, even if cancellation raced `response.created`.
 
-The mailbox waits for the runner to confirm each session update and conversation item before requesting a reply. A rejected strategy leaves the initial conversation intact. The optional model has up to 40 seconds to acknowledge setup, including local loading. Other updates, items and cancellations have ten seconds. BouBou closes the link on timeout or rejected conversation settings, input or action result. Start a fresh epoch after a disconnect. Never resend the unfinished work.
+The mailbox waits for the runner to confirm each session update and conversation item before requesting a reply. A rejected strategy leaves the initial conversation intact. The runner waits up to ten seconds for the optional model to load so a new connection can take over within the host's 15-second retry window. The mailbox allows up to 40 seconds for the whole exchange. Other updates, items and cancellations have ten seconds. BouBou closes the link on timeout or rejected conversation settings, input or action result. Start a fresh epoch after a disconnect. Never resend the unfinished work.
 
 ## Local reports
 
