@@ -23,7 +23,11 @@ LICENSE_FILES = (
     "llm/LICENSE-LLVM-OpenMP", "llm/LICENSE-llama.cpp", "py/LICENSE.txt",
     "py/tcl/tk8.6/demos/license.terms", "py/tcl/tk8.6/license.terms",
 )
-CANDIDATES = ("py/Lib/ctypes/macholib/README.ctypes", "py/nltk_data/tokenizers/punkt_tab/README")
+# IDLE's history includes a copyright section and Tk ships logo usage terms with the images.
+CANDIDATES = (
+    "py/Lib/ctypes/macholib/README.ctypes", "py/Lib/idlelib/CREDITS.txt", "py/Lib/idlelib/HISTORY.txt",
+    "py/Lib/idlelib/Icons/README.txt", "py/tcl/tk8.6/images/README", "py/nltk_data/tokenizers/punkt_tab/README",
+)
 
 
 def origin(url, digest, revision=None):

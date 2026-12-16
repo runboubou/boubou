@@ -54,6 +54,8 @@ class InventoryTest(unittest.TestCase):
         files = {
             "python.exe": b"python", "Lib/os.py": b"os", "LICENSE.txt": TERMS,
             "Lib/ctypes/macholib/README.ctypes": b"statement",
+            "Lib/idlelib/CREDITS.txt": b"credits", "Lib/idlelib/HISTORY.txt": b"copyright",
+            "Lib/idlelib/Icons/README.txt": b"icons", "tcl/tk8.6/images/README": b"logo\r\n",
             "tcl/tk8.6/license.terms": TERMS, "tcl/tk8.6/demos/license.terms": TERMS,
         }
         for name, data in files.items():
@@ -227,14 +229,19 @@ class InventoryTest(unittest.TestCase):
             "py/LICENSE.txt", "py/tcl/tk8.6/license.terms", "py/tcl/tk8.6/demos/license.terms",
             "llm/LICENSE-LLVM-OpenMP", "llm/LICENSE-llama.cpp",
         )
-        candidates = ("py/Lib/ctypes/macholib/README.ctypes", "py/nltk_data/tokenizers/punkt_tab/README")
+        python_notices = (
+            "py/Lib/ctypes/macholib/README.ctypes", "py/Lib/idlelib/CREDITS.txt", "py/Lib/idlelib/HISTORY.txt",
+            "py/Lib/idlelib/Icons/README.txt", "py/tcl/tk8.6/images/README",
+        )
+        self.assertCountEqual([t["path"] for t in components["CPython"]["notice_candidates"]], python_notices)
+        candidates = (*python_notices, "py/nltk_data/tokenizers/punkt_tab/README")
         for field, names in (("license_files", licenses), ("notice_candidates", candidates)):
             texts = [t for component in components.values() for t in component[field]]
             self.assertCountEqual([t["path"] for t in texts], names)
             for item in texts:
                 self.assertEqual((self.output / "texts" / item["sha256"]).read_bytes(),
                                  (self.root / item["path"]).read_bytes())
-        self.assertEqual(len(snapshot(self.output / "texts")), 4)
+        self.assertEqual(len(snapshot(self.output / "texts")), 8)
         first = self.output.rename(self.work / "first")
         self.assertEqual(before, {k: v for k, v in snapshot(self.work).items() if k.parts[0] != "first"})
         self.sources = self.sources.rename(self.work / "sources moved")
