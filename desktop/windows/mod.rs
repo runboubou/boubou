@@ -1,6 +1,8 @@
 //! The Windows owner. It claims this user's desktop lock before touching anything else, so a
-//! second launch leaves the first one alone, then waits in the notification area until Quit.
+//! second launch leaves the first one alone. It turns Start with Windows on at the first launch,
+//! then waits in the notification area until Quit.
 
+mod startup;
 mod tray;
 
 use std::{
@@ -19,6 +21,10 @@ pub fn main() -> ExitCode {
         Ok(None) => return ExitCode::SUCCESS,
         Err(_) => return ExitCode::FAILURE,
     };
+    // Best effort: a registry failure must not keep BouBou out of the notification area.
+    if let Ok(command) = startup::command() {
+        let _ = startup::launch(&startup::Keys::user(), &command);
+    }
     match tray::run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,

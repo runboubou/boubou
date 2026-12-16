@@ -1,5 +1,5 @@
 """Run the Windows desktop owner: one per user, no console, one icon that survives an Explorer
-restart, and it quits when asked."""
+restart, Start with Windows on only at the first launch, and it quits when asked."""
 
 import ctypes
 import os
@@ -7,11 +7,15 @@ import struct
 import subprocess
 import sys
 import time
+import winreg
 from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 CLASS = "BouBou.Desktop"
+RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
+OWN = r"Software\BouBou"
+OFFERED = "StartWithWindowsOffered"
 WM_CLOSE = 0x0010
 IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 
@@ -65,6 +69,25 @@ def subsystem(exe):
     return value
 
 
+def value(key, name):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
+            return winreg.QueryValueEx(handle, name)
+    except FileNotFoundError:
+        return None
+
+
+def restore(key, name, saved):
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as handle:
+        if saved is not None:
+            winreg.SetValueEx(handle, name, 0, saved[1], saved[0])
+            return
+        try:
+            winreg.DeleteValue(handle, name)
+        except FileNotFoundError:
+            pass
+
+
 def wait(condition, what, seconds=20):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -87,8 +110,16 @@ def check(exe, data):
         raise AssertionError("Another desktop owner is already running")
     env = dict(os.environ, LOCALAPPDATA=str(data))
 
+    restore(RUN, "BouBou", None)
+    restore(OWN, OFFERED, None)
     owner = start(exe, env)
     window = wait(lambda: user32.FindWindowW(CLASS, None), "the owner window")
+    command = value(RUN, "BouBou")
+    if command is None or command[1] != winreg.REG_SZ or \
+            os.path.normcase(command[0]) != os.path.normcase(f'"{exe}"'):
+        raise AssertionError(f"The first launch must start this executable with Windows: {command}")
+    if value(OWN, OFFERED) is None:
+        raise AssertionError("The first launch must remember that it turned Start with Windows on")
     if user32.IsWindowVisible(window):
         raise AssertionError("The owner window must stay hidden")
     if not (data / "BouBou/desktop.lock").is_file():
@@ -117,9 +148,13 @@ def check(exe, data):
     if out or err:
         raise AssertionError("The owner must not write to standard output or error")
 
-    # The claim ends with the process, so the next launch owns BouBou again.
+    # The claim ends with the process, so the next launch owns BouBou again. Once the person
+    # turned Start with Windows off, a launch leaves it off.
+    restore(RUN, "BouBou", None)
     again = start(exe, env)
     window = wait(lambda: user32.FindWindowW(CLASS, None), "a new owner window")
+    if value(RUN, "BouBou") is not None:
+        raise AssertionError("A later launch must not turn Start with Windows back on")
     user32.PostMessageW(window, WM_CLOSE, 0, 0)
     if again.wait(timeout=20) != 0:
         raise AssertionError("The next owner must exit successfully when closed")
@@ -127,9 +162,15 @@ def check(exe, data):
 
 def main():
     exe = Path(sys.argv[1]).resolve()
-    with TemporaryDirectory() as data:
-        check(exe, Path(data))
-    print("The desktop owner started once per user, kept its icon and quit when closed.")
+    saved = value(RUN, "BouBou"), value(OWN, OFFERED)
+    try:
+        with TemporaryDirectory() as data:
+            check(exe, Path(data))
+    finally:
+        restore(RUN, "BouBou", saved[0])
+        restore(OWN, OFFERED, saved[1])
+    print("The desktop owner started once per user, turned Start with Windows on once, kept its"
+          " icon and quit when closed.")
 
 
 if __name__ == "__main__":
