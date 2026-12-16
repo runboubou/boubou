@@ -1,12 +1,14 @@
 """Exercise the Rust job owner and the real boubou_runner without models."""
 
 import _winapi
+import base64
 import ctypes
 import hashlib
 import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -23,6 +25,8 @@ SESSION_CASES = (
     "session-wrong-audio", "session-after-wrong-audio",
     "session-cancelled", "session-after-cancelled",
     "session-crash", "session-after-crash",
+    "session-recording",
+    "session-recording-revoked", "session-after-recording-revoked",
 )
 CASES = ("clean", "plain", "failure", "crash", "cancel", "stuck", *SESSION_CASES, "host")
 NO_LAUNCH = ("selection-unverified", "selection-stale", "selection-cancelled")
@@ -101,6 +105,14 @@ def websocket_fixture(sock, stop, case, key, link):
                 return
             raise AssertionError("Unexpected additional request")
 
+        async def append(samples):
+            event = await receive()
+            assert set(event) == {"type", "audio"}
+            assert event["type"] == "input_audio_buffer.append"
+            assert base64.b64decode(event["audio"], validate=True) == struct.pack(
+                f"<{len(samples)}h", *samples
+            )
+
         try:
             await send("session.created", event_id="fixture-created", session={
                 "id": session_id, "type": "realtime", "audio": {"input": {"format": None}},
@@ -123,6 +135,23 @@ def websocket_fixture(sock, stop, case, key, link):
             if name == "session-wrong-audio":
                 await expect_disconnect()
                 return
+            if name == "session-recording-revoked":
+                await send("error", error={"message": f"{PRIVATE} {key} {link}"})
+                await append([23] * 8000)
+                (case / "audio-prefix").touch()
+                await expect_disconnect()
+                return
+            if name in ("session-recording", "session-after-recording-revoked"):
+                await send("fixture.queued")
+                takes = (
+                    ([-32768, -1, 0, 1, 32767], [29] * 8001)
+                    if name == "session-recording" else ([31],)
+                )
+                for pcm in takes:
+                    for offset in range(0, len(pcm), 8000):
+                        await append(pcm[offset:offset + 8000])
+                    assert await receive() == {"type": "boubou.input_audio_boundary"}
+                    count("recordings")
 
             item = await receive()
             assert item["type"] == "conversation.item.create"
@@ -325,10 +354,18 @@ def exercise(case, host):
         assert not (case / "fixture-error").exists()
         assert (case / "accepts").read_bytes() == b"x"
         turns = case / "turns"
-        if name in ("session-refused", "session-withheld", "session-wrong-audio", "session-cancelled"):
+        if name in ("session-refused", "session-withheld", "session-wrong-audio",
+                    "session-cancelled", "session-recording-revoked"):
             assert not turns.exists()
         else:
             assert turns.read_bytes() == b"x"
+        if name == "session-recording-revoked":
+            assert (case / "audio-prefix").exists()
+            assert not (case / "recordings").exists()
+        if name == "session-recording":
+            assert (case / "recordings").read_bytes() == b"xx"
+        if name == "session-after-recording-revoked":
+            assert (case / "recordings").read_bytes() == b"x"
         assert (case / "update").exists() == (name != "session-refused")
     if name != "host":
         assert host.poll() is None
