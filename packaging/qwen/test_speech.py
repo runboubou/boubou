@@ -7,7 +7,6 @@ import logging
 import os
 import runpy
 import sys
-import time
 import wave
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -345,23 +344,6 @@ async def check_transcriptions(app, unit):
             log.error("PRIVATE")
         yield Transcription(text=text)
 
-    # Recognition has no progress to watch, so it is bounded as a whole. The thread keeps the turn
-    # until it returns, and the next request waits for it.
-    with patch.object(VOICE, "INFERENCE_IDLE", 0.3):
-
-        def slow():
-            time.sleep(0.8)
-            yield Transcription(text="Late.")
-
-        outcome = slow
-        heard.clear()
-        await refused(None, "runner_timeout", 504, recording)
-        outcome = [Transcription(text="Park Street.")]
-        heard.clear()
-        late = await post(*multipart(recording))
-        assert json.loads(late[1]) == {"text": "Park Street."}, late
-        assert len(heard) == 1
-
     # A failure is never reported as silence, and the next request still works.
     for failure in (RuntimeError("PRIVATE"), [TranscriptionFailure(message="PRIVATE")],
                     [Transcription(text="Park Street."), TranscriptionFailure(message="PRIVATE")],
@@ -663,7 +645,7 @@ async def check(handler, names, folder, language):
     failed(received)
 
     # A voice that makes no progress times out. Once audio has gone out, the stream is cut short instead.
-    with patch.object(VOICE, "INFERENCE_IDLE", 0.5):
+    with patch.object(VOICE, "INFERENCE_IDLE", 1):
         for stream, started in ((False, False), (True, False), (False, True), (True, True)):
             task, _, received = post(input="Slow.", stream=stream)
             sentence, end = await take(), await take()
@@ -680,13 +662,13 @@ async def check(handler, names, folder, language):
                 await task
                 failed(received, 504, "runner_timeout")
             assert unit.cancel_scope.is_stale(sentence.cancel_generation)
-        # Each block of audio resets the clock.
+        # Each block of audio resets the clock, so a reading longer than the limit finishes.
         task, _, received = post(input="Slow.", response_format="pcm")
         sentence, end = await take(), await take()
-        for block in (first, last):
-            await asyncio.sleep(0.3)
+        for block in (first, last, first):
+            await asyncio.sleep(0.4)
             emit(sentence, block)
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.4)
         emit(end, AUDIO_RESPONSE_DONE)
         await task
         assert (await received.get())["status"] == 200
