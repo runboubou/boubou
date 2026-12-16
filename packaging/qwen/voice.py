@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import logging
 import os
 import re
 import sys
@@ -1380,7 +1381,8 @@ def read_aloud():
 
         @app.post("/v1/audio/transcriptions")
         async def transcriptions(request: Request):
-            media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+            # Starlette parses only the lowercase media type, so another spelling would read as an empty form.
+            media = request.headers.get("content-type", "").partition(";")[0].strip()
             if media != "multipart/form-data":
                 return invalid(None, "Send the recording as multipart/form-data.", "unsupported_media_type", 415)
             try:
@@ -1394,6 +1396,8 @@ def read_aloud():
                 for key, value in form.multi_items():
                     if key in unsupported:
                         return invalid(key, f"Remove {key}. It is not supported.", "unsupported_parameter")
+                    if key not in ("file", *settings):
+                        continue
                     if key in fields:
                         return invalid(key, f"Send {key} only once.")
                     fields[key] = value
@@ -1439,20 +1443,29 @@ def read_aloud():
             if rate != 16000:
                 common = math.gcd(16000, rate)
                 samples = resample_poly(samples, 16000 // common, rate // common).astype(np.float32)
+            # Parakeet and MLX Whisper log a failed recognition and return empty text.
+            errors = []
+            listener = logging.Handler(logging.ERROR)
+            listener.emit = errors.append
+            log = logging.getLogger(type(ears).__module__)
             wait_for_idle(unit)
             take_turn(unit)
+            log.addHandler(listener)
             try:
                 heard = list(ears.process(VADAudio(audio=samples, mode="final")))
             except Exception:
                 heard = None
             finally:
+                log.removeHandler(listener)
                 turn.release()
+            if heard is not None:
+                failed = any(isinstance(said, TranscriptionFailure) for said in heard)
+                heard = [said for said in heard if isinstance(said, Transcription)]
+                text = heard[-1].text.strip() if heard else ""
             # A failed recognition is not silence.
-            if heard is None or any(isinstance(said, TranscriptionFailure) for said in heard):
+            if heard is None or failed or errors and not text:
                 return invalid(None, "Recognition failed. Check the speech recognizer before trying again.",
                                "inference_failed", 500)
-            heard = [said for said in heard if isinstance(said, Transcription)]
-            text = heard[-1].text.strip() if heard else ""
             if response_format == "text":
                 return PlainTextResponse(text)
             if response_format == "json":
