@@ -1,4 +1,4 @@
-//! The host speaks mailbox v1. The reader validates v1 and v2 messages.
+//! Mailbox v1 and v2.
 //! See `docs/link.md` for the contract and `vectors/` for the shared examples.
 
 use serde::{Deserialize, Serialize, Serializer};
@@ -6,7 +6,7 @@ use serde_json::{Map, Value, ser::CharEscape};
 use std::{collections::BTreeMap, io};
 
 /// The protocol version this side speaks.
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 
 /// Budget one token per ASCII JSON character, reserving 3,072 of T1's 8,192 tokens
 /// for formatting, rules, history and the reply.
@@ -177,6 +177,9 @@ pub struct Outcome {
     pub status: Ending,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Optional player-facing line, separate from the reason recorded for the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -274,10 +277,13 @@ impl Message {
         Self::parse_for(line, VERSION)
     }
 
-    /// Use the reader's supported version for greetings and the agreed version for
-    /// ordinary messages and ready welcomes.
     pub fn parse_for(line: &str, version: u64) -> Result<Self, String> {
-        if !matches!(version, 1 | 2) {
+        Self::parse_in_epoch(line, version, version)
+    }
+
+    /// Even during a v1 epoch, a new greeting negotiates with the host's current reader.
+    pub fn parse_in_epoch(line: &str, reader: u64, version: u64) -> Result<Self, String> {
+        if !matches!(reader, 1 | 2) || !matches!(version, 1 | 2) {
             return Err("unsupported reader version".into());
         }
         let mut object: Map<String, Value> =
@@ -294,7 +300,7 @@ impl Message {
         let isolated = matches!(kind, Some("ask" | "answer"));
         let hello = kind == Some("hello");
         // Legacy greetings treat this as an extension. Too-new greetings still reach refusal.
-        if hello && (version == 1 || v == 1 || v > version + 1) {
+        if hello && (reader == 1 || v == 1 || v > reader + 1) {
             object.remove("decision_model");
         }
         let has_decision = object.contains_key("decision_model");
@@ -452,6 +458,21 @@ impl Message {
             }
             Body::Result(outcome) => {
                 rule(!outcome.call.is_empty(), "result names its call")?;
+                if let Some(reply) = &outcome.reply {
+                    rule(
+                        self.v == 2 && matches!(outcome.status, Ending::Done | Ending::Failed),
+                        "only v2 done and failed results can supply a reply",
+                    )?;
+                    rule(
+                        !reply.trim().is_empty()
+                            && reply.chars().count() <= 256
+                            && !reply.contains(|c: char| {
+                                c.is_ascii_control()
+                                    || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}')
+                            }),
+                        "a reply is one nonblank line of at most 256 characters",
+                    )?;
+                }
                 let reason = outcome.reason.as_ref().map(|reason| !reason.is_empty());
                 match outcome.status {
                     Ending::Started | Ending::Done => {

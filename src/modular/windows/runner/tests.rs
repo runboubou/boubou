@@ -698,7 +698,8 @@ fn owner_fixture() -> Result<()> {
     let root = Path::new("Moved 语音");
     let index = Path::new("pair/index.json");
     let pin = env::var("BOUBOU_TEST_PIN")?;
-    let mut owner = Owner::default();
+    // A missing optional package leaves the verified base usable.
+    let mut owner = Owner::with_decision_model(PathBuf::from("absent"));
     fs::write("case", "selection-unverified")?;
     let error = owner
         .start_with(root, index, &"0".repeat(64), true, Arc::default(), || {

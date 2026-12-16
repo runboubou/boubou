@@ -29,6 +29,9 @@ fn main() -> std::process::ExitCode {
             /// SHA-256 of the index from a trusted source.
             #[arg(long, value_name = "DIGEST")]
             index_sha256: String,
+            /// Also check the separately installed decision model offline.
+            #[arg(long, value_name = "DIR")]
+            decision_model: Option<PathBuf>,
         },
     }
 
@@ -36,6 +39,7 @@ fn main() -> std::process::ExitCode {
         runner,
         index,
         index_sha256,
+        decision_model,
     } = match Cli::try_parse() {
         Ok(args) => args,
         Err(help) if !help.use_stderr() => help.exit(),
@@ -43,14 +47,24 @@ fn main() -> std::process::ExitCode {
             // Parser errors can include the argument that failed.
             let _ = writeln!(
                 std::io::stderr(),
-                "Usage: boubou verify <RUNNER> <INDEX> --index-sha256 <DIGEST>"
+                "Usage: boubou verify <RUNNER> <INDEX> --index-sha256 <DIGEST> [--decision-model <DIR>]"
             );
             return ExitCode::from(2);
         }
     };
-    match windows::verify::runner(&runner, &index, &index_sha256) {
-        Ok(count) => {
+    let result = windows::verify::runner(&runner, &index, &index_sha256).and_then(|count| {
+        let extra = decision_model
+            .as_deref()
+            .map(windows::verify::decision)
+            .transpose()?;
+        Ok((count, extra))
+    });
+    match result {
+        Ok((count, extra)) => {
             let _ = writeln!(std::io::stdout(), "Verified {count} T1 runner files.");
+            if let Some(extra) = extra {
+                let _ = writeln!(std::io::stdout(), "Verified {extra} decision model files.");
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {

@@ -351,6 +351,7 @@ def check_service(case, options):
 
 
 def check_application(runner, key, link):
+    import boubou_voice
     import openai
     import torch
     from fastapi.testclient import TestClient
@@ -363,6 +364,7 @@ def check_application(runner, key, link):
     vad, stt, notifier, model, processor, tts = unit.handlers
     assert openai.azure_ad_token is None
     assert "FASTAPI_OTEL_AUTO_CONFIGURE" not in os.environ
+    assert "BOUBOU_DECISION_MODEL" not in os.environ
     assert torch.get_num_threads() == 1
     assert vad.vad == "silero" and vad.iterator.min_silence_samples == 30 * 16000
     assert vad.smart_turn_analyzer is not None
@@ -402,9 +404,26 @@ def check_application(runner, key, link):
             assert error.code == 1008 and unit.session is None
 
         with client.websocket_connect("/v1/realtime", headers={header[0]: header[1]}) as ws:
-            assert ws.receive_json()["type"] == "session.created"
+            created = ws.receive_json()
+            assert created["type"] == "session.created"
+            assert created["session"].get("decision_model", "disabled") == "disabled"
             session = unit.session.session_id
             state = unit.service._state(session)
+            with patch.object(boubou_voice, "local_module") as loader:
+                ws.send_json({"type": "session.update", "session": {
+                    "type": "realtime", "decision_model": "enabled", "tools": [], "tool_choice": "auto",
+                }})
+                event = ws.receive_json()
+                if link:
+                    loader.assert_called_once_with("boubou_decision")
+                    directory, device = loader.return_value.Decider.call_args.args
+                    assert directory == str(Path.cwd() / "Action 语音")
+                    assert sys.platform != "win32" or device == "cpu"
+                    assert event["type"] == "session.updated" and event["decision_model_confirmed"] is True
+                    assert event["session"]["decision_model"] == "enabled"
+                else:
+                    loader.assert_not_called()
+                    assert event["type"] == "error" and event["error"]["code"] == "decision_model_unavailable"
             state.generation_done_tool_calls["reply"] = {"call"}
             assert not unit.service.response.maybe_start_tool_followup_prefetch(session)
             state.generation_done_tool_calls.clear()
@@ -456,6 +475,9 @@ def exercise(case, port):
     import vad
 
     root = Path.cwd()
+    os.environ.pop("BOUBOU_DECISION_MODEL", None)
+    if case == "linked":
+        os.environ["BOUBOU_DECISION_MODEL"] = str(root / "Action 语音")
     site = Path(sys.executable).parent / "Lib/site-packages" if PRIVATE else root
     for module in (boubou_realtime, boubou_voice, boubou_speech, launch_llama):
         assert Path(module.__file__).parent == site

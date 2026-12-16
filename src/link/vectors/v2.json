@@ -1,0 +1,28 @@
+{
+  "hello": {"v":2,"e":"k3h9x0qa","s":1,"t":"hello","game":"example","game_version":"1","mod_version":"2","save":"world","name":"Mara","instructions":"Guide the user.","tools":[{"name":"follow","description":"Follow the user.","parameters":{"type":"object"}}],"voices":{},"fallback":{"no_answer":["Again?"],"refused":["I cannot."]},"decision_model":"enabled"},
+  "versions": [
+    {"app":1,"host":1,"wire":1,"offer":true},
+    {"app":1,"host":2,"wire":1,"offer":true},
+    {"app":2,"host":1,"wire":1,"offer":false},
+    {"app":2,"host":2,"wire":2,"offer":true}
+  ],
+  "native": {"v":1,"e":"k3h9x0qa","s":1,"t":"welcome","b":"m2p7r4tz","boubou":"1.0","voice":true,"text":true,"tier":"T3","model":"qwen3.5-9b"},
+  "pending": {"v":2,"e":"k3h9x0qa","s":1,"t":"welcome","b":"m2p7r4tz","boubou":"2.0","error":{"code":"not_ready","fix":"Wait for BouBou to finish setting up the session."}},
+  "empty": {"v":2,"e":"k3h9x0qa","s":2,"t":"status","ack":1,"gen":0,"paused":false,"state":{},"offered":[]},
+  "ready": {"v":2,"e":"k3h9x0qa","s":2,"t":"welcome","b":"m2p7r4tz","boubou":"2.0","voice":true,"text":true,"tier":"T3","model":"qwen3.5-9b","decision_model":"enabled"},
+  "offer": {"v":2,"e":"k3h9x0qa","s":3,"t":"status","ack":2,"gen":0,"paused":false,"state":{},"offered":["follow"]},
+  "turn": {"v":2,"e":"k3h9x0qa","s":4,"t":"turn","id":"g1","gen":1,"input":"Follow me.","state":{},"offered":["follow"]},
+  "interrupt": {"v":2,"e":"k3h9x0qa","s":5,"t":"cancel","gen":2},
+  "proposal": {"v":2,"e":"k3h9x0qa","s":3,"t":"act","call":"c1","turn":"g1","gen":1,"name":"follow","args":{}},
+  "loss": {"v":2,"e":"k3h9x0qa","s":4,"t":"welcome","b":"m2p7r4tz","boubou":"2.0","voice":true,"text":true,"tier":"T3","model":"qwen3.5-9b","decision_model":"unavailable"},
+  "delayed": {"v":2,"e":"k3h9x0qa","s":5,"t":"result","call":"c1","status":"refused","reason":"No path."},
+  "restart": {"v":2,"e":"k3h9x0qa","s":1,"t":"welcome","b":"q5n1c8vy","boubou":"2.0","error":{"code":"not_ready","fix":"BouBou restarted. Start a new epoch."}},
+  "unconfirmed": [
+    {"type":"session.updated","session":{"id":"live","decision_model":"enabled"}},
+    {"type":"session.updated","session":{"id":"live","decision_model":"enabled","decision_model_confirmed":true}},
+    {"type":"session.updated","session":{"id":"live","decision_model":"enabled"},"decision_model_confirmed":"true"},
+    {"type":"session.updated","session":{"id":"live","decision_model":"disabled"},"decision_model_confirmed":true},
+    {"type":"session.updated","session":{"id":"live"},"decision_model_confirmed":true},
+    {"type":"error","error":{"code":"decision_model_unavailable","event_id":"boubou_k3h9x0qa_2"}}
+  ]
+}

@@ -1,4 +1,4 @@
-# Mailbox v1
+# Mailbox v1 and v2
 
 A local app can use the live conversation in `boubou run <modular-model>` through two files. The app supplies instructions, context and functions. BouBou runs the model and plays speech. The app decides which actions to carry out and what to remember. For sockets, see [Realtime](../API.md#browser-realtime) and the [mapping below](#realtime-mapping).
 
@@ -28,9 +28,23 @@ You can interrupt the reading like any other reply. If the link closes before pl
 
 `welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum` or `too_long`. Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful.
 
+### Optional decision model
+
+Native tool choice works without any additional model. For assistance, the host must provision the component with `boubou run <modular-model> --decision-model`. The app independently changes the example hello to `"v":2` and adds `"decision_model":"enabled"`. Omitting this field or requesting `"disabled"` keeps native choice. An empty `offered` array disables all actions for that turn under either strategy.
+
+| Hello | Host | Wire version and ready welcome |
+| --- | --- | --- |
+| v1 | v1 or v2 | v1, native choice, no new field |
+| v2 | v1 | v1, no confirmation. An app requesting assistance keeps tools empty. |
+| v2 | v2 | v2, required `decision_model` of `enabled`, `disabled` or `unavailable` |
+
+An error welcome never includes the strategy. During `not_ready`, send status with `offered:[]`. Wait for a successful welcome on this boot and epoch. An app requesting assistance must see `enabled` before offering or executing any action. Send fresh state and offers before the first hold. A typed turn carries its own offers.
+
+If confirmation fails or assistance is lost, BouBou sends `unavailable`, withdraws pending proposals and keeps conversation available. A newer welcome supersedes the previous one. Clear both typed and speech offers and return `cancelled` for stale proposals without executing them. Start a fresh epoch to request assistance again or deliberately choose native mode. A scoring error fails just that reply. Never retry an action under a different strategy.
+
 ## Delivery and epochs
 
-Every message is an object with `v` (version 1), `e` (epoch), `s` (sequence number) and `t` (type), plus the fields for that type. Omit absent fields. Only `hello` allows extra top-level fields, which readers ignore. Versions and sequence numbers are positive integers. A sender at version N can read N and N−1. BouBou v1 answers a v1 or v2 `hello` in v1, and a newer one with `update_boubou`. Read an error welcome in any version. Use the welcome's version for the rest of the epoch.
+Every message is an object with `v` (version), `e` (epoch), `s` (sequence number) and `t` (type), plus the fields for that type. Omit absent fields. Only `hello` allows extra top-level fields, which readers ignore. Versions and sequence numbers are positive integers. A sender at version N can read N and N−1. Use the lower supported version for the entire epoch, including pending and ready welcomes. A hello more than one version ahead gets `update_boubou`. Read an error welcome in any version.
 
 - `e` and `b` are random strings of 8 to 16 lowercase ASCII letters or digits. Each app load starts a new epoch. After the welcome, start another if BouBou goes silent for five seconds or a `welcome` or `status` for this epoch carries a different `b`. Check `b` before `s` so a restart is visible even at `s:1`.
 - Reset sequence numbers, acknowledgements, turns, generation, calls and pending requests on each new epoch. Forget the old files' contents. Never replay a turn, action or request on reconnect.
@@ -44,7 +58,7 @@ Write compact ASCII JSON with no spaces outside strings and one LF per line. Rea
 
 - **App to BouBou.** Append one object per line to `to_boubou.txt`. When an append takes the file past 16,384 bytes, rewrite it with only unacknowledged messages in sequence order. BouBou reads complete lines from the start on each change and ignores an unfinished last line.
 - **BouBou to app.** BouBou writes `to_game.json.tmp` and replaces `to_game.json` with one line containing all unacknowledged messages in order, or `[]`. It retries a failed rename every 20 ms for up to 500 ms. A later write includes undelivered messages.
-- BouBou assigns `s` on adding a message to the array. Only `status` can be added while the array already occupies at least 8,192 bytes, or the app's latest status indicates a pause or is over two seconds old. Other messages wait in order. A single message can take the array past the threshold. A new `say` replaces an unacknowledged `say` for that turn.
+- BouBou assigns `s` on adding a message to the array. Only `status` and `welcome` can be added while the array already occupies at least 8,192 bytes, or the app's latest status indicates a pause or is over two seconds old. Other messages wait in order. A single message can take the array past the threshold. A new `say` replaces an unacknowledged `say` for that turn.
 
 BouBou records delivery only after replacement succeeds. A background writer retries a failed temporary file write on the same schedule as a failed rename. After the first 500 ms, it keeps retrying either failure every 200 ms while BouBou watches the mailbox. Each retry uses the latest array, including `[]`, and preserves message sequence numbers.
 
@@ -66,21 +80,33 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. A higher genera
 | App → `turn` | `id`, raised `gen`, non-empty `input` (the user's words), `state` and `offered`. Use one counter `g1`, `g2`, … for all turns and events in the epoch. |
 | App → `event` | `id`, current `gen`, `kind` matching `[a-z0-9_]{1,64}`, `facts` and optionally the non-empty `call` it concerns. Explain event names in the instructions. The reply offers no tools. |
 | App → `cancel` | Raised `gen`. Use it when the user stops a reply or gives a new command outside the conversation. |
-| BouBou → `say` | `turn`, `gen`, cumulative `text` and boolean `final`. Replace the subtitle as text grows. A cancelled reply can end without a final subtitle. Only speech turns include `heard`, the transcript available so far. |
+| BouBou → `say` | `turn`, `gen`, cumulative `text` and boolean `final`. Replace the subtitle as text grows. A cancelled reply can end without a final subtitle. Only speech turns include `heard`, the transcript available so far. A speech reply containing only an action sends `say` with empty text and `final: false` before `act` so the app can check the request. |
 | BouBou → `act` | `turn`, `gen`, `call` (the runner's call ID), function `name` and `args` (an object). |
-| App → `result` | `call`, `status` and an optional non-empty `reason`. A reason is required for `failed`, `refused` and `cancelled`. |
+| App → `result` | `call`, `status` and an optional non-empty `reason`. A reason is required for `failed`, `refused` and `cancelled`. In v2, `done` and `failed` can include a [spoken `reply`](#an-exact-reply-to-a-result). |
 
 `state` and `facts` are flat objects with string, number or boolean values. `offered` is an array of up to eight distinct tool names. Only matching functions from `hello.tools` are offered.
 
-Press Enter in BouBou to start speaking and Enter again to send. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou uses `state` and `offered` from the latest app status. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply.
+Press Enter in BouBou to start speaking and Enter again to send. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
 
 Check the generation, function, arguments, permissions and current app state before acting. Execute each call at most once in an epoch. Return one `result` per `act`. BouBou forwards the result as a string, waits for its receipt, then handles the status as follows.
 
-- `started` or `cancelled` ends the exchange. A later event can describe what happened.
-- `done` or `failed` prompts a follow-up for the same turn without tools.
-- The first `refused` offers the same tools for one more try. A second refusal ends the turn with a fallback line.
+- `started` or `cancelled` ends the exchange. Report later outcomes in an event with the original call ID.
+- `done` or `failed` prompts a follow-up without tools. Use `done` with a reason when already active and `failed` with a reason for a decline or unavailable action. In v2 the app can supply the exact follow-up below.
+- Use `refused` only for a correctable proposal before any effect. BouBou offers the same tools for one correction of the same intent and target. A second refusal ends the turn with a fallback line.
 
 BouBou considers only the first call in a completed reply. Within a reply, it handles each call ID once and refuses conflicting proposals for the same ID. It also refuses extra calls, unoffered tools and arguments that are not a JSON object. A later generation suppresses stale events. Always return results for outstanding calls. After a higher generation or new held speech those results no longer trigger follow-ups or retries.
+
+### An exact reply to a result
+
+Use `reply` on a v2 `done` or `failed` result when the wording matters. A scheduling app might need to ask for confirmation. It should not let the assistant phrase that question as a promise.
+
+```json
+{"v":2,"e":"k3x9m2p7","s":12,"t":"result","call":"c1","status":"done","reason":"Proposed 6 PM, awaiting confirmation.","reply":"Does 6 PM work for you?"}
+```
+
+The app supplies one nonblank line of up to 256 Unicode characters, without ASCII control characters or line separators. Choose text that is safe to read aloud. The normal reason rules still apply. Only the status and reason go into the tool result. After its receipt, a current turn gets one final `say` and the local voice reads that line without another model decision. An interruption stops playback. Failed synthesis leaves the subtitle in place. If `reply` is absent, the model answers as usual.
+
+This option does not require the decision model. It cannot start a turn, speak for an unknown call or control another session. v1 and Realtime clients keep their existing result formats.
 
 ## Isolated text
 
@@ -124,6 +150,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | Mailbox | Realtime |
 | --- | --- |
 | `hello.instructions` | `session.update` with `session.instructions` |
+| v2 `hello.decision_model` | Explicit changes use `tools:[]` and `tool_choice:"auto"`. Wait for `session.updated` with both the matching `session.decision_model` and server-only top-level `decision_model_confirmed:true`. Older runners can echo arbitrary settings. Forced and named choices are socket-only. |
 | `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. Explicit requests with no eligible tools send `tools:[]` and `tool_choice:"none"` for one response, leaving session tools unchanged. |
 | `hello.voices` and `hello.fallback` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |
 | `state` | A separate user `input_text` starting with `[context, not said by the user]` followed by the JSON object |
@@ -144,7 +171,7 @@ On a socket, wait for `session.updated`, each `conversation.item.created` receip
 
 `conversation:"none"` prevents history writes. Explicit `input` prevents history reads. Explicit `instructions`, `tools` and `tool_choice` prevent inheritance. Collect `response.output_text.delta` for the ID from `response.created`. Only `response.done` with `completed` commits the answer. Discard output on `cancelled`, `failed` or `incomplete`. An error rejecting a create can arrive before any response ID is assigned. After cancellation wait for the terminal event, even if cancellation raced `response.created`.
 
-The mailbox waits for the runner to confirm each session update and conversation item before requesting a reply. BouBou closes the link if the runner rejects the settings, input or action result, or if an update, item or cancellation goes unacknowledged for ten seconds. Start a fresh epoch after a disconnect. Never resend the unfinished work.
+The mailbox waits for the runner to confirm each session update and conversation item before requesting a reply. A rejected strategy leaves the initial conversation intact. The runner waits up to ten seconds for the optional model to load so a new connection can take over within the host's 15-second retry window. The mailbox allows up to 40 seconds for the whole exchange. Other updates, items and cancellations have ten seconds. BouBou closes the link on timeout or rejected conversation settings, input or action result. Start a fresh epoch after a disconnect. Never resend the unfinished work.
 
 ## Local reports
 
@@ -152,6 +179,8 @@ On user request the app can send `report` with `note` (text), `turns` (turn IDs)
 
 ## Shared examples
 
-Use the [valid messages](../src/link/vectors/valid.json), [invalid messages with reasons](../src/link/vectors/invalid.json) and [mailbox scenarios](../src/link/vectors/scenarios/) to check an implementation. The link tests replay these files. Each scenario lists timed steps (`ms` from start), the `side`, `file` and purpose. Writes use `append` or `rewrite` for app lines and `replace` for the return array. `raw` supplies exact file text where bytes matter. Reads list the sequence numbers handled or dropped as stale. Emit heartbeats only where shown when replaying a scenario.
+Check individual messages against the [valid v1](../src/link/vectors/valid.json), [invalid v1](../src/link/vectors/invalid.json), [valid v2](../src/link/vectors/v2/valid.json) and [invalid v2](../src/link/vectors/v2/invalid.json) examples.
 
-The v2 message validation examples include [valid messages](../src/link/vectors/v2/valid.json) and [invalid messages with reasons](../src/link/vectors/v2/invalid.json). A v2 greeting may omit `decision_model` for native selection or request `disabled` or `enabled`. A successful v2 welcome confirms `disabled`, `enabled` or `unavailable`. Pending and error welcomes omit the field. Ordinary messages use the agreed version. The active host still answers a v2 greeting with a v1 welcome. A request alone confers no confirmation.
+The [v2 handshake examples](../src/link/vectors/v2.json) cover version pairs and runner receipts. Replay `hello`, `pending`, `empty`, `ready`, `offer` and `turn`. Then interrupt before a proposal, or follow `proposal` with `loss` and a delayed result. A new boot reading the used epoch returns `restart`.
+
+Each [mailbox scenario](../src/link/vectors/scenarios/) lists timed steps (`ms` from start), the `side`, `file` and purpose. Writes use `append` or `rewrite` for app lines and `replace` for the return array. `raw` supplies exact file text where bytes matter. Reads list the sequence numbers handled or dropped as stale. Emit heartbeats only where shown when replaying a scenario.

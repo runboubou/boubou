@@ -246,6 +246,13 @@ impl Service {
     }
 }
 
+/// Report only built-in identifiers. Custom pipelines can include private paths.
+pub struct Profile {
+    pub id: &'static str,
+    pub tools: bool,
+    pub decision_model: bool,
+}
+
 /// A model server's own API for robots and programs.
 pub struct Api {
     pub address: SocketAddr,
@@ -253,9 +260,56 @@ pub struct Api {
     pub runner_key: String,
     /// The public list, default first. A private default disables every visitor's speech.
     pub voices: Option<String>,
+    pub profile: Profile,
 }
 
 impl Api {
+    /// No model probes or file I/O on discovery. A private voice hides both playback routes.
+    fn capabilities(&self, state: &str) -> serde_json::Value {
+        use serde_json::json;
+        let id = self.profile.id;
+        let (stt, llm, tts) = if id == "custom" {
+            ("custom", "custom", "custom")
+        } else if cfg!(target_os = "linux") {
+            ("parakeet-tdt-0.6b-v3", "Qwen3.5-4B-Q4_K_M", id)
+        } else if let Some(preset) = crate::profiles::presets().iter().find(|p| p.id == id) {
+            (preset.stt, preset.llm, preset.tts)
+        } else {
+            let stt = if crate::modular::whisper(id) {
+                "whisper-large-v3-turbo"
+            } else {
+                "parakeet-tdt-0.6b-v3"
+            };
+            (stt, "Qwen3.5-4B-4bit", id)
+        };
+        let mut result = json!({
+            "object": "boubou.capabilities", "api_version": 1, "state": state,
+            "profile": "modular", "profile_id": id, "model": MODEL,
+            "components": {"stt": stt, "llm": llm, "tts": tts},
+            "transcription": {
+                "ready": true, "input_formats": ["wav", "flac", "ogg", "mp3"],
+                "formats": ["json", "text", "verbose_json"], "stream": false, "language_hint": false
+            },
+            "queue": null, "speech": null, "realtime": null
+        });
+        if let Some(list) = &self.voices {
+            let catalog =
+                serde_json::from_str::<serde_json::Value>(list).expect("generated voice catalog");
+            let first = &catalog["voices"][0]["id"];
+            result["speech"] = json!({
+                "ready": true, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
+                "stream": true, "strict_voice": true, "voice_selection": catalog["voices"].as_array().is_some_and(|v| v.len() > 1),
+                "default_voice": first
+            });
+            result["realtime"] = json!({
+                "ready": true, "sample_rate_hz": 24000, "tools": self.profile.tools,
+                "decision_model": self.profile.decision_model, "turn_detection": ["server_vad"],
+                "item_retrieve": false, "item_truncate": false
+            });
+        }
+        result
+    }
+
     // Hold the port through connect so a late worker cannot send the key to a new
     // listener. Holding it longer would keep unaccepted connections alive on exit.
     fn connect(&self) -> io::Result<TcpStream> {
@@ -1606,11 +1660,15 @@ fn answer(
         let mut json =
             |body: &str| respond(&mut stream, "200 OK", "application/json", cors, Some(body));
         let api = match (route, &desk.service) {
-            (Route::Capabilities, Service::Liquid(id)) => {
+            (Route::Capabilities, service) => {
                 let state = if desk.seated.load(Ordering::SeqCst) {
                     "busy"
                 } else {
                     "idle"
+                };
+                let id = match service {
+                    Service::Modular(api) => return json(&api.capabilities(state).to_string()),
+                    Service::Liquid(id) => id,
                 };
                 let snapshot = serde_json::json!({
                     "object": "boubou.capabilities", "api_version": 1,
@@ -1619,9 +1677,6 @@ fn answer(
                     "speech": null, "transcription": null, "realtime": null,
                 });
                 return json(&snapshot.to_string());
-            }
-            (Route::Capabilities, Service::Modular(_)) => {
-                return refuse(Refusal::NotFound, &mut stream);
             }
             (Route::Models, service) => {
                 let data = service.api().map(|_| {
@@ -2069,6 +2124,11 @@ mod tests {
             reservation: Arc::downgrade(&RUNNER),
             runner_key: RUNNER_KEY.into(),
             voices: Some(VOICES.into()),
+            profile: Profile {
+                id: "kokoro:82m",
+                tools: true,
+                decision_model: false,
+            },
         })
     }
 
@@ -3393,7 +3453,6 @@ mod tests {
                 api_refusal(&send(&auth.repeat(2)), 400, "ambiguous_credentials");
                 let reply = send(&auth);
                 match route {
-                    "GET /v1/capabilities" if modular => api_refusal(&reply, 404, "not_found"),
                     "GET /v1/capabilities" => assert!(reply.starts_with("HTTP/1.1 200 ")),
                     "GET /v1/models" => {
                         assert!(reply.starts_with("HTTP/1.1 200 "));
@@ -3480,7 +3539,6 @@ mod tests {
                     let reply = encrypted(line, &headers);
                     assert_eq!(encrypted(&with_key, fields), reply);
                     match line {
-                        "GET /v1/capabilities" if modular => api_error(&reply, 404, "not_found"),
                         "GET /v1/capabilities" | "GET /v1/models" => {
                             assert!(reply.starts_with("HTTP/1.1 200 "))
                         }
@@ -4390,6 +4448,29 @@ mod tests {
     }
 
     #[test]
+    fn discovery_separates_tool_support_from_the_optional_component() {
+        let mut api = offers("127.0.0.1:1".parse().unwrap()).unwrap();
+        api.profile.decision_model = true;
+        let public = api.capabilities("busy");
+        assert_eq!(public["state"], "busy");
+        assert_eq!(public["realtime"]["decision_model"], true);
+        assert_eq!(public["speech"]["default_voice"], "default");
+        api.voices = Some(r#"{"voices":[{"id":"aiden"}]}"#.into());
+        api.profile.id = "kitten-tts:mini-0.8";
+        let single = api.capabilities("idle");
+        assert_eq!(single["profile_id"], api.profile.id);
+        assert_eq!(single["components"]["tts"], api.profile.id);
+        assert_eq!(single["speech"]["voice_selection"], false);
+        api.voices = None;
+        api.profile.id = "custom";
+        let private = api.capabilities("idle");
+        assert_eq!(private["profile_id"], "custom");
+        assert!(private["realtime"].is_null());
+        assert!(private["speech"].is_null());
+        assert_eq!(private["transcription"]["ready"], true);
+    }
+
+    #[test]
     fn discovery_checks_browser_and_proxy_credentials_before_revealing_the_profile() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         for api in [None, offers(server.local_addr().unwrap())] {
@@ -4412,11 +4493,11 @@ mod tests {
                 for marker in ["Sec-Fetch-Mode: cors", "X-Forwarded-For: 127.0.0.1"] {
                     api_refusal(&get(&format!("{marker}\r\n{auth}")), 401, "invalid_api_key");
                 }
-                if modular {
-                    api_refusal(&get(auth), 404, "not_found");
-                } else {
-                    assert!(get(auth).starts_with("HTTP/1.1 200 "));
-                }
+                let reply = get(auth);
+                assert!(reply.starts_with("HTTP/1.1 200 "));
+                assert_eq!(reply.contains(r#""tools":true"#), modular);
+                assert_eq!(reply.contains(r#""decision_model":false"#), modular);
+                assert!(!reply.contains(RUNNER_KEY));
             }
             assert!(door.asks.is_empty());
         }

@@ -285,6 +285,11 @@ mod tests {
             reservation: std::sync::Weak::new(),
             runner_key: "test".into(),
             voices: None,
+            profile: crate::serve::Profile {
+                id: "custom",
+                tools: false,
+                decision_model: false,
+            },
         });
         let head = format!("POST /v1/audio/speech HTTP/1.1\r\n{fields}\r\n");
         let mut headers = [httparse::EMPTY_HEADER; 2];

@@ -95,6 +95,9 @@ enum Action {
         /// A linked game supplies instructions and tools and handles action requests.
         #[arg(long, value_name = "FOLDER", conflicts_with = "input")]
         game_folder: Vec<PathBuf>,
+        /// Prepare the optional local action model (about 600 MB). Sessions must still opt in.
+        #[arg(long)]
+        decision_model: bool,
         /// Speech-to-speech options that replace a modular model's own, such as
         /// `--stt mlx-audio-whisper`. Put them after Boubou's options.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -123,6 +126,9 @@ enum Action {
         /// fr, ru, pt, es and it.
         #[arg(long)]
         language: Option<String>,
+        /// Prepare the optional local action model (about 600 MB). Sessions must still opt in.
+        #[arg(long)]
+        decision_model: bool,
         /// Speech-to-speech options that replace a modular model's own, such as
         /// `--stt mlx-audio-whisper`. Put them after Boubou's options.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -377,6 +383,7 @@ fn run() -> Result<()> {
                         voice: selected.voice,
                         language: selected.language,
                         game_folder: Vec::new(),
+                        decision_model: false,
                         pipeline: Vec::new(),
                     }
                 }
@@ -385,18 +392,36 @@ fn run() -> Result<()> {
     };
     if let Action::Run {
         model: profiles::Model::Liquid(_),
+        decision_model,
         pipeline,
         ..
     }
     | Action::Serve {
         model: profiles::Model::Liquid(_),
+        decision_model,
         pipeline,
         ..
     } = &command
     {
         ensure!(
+            !decision_model,
+            "--decision-model requires a modular voice model."
+        );
+        ensure!(
             pipeline.is_empty(),
             "Pipeline options apply to the modular runtime only."
+        );
+    }
+    if let Action::Serve {
+        model,
+        voice,
+        decision_model: true,
+        ..
+    } = &command
+    {
+        ensure!(
+            !model.library_voice(voice.as_deref()),
+            "--decision-model requires Realtime with a built-in voice."
         );
     }
     // The commands that may download anyway also look for a newer Boubou.
@@ -463,6 +488,7 @@ fn run() -> Result<()> {
                 &voices,
                 &cache,
                 true,
+                false,
             );
             modular::clone(&cache, &library::folder(&cache), &voices)
         }
@@ -506,6 +532,7 @@ fn run() -> Result<()> {
                 &voices,
                 &cache,
                 false,
+                false,
             );
             match model {
                 profiles::Model::Liquid(profile) => {
@@ -545,6 +572,7 @@ fn run() -> Result<()> {
             voice,
             language,
             game_folder,
+            decision_model,
             pipeline,
         } => {
             // Only one BouBou per user answers games. Another one leaves their mailboxes alone.
@@ -567,7 +595,15 @@ fn run() -> Result<()> {
             );
             let (model, voice) = model.voiced(voice.as_deref(), language.as_deref(), &cache)?;
             let voices = modular::Voices::local(model.id(), voice, &cache);
-            let _checklist = checklist(command, check.take(), model, &voices, &cache, true);
+            let _checklist = checklist(
+                command,
+                check.take(),
+                model,
+                &voices,
+                &cache,
+                true,
+                decision_model,
+            );
             let model = match model {
                 profiles::Model::Liquid(profile) => profile,
                 profiles::Model::Modular(id) => {
@@ -585,6 +621,7 @@ fn run() -> Result<()> {
                         offline,
                         None,
                         manual,
+                        decision_model,
                         voices,
                         language.is_some(),
                         &pipeline,
@@ -625,6 +662,7 @@ fn run() -> Result<()> {
             door,
             voice,
             language,
+            decision_model,
             pipeline,
         } => {
             ensure!(io::stdin().is_terminal(), "boubou serve needs a terminal.");
@@ -642,7 +680,15 @@ fn run() -> Result<()> {
             let (model, voice) = model.voiced(voice.as_deref(), language.as_deref(), &cache)?;
             let voices =
                 modular::Voices::serve(model, voice, language.as_deref(), &pipeline, &cache);
-            let _checklist = checklist(command, check.take(), model, &voices, &cache, true);
+            let _checklist = checklist(
+                command,
+                check.take(),
+                model,
+                &voices,
+                &cache,
+                true,
+                decision_model,
+            );
             match model {
                 profiles::Model::Liquid(profile) => {
                     with_liquid(profile, &cache, offline, |chat, stopped| {
@@ -657,6 +703,7 @@ fn run() -> Result<()> {
                     offline,
                     Some(&door),
                     false,
+                    decision_model,
                     voices,
                     language.is_some(),
                     &pipeline,
@@ -716,12 +763,16 @@ fn checklist(
     voices: &modular::Voices,
     cache: &Path,
     start: bool,
+    decision_model: bool,
 ) -> Option<progress::Checklist> {
-    let parts = match model {
+    let mut parts = match model {
         profiles::Model::Liquid(profile) => assets::parts(profile, cache),
         profiles::Model::Modular(id) => modular::parts(id, voices, cache),
     }
     .unwrap_or_default();
+    if decision_model {
+        parts.push(modular::decision_part(cache));
+    }
     #[cfg(target_os = "macos")]
     let check = check.or_else(|| onboarding::fit(model, cache));
     let check = check.unwrap_or_else(|| {
@@ -1310,6 +1361,34 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["boubou", "run", profiles::DEFAULT.id, "--offline"]).is_ok());
         assert!(Cli::try_parse_from(["boubou", "run", "other"]).is_err());
+    }
+
+    #[test]
+    fn decision_model_is_an_explicit_host_option() {
+        for command in ["run", "serve"] {
+            let parse = |extra: &[&str]| {
+                let args = ["boubou", command, profiles::DEFAULT.id]
+                    .into_iter()
+                    .chain(extra.iter().copied());
+                match Cli::try_parse_from(args).unwrap().command.unwrap() {
+                    Action::Run {
+                        decision_model,
+                        pipeline,
+                        ..
+                    }
+                    | Action::Serve {
+                        decision_model,
+                        pipeline,
+                        ..
+                    } => (decision_model, pipeline),
+                    _ => unreachable!(),
+                }
+            };
+            assert_eq!(parse(&["--offline"]), (false, vec![]));
+            let (enabled, pipeline) = parse(&["--decision-model", "--offline", "--stt", "whisper"]);
+            assert!(enabled);
+            assert_eq!(pipeline, ["--stt", "whisper"]);
+        }
     }
 
     #[test]

@@ -530,6 +530,7 @@ pub(super) fn from_browser(
     server: &mut Server,
     door: &crate::serve::Options,
     voices: Option<String>,
+    profile: crate::serve::Profile,
     cache: &std::path::Path,
     stopped: &AtomicBool,
 ) -> Result<()> {
@@ -539,6 +540,7 @@ pub(super) fn from_browser(
         reservation: Arc::downgrade(&channel.socket),
         runner_key: channel.key.clone(),
         voices,
+        profile,
     };
     let door = crate::serve::Door::open(door, cache, crate::serve::Service::Modular(api))?;
     while let Some(guest) = door.wait(stopped, || server.check())? {

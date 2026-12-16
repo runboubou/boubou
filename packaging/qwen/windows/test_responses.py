@@ -16,6 +16,7 @@ from queue import Queue
 from threading import Event, Thread
 from unittest.mock import Mock, patch
 
+sys.path.append(str(Path(__file__).resolve().parents[1]))
 import boubou_responses
 import launch_llama
 

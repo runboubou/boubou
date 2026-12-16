@@ -41,6 +41,7 @@ def check(exe, work):
             raise AssertionError("The junction must lead to the original directory")
 
     run(command(), 0)
+    run(command() + ["--decision-model", private / "missing"], 1)
     run(command() + [runner], 2)
     run(command(digest="0" * 64), 1)
     python = runner / "py/python.exe"

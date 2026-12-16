@@ -199,6 +199,34 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn decision_package_is_pinned_and_separate_from_the_base_installation() {
+    let f = Fixture::new();
+    let root = f.home.join("Action 语音");
+    assert!(decision(&root).is_err());
+    fs::create_dir(&root).unwrap();
+    let mut package = super::super::decision::package();
+    // Exercise the real file list without downloading any weights.
+    for file in &mut package.files {
+        let data = file.path.as_bytes();
+        fs::write(root.join(&file.path), data).unwrap();
+        file.size = data.len() as u64;
+        file.sha256 = hex(&Sha256::digest(data));
+    }
+    assert!(decision(&root).is_err());
+    let verify = || decision_until(&root, &package, || Ok(()));
+    assert_eq!(verify().unwrap(), package.files.len());
+    let weights = root.join("model.safetensors");
+    fs::write(&weights, b"Model.safetensors").unwrap();
+    assert!(verify().is_err());
+    fs::write(&weights, b"model.safetensors").unwrap();
+    fs::remove_file(root.join("NOTICE")).unwrap();
+    assert!(verify().is_err());
+    f.verify().unwrap();
+    fs::rename(&root, f.root.join("decision")).unwrap();
+    assert!(f.verify().is_err());
+}
+
+#[test]
 fn cancelling_an_installation_check_leaves_it_untouched() {
     let f = Fixture::new();
     let checks = std::cell::Cell::new(0);

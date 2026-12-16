@@ -49,6 +49,25 @@ It prints the verified file count on success and exits nonzero on failure.
 It leaves the installation untouched and never starts the runner. Catalog
 trust, setup and repair are separate from this lab check.
 
+### Optional action decisions
+
+Native tools require only the six base components. For a host that also
+offers [decision assistance](https://github.com/runboubou/boubou/issues/305),
+stage the files from [the pinned revision](../decision-model.json) of
+[the decision model](https://huggingface.co/runboubou/action-decider-149m)
+in a separate directory. Include the notices and no cache metadata.
+To verify both installations offline, add the directory to the check.
+
+```powershell
+.\target\x86_64-pc-windows-msvc\debug\boubou.exe verify .\runner .\t1\index.json --index-sha256 $pin --decision-model .\decision
+```
+
+The private host selects this directory with `Owner::with_decision_model`.
+It verifies the package at each launch and passes only its verified path
+to the interpreter. A missing or invalid package leaves native tools and
+conversation available. Loading the CPU model requires a separate, explicit
+session opt-in. Wait for confirmation before offering assisted actions.
+
 ### Test runner ownership and Realtime without models
 
 Run these checks from the repository root with Windows x64 Python 3.11

@@ -1,5 +1,8 @@
 //! Windows T1 installation checks and private runner supervision.
 
+#[path = "../decision.rs"]
+mod decision;
+
 pub(crate) mod verify;
 
 #[cfg(windows)]

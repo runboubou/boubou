@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'packaging/qwen/voice.py'
+      - 'packaging/qwen/boubou_*.py'
+      - 'packaging/qwen/test_actions.py'
       - 'packaging/qwen/windows/**'
       - '!packaging/qwen/windows/**/*.md'
       - '.github/workflows/qwen-windows.yml'
@@ -38,6 +40,8 @@ jobs:
       - name: Test staging and recognition without model weights
         run: |
           & "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B -m unittest discover -s packaging/qwen/windows -v
+      - name: Check tool choices and session receipts
+        run: '& "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B packaging/qwen/test_actions.py'
       - name: Stage the public English Pocket TTS files
         run: python -B packaging/qwen/windows/build_pocket.py "$env:RUNNER_TEMP\tts"
       - name: Stage Silero and Smart Turn for CPU speech detection

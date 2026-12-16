@@ -26,7 +26,9 @@ Liquid returns its catalog ID and the current phone status. For example, an idle
 
 During a phone visit, `state` is `busy`. The read runs no inference and reserves no slot. In either state, `/models` lists no models and the three `null` operations are unavailable to apps. The phone page still works.
 
-Refresh on connection, configuration changes or a capability error. Stop on an unknown API version. Only a readable `404` response to `GET /capabilities` allows a compatibility check with `GET /models` using the same credentials. Modular profiles currently return this `404`, as can older servers. If the browser reports a network error or blocks the preflight, stop.
+A modular profile returns `model: "boubou"`, the current speech components and the operations available to this client. A private voice hides speech and Realtime. A custom pipeline reports `custom` instead of publishing local settings. For a built-in voice, check `realtime.tools` and `realtime.decision_model` independently. Treat missing flags as unsupported. A true flag permits negotiation and does not enable the option.
+
+Refresh on connection, configuration changes or a capability error. Stop on an unknown API version. Only a readable `404` response to `GET /capabilities` from an older server allows a compatibility check with `GET /models` using the same credentials. If the browser reports a network error or blocks the preflight, stop.
 
 For that fallback, independently verify that you trust the local installation and that `/models` lists `boubou`. Use only buffered WAV speech with the default voice listed first by `/audio/voices`. Stop if you need an exact voice. Never fall back after denial, infer support from a version string or probe with personal content.
 
@@ -183,9 +185,44 @@ After `unsupported_parameter`, remove the voice fields and retry on the same con
 
 Separate [HTTP readings](#audio-posts) and the [local game link](docs/link.md#realtime-mapping) keep their own voice choices.
 
+## Realtime tool choice
+
+Offer only functions the user may request. Use distinct names of 1–64 ASCII letters, digits, underscores or hyphens. Give each function an object parameter schema, including an empty one for a function with no arguments. The packaged models validate completed calls locally. Schema references must resolve inside the submitted schema.
+
+The defaults are an empty list, `tool_choice: "auto"` and `decision_model: "disabled"`. A `response.create` can replace the session tools and choice independently for one reply. Omission inherits. An empty list clears. Automatic speech replies use the session settings at the start of generation.
+
+| Effective choice | Result |
+| --- | --- |
+| `"auto"` with no tools, or `"none"` | Speech or text only |
+| `"auto"` with tools | Native language-model choice, or the agreed local check below |
+| `"required"` | One validated proposal for an offered function |
+| `{"type":"function","name":"lookup"}` | One validated proposal for `lookup` |
+
+Forced and named choices skip the decision model. A required choice needs a nonempty list. The named function must be in that list. Invalid combinations produce an error. An interrupted, invalid or incomplete call grants no permission to act.
+
+### Optional decision model
+
+Start the packaged language model with `boubou serve <model> --decision-model` or [use the local game link](docs/link.md). Only this host option provisions the [separate package](packaging/qwen/README.md#optional-action-decisions) of about 600 MB. With `--offline`, missing or damaged files leave the base conversation available. Apps cannot install weights or supply a model path.
+
+On a fresh socket, request assistance before offering any tools. To change strategy later, finish outstanding work and clear the session tools first. A robot without access to discovery can use the same exchange.
+
+```json
+{"type":"session.update","session":{"type":"realtime","tools":[],"tool_choice":"auto","decision_model":"enabled"}}
+```
+
+Wait for **both** fields shown in this abbreviated server event. Older runners may echo arbitrary session fields.
+
+```json
+{"type":"session.updated","decision_model_confirmed":true,"session":{"decision_model":"enabled"}}
+```
+
+Then send the next update with your functions. To turn assistance off, request `"disabled"` with empty tools and wait for matching confirmation. A rejection leaves settings unchanged. Without confirmation, keep tools empty or deliberately choose native behavior. Negotiate again after reconnecting.
+
+On a new user request with eligible tools, the optional model scores the latest words, recent conversation, app context and offered descriptions locally. The language model can propose a call, ask for a missing detail or answer without acting. For this check the local model sees prior outcomes as context, without earlier call syntax to imitate. The conversation still contains the original calls and results. Context, an event or a tool result cannot authorize work. Scoring failures and timeouts end the reply without a call. Never retry these automatically with a different strategy.
+
 ## Realtime tool results
 
-On modular profiles, your client decides whether to request a follow-up. When you receive `response.function_call_arguments.done`, wait for the matching `response.done` with status `completed` before acting. Check the call against the final output and execute it at most once per `call_id` in the session.
+On modular profiles, your client decides whether to request a follow-up. When you receive `response.function_call_arguments.done`, wait for the matching `response.done` with status `completed` before acting. Check the call against the final output and your current permissions, user intent, arguments and exact target. Execute it at most once per `call_id` in the session. Also protect the operation itself against duplicates with a new ID. Cancel stale proposals and report success only after verifying the effect.
 
 Return each result once with `conversation.item.create`. Set the item's `type` to `function_call_output`, reuse the original `call_id` and send `output` as a string. Boubou records the result and sends `conversation.item.created` without starting another model request.
 
