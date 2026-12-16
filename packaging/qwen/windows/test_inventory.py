@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import tarfile
 import unittest
 import zipfile
@@ -19,7 +20,7 @@ import parakeet
 import pocket
 import qwen
 import vad
-from test_wheel_inventory import TERMS, sha256, snapshot
+from test_wheel_inventory import TERMS, replace, sha256, snapshot
 
 
 class InventoryTest(unittest.TestCase):
@@ -294,6 +295,29 @@ class InventoryTest(unittest.TestCase):
     def test_equal_bytes_cannot_claim_a_generated_file_twice(self):
         self.interpreter({**self.python_files, "python311._pth": (self.root / "py/python311._pth").read_bytes()})
         self.reject("Ambiguous installed file")
+
+    def test_inputs_are_rechecked_after_writing_the_report(self):
+        dump = json.dump
+        for path in (
+            self.root / "py/python.exe", self.sources / "python.tar.gz", self.wheels / "h11-1-py3-none-any.whl",
+            self.sources / "extra.zip", self.wheels / "extra.whl",
+        ):
+            original = path.read_bytes() if path.exists() else None
+
+            def change(*args, **kwargs):
+                dump(*args, **kwargs)
+                if original is None:
+                    path.touch()
+                elif os.name == "posix":
+                    before = path.stat()
+                    path.write_bytes(b"!" + original[1:])
+                    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                else:
+                    path.write_bytes(b"changed")
+
+            with self.subTest(path=path.name), patch("json.dump", change):
+                self.reject("changed")
+            replace(path, original)
 
     def test_no_publication_after_replacement_or_interruption(self):
         verify = vad.verify

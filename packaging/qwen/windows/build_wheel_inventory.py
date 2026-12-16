@@ -327,7 +327,8 @@ def inventory(wheels, root, report):
     }
 
 
-def publish_inventory(output, collect, *inputs):
+@contextmanager
+def publish_inventory(output, *inputs):
     output = build_qwen.new_output(output)
     if any(output.resolve().is_relative_to(path.resolve()) for path in inputs):
         raise ValueError("Keep the inventory outside its inputs")
@@ -335,16 +336,20 @@ def publish_inventory(output, collect, *inputs):
     with TemporaryDirectory(dir=output.parent, prefix=".inventory-") as work:
         report = Path(work) / "report"
         report.mkdir()
-        data = collect(*inputs, report)
-        with (report / "inventory.json").open("x", encoding="utf-8", newline="\n") as stream:
-            json.dump(data, stream, indent=2)
-            stream.write("\n")
+        yield report
         build_qwen.require_new(output)
         build_qwen.publish(report, output)
 
 
+def write_inventory(report, data):
+    with (report / "inventory.json").open("x", encoding="utf-8", newline="\n") as stream:
+        json.dump(data, stream, indent=2)
+        stream.write("\n")
+
+
 def build(wheels, root, output):
-    publish_inventory(output, inventory, wheels, root)
+    with publish_inventory(output, wheels, root) as report:
+        write_inventory(report, inventory(wheels, root, report))
 
 
 if __name__ == "__main__":

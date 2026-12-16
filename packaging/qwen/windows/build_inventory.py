@@ -37,6 +37,11 @@ def origin(url, digest, revision=None):
     return {"source": url, "revision": revision, "sha256": digest}
 
 
+def file_stamp(info):
+    # On Unix ctime catches in-place updates that preserve the modification time.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 class Runner:
     def __init__(self, root):
         self.root = root
@@ -219,13 +224,7 @@ class Runner:
                     raise ValueError(f"Changed notice: {name}")
                 self.components[entry["owner"]][field].append({"path": name, **text})
 
-        # A long verification can outlive a file or even a whole staged tree.
-        current = dict(build_archive.staged_files(self.root))
-        if current.keys() != self.files.keys():
-            raise ValueError("Runner files changed during inventory")
-        for name, info in current.items():
-            build_archive.check_staged_file(name, self.files[name], info)
-        entries = [self.entries[name] for name in current]
+        entries = [self.entries[name] for name in self.files]
         return {
             "version": 1, "profile": "T1", "review": "pending", "wheels": report,
             "components": self.components, "entries": entries,
@@ -233,19 +232,36 @@ class Runner:
             "native_files": [item for item in entries if item["path"].lower().endswith((".dll", ".exe", ".pyd"))],
         }
 
+    def check_unchanged(self):
+        current = dict(build_archive.staged_files(self.root))
+        if current.keys() != self.files.keys():
+            raise ValueError("Runner files changed during inventory")
+        for name, info in current.items():
+            if file_stamp(self.files[name]) != file_stamp(info):
+                raise ValueError(f"Runner file changed during inventory: {name}")
 
-def inventory(wheel_dir, sources, root, report):
-    runner = Runner(root)
-    runner.python(sources)
-    packages = wheels.inventory(wheel_dir, root / "py", report)
-    runner.packages(packages)
-    runner.server()
-    runner.models()
-    return runner.finish(packages, report / "texts")
+
+def archive_files(directory):
+    wheels.check_path(directory, directory=True)
+    return {path.name: file_stamp(wheels.check_path(path)) for path in directory.iterdir()}
 
 
 def build(wheel_dir, sources, root, output):
-    wheels.publish_inventory(output, inventory, wheel_dir, sources, root)
+    with wheels.publish_inventory(output, wheel_dir, sources, root) as report:
+        archives = {folder: archive_files(folder) for folder in (wheel_dir, sources)}
+        runner = Runner(root)
+        runner.python(sources)
+        packages = wheels.inventory(wheel_dir, root / "py", report)
+        runner.packages(packages)
+        runner.server()
+        runner.models()
+        wheels.write_inventory(report, runner.finish(packages, report / "texts"))
+
+        # A long verification and JSON write can outlive an input file or a whole directory.
+        runner.check_unchanged()
+        for folder, original in archives.items():
+            if archive_files(folder) != original:
+                raise ValueError(f"Archive files changed during inventory: {folder.name}")
 
 
 if __name__ == "__main__":
