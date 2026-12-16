@@ -163,7 +163,9 @@ class Runner:
                     report["deps_zip_sha256"], generated_by="build_runtime.py", packed=packed)
         for item in report["helpers"]:
             name = Path(item["path"]).name
-            source = "voice.py" if name == "boubou_voice.py" else f"windows/{name}"
+            shared = {"boubou_voice.py": "voice.py", "boubou_actions.py": "boubou_actions.py",
+                      "boubou_decision.py": "boubou_decision.py"}
+            source = shared.get(name, f"windows/{name}")
             self.record("py/" + item["path"], "BouBou", item["size"], item["sha256"],
                         source=f"packaging/qwen/{source}")
 

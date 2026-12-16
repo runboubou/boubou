@@ -1,14 +1,12 @@
 """Use the private Windows T1 server for one speech handler's lifetime."""
 
 import json
-import math
 import re
 from contextlib import contextmanager
-from decimal import Decimal
-from fractions import Fraction
 from itertools import islice
 from types import FunctionType
-from urllib.parse import unquote
+
+from boubou_actions import _check_tool, _checked_stream, _decimal, _speech_deltas, _unique_fields, _validate_parameters
 
 
 _SPOKEN_SENTENCES = 2
@@ -16,16 +14,6 @@ _SPOKEN_CHARACTERS = 160
 _TOO_LONG = "The reply is too long to read aloud."
 _SENTENCE_END = re.compile(r"""([.!?。！？…]+)["')\]}]*""")
 _PREFIX = re.compile(r"\b(?:mr|mrs|ms|dr|prof|st|e\.g|i\.e)$", re.IGNORECASE)
-
-
-# Only Draft 2020-12 schema locations can be targets. The resolver also
-# accepts Python indexes like -1, and a literal true can look like a schema.
-_SCHEMA_POINTER = re.compile(
-    r"#(?:/(?:\$defs|definitions|properties|patternProperties|dependentSchemas)/(?:[^~/]|~[01])*"
-    r"|/(?:prefixItems|allOf|anyOf|oneOf)/(?:0|[1-9][0-9]*)"
-    r"|/(?:additionalProperties|contains|contentSchema|else|if|items|not|propertyNames|then"
-    r"|unevaluatedItems|unevaluatedProperties))+"
-)
 
 
 def _output_limit(turn, options):
@@ -206,13 +194,6 @@ def _check_warmup(response):
         raise RuntimeError("The Windows model server did not complete warmup")
 
 
-def _unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("Duplicate response field")
-    return fields
-
-
 def _check_usage(event):
     response = event.get("response")
     usage = response.get("usage") if isinstance(response, dict) else None
@@ -239,181 +220,6 @@ def _check_usage(event):
         total = usage["total_tokens"]
         if type(total) is not int or inputs is None or total != inputs + used:
             raise ValueError("Conflicting token counts")
-
-
-def _check_calls(announced, calls, output):
-    from openai.types.responses import ResponseFunctionToolCall
-
-    # Compare original provider IDs and arguments. Calls may finish in
-    # a different order from their output slots.
-    if not isinstance(output, list):
-        raise ValueError("Invalid response output")
-    final = {i: item for i, item in enumerate(output) if isinstance(item, ResponseFunctionToolCall)}
-    if final != calls:
-        raise ValueError("Unconfirmed function call")
-    for index, start in announced.items():
-        call = calls.get(index)
-        if call is None or start.status not in (None, "in_progress", "completed") or any(
-            getattr(start, key) != getattr(call, key)
-            for key in ("id", "call_id", "name", "namespace") if key in start.model_fields_set
-        ):
-            raise ValueError("Conflicting function call announcement")
-    item_ids, call_ids = set(), set()
-    for item in output:
-        if not getattr(item, "type", None) or getattr(item, "status", None) not in (None, "completed"):
-            raise ValueError("Invalid completed output")
-        if not isinstance(item, ResponseFunctionToolCall) and isinstance(getattr(item, "id", None), str):
-            item_ids.add(item.id)
-    for item in calls.values():
-        fields = (item.id, item.call_id, item.name, item.arguments)
-        if item.status != "completed" or not all(isinstance(value, str) for value in fields):
-            raise ValueError("Incomplete function item")
-        if not item.id or not item.call_id or item.id in item_ids or item.call_id in call_ids:
-            raise ValueError("Ambiguous function call identity")
-        item_ids.add(item.id)
-        call_ids.add(item.call_id)
-
-
-def _decimal(text):
-    # Keep bounds and multipleOf exact. Bound the power of ten before
-    # constructing a denominator, even for tiny values like 1e-999999999.
-    value = Decimal(text)
-    if not math.isfinite(value) or abs(value.as_tuple().exponent) > 1024:
-        raise ValueError("Unsupported function number")
-    number = Fraction(value)
-    return number.numerator if number.denominator == 1 else number
-
-
-def _validate_parameters(schema, arguments):
-    from jsonschema import Draft202012Validator as Validator
-    from referencing import Registry
-    from referencing.jsonschema import DRAFT202012
-
-    # Use the same offline registry for the bundled meta-schema and the tool.
-    registry = Registry()
-    Validator(Validator.META_SCHEMA, registry=registry, format_checker=Validator.FORMAT_CHECKER).validate(schema)
-
-    root = DRAFT202012.create_resource(schema)
-    registry = registry.with_resource(root.id() or "", root).crawl()
-    local = registry.resolver_with_root(root)
-    pending = [(root, local)]
-    while pending:
-        resource, resolver = pending.pop()
-        current = resource.contents
-        if isinstance(current, bool):
-            continue
-        if "$schema" in current and current["$schema"].removesuffix("#") != Validator.META_SCHEMA["$id"]:
-            raise ValueError("Unsupported schema draft")
-        # A registry keeps one entry when two resources claim the same URI.
-        # Check each declaration in its own scope, including relative IDs.
-        if "$id" in current and resolver.lookup("#").contents is not current:
-            raise ValueError("Ambiguous schema ID")
-        for anchor in resource.anchors():
-            if resolver.lookup("#" + anchor.name).contents is not current:
-                raise ValueError("Ambiguous schema anchor")
-        for key in ("$ref", "$dynamicRef"):
-            if key in current:
-                ref = current[key]
-                if not ref.startswith("#") or re.search(r"%(?![0-9a-fA-F]{2})", ref):
-                    raise ValueError("Invalid local schema reference")
-                if ref.startswith("#/") and not _SCHEMA_POINTER.fullmatch(unquote(ref, errors="strict")):
-                    raise ValueError("Invalid schema pointer")
-                resolver.lookup(ref)
-        pending.extend((child, resolver.in_subresource(child)) for child in resource.subresources())
-    # jsonschema 4.26 otherwise merges in bundled dynamic anchors, even
-    # when the tool has already registered a resource under the same ID.
-    Validator(schema, registry=registry, _resolver=local).validate(arguments)
-
-
-def _check_tool(request, item):
-    # Realtime offers only plain functions. Its history drops the namespace.
-    if not item.name.strip() or getattr(item, "namespace", None) is not None:
-        raise ValueError("Expected an unqualified function name")
-    choice = request.get("tool_choice", "auto")
-    if choice not in ("auto", "required", {"type": "function", "name": item.name}):
-        raise ValueError("Function not enabled")
-    offered = [
-        tool for tool in request.get("tools") or []
-        if isinstance(tool, dict) and tool.get("type") == "function" and tool.get("name") == item.name
-    ]
-    if len(offered) != 1:
-        raise ValueError("Unknown or ambiguous function")
-    schema = offered[0].get("parameters")
-    try:
-        arguments = json.loads(item.arguments, object_pairs_hook=_unique_fields,
-                               parse_int=_decimal, parse_float=_decimal, parse_constant=_decimal)
-        if not isinstance(arguments, dict) or not isinstance(schema, dict):
-            raise ValueError("Expected object arguments and a parameter schema")
-        # Reject lone surrogates after decoding, without rewriting the call.
-        json.dumps(arguments, ensure_ascii=False, default=str).encode("utf-8")
-        _validate_parameters(schema, arguments)
-    except Exception:
-        # Schema, reference and validation errors can include the input.
-        raise ValueError("Invalid function arguments") from None
-
-
-def _checked_stream(events, limit):
-    from openai.types.responses import (
-        Response, ResponseCompletedEvent, ResponseErrorEvent, ResponseFailedEvent, ResponseFunctionToolCall,
-        ResponseIncompleteEvent, ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent,
-    )
-
-    # 1.1.0 invents a successful end on exhaustion. Only pass it a real
-    # terminal, after the SDK has finished reading the HTTP body.
-    endings = (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent, ResponseErrorEvent)
-    terminal = None
-    response_id = None
-    indices = set()
-    announced = {}
-    calls = {}
-    for event in events:
-        if terminal is not None:
-            raise ValueError("Unexpected event after response end")
-        response = getattr(event, "response", None)
-        if response is not None:
-            if not isinstance(response, Response) or (
-                "object" in response.model_fields_set and response.object != "response"
-            ):
-                raise ValueError("Invalid response object")
-            if "id" in response.model_fields_set and (not isinstance(response.id, str) or not response.id):
-                raise ValueError("Invalid response ID")
-            if response_id is not None and response.id != response_id:
-                raise ValueError("Response ID changed during generation")
-            response_id = response.id
-            if limit is not None and response.max_output_tokens not in (None, limit):
-                raise ValueError("Conflicting output token limit")
-            if not isinstance(event, endings) and (
-                response.status not in (None, "queued", "in_progress")
-                or response.error is not None or response.incomplete_details is not None
-            ):
-                raise ValueError("Conflicting response progress")
-        if isinstance(event, ResponseOutputItemAddedEvent) and isinstance(event.item, ResponseFunctionToolCall):
-            index = event.output_index
-            if type(index) is not int or index < 0 or index in indices or index in announced:
-                raise ValueError("Ambiguous function call announcement")
-            announced[index] = event.item
-        elif isinstance(event, ResponseOutputItemDoneEvent):
-            index = event.output_index
-            if type(index) is not int or index < 0 or index in indices:
-                raise ValueError("Ambiguous output index")
-            indices.add(index)
-            if isinstance(event.item, ResponseFunctionToolCall):
-                calls[index] = event.item
-        if isinstance(event, endings):
-            terminal = event
-        elif event.type in ("response.canceled", "response.cancelled", "response.error"):
-            raise ValueError("Unsuccessful model response")
-        else:
-            yield event
-    if terminal is None:
-        raise ValueError("Missing response end")
-    if isinstance(terminal, ResponseCompletedEvent):
-        response = terminal.response
-        if (response is None or response.status != "completed" or response.error is not None
-                or response.incomplete_details is not None):
-            raise ValueError("Conflicting completion status")
-        _check_calls(announced, calls, response.output if "output" in response.model_fields_set else [])
-    yield terminal
 
 
 @contextmanager
@@ -518,6 +324,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
         # 1.1.0 constructs its own client in setup and requests six retries in
         # warmup. Bind only these two methods, leaving other handlers untouched.
         class WindowsResponses(ResponsesApiModelHandler):
+            checks_call_stream = True
             setup = _bind(ResponsesApiModelHandler.setup, OpenAI=client)
             warmup = _bind(ResponsesApiModelHandler.warmup, WARMUP_MAX_RETRIES=0)
 
@@ -547,7 +354,8 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                     request = json.loads(api_response.response.request.content, parse_float=_decimal)
                     limit = request.get("max_output_tokens")
                     events = _checked_stream(api_response, limit)
-                    for event in super()._iter_stream_events(_speech_items(events) if speech else events):
+                    parsed = super()._iter_stream_events(_speech_items(events) if speech else events)
+                    for event in _speech_deltas(parsed):
                         if isinstance(event, ToolCall):
                             pending.append(event)
                             continue

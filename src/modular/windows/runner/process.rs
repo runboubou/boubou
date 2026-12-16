@@ -3,6 +3,7 @@
 use super::super::verify;
 use anyhow::{Result, bail, ensure};
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File},
     os::windows::{
@@ -102,12 +103,17 @@ impl Job {
         })
     }
 
-    pub(super) fn spawn(&self, root: &Path) -> Result<(Process, u32, File)> {
+    pub(super) fn spawn(
+        &self,
+        root: &Path,
+        decision: Option<&Path>,
+    ) -> Result<(Process, u32, File)> {
         let (reader, writer) = pipe()?;
         let job = self.handle.as_raw_handle();
         let info = launch(
             &root.join("py").join("pythonw.exe"),
             &self.work.0,
+            decision,
             reader.as_raw_handle(),
             job,
         )?;
@@ -240,7 +246,7 @@ fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
-fn environment(work: &Path) -> Result<Vec<u16>> {
+fn environment(work: &Path, decision: Option<&Path>) -> Result<Vec<u16>> {
     let mut root = [0; 260];
     // SAFETY: pass the buffer's capacity in UTF-16 code units.
     let len = unsafe { GetSystemWindowsDirectoryW(root.as_mut_ptr(), root.len() as u32) } as usize;
@@ -248,18 +254,22 @@ fn environment(work: &Path) -> Result<Vec<u16>> {
     let root = OsString::from_wide(&root[..len]);
     let work = work.as_os_str();
     // Windows expects sorted, NUL-terminated entries and a final empty entry.
-    let mut block = Vec::new();
-    for (name, value) in [
+    let mut vars = BTreeMap::from([
         ("APPDATA=", work),
         ("HOME=", work),
         ("LOCALAPPDATA=", work),
         ("PATH=", OsStr::new("")),
         ("PROGRAMDATA=", work),
-        ("SystemRoot=", &root),
+        ("SystemRoot=", root.as_os_str()),
         ("TEMP=", work),
         ("TMP=", work),
         ("USERPROFILE=", work),
-    ] {
+    ]);
+    if let Some(directory) = decision {
+        vars.insert("BOUBOU_DECISION_MODEL=", directory.as_os_str());
+    }
+    let mut block = Vec::new();
+    for (name, value) in vars {
         block.extend(name.encode_utf16());
         block.extend(wide(value));
     }
@@ -276,13 +286,19 @@ impl Drop for Attributes {
     }
 }
 
-fn launch(exe: &Path, work: &Path, reader: HANDLE, job: HANDLE) -> Result<PROCESS_INFORMATION> {
+fn launch(
+    exe: &Path,
+    work: &Path,
+    decision: Option<&Path>,
+    reader: HANDLE,
+    job: HANDLE,
+) -> Result<PROCESS_INFORMATION> {
     let mut args = OsString::from("\"");
     args.push(exe);
     args.push(format!("\" -I -B -m boubou_runner {}", reader as usize));
     let exe = wide(exe.as_os_str());
     let mut args = wide(&args);
-    let env = environment(work)?;
+    let env = environment(work, decision)?;
     let cwd = wide(work.as_os_str());
     let values = [
         (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, reader),

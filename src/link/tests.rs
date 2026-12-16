@@ -26,7 +26,7 @@ fn talk() -> Ready {
 fn valid_messages_parse_and_write_back_the_same() {
     for value in vectors("valid.json").as_array().unwrap() {
         let line = value.to_string();
-        let message = Message::parse(&line).unwrap_or_else(|rule| panic!("{rule}: {line}"));
+        let message = Message::parse_for(&line, 1).unwrap_or_else(|rule| panic!("{rule}: {line}"));
         let written = ascii(&message);
         assert!(written.is_ascii());
         let written: Value = serde_json::from_str(&written).unwrap();
@@ -46,7 +46,11 @@ fn valid_messages_parse_and_write_back_the_same() {
 fn invalid_messages_break_a_rule() {
     for case in vectors("invalid.json").as_array().unwrap() {
         let line = case["message"].to_string();
-        assert!(Message::parse(&line).is_err(), "{}: {line}", case["why"]);
+        assert!(
+            Message::parse_for(&line, 1).is_err(),
+            "{}: {line}",
+            case["why"]
+        );
     }
 }
 
@@ -93,7 +97,7 @@ fn ready_and_ordinary_messages_use_the_agreed_version() {
         let line = v2.to_string();
         let message = Message::parse_for(&line, 2).unwrap_or_else(|rule| panic!("{rule}: {line}"));
         assert_eq!(serde_json::from_str::<Value>(&ascii(&message)).unwrap(), v2);
-        assert!(Message::parse(&line).is_err());
+        assert!(Message::parse_for(&line, 1).is_err());
     }
 
     for value in v1
@@ -116,14 +120,14 @@ fn ready_and_ordinary_messages_use_the_agreed_version() {
 
     let mut welcome = v1[3].clone();
     let line = welcome.to_string();
-    assert!(Message::parse(&line).is_ok());
+    assert!(Message::parse_for(&line, 1).is_ok());
     assert!(Message::parse_for(&line, 2).is_err());
     welcome["decision_model"] = json!("disabled");
-    assert!(Message::parse(&welcome.to_string()).is_err());
+    assert!(Message::parse_for(&welcome.to_string(), 1).is_err());
     welcome["v"] = json!(2);
     for status in ["disabled", "enabled", "unavailable"] {
         welcome["decision_model"] = json!(status);
-        assert!(Message::parse(&welcome.to_string()).is_err());
+        assert!(Message::parse_for(&welcome.to_string(), 1).is_err());
     }
 }
 
@@ -205,9 +209,8 @@ fn greeting_extensions_depend_on_the_reader_and_wire_versions() {
 }
 
 #[test]
-fn the_v1_host_handles_new_greetings_without_decision_settings() {
+fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     let mut hello = vectors("valid.json")[1].clone();
-    hello["v"] = json!(2);
     hello["decision_model"] = json!("enabled");
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     game.link.heartbeat(false, false);
@@ -227,12 +230,12 @@ fn the_v1_host_handles_new_greetings_without_decision_settings() {
     assert!(session.get("decision_model").is_none());
     assert!(session.get("decision_model_confirmed").is_none());
 
-    hello["v"] = json!(3);
+    hello["v"] = json!(4);
     hello["decision_model"] = json!({"future": true});
     let mut game = Game::with_hello(talk(), vec![], hello);
     let mail = game.mail();
     let welcome = mail.iter().find(|value| value["t"] == "welcome").unwrap();
-    assert_eq!(welcome["v"], 1);
+    assert_eq!(welcome["v"], 2);
     assert_eq!(welcome["error"]["code"], "update_boubou");
     assert!(welcome.get("decision_model").is_none());
     assert!(game.runner.sessions.is_empty());
@@ -250,6 +253,7 @@ struct Reply {
 struct Runner {
     replies: VecDeque<Reply>,
     tools: Vec<String>,
+    decision_model: Option<Value>,
     /// Events the link has not received yet.
     events: VecDeque<Value>,
     active: Option<String>,
@@ -273,6 +277,7 @@ impl Runner {
     /// A new session: what the last one held is gone.
     fn restart(&mut self) {
         (self.tools, self.events, self.active) = Default::default();
+        self.decision_model = None;
         self.pending.clear();
     }
 
@@ -286,8 +291,17 @@ impl Runner {
             match event["type"].as_str().unwrap() {
                 "session.update" => {
                     self.sessions.push(event["session"].clone());
-                    self.events
-                        .push_back(json!({"type": "session.updated", "session": event["session"]}));
+                    let mut receipt =
+                        json!({"type": "session.updated", "session": event["session"]});
+                    receipt["session"]["id"] = json!("live");
+                    if let Some(strategy) = event["session"].get("decision_model") {
+                        self.decision_model = Some(strategy.clone());
+                        receipt["decision_model_confirmed"] = json!(true);
+                    }
+                    if let Some(strategy) = &self.decision_model {
+                        receipt["session"]["decision_model"] = strategy.clone();
+                    }
+                    self.events.push_back(receipt);
                     if let Some(tools) = event["session"]["tools"].as_array() {
                         let name = |tool: &Value| tool["name"].as_str().unwrap().to_owned();
                         self.tools = tools.iter().map(name).collect();
@@ -716,7 +730,9 @@ impl Game {
 
     fn append(&mut self, mut message: Value) {
         self.s += 1;
-        (message["v"], message["e"], message["s"]) = (json!(1), json!("k3h9x0qa"), json!(self.s));
+        let version = self.link.epoch.as_ref().map_or(1, |epoch| epoch.version);
+        (message["v"], message["e"], message["s"]) =
+            (json!(version), json!("k3h9x0qa"), json!(self.s));
         self.file += &format!("{message}\n");
     }
 
@@ -808,6 +824,246 @@ fn text_reply(text: &'static str) -> Reply {
         text,
         calls: &[],
     }
+}
+
+fn v2_pending(examples: &Value, replies: Vec<Reply>) -> Game {
+    let mut game = Game {
+        link: Link::new("m2p7r4tz".into(), talk()),
+        runner: Runner {
+            replies: replies.into(),
+            ..Runner::default()
+        },
+        file: format!("{}\n", examples["hello"]),
+        s: 1,
+        now: Instant::now(),
+    };
+    game.link.read(&game.file, game.now);
+    assert_welcome(&mut game, &examples["pending"]);
+    game.append(examples["empty"].clone());
+    game.link.read(&game.file, game.now);
+    game.runner.take(&mut game.link);
+    assert_eq!(game.runner.sessions[0]["tools"], json!([]));
+    let initial = game.runner.events.pop_front().unwrap();
+    game.link.runner_event(&initial, game.now);
+    game.runner.take(&mut game.link);
+    assert_eq!(
+        game.runner.sessions[1],
+        json!({
+            "type":"realtime","tools":[],"tool_choice":"auto","decision_model":"enabled"
+        })
+    );
+    game
+}
+
+fn assert_welcome(game: &mut Game, expected: &Value) {
+    let mut messages = game.mail();
+    assert_eq!(messages.len(), 1);
+    messages[0]["boubou"] = expected["boubou"].clone();
+    assert_eq!(&messages[0], expected);
+}
+
+#[test]
+fn version_pairs_keep_their_negotiated_version_and_native_default() {
+    let examples = vectors("v2.json");
+    for pair in examples["versions"].as_array().unwrap() {
+        let mut hello = examples["hello"].clone();
+        hello["v"] = pair["app"].clone();
+        let version = pair["wire"].as_u64().unwrap();
+        let welcome = if pair["host"] == 1 {
+            // A v1 host ignores hello extensions and sends the original welcome.
+            examples["native"].clone()
+        } else {
+            let mut game = Game::with_hello(talk(), vec![], hello);
+            game.link.heartbeat(false, false);
+            let mail = game.mail();
+            assert!(mail.iter().all(|m| m["v"] == version));
+            assert_eq!(game.runner.decision_model.is_some(), version == 2);
+            mail[0].clone()
+        };
+        assert!(Message::parse_for(&welcome.to_string(), version).is_ok());
+        let offer = pair["app"] == 1 || welcome["decision_model"] == "enabled";
+        assert_eq!(pair["offer"], offer);
+    }
+    let mut hello = examples["hello"].clone();
+    hello.as_object_mut().unwrap().remove("decision_model");
+    let mut game = Game::with_hello(talk(), vec![], hello);
+    assert_eq!(game.mail()[0]["decision_model"], "disabled");
+    assert_eq!(
+        game.runner.sessions.len(),
+        1,
+        "native works with an old runner"
+    );
+    let mut mismatched = examples["turn"].clone();
+    mismatched["v"] = json!(1);
+    assert!(
+        game.link
+            .read(&format!("{mismatched}\n"), game.now)
+            .is_empty()
+    );
+    assert!(game.link.out.runner.is_empty());
+}
+
+#[test]
+fn a_v1_epoch_does_not_hide_the_next_v2_request() {
+    let mut game = Game::new(talk(), vec![]);
+    let mut hello = vectors("v2/valid.json")[2].clone();
+    hello["e"] = json!("p8d2w6mf");
+    game.file = format!("{hello}\n");
+    game.runner.restart();
+    game.step(0);
+    let mail = game.mail();
+    assert_eq!(mail[0]["v"], 2);
+    assert_eq!(mail[0]["decision_model"], "enabled");
+}
+
+#[test]
+fn a_fast_v2_setup_still_welcomes_before_the_first_heartbeat() {
+    let now = Instant::now();
+    let mut link = Link::new("m2p7r4tz".into(), talk());
+    link.read(&format!("{}\n", vectors("v2.json")["hello"]), now);
+    link.heartbeat(false, false);
+    Runner::default().exchange(&mut link, now);
+    let mail: Vec<Value> = serde_json::from_str(&link.file(now)).unwrap();
+    assert_eq!(mail[0]["t"], "welcome");
+    assert_eq!(mail[0]["decision_model"], "enabled");
+    assert_eq!(mail[1]["t"], "status");
+}
+
+#[test]
+fn missing_or_rejected_confirmation_keeps_text_and_speech_tool_free() {
+    let examples = vectors("v2.json");
+    for receipt in examples["unconfirmed"].as_array().unwrap() {
+        let mut game = v2_pending(&examples, vec![text_reply("Hello."), text_reply("Again.")]);
+        let confirmed = game.runner.events.pop_front().unwrap();
+        game.link.runner_event(receipt, game.now);
+        game.link.runner_event(&confirmed, game.now);
+        assert_eq!(game.mail()[0]["decision_model"], "unavailable", "{receipt}");
+        game.status(0, false);
+        game.turn("g1", 1, "Hi.");
+        game.step(0);
+        game.speak(Some("Again?"));
+        assert_eq!(game.says(), ["Hello.", "Again."]);
+        assert_eq!(game.runner.sessions.len(), 2);
+    }
+}
+
+const V2_CALL: Reply = Reply {
+    tools: &["follow"],
+    ..FOLLOW_CALL
+};
+
+#[test]
+fn v2_promotes_on_the_live_receipt_and_withdraws_outstanding_proposals_on_loss() {
+    let examples = vectors("v2.json");
+    let mut game = v2_pending(&examples, vec![V2_CALL, text_reply("Hi.")]);
+    let mut stale = game.runner.events[0].clone();
+    stale["session"]["id"] = json!("old");
+    game.link.runner_event(&stale, game.now);
+    assert!(game.mail().is_empty());
+    game.step(0);
+    assert_welcome(&mut game, &examples["ready"]);
+    game.send(examples["offer"].clone());
+    game.send(examples["turn"].clone());
+    game.step(0);
+    assert_eq!(game.mail(), [examples["proposal"].clone()]);
+    game.link.runner_event(
+        &json!({"type":"session.updated","session":{"id":"live","decision_model":"disabled"}}),
+        game.now,
+    );
+    assert_welcome(&mut game, &examples["loss"]);
+    game.send(examples["delayed"].clone());
+    assert!(game.runner.tools.is_empty());
+    assert_eq!(game.runner.outputs.len(), 1);
+    assert!(game.runner.outputs[0].1.starts_with("cancelled"));
+    assert_eq!(game.runner.responses, 1);
+    game.speak(Some("Hello."));
+    assert_eq!(game.says(), ["Hi."]);
+}
+
+#[test]
+fn a_tool_update_that_loses_assistance_cannot_start_a_native_retry() {
+    let examples = vectors("v2.json");
+    let mut game = v2_pending(&examples, vec![text_reply("Hi.")]);
+    game.step(0);
+    game.append(examples["turn"].clone());
+    game.link.read(&game.file, game.now);
+    game.runner.take(&mut game.link);
+    game.runner.deliver(&mut game.link, game.now);
+    game.link.tick(game.now);
+    game.runner.take(&mut game.link);
+    let mut missing = game.runner.events.pop_front().unwrap();
+    assert_eq!(missing["type"], "session.updated");
+    missing["session"]
+        .as_object_mut()
+        .unwrap()
+        .remove("decision_model");
+    game.link.runner_event(&missing, game.now);
+    game.step(0);
+    assert_eq!(game.runner.responses, 0);
+    assert_eq!(game.mail()[0]["decision_model"], "unavailable");
+    game.turn("g2", 2, "Hello.");
+    game.step(0);
+    assert_eq!(game.says(), ["Hi."]);
+}
+
+#[test]
+fn pending_offers_and_interrupted_scoring_never_publish_calls() {
+    let examples = vectors("v2.json");
+    let mut game = v2_pending(&examples, vec![text_reply("Hello."), V2_CALL]);
+    game.append(examples["offer"].clone());
+    game.link.read(&game.file, game.now);
+    game.step(0);
+    game.speak(Some("Hello."));
+    game.send(examples["turn"].clone());
+    game.before_events(examples["interrupt"].clone());
+    game.step(0);
+    assert_eq!(game.runner.cancels, 1);
+    assert!(game.mail().iter().all(|message| message["t"] != "act"));
+}
+
+#[test]
+fn a_new_epoch_never_inherits_assistance_or_tools() {
+    let examples = vectors("v2.json");
+    for version in [1, 2] {
+        let mut game = v2_pending(&examples, vec![V2_CALL]);
+        game.step(0);
+        game.send(examples["offer"].clone());
+        game.send(examples["turn"].clone());
+        game.step(0);
+        let mut hello = examples["hello"].clone();
+        hello["v"] = json!(version);
+        hello["e"] = json!("p8d2w6mf");
+        hello["decision_model"] = json!("disabled");
+        game.file = format!("{hello}\n");
+        if version == 1 {
+            game.runner.restart();
+        }
+        game.step(0);
+        let mail = game.mail();
+        assert_eq!(mail.len(), 1);
+        assert_eq!(mail[0]["v"], version);
+        assert!(game.runner.tools.is_empty());
+        if version == 1 {
+            assert!(mail[0].get("decision_model").is_none());
+            assert!(game.runner.decision_model.is_none());
+        } else {
+            assert_eq!(mail[0]["decision_model"], "disabled");
+            assert_eq!(game.runner.decision_model, Some(json!("disabled")));
+        }
+    }
+}
+
+#[test]
+fn a_restarted_host_advertises_only_its_boot_for_a_used_v2_epoch() {
+    let examples = vectors("v2.json");
+    let mut game = v2_pending(&examples, vec![]);
+    let old = game.runner.events.pop_front().unwrap();
+    game.link = Link::new("q5n1c8vy".into(), talk());
+    game.link.read(&game.file, game.now);
+    game.link.runner_event(&old, game.now);
+    game.send(examples["offer"].clone());
+    assert!(game.link.session().is_none());
+    assert_welcome(&mut game, &examples["restart"]);
 }
 
 #[test]
@@ -1676,19 +1932,19 @@ fn liquid_models_and_newer_games_are_refused() {
     assert!(game.runner.inputs.is_empty());
 
     let mut hello = vectors("valid.json")[0].clone();
-    hello["v"] = json!(2);
+    hello["v"] = json!(3);
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     let welcome = &game.mail()[0];
     assert_eq!(
         (&welcome["v"], &welcome["voice"]),
-        (&json!(1), &json!(true))
+        (&json!(2), &json!(true))
     );
-    hello["v"] = json!(3);
+    hello["v"] = json!(4);
     let mut game = Game::with_hello(talk(), vec![], hello);
     let welcome = &game.mail()[0];
     assert_eq!(
         (&welcome["v"], &welcome["error"]["code"]),
-        (&json!(1), &json!("update_boubou"))
+        (&json!(2), &json!("update_boubou"))
     );
 }
 
@@ -1786,9 +2042,18 @@ fn second_refusal_awaiting_receipt() -> Game {
     let mut game = Game::new(talk(), replies);
     game.status(0, false);
     game.turn("g1", 1, "Give me the axe.");
+    assert!(
+        game.runner.events[0]["response"]["metadata"]
+            .get("boubou_correction")
+            .is_none()
+    );
     game.step(100);
     game.send(
         json!({"t": "result", "call": "c1", "status": "refused", "reason": "She has no axe."}),
+    );
+    assert_eq!(
+        game.runner.events[0]["response"]["metadata"]["boubou_correction"],
+        "1"
     );
     game.step(100);
     game.append(
@@ -2497,10 +2762,10 @@ fn an_inherited_epoch_only_advertises_the_new_boot() {
         json!({"t":"report","note":"Odd.","turns":[],"mods":[],"log":"game.log"}),
     ] {
         game.append(body);
-        assert!(Message::parse(game.file.lines().last().unwrap()).is_ok());
+        assert!(Message::parse_for(game.file.lines().last().unwrap(), 1).is_ok());
     }
     let malformed = r#"{"e":"k3h9x0qa","s":20,"v":1,"t":"report","note":"Old diagnostic"}"#;
-    assert!(Message::parse(malformed).is_err());
+    assert!(Message::parse_for(malformed, 1).is_err());
     game.file += &format!("{malformed}\n");
     let log_len = game.link.out.log.len();
     assert!(game.link.read(&game.file, now).is_empty());
@@ -2648,7 +2913,7 @@ fn startup_waits_for_a_complete_snapshot_unless_its_prefix_proves_inheritance() 
 
     let mut link = Link::new("q5n1c8vy".into(), talk());
     let malformed = json!({"v":1,"e":"k3h9x0qa","s":7,"t":"turn"});
-    assert!(Message::parse(&malformed.to_string()).is_err());
+    assert!(Message::parse_for(&malformed.to_string(), 1).is_err());
     assert_eq!(
         link.read(&format!("{hello}\r\n{malformed}\r\n{hello}\r\n{{"), now),
         [1]
@@ -2667,7 +2932,7 @@ fn startup_notes_an_unreadable_greeting_once_without_opening_a_session() {
         "paused":false,"state":{},"offered":[]});
     let private = "synthetic private report note";
     let report = json!({"v":1,"e":"k3h9x0qa","s":7,"t":"report","note":private,"turns":true});
-    assert!(Message::parse(&report.to_string()).is_err());
+    assert!(Message::parse_for(&report.to_string(), 1).is_err());
 
     for invalid in [
         r#"{"t":"hello","e":"k3h9x0qa","v":1,"s":1,"tools":true}"#,

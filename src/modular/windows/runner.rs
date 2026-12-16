@@ -13,7 +13,7 @@ use std::{
     fs::File,
     io::{ErrorKind, Write},
     net::{SocketAddr, TcpStream},
-    path::{Path, absolute},
+    path::{Path, PathBuf, absolute},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -79,9 +79,17 @@ fn retire(job: &Job) -> Result<()> {
 #[derive(Default)]
 pub(crate) struct Owner {
     running: Option<Running>,
+    decision_model: Option<PathBuf>,
 }
 
 impl Owner {
+    pub(crate) fn with_decision_model(directory: PathBuf) -> Self {
+        Self {
+            running: None,
+            decision_model: Some(directory),
+        }
+    }
+
     /// Verify and send one handoff. The same cancellation flag covers hashing
     /// and model startup without installing a terminal or process-wide handler.
     pub(crate) fn start(
@@ -95,10 +103,18 @@ impl Owner {
     ) -> Result<()> {
         ensure!(self.running.is_none(), "The T1 runner is already started.");
         let root = absolute(root)?;
-        verify::runner_until(&root, &absolute(index)?, pin, || {
+        let check = || {
             ensure!(!cancelled.load(Ordering::Acquire), "T1 startup cancelled.");
             Ok(())
-        })?;
+        };
+        verify::runner_until(&root, &absolute(index)?, pin, check)?;
+        // An unavailable optional package must not disable native tools or speech.
+        let decision = self
+            .decision_model
+            .as_deref()
+            .and_then(|dir| absolute(dir).ok())
+            .filter(|dir| verify::decision_until(dir, &super::decision::package(), check).is_ok());
+        check()?;
         let socket = Reservation::new()?;
         let endpoint = Endpoint::new(socket.address()?, link)?;
         let job = Arc::new(Job::new()?);
@@ -106,7 +122,15 @@ impl Owner {
             !OCCUPIED.swap(true, Ordering::AcqRel),
             "A previous T1 job has not retired."
         );
-        self.running = match Running::launch(&job, &root, socket, endpoint, adapter, cancelled) {
+        self.running = match Running::launch(
+            &job,
+            &root,
+            decision.as_deref(),
+            socket,
+            endpoint,
+            adapter,
+            cancelled,
+        ) {
             Ok(running) => Some(running),
             Err(error) => {
                 retire(&job)?;
@@ -204,13 +228,14 @@ impl Running {
     fn launch(
         job: &Arc<Job>,
         root: &Path,
+        decision: Option<&Path>,
         socket: Reservation,
         endpoint: Endpoint,
         adapter: Adapter,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Self> {
         ensure!(!cancelled.load(Ordering::Acquire), "T1 startup cancelled.");
-        let (process, pid, mut control) = job.spawn(root)?;
+        let (process, pid, mut control) = job.spawn(root, decision)?;
         let record = endpoint.handoff(adapter, socket.duplicate(pid)?);
         ensure!(!cancelled.load(Ordering::Acquire), "T1 startup cancelled.");
         ensure!(

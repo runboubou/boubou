@@ -114,6 +114,8 @@ def stage_scripts(site):
     ):
         shutil.copyfile(HERE / script, site / script)
     shutil.copyfile(HERE.parent / "voice.py", site / "boubou_voice.py")
+    for name in ("boubou_actions.py", "boubou_decision.py"):
+        shutil.copyfile(HERE.parent / name, site / name)
 
 
 def build(output, test_model=None):

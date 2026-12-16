@@ -1,5 +1,6 @@
 """Run the pinned HF conversation using only assets prepared by Boubou."""
 
+import importlib.util
 import json
 import os
 import re
@@ -17,6 +18,17 @@ PROMPT = ("You are Boubou, a helpful and friendly AI voice assistant. You are po
 VOICES = Path(__file__).resolve().parent / "voices"
 # The runner holds the interpreter and its data; Boubou's npm package holds these scripts.
 RUNNER = Path(sys.executable).resolve().parents[1]
+
+
+def local_module(name):
+    # The standalone interpreter runs with -I. Never search a caller's working directory.
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+actions = local_module("boubou_actions")
 
 
 def pocket(voice):
@@ -351,7 +363,9 @@ def order_replies(unit, link_line=None):
 
     from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
     from speech_to_speech.pipeline.events import ResponseFailedEvent
-    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest, TTSInput
+    from speech_to_speech.pipeline.messages import (
+        AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest, LLMResponseChunk, TTSInput,
+    )
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
     from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
 
@@ -369,6 +383,11 @@ def order_replies(unit, link_line=None):
     active = discarded = timer = None
     model_thread = None
     working = 0
+    policy = None
+    local = (getattr(model, "backend", None) == "mlx" or
+             (getattr(model, "stream", False) and
+              (getattr(model, "checks_call_stream", False) or
+               hasattr(getattr(model, "client", None), "private_model_error"))))
 
     def put(item, *args, **kwargs):
         # The model can already have dequeued a request when the router flushes
@@ -381,6 +400,7 @@ def order_replies(unit, link_line=None):
                                 response_key=item.response_key, cancel_generation=scope.generation)
             else:
                 item._queued_generation = scope.generation
+                actions.snapshot(item, is_out_of_band(item.response), CONTEXT_MARK, EVENT_MARK, link_line is not None)
         enqueue(item, *args, **kwargs)
 
     def stale(generation):
@@ -497,8 +517,17 @@ def order_replies(unit, link_line=None):
 
     def generate_if_current(*args, **kwargs):
         # Prompt preparation can outlast the response it belongs to.
-        if not cancelled():
-            return (yield from generate(*args, **kwargs))
+        if cancelled():
+            return
+        if policy is not None:
+            tools, choice = policy
+            if getattr(model, "backend", None) == "mlx":
+                return (yield from actions.mlx(model, generate, tools, choice, cancelled, *args, **kwargs))
+            if local and hasattr(model, "_tool_call"):
+                return (yield from actions.responses(model, generate, tools, choice, cancelled, *args, **kwargs))
+            if choice in ("assisted", "required"):
+                raise RuntimeError("The selected provider does not support action decisions")
+        return (yield from generate(*args, **kwargs))
 
     def current_request(send):
         def guarded(*args, **kwargs):
@@ -508,7 +537,7 @@ def order_replies(unit, link_line=None):
         return guarded
 
     def reply(request):
-        nonlocal model_thread
+        nonlocal model_thread, policy
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -539,6 +568,10 @@ def order_replies(unit, link_line=None):
         if isolated:
             retries, provider.max_retries = provider.max_retries, 0
         try:
+            runtime = request.runtime_config
+            policy = actions.resolve(request)
+            if cancelled():
+                raise RuntimeError("Cancelled before generation")
             for output in process(request):
                 if isinstance(output, EndOfResponse):
                     end = output
@@ -548,12 +581,16 @@ def order_replies(unit, link_line=None):
                             end.error = message
                         start_cleanup(key)
                 else:
+                    if isinstance(output, LLMResponseChunk):
+                        # The output processor stores the detected reply language on the live session.
+                        output.runtime_config = runtime
                     yield output
         except Exception:
             end = None
         finally:
             if isolated:
                 provider.max_retries = retries
+            policy = None
             model_thread = None
             model.cancel_scope = scope
         if not stopped.is_set():
@@ -634,7 +671,12 @@ def order_replies(unit, link_line=None):
             # The prompt and MLX lock are ready. Check before the lazy iterator
             # runs its first inference.
             if not model._check_stop(generation, context):
-                yield from consume(tokens, generation, language, context, *args, **kwargs)
+                def tracked():
+                    for token in tokens:
+                        context._boubou_finished = getattr(token, "finish_reason", None) == "stop"
+                        yield token
+
+                yield from consume(tracked(), generation, language, context, *args, **kwargs)
 
         model._stream_tokens = stream
     provider = None
@@ -661,6 +703,7 @@ def order_replies(unit, link_line=None):
     if isinstance(processor, LMOutputProcessor):
         prepare, processor.process = processor.process, track(prepare_output)
     model.process, model._generate, voice.process = track(reply), generate_if_current, track(synthesize)
+    return local
 
 
 def keep_startup_voice(dispatch):
@@ -784,9 +827,17 @@ def runner_access(key):
     return protect
 
 
-def wait_for_speech(runner_key, link_key=None):
+def wait_for_speech(runner_key, link_key=None, decision_dir=None):
     from speech_to_speech.api.openai_realtime import server, websocket_router
     create_app = server.create_app
+
+    def load_decider():
+        if not decision_dir:
+            raise RuntimeError("No decision package selected")
+        device = {"darwin": "mps", "linux": "cuda", "win32": "cpu"}[sys.platform]
+        return local_module("boubou_decision").Decider(decision_dir, device)
+
+    websocket_router._dispatch_client_event = actions.negotiate(websocket_router._dispatch_client_event, load_decider)
     link_line = None
     if link_key:
         link_line = link_speech(link_key)
@@ -794,6 +845,7 @@ def wait_for_speech(runner_key, link_key=None):
         websocket_router._dispatch_client_event = keep_startup_voice(websocket_router._dispatch_client_event)
 
     def with_ordered_replies(pool, *args, **kwargs):
+        nonlocal decision_dir
         if link_key:
             from speech_to_speech.pipeline.console import console
             from speech_to_speech.pipeline.transcript_logging import set_log_transcripts
@@ -802,7 +854,8 @@ def wait_for_speech(runner_key, link_key=None):
             console.print = lambda *args, **kwargs: None
             set_log_transcripts(False)
         for unit in pool:
-            order_replies(unit, link_line)
+            if not order_replies(unit, link_line):
+                decision_dir = None
         app = create_app(pool, *args, **kwargs)
         app.add_middleware(runner_access(runner_key))
         return app
@@ -1282,7 +1335,7 @@ def run(command, model, cache, manifest, *extra, prepare=None):
         keep_heard_wide_text()
         disable_tool_prefetch()
         use_listener(listener)
-        wait_for_speech(runner_key, link_key)
+        wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None))
         set_spoken_rules()
         end_input_on_request()
         read_aloud()

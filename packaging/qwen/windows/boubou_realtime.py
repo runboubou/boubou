@@ -85,7 +85,7 @@ def _prepare(pocket_dir, vad_dir, parakeet_dir, runner_key, link_key):
     boubou_voice.preserve_qwen_user_turns()
     boubou_voice.keep_heard_wide_text()
     boubou_voice.disable_tool_prefetch()
-    boubou_voice.wait_for_speech(runner_key, link_key)
+    boubou_voice.wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None))
     boubou_voice.set_spoken_rules()
     boubou_voice.end_input_on_request()
     return pipeline

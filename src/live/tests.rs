@@ -349,6 +349,56 @@ fn scripted_push_to_talk_sends_only_the_held_audio_and_plays_the_reply_without_a
 }
 
 #[test]
+fn a_pending_v2_link_does_not_record_a_push_to_talk_turn() {
+    use std::fs;
+
+    let folder = std::env::temp_dir().join(format!("boubou-link-hold-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let examples: serde_json::Value =
+        serde_json::from_str(include_str!("../link/vectors/v2.json")).unwrap();
+    fs::write(
+        folder.join("to_boubou.txt"),
+        format!("{}\n", examples["hello"]),
+    )
+    .unwrap();
+    // Use the scripted conversation as an audio sink. No runner acknowledges the hello.
+    let mut game = Game::new(
+        vec![folder.clone()],
+        crate::link::Ready::modular("kokoro:82m"),
+    )
+    .unwrap();
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
+    let (frames, captured) = std::sync::mpsc::channel();
+    let mut controls = script(|pass| match pass {
+        0 | 2 => Some(Intent::Talk),
+        1 => {
+            send(&frames, Instant::now(), 1);
+            None
+        }
+        3 => {
+            after_release(&frames, 2);
+            None
+        }
+        _ => Some(Intent::Stop),
+    });
+    drive(
+        Model::liquid(&mut Chat(log.clone())),
+        &mut Speakers::default(),
+        &captured,
+        &AtomicBool::new(false),
+        true,
+        Some(&mut game),
+        &mut controls,
+    )
+    .unwrap();
+    let mail = fs::read_to_string(folder.join("to_game.json")).unwrap();
+    fs::remove_dir_all(folder).unwrap();
+    assert!(mail.contains("not_ready"));
+    assert!(log.borrow().appended.is_empty());
+    assert_eq!(log.borrow().finished, 0);
+}
+
+#[test]
 fn a_scripted_pause_ignores_audio_and_replies_until_talk_resumes() {
     let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
     let mut chat = Chat(log.clone());

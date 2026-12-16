@@ -428,6 +428,7 @@ pub(crate) fn drive(
                     trace("pause.latched", format_args!(""));
                     panel.note(Note::Paused);
                 }
+                Intent::Talk if game.as_deref().is_some_and(Game::configuring) => {}
                 Intent::Talk => {
                     let now = Instant::now();
                     if listening.is_none() {

@@ -1,0 +1,206 @@
+"""Exercise action policy against both packaged Realtime SDKs, without model weights."""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from speech_to_speech.api.openai_realtime import websocket_router
+from speech_to_speech.api.openai_realtime.service import RealtimeService
+from speech_to_speech.LLM.chat import make_user_message
+from speech_to_speech.pipeline.cancel_scope import CancelScope
+from speech_to_speech.pipeline.messages import GenerateResponseRequest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boubou_actions as actions
+
+LOOKUP = {"type": "function", "name": "lookup", "description": "Look up an entry.",
+          "parameters": {"type": "object", "properties": {"n": {"type": "integer"}},
+                         "required": ["n"], "additionalProperties": False}}
+TALK = {"type": "function", "name": "talk", "description": "Enable the speaker.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}
+NAMED = {"type": "function", "name": "talk"}
+CONTEXT = "[context, not said by the user]"
+EVENT = "[event, not said by the user]"
+
+
+class Controls(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        prompts = Queue()
+        self.service = RealtimeService(text_prompt_queue=prompts)
+        self.session = self.service.register()
+        self.state = self.service._state(self.session)
+        self.cfg = self.state.runtime_config
+        self.unit = SimpleNamespace(service=self.service, cancel_scope=CancelScope(), text_prompt_queue=prompts)
+        self.model = Mock(threshold=0.13)
+        self.load = Mock(return_value=self.model)
+        self.route = actions.negotiate(websocket_router._dispatch_client_event, self.load)
+
+    async def dispatch(self, kind="session.update", **changes):
+        raw = dict(type=kind, event_id="control")
+        if kind == "session.update":
+            raw["session"] = {"type": "realtime", **changes}
+        else:
+            raw["response"] = changes
+        wire = AsyncMock()
+        await self.route(self.unit, self.session, raw, wire)
+        return wire.send_events.call_args.args[0][0]
+
+    def pending(self, *, revision=None, isolated=False, link=False, **fields):
+        request = GenerateResponseRequest(runtime_config=self.cfg, response=fields,
+                                          turn_id="spoken" if revision is not None else None,
+                                          turn_revision=revision)
+        actions.snapshot(request, isolated, CONTEXT, EVENT, link)
+        return request
+
+    async def test_receipt_and_atomic_rejection(self):
+        self.assertFalse(getattr(await self.dispatch(tools=[]), "decision_model_confirmed", False))
+        self.load.assert_not_called()
+        self.load.side_effect = OSError("private path")
+        rejected = await self.dispatch(decision_model="enabled", instructions="must not stick")
+        self.assertEqual(rejected.error.code, "decision_model_unavailable")
+        self.assertNotIn("private path", str(rejected))
+        self.assertNotEqual(self.cfg.session.instructions, "must not stick")
+        self.load.reset_mock(side_effect=True)
+        self.state.audio_buffer_has_data = True  # Server VAD leaves this set after a complete utterance.
+        self.state.current_input_item_id = "live"
+        self.assertEqual((await self.dispatch(decision_model="enabled")).type, "error")
+        self.state.current_input_item_id = None
+        for _ in range(2):
+            receipt = await self.dispatch(decision_model="enabled")
+            self.assertTrue(receipt.decision_model_confirmed)
+            self.assertEqual(receipt.session.decision_model, "enabled")
+        self.load.assert_called_once()
+        ordinary = await self.dispatch(tools=[TALK])
+        self.assertFalse(getattr(ordinary, "decision_model_confirmed", False))
+        self.assertEqual(ordinary.session.decision_model, "enabled")
+        self.assertEqual((await self.dispatch(decision_model="disabled", tools=[])).type, "error")
+        self.assertEqual(len(self.cfg.session.tools), 1)
+        await self.dispatch(tools=[])
+        self.assertTrue((await self.dispatch(decision_model="disabled")).decision_model_confirmed)
+        self.assertIsNone(self.cfg._boubou_decider)
+        self.assertIsNone(getattr(self.service._state(self.service.register()).runtime_config,
+                                  "_boubou_decider", None))
+
+    async def test_only_the_connection_retains_the_model(self):
+        import gc
+
+        await self.dispatch(decision_model="enabled")
+        await self.dispatch(tools=[TALK])
+        self.cfg.chat.add_item(make_user_message("Turn it on."))
+        self.model.score.return_value = (1.0, 0)
+        request = self.pending()
+        actions.resolve(request)
+        self.assertFalse(hasattr(request, "_boubou_action"))
+        reference = request.runtime_config._boubou_decider
+        self.assertIs(reference(), self.model)
+        self.service.unregister(self.session)
+        self.state = self.model = None
+        self.load.reset_mock(return_value=True)
+        gc.collect()
+        self.assertIsNone(reference())
+
+    async def test_reject_before_upstream_opens_a_response(self):
+        await self.dispatch(tools=[LOOKUP])
+        for kind in ("session.update", "response.create"):
+            for fields in ({"tools": [TALK, TALK]}, {"tools": [], "tool_choice": "required"},
+                           {"tool_choice": NAMED}, {"tool_choice": "sometimes"},
+                           {"decision_model_confirmed": True}, {"decision_model": "named"}):
+                result = await self.dispatch(kind, **fields)
+                self.assertEqual((result.type, result.error.event_id), ("error", "control"))
+        result = await self.dispatch("response.create", type="transcription", tools=[], tool_choice="required")
+        self.assertEqual(result.type, "error")
+        self.assertFalse(self.state.in_response or self.state.response_pending)
+        self.load.assert_not_called()
+
+    async def test_snapshot_overrides_and_named_session(self):
+        await self.dispatch(tools=[LOOKUP, TALK], tool_choice=NAMED)
+        call = self.pending()
+        self.assertEqual(actions.resolve(self.pending(tools=[], tool_choice="auto")), ([], "none"))
+        await self.dispatch(tools=[], tool_choice="none")
+        self.assertEqual(actions.resolve(call), ([TALK], "required"))
+        self.assertEqual(self.cfg.session.tools, [])
+        self.assertEqual(actions.resolve(self.pending(tools=[TALK], tool_choice="required")), ([TALK], "required"))
+        self.load.assert_not_called()
+
+    async def test_speech_revisions_cancelled_turns_and_followups(self):
+        chat = self.cfg.chat
+        chat.add_item(make_user_message("An interrupted request."))
+        await self.dispatch(decision_model="enabled")
+        await self.dispatch(tools=[TALK])
+        self.assertEqual(actions.resolve(self.pending()), ([], "none"))
+        chat.add_item(make_user_message(CONTEXT + " Platform 5."))
+        user = chat.add_item(make_user_message("Good morning."))
+        self.model.score.return_value = (0.01, 0)
+        self.assertEqual(actions.resolve(self.pending(revision=1)), ([], "none"))
+        chat.replace_user_message_text(user.id, "Start the speaker.")
+        self.model.score.return_value = (0.13, 0)
+        self.assertEqual(actions.resolve(self.pending(revision=2)), ([TALK], "assisted"))
+        self.assertEqual(self.model.score.call_args.args[2], "Platform 5.")
+        for revision in (2, 1, None):
+            self.assertEqual(actions.resolve(self.pending(revision=revision)), ([], "none"))
+        self.assertEqual(actions.resolve(self.pending(isolated=True)), ([], "none"))
+        chat.add_item(make_user_message(EVENT + " Start the speaker."))
+        self.assertEqual(actions.resolve(self.pending()), ([], "none"))
+        correction = {"boubou_correction": "1"}
+        self.assertEqual(actions.resolve(self.pending(metadata=correction)), ([], "none"))
+        self.assertEqual(actions.resolve(self.pending(link=True, metadata=correction))[1], "auto")
+        self.assertEqual(self.model.score.call_count, 2)
+
+    async def test_no_native_retry_after_decider_error(self):
+        await self.dispatch(decision_model="enabled")
+        await self.dispatch(tools=[TALK])
+        self.cfg.chat.add_item(make_user_message("Start the speaker."))
+        self.model.score.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            actions.resolve(self.pending())
+        self.assertEqual(actions.resolve(self.pending()), ([], "none"))
+        self.model.score.assert_called_once()
+
+
+class Decisions(unittest.TestCase):
+    def test_mlx_native_requires_lossless_tool_blocks(self):
+        from speech_to_speech.LLM.tool_call import function_call
+
+        if not hasattr(function_call, "find_json_tool_call_end"):
+            self.skipTest("Only the MLX pin parses both tool formats")
+        from speech_to_speech.LLM import language_model as lm
+
+        def native(text):
+            ctx = lm.StreamContext(raw_generated_text=text, function_tools=[lm.FunctionTool(**LOOKUP)],
+                                   block_regex=lm.build_block_regex(), enter_code=lm.ENTER_CODE, end_code=lm.END_CODE)
+            ctx._boubou_finished = True
+            chunks, _, _ = lm.BaseLanguageModelHandler._process_printable_text(None, text, None, [], ctx)
+            return actions.mlx(None, lambda *_: chunks, [LOOKUP], "auto", lambda: False,
+                               None, None, None, ctx, None, None)
+
+        first = "<code>lookup(1)</code>"
+        second = '<tool_call>{"name":"lookup","arguments":{"n":2}}</tool_call>'
+        self.assertEqual([json.loads(t.arguments) for chunk in native(first + second) for t in chunk.tools],
+                         [{"n": 1}, {"n": 2}])
+        for bad in ('<code>lookup(n=1,n=9)</code>', '<code>lookup(1,target=9)</code>',
+                    second.replace('"n":2', '"n":1,"n":9'), second.replace('"n":2', '"n":1,"target":9'),
+                    '<tool_call>{"name":"lookup","arguments":"{\\"n\\":1,\\"n\\":9}"}</tool_call>',
+                    '<code>lookup(n=2)', '<tool_call>{"name":"lookup"'):
+            with self.subTest(block=bad), self.assertRaises(ValueError):
+                next(native(first + bad))
+
+    def test_one_complete_allowed_call_or_a_spoken_answer(self):
+        parse = lambda text: actions.parse(text, [LOOKUP, TALK], "assisted")
+        self.assertEqual(parse('{"?":"Which entry?"}'), "Which entry?")
+        self.assertEqual(parse('{"talk":{}}').name, "talk")
+        self.assertEqual(json.loads(parse('{"lookup":{"n":1}}').arguments), {"n": 1})
+        with self.assertRaises(ValueError):
+            actions.parse('{"?":"Which entry?"}', [LOOKUP], "required")
+        for invalid in ('{"talk":{}', '{"?":" "}', '{"?":"<tool_call>"}', '{"other":{}}',
+                        '{"lookup":{"n":true}}', '{"lookup":{}}', '{"talk":{"extra":0}}',
+                        '{"lookup":{"n":1,"n":2}}', '{"talk":{},"talk":{}}', 'null', '{"talk":{}} more'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse(invalid)
+
+
+if __name__ == "__main__":
+    unittest.main()

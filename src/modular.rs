@@ -1,6 +1,7 @@
 //! Installs and launches the packaged modular speech-to-speech runtime.
 
 mod chat;
+mod decision;
 mod incremental;
 mod integrity;
 
@@ -567,6 +568,18 @@ impl Voices {
     }
 }
 
+fn pipeline_option<'a>(pipeline: &'a [String], name: &str) -> Option<&'a str> {
+    pipeline.iter().enumerate().rev().find_map(|(i, arg)| {
+        let flag = arg.strip_prefix("--")?;
+        let (key, value) = match flag.split_once('=') {
+            Some(pair) => pair,
+            None => (flag, pipeline.get(i + 1)?.as_str()),
+        };
+        // Both runners accept hyphens, underscores and unambiguous prefixes.
+        (!key.is_empty() && name.starts_with(&key.replace('-', "_"))).then_some(value)
+    })
+}
+
 /// Pipeline flags follow --voice. Keep the original arguments and downloads, but
 /// publish only speakers the active synthesizer can actually select.
 fn public_voices(
@@ -577,17 +590,7 @@ fn public_voices(
     cache: &Path,
 ) -> Option<String> {
     let id = model.id();
-    let option = |name: &str| {
-        pipeline.iter().enumerate().rev().find_map(|(i, arg)| {
-            let flag = arg.strip_prefix("--")?;
-            let (key, value) = match flag.split_once('=') {
-                Some(pair) => pair,
-                None => (flag, pipeline.get(i + 1)?.as_str()),
-            };
-            // Both runners accept hyphens, underscores and unambiguous prefixes.
-            (!key.is_empty() && name.starts_with(&key.replace('-', "_"))).then_some(value)
-        })
-    };
+    let option = |name: &str| pipeline_option(pipeline, name);
     let family = id.split(':').next()?;
     let preset = match family {
         "qwen3-tts" => "qwen3",
@@ -855,7 +858,10 @@ fn estimate(id: &str, cache: &Path, dir: &Path) -> Result<Requirements> {
 
 // None checks the cache in place. Some(offline) performs verified preparation.
 fn model_assets(id: &str, root: &Path, dir: &Path, prepare: Option<bool>) -> Result<()> {
-    let files = model_files(id, dir)?;
+    verify_files(id, root, &model_files(id, dir)?, prepare)
+}
+
+fn verify_files(id: &str, root: &Path, files: &[ModelFile], prepare: Option<bool>) -> Result<()> {
     let mut ready = true;
     let mut selected = Vec::new();
     let mut specs = Vec::new();
@@ -883,14 +889,74 @@ fn model_assets(id: &str, root: &Path, dir: &Path, prepare: Option<bool>) -> Res
     integrity::model_snapshots(root, &listed, &selected)
 }
 
+fn decision_files() -> (PathBuf, Vec<ModelFile>) {
+    let decision::Package { revision, files } = decision::package();
+    let snapshot =
+        Path::new("hub/models--runboubou--action-decider-149m/snapshots").join(&revision);
+    let files = files
+        .into_iter()
+        .map(|file| ModelFile {
+            path: snapshot.join(&file.path),
+            url: format!(
+                "https://huggingface.co/runboubou/action-decider-149m/resolve/{revision}/{}",
+                file.path
+            ),
+            size: file.size,
+            sha256: file.sha256,
+            profile: None,
+            profiles: Vec::new(),
+        })
+        .collect();
+    (snapshot, files)
+}
+
+pub fn decision_part(cache: &Path) -> progress::Part {
+    progress::Part {
+        name: "Action decisions".into(),
+        files: decision_files()
+            .1
+            .into_iter()
+            .map(|file| (cache.join("qwen").join(file.path), file.size))
+            .collect(),
+    }
+}
+
+fn prepare_decision(cache: &Path, offline: bool) -> Result<PathBuf> {
+    let root = cache.join("qwen");
+    integrity::safe_destination(cache, Path::new("qwen/install.lock"))?;
+    let _lock = assets::preparation_lock(&root)?;
+    let (snapshot, files) = decision_files();
+    progress::step(Step::Download);
+    for file in &files {
+        integrity::safe_destination(&root, &file.path)?;
+        assets::prefetch(&file.download()?, &root.join(&snapshot), offline)?;
+    }
+    progress::step(Step::Verify);
+    verify_files("action-decider", &root, &files, Some(offline))?;
+    Ok(root.join(snapshot))
+}
+
+fn uses_packaged_llm(pipeline: &[String]) -> bool {
+    [
+        "llm_backend",
+        "model_name",
+        "base_url",
+        "responses_api_base_url",
+        "responses_api_stream",
+    ]
+    .iter()
+    .all(|name| pipeline_option(pipeline, name).is_none())
+}
+
 /// Talks through this computer's audio devices, or through a browser page served at `door`.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
-    id: &str,
+    id: &'static str,
     cache: &Path,
     offline: bool,
     door: Option<&crate::serve::Options>,
     manual: bool,
+    decision_model: bool,
     voices: Voices,
     explicit_language: bool,
     pipeline: &[String],
@@ -901,14 +967,21 @@ pub fn run(
         atomic::{AtomicBool, Ordering},
     };
 
+    if decision_model {
+        ensure!(
+            uses_packaged_llm(pipeline),
+            "--decision-model requires the packaged language model."
+        );
+        ensure!(
+            door.is_none() || voices.public.is_some(),
+            "--decision-model requires a Realtime voice."
+        );
+    }
     let installed = prepare(id, &voices, cache, offline)?;
     let dir = release_dir()?;
     let entry = dir.join(runner(&dir)?.host.entry());
     // Pipeline options may name any model, so only they let the runner reach the Hub.
     let hub = !(offline || pipeline.is_empty());
-    let stopped = Arc::new(AtomicBool::new(false));
-    let flag = stopped.clone();
-    ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
     let mut command = chat::Server::command(installed.join("bin/python3"));
     command
         .args(["-I", "-B"])
@@ -922,6 +995,26 @@ pub fn run(
     command
         .args(pipeline)
         .env("HF_HUB_OFFLINE", if hub { "0" } else { "1" });
+    command.env_remove("BOUBOU_DECISION_MODEL");
+    let decision = if decision_model {
+        let package = prepare_decision(cache, offline);
+        progress::step(Step::Start);
+        match package {
+            Ok(dir) => {
+                command.env("BOUBOU_DECISION_MODEL", dir);
+                true
+            }
+            Err(error) => {
+                eprintln!("Action decisions unavailable: {error:#}");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let stopped = Arc::new(AtomicBool::new(false));
+    let flag = stopped.clone();
+    ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
     let mut game = if door.is_none() {
         let game = crate::link::Game::new(mailboxes, crate::link::Ready::modular(id))?;
         command.env("BOUBOU_LINK_KEY", &game.runner_key);
@@ -942,7 +1035,12 @@ pub fn run(
         Some(door) => {
             // Starting proved the runner ready; its one conversation goes to whoever visits.
             drop(session);
-            chat::from_browser(&mut server, door, voices.public, cache, &stopped)
+            let profile = crate::serve::Profile {
+                id: if pipeline.is_empty() { id } else { "custom" },
+                tools: uses_packaged_llm(pipeline),
+                decision_model: decision,
+            };
+            chat::from_browser(&mut server, door, voices.public, profile, cache, &stopped)
         }
         None => crate::live::microphone(
             cache,
@@ -1117,6 +1215,59 @@ pub fn clone(cache: &Path, voices: &Path, setup: &Voices) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decision_prompts_stay_on_the_packaged_language_model() {
+        assert!(uses_packaged_llm(&["--stt".into(), "whisper".into()]));
+        for arg in [
+            "--llm-backend",
+            "--model_name",
+            "--responses_api_base_url",
+            "--responses-api-base-url=custom",
+            "--responses_api_base",
+            "--responses_api_stream",
+        ] {
+            assert!(!uses_packaged_llm(&[arg.into(), "custom".into()]));
+        }
+    }
+
+    #[test]
+    fn decision_package_is_separate_pinned_and_verified_offline() -> Result<()> {
+        let cache = env::temp_dir().join(format!("boubou-action-{}", std::process::id()));
+        let root = cache.join("qwen");
+        let (snapshot, mut files) = decision_files();
+        let weights = files
+            .iter()
+            .find(|f| f.path.ends_with("model.safetensors"))
+            .unwrap();
+        assert_eq!(
+            weights.sha256,
+            "0316e1504c416857f6a9035da56e2c283d7a34c488b0313c74d905be80c5e936"
+        );
+        assert_eq!(files.len(), 9);
+        assert_eq!(decision_part(&cache).files.len(), files.len());
+        assert!(!root.exists());
+        assert!(prepare_decision(&cache, true).is_err());
+        // Exercise the same snapshot and digest checks with a tiny synthetic file for each entry.
+        fs::create_dir_all(root.join(&snapshot))?;
+        for file in &mut files {
+            assert_eq!(file.path.parent(), Some(snapshot.as_path()));
+            assert!(file.url.contains(decision::package().revision.as_str()));
+            file.size = 1;
+            file.sha256 = assets::sha256(&b"a"[..], None)?;
+            fs::write(root.join(&file.path), b"a")?;
+        }
+        let check = || verify_files("action-decider", &root, &files, Some(true));
+        check()?;
+        let extra = root.join(&snapshot).join("extra");
+        fs::write(&extra, b"a")?;
+        assert!(check().is_err());
+        fs::remove_file(extra)?;
+        fs::write(root.join(&files[0].path), b"b")?;
+        assert!(check().is_err());
+        fs::remove_dir_all(&cache)?;
+        Ok(())
+    }
 
     #[test]
     fn a_model_lists_the_voices_a_text_can_name_with_its_own_first() {

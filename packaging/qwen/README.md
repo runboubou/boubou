@@ -107,6 +107,12 @@ boubou="$package/node_modules/.bin/boubou"
 "$boubou" run pocket-tts:french_24l
 ```
 
+## Optional action decisions
+
+The base runner and its model list exclude the [action model](https://huggingface.co/runboubou/action-decider-149m). Only an explicit host selection checks or fetches the data files in [decision-model.json](decision-model.json). The host verifies the pinned revision, sizes, SHA-256 hashes and complete snapshot before passing the local directory to the runner. The [private Windows host](windows/README.md) verifies the same files outside its base tree.
+
+An [explicit session update](../../API.md#optional-decision-model) loads the encoder in the existing process. It uses CUDA FP16 on Linux, MPS FP32 on Mac and CPU FP32 on Windows. The R2-S1 threshold is 0.13. The latest request must fit in 256 tokens and each name plus description in 64 tokens, with at most 32 functions. Older context uses the remaining space. A failure never falls back to another provider. To evaluate a change to the weights, tokenization or tool policy, use the [paired checks](../../eval/actions/README.md).
+
 ## Other English TTS families
 
 These entries use Parakeet TDT v3 and Qwen3.5-4B-4bit and require explicit

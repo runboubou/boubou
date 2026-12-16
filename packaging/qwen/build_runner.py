@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 RELEASE = "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/"
 # Boubou's own scripts, page and voice data ship in the npm package beside the binary, not in the runner,
 # so changing them never rebuilds or re-downloads the runner. They find the runner from its interpreter.
-APP = ["voice.py", "mac.py", "cuda.py", "runtimes.json", "clone.html", "voices"]
+APP = ["voice.py", "boubou_actions.py", "boubou_decision.py", "mac.py", "cuda.py", "runtimes.json", "clone.html", "voices"]
 TARGETS = {
     ("Darwin", "arm64"): {
         "python": RELEASE + "cpython-3.11.18%2B20261026-aarch64-apple-darwin-install_only_stripped.tar.gz",

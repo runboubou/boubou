@@ -73,9 +73,12 @@ fn safe_name(name: &str) -> bool {
     )
 }
 
-// None marks a directory. Check aliases at every level, including parents
+// None marks a directory, files carry the expected size and digest.
+type Tree<'a> = HashMap<&'a str, Option<(u64, &'a str)>>;
+
+// Check aliases at every level, including parents
 // spelled differently by two otherwise distinct file names.
-fn expected(index: &Index) -> Result<HashMap<&str, Option<&Entry>>> {
+fn expected(index: &Index) -> Result<Tree<'_>> {
     ensure!(
         index.extra.is_empty()
             && index.version == 1
@@ -98,7 +101,10 @@ fn expected(index: &Index) -> Result<HashMap<&str, Option<&Entry>>> {
         for (i, _) in path.match_indices('/') {
             ensure!(tree.entry(&path[..i]).or_insert(None).is_none());
         }
-        ensure!(tree.insert(path, Some(entry)).is_none());
+        ensure!(
+            tree.insert(path, Some((entry.size, entry.sha256.as_str())))
+                .is_none()
+        );
         ensure!(digest(&entry.sha256) && digest(&entry.compressed_sha256));
         ensure!(entry.offset == offset && entry.compressed_size > 0);
         offset = offset
@@ -252,11 +258,7 @@ fn open(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn check_tree(
-    root: &Path,
-    mut tree: HashMap<&str, Option<&Entry>>,
-    check: &impl Fn() -> Result<()>,
-) -> Result<()> {
+fn check_tree(root: &Path, mut tree: Tree<'_>, check: &impl Fn() -> Result<()>) -> Result<()> {
     let mut pending = vec![(root.to_owned(), String::new())];
     let mut buffer = vec![0; 1024 * 1024];
     while let Some((directory, prefix)) = pending.pop() {
@@ -271,14 +273,16 @@ fn check_tree(
             // Always walk actual names. Windows lookups alone accept case and short-name aliases.
             let name = item.file_name();
             let relative = format!("{prefix}{}", name.to_str().context("Invalid file name")?);
-            let Some(entry) = tree.remove(relative.as_str()).context("Unexpected entry")? else {
+            let Some((size, sha256)) =
+                tree.remove(relative.as_str()).context("Unexpected entry")?
+            else {
                 pending.push((item.path(), relative + "/"));
                 continue;
             };
             let mut file = open(&item.path())?;
-            ensure!(file.metadata()?.len() == entry.size);
+            ensure!(file.metadata()?.len() == size);
             let mut hash = Sha256::new();
-            let mut remaining = entry.size;
+            let mut remaining = size;
             loop {
                 check()?;
                 let read = file.read(&mut buffer)?;
@@ -288,11 +292,40 @@ fn check_tree(
                 remaining = remaining.checked_sub(read as u64).context("File grew")?;
                 hash.update(&buffer[..read]);
             }
-            ensure!(remaining == 0 && hex(&hash.finalize()) == entry.sha256);
+            ensure!(remaining == 0 && hex(&hash.finalize()) == sha256);
         }
     }
     ensure!(tree.is_empty());
     Ok(())
+}
+
+pub(crate) fn decision(root: &Path) -> Result<usize> {
+    decision_until(root, &super::decision::package(), || Ok(()))
+}
+
+pub(super) fn decision_until(
+    root: &Path,
+    package: &super::decision::Package,
+    check: impl Fn() -> Result<()>,
+) -> Result<usize> {
+    check()?;
+    #[cfg(windows)]
+    local(root).context("Expected a local decision package.")?;
+    // The host pins the entire flat package, including its notices, outside T1.
+    let tree = package
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), Some((file.size, file.sha256.as_str()))))
+        .collect();
+    let result = check_tree(root, tree, &check);
+    check()?;
+    result.with_context(|| {
+        format!(
+            "The decision package does not match revision {}.",
+            package.revision
+        )
+    })?;
+    Ok(package.files.len())
 }
 
 pub(crate) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {

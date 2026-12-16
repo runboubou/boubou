@@ -209,7 +209,8 @@ fn owner_fixture() -> Result<()> {
     let index = Path::new("pair/index.json");
     let pin = env::var("BOUBOU_TEST_PIN")?;
     let adapter = || Adapter::new((1 << 63) + 42, 31);
-    let mut owner = Owner::default();
+    // A missing optional package leaves the verified base usable.
+    let mut owner = Owner::with_decision_model(PathBuf::from("absent"));
     assert!(
         owner
             .start(

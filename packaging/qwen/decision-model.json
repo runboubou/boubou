@@ -1,0 +1,50 @@
+{
+  "revision": "f50347678cee47873fd48798b8ccfbcca63b3414",
+  "files": [
+    {
+      "path": "LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "size": 11358
+    },
+    {
+      "path": "NOTICE",
+      "sha256": "3a7ede26a8797f1aafebb32f8947ab6eb293e0f7a5d0e08ccb00be89c139a883",
+      "size": 567
+    },
+    {
+      "path": "README.md",
+      "sha256": "10b3f0ba786f216d01543e653a084a3d0f8009f346834d6039a2947858d8e0ce",
+      "size": 3751
+    },
+    {
+      "path": "boubou.json",
+      "sha256": "ce788e0678e48716471b8eff544d2e01bf05f52a8e9e024f130bb40c30a1f69d",
+      "size": 843
+    },
+    {
+      "path": "config.json",
+      "sha256": "ad4aea7de52c29bd84ebc764d89e3c9df22f96faeff0fb166b19952d680d17a1",
+      "size": 2021
+    },
+    {
+      "path": "decider_config.json",
+      "sha256": "90197af5fe26fa786c1c8de17af79db8b3d73ba321b0bb34a292897a48e2d531",
+      "size": 825
+    },
+    {
+      "path": "model.safetensors",
+      "sha256": "0316e1504c416857f6a9035da56e2c283d7a34c488b0313c74d905be80c5e936",
+      "size": 596074556
+    },
+    {
+      "path": "tokenizer.json",
+      "sha256": "28c5e078e4c52aa37cf0e6de1a212878f3dbd58dd1c70466298efe0b6b86db35",
+      "size": 3583327
+    },
+    {
+      "path": "tokenizer_config.json",
+      "sha256": "a137ba535c8e4b1666cc6208745d354a39282568eab113ce9c653686f616c898",
+      "size": 489
+    }
+  ]
+}

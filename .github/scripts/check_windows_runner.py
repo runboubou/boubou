@@ -177,6 +177,7 @@ def serve(sock, stop, **options):
     assert ctypes.windll.kernel32.GetProcessId(ctypes.c_void_p(handle)) != pid
     assert not os.environ.get("PATH") and Path(os.environ["USERPROFILE"]) == Path.cwd()
     assert not set(os.environ).intersection(("BOUBOU_TEST_PIN", "PYTHONPATH", "OPENAI_API_KEY", "CUDA_VISIBLE_DEVICES"))
+    assert "BOUBOU_DECISION_MODEL" not in os.environ
     assert sock.getsockname()[0] == LOOPBACK and not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
     assert options["luid"] == 2**63 + 42 and options["node"] == 31
     key, link = options["runner_key"], options["link_key"]
@@ -343,6 +344,7 @@ def check(exe, work):
                                 creationflags=subprocess.CREATE_NO_WINDOW)
     try:
         env = dict(os.environ, BOUBOU_TEST_PIN=pin, BOUBOU_TEST_SENTINEL=str(sentinel.pid),
+                   BOUBOU_DECISION_MODEL="private-fixture",
                    BOUBOU_TEST_CASES=" ".join(CASES), TEMP=str(work), TMP=str(work),
                    PYTHONPATH="private-fixture", OPENAI_API_KEY="private-fixture", CUDA_VISIBLE_DEVICES="-1")
         host = subprocess.Popen(
