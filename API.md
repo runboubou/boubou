@@ -116,6 +116,18 @@ Once connected, `socket.protocol` is `realtime`. Wait for `session.created` befo
 
 See the [Realtime mapping](docs/link.md#realtime-mapping) for app context, events and an isolated text request that neither reads nor changes the conversation.
 
+## Realtime voice
+
+Public Realtime clients cannot select a voice. Boubou uses the startup voice by default. When the language changes, Kokoro can switch to that language's default speaker.
+
+You can set audio formats, instructions and tools. Omit `session.audio.output.voice` and `session.voice` in `session.update`, and `response.audio.output.voice` and `response.voice` in `response.create`. A `null` voice has the same effect as omitting it.
+
+Boubou rejects the entire event for a name, custom voice object or any other non-null voice value. No settings change and no new reply starts. The `error` event carries `unsupported_parameter` in `error.code`, the full field path in `error.param` and your `event_id` in `error.event_id` if you supplied a string. Requesting a transcription session returns `invalid_session_type` in `error.type` even if you specify a voice.
+
+After `unsupported_parameter`, remove the voice fields and retry on the same connection. An active reply continues. Wait for its `response.done` before sending another `response.create`.
+
+Separate [HTTP readings](#audio-posts) and the [local game link](docs/link.md#realtime-mapping) keep their own voice choices.
+
 ## Realtime tool results
 
 On modular profiles, your client decides whether to request a follow-up. When you receive `response.function_call_arguments.done`, wait for the matching `response.done` with status `completed` before acting. Check the call against the final output and execute it at most once per `call_id` in the session.

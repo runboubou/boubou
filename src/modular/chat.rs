@@ -1206,6 +1206,51 @@ time.sleep(20)
     }
 
     #[test]
+    fn public_voice_overrides_never_reach_realtime_dispatch() {
+        let output = Command::new("python3")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+import asyncio, runpy, sys
+from unittest.mock import AsyncMock, Mock
+guard = runpy.run_path(sys.argv[1])["keep_startup_voice"]
+
+async def check(kind, field):
+    dispatch, unit, transport = AsyncMock(), Mock(), AsyncMock()
+    route = guard(dispatch)
+    for value in ("Luna", {"id": "custom"}, "", False, [], {}):
+        for body in ({"voice": value}, {"audio": {"output": {"voice": value}}}):
+            await route(unit, "visit", {"type": kind, field: body}, transport)
+            transport.send_events.assert_awaited_once()
+            transport.reset_mock()
+    dispatch.assert_not_awaited()
+
+    # Leave unrelated settings and malformed containers to the normal parser.
+    for body in (None, [], {"audio": "pcm"}, {"audio": {"output": []}},
+                 {"voice": None, "audio": {"output": {"voice": None}}}, {"metadata": {"voice": "data"}}):
+        raw = {"type": kind, field: body}
+        await route(unit, "visit", raw, transport)
+        dispatch.assert_awaited_once_with(unit, "visit", raw, transport, transport_kind="websocket")
+        dispatch.reset_mock()
+    transport.send_events.assert_not_awaited()
+
+asyncio.run(check("session.update", "session"))
+asyncio.run(check("response.create", "response"))
+"#,
+                concat!(env!("CARGO_MANIFEST_DIR"), "/packaging/qwen/voice.py"),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn a_missing_or_invalid_private_channel_stops_before_model_loading() {
         let output = Command::new("python3")
             .args([
