@@ -36,7 +36,7 @@ struct Entry {
     extra: HashMap<String, IgnoredAny>,
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -121,7 +121,7 @@ fn expected(index: &Index) -> Result<HashMap<&str, Option<&Entry>>> {
 // Check the drive before any file access and every parent before descending.
 // A local-looking path can otherwise traverse a junction or a mapped share.
 #[cfg(windows)]
-fn local(path: &Path) -> Result<()> {
+pub(super) fn local(path: &Path) -> Result<()> {
     use std::path::{Component, PathBuf, Prefix, absolute};
     use windows_sys::Win32::{
         Storage::FileSystem::GetDriveTypeW,
