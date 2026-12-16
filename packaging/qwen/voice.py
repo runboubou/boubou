@@ -1090,6 +1090,8 @@ def read_aloud():
     catalog = os.environ.pop("BOUBOU_PUBLIC_VOICES", None)
     voices = {v["id"]: v["name"] for v in json.loads(catalog)["voices"]} if catalog else {"default": None}
     default = next(iter(voices))
+    # A reading takes at most this many Unicode code points.
+    MAX_INPUT_CHARS = 4096
 
     def invalid(param, message, code="invalid_request", status=400):
         kind = "server_error" if status >= 500 else "invalid_request_error"
@@ -1285,25 +1287,66 @@ def read_aloud():
                 return invalid(None, "Send speech with Content-Type: application/json.", "unsupported_media_type", 415)
             # A dict would silently discard repeated controls. Only the outer
             # object selects a voice, whatever fields SDK metadata may contain.
+            # json.loads would also detect UTF-16 and UTF-32.
+            def finite(value):
+                if isinstance(value, float):
+                    return math.isfinite(value)
+                if isinstance(value, tuple):
+                    return all(finite(item) for _, item in value)
+                return not isinstance(value, list) or all(map(finite, value))
+
             try:
-                pairs = json.loads(await request.body(), object_pairs_hook=tuple)
+                body = (await request.body()).decode("utf-8")
+                pairs = json.loads(body, object_pairs_hook=tuple)
             except (ValueError, RecursionError):
                 pairs = None
             if not isinstance(pairs, tuple):
-                return invalid(None, "Send a JSON object.")
+                return invalid(None, "Send a JSON object encoded as UTF-8.")
             fields = {}
             for key, value in pairs:
-                if key in ("voice", "strict_voice") and key in fields:
+                if key in fields:
                     return invalid(key, f"Send {key} only once.")
+                # NaN, Infinity and numbers like 1e999 that overflow to infinity.
+                if not finite(value):
+                    return invalid(key, f"Send only finite numbers in {key}.")
                 fields[key] = value
-            text, wanted = fields.get("input"), fields.get("response_format", "wav")
-            stream = fields.get("stream", False)
-            if not isinstance(text, str) or not text.strip():
-                raise HTTPException(400, "Put the text to read in `input`.")
+            text = fields.get("input")
+            if text is None and "input" not in fields:
+                return invalid("input", "Put the text to read in input.", "invalid_input")
+            if not isinstance(text, str):
+                return invalid("input", "Put the text to read in input as a string.")
+            if not text.strip():
+                return invalid("input", "Put the text to read in input.", "invalid_input")
+            if len(text) > MAX_INPUT_CHARS:
+                return invalid("input", f"Send at most {MAX_INPUT_CHARS} characters in input.",
+                               "input_too_long", 413)
+            if any("\ud800" <= c <= "\udfff" for c in text):
+                return invalid("input", "Send input as valid Unicode text.", "invalid_input")
+            wanted = fields.get("response_format", "wav")
+            if not isinstance(wanted, str):
+                return invalid("response_format", "Set response_format to wav or pcm.")
             if wanted not in ("wav", "pcm"):
-                raise HTTPException(400, "Set `response_format` to `wav` or `pcm`.")
+                return invalid("response_format", "Set response_format to wav or pcm.", "invalid_format")
+            stream = fields.get("stream", False)
             if not isinstance(stream, bool):
-                raise HTTPException(400, "Set `stream` to true or false.")
+                return invalid("stream", "Set stream to true or false.")
+            if not isinstance(fields.get("model", ""), str):
+                return invalid("model", "Set model to boubou or omit it.")
+            # These controls would change the reading, so refuse them instead of ignoring them.
+            speed, instructions = fields.get("speed", 1), fields.get("instructions", "")
+            if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+                return invalid("speed", "Set speed to 1 or omit it.")
+            if speed != 1:
+                return invalid("speed", "Only speed 1 is supported.", "unsupported_parameter")
+            if not isinstance(instructions, str):
+                return invalid("instructions", "Omit instructions.")
+            if instructions.strip():
+                return invalid("instructions", "Speech instructions are not supported.", "unsupported_parameter")
+            stream_format = fields.get("stream_format", "audio")
+            if not isinstance(stream_format, str):
+                return invalid("stream_format", "Omit stream_format or set it to audio.")
+            if stream_format != "audio":
+                return invalid("stream_format", "Use stream: true for audio streaming.", "unsupported_parameter")
 
             name, strict = fields.get("voice", ""), fields.get("strict_voice", False)
             if not isinstance(name, str):
