@@ -2,9 +2,12 @@
 
 use cpal::{FromSample, InputCallbackInfo, Sample, SampleFormat, SizedSample, StreamInstant};
 use sonora_common_audio::audio_util::float_to_s16;
+use sonora_common_audio::sinc_resampler::{SincResampler, SincResamplerCallback};
 
 const OUTPUT_RATE: usize = 16_000;
 const OUTPUT_FRAME: usize = 320;
+const OUTPUT_BLOCK: usize = OUTPUT_RATE / 100;
+const MAX_INPUT_BLOCK: usize = 960;
 // Cap work per callback at one second of native audio.
 const MAX_PACKET_SECONDS: usize = 1;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
@@ -107,6 +110,12 @@ struct Converter {
     channels: usize,
     format: SampleFormat,
     packet: Option<PacketTime>,
+    resampler: Option<SincResampler>,
+    input: [f32; MAX_INPUT_BLOCK],
+    input_len: usize,
+    accepted: usize,
+    produced: usize,
+    pending_time: Option<StreamInstant>,
     output: [i16; OUTPUT_FRAME],
     output_len: usize,
     output_time: StreamInstant,
@@ -117,7 +126,7 @@ impl Converter {
         let rate = config.sample_rate() as usize;
         let channels = usize::from(config.channels());
         let format = config.sample_format();
-        if rate != OUTPUT_RATE
+        if !matches!(rate, OUTPUT_RATE | 44_100 | 48_000 | 96_000)
             || !matches!(channels, 1 | 2)
             || !matches!(
                 format,
@@ -137,6 +146,13 @@ impl Converter {
             channels,
             format,
             packet: None,
+            resampler: (rate != OUTPUT_RATE)
+                .then(|| SincResampler::new(rate as f64 / OUTPUT_RATE as f64, rate / 100)),
+            input: [0.0; MAX_INPUT_BLOCK],
+            input_len: 0,
+            accepted: 0,
+            produced: 0,
+            pending_time: None,
             output: [0; OUTPUT_FRAME],
             output_len: 0,
             output_time: StreamInstant::ZERO,
@@ -179,13 +195,58 @@ impl Converter {
         }
         let packet = PacketTime::new(self.packet, info, self.rate, frames)?;
         for (index, frame) in input.chunks_exact(self.channels).enumerate() {
-            if self.output_len == 0 {
-                self.output_time = packet.instant(index, self.rate)?;
+            if self.accepted.is_multiple_of(self.rate / 50) {
+                // A 20 ms output frame starts on an exact native frame at all four rates.
+                // Keep its source time until the filter has enough lookahead to emit it.
+                debug_assert!(self.pending_time.is_none());
+                self.pending_time = Some(packet.instant(index, self.rate)?);
             }
-            self.sample(mono(frame)?, emit)?;
+            self.accept(mono(frame)?, emit)?;
         }
         self.packet = Some(packet);
         packet.watermark(self.rate)
+    }
+
+    fn accept(
+        &mut self,
+        normalized: f32,
+        emit: &mut impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError>,
+    ) -> Result<(), CaptureError> {
+        self.accepted += 1;
+        let Some(resampler) = &self.resampler else {
+            // Normalization by 32768 and conversion back are exact for native mono PCM16.
+            return self.sample(normalized, emit);
+        };
+        self.input[self.input_len] = normalized;
+        self.input_len += 1;
+        if self.input_len == self.rate / 100 {
+            let count = if self.produced == 0 {
+                resampler.chunk_size()
+            } else {
+                OUTPUT_BLOCK
+            };
+            self.resample(count, emit)?;
+        }
+        Ok(())
+    }
+
+    fn resample(
+        &mut self,
+        count: usize,
+        emit: &mut impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError>,
+    ) -> Result<(), CaptureError> {
+        // At finish, one partial block plus pending lookahead may produce more than 160 samples.
+        let mut output = [0.0; OUTPUT_FRAME];
+        let mut source = PullInput(&self.input[..self.input_len]);
+        self.resampler
+            .as_mut()
+            .expect("resampling requires a filter")
+            .resample(count, &mut output, &mut source);
+        self.input_len = 0;
+        for &sample in &output[..count] {
+            self.sample(sample, emit)?;
+        }
+        Ok(())
     }
 
     fn sample(
@@ -193,8 +254,15 @@ impl Converter {
         normalized: f32,
         emit: &mut impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError>,
     ) -> Result<(), CaptureError> {
+        if self.output_len == 0 {
+            self.output_time = self
+                .pending_time
+                .take()
+                .expect("output frame has a source time");
+        }
         self.output[self.output_len] = float_to_s16(normalized);
         self.output_len += 1;
+        self.produced += 1;
         if self.output_len == OUTPUT_FRAME {
             self.emit(emit)?;
         }
@@ -217,20 +285,50 @@ impl Converter {
         &mut self,
         mut emit: impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError>,
     ) -> Result<(), CaptureError> {
-        let result = if self.output_len == 0 {
-            Ok(())
-        } else {
-            self.emit(&mut emit)
-        };
+        let result = self.drain(&mut emit);
         self.reset();
         result
     }
 
+    fn drain(
+        &mut self,
+        emit: &mut impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError>,
+    ) -> Result<(), CaptureError> {
+        let target = self.accepted * OUTPUT_RATE / self.rate;
+        if target > self.produced {
+            self.resample(target - self.produced, emit)?;
+        }
+        if self.output_len != 0 {
+            self.emit(emit)?;
+        }
+        Ok(())
+    }
+
     fn reset(&mut self) {
         self.packet = None;
+        if let Some(resampler) = &mut self.resampler {
+            resampler.flush();
+        }
+        self.input.fill(0.0);
+        self.input_len = 0;
+        self.accepted = 0;
+        self.produced = 0;
+        self.pending_time = None;
         self.output_len = 0;
         self.output_time = StreamInstant::ZERO;
         self.output.fill(0);
+    }
+}
+
+struct PullInput<'a>(&'a [f32]);
+
+impl SincResamplerCallback for PullInput<'_> {
+    fn run(&mut self, frames: usize, destination: &mut [f32]) {
+        let count = frames.min(self.0.len());
+        let (input, rest) = self.0.split_at(count);
+        destination[..count].copy_from_slice(input);
+        destination[count..frames].fill(0.0);
+        self.0 = rest;
     }
 }
 
