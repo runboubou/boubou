@@ -1,0 +1,204 @@
+//! Play replies as 24 kHz mono PCM16 on the default Windows output device.
+//! CPAL 0.18.2 opens shared-mode WASAPI output with AUTOCONVERTPCM and
+//! SRC_DEFAULT_QUALITY, so the audio engine converts the rate and channels to the
+//! endpoint's mix format. The session volume and the default device stay unchanged.
+
+use std::collections::{TryReserveError, VecDeque};
+#[cfg(windows)]
+use {
+    cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
+    std::sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+const RATE: u32 = 24_000;
+/// Speech waiting for the device, bounded like the Linux and macOS playback queues.
+const MAX_QUEUED: usize = RATE as usize * 30;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Linux tests build the queue without the Windows stream that reports device errors.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(in crate::windows) enum PlaybackError {
+    /// The reply would exceed the 30-second queue. Nothing was queued.
+    QueueFull,
+    /// Memory for the 30-second queue could not be reserved.
+    Storage,
+    /// No default output device, or WASAPI refused the stream.
+    OutputUnavailable,
+    /// The device was removed, the default output changed or the stream stopped.
+    OutputLost,
+}
+
+/// Owns its storage up front, so neither the device callback nor the session
+/// allocates while holding the lock.
+struct Queue(VecDeque<i16>);
+
+impl Queue {
+    fn new() -> Result<Self, TryReserveError> {
+        let mut samples = VecDeque::new();
+        samples.try_reserve_exact(MAX_QUEUED)?;
+        Ok(Self(samples))
+    }
+
+    /// Queues all of `pcm` or none of it.
+    fn push(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
+        if pcm.len() > MAX_QUEUED - self.0.len() {
+            return Err(PlaybackError::QueueFull);
+        }
+        self.0.extend(pcm);
+        Ok(())
+    }
+
+    /// Fills a device buffer, padding with silence once speech runs out.
+    fn fill(&mut self, pcm: &mut [i16]) {
+        for sample in pcm {
+            *sample = self.0.pop_front().unwrap_or(0);
+        }
+    }
+}
+
+/// Underruns and a refused real-time priority leave the stream playing.
+fn fatal(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
+    )
+}
+
+/// Dropping it closes the stream. Audio already handed to WASAPI, at most one
+/// device buffer, still plays.
+#[cfg(windows)]
+// Tests run without an audio device, so none opens a stream.
+#[cfg_attr(test, allow(dead_code))]
+pub(in crate::windows) struct Speaker {
+    _stream: cpal::Stream,
+    queue: Arc<Mutex<Queue>>,
+    lost: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+impl Speaker {
+    pub(in crate::windows) fn open() -> Result<Self, PlaybackError> {
+        let device = cpal::default_host()
+            .default_output_device()
+            .ok_or(PlaybackError::OutputUnavailable)?;
+        let queue = Arc::new(Mutex::new(
+            Queue::new().map_err(|_| PlaybackError::Storage)?,
+        ));
+        let lost = Arc::new(AtomicBool::new(false));
+        let (source, failed) = (Arc::clone(&queue), Arc::clone(&lost));
+        let stream = device
+            .build_output_stream(
+                cpal::StreamConfig {
+                    channels: 1,
+                    sample_rate: RATE,
+                    buffer_size: cpal::BufferSize::Default,
+                },
+                move |pcm: &mut [i16], _: &cpal::OutputCallbackInfo| match source.lock() {
+                    Ok(mut queue) => queue.fill(pcm),
+                    // Never panic on the audio thread.
+                    Err(_) => pcm.fill(0),
+                },
+                move |error: cpal::Error| {
+                    if fatal(error.kind()) {
+                        failed.store(true, Ordering::Release);
+                    }
+                },
+                None,
+            )
+            .map_err(|_| PlaybackError::OutputUnavailable)?;
+        stream
+            .play()
+            .map_err(|_| PlaybackError::OutputUnavailable)?;
+        Ok(Self {
+            _stream: stream,
+            queue,
+            lost,
+        })
+    }
+
+    pub(in crate::windows) fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
+        self.check()?;
+        self.lock()?.push(pcm)
+    }
+
+    /// Discards queued speech that has not reached the device.
+    pub(in crate::windows) fn clear(&mut self) -> Result<(), PlaybackError> {
+        self.lock()?.0.clear();
+        Ok(())
+    }
+
+    /// Samples waiting for the device, excluding its current buffer.
+    pub(in crate::windows) fn pending_samples(&self) -> Result<usize, PlaybackError> {
+        Ok(self.lock()?.0.len())
+    }
+
+    /// The session checks this while it waits, since a lost stream stops calling back.
+    pub(in crate::windows) fn check(&self) -> Result<(), PlaybackError> {
+        if self.lost.load(Ordering::Acquire) {
+            return Err(PlaybackError::OutputLost);
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Queue>, PlaybackError> {
+        self.queue.lock().map_err(|_| PlaybackError::OutputLost)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_speech_plays_in_order_then_silence() {
+        let mut queue = Queue::new().unwrap();
+        queue.push(&[1, 2, 3]).unwrap();
+        queue.push(&[4]).unwrap();
+        let mut device = [9; 3];
+        queue.fill(&mut device);
+        assert_eq!((device, queue.0.len()), ([1, 2, 3], 1));
+        let mut device = [9; 3];
+        queue.fill(&mut device);
+        assert_eq!(device, [4, 0, 0]);
+        assert!(queue.0.is_empty());
+    }
+
+    #[test]
+    fn a_reply_past_thirty_seconds_is_refused_whole() {
+        let mut queue = Queue::new().unwrap();
+        let capacity = queue.0.capacity();
+        queue.push(&vec![1; MAX_QUEUED - 2]).unwrap();
+        assert_eq!(queue.push(&[2; 3]), Err(PlaybackError::QueueFull));
+        assert_eq!(queue.0.len(), MAX_QUEUED - 2);
+        queue.push(&[3; 2]).unwrap();
+        assert_eq!(queue.push(&[4]), Err(PlaybackError::QueueFull));
+        // A full queue never reallocates under the device callback's lock.
+        assert_eq!(queue.0.capacity(), capacity);
+        let mut device = vec![0; MAX_QUEUED];
+        queue.fill(&mut device);
+        assert_eq!(&device[MAX_QUEUED - 3..], [1, 3, 3]);
+        queue.push(&[5]).unwrap();
+    }
+
+    #[test]
+    fn only_underruns_and_priority_refusals_keep_the_stream() {
+        use cpal::ErrorKind::*;
+        assert!(!fatal(Xrun));
+        assert!(!fatal(RealtimeDenied));
+        for kind in [
+            DeviceNotAvailable,
+            DeviceChanged,
+            StreamInvalidated,
+            HostUnavailable,
+            PermissionDenied,
+            UnsupportedConfig,
+            ResourceExhausted,
+        ] {
+            assert!(fatal(kind), "{kind:?}");
+        }
+    }
+}
