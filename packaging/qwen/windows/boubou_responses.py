@@ -10,6 +10,13 @@ from types import FunctionType
 from urllib.parse import unquote
 
 
+_SPOKEN_SENTENCES = 2
+_SPOKEN_CHARACTERS = 160
+_TOO_LONG = "The reply is too long to read aloud."
+_SENTENCE_END = re.compile(r"""([.!?。！？…]+)["')\]}]*""")
+_PREFIX = re.compile(r"\b(?:mr|mrs|ms|dr|prof|st|e\.g|i\.e)$", re.IGNORECASE)
+
+
 # Only Draft 2020-12 schema locations can be targets. The resolver also
 # accepts Python indexes like -1, and a literal true can look like a schema.
 _SCHEMA_POINTER = re.compile(
@@ -32,6 +39,119 @@ def _output_limit(turn, options):
     if requested is None:
         requested = turn.runtime_config.session.max_output_tokens
     return min(limit, requested) if type(requested) is int and requested > 0 else limit
+
+
+def _sentences(text, complete):
+    """Split cleaned T1 speech at stable boundaries, keeping the last fragment until item end."""
+    start = 0
+    for stop in _SENTENCE_END.finditer(text):
+        end = stop.end()
+        if end == len(text):
+            if not complete:  # More punctuation or a closing quote may follow.
+                break
+        elif stop[1] == ".":
+            if not text[end].isspace():  # Decimals and internal periods.
+                continue
+            # Punkt can reclassify a title as the next word streams in. Its
+            # news abbreviations also hide ordinary sentence ends like "ill."
+            before, after = text[start:stop.start()], text[end:].lstrip()
+            if _PREFIX.search(before):
+                continue
+            if re.search(r"\bNo$", before, re.IGNORECASE) and (not after or after[0].isdigit()):
+                continue
+            if re.search(r"\b(?:[A-Za-z]\.)+[A-Za-z]$", before) and (not after or after[0].islower()):
+                continue
+        elif stop[1] in ("…", "...") and not text[end:].lstrip().lstrip("'\"([")[:1].isupper():
+            continue
+        elif stop[1] == "?" and not (text[end].isspace() or text[end].isupper()):
+            continue
+        yield text[start:end].strip(), True
+        start = end
+    if complete and (tail := text[start:].strip()):
+        yield tail, False
+
+
+def _spoken_message(message, text):
+    from openai.types.responses import ResponseOutputText
+    from speech_to_speech.LLM.base_openai_compatible_language_model import AssistantMessage
+
+    # 1.1.0 replays response_item on the next POST, not the local content.
+    reply = AssistantMessage(content=[{"type": "output_text", "text": text}])
+    if message is not None:
+        reply.id = message.id
+        part = ResponseOutputText(type="output_text", text=text, annotations=[])
+        reply.response_item = message.response_item.model_copy(update={"content": [part]})
+    return reply
+
+
+def _spoken_events(events):
+    """Keep the per-reply allowance across messages and validate the rest of the stream."""
+    from speech_to_speech.LLM.base_openai_compatible_language_model import (
+        AssistantMessage, ProviderResponseEnd, TextDelta, ToolCall,
+    )
+    from speech_to_speech.LLM.utils import remove_markdown, remove_unspeechable
+
+    pending = ""  # None when no further speech can fit.
+    spoken = []
+    deferred = []
+    saved = 0
+    omitted = set()
+
+    def admit(complete):
+        nonlocal pending
+        if not pending:
+            return
+        # 1.1.0 protects entire Markdown spans from sentence splitting.
+        # Count the sentences inside the formatting that TTS will hear.
+        clean = remove_markdown(pending).lstrip()
+        for sentence, punctuated in _sentences(clean, complete):
+            # A closing emphasis or code delimiter may arrive in the next delta.
+            if not complete and re.search(r"`|(?<!\w)[*_]\S", sentence):
+                break
+            if len(" ".join([*spoken, sentence])) > _SPOKEN_CHARACTERS:
+                if not spoken:
+                    spoken.append(_TOO_LONG)
+                    deferred.append(TextDelta(text=_TOO_LONG))
+                pending = None
+                return
+            spoken.append(sentence)
+            if deferred or not punctuated:
+                deferred.append(TextDelta(text=sentence))
+            else:
+                yield TextDelta(text=sentence)
+            if len(spoken) == _SPOKEN_SENTENCES:
+                pending = None
+                return
+            clean = clean[len(sentence):].lstrip()
+            pending = clean
+
+    for event in events:
+        if isinstance(event, TextDelta):
+            # Keep cancellation observable even while discarding the tail.
+            yield TextDelta(text="")
+            if pending is not None:
+                pending += remove_unspeechable(event.text)
+                yield from admit(False)
+            continue
+        # _iter_stream_events only releases calls after successful validation.
+        # Their provisional history must already include the accepted speech.
+        confirmed = isinstance(event, ToolCall) or (
+            isinstance(event, ProviderResponseEnd) and event.status == "completed"
+        )
+        if isinstance(event, AssistantMessage) or confirmed:
+            yield from admit(True)
+            if len(spoken) > saved:
+                yield _spoken_message(None if confirmed else event, " ".join(spoken[saved:]))
+                saved = len(spoken)
+            elif not confirmed:
+                omitted.add(event.id)
+            if not confirmed:
+                continue
+            yield from deferred
+            deferred.clear()
+        if isinstance(event, ProviderResponseEnd) and event.history_item_order:
+            event.history_item_order = [i for i in event.history_item_order if i not in omitted]
+        yield event
 
 
 def _bind(method, **bindings):
@@ -373,6 +493,14 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 if "request_fn" not in kwargs:
                     optional_kwargs["max_output_tokens"] = _output_limit(turn, optional_kwargs)
                 return super()._generate(active_chat, original_chat, turn, optional_kwargs, **kwargs)
+
+            def _consume_streaming(self, events, state, turn):
+                if turn.wants_audio:
+                    events = _spoken_events(events)
+                    # Use 1.1.0's verbatim delta path to avoid batching the sentences
+                    # again. The original response still selects audio for TTS.
+                    turn = turn.model_copy(update={"wants_audio": False})
+                return super()._consume_streaming(events, state, turn)
 
             def _iter_stream_events(self, api_response):
                 # Keep the handler's local call IDs, history order and usage.

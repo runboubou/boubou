@@ -36,6 +36,15 @@ def completed_calls(*calls):
     return b"".join(items) + terminal(output=calls)
 
 
+def deltas(*parts):
+    return b"".join(event("response.output_text.delta", delta=part) for part in parts)
+
+
+def message(text):
+    return {"type": "message", "id": "msg_a", "status": "completed", "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]}
+
+
 USAGE = {"input_tokens": 20, "output_tokens": 8, "total_tokens": 28}
 CALL = {"type": "function_call", "id": "fc_a", "call_id": "call_a", "status": "completed",
         "name": "lookup", "arguments": '{"label":"blue"}'}
@@ -94,7 +103,9 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             data = b'data: {"type":"response.output_text.delta","delta":"OK"}\n\n'
             end = terminal()
-            if mode == "pending":
+            if isinstance(mode, tuple):
+                data, end = mode
+            elif mode == "pending":
                 data, end = ITEM + data, COMPLETE
             self.send_header("Content-Length", str(len(data) + len(end)))
             self.end_headers()
@@ -215,6 +226,210 @@ class ResponsesTest(unittest.TestCase):
                 self.fail("Started without the tool validator")
         self.assertFalse(self.http.requests)
 
+    def test_speech_counts_whole_clean_sentences_and_unicode(self):
+        notice = "The reply is too long to read aloud."
+        wide = "𐐀雪" * 79
+        with self.handler() as model:
+            for raw, expected in (
+                ("  Right here  ", ["Right here"]),
+                ("First! Second line", ["First!", "Second line"]),
+                ("I need **one. Two. Three.** Fourth.", ["I need one.", "Two."]),
+                ("Dr. Lee said “It costs 3.14.” Then left. Later.", ['Dr. Lee said "It costs 3.14."', "Then left."]),
+                ("He went to St. Louis. I stayed. Later.", ["He went to St. Louis.", "I stayed."]),
+                ("Really?! OK. Not now.", ["Really?!", "OK."]),
+                ("I feel ill. Help me. Call now.", ["I feel ill.", "Help me."]),
+                ("Try plan B. Hurry. Run.", ["Try plan B.", "Hurry."]),
+                ("Wait until 2 p.m. The clinic opens then. Hurry.", ["Wait until 2 p.m.", "The clinic opens then."]),
+                ("The U.S. team won. More soon. Last.", ["The U.S. team won.", "More soon."]),
+                ("Room No. 3 is free. Go. Now.", ["Room No. 3 is free.", "Go."]),
+                ("Wait… “Go!” He ran.", ["Wait…", '"Go!"']),
+                ("Hello.\u3000World.\u3000Beyond.", ["Hello.", "World."]),
+                ("雪。光！星？", ["雪。", "光！"]),
+                ("**" + wide + "a.** Done.", [wide + "a."]),
+                (wide + "ab", [wide + "ab"]),
+                (wide + "ab. Short.", [notice]),
+                ("雪" * 500, [notice]),
+                ("Yes.\n\t" + "é" * 154 + "! No.", ["Yes.", "é" * 154 + "!"]),
+                ("Yes. " + "é" * 155 + "! No.", ["Yes."]),
+            ):
+                for parts in ((raw,), tuple(raw)):
+                    with self.subTest(raw=raw[:12], deltas=len(parts)):
+                        self.http.mode = deltas(*parts) + completed_calls(message(raw))
+                        *chunks, usage, end = model.process(turn(output_modalities=["audio"]))
+                        self.assertEqual([c.text for c in chunks], expected)
+                        self.assertEqual((usage.input_tokens, usage.output_tokens), (20, 8))
+                        self.assertTrue(end.history.complete)
+                        saved, = end.history.items
+                        heard = " ".join(expected)
+                        self.assertEqual(saved.content[0].text, heard)
+                        self.assertEqual(saved.response_item.model_dump(exclude_unset=True), message(heard))
+                        self.assertEqual(end.history.item_order, (saved.id,))
+
+    def test_first_sentence_streams_before_the_rest_of_the_response(self):
+        with self.handler() as model:
+            self.http.mode = (deltas("**Look", " up.", "** The s"),
+                              deltas("ky is clear. Never read this.") + terminal())
+            reply = model.process(turn(output_modalities=["audio"]))
+            first = next(reply)
+            self.http.resume.set()
+            second, usage, end = reply
+            self.assertTrue(self.http.unbuffered)
+            self.assertEqual((first.text, second.text), ("Look up.", "The sky is clear."))
+            self.assertEqual(usage.output_tokens, 8)
+            self.assertEqual(end.history.items[0].content[0].text, "Look up. The sky is clear.")
+            self.assertEqual(len(self.http.requests), 2)
+
+    def test_text_and_isolated_memory_keep_the_original_deltas(self):
+        parts = ("**One. Two. Three.**\n", "雪🍎" * 100)
+        with self.handler() as model:
+            self.http.mode = deltas(*parts) + completed_calls(message("".join(parts)))
+            for options, limit in (({}, 128), (ASK, 1024)):
+                a, b, _, end = model.process(turn(**options))
+                self.assertEqual((a.text, b.text), parts)
+                self.assertEqual(self.http.requests[-1][2]["max_output_tokens"], limit)
+                if options:
+                    self.assertIsNone(end.history)
+                else:
+                    self.assertEqual(end.history.items[0].content[0].text, "".join(parts))
+            self.assertEqual(len(self.http.requests), 3)
+
+    def test_speech_and_late_tools_survive_the_next_request(self):
+        from openai.types.realtime.conversation_item import RealtimeConversationItemFunctionCallOutput
+
+        raw = "**Look up.** The sky is clear. Never read this."
+        heard = "Look up. The sky is clear."
+        first = dict(CALL, arguments=' { "label": "' + "雪🍎" * 100 + '" } ')
+        second = dict(CALL, id="fc_b", call_id="call_b", arguments='{"label":"red"}')
+        counts = {"input_tokens": 130, "output_tokens": 255}
+        with self.handler() as model:
+            self.http.mode = (
+                deltas(raw) + event("response.output_item.done", output_index=0, item=message(raw))
+                + event("response.function_call_arguments.delta", output_index=1, delta=first["arguments"])
+                + event("response.output_item.done", output_index=2, item=second)
+                + event("response.output_item.done", output_index=1, item=first)
+                + terminal(output=[message(raw), first, second], usage=counts) + DONE
+            )
+            request = turn(output_modalities=["audio"], tools=[TOOL])
+            one, two, b, a, usage, end = model.process(request)
+            self.assertEqual((one.text, two.text), ("Look up.", "The sky is clear."))
+            self.assertEqual((usage.input_tokens, usage.output_tokens), (130, 255))
+            self.assertEqual(self.http.requests[-1][2]["max_output_tokens"], 256)
+            self.assertTrue(end.history.complete)
+            self.assertEqual(end.history.item_order, (end.history.items[0].id, a.tools[0].id, b.tools[0].id))
+            for chunk, original in ((a, first), (b, second)):
+                call, = chunk.tools
+                self.assertEqual((chunk.text, call.arguments), ("", original["arguments"]))
+                self.assertNotEqual(call.call_id, original["call_id"])
+                self.assertEqual(chunk.history.items[-1].call_id, call.call_id)
+                self.assertEqual(chunk.history.items[0].content[0].text, heard)
+
+            end.history.write(end.response_key)
+            end.history.clean_up(end.response_key)
+            chat = request.runtime_config.chat
+            chat.finalize_provisional_generation(end.response_key)
+            for chunk in (b, a):
+                chat.add_item(RealtimeConversationItemFunctionCallOutput(
+                    type="function_call_output", call_id=chunk.tools[0].call_id, output="seven",
+                ))
+            self.http.mode = deltas("Next") + terminal()
+            text, _, end = model.process(turn(request.runtime_config, output_modalities=["audio"]))
+            self.assertEqual((text.text, end.error), ("Next", None))
+            saved, fa, ra, fb, rb = self.http.requests[-1][2]["input"][-5:]
+            self.assertEqual((saved, fa, fb), (message(heard), first, second))
+            self.assertEqual((ra["call_id"], rb["call_id"]), ("call_a", "call_b"))
+            self.assertEqual(len(self.http.requests), 3)
+
+    def test_speech_budget_spans_messages_and_preserves_tool_positions(self):
+        from openai.types.realtime.conversation_item import RealtimeConversationItemFunctionCallOutput
+
+        with self.handler() as model:
+            for middle in ([], [CALL]):
+                with self.subTest(tool=bool(middle)):
+                    items = [message("Red."), *middle, dict(message("Green."), id="msg_b"),
+                             dict(message("Blue."), id="msg_c")]
+                    self.http.mode = b"".join(
+                        (deltas(item["content"][0]["text"]) if item["type"] == "message" else b"")
+                        + event("response.output_item.done", output_index=i, item=item) for i, item in enumerate(items)
+                    ) + terminal(output=items)
+                    request = turn(output_modalities=["audio"], tools=[TOOL])
+                    *chunks, _, end = model.process(request)
+                    self.assertEqual([c.text for c in chunks if c.text], ["Red.", "Green."])
+                    end.history.write(end.response_key)
+                    end.history.clean_up(end.response_key)
+                    chat = request.runtime_config.chat
+                    chat.finalize_provisional_generation(end.response_key)
+                    self.assertEqual(end.history.item_order, tuple(item.id for item in chat.buffer))
+                    if middle:
+                        call, = chunks[-1].tools
+                        chat.add_item(RealtimeConversationItemFunctionCallOutput(
+                            type="function_call_output", call_id=call.call_id, output="seven",
+                        ))
+                    self.http.mode = deltas("Next") + terminal()
+                    list(model.process(turn(request.runtime_config)))
+                    sent = self.http.requests[-1][2]["input"][1:]
+                    if middle:
+                        result = sent.pop(2)
+                        self.assertEqual((result["type"], result["call_id"]), ("function_call_output", "call_a"))
+                    self.assertEqual(sent, items[:-1])
+
+    def test_speech_does_not_hide_unconfirmed_or_incomplete_endings(self):
+        from speech_to_speech.LLM.base_openai_compatible_language_model import PROVIDER_FAILURE_FALLBACK
+        from speech_to_speech.pipeline.messages import LLMResponseChunk
+
+        with self.handler() as model:
+            for raw, expected in (
+                ("First. Second! Third.", ["First.", "Second!"]),
+                ("First. unfinished", ["First."]),
+                ("雪" * 200 + ". Later.", []),
+            ):
+                for tail, incomplete in (
+                    (ITEM + COMPLETE + DONE, True),  # Exhausted the requested eight tokens.
+                    (ITEM + terminal("incomplete", incomplete_details={"reason": "max_output_tokens"},
+                                     usage=USAGE), True),
+                    (ITEM + terminal(output=[CALL], usage={"output_tokens": 0}), False),
+                    (ITEM + terminal("failed"), False),
+                    (ITEM + COMPLETE + terminal("failed"), False),
+                    (ITEM + DONE, False),
+                    (completed_calls(dict(CALL, arguments="{")), False),
+                ):
+                    with self.subTest(raw=raw[:12], tail=tail[-48:]):
+                        self.http.mode = deltas(raw) + tail
+                        request = turn(output_modalities=["audio"], tools=[TOOL],
+                                       max_output_tokens=8 if incomplete else 256)
+                        chunks = self.assert_no_call(model, request, incomplete=incomplete)
+                        texts = [c.text for c in chunks if isinstance(c, LLMResponseChunk)]
+                        self.assertEqual(texts, expected if expected or incomplete else [PROVIDER_FAILURE_FALLBACK])
+                        if incomplete:
+                            self.assertEqual(chunks[-1].output_tokens, 8)
+
+            # Even a complete-looking reply and call can precede a broken HTTP end.
+            raw = "First. unfinished"
+            self.http.mode = deltas(raw) + completed_calls(message(raw), CALL) + DONE
+            self.http.cut = True
+            chunks = self.assert_no_call(model, turn(output_modalities=["audio"], tools=[TOOL]))
+            self.assertEqual([c.text for c in chunks], ["First."])
+
+    def test_cancellation_after_two_sentences_releases_no_late_call(self):
+        from speech_to_speech.pipeline.cancel_scope import CancelScope
+
+        scope = CancelScope()
+        with self.handler(cancel_scope=scope) as model:
+            self.http.mode = (deltas("First. Second. Third") + ITEM, deltas(" sentence.") + COMPLETE)
+            reply = model.process(turn(output_modalities=["audio"], tools=[TOOL]))
+            self.assertEqual((next(reply).text, next(reply).text), ("First.", "Second."))
+            scope.cancel()
+            self.http.resume.set()
+            end, = reply
+            self.assertTrue(self.http.unbuffered)
+            self.assertTrue(scope.is_stale(end.cancel_generation))
+            self.assertFalse(end.history.items)
+            scope.new_response()
+            self.http.mode = deltas("Fresh reply") + terminal()
+            text, _, end = model.process(turn(output_modalities=["audio"]))
+            self.assertEqual((text.text, end.error), ("Fresh reply", None))
+            self.assertTrue(end.history.complete)
+            self.assertEqual(len(self.http.requests), 3)
+
     def test_failed_warmup_closes_client_without_replay(self):
         import openai
 
@@ -270,6 +485,7 @@ class ResponsesTest(unittest.TestCase):
         self.assertFalse(request.runtime_config.chat.has_pending_tool_calls())
         self.assertFalse(request.runtime_config.chat.tool_output_call_ids())
         self.assertEqual(len(self.http.requests), before + 1)
+        return chunks
 
     def assert_rejected(self, model, data, status=None, *, cut=False):
         import httpx

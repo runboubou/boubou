@@ -182,12 +182,24 @@ with 256 tokens when tools are available, 1,024 for tool-free text with
 `conversation="none"` (a Link `ask`) and 128 for other replies. An empty
 `tools` list or `tool_choice="none"` disables tools. The response limit
 overrides the session default. Smaller positive limits apply and `"inf"`
-uses the T1 cap. Speech length and prompt size need separate limits.
+uses the T1 cap.
 
-Text deltas stream immediately. Wait for successful completion before using
-an isolated answer. The handler requires a positive integer output count
-and treats a count at or above the limit as `incomplete`, even if the server
-reports success. A failed, incomplete or interrupted turn commits no reply
+T1 speaks up to two whole sentences and 160 Unicode code points per model
+reply, including the space between sentences. It streams the first sentence
+once its boundary is clear and accepts a short final line without punctuation.
+It drops a second sentence that would exceed the limit. If the first is too
+long, a successful reply says “The reply is too long to read aloud.”
+Captions and history match the spoken text. English punctuation rules can
+misread ambiguous abbreviations. These limits await hardware and play tests.
+
+The handler checks the full response, counts all tokens and keeps tool
+arguments intact. `boubou.link.speak` reads the supplied line verbatim.
+Text-only replies, including `ask`, stream unchanged. Wait for successful
+completion before using an isolated answer.
+
+The handler requires a positive integer output count and treats a count
+at or above the token limit as `incomplete`, even if the server reports
+success. A failed, incomplete or interrupted turn commits no reply
 to history and discards pending calls. Calls also require a clean HTTP end
 and a single `response.completed` confirming the same calls at their original
 output indices.
