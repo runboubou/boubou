@@ -340,3 +340,24 @@ fn owner_fixture() -> Result<()> {
     }
     Ok(())
 }
+
+// Use a relocated installation and a digest obtained from the trusted build.
+#[test]
+#[ignore = "requires a verified Windows T1 installation and a physical NVIDIA GPU"]
+fn selected_gpu_realtime() -> Result<()> {
+    use std::env;
+
+    let root = env::var_os("BOUBOU_TEST_T1_ROOT").context("Set BOUBOU_TEST_T1_ROOT.")?;
+    let index = env::var_os("BOUBOU_TEST_T1_INDEX").context("Set BOUBOU_TEST_T1_INDEX.")?;
+    let pin = env::var("BOUBOU_TEST_T1_PIN").context("Set BOUBOU_TEST_T1_PIN.")?;
+    let mut owner = Owner::default();
+    owner.start(
+        Path::new(&root),
+        Path::new(&index),
+        &pin,
+        false,
+        Arc::default(),
+    )?;
+    owner.connect(Duration::from_secs(300))?;
+    owner.stop()
+}
