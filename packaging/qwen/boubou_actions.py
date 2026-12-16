@@ -54,16 +54,17 @@ def idle(state):
 
 def negotiate(dispatch, load):
     """Check raw choices before either upstream parser can discard or reject a named choice."""
-    loading = threading.Lock()
+    gate = threading.Lock()
 
     def prepare():
-        # A timeout cannot interrupt a native load. Never start a second one alongside it.
-        if not loading.acquire(blocking=False):
-            raise RuntimeError("Decision model still loading")
+        # A timed-out load or score can outlive its session. Share this
+        # guard across connections until the native work actually stops.
+        if not gate.acquire(blocking=False):
+            raise RuntimeError("Decision model busy")
         try:
-            return load()
+            return load(gate)
         finally:
-            loading.release()
+            gate.release()
 
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
         kind = raw.get("type")

@@ -831,11 +831,11 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
     from speech_to_speech.api.openai_realtime import server, websocket_router
     create_app = server.create_app
 
-    def load_decider():
+    def load_decider(gate):
         if not decision_dir:
             raise RuntimeError("No decision package selected")
         device = {"darwin": "mps", "linux": "cuda", "win32": "cpu"}[sys.platform]
-        return local_module("boubou_decision").Decider(decision_dir, device)
+        return local_module("boubou_decision").Decider(decision_dir, device, gate=gate)
 
     websocket_router._dispatch_client_event = actions.negotiate(websocket_router._dispatch_client_event, load_decider)
     link_line = None

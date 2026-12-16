@@ -15,7 +15,7 @@ TALK = ("just reply in words: chatting, greeting, asking or answering a question
 class Decider:
     """Score one turn with the pinned R2-S1 encoder. The first option is always private."""
 
-    def __init__(self, directory, device):
+    def __init__(self, directory, device, *, gate):
         import torch
         from safetensors.torch import load_file
         from tokenizers import Tokenizer
@@ -46,14 +46,19 @@ class Decider:
                 torch.set_num_threads(min(8, os.cpu_count() or 1))
 
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="action", initializer=setup)
-        self.pending = None
+        self.gate = gate
 
     def score(self, words, history, state, tools):
-        # The upstream worker serializes turns. Never queue behind a timed-out native operation.
-        if self.pending is not None and not self.pending.done():
+        gate = self.gate
+        if not gate.acquire(blocking=False):
             raise TimeoutError("Decision model busy")
-        self.pending = self.worker.submit(self._score, words, history, state, tools)
-        return self.pending.result(timeout=5)
+        try:
+            pending = self.worker.submit(self._score, words, history, state, tools)
+        except BaseException:
+            gate.release()
+            raise
+        pending.add_done_callback(lambda _: gate.release())
+        return pending.result(timeout=5)
 
     def _score(self, words, history, state, tools):
         """Share one prefix and question. No option sees any other option."""

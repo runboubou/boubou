@@ -150,6 +150,33 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(actions.resolve(self.pending(link=True, metadata=correction))[1], "auto")
         self.assertEqual(self.model.score.call_count, 2)
 
+    async def test_timed_out_score_blocks_reloading_until_the_worker_finishes(self):
+        from concurrent.futures import Future
+        from boubou_decision import Decider
+
+        # Stop waiting immediately, leaving the native operation outstanding.
+        active = Future()
+        active.result = Mock(side_effect=TimeoutError)
+
+        def load(gate):
+            model = Decider.__new__(Decider)
+            model.gate = gate
+            model.worker = Mock()
+            model.worker.submit.return_value = active
+            return model
+
+        self.load.side_effect = load
+        self.assertTrue((await self.dispatch(decision_model="enabled")).decision_model_confirmed)
+        with self.assertRaises(TimeoutError):
+            self.state._boubou_decider.score("Start.", [], None, [TALK])
+        self.assertTrue((await self.dispatch(decision_model="disabled")).decision_model_confirmed)
+        refused = await self.dispatch(decision_model="enabled")
+        self.assertEqual(refused.type, "error")
+        self.assertEqual(refused.error.code, "decision_model_unavailable")
+        self.load.assert_called_once()
+        active.set_result((0.9, 0))
+        self.assertTrue((await self.dispatch(decision_model="enabled")).decision_model_confirmed)
+
     async def test_no_native_retry_after_decider_error(self):
         await self.dispatch(decision_model="enabled")
         await self.dispatch(tools=[TALK])
