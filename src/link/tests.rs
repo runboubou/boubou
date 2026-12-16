@@ -117,9 +117,7 @@ fn ready_and_ordinary_messages_use_the_agreed_version() {
     let mut welcome = v1[3].clone();
     let line = welcome.to_string();
     assert!(Message::parse(&line).is_ok());
-    for reader in [0, 2, 3] {
-        assert!(Message::parse_for(&line, reader).is_err());
-    }
+    assert!(Message::parse_for(&line, 2).is_err());
     welcome["decision_model"] = json!("disabled");
     assert!(Message::parse(&welcome.to_string()).is_err());
     welcome["v"] = json!(2);
@@ -132,6 +130,14 @@ fn ready_and_ordinary_messages_use_the_agreed_version() {
 #[test]
 fn greeting_extensions_depend_on_the_reader_and_wire_versions() {
     let mut base = vectors("valid.json")[1].clone();
+    // A greeting crosses versions, so a mismatch cannot mask an unsupported reader.
+    for reader in [0, 1, 2, 3] {
+        assert_eq!(
+            Message::parse_for(&base.to_string(), reader).is_ok(),
+            matches!(reader, 1 | 2),
+            "reader {reader}"
+        );
+    }
     let decode = |value: &Value, reader| {
         let message = Message::parse_for(&value.to_string(), reader).unwrap();
         serde_json::from_str::<Value>(&ascii(&message)).unwrap()
