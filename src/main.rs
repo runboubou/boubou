@@ -111,7 +111,8 @@ enum Action {
         offline: bool,
         #[command(flatten)]
         door: serve::Options,
-        /// Who speaks, for a model with several voices. Qwen3-TTS has aiden, ryan, ono_anna,
+        /// Use a built-in voice for apps and phones. With a cloned voice, only model listing
+        /// and file transcription are available. Qwen3-TTS has aiden, ryan, ono_anna,
         /// sohee, vivian, serena, uncle_fu, dylan and eric; Kokoro has af_heart, ef_dora,
         /// jf_alpha and 51 more, each speaking the language its first letter names; KittenTTS
         /// has bella, jasper, luna, bruno, rosie, hugo, kiki and leo; Supertonic has m1 to m5
@@ -130,7 +131,7 @@ enum Action {
         pipeline: Vec<String>,
     },
     /// Clone a voice on a page in your browser, from a recording or a clip. It stays on this
-    /// Mac, and Qwen3-TTS models speak it with --voice.
+    /// Mac. To talk with it, use the local run command printed by boubou voices.
     Clone,
     /// List the voices you cloned, the commands that use them, and the folder that keeps them.
     Voices {
@@ -304,7 +305,14 @@ fn run() -> Result<()> {
         .cache_dir
         .or_else(|| dirs::cache_dir().map(|p| p.join("boubou")))
         .context("Cannot find a cache directory. Set BOUBOU_HOME or --cache-dir.")?;
-    let voices = library::open(&cache, cli.voices_dir)?;
+    // A built-in server has no reason to open or migrate anyone's recordings.
+    let needs_library = match &cli.command {
+        Some(Action::Serve { model, voice, .. }) => model.library_voice(voice.as_deref()),
+        _ => true,
+    };
+    if needs_library {
+        library::open(&cache, cli.voices_dir)?;
+    }
     let command = match cli.command {
         Some(command) => command,
         None => {
@@ -408,20 +416,21 @@ fn run() -> Result<()> {
                 "Cloning a voice needs Qwen3-TTS, on a Mac with Apple silicon."
             );
             let clone = profiles::Model::Modular(modular::CLONE);
+            let voices = modular::Voices::local(clone.id(), None, &cache);
             let _checklist = checklist(
                 format!("{program} clone"),
                 check.take(),
                 clone,
-                None,
+                &voices,
                 &cache,
                 true,
             );
-            modular::clone(&cache, &voices)
+            modular::clone(&cache, &library::folder(&cache), &voices)
         }
         Action::Voices {
             prepare: Some(profile),
             ..
-        } => modular::prepare(&profile, None, &cache, false).map(drop),
+        } => modular::prepare(&profile, &modular::Voices::default(), &cache, false).map(drop),
         Action::Voices {
             accept_noncommercial: true,
             yes,
@@ -441,13 +450,21 @@ fn run() -> Result<()> {
             names,
             json,
             ..
-        } => library::command(&voices, folder, export, import, &names, json),
+        } => library::command(
+            &library::folder(&cache),
+            folder,
+            export,
+            import,
+            &names,
+            json,
+        ),
         Action::Pull { model, offline } => {
+            let voices = modular::Voices::local(model.id(), None, &cache);
             let _checklist = checklist(
                 format!("{program} pull {}", model.id()),
                 check.take(),
                 model,
-                None,
+                &voices,
                 &cache,
                 false,
             );
@@ -456,7 +473,7 @@ fn run() -> Result<()> {
                     assets::prepare(profile, &cache, offline)?;
                 }
                 profiles::Model::Modular(id) => {
-                    modular::prepare(id, None, &cache, offline)?;
+                    modular::prepare(id, &voices, &cache, offline)?;
                 }
             }
             let ready = format!("{0} is ready. Run: {program} run {0} --offline", model.id());
@@ -501,7 +518,8 @@ fn run() -> Result<()> {
                 if offline { " --offline" } else { "" }
             );
             let (model, voice) = model.voiced(voice.as_deref(), language.as_deref(), &cache)?;
-            let _checklist = checklist(command, check.take(), model, voice.as_ref(), &cache, true);
+            let voices = modular::Voices::local(model.id(), voice, &cache);
+            let _checklist = checklist(command, check.take(), model, &voices, &cache, true);
             let model = match model {
                 profiles::Model::Liquid(profile) => profile,
                 profiles::Model::Modular(id) => {
@@ -519,7 +537,7 @@ fn run() -> Result<()> {
                         offline,
                         None,
                         manual,
-                        voice.as_ref(),
+                        voices,
                         language.is_some(),
                         &pipeline,
                         mailboxes,
@@ -559,14 +577,19 @@ fn run() -> Result<()> {
         } => {
             ensure!(io::stdin().is_terminal(), "boubou serve needs a terminal.");
             let door = if offline { door.offline() } else { door };
-            let command = format!(
-                "{program} serve {}{}{}",
-                model.id(),
-                voice_options(&voice, &language),
-                door.command_flags(offline)
-            );
+            let command = if model.library_voice(voice.as_deref()) {
+                format!("Starting {} with a private voice", model.id())
+            } else {
+                format!(
+                    "{program} serve {}{}{}",
+                    model.id(),
+                    voice_options(&voice, &language),
+                    door.command_flags(offline)
+                )
+            };
             let (model, voice) = model.voiced(voice.as_deref(), language.as_deref(), &cache)?;
-            let _checklist = checklist(command, check.take(), model, voice.as_ref(), &cache, true);
+            let voices = modular::Voices::serve(model, voice);
+            let _checklist = checklist(command, check.take(), model, &voices, &cache, true);
             match model {
                 profiles::Model::Liquid(profile) => {
                     with_liquid(profile, &cache, offline, |chat, stopped| {
@@ -581,7 +604,7 @@ fn run() -> Result<()> {
                     offline,
                     Some(&door),
                     false,
-                    voice.as_ref(),
+                    voices,
                     language.is_some(),
                     &pipeline,
                     Vec::new(),
@@ -638,13 +661,13 @@ fn checklist(
     command: String,
     check: Option<String>,
     model: profiles::Model,
-    voice: Option<&profiles::Voice>,
+    voices: &modular::Voices,
     cache: &Path,
     start: bool,
 ) -> Option<progress::Checklist> {
     let parts = match model {
         profiles::Model::Liquid(profile) => assets::parts(profile, cache),
-        profiles::Model::Modular(id) => modular::parts(id, voice, cache),
+        profiles::Model::Modular(id) => modular::parts(id, voices, cache),
     }
     .unwrap_or_default();
     #[cfg(target_os = "macos")]

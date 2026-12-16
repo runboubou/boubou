@@ -580,7 +580,7 @@ impl Session {
 pub(super) fn from_browser(
     server: &mut Server,
     door: &crate::serve::Options,
-    voices: String,
+    voices: Option<String>,
     cache: &std::path::Path,
     stopped: &AtomicBool,
 ) -> Result<()> {

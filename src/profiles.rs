@@ -645,6 +645,13 @@ impl Model {
         }
     }
 
+    /// Only Qwen3-TTS can name a library entry. Its own speakers are reserved even if
+    /// someone puts a file with the same name in the folder.
+    pub fn library_voice(self, voice: Option<&str>) -> bool {
+        self.id().starts_with("qwen3-tts:")
+            && voice.is_some_and(|name| !crate::library::built_in(name))
+    }
+
     /// This model speaking as the voice `--voice` names, in the language `--language` names: on
     /// Qwen3-TTS one of `VOICES` or of the voices cloned in `cache`, on Kokoro one of
     /// `KOKORO_VOICES`, on KittenTTS one of `KITTEN_VOICES`, on Supertonic one of
@@ -773,11 +780,13 @@ impl Model {
                 })?;
             return Ok((self, Some((name.to_owned(), "English"))));
         }
-        let voices: Vec<Voice> = VOICES
+        let mut voices: Vec<Voice> = VOICES
             .iter()
             .map(|&(name, speaks)| (name.to_owned(), speaks))
-            .chain(crate::modular::clones(cache))
             .collect();
+        if self.library_voice(Some(voice)) {
+            voices.extend(crate::modular::clones(cache));
+        }
         let names: Vec<_> = voices.iter().map(|(name, _)| name.to_lowercase()).collect();
         let names = names.join(", ");
         ensure!(

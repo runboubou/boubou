@@ -9,8 +9,10 @@ import sys
 import wave
 from pathlib import Path
 from queue import Queue
+from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("NLTK_DATA", str(Path(sys.executable).resolve().parents[1] / "nltk_data"))
 
@@ -24,12 +26,17 @@ from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 RUNNER_KEY = b"a" * 64
 
 
+def record(folder, name, pitch=200):
+    with wave.open(str(folder / f"{name}.wav"), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+        tone = np.sin(np.arange(48000) * (2 * np.pi * pitch / 16000))
+        wav.writeframes((tone * 8000).astype("<i2").tobytes())
+    (folder / f"{name}.json").write_text(json.dumps({"text": "Hello.", "language": "en"}))
+
+
 class Voice(BaseHandler):
     _initial_speaker, language, model, ref_text = "Aiden", "english", None, None
     speaker = _initial_speaker
-
-    def _supported_speakers(self):
-        return ("Aiden", "Vivian")
 
     def _model_type(self):
         return "custom_voice"
@@ -61,7 +68,7 @@ async def check_access(app):
             assert events.empty()
 
 
-async def check(named_voices):
+async def check(named_voices, folder):
     stop, scope = Event(), CancelScope()
     voice = Voice(stop, Queue(), Queue())
     voice.cancel_scope = scope
@@ -104,6 +111,30 @@ async def check(named_voices):
     first, last = np.arange(161, dtype="<i2"), np.arange(-162, 0, dtype="<i2").tobytes()
     converter = StreamingPcm16Resampler(16000, 24000)
     expected = converter.push(first.tobytes() + last) + converter.flush()
+    if named_voices:
+        # A reading must stay on the same built-in speaker across changes to the folder.
+        def rename():
+            for suffix in ("wav", "json"):
+                (folder / f"new.{suffix}").rename(folder / f"renamed.{suffix}")
+
+        for name, speaker, change in (
+            ("private", "Aiden", lambda: record(folder, "private", 500)),
+            ("new", "Aiden", lambda: record(folder, "new")),
+            ("renamed", "Aiden", rename),
+            ("ViViAn", "Vivian", lambda: record(folder, "vivian")),
+            ("typo", "Aiden", lambda: (folder / "aiden.json").write_text("{")),
+        ):
+            task, _, received = post(input="First. Second.", voice=name, stream=True)
+            for index in range(2):
+                sentence = await take()
+                if index:
+                    change()
+                assert list(voice.process(sentence)) == [speaker]
+                assert voice.ref_audio is None and voice.ref_text is None
+                emit(sentence, first)
+            emit(await take(), AUDIO_RESPONSE_DONE)
+            await task
+            assert (await received.get())["status"] == 200
     for fields in ({"stream": True, "response_format": "pcm"}, {"stream": True},
                    {"stream": False, "response_format": "pcm"}, {}):
         task, _, received = post(input="Hello.", voice="vivian", **fields)
@@ -188,7 +219,19 @@ async def check(named_voices):
 
 
 if __name__ == "__main__":
-    entry = runpy.run_path(sys.argv[1])
-    entry["voice"].wait_for_speech(RUNNER_KEY)
-    entry["voice"].read_aloud()
-    asyncio.run(asyncio.wait_for(check("configure_server" in entry), timeout=20))
+    with TemporaryDirectory() as directory, patch.dict(os.environ, BOUBOU_VOICES=directory,
+            BOUBOU_CLONER="base", BOUBOU_VOICE="private", BOUBOU_VOXCPM="vox", BOUBOU_OMNIVOICE="omni"):
+        os.environ.pop("BOUBOU_LINK_KEY", None)
+        entry = runpy.run_path(sys.argv[1])
+        named = "configure_server" in entry
+        if named:
+            assert all(entry[key] is None for key in ("CLONES", "CLONER", "OWN", "VOXCPM", "OMNIVOICE"))
+            record(Path(directory), "private")
+            record(Path(directory), "aiden")
+            lookup = Mock(wraps=entry["cloned"])
+            entry["configure_server"].__globals__["cloned"] = lookup
+        entry["voice"].wait_for_speech(RUNNER_KEY)
+        entry["voice"].read_aloud()
+        asyncio.run(asyncio.wait_for(check(named, Path(directory)), timeout=20))
+        if named:
+            lookup.assert_not_called()

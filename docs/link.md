@@ -121,7 +121,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | --- | --- |
 | `hello.instructions` | `session.update` with `session.instructions` |
 | `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. A response's `tools:[]` temporarily clears the selection. |
-| `hello.voices` and `hello.fallback` | Mailbox only. The public socket uses the startup voice. Socket clients handle failures themselves. |
+| `hello.voices` and `hello.fallback` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |
 | `state` | A separate user `input_text` starting with `[context, not said by the user]` followed by the JSON object |
 | `turn.input` or held speech | A user `message` with `input_text`, or input audio |
 | `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts and optional `(call ID)`. Request a response with `tools:[]`. |

@@ -226,7 +226,7 @@ mod tests {
             address: "127.0.0.1:0".parse().unwrap(),
             reservation: std::sync::Weak::new(),
             runner_key: "test".into(),
-            voices: String::new(),
+            voices: None,
         });
         let head = format!("POST /v1/audio/speech HTTP/1.1\r\n{fields}\r\n");
         let mut headers = [httparse::EMPTY_HEADER; 2];
