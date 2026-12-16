@@ -121,7 +121,9 @@ def check_reservations():
     reject(socket.socket())
     udp = socket.socket(type=socket.SOCK_DGRAM)
     udp.bind(("127.0.0.1", 0))
-    reject(udp)
+    reject(udp.dup())
+    with patch.object(socket.socket, "type", socket.SOCK_STREAM):
+        reject(udp)
     if socket.has_ipv6:
         reject(socket.socket(socket.AF_INET6))
     with patch.object(socket.socket, "getsockname", return_value=("0.0.0.0", 1234)):
