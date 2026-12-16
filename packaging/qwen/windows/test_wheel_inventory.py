@@ -12,7 +12,7 @@ from unittest.mock import patch
 import build_runtime
 import build_wheel_inventory as inventory
 
-PURE = "h11-1-py3-none-any.whl"
+PURE = "h11-1-py2.py3-none-any.whl"
 CPU = "cpu-2+cpu-cp311-cp311-win_amd64.whl"
 SKLEARN = "scikit_learn-3-py3-none-any.whl"
 TERMS = b"First line\r\nSecond line \xff"
@@ -50,6 +50,7 @@ class WheelInventoryTest(unittest.TestCase):
             PURE: {
                 "h11/": b"", "h11/__init__.py": b"raise AssertionError",
                 "h11/vendor/ThirdParty.txt": TERMS,
+                "h11-1.dist-info/WHEEL": b"Wheel-Version: 1.0\nTag: py3-none-any\nTag: py2-none-any\n",
                 "h11-1.dist-info/METADATA": (
                     b"Metadata-Version: 2.4\nName: H11\nVersion: 1\nLicense-Expression: MIT\n"
                     b"License-File: nested/TERMS\n"
@@ -57,12 +58,14 @@ class WheelInventoryTest(unittest.TestCase):
                 "h11-1.dist-info/licenses/nested/TERMS": TERMS,
             },
             CPU: {
+                "cpu-2+cpu.dist-info/WHEEL": b"Wheel-Version: 1.0\nTag: cp311-cp311-win_amd64\n",
                 "cpu-2+cpu.dist-info/METADATA": b"Metadata-Version: 2.1\nName: cpu\nVersion: 2+cpu\n",
                 "cpu/core.DLL": b"dll", "cpu/tool.exe": b"exe", "cpu/COPYING": b"candidate",
                 "cpu/vendor/other.dist-info/METADATA": b"vendored",
                 "cpu-2+cpu.data/scripts/unused.exe": b"script", "cpu/test.onnx": b"model", "cpu/x.pyc": b"cache",
             },
             SKLEARN: {
+                "scikit_learn-3.dist-info/WHEEL": b"Wheel-Version: 1.0\nTag: py3-none-any\n",
                 "scikit_learn-3.dist-info/METADATA": (
                     b"Metadata-Version: 2.1\nName: scikit-learn\nVersion: 3\n"
                     b"License-File: LICENSE\nLicense-File: OTHER\n"
@@ -168,6 +171,17 @@ class WheelInventoryTest(unittest.TestCase):
         self.reject("SHA-256 mismatch")
         self.lock.write_bytes(self.lock.read_bytes() * 2)
         self.reject("duplicate wheel pin")
+
+    def test_hash_pins_do_not_allow_relabeling_wheel_tags(self):
+        path = self.wheels / PURE
+        for tags in ("py2.py3-none-win32", "py3-none-any", "py2.py3-abi3.none-any"):
+            with self.subTest(tags=tags):
+                renamed = path.rename(self.wheels / f"h11-1-{tags}.whl")
+                self.reject("WHEEL tags")
+                renamed.rename(path)
+        del self.files[PURE]["h11-1.dist-info/WHEEL"]
+        self.write_wheels()
+        self.reject("Missing WHEEL")
 
     def test_invalid_metadata_paths_and_ownership(self):
         for name, content, reason in (

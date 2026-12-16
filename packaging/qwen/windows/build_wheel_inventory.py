@@ -7,6 +7,7 @@ import re
 import stat
 import zipfile
 from email.parser import Parser
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import unquote
@@ -101,8 +102,9 @@ def members(archive, *, allow_directories=False):
 
 
 def metadata(archive, wheel, files):
-    name, version = wheel.split("-")[:2]
-    path = f"{name}-{version}.dist-info/METADATA"
+    name, version, *tags = wheel.removesuffix(".whl").split("-")
+    directory = f"{name}-{version}.dist-info"
+    path = f"{directory}/METADATA"
     if [f for f in files if re.fullmatch(r"[^/]+\.dist-info/METADATA", f)] != [path]:
         raise ValueError(f"Missing or ambiguous METADATA: {wheel}")
     headers = Parser().parsestr(archive.read(path).decode("utf-8"), headersonly=True)
@@ -112,9 +114,19 @@ def metadata(archive, wheel, files):
             or len(headers.get_all("License-Expression", [])) > 1
             or canonical(headers["Name"]) != canonical(name) or headers.get_all("Version") != [version]):
         raise ValueError(f"Wheel metadata mismatch: {wheel}")
+
+    # A hash pins the bytes, but a version pin does not name the wheel file.
+    # WHEEL lists one Tag per combination, even for compressed tags like py2.py3.
+    descriptor = f"{directory}/WHEEL"
+    if descriptor not in files:
+        raise ValueError(f"Missing WHEEL: {wheel}")
+    info = Parser().parsestr(archive.read(descriptor).decode("utf-8"), headersonly=True)
+    expanded = ["-".join(tag) for tag in product(*(part.split(".") for part in tags))]
+    if info.defects or sorted(info.get_all("Tag", [])) != sorted(expanded):
+        raise ValueError(f"WHEEL tags do not match filename: {wheel}")
     if canonical(name) == "scikit-learn" and not REMOVED.union({LOADER}).issubset(files):
         raise ValueError("Missing scikit-learn preload files")
-    return headers, path.rsplit("/", 1)[0]
+    return headers, directory
 
 
 def notices(archive, files, headers, directory, texts):
