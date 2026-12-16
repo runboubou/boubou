@@ -250,6 +250,8 @@ trait Conversation {
     fn interrupt(&mut self) -> Result<bool>;
     fn poll(&mut self) -> Result<Option<Output>>;
     fn end_input_without_response(&mut self) -> Result<()>;
+    /// Discard this phone visit. Keep new audio queued until the next session is ready.
+    fn end_visit(&mut self) -> Result<()>;
 }
 
 impl Conversation for Realtime {
@@ -273,6 +275,9 @@ impl Conversation for Realtime {
     }
     fn end_input_without_response(&mut self) -> Result<()> {
         self.end_input_without_response()
+    }
+    fn end_visit(&mut self) -> Result<()> {
+        self.end_visit()
     }
 }
 
@@ -872,12 +877,10 @@ fn from_browser(
             None,
             Some(&door),
         );
-        if !browser.left() {
+        if !browser.left() || stopped.load(Ordering::SeqCst) {
             return result;
         }
-        // Whatever the page was in the middle of ends with it.
-        chat.interrupt()?;
-        chat.end_input_without_response()?;
+        chat.end_visit()?;
     }
     Ok(())
 }
@@ -1005,6 +1008,9 @@ mod tests {
         }
         fn end_input_without_response(&mut self) -> Result<()> {
             Ok(())
+        }
+        fn end_visit(&mut self) -> Result<()> {
+            self.interrupt().map(drop)
         }
     }
 

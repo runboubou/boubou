@@ -16,6 +16,8 @@ On a shared computer or behind a proxy, check that `boubou serve --help` lists `
 
 With `--require-key`, every API client needs the printed key, including local apps and previously approved robots. This applies even to model discovery on Liquid. Boubou skips approval prompts and keeps saved approvals for future runs. Browser preflights, the phone page and `/talk` keep their usual rules.
 
+On the Liquid phone page, keep the same `/talk` connection open for follow-ups. Context limits still apply, and LFM2.5 Audio can miss earlier spoken turns. Tapping **Stop** or losing the connection ends the visit, even during a reply. Starting again with the same link opens a fresh conversation.
+
 - **On this computer**, use HTTP or WS on loopback. With the default port, the API base is `http://127.0.0.1:2682/v1` and the Realtime endpoint is `ws://127.0.0.1:2682/v1/realtime`. For [OpenAI Node 7.74.0](https://github.com/runboubou/boubou/issues/170), set the local Realtime base explicitly to `ws://127.0.0.1:2682/v1`. An HTTP base makes this client try WSS.
 - **On the LAN**, omit `--local`. Use the printed HTTPS base or WSS endpoint. The only plaintext exception is an approved address-only robot under the default rules below. A proxy connecting to Boubou over the LAN also needs TLS, even if it sends `X-Forwarded-Proto: https`.
 - **For LAN access with `--self-signed` or `--offline`**, use the printed LAN IP. Both options work with `--require-key`. For HTTPS or WSS by IP, copy `serve/<LAN IP>/certificate.der` from Boubou's cache over a trusted channel. Configure your client to trust that self-signed certificate for this IP. Keep `key.der` private.
