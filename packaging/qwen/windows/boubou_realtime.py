@@ -1,14 +1,15 @@
-"""Assemble the private T1 Realtime application once in a fresh Windows process."""
+"""Run the private T1 Realtime application once in a fresh Windows process."""
 
 import logging
 import os
 import re
+import socket
 import sys
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from subprocess import Popen
-from threading import Event
+from threading import Event, Thread
 from typing import TYPE_CHECKING
 
 import boubou_responses
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from speech_to_speech.api.openai_realtime.pipeline_unit import PipelineUnit
 
 _started = False
+SHUTDOWN_TIMEOUT = 10
 
 
 @dataclass(frozen=True, repr=False)
@@ -65,9 +67,9 @@ def _unit(pipeline, vad_dir, create_model, stop_event, ledger):
 def _prepare(pocket_dir, vad_dir, parakeet_dir, runner_key, link_key):
     # FastAPI imports OpenTelemetry propagators and looks up providers on
     # the first request. The private interpreter has no external plugins.
-    # The SDK and Pocket also read settings at import time.
+    # The SDK, Pocket and websockets also read settings at import time.
     for name in tuple(os.environ):
-        if name.startswith(("OPENAI_", "AZURE_OPENAI_", "OTEL_")) or name in (
+        if name.startswith(("OPENAI_", "AZURE_OPENAI_", "OTEL_", "WEBSOCKETS_")) or name in (
             "FASTAPI_OTEL_AUTO_CONFIGURE",
             "BOUBOU_LINK_KEY", "BOUBOU_REPLY_LANGUAGE", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
             "DEBUG_MIMI", "FIRST_CHUNK_LENGTH_SECONDS", "KPOCKET_TTS_ERROR_WITHOUT_EOS",
@@ -144,3 +146,148 @@ def application(*, server_dir, model_dir, parakeet_dir, pocket_dir, vad_dir, lui
             lifetime.callback(stop_event.set)
 
         yield Realtime(app, unit, stop_event, server.process)
+
+
+def _server(runner, stopping, failed):
+    import uvicorn
+    from uvicorn.lifespan.on import LifespanOn
+
+    async def channel(scope, receive, send):
+        if scope["type"] == "http":
+            await send({"type": "http.response.start", "status": 403,
+                        "headers": [(b"content-length", b"0"), (b"connection", b"close")]})
+            return await send({"type": "http.response.body", "body": b""})
+        if scope["type"] == "websocket" and (scope["raw_path"] != b"/v1/realtime" or stopping()):
+            return await send({"type": "websocket.close", "code": 1008})
+        return await runner.app(scope, receive, send)
+
+    class Lifespan(LifespanOn):
+        async def startup(self):
+            await super().startup()
+            # Uvicorn 0.57.0 checks should_exit on the lifespan, not the
+            # server, between ASGI startup and listening on a supplied socket.
+            if self.shutdown_event.is_set():
+                raise RuntimeError
+            if not self.should_exit and stopping():
+                await self.shutdown()
+                self.should_exit = True
+
+    class Server(uvicorn.Server):
+        async def startup(self, sockets):
+            try:
+                await super().startup(sockets)
+            except Exception:
+                # With a supplied socket Uvicorn skips shutdown if listen fails.
+                failed.set()
+                if self.lifespan.startup_event.is_set() and not self.lifespan.shutdown_event.is_set():
+                    await self.lifespan.shutdown()
+                raise
+
+    config = uvicorn.Config(
+        channel, workers=1, loop="asyncio", http="h11", ws="websockets-sansio", interface="asgi3",
+        lifespan="on", proxy_headers=False, forwarded_allow_ips=[], ws_per_message_deflate=False,
+        log_config=None, access_log=False, server_header=False, timeout_graceful_shutdown=2,
+    )
+    config.load()
+    config.lifespan_class = Lifespan
+    return Server(config)
+
+
+def serve(sock: socket.socket, owner_stop: Event, **options):
+    """Own a reserved socket and run until the owner stops this dedicated process."""
+    with sock:
+        try:
+            sock.set_inheritable(False)
+            host, port = sock.getsockname()
+            if (sock.family != socket.AF_INET or sock.type != socket.SOCK_STREAM
+                    or sock.proto not in (0, socket.IPPROTO_TCP) or host != "127.0.0.1" or not port
+                    or sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+                raise ValueError
+            try:
+                sock.getpeername()
+            except OSError:
+                pass
+            else:
+                raise ValueError
+        except (OSError, ValueError):
+            raise ValueError("Invalid Windows Realtime socket") from None
+        if owner_stop.is_set():
+            return
+        try:
+            _run(sock, owner_stop, options)
+        except (Exception, SystemExit):
+            raise RuntimeError("The Windows T1 Realtime service failed") from None
+
+
+def _run(sock, owner_stop, options):
+    runner = server = None
+    failed, closing, finished = Event(), Event(), Event()
+
+    def work(handler):
+        try:
+            handler.run()
+            if not closing.is_set():
+                failed.set()
+        except BaseException:
+            # Do not let threading.excepthook print private worker errors.
+            failed.set()
+
+    def stopping():
+        if server is not None and server.started and server.lifespan.shutdown_event.is_set():
+            failed.set()
+        if runner is not None and (runner.stop_event.is_set() or runner.model_process.poll() is not None):
+            if not closing.is_set():
+                failed.set()
+        return failed.is_set() or owner_stop.is_set()
+
+    def watch():
+        try:
+            while not closing.wait(0.05) and not stopping():
+                pass
+        except BaseException:
+            failed.set()
+        if server is not None:
+            server.should_exit = True
+        # Uvicorn's grace period excludes the lifespan, native workers and
+        # application cleanup. Never unwind their resources under a live worker.
+        if not finished.wait(SHUTDOWN_TIMEOUT):
+            try:
+                if runner is not None:
+                    runner.model_process.kill()
+            finally:
+                os._exit(1)
+
+    monitor = Thread(target=watch)
+    monitor.start()
+    try:
+        with application(**options) as runner, ExitStack() as workers:
+            try:
+                if len(runner.unit.handlers) != 6:
+                    raise RuntimeError
+                server = _server(runner, stopping, failed)
+                for handler in runner.unit.handlers:
+                    if stopping():
+                        break
+                    worker = Thread(target=work, args=(handler,))
+                    worker.start()
+                    workers.callback(worker.join)
+                if not stopping():
+                    try:
+                        server.run(sockets=[sock])
+                    except SystemExit:
+                        # The pinned server calls sys.exit on lifespan refusal.
+                        if not owner_stop.is_set() or server.lifespan.startup_failed:
+                            raise
+                    if (not owner_stop.is_set() or server.lifespan.error_occurred
+                            or server.lifespan.shutdown_failed):
+                        failed.set()
+            finally:
+                closing.set()
+                sock.close()
+                runner.stop_event.set()
+        if failed.is_set():
+            raise RuntimeError
+    finally:
+        finished.set()
+        closing.set()
+        monitor.join()
