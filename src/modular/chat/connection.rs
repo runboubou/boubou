@@ -1,0 +1,279 @@
+//! One authenticated connection to the private modular runner.
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    io::{self, ErrorKind, Read, Write},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream},
+    thread,
+    time::{Duration, Instant},
+};
+use tungstenite::{Error, HandshakeError, Message, WebSocket, client::IntoClientRequest};
+
+const POLL: Duration = Duration::from_millis(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(crate) struct Connection(WebSocket<Wire>);
+
+impl Connection {
+    /// With an absolute deadline, even reads of continuously arriving fragments
+    /// return control to the liveness check. Unix retains its per-phase waits.
+    pub(crate) fn connect(
+        stream: TcpStream,
+        address: SocketAddr,
+        key: &str,
+        silence_ms: Option<usize>,
+        deadline: Option<Instant>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Self> {
+        ensure!(
+            address.ip() == Ipv4Addr::LOCALHOST && stream.peer_addr().ok() == Some(address),
+            "Invalid private voice endpoint"
+        );
+        let check_until = |until, phase| {
+            check()?;
+            ensure!(Instant::now() < until, "Timed out waiting for {phase}");
+            Ok(())
+        };
+
+        let upgrade = "private WebSocket upgrade";
+        let upgrade_until = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
+        check_until(upgrade_until, upgrade)?;
+        stream
+            .set_nonblocking(true)
+            .map_err(|error| transport("Cannot prepare the private WebSocket", error))?;
+        let mut request = format!("ws://{address}/v1/realtime")
+            .into_client_request()
+            .map_err(|error| transport("Invalid private WebSocket request", error))?;
+        let mut value = tungstenite::http::HeaderValue::from_str(key)
+            .map_err(|error| transport("Invalid private runner credential", error))?;
+        value.set_sensitive(true);
+        request.headers_mut().insert("boubou-runner-key", value);
+
+        let wire = Wire {
+            stream,
+            read_until: deadline.map(poll_until),
+        };
+        check_until(upgrade_until, upgrade)?;
+        let mut handshake = tungstenite::client(request, wire);
+        let (socket, _) = loop {
+            check_until(upgrade_until, upgrade)?;
+            match handshake {
+                Ok(connected) => break connected,
+                Err(HandshakeError::Failure(error)) => {
+                    let phase = "The modular voice runner rejected the WebSocket";
+                    if cfg!(windows)
+                        && let Error::Http(response) = &error
+                    {
+                        bail!("{phase} (HTTP {})", response.status().as_u16());
+                    }
+                    return Err(transport(phase, error));
+                }
+                Err(HandshakeError::Interrupted(mut pending)) => {
+                    thread::sleep(POLL);
+                    check_until(upgrade_until, upgrade)?;
+                    pending.get_mut().get_mut().read_until = deadline.map(poll_until);
+                    handshake = pending.handshake();
+                }
+            }
+        };
+
+        let mut connection = Self(socket);
+        if deadline.is_none() {
+            connection.set_io_timeouts()?;
+        }
+        let created = connection.wait_for("session.created", deadline, check_until)?;
+        let id = created["session"]["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("The modular voice runner did not identify its session")?;
+        let mut detection = json!({"type":"server_vad","interrupt_response":true});
+        if let Some(ms) = silence_ms {
+            detection["silence_duration_ms"] = ms.into();
+        }
+        let format = json!({"type":"audio/pcm","rate":24000});
+        // Omit the input format to retain the runner's private 16 kHz default.
+        let update = json!({"type":"session.update","session":{"type":"realtime","audio":{
+            "input":{"turn_detection":detection},
+            "output":{"format":format}
+        }}});
+        let update_until = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+        check_until(update_until, "session.update")?;
+        let sent = connection.0.send(message(update));
+        match sent {
+            Err(ref error) if deadline.is_some() && would_wait(error) => {
+                // Tungstenite has queued the frame. Flush it without sending a second update.
+                loop {
+                    thread::sleep(POLL);
+                    check_until(update_until, "session.update")?;
+                    match connection.0.flush() {
+                        Ok(()) => break,
+                        Err(ref error) if would_wait(error) => continue,
+                        Err(error) => return Err(transport("Cannot send session.update", error)),
+                    }
+                }
+            }
+            result => result.map_err(|error| transport("Cannot send session.update", error))?,
+        }
+        let updated = connection.wait_for("session.updated", deadline, check_until)?;
+        let session = &updated["session"];
+        ensure!(
+            session["id"] == id,
+            "The modular voice runner acknowledged a different session"
+        );
+        let accepted = &session["audio"]["output"]["format"];
+        ensure!(
+            accepted["type"] == format["type"] && accepted["rate"] == format["rate"],
+            "The modular voice runner did not accept 24 kHz PCM output"
+        );
+        let accepted = &session["audio"]["input"]["turn_detection"];
+        ensure!(
+            detection
+                .as_object()
+                .unwrap()
+                .iter()
+                .all(|(key, value)| &accepted[key] == value),
+            "The modular voice runner did not accept the requested turn detection"
+        );
+        if let Some(until) = deadline {
+            connection.set_io_timeouts()?;
+            check_until(until, "session.updated")?;
+        } else {
+            check()?;
+        }
+        Ok(connection)
+    }
+
+    fn set_io_timeouts(&mut self) -> Result<()> {
+        let wire = self.0.get_mut();
+        wire.read_until = None;
+        let stream = &wire.stream;
+        stream
+            .set_nonblocking(false)
+            .and_then(|()| stream.set_read_timeout(Some(POLL)))
+            .and_then(|()| stream.set_write_timeout(Some(WRITE_TIMEOUT)))
+            .map_err(|error| transport("Cannot configure the private WebSocket", error))
+    }
+
+    fn wait_for(
+        &mut self,
+        kind: &'static str,
+        deadline: Option<Instant>,
+        check_until: impl Fn(Instant, &'static str) -> Result<()>,
+    ) -> Result<Value> {
+        let until = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+        loop {
+            check_until(until, kind)?;
+            self.0.get_mut().read_until = deadline.map(poll_until);
+            let event = self
+                .read()
+                .with_context(|| format!("While awaiting {kind}"))?;
+            if let Some(event) = event {
+                match event["type"].as_str() {
+                    Some("error") if cfg!(windows) => {
+                        bail!("The modular voice runner rejected setup while awaiting {kind}")
+                    }
+                    Some("error") => bail!(
+                        "Modular runtime while awaiting {kind}: {}",
+                        event["error"]["message"]
+                    ),
+                    Some(found) if found == kind => {
+                        check_until(until, kind)?;
+                        return Ok(event);
+                    }
+                    Some("session.updated") => bail!("Unsolicited session.updated"),
+                    _ => {}
+                }
+            } else if deadline.is_some() {
+                thread::sleep(POLL);
+            }
+        }
+    }
+
+    pub(crate) fn read(&mut self) -> Result<Option<Value>> {
+        match self.0.read() {
+            Ok(Message::Text(text)) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|error| transport("Invalid Realtime event JSON", error)),
+            Ok(Message::Ping(_)) => match self.0.flush() {
+                Err(ref error) if self.0.get_ref().read_until.is_some() && would_wait(error) => {
+                    Ok(None)
+                }
+                result => result.map(|()| None).map_err(|error| {
+                    transport("Cannot acknowledge the private WebSocket ping", error)
+                }),
+            },
+            Ok(Message::Close(_)) => bail!("The modular voice runner closed the conversation"),
+            Ok(_) => Ok(None),
+            Err(ref error) if would_wait(error) => Ok(None),
+            Err(error) => Err(transport(
+                "Lost connection to the modular voice runner",
+                error,
+            )),
+        }
+    }
+
+    pub(crate) fn send_event(&mut self, event: Value) -> Result<()> {
+        self.0
+            .send(message(event))
+            .map_err(|error| transport("Cannot send to the modular voice runner", error))
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let _ = self.0.get_ref().stream.shutdown(Shutdown::Both);
+    }
+
+    #[cfg(all(unix, test))]
+    pub(super) fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.0.get_ref().stream.peer_addr()
+    }
+}
+
+fn message(value: Value) -> Message {
+    Message::Text(value.to_string().into())
+}
+
+fn would_wait(error: &Error) -> bool {
+    matches!(error, Error::Io(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+}
+
+fn transport(phase: &'static str, error: impl Into<anyhow::Error>) -> anyhow::Error {
+    if cfg!(windows) {
+        // The underlying error can carry HTTP headers, bodies or event contents.
+        anyhow::anyhow!("{phase}")
+    } else {
+        error.into().context(phase)
+    }
+}
+
+fn poll_until(deadline: Instant) -> Instant {
+    deadline.min(Instant::now() + POLL)
+}
+
+struct Wire {
+    stream: TcpStream,
+    read_until: Option<Instant>,
+}
+
+impl Read for Wire {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.read_until.is_some_and(|until| Instant::now() >= until) {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Wire {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+#[cfg(test)]
+#[path = "connection/tests.rs"]
+mod tests;

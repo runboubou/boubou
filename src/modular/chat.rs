@@ -13,7 +13,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    io::{self, BufRead, BufReader, ErrorKind, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::process::CommandExt,
@@ -26,7 +26,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tungstenite::{Message, WebSocket, client::IntoClientRequest};
+mod connection;
+
+use connection::Connection;
 
 /// One append per 100 ms bounds the message rate without noticeably delaying turns.
 const APPEND_SAMPLES: usize = 1_600;
@@ -312,7 +314,7 @@ impl Drop for Server {
 }
 
 pub(crate) struct Session {
-    socket: WebSocket<TcpStream>,
+    connection: Connection,
     outgoing: Vec<i16>,
     response: Option<String>,
     /// A reply the user talked over. Its late audio and text are discarded.
@@ -353,65 +355,19 @@ impl Session {
         push_to_talk: bool,
         stopped: &AtomicBool,
     ) -> Result<Self> {
-        stream.set_nonblocking(true)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut request = format!("ws://{address}/v1/realtime").into_client_request()?;
-        let mut value = tungstenite::http::HeaderValue::from_str(key)?;
-        value.set_sensitive(true);
-        request.headers_mut().insert("boubou-runner-key", value);
-        let mut handshake = tungstenite::client(request, stream);
-        let (socket, _) = loop {
-            crate::check_cancel(stopped)?;
-            ensure!(
-                Instant::now() < deadline,
-                "Modular runtime WebSocket handshake timed out"
-            );
-            match handshake {
-                Ok(connected) => break connected,
-                Err(tungstenite::HandshakeError::Failure(error)) => {
-                    return Err(error)
-                        .context("The modular voice runner rejected the voice session");
-                }
-                Err(tungstenite::HandshakeError::Interrupted(pending)) => {
-                    thread::sleep(Duration::from_millis(10));
-                    handshake = pending.handshake();
-                }
-            }
-        };
-        socket.get_ref().set_nonblocking(false)?;
-        socket
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(10)))?;
-        socket
-            .get_ref()
-            .set_write_timeout(Some(Duration::from_secs(3)))?;
-        let mut session = Self {
-            socket,
+        // A held turn ends at MAX_TURN_SAMPLES, at 16 samples a millisecond.
+        let silence = push_to_talk.then_some(MAX_TURN_SAMPLES / 16);
+        let connection = Connection::connect(stream, address, key, silence, None, || {
+            crate::check_cancel(stopped)
+        })?;
+        Ok(Self {
+            connection,
             outgoing: Vec::new(),
             response: None,
             muted: None,
             push_to_talk,
             held: false,
-        };
-        session.wait_for("session.created", stopped)?;
-        let mut detection = json!({"type":"server_vad","interrupt_response":true});
-        if push_to_talk {
-            // The runner still finds the speech in held audio, but no pause can end a turn: held
-            // turns end by MAX_TURN_SAMPLES, at 16 a millisecond.
-            detection["silence_duration_ms"] = (MAX_TURN_SAMPLES / 16).into();
-        }
-        session.send_event(
-            json!({"type":"session.update","session":{"type":"realtime","audio":{
-                "input":{"turn_detection":detection},
-                "output":{"format":{"type":"audio/pcm","rate":24000}}
-            }}}),
-        )?;
-        let updated = session.wait_for("session.updated", stopped)?;
-        ensure!(
-            updated["session"]["audio"]["output"]["format"]["rate"] == 24000,
-            "The modular voice runner did not accept 24 kHz speech output"
-        );
-        Ok(session)
+        })
     }
 
     /// Keep server VAD clocked with silence when the local speech gate is shut or no key is held.
@@ -453,7 +409,7 @@ impl Session {
         captured: &Receiver<CaptureFrame>,
     ) -> Result<()> {
         // The runner lets go of this conversation once its connection ends.
-        let _ = self.socket.get_ref().shutdown(std::net::Shutdown::Both);
+        self.connection.shutdown();
         *self = handoff(captured, || server.session(push_to_talk, stopped))?;
         Ok(())
     }
@@ -563,44 +519,12 @@ impl Session {
         })
     }
 
-    fn wait_for(&mut self, kind: &str, stopped: &AtomicBool) -> Result<Value> {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            crate::check_cancel(stopped)?;
-            ensure!(Instant::now() < deadline, "Timed out waiting for {kind}");
-            if let Some(event) = self.read()? {
-                if event["type"] == "error" {
-                    bail!("Modular runtime: {}", event["error"]["message"]);
-                }
-                if event["type"] == kind {
-                    return Ok(event);
-                }
-            }
-        }
-    }
-
     pub(crate) fn read(&mut self) -> Result<Option<Value>> {
-        match self.socket.read() {
-            Ok(Message::Text(text)) => Ok(Some(serde_json::from_str(&text)?)),
-            Ok(Message::Ping(_)) => {
-                self.socket.flush()?;
-                Ok(None)
-            }
-            Ok(Message::Close(_)) => bail!("The modular voice runner closed the conversation"),
-            Ok(_) => Ok(None),
-            Err(tungstenite::Error::Io(e))
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-            {
-                Ok(None)
-            }
-            Err(e) => Err(e).context("Lost connection to the modular voice runner"),
-        }
+        self.connection.read()
     }
 
     pub(crate) fn send_event(&mut self, value: Value) -> Result<()> {
-        self.socket
-            .send(Message::Text(value.to_string().into()))
-            .context("Cannot send to the modular voice runner")
+        self.connection.send_event(value)
     }
 }
 
@@ -651,7 +575,9 @@ pub(super) fn from_browser(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::ErrorKind;
     use std::sync::{Arc, atomic::Ordering};
+    use tungstenite::{Message, WebSocket};
 
     #[test]
     fn opening_a_game_session_drains_more_than_one_microphone_queue() {
@@ -897,14 +823,17 @@ time.sleep(20)
 
     /// Completes session setup as the runner does, and returns the turn detection asked for.
     fn set_up(socket: &mut WebSocket<TcpStream>) -> Value {
-        send(socket, json!({"type":"session.created","session":{}}));
+        send(
+            socket,
+            json!({"type":"session.created","event_id":"created","session":{"id":"session-1","type":"realtime"}}),
+        );
         let update = receive(socket);
         let audio = &update["session"]["audio"];
         assert_eq!(audio["input"]["turn_detection"]["type"], "server_vad");
         assert_eq!(audio["input"]["turn_detection"]["interrupt_response"], true);
         send(
             socket,
-            json!({"type":"session.updated","session":{"audio":{"output":audio["output"]}}}),
+            json!({"type":"session.updated","event_id":"updated","session":{"id":"session-1","type":"realtime","audio":audio}}),
         );
         audio["input"]["turn_detection"].clone()
     }
@@ -1068,7 +997,7 @@ time.sleep(20)
                     let _ = socket.read();
                 });
                 let mut server = Server {
-                    address: session.socket.get_ref().peer_addr()?,
+                    address: session.connection.peer_addr()?,
                     channel: None,
                     child: Command::new("sleep").arg("15").process_group(0).spawn()?,
                     output: Arc::default(),
