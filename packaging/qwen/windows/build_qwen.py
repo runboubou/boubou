@@ -16,7 +16,7 @@ def require_new(output):
         output.lstat()
     except FileNotFoundError:
         return
-    raise FileExistsError(f"Qwen output already exists: {output}")
+    raise FileExistsError(f"Output already exists: {output}")
 
 
 def publish(stage, output):
@@ -35,7 +35,7 @@ def publish(stage, output):
         raise OSError(error, os.strerror(error), output)
 
 
-def build(source, output):
+def new_output(output):
     if ".." in output.parts:
         # Check each name before following it. Even absent/../model/tmp/..
         # can hide a dangling link at model from a direct lstat.
@@ -47,6 +47,11 @@ def build(source, output):
         parent = output.parent.resolve()
         output = parent.parent if output.name == ".." else parent / output.name
     require_new(output)
+    return output
+
+
+def build(source, output):
+    output = new_output(output)
     info = source.lstat()
     if not stat.S_ISREG(info.st_mode) or is_reparse_point(info):
         raise ValueError(f"Expected a regular file: {source.name}")
