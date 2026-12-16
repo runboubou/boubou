@@ -29,7 +29,7 @@ const MIN_LOOP_WORDS: usize = 4;
 enum Phase {
     Idle,
     Renewing {
-        worker: JoinHandle<Result<Realtime>>,
+        worker: JoinHandle<Result<(Realtime, Duration)>>,
         stopped: Arc<AtomicBool>,
         since: Instant,
     },
@@ -191,6 +191,7 @@ impl Realtime {
         let profile = self.profile;
         let stopped = Arc::new(AtomicBool::new(false));
         let signal = stopped.clone();
+        let since = Instant::now();
         // b11960 has no history-delete event. Closing releases its sole slot;
         // waiting for a fresh session must not block microphone capture or keys.
         let worker = thread::Builder::new()
@@ -198,13 +199,15 @@ impl Realtime {
             .spawn(move || {
                 let _ = socket.close(None);
                 drop(socket);
-                Self::connect(&address, profile, &signal).context("Cannot renew Liquid context")
+                let session = Self::connect(&address, profile, &signal)
+                    .context("Cannot renew Liquid context")?;
+                Ok((session, since.elapsed()))
             })
             .context("Cannot start Liquid context renewal")?;
         self.phase = Phase::Renewing {
             worker,
             stopped,
-            since: Instant::now(),
+            since,
         };
         crate::trace(
             "context.renewing",
@@ -343,11 +346,16 @@ impl Realtime {
 
     pub fn poll(&mut self) -> Result<Option<Output>> {
         if let Phase::Renewing { worker, since, .. } = &self.phase {
-            ensure!(
-                !self.between_visits || since.elapsed() < FRESH_SESSION_TIMEOUT,
-                "Timed out starting a fresh Liquid session for the next browser"
-            );
+            let check_deadline = |elapsed| {
+                ensure!(
+                    !self.between_visits || elapsed < FRESH_SESSION_TIMEOUT,
+                    "Timed out starting a fresh Liquid session for the next browser"
+                );
+                Ok(())
+            };
+            let waited = since.elapsed();
             if !worker.is_finished() {
+                check_deadline(waited)?;
                 thread::sleep(Duration::from_millis(10));
                 return Ok(None);
             }
@@ -355,10 +363,13 @@ impl Realtime {
             else {
                 unreachable!();
             };
-            let notify = !self.between_visits;
-            *self = worker
+            // Terminal input can delay polling after the worker confirmed the session.
+            let (session, elapsed) = worker
                 .join()
                 .map_err(|_| anyhow!("Liquid context renewal worker failed"))??;
+            check_deadline(elapsed)?;
+            let notify = !self.between_visits;
+            *self = session;
             crate::trace("context.renewed", format_args!(""));
             return Ok(notify.then_some(Output::ContextCleared));
         }
@@ -873,6 +884,16 @@ mod tests {
             turn(&mut client);
             turn(&mut client);
             crate::Conversation::end_visit(&mut client).unwrap();
+            let Phase::Renewing { worker, since, .. } = &mut client.phase else {
+                panic!("Expected a fresh session");
+            };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !worker.is_finished() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Simulate a late poll without delaying the worker's confirmation.
+            *since -= FRESH_SESSION_TIMEOUT;
             wait_for_next_visit(&mut client);
             client.append_audio(&[2; 320]).unwrap();
             client.end_visit().unwrap();
