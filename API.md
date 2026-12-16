@@ -26,7 +26,7 @@ Liquid returns its catalog ID and the current phone status. For example, an idle
 
 During a phone visit, `state` is `busy`. The read runs no inference and reserves no slot. In either state, `/models` lists no models and the three `null` operations are unavailable to apps. The phone page still works.
 
-Refresh on connection, configuration changes or a capability error. Stop on an unknown API version. Only a discovery `404` allows a compatibility check with `GET /models` using the same credentials. Modular profiles currently return this `404`, as can older servers.
+Refresh on connection, configuration changes or a capability error. Stop on an unknown API version. Only a readable `404` response to `GET /capabilities` allows a compatibility check with `GET /models` using the same credentials. Modular profiles currently return this `404`, as can older servers. If the browser reports a network error or blocks the preflight, stop.
 
 For that fallback, independently verify that you trust the local installation and that `/models` lists `boubou`. Use only buffered WAV speech with the default voice listed first by `/audio/voices`. Stop if you need an exact voice. Never fall back after denial, infer support from a version string or probe with personal content.
 
