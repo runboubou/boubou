@@ -184,7 +184,7 @@ def arguments(model_id, cache, manifest, work):
 
 
 def configure_server():
-    """Only a built-in speaker can be named in a reading. Other IDs keep the startup voice."""
+    """Apply the reading's chosen speaker or restore the startup voice for a conversation."""
     from mlx_audio.tts.utils import load_model
     from speech_to_speech.api.openai_realtime import server
     from speech_to_speech.pipeline.messages import EndOfResponse
@@ -208,8 +208,9 @@ def configure_server():
         def named(sentence):
             if isinstance(sentence, EndOfResponse):
                 return process(sentence)
-            # A streamed response outlives its HTTP endpoint. Each queued sentence carries the name.
-            asked = SPEAKERS.get(getattr(sentence, "speaker", ""))
+            # A streamed response outlives its endpoint. The speaker on each sentence
+            # is already the engine name from the public inventory.
+            asked = getattr(sentence, "speaker", None)
             # Upstream keeps a speaker until a conversation ends, and a reading is none.
             if asked:
                 reader.speaker, reader.language = asked, reading
