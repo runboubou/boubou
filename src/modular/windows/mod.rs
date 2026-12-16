@@ -11,3 +11,7 @@ mod connection;
 #[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod runner;
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod adapter;
