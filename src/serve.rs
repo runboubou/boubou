@@ -1394,6 +1394,7 @@ enum Refusal {
     Busy,
     QueueFull,
     QueueTimeout,
+    BodyTooLarge,
 }
 
 impl Refusal {
@@ -1462,6 +1463,11 @@ impl Refusal {
                 "409 Conflict",
                 "busy",
                 "Wait for the current request or conversation to finish.",
+            ),
+            Self::BodyTooLarge => (
+                "413 Content Too Large",
+                "body_too_large",
+                "Send at most 64 KiB to /audio/speech and 26 MiB to /audio/transcriptions.",
             ),
             Self::QueueFull => (
                 "429 Too Many Requests",
@@ -1647,6 +1653,9 @@ fn answer(
             }
             (Route::Speech | Route::Transcriptions, Service::Modular(api)) => {
                 let end = if let Some(post) = upload::Post::new(api, path, &parsed) {
+                    if post.too_large() {
+                        return refuse(Refusal::BodyTooLarge, &mut stream);
+                    }
                     socket.set_read_timeout(Some(WAITING))?;
                     let turn = match desk.turn(&mut stream, &mut request)? {
                         Ok(turn) => turn,
@@ -1664,6 +1673,7 @@ fn answer(
                 return match end {
                     upload::End::Done => Ok(None),
                     upload::End::BadFraming => refuse(Refusal::Framing, &mut stream),
+                    upload::End::TooLarge => refuse(Refusal::BodyTooLarge, &mut stream),
                     upload::End::EarlyReply => {
                         let _ = finish_refused_upload(socket);
                         Ok(None)
