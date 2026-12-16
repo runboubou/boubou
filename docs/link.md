@@ -120,25 +120,25 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | Mailbox | Realtime |
 | --- | --- |
 | `hello.instructions` | `session.update` with `session.instructions` |
-| `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. A response's `tools:[]` temporarily clears the selection. |
+| `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. Explicit requests with no eligible tools send `tools:[]` and `tool_choice:"none"` for one response, leaving session tools unchanged. |
 | `hello.voices` and `hello.fallback` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |
 | `state` | A separate user `input_text` starting with `[context, not said by the user]` followed by the JSON object |
 | `turn.input` or held speech | A user `message` with `input_text`, or input audio |
-| `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts and optional `(call ID)`. Request a response with `tools:[]`. |
+| `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts and optional `(call ID)`. Request a response with `tools:[]` and `tool_choice:"none"`. |
 | `say` | `response.output_audio_transcript.delta` or `response.output_text.delta`, with audio in `response.output_audio.delta` |
-| `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. |
+| `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. For a `done` or `failed` follow-up, use the same response overrides as for an event. |
 | `cancel` | `response.cancel` |
 | `ask` and `answer` | An explicit text-only `response.create` outside the conversation, text deltas and `response.done` |
 
 The modular runner keeps its reply-language rule for speech and text. Spoken replies also keep the speaking rules, treat marked items as background and use the user's latest words to decide whether to call a tool.
 
-On a socket, wait for `session.updated`, each `conversation.item.created` receipt and the previous `response.done` before requesting a reply. To make an isolated request, send all five fields together.
+On a socket, wait for `session.updated`, each `conversation.item.created` receipt and the previous `response.done` before requesting a reply. To make an isolated request, send all six fields together.
 
 ```json
-{"type":"response.create","response":{"conversation":"none","output_modalities":["text"],"instructions":"Reply with the room number only.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"West wing.\nRoom 41."}]}],"tools":[]}}
+{"type":"response.create","response":{"conversation":"none","output_modalities":["text"],"instructions":"Reply with the room number only.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"West wing.\nRoom 41."}]}],"tools":[],"tool_choice":"none"}}
 ```
 
-`conversation:"none"` prevents history writes. Explicit `input` prevents history reads. Explicit `instructions` and `tools` prevent inheritance. Collect `response.output_text.delta` for the ID from `response.created`. Only `response.done` with `completed` commits the answer. Discard output on `cancelled`, `failed` or `incomplete`. An error rejecting a create can arrive before any response ID is assigned. After cancellation wait for the terminal event, even if cancellation raced `response.created`.
+`conversation:"none"` prevents history writes. Explicit `input` prevents history reads. Explicit `instructions`, `tools` and `tool_choice` prevent inheritance. Collect `response.output_text.delta` for the ID from `response.created`. Only `response.done` with `completed` commits the answer. Discard output on `cancelled`, `failed` or `incomplete`. An error rejecting a create can arrive before any response ID is assigned. After cancellation wait for the terminal event, even if cancellation raced `response.created`.
 
 The mailbox waits for the runner to confirm each session update and conversation item before requesting a reply. BouBou closes the link if the runner rejects the settings, input or action result, or if an update, item or cancellation goes unacknowledged for ten seconds. Start a fresh epoch after a disconnect. Never resend the unfinished work.
 

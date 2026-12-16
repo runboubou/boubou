@@ -185,7 +185,7 @@ On modular profiles, your client decides whether to request a follow-up. When yo
 
 Return each result once with `conversation.item.create`. Set the item's `type` to `function_call_output`, reuse the original `call_id` and send `output` as a string. Boubou records the result and sends `conversation.item.created` without starting another model request.
 
-Wait for a receipt for every result. If you need a reply, send one `{"type":"response.create","response":{"tools":[]}}` for the batch. This clears tools for that reply only. Skip the follow-up if the action only started or was cancelled.
+Wait for a receipt for every result. If you need a reply, send one `{"type":"response.create","response":{"tools":[],"tool_choice":"none"}}` for the batch. This clears tools for that reply only. Skip the follow-up if the action only started or was cancelled.
 
 ## Interrupting a Realtime reply
 

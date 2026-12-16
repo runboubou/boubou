@@ -1122,7 +1122,7 @@ impl Epoch {
                 Next::Reply(reply) if reply.r#gen >= self.r#gen => {
                     let response = if reply.tools.is_empty() {
                         // An event or follow-up can disable tools for just this reply.
-                        json!({"tools": []})
+                        json!({"tools": [], "tool_choice": "none"})
                     } else {
                         self.offer(&reply.tools, out, now);
                         if !self.receipts.is_empty() {
@@ -1139,13 +1139,14 @@ impl Epoch {
             }
         }
         if let Some((ask, deadline)) = self.ask.take() {
-            // "none" prevents history writes. The other fields also prevent reading
-            // history, inheriting instructions or tools, and generating speech.
+            // `conversation: "none"` prevents history writes. The other fields prevent
+            // history reads, inherited instructions and tool settings, and speech.
             let response = json!({
                 "conversation": "none",
                 "output_modalities": ["text"],
                 "instructions": ask.instructions,
                 "tools": [],
+                "tool_choice": "none",
                 "input": [user_message(&ask.input)],
             });
             self.request(Target::Ask(ask.id), response, out, deadline);
