@@ -15,6 +15,8 @@ TALK = ("just reply in words: chatting, greeting, asking or answering a question
 class Decider:
     """Score one turn with the pinned R2-S1 encoder. The first option is always private."""
 
+    _cold = True
+
     def __init__(self, directory, device, *, gate):
         import torch
         from safetensors.torch import load_file
@@ -57,8 +59,11 @@ class Decider:
         except BaseException:
             gate.release()
             raise
+        # CUDA can spend several seconds initializing on this worker's first call.
+        timeout = 10 if self._cold and self.device == "cuda" else 5
+        self._cold = False
         pending.add_done_callback(lambda _: gate.release())
-        return pending.result(timeout=5)
+        return pending.result(timeout=timeout)
 
     def _score(self, words, history, state, tools):
         """Share one prefix and question. No option sees any other option."""
