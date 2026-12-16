@@ -2,6 +2,7 @@
 //! second launch only asks the first one to show itself. It turns Start with Windows on at the
 //! first launch, then waits in the notification area until Quit.
 
+mod icon;
 mod startup;
 mod tray;
 
