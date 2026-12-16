@@ -18,10 +18,18 @@ fn schema_matches_the_meta_schema() {
         let nested = serde_json::json!({"properties": {"x": top.clone()}});
         for (place, candidate) in [("top", top), ("nested", nested)] {
             if schema(&candidate) != valid {
-                wrong.push(format!("{place} {keyword}: {value} should be valid: {valid}"));
+                wrong.push(format!(
+                    "{place} {keyword}: {value} should be valid: {valid}"
+                ));
             }
         }
     }
     assert_eq!(rows.len(), 371);
-    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), 2 * rows.len(), wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "{} of {}:\n{}",
+        wrong.len(),
+        2 * rows.len(),
+        wrong.join("\n")
+    );
 }
