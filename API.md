@@ -153,6 +153,8 @@ With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets it
 
 Audio POSTs take turns in arrival order. Up to eight can wait behind the active one. A ninth gets `429 queue_full` with `Retry-After: 1`, and a POST still waiting after 30 seconds gets `503 queue_timeout`. Neither reaches the voice runner, so you can send the request again. While a Realtime visit or phone call is live, an audio POST gets `409 busy` instead of waiting.
 
+Once a POST has its turn, its body must keep moving. If the body stops for 30 seconds before it is complete, Boubou answers `408 upload_timeout` and the voice runner never gets the whole request. Time spent waiting in line does not count. A reply that is not streamed, and every transcription, arrives only when the work is done, so Boubou waits for it. Once a reply has started, if it stops for 300 seconds, Boubou closes the connection, so a streamed reply ends without its last chunk.
+
 Boubou forwards one operation, its content type and the framed body to the local voice runner. The URL query and client credentials stay at the gateway. Keep secrets out of the body, which passes through unchanged.
 
 ### Completing a reading
@@ -268,6 +270,7 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 | 413 `audio_too_long` | Split the recording into parts of at most 600 seconds. |
 | 429 `queue_full` | Eight audio POSTs are already waiting. Retry after the seconds in `Retry-After`. |
 | 503 `queue_timeout` | The POST waited 30 seconds without its turn and was not started. Try again later. |
+| 408 `upload_timeout` | Keep sending the body without a 30-second pause. The voice runner did not get the whole request, so you can send it again. |
 | 500 `inference_failed` | Speech synthesis failed before audio was sent, or recognition failed. Ask the owner to check the voice or recognition model before trying again. |
 
 For both audio POSTs, disable automatic retries in the OpenAI SDK (`max_retries=0` in Python or `maxRetries: 0` in JavaScript). If the reply is lost, the work may already have started.

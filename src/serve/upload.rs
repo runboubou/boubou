@@ -4,12 +4,18 @@ use super::{Api, MAX_HTTP_HEAD, MAX_MESSAGE, Stamped, Stream, receive, relay_tim
 use std::{
     io::{self, Write},
     net::{Shutdown, TcpStream},
+    time::{Duration, Instant},
 };
 
 /// The most JSON a reading takes.
 pub(super) const MAX_SPEECH_BODY: u64 = 64 * 1024;
 /// A 25 MiB recording and its multipart framing.
 pub(super) const MAX_TRANSCRIPTION_BODY: u64 = 26 * 1024 * 1024;
+/// How long an unfinished body may go without a byte from the client. Waiting in line does not count.
+pub(super) const UPLOAD_IDLE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// How long a response the runner has started may go without a byte. Before it starts, a reply
+/// that is not streamed sends nothing until the work is done, so only the runner can see progress.
+pub(super) const RUNNER_IDLE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 
 pub(super) struct Post<'a> {
     api: &'a Api,
@@ -28,6 +34,10 @@ pub(super) enum End {
     EarlyReply,
     BadFraming,
     TooLarge,
+    /// The body stopped arriving before it was complete.
+    UploadTimeout,
+    /// The runner stayed silent partway through its response. Closing shows the reply is cut short.
+    Stalled,
 }
 
 /// What follows the remaining payload bytes. Never pass chunk metadata through.
@@ -144,6 +154,10 @@ impl<'a> Post<'a> {
         let mut client = Stamped::new(stream, Some(cors.as_bytes()), None);
         let mut early_reply = false;
         let mut buffer = [0; 16 * 1024];
+        // When the client last sent body bytes, counting from its turn rather than its arrival,
+        // and when the runner last sent part of a response it has started.
+        let mut uploaded = Instant::now();
+        let mut replied = None;
         loop {
             if self.complete() && !self.output.is_empty() {
                 // A program can send its whole body and leave while waiting for its turn.
@@ -177,6 +191,9 @@ impl<'a> Post<'a> {
             if !reply.is_empty() {
                 client.write_all(reply)?;
                 client.flush()?;
+                if client.final_started() {
+                    replied = Some(Instant::now());
+                }
                 if client.final_started() && !self.complete() && !early_reply {
                     // No more request bytes will follow. The runner may wait for EOF
                     // before closing its side of the response.
@@ -194,6 +211,17 @@ impl<'a> Post<'a> {
                 // Never prepend an unfinished runner status line to our error.
                 client.head.clear();
                 return Ok(self.failure());
+            } else if bytes.is_some_and(|b| !b.is_empty()) {
+                // Over TLS this counts a record once it is complete, not each byte of it.
+                uploaded = Instant::now();
+            }
+            if let Some(since) = replied {
+                if since.elapsed() > RUNNER_IDLE {
+                    return Ok(End::Stalled);
+                }
+            } else if !self.complete() && uploaded.elapsed() > UPLOAD_IDLE {
+                client.head.clear();
+                return Ok(End::UploadTimeout);
             }
         }
     }

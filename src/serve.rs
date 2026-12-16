@@ -1449,6 +1449,7 @@ enum Refusal {
     QueueFull,
     QueueTimeout,
     BodyTooLarge,
+    UploadTimeout,
 }
 
 impl Refusal {
@@ -1532,6 +1533,11 @@ impl Refusal {
                 "503 Service Unavailable",
                 "queue_timeout",
                 "The request waited too long for its turn. Try again later.",
+            ),
+            Self::UploadTimeout => (
+                "408 Request Timeout",
+                "upload_timeout",
+                "The upload stopped for 30 seconds before it was complete. Send it again.",
             ),
         };
         let kind = match self {
@@ -1729,6 +1735,8 @@ fn answer(
                     upload::End::Done => Ok(None),
                     upload::End::BadFraming => refuse(Refusal::Framing, &mut stream),
                     upload::End::TooLarge => refuse(Refusal::BodyTooLarge, &mut stream),
+                    upload::End::UploadTimeout => refuse(Refusal::UploadTimeout, &mut stream),
+                    upload::End::Stalled => Ok(None),
                     upload::End::EarlyReply => {
                         let _ = finish_refused_upload(socket);
                         Ok(None)
