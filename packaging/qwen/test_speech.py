@@ -7,6 +7,7 @@ import os
 import runpy
 import sys
 import wave
+from contextlib import redirect_stdout
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
@@ -59,7 +60,12 @@ class Kitten(KittenTTSHandler):
         self.voice = "Kiki"
 
     def process(self, sentence):
-        yield self._resolve_voice(sentence), "english"
+        if sentence.text == "Empty.":
+            yield np.empty(0, dtype="<i2")
+        elif sentence.text == "Odd.":
+            yield b"\x01"
+        else:
+            yield self._resolve_voice(sentence), "english"
 
 
 async def check_access(app):
@@ -342,6 +348,22 @@ async def check(handler, names, folder, language):
     assert unit.cancel_scope.generation == current and unit.output_queue.empty()
     unit.session = None
 
+    # A worker can take another sentence before the HTTP task reads a failure.
+    # Some speakers report it directly to the queue, others yield no usable PCM.
+    for text in (["Failed.", "Empty.", "Odd."] if handler is Kitten else ["Failed."]):
+        task, _, received = post(input=f"First. {text} Skipped.")
+        initial, broken, skipped, end = await take(), await take(), await take(), await take()
+        emit(initial, first)
+        if text == "Failed.":
+            voice.queue_out.put(ResponseFailedEvent(response_key=broken.response_key, message="PRIVATE"))
+        else:
+            for block in voice.process(broken):
+                emit(broken, block)
+        assert not list(voice.process(skipped))
+        emit(end, AUDIO_RESPONSE_DONE)
+        await task
+        failed(received)
+
     task, _, received = post(input="Empty.", stream=True)
     await take()
     emit(await take(), AUDIO_RESPONSE_DONE)
@@ -351,7 +373,9 @@ async def check(handler, names, folder, language):
     await task
     assert (await received.get())["status"] == 400 and voice.queue_in.empty()
     if handler is Qwen and language == "english":
-        await check_failures(voice, post, unit, "Vivian" if named_voices else default)
+        with redirect_stdout(io.StringIO()) as output:
+            await check_failures(voice, post, unit, "Vivian" if named_voices else default)
+        assert "Partial." not in output.getvalue() and "Next." not in output.getvalue()
 
 
 if __name__ == "__main__":

@@ -957,6 +957,8 @@ def read_aloud():
     from nltk import sent_tokenize
     from scipy.signal import resample_poly
     from speech_to_speech.api.openai_realtime import server
+    from speech_to_speech.pipeline.console import console
+    from speech_to_speech.pipeline.events import ResponseFailedEvent
     from speech_to_speech.pipeline.messages import (
         AUDIO_RESPONSE_DONE, EndOfResponse, Transcription, TTSInput, VADAudio,
     )
@@ -1030,11 +1032,19 @@ def read_aloud():
             if not isinstance(item, Sentence):
                 yield from process(item)
                 return
+            if item.response_key == mouth.failed:
+                return
             finished, heard = not qwen, False
-            for block in process(item):
-                if len(block):
-                    heard = True
-                    yield block
+            # The pinned handlers print the input as a conversation transcript.
+            # Rich captures only this worker's output, including on failure.
+            with console.capture():
+                for block in process(item):
+                    size = block.nbytes if isinstance(block, np.ndarray) else len(block)
+                    if size % 2:
+                        raise RuntimeError("The voice returned an incomplete sample.")
+                    if size:
+                        heard = True
+                        yield block
             if not finished or not heard:
                 raise RuntimeError("The voice did not finish.")
 
@@ -1046,7 +1056,7 @@ def read_aloud():
         class Mouth:
             """The pipeline tags both audio and the end marker with the input's response key."""
 
-            reading = None
+            reading = failed = None
 
             def put(self, item):
                 key = getattr(item, "response_key", None)
@@ -1055,9 +1065,13 @@ def read_aloud():
                     return
                 # Bound how far the voice can get ahead of a slow reader. A cancelled reading's
                 # last blocks and end marker belong to neither the next text nor a conversation.
-                while (reading := self.reading) and reading[0] == key:
+                while (reading := self.reading) and reading[0] == key and self.failed != key:
                     try:
                         reading[1].put(item, timeout=0.05)
+                        # Some handlers report failure directly on the output queue.
+                        # Stop this reading before the worker takes its next sentence.
+                        if isinstance(item, ResponseFailedEvent):
+                            self.failed = key
                         return
                     except queue.Full:
                         pass
@@ -1089,7 +1103,7 @@ def read_aloud():
                         continue
                     deadline = time.monotonic() + 300
                     audio = getattr(chunk, "audio", None)
-                    if audio is None or scope.is_stale(generation):
+                    if audio is None or chunk.cleanup_only or scope.is_stale(generation):
                         raise RuntimeError("The voice did not finish.")
                     if isinstance(audio, bytes) and audio == AUDIO_RESPONSE_DONE:
                         done = True
