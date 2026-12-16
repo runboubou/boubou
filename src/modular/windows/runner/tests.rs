@@ -65,6 +65,125 @@ fn an_unstarted_owner_rejects_session_operations() {
     assert!(owner.send_event(serde_json::Value::Null).is_err());
 }
 
+fn wait(path: &Path) -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !path.exists() {
+        ensure!(
+            Instant::now() < deadline,
+            "The fixture driver stopped responding."
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -> Result<()> {
+    use serde_json::{Value, json};
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    fn next(owner: &mut Owner) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            ensure!(Instant::now() < deadline, "Missing fixture event.");
+            if let Some(event) = owner.read()? {
+                return Ok(event);
+            }
+        }
+    }
+
+    fn failure(result: Result<()>, expected: &str, secrets: &[&str]) {
+        let error = result.unwrap_err();
+        let diagnostic = format!("{error:#}");
+        assert!(
+            secrets.iter().all(|secret| !diagnostic.contains(secret)),
+            "A T1 diagnostic included private runner data."
+        );
+        assert!(
+            diagnostic.contains(expected),
+            "Unexpected T1 diagnostic: {diagnostic}"
+        );
+    }
+
+    let name = case.file_name().unwrap().to_str().unwrap();
+    let endpoint = owner.check()?;
+    let key = endpoint.runner_key.clone();
+    let link = endpoint.link_key.clone().unwrap();
+    let secrets = &[key.as_str(), link.as_str(), "private-fixture", "Moved 语音"];
+    assert!(owner.read().is_err());
+    assert!(owner.send_event(Value::Null).is_err());
+    let started = Instant::now();
+    fs::write(case.join("connecting"), [])?;
+    let budget = Duration::from_secs(5);
+    let result = if name == "session-cancelled" {
+        thread::scope(|scope| {
+            let driver = scope.spawn(|| {
+                wait(&case.join("cancel"))?;
+                cancelled.store(true, Ordering::Release);
+                Ok::<_, anyhow::Error>(())
+            });
+            let result = owner.connect(budget);
+            driver.join().unwrap()?;
+            Ok::<_, anyhow::Error>(result)
+        })?
+    } else {
+        owner.connect(budget)
+    };
+    let expected_error = match name {
+        "session-refused" => Some("HTTP 403"),
+        "session-withheld" => Some("Timed out waiting for session.updated"),
+        "session-wrong-audio" => Some("24 kHz PCM"),
+        "session-cancelled" => Some("T1 session cancelled"),
+        _ => None,
+    };
+    if let Some(expected) = expected_error {
+        failure(result, expected, secrets);
+        return Ok(());
+    }
+
+    result?;
+    if name == "session-delayed" {
+        assert!(started.elapsed() >= Duration::from_millis(350));
+    }
+    assert!(owner.connect(budget).is_err());
+    owner.send_event(json!({"type":"conversation.item.create","item":{
+        "type":"message","id":"fixture-question","role":"user",
+        "content":[{"type":"input_text","text":"Count to two."}]
+    }}))?;
+    let item = next(owner)?;
+    assert_eq!(item["type"], "conversation.item.created");
+    assert_eq!(item["item"]["id"], "fixture-question");
+    owner.send_event(json!({"type":"response.create","response":{
+        "output_modalities":["text"],"tools":[]
+    }}))?;
+    let response = next(owner);
+    if name == "session-crash" {
+        failure(response.map(drop), "status 42", secrets);
+        return Ok(());
+    }
+    let response = response?;
+    assert_eq!(response["type"], "response.created");
+    assert_eq!(response["response"]["id"], "fixture-answer");
+    let mut answer = String::new();
+    for _ in 0..2 {
+        let delta = next(owner)?;
+        assert_eq!(delta["type"], "response.output_text.delta");
+        assert_eq!(delta["response_id"], "fixture-answer");
+        answer.push_str(delta["delta"].as_str().unwrap());
+    }
+    let done = next(owner)?;
+    assert_eq!(done["type"], "response.done");
+    assert_eq!(done["response"]["id"], "fixture-answer");
+    assert_eq!(done["response"]["status"], "completed");
+    assert_eq!(answer, "One, two.");
+    assert!(owner.read()?.is_none());
+    owner.stop()
+}
+
 // The Python driver observes both processes from outside the host and kills
 // the host itself in the last case. Nothing in this fixture is a CLI command.
 #[test]
@@ -74,21 +193,8 @@ fn owner_fixture() -> Result<()> {
     use std::{
         env, fs,
         os::windows::io::{FromRawHandle, OwnedHandle},
-        time::{Duration, Instant},
     };
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-
-    fn wait(path: &Path) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(45);
-        while !path.exists() {
-            ensure!(
-                Instant::now() < deadline,
-                "The fixture driver stopped responding."
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        Ok(())
-    }
 
     let pid: u32 = env::var("BOUBOU_TEST_SENTINEL")?.parse()?;
     // SAFETY: deliberately create an unrelated inheritable handle. The runner
@@ -158,6 +264,7 @@ fn owner_fixture() -> Result<()> {
                 assert_eq!(owner.stop().is_err(), name == "stuck");
             }
             "host" => bail!("The host should have been terminated."),
+            name if name.starts_with("session-") => session_fixture(&mut owner, case, cancelled)?,
             _ => owner.stop()?,
         }
         assert!(owner.check().is_err());

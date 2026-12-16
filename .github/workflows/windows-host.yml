@@ -9,10 +9,13 @@ on:
       - 'src/lib.rs'
       - 'src/bin/boubou/**'
       - 'src/modular/windows/**'
+      - 'src/modular/chat.rs'
+      - 'src/modular/chat/**'
       - 'tests/*.rs'
       - 'packaging/qwen/windows/build_archive.py'
       - 'packaging/qwen/windows/boubou_runner.py'
       - 'packaging/qwen/windows/test_archive.py'
+      - 'packaging/qwen/windows/requirements.lock'
       - '.github/scripts/check_windows_host.py'
       - '.github/scripts/check_windows_runner.py'
       - '.github/workflows/windows-host.yml'
@@ -49,5 +52,5 @@ jobs:
           python-version: '3.11'
       - name: Verify a relocated fixture from the T1 builder
         run: python -B .github/scripts/check_windows_host.py target/x86_64-pc-windows-msvc/debug/boubou.exe
-      - name: Exercise the private runner handoff and process tree
+      - name: Exercise private Realtime sessions and process ownership
         run: python -B .github/scripts/check_windows_runner.py

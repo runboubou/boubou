@@ -10,11 +10,22 @@ import socket
 import subprocess
 import sys
 import time
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-CASES = ("clean", "plain", "failure", "crash", "cancel", "stuck", "host")
+SESSION_CASES = (
+    "session-typed",
+    "session-delayed",
+    "session-refused", "session-after-refused",
+    "session-withheld", "session-after-withheld",
+    "session-wrong-audio", "session-after-wrong-audio",
+    "session-cancelled", "session-after-cancelled",
+    "session-crash", "session-after-crash",
+)
+CASES = ("clean", "plain", "failure", "crash", "cancel", "stuck", *SESSION_CASES, "host")
+PRIVATE = "private-fixture"
 LOOPBACK = "127.0.0.1"
 
 
@@ -45,6 +56,113 @@ def descendant():
         time.sleep(120)
 
 
+def websocket_fixture(sock, stop, case, key, link):
+    import asyncio
+    from http import HTTPStatus
+
+    from websockets.exceptions import ConnectionClosed
+    from websockets.asyncio.server import ServerConnection, serve
+
+    name = case.name
+    session_id = "fixture-session"
+
+    def count(marker):
+        with (case / marker).open("ab") as stream:
+            stream.write(b"x")
+
+    class CountedConnection(ServerConnection):
+        def __init__(self, *args, **kwargs):
+            count("accepts")
+            super().__init__(*args, **kwargs)
+
+    def handshake(connection, request):
+        if request.path != "/v1/realtime" or request.headers.get_all("Boubou-Runner-Key") != [key]:
+            (case / "bad-request").touch()
+        if any(link in value for _, value in request.headers.raw_items()):
+            (case / "bad-request").touch()
+        if name == "session-refused" or (case / "bad-request").exists():
+            response = connection.respond(HTTPStatus.FORBIDDEN, f"{PRIVATE} {key} {link}")
+            response.headers["Fixture-Private"] = f"{PRIVATE} {key}"
+            return response
+        return None
+
+    async def exchange(connection):
+        async def send(kind, **fields):
+            await connection.send(json.dumps(dict(type=kind, **fields)))
+
+        async def receive():
+            return json.loads(await asyncio.wait_for(connection.recv(), 8))
+
+        async def expect_disconnect():
+            try:
+                await receive()
+            except ConnectionClosed:
+                return
+            raise AssertionError("Unexpected additional request")
+
+        try:
+            await send("session.created", event_id="fixture-created", session={
+                "id": session_id, "type": "realtime", "audio": {"input": {"format": None}},
+            })
+            update = await receive()
+            assert update["type"] == "session.update"
+            audio = update["session"]["audio"]
+            assert audio["output"]["format"] == {"type": "audio/pcm", "rate": 24000}
+            assert audio["input"] == {"turn_detection": {
+                "type": "server_vad", "interrupt_response": True, "silence_duration_ms": 30000,
+            }}
+            (case / "update").touch()
+            if name in ("session-withheld", "session-cancelled"):
+                await expect_disconnect()
+                return
+            if name == "session-wrong-audio":
+                audio["output"]["format"]["rate"] = 16000
+            await send("session.updated", event_id="fixture-updated",
+                 session={"id": session_id, "type": "realtime", "audio": audio, "instructions": PRIVATE})
+            if name == "session-wrong-audio":
+                await expect_disconnect()
+                return
+
+            item = await receive()
+            assert item["type"] == "conversation.item.create"
+            assert item["item"] == {
+                "type": "message", "id": "fixture-question", "role": "user",
+                "content": [{"type": "input_text", "text": "Count to two."}],
+            }
+            await send("conversation.item.created", event_id="fixture-item", item=item["item"])
+            response = await receive()
+            assert response == {"type": "response.create", "response": {
+                "output_modalities": ["text"], "tools": [],
+            }}
+            count("turns")
+            if name == "session-crash":
+                (case / "turn-started").touch()
+                await expect_disconnect()
+                return
+            await send("response.created", response={"id": "fixture-answer", "status": "in_progress"})
+            for delta in ("One", ", two."):
+                await send("response.output_text.delta", response_id="fixture-answer",
+                     item_id="fixture-message", output_index=0, content_index=0, delta=delta)
+            await send("response.done", response={"id": "fixture-answer", "status": "completed"})
+            await expect_disconnect()
+        except Exception:
+            (case / "fixture-error").touch()
+            raise
+
+    if name == "session-delayed":
+        wait(case / "connecting")
+        time.sleep(0.4)
+    async def run():
+        async with serve(
+            exchange, sock=sock, process_request=handshake, create_connection=CountedConnection,
+            compression=None, ping_interval=None, close_timeout=1,
+        ):
+            while not stop.is_set():
+                await asyncio.sleep(0.01)
+
+    asyncio.run(run())
+
+
 def serve(sock, stop, **options):
     """Stand in only for boubou_realtime.serve in the staged interpreter."""
     case = scenario()
@@ -67,7 +185,8 @@ def serve(sock, stop, **options):
         assert all(secret not in value for value in [*sys.orig_argv, *os.environ.values()])
     digest = hashlib.sha256(key + (link or "").encode()).hexdigest()
     (case / "runner").write_text(f"{os.getpid()} {sock.getsockname()[1]} {digest}")
-    if case.name not in ("failure", "cancel", "stuck"):
+    session = case.name.startswith("session-")
+    if not session and case.name not in ("failure", "cancel", "stuck"):
         sock.listen()
     child = subprocess.Popen(
         [sys.executable, "-I", "-B", "-m", "boubou_realtime", "child"],
@@ -76,7 +195,10 @@ def serve(sock, stop, **options):
     if case.name == "failure":
         wait(case / "fail")
         raise RuntimeError("private-fixture")
-    assert stop.wait(45)
+    if session:
+        websocket_fixture(sock, stop, case, key.decode(), link)
+    else:
+        assert stop.wait(45)
     (case / "stopped").touch()
     if case.name in ("stuck", "host"):
         time.sleep(120)
@@ -100,6 +222,18 @@ def stage(work):
     runtime, py = Path(sys.base_prefix), root / "py"
     for path in (runtime / "pythonw.exe", *runtime.glob("*.dll")):
         shutil.copyfile(path, py / path.name)
+    lock = work / "fixture-requirements.txt"
+    pin, = (line for line in (source / "requirements.lock").read_text().splitlines()
+            if line.startswith("websockets=="))
+    lock.write_text(pin + "\n", encoding="utf-8")
+    wheels = work / "wheels"
+    subprocess.run([
+        sys.executable, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "download",
+        "--only-binary=:all:", "--require-hashes", "--no-deps", "-r", lock, "-d", wheels,
+    ], check=True)
+    wheel, = wheels.glob("websockets-*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(py)
     paths = (".", runtime / "Lib", runtime / "DLLs", runtime / "python311.zip")
     (py / "python311._pth").write_text("\n".join(map(str, paths)), encoding="utf-8")
     shutil.copyfile(source / "boubou_runner.py", py / "boubou_runner.py")
@@ -136,6 +270,7 @@ def check_port(port, *, occupied):
 
 def exercise(case, host):
     name = case.name
+    session = name.startswith("session-")
     wait(case / "started", host)
     wait(case / "listening", host)
     runner, port, digest = (case / "runner").read_text().split()
@@ -153,20 +288,43 @@ def exercise(case, host):
             (case / "fail").touch()
         else:
             (case / "action").touch()
-        if name in ("clean", "plain"):
+        if name == "session-cancelled":
+            wait(case / "update", host)
+            (case / "cancel").touch()
+        elif name == "session-crash":
+            wait(case / "turn-started", host)
+            _winapi.TerminateProcess(process, 42)
+        if name in ("clean", "plain") or session:
             wait(case / "done", host)
-        # For a crash, startup error or cancellation, keep the host alive but
-        # deliberately outside Owner::check and Owner::stop until both die.
+        # The original ownership cases also require autonomous cleanup
+        # while the host stays outside Owner::check and Owner::stop.
         deadline = time.monotonic() + (20 if name == "stuck" else 10)
         for handle in (process, descendant_process):
             millis = max(0, int((deadline - time.monotonic()) * 1000))
             assert _winapi.WaitForSingleObject(handle, millis) == _winapi.WAIT_OBJECT_0, name
-        for released in (port, child_port):
-            check_port(released, occupied=False)
+        check_port(child_port, occupied=False)
+        if session:
+            # An accepted connection can keep an exclusive address in TIME_WAIT.
+            # Check the Realtime listener directly after both processes exit.
+            with socket.socket() as probe:
+                probe.settimeout(1)
+                assert probe.connect_ex((LOOPBACK, int(port))) == 10061
+        else:
+            check_port(port, occupied=False)
     assert (case / "calls").read_bytes() == b"x"
+    if session:
+        assert not (case / "bad-request").exists()
+        assert not (case / "fixture-error").exists()
+        assert (case / "accepts").read_bytes() == b"x"
+        turns = case / "turns"
+        if name in ("session-refused", "session-withheld", "session-wrong-audio", "session-cancelled"):
+            assert not turns.exists()
+        else:
+            assert turns.read_bytes() == b"x"
+        assert (case / "update").exists() == (name != "session-refused")
     if name != "host":
         assert host.poll() is None
-        assert (case / "stopped").exists() == (name not in ("failure", "crash"))
+        assert (case / "stopped").exists() == (name not in ("failure", "crash", "session-crash"))
         if name in ("cancel", "stuck"):
             (case / "retired").touch()
         elif name in ("failure", "crash"):
