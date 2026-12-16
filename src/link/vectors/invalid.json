@@ -274,5 +274,6 @@
   {
     "why": "unknown failure reason",
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "answer", "id": "a2", "status": "failed", "reason": "unavailable"}
-  }
+  },
+  {"why": "App replies require version 2", "message": {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "failed", "reply": "The path is closed.", "reason": "path closed"}}
 ]

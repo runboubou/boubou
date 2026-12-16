@@ -78,7 +78,7 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. A higher genera
 | App → `cancel` | Raised `gen`. Use it when the user stops a reply or gives a new command outside the conversation. |
 | BouBou → `say` | `turn`, `gen`, cumulative `text` and boolean `final`. Replace the subtitle as text grows. A cancelled reply can end without a final subtitle. Only speech turns include `heard`, the transcript available so far. A speech reply containing only an action sends `say` with empty text and `final: false` before `act` so the app can check the request. |
 | BouBou → `act` | `turn`, `gen`, `call` (the runner's call ID), function `name` and `args` (an object). |
-| App → `result` | `call`, `status` and an optional non-empty `reason`. A reason is required for `failed`, `refused` and `cancelled`. |
+| App → `result` | `call`, `status` and an optional non-empty `reason`. A reason is required for `failed`, `refused` and `cancelled`. In v2, `done` and `failed` can include a [spoken `reply`](#an-exact-reply-to-a-result). |
 
 `state` and `facts` are flat objects with string, number or boolean values. `offered` is an array of up to eight distinct tool names. Only matching functions from `hello.tools` are offered.
 
@@ -87,10 +87,22 @@ Press Enter in BouBou to start speaking and Enter again to send. Starting a hold
 Check the generation, function, arguments, permissions and current app state before acting. Execute each call at most once in an epoch. Return one `result` per `act`. BouBou forwards the result as a string, waits for its receipt, then handles the status as follows.
 
 - `started` or `cancelled` ends the exchange. Report later outcomes in an event with the original call ID.
-- `done` or `failed` prompts a follow-up without tools. Use `done` with a reason when already active and `failed` with a reason for a decline or unavailable action.
+- `done` or `failed` prompts a follow-up without tools. Use `done` with a reason when already active and `failed` with a reason for a decline or unavailable action. In v2 the app can supply the exact follow-up below.
 - Use `refused` only for a correctable proposal before any effect. BouBou offers the same tools for one correction of the same intent and target. A second refusal ends the turn with a fallback line.
 
 BouBou considers only the first call in a completed reply. Within a reply, it handles each call ID once and refuses conflicting proposals for the same ID. It also refuses extra calls, unoffered tools and arguments that are not a JSON object. A later generation suppresses stale events. Always return results for outstanding calls. After a higher generation or new held speech those results no longer trigger follow-ups or retries.
+
+### An exact reply to a result
+
+Use `reply` on a v2 `done` or `failed` result when the wording matters. A scheduling app might need to ask for confirmation. It should not let the assistant phrase that question as a promise.
+
+```json
+{"v":2,"e":"k3x9m2p7","s":12,"t":"result","call":"c1","status":"done","reason":"Proposed 6 PM, awaiting confirmation.","reply":"Does 6 PM work for you?"}
+```
+
+The app supplies one nonblank line of up to 256 Unicode characters, without ASCII control characters or line separators. Choose text that is safe to read aloud. The normal reason rules still apply. Only the status and reason go into the tool result. After its receipt, a current turn gets one final `say` and the local voice reads that line without another model decision. An interruption stops playback. Failed synthesis leaves the subtitle in place. If `reply` is absent, the model answers as usual.
+
+This option does not require the decision model. It cannot start a turn, speak for an unknown call or control another session. v1 and Realtime clients keep their existing result formats.
 
 ## Isolated text
 

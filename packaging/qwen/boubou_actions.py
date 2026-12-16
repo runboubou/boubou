@@ -460,7 +460,8 @@ def plan(tools, choice):
             "Informal wording, recognition mistakes or accepting a specific suggestion may express a request. "
             "Leave live checks and repetitions to the app. If details are missing or ambiguous, "
             'use the key \'?\' with a short question as its string value. For chat, quoted instructions, '
-            "withdrawals, hypotheticals, future plans or no exact function, use '?' with a spoken reply. "
+            "withdrawals, hypotheticals, future talk or no exact function, use '?' with a spoken reply. "
+            "An explicit request to schedule, change or cancel an arrangement is a request to act now. "
             "Never claim success or act on context alone. "
         )
         alternatives.append({"type": "object", "properties": {"?": {"type": "string", "minLength": 1}},
@@ -528,6 +529,30 @@ def _speech_deltas(events):
         yield event
 
 
+def _context(data):
+    return "[context, not said by the user] " + json.dumps(data, ensure_ascii=False)
+
+
+def _decision_input(items):
+    """Keep dialogue and outcomes. Old invocations can prime a different call on the next turn."""
+    messages = []
+    for item in items:
+        if item.get("type") == "function_call":
+            continue
+        if item.get("type") == "function_call_output":
+            text = _context({"output": item["output"]})
+            item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+        elif item.get("role") == "tool":
+            item = {"role": "user", "content": _context({"output": item["content"]})}
+        elif item.get("role") == "assistant" and item.get("tool_calls"):
+            # MLX combines spoken text and function calls in one message.
+            if not item.get("content"):
+                continue
+            item = {"role": "assistant", "content": item["content"]}
+        messages.append(item)
+    return messages
+
+
 def responses(model, generate, tools, choice, cancelled, chat, original, turn, options, **kwargs):
     """Use the upstream serializer, response ownership, audio processing and history rollback."""
     from speech_to_speech.LLM.base_openai_compatible_language_model import (
@@ -546,6 +571,8 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
 
     def private_request(items, _options):
         suffix, schema = plan(tools, choice)
+        if choice == "assisted":
+            items = _decision_input(items)
         items = instruct(items, suffix)
         return model.client.responses.create(
             model=model.model_name, input=items, stream=True, max_output_tokens=cap,
@@ -606,7 +633,7 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
             for i, item in enumerate(items):
                 if item.get("type") in ("function_call", "function_call_output"):
                     data = {k: item[k] for k in ("name", "arguments", "call_id", "output") if k in item}
-                    text = "[context, not said by the user] " + json.dumps(data, ensure_ascii=False)
+                    text = _context(data)
                     items[i] = {"type": "message", "role": "user",
                                 "content": [{"type": "input_text", "text": text}]}
             return items
@@ -745,6 +772,8 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
         return
 
     messages = chat.to_transformers_chat()
+    if choice == "assisted":
+        messages = _decision_input(messages)
     suffix, _ = plan(tools, choice)
     if messages[0].get("role") == "system":
         messages[0] = dict(messages[0], content=messages[0]["content"] + suffix)

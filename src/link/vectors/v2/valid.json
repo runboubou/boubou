@@ -8,5 +8,7 @@
   {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "unavailable"},
   {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {}, "offered": []},
   {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "status", "ack": 1, "gen": 1, "paused": false, "state": {}, "offered": []},
-  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 3, "b": "m2p7r4tz", "mode": "idle"}
+  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 3, "b": "m2p7r4tz", "mode": "idle"},
+  {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "failed", "reply": "The path is closed.", "reason": "path closed"},
+  {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "done", "reply": "Is that right?"}
 ]

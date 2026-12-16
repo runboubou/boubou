@@ -983,6 +983,56 @@ fn a_spoken_call_includes_the_request_before_the_action_even_without_reply_text(
 }
 
 #[test]
+fn app_replies_wait_for_the_result_receipt_and_never_run_the_model_again() {
+    let examples = vectors("v2.json");
+    let line = "The path is closed. Try the bridge?";
+    for status in ["failed", "done"] {
+        let mut game = v2_pending(&examples, vec![V2_CALL]);
+        game.step(0);
+        game.send(examples["offer"].clone());
+        game.send(examples["turn"].clone());
+        game.step(0);
+        assert_eq!(game.mail(), [examples["proposal"].clone()]);
+        let result =
+            json!({"t":"result","call":"c1","status":status,"reason":"detour","reply":line});
+        game.append(result.clone());
+        game.link.read(&game.file, game.now);
+        game.link.tick(game.now);
+        game.runner.take(&mut game.link);
+        assert!(game.runner.readings.is_empty() && game.says().is_empty());
+        assert_eq!(
+            game.runner.outputs,
+            [("c1".into(), format!("{status}: detour"))]
+        );
+        game.step(0);
+        game.send(result);
+        assert_eq!(game.says(), [line]);
+        assert_eq!(game.runner.readings, [line]);
+        assert_eq!(game.link.out.turns.back().unwrap().reply, line);
+        assert_eq!(game.runner.played, [vec![1, -2]]);
+        assert_eq!(game.runner.responses, 1);
+    }
+}
+
+#[test]
+fn cancelling_while_the_result_is_pending_suppresses_both_caption_and_voice() {
+    let examples = vectors("v2.json");
+    let mut game = v2_pending(&examples, vec![V2_CALL]);
+    game.step(0);
+    game.send(examples["offer"].clone());
+    game.send(examples["turn"].clone());
+    game.step(0);
+    game.append(json!({"t":"result","call":"c1","status":"done","reply":"On my way."}));
+    game.link.read(&game.file, game.now);
+    game.runner.take(&mut game.link);
+    game.before_events(json!({"t":"cancel","gen":2}));
+    game.step(0);
+    assert_eq!(game.runner.outputs, [("c1".into(), "done".into())]);
+    assert!(game.says().is_empty() && game.runner.readings.is_empty());
+    assert_eq!(game.runner.responses, 1);
+}
+
+#[test]
 fn v2_promotes_on_the_live_receipt_and_withdraws_outstanding_proposals_on_loss() {
     let examples = vectors("v2.json");
     let mut game = v2_pending(&examples, vec![V2_CALL, text_reply("Hi.")]);

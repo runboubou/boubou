@@ -177,6 +177,9 @@ pub struct Outcome {
     pub status: Ending,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Optional player-facing line, separate from the reason recorded for the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -455,6 +458,21 @@ impl Message {
             }
             Body::Result(outcome) => {
                 rule(!outcome.call.is_empty(), "result names its call")?;
+                if let Some(reply) = &outcome.reply {
+                    rule(
+                        self.v == 2 && matches!(outcome.status, Ending::Done | Ending::Failed),
+                        "only v2 done and failed results can supply a reply",
+                    )?;
+                    rule(
+                        !reply.trim().is_empty()
+                            && reply.chars().count() <= 256
+                            && !reply.contains(|c: char| {
+                                c.is_ascii_control()
+                                    || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}')
+                            }),
+                        "a reply is one nonblank line of at most 256 characters",
+                    )?;
+                }
                 let reason = outcome.reason.as_ref().map(|reason| !reason.is_empty());
                 match outcome.status {
                     Ending::Started | Ending::Done => {

@@ -54,5 +54,11 @@
   {
     "why": "a v2 epoch rejects a v1 turn",
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {}, "offered": []}
-  }
+  },
+  {"why": "Only done and failed allow a reply", "message": {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "refused", "reply": "The path is closed.", "reason": "path closed"}},
+  {"why": "Only done and failed allow a reply", "message": {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "cancelled", "reply": "The path is closed.", "reason": "path closed"}},
+  {"why": "Only done and failed allow a reply", "message": {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "started", "reply": "The path is closed.", "reason": "path closed"}},
+  {"why": "A reply has one line", "message": {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "failed", "reply": "First\nNext", "reason": "path closed"}},
+  {"why": "A reply cannot be blank", "message": {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "done", "reply": "   "}},
+  {"why": "A reply has at most 256 characters", "message": {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "done", "reply": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
 ]

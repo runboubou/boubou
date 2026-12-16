@@ -234,7 +234,7 @@ enum Target {
     Reply(ReplyTo),
     Ask(String),
     /// Only play the audio. The game already has the final subtitle.
-    Fallback,
+    Reading,
     /// A spoken reply may already have completed a call before cancellation arrived.
     Cancelled {
         settle_calls: bool,
@@ -245,7 +245,9 @@ enum Next {
     Event(Event),
     /// A reply to a turn, or a follow-up to a result, offering these tools.
     Reply(ReplyTo),
-    Fallback {
+    Reading {
+        /// Fallbacks already have a subtitle. App lines wait for the result receipt.
+        subtitle_for: Option<String>,
         r#gen: u64,
         text: String,
     },
@@ -643,7 +645,7 @@ impl Link {
         } else if epoch
             .response
             .as_ref()
-            .is_some_and(|r| matches!(r.target, Target::Reply(_)))
+            .is_some_and(|r| matches!(r.target, Target::Reply(_) | Target::Reading))
             || (epoch.speaking.as_ref()).is_some_and(|s| s.released.is_some() && !s.cancelled)
         {
             Mode::Thinking
@@ -1175,6 +1177,14 @@ impl Epoch {
         if call.r#gen < self.r#gen || speeches != self.speeches {
             return;
         }
+        if let Some(text) = outcome.reply {
+            self.next.push_back(Next::Reading {
+                subtitle_for: Some(call.turn),
+                r#gen: call.r#gen,
+                text,
+            });
+            return;
+        }
         match outcome.status {
             Ending::Started | Ending::Cancelled => {}
             Ending::Done | Ending::Failed => self.next.push_back(Next::Reply(ReplyTo {
@@ -1205,7 +1215,11 @@ impl Epoch {
         let text = lines[self.lines[which] % lines.len()].clone();
         self.lines[which] += 1;
         self.say(turn, r#gen, text.clone(), true);
-        self.next.push_front(Next::Fallback { r#gen, text });
+        self.next.push_front(Next::Reading {
+            subtitle_for: None,
+            r#gen,
+            text,
+        });
     }
 
     /// A `say` of a speech turn carries what was heard.
@@ -1232,11 +1246,26 @@ impl Epoch {
         }
         while let Some(next) = self.next.pop_front() {
             match next {
-                Next::Fallback { r#gen, text } => {
+                Next::Reading {
+                    subtitle_for,
+                    r#gen,
+                    text,
+                } => {
                     if r#gen < self.r#gen {
                         continue;
                     }
-                    let request = self.expect_response(Target::Fallback, now + REPLY_LIMIT);
+                    if let Some(turn) = subtitle_for {
+                        if let Some(record) = out.turn(&turn) {
+                            record.first_text.get_or_insert(now - record.began);
+                            record.reply.clone_from(&text);
+                            record.done = Some(now - record.began);
+                        }
+                        self.say(turn, r#gen, text.clone(), true);
+                        out.shown
+                            .push(Shown::Reply(self.hello.name.clone(), text.clone()));
+                        out.shown.push(Shown::ReplyDone);
+                    }
+                    let request = self.expect_response(Target::Reading, now + REPLY_LIMIT);
                     out.runner
                         .push(json!({"type": SPEAK, "event_id": request, "text": text}));
                     return;
@@ -1344,7 +1373,7 @@ impl Epoch {
     fn expire_response(&mut self, out: &mut Out, now: Instant) {
         self.expire_ask(out, now);
         if let Some(response) = &self.response
-            && matches!(response.target, Target::Reply(_) | Target::Fallback)
+            && matches!(response.target, Target::Reply(_) | Target::Reading)
             && now >= response.deadline
         {
             out.silence |= response.audio_started;
@@ -1463,7 +1492,7 @@ impl Epoch {
                 && request.is_some()
                 && response.request.as_deref() == request
                 && match response.target {
-                    Target::Fallback
+                    Target::Reading
                     | Target::Cancelled {
                         settle_calls: false,
                     } => true,
@@ -1482,7 +1511,7 @@ impl Epoch {
             return None;
         }
         if kind == "response.output_audio.delta"
-            && matches!(response.target, Target::Reply(_) | Target::Fallback)
+            && matches!(response.target, Target::Reply(_) | Target::Reading)
         {
             let bytes = STANDARD.decode(event["delta"].as_str()?).ok()?;
             let (samples, tail) = bytes.as_chunks::<2>();
@@ -1506,7 +1535,7 @@ impl Epoch {
             return None;
         }
         let reply = match &response.target {
-            Target::Cancelled { .. } | Target::Fallback => return None,
+            Target::Cancelled { .. } | Target::Reading => return None,
             Target::Ask(_) => {
                 if kind == "response.output_text.delta" {
                     response.text += event["delta"].as_str()?;
@@ -1541,7 +1570,7 @@ impl Epoch {
             ..
         } = response;
         out.silence |= status != "completed" && response.audio_started;
-        if matches!(target, Target::Fallback) {
+        if matches!(target, Target::Reading) {
             return;
         }
         if let Target::Ask(id) = target {

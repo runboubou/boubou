@@ -218,6 +218,22 @@ class Controls(unittest.IsolatedAsyncioTestCase):
 
 
 class Decisions(unittest.TestCase):
+    def test_decision_keeps_the_outcome_not_past_call_syntax(self):
+        context = CONTEXT + ' {"output": "Confirmed."}'
+        user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Next."}]}
+        items = [{"type": "function_call", "name": "old", "call_id": "x", "arguments": "{}"},
+                 {"type": "function_call_output", "call_id": "x", "output": "Confirmed."}, user]
+        messages = [{"role": "assistant", "content": "Checking.", "tool_calls": [{"id": "x"}]},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "y"}]},
+                    {"role": "tool", "tool_call_id": "x", "name": "old", "content": "Confirmed."},
+                    {"role": "user", "content": "Next."}]
+        before = json.dumps([items, messages])
+        self.assertEqual(actions._decision_input(items), [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": context}]}, user])
+        self.assertEqual(actions._decision_input(messages), [
+            {"role": "assistant", "content": "Checking."}, {"role": "user", "content": context}, messages[-1]])
+        self.assertEqual(json.dumps([items, messages]), before)
+
     def test_mlx_native_requires_lossless_tool_blocks(self):
         from speech_to_speech.LLM.tool_call import function_call
 
