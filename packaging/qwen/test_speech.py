@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import logging
 import os
 import runpy
 import sys
@@ -22,6 +23,7 @@ from speech_to_speech.api.openai_realtime import server
 from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse, TTSInput
 from speech_to_speech.pipeline.events import ResponseFailedEvent
+from speech_to_speech.pipeline.messages import Transcription, TranscriptionFailure
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 from speech_to_speech.TTS.kitten_tts_handler import KittenTTSHandler
 from speech_to_speech.TTS.qwen3_tts_handler import Qwen3TTSHandler
@@ -157,6 +159,163 @@ async def check_failures(voice, post, unit, name):
         assert not worker.is_alive()
 
 
+def multipart(*parts):
+    """Encode (name, value) text fields and (name, filename, bytes) file parts."""
+    boundary = b"boubou-test-boundary"
+    body = b""
+    for name, *rest in parts:
+        body += b"--" + boundary + b"\r\n"
+        if len(rest) == 1:
+            body += f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode() + rest[0].encode()
+        else:
+            disposition = f'Content-Disposition: form-data; name="{name}"; filename="{rest[0]}"\r\n'
+            body += disposition.encode() + b"Content-Type: application/octet-stream\r\n\r\n" + rest[1]
+        body += b"\r\n"
+    return b"multipart/form-data; boundary=" + boundary, body + b"--" + boundary + b"--\r\n"
+
+
+def wav_bytes(frames, rate=16000, channels=1):
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wav:
+        wav.setparams((channels, 2, rate, 0, "NONE", "NONE"))
+        # Channels differ so a downmix that keeps one of them is caught.
+        wav.writeframes(np.tile(np.arange(1000, 1000 + 2000 * channels, 2000, dtype="<i2"), frames).tobytes())
+    return out.getvalue()
+
+
+async def check_transcriptions(app, unit):
+    """Drive the real route with a stand-in recognizer that records every call."""
+    ears = next(h for h in unit.handlers if isinstance(h, BaseSTTHandler))
+    heard, outcome = [], [Transcription(text=" Park Street. ", language_code="en-auto")]
+
+    def recognize(item):
+        heard.append(item)
+        if isinstance(outcome, Exception):
+            raise outcome
+        yield from outcome() if callable(outcome) else outcome
+
+    ears.process = recognize
+    # The route must listen on the recognizer's own module logger, not the base class's.
+    ears.__class__ = type("Ears", (BaseSTTHandler,), {"__module__": "boubou_test_ears"})
+
+    async def post(media, body):
+        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+        scope = {"type": "http", "method": "POST", "path": "/v1/audio/transcriptions", "query_string": b"",
+                 "headers": [(b"boubou-runner-key", RUNNER_KEY)], "asgi": {"spec_version": "2.3"}}
+        if media is not None:
+            scope["headers"].append((b"content-type", media))
+        incoming.put_nowait({"type": "http.request", "body": body})
+        await asyncio.wait_for(app(scope, incoming.get, outgoing.put), 10)
+        head, content = outgoing.get_nowait(), b""
+        while not outgoing.empty():
+            content += outgoing.get_nowait()["body"]
+        return head, content
+
+    recording = ("file", "a.wav", wav_bytes(1600))
+
+    async def refused(param, code="invalid_request", status=400, *parts, media=None, body=None):
+        if body is None:
+            media, body = multipart(*parts)
+        head, content = await post(media, body)
+        headers = dict(head["headers"])
+        assert head["status"] == status and headers.get(b"cache-control") == b"no-store", (parts, head)
+        error = json.loads(content)["error"]
+        kind = "server_error" if status >= 500 else "invalid_request_error"
+        assert error["type"] == kind and error["code"] == code and error["param"] == param, (parts, error)
+        assert error["message"]
+        if status < 500:
+            assert not heard, parts
+
+    text_body = multipart(recording)[1]
+    mixed = multipart()[0].replace(b"multipart/form-data", b"Multipart/Form-Data")
+    for media in (None, b"application/json", b"application/x-www-form-urlencoded", b"text/plain", mixed):
+        await refused(None, "unsupported_media_type", 415, media=media, body=text_body)
+    nameless = b"--boubou-test-boundary\r\nContent-Disposition: form-data\r\n\r\nx\r\n--boubou-test-boundary--\r\n"
+    for media, body in ((multipart()[0], nameless), (b"multipart/form-data", text_body)):
+        await refused(None, "invalid_request", 400, media=media, body=body)
+    await refused("file", "invalid_request", 400, media=multipart()[0], body=b"")
+    await refused("file")
+    await refused("file", "invalid_request", 400, ("file", "a.wav"))
+    await refused("file", "invalid_request", 400, recording, recording)
+    for key, value in (("model", "boubou"), ("response_format", "json"), ("language", ""), ("stream", "false")):
+        await refused(key, "invalid_request", 400, recording, (key, value), (key, value))
+        await refused(key, "invalid_request", 400, recording, (key, "x.txt", value.encode()))
+    for value in ("srt", "vtt", "JSON", "diarized_json", ""):
+        await refused("response_format", "invalid_format", 400, recording, ("response_format", value))
+    await refused("language", "unsupported_parameter", 400, recording, ("language", "en"))
+    await refused("prompt", "unsupported_parameter", 400, recording, ("prompt", "Park Street"))
+    for value in ("0.2", "1", "-0.5", "inf"):
+        expected = "invalid_request" if value == "inf" else "unsupported_parameter"
+        await refused("temperature", expected, 400, recording, ("temperature", value))
+    for value in ("", "zero", "nan"):
+        await refused("temperature", "invalid_request", 400, recording, ("temperature", value))
+    await refused("stream", "unsupported_parameter", 400, recording, ("stream", "true"))
+    for value in ("True", "1", "", "yes"):
+        await refused("stream", "invalid_request", 400, recording, ("stream", value))
+    for key in ("timestamp_granularities[]", "timestamp_granularities", "include[]", "include", "chunking_strategy",
+                "known_speaker_names[]", "known_speaker_names", "known_speaker_references[]",
+                "known_speaker_references"):
+        await refused(key, "unsupported_parameter", 400, recording, (key, "word"), (key, "segment"))
+    await refused("file", "invalid_audio", 400, ("file", "a.wav", b"RIFF not really audio"))
+    await refused("file", "empty_audio", 400, ("file", "a.wav", wav_bytes(0)))
+
+    # Neutral settings and unrelated metadata, even repeated, are accepted in any order.
+    stereo = ("file", "b.wav", wav_bytes(4800, 48000, 2))
+    for parts, expected, level in (
+        ((recording,), {"text": "Park Street."}, 1000),
+        ((("model", "whisper-1"), ("language", " "), ("prompt", ""), ("temperature", "0.0"), ("stream", "false"),
+          ("response_format", "json"), ("tags[]", "a"), ("tags[]", "b"), recording), {"text": "Park Street."}, 1000),
+        ((recording, ("response_format", "verbose_json")),
+         {"task": "transcribe", "language": "en", "duration": 0.1, "text": "Park Street."}, 1000),
+        ((stereo, ("response_format", "text")), "Park Street.", 2000),
+        ((stereo, ("response_format", "verbose_json")),
+         {"task": "transcribe", "language": "en", "duration": 0.1, "text": "Park Street."}, 2000),
+    ):
+        heard.clear()
+        head, content = await post(*multipart(*parts))
+        assert head["status"] == 200, (parts, content)
+        assert (content.decode() if isinstance(expected, str) else json.loads(content)) == expected
+        assert len(heard) == 1 and heard[0].mode == "final" and len(heard[0].audio) == 1600
+        audio = heard[0].audio
+        assert audio.dtype == np.float32 and np.allclose(audio[200:-200], level / 32768, atol=1e-4), parts
+
+    log = logging.getLogger("boubou_test_ears")
+
+    def logged(text, thread=False):
+        # Shipped recognizers log a failure and then yield empty text.
+        if thread:
+            other = Thread(target=log.error, args=("Realtime session",))
+            other.start()
+            other.join()
+        else:
+            log.error("PRIVATE")
+        yield Transcription(text=text)
+
+    # A failure is never reported as silence, and the next request still works.
+    for failure in (RuntimeError("PRIVATE"), [TranscriptionFailure(message="PRIVATE")],
+                    [Transcription(text="Park Street."), TranscriptionFailure(message="PRIVATE")],
+                    lambda: logged(" ")):
+        outcome = failure
+        heard.clear()
+        await refused(None, "inference_failed", 500, recording)
+        assert len(heard) == 1
+    # A logged side failure, such as language detection, keeps the text.
+    outcome = lambda: logged("Park Street.")
+    assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
+    # Another thread's error is not this request's failure.
+    outcome = lambda: logged("", thread=True)
+    assert json.loads((await post(*multipart(recording)))[1]) == {"text": ""}
+    outcome = []
+    heard.clear()
+    assert json.loads((await post(*multipart(recording)))[1]) == {"text": ""}
+    verbose = multipart(recording, ("response_format", "verbose_json"))
+    assert json.loads((await post(*verbose))[1]) == {"task": "transcribe", "language": "", "duration": 0.1,
+                                                     "text": ""}
+    outcome = [Transcription(text=" Park Street. ", language_code="en-auto")]
+    heard.clear()
+    assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
+
+
 async def check(handler, names, folder, language):
     stop, scope = Event(), CancelScope()
     voice = handler(stop, Queue(), Queue(), (language,) if handler is Qwen else ())
@@ -171,6 +330,8 @@ async def check(handler, names, folder, language):
                            session=None, cancel_scope=scope)
     app = server.create_app(pool=[unit], stop_event=stop)
     await check_access(app)
+    if handler is Kitten:
+        await check_transcriptions(app, unit)
     assert unit.session is None and voice.queue_in.empty()
 
     # A direct voice input may have neither a Realtime response key nor a generation.
