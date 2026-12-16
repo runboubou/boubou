@@ -4,12 +4,18 @@ use super::{Api, MAX_HTTP_HEAD, MAX_MESSAGE, Stamped, Stream, receive, relay_tim
 use std::{
     io::{self, Write},
     net::{Shutdown, TcpStream},
+    time::{Duration, Instant},
 };
 
 /// The most JSON a reading takes.
 pub(super) const MAX_SPEECH_BODY: u64 = 64 * 1024;
 /// A 25 MiB recording and its multipart framing.
 pub(super) const MAX_TRANSCRIPTION_BODY: u64 = 26 * 1024 * 1024;
+/// How long an unfinished body may go without a byte from the client. Waiting in line does not count.
+pub(super) const UPLOAD_IDLE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// How long the runner may go without a byte once it has the whole body.
+/// Tests keep this above the queue wait, so a held turn outlasts a waiter's timeout.
+pub(super) const RUNNER_IDLE: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 300 });
 
 pub(super) struct Post<'a> {
     api: &'a Api,
@@ -28,6 +34,12 @@ pub(super) enum End {
     EarlyReply,
     BadFraming,
     TooLarge,
+    /// The body stopped arriving before it was complete.
+    UploadTimeout,
+    /// The runner stayed silent before starting its response.
+    RunnerTimeout,
+    /// The runner stayed silent partway through its response. Closing shows the reply is cut short.
+    Stalled,
 }
 
 /// What follows the remaining payload bytes. Never pass chunk metadata through.
@@ -144,7 +156,14 @@ impl<'a> Post<'a> {
         let mut client = Stamped::new(stream, Some(cors.as_bytes()), None);
         let mut early_reply = false;
         let mut buffer = [0; 16 * 1024];
+        // When the client last sent body bytes, and when the runner last had everything it needed
+        // or sent a reply byte.
+        let mut uploaded = Instant::now();
+        let mut answered = None;
         loop {
+            if answered.is_none() && (early_reply || self.complete()) {
+                answered = Some(Instant::now());
+            }
             if self.complete() && !self.output.is_empty() {
                 // A program can send its whole body and leave while waiting for its turn.
                 // The bytes it left behind are still readable, so its end shows only after
@@ -175,6 +194,9 @@ impl<'a> Post<'a> {
                 Err(error) => return Err(error),
             };
             if !reply.is_empty() {
+                if answered.is_some() {
+                    answered = Some(Instant::now());
+                }
                 client.write_all(reply)?;
                 client.flush()?;
                 if client.final_started() && !self.complete() && !early_reply {
@@ -194,6 +216,23 @@ impl<'a> Post<'a> {
                 // Never prepend an unfinished runner status line to our error.
                 client.head.clear();
                 return Ok(self.failure());
+            } else if bytes.is_some_and(|b| !b.is_empty()) {
+                uploaded = Instant::now();
+            }
+            let stalled = match answered {
+                Some(since) => since.elapsed() > RUNNER_IDLE,
+                None => uploaded.elapsed() > UPLOAD_IDLE,
+            };
+            if stalled {
+                if client.final_started() {
+                    return Ok(End::Stalled);
+                }
+                client.head.clear();
+                return Ok(if answered.is_some() {
+                    End::RunnerTimeout
+                } else {
+                    End::UploadTimeout
+                });
             }
         }
     }

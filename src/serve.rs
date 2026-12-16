@@ -1449,6 +1449,8 @@ enum Refusal {
     QueueFull,
     QueueTimeout,
     BodyTooLarge,
+    UploadTimeout,
+    RunnerTimeout,
 }
 
 impl Refusal {
@@ -1533,13 +1535,23 @@ impl Refusal {
                 "queue_timeout",
                 "The request waited too long for its turn. Try again later.",
             ),
+            Self::UploadTimeout => (
+                "408 Request Timeout",
+                "upload_timeout",
+                "The upload stopped for 30 seconds before it was complete. Send it again.",
+            ),
+            Self::RunnerTimeout => (
+                "504 Gateway Timeout",
+                "runner_timeout",
+                "The voice runner did not respond for 300 seconds. Ask the owner to check it.",
+            ),
         };
         let kind = match self {
             Self::TlsRequired | Self::DeviceDenied | Self::VoiceAccessDenied => "permission_error",
             Self::InvalidKey => "authentication_error",
             Self::Busy => "conflict_error",
             Self::QueueFull => "rate_limit_error",
-            Self::QueueTimeout => "server_error",
+            Self::QueueTimeout | Self::RunnerTimeout => "server_error",
             _ => "invalid_request_error",
         };
         let headers = match self {
@@ -1729,6 +1741,9 @@ fn answer(
                     upload::End::Done => Ok(None),
                     upload::End::BadFraming => refuse(Refusal::Framing, &mut stream),
                     upload::End::TooLarge => refuse(Refusal::BodyTooLarge, &mut stream),
+                    upload::End::UploadTimeout => refuse(Refusal::UploadTimeout, &mut stream),
+                    upload::End::RunnerTimeout => refuse(Refusal::RunnerTimeout, &mut stream),
+                    upload::End::Stalled => Ok(None),
                     upload::End::EarlyReply => {
                         let _ = finish_refused_upload(socket);
                         Ok(None)
