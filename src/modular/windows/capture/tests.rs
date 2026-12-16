@@ -1,23 +1,23 @@
 use super::*;
 use cpal::{InputStreamTimestamp, SupportedBufferSize, SupportedStreamConfig};
 
-const SOURCE: u64 = 2;
+pub(super) const SOURCE: u64 = 2;
 
-fn at(nanos: u64) -> StreamInstant {
+pub(super) fn at(nanos: u64) -> StreamInstant {
     StreamInstant::from_nanos(nanos)
 }
 
 fn begin(configuration: SupportedStreamConfig) -> Converter {
     let mut converter = Converter::new(SOURCE, &configuration).unwrap();
-    converter.begin(StreamInstant::ZERO);
+    converter.begin(StreamInstant::ZERO, None).unwrap();
     converter
 }
 
-fn config(rate: u32, channels: u16, format: SampleFormat) -> SupportedStreamConfig {
+pub(super) fn config(rate: u32, channels: u16, format: SampleFormat) -> SupportedStreamConfig {
     SupportedStreamConfig::new(channels, rate, SupportedBufferSize::Unknown, format)
 }
 
-fn callback(capture: u64, delay: u64) -> InputCallbackInfo {
+pub(super) fn callback(capture: u64, delay: u64) -> InputCallbackInfo {
     InputCallbackInfo::new(InputStreamTimestamp {
         capture: StreamInstant::from_nanos(capture),
         callback: StreamInstant::from_nanos(capture + delay),
@@ -26,7 +26,9 @@ fn callback(capture: u64, delay: u64) -> InputCallbackInfo {
 
 type Output = Vec<(StreamInstant, Vec<i16>)>;
 
-fn collect(output: &mut Output) -> impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError> + '_ {
+pub(super) fn collect(
+    output: &mut Output,
+) -> impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError> + '_ {
     |frame| {
         output.push((frame.captured_at, frame.samples.to_vec()));
         Ok(())
@@ -142,13 +144,13 @@ fn rejects_unsupported_configuration_and_malformed_packets() {
         &[0.0, f32::NEG_INFINITY],
         &vec![0.0; 32_002],
     ] {
-        converter.begin(StreamInstant::ZERO);
+        converter.begin(StreamInstant::ZERO, None).unwrap();
         assert_eq!(
             converter.push(SOURCE, input, &info, None, |_| unreachable!()),
             Err(CaptureError::MalformedPacket)
         );
     }
-    converter.begin(StreamInstant::ZERO);
+    converter.begin(StreamInstant::ZERO, None).unwrap();
     assert_eq!(
         converter.push(SOURCE, &[0_i16; 2], &info, None, |_| unreachable!()),
         Err(CaptureError::MalformedPacket)
@@ -159,7 +161,7 @@ fn rejects_unsupported_configuration_and_malformed_packets() {
 fn rejects_invalid_clock_and_discontinuity() {
     let mut converter = begin(config(16_000, 1, SampleFormat::I16));
     for next in [937_500, 1_000_000, 1_062_500, 1_187_500] {
-        converter.begin(StreamInstant::ZERO);
+        converter.begin(StreamInstant::ZERO, None).unwrap();
         converter
             .push(
                 SOURCE,
@@ -185,7 +187,7 @@ fn rejects_invalid_clock_and_discontinuity() {
         (max, max),
         (StreamInstant::from_nanos(1), StreamInstant::ZERO),
     ] {
-        converter.begin(StreamInstant::ZERO);
+        converter.begin(StreamInstant::ZERO, None).unwrap();
         let info = InputCallbackInfo::new(InputStreamTimestamp {
             capture,
             callback: called,
@@ -214,7 +216,7 @@ fn rejected_output_clears_buffered_audio() {
 
 const RATES: [usize; 4] = [16_000, 44_100, 48_000, 96_000];
 
-fn packet_time(source_index: usize, rate: usize) -> u64 {
+pub(super) fn packet_time(source_index: usize, rate: usize) -> u64 {
     // Match the native QPC quantization before CPAL converts to nanoseconds.
     (source_index as u64 * 10_000_000 / rate as u64) * 100
 }
@@ -392,7 +394,7 @@ fn clips_both_edges_before_filtering_even_with_late_delivery() {
         let mut source = vec![0.25_f32; rate / 20];
         let configuration = config(rate as u32, 1, SampleFormat::F32);
         let mut converter = Converter::new(SOURCE, &configuration).unwrap();
-        converter.begin(at(start));
+        converter.begin(at(start), None).unwrap();
         let mut control = Vec::new();
         converter
             .push(
@@ -410,7 +412,7 @@ fn clips_both_edges_before_filtering_even_with_late_delivery() {
         source[..first].fill(f32::NAN);
         source[last..].fill(-0.9);
         let mut result = Vec::new();
-        converter.begin(at(start));
+        converter.begin(at(start), None).unwrap();
         for (offset, input) in source.chunks(rate / 100 - 1).enumerate() {
             converter
                 .push(
@@ -443,7 +445,7 @@ fn owner_insets_uncertain_press_and_release_before_admission() {
     // synthetic uncertainty bound of 100 ns supplied by the stream owner.
     for (inset, first, expected) in [(0, 0, &source[..]), (100, 62_500, &source[1..3])] {
         let end = at(4 * 62_500 - inset);
-        converter.begin(at(inset));
+        converter.begin(at(inset), None).unwrap();
         let mut output = Vec::new();
         converter
             .push(
@@ -476,7 +478,7 @@ fn smoothing_never_admits_uncertain_edge_samples() {
             (10_000_200, 10_000_100, 20_000_100, frames - 1, true),
         ] {
             let end = at(release);
-            converter.begin(at(press));
+            converter.begin(at(press), None).unwrap();
             converter
                 .push(
                     SOURCE,
@@ -550,7 +552,7 @@ fn accepts_empty_taps_but_requires_a_watermark_for_nonempty_intervals() {
     let mut converter = begin(config(48_000, 1, SampleFormat::I16));
     converter.finish(at(0), |_| unreachable!()).unwrap();
 
-    converter.begin(at(5));
+    converter.begin(at(5), None).unwrap();
     converter
         .push(
             SOURCE,
@@ -562,7 +564,7 @@ fn accepts_empty_taps_but_requires_a_watermark_for_nonempty_intervals() {
         .unwrap();
     converter.finish(at(10), |_| unreachable!()).unwrap();
 
-    converter.begin(at(0));
+    converter.begin(at(0), None).unwrap();
     converter
         .push(
             SOURCE,
@@ -577,7 +579,7 @@ fn accepts_empty_taps_but_requires_a_watermark_for_nonempty_intervals() {
         Err(CaptureError::InvalidInterval)
     );
 
-    converter.begin(at(0));
+    converter.begin(at(0), None).unwrap();
     converter
         .push(
             SOURCE,
@@ -607,7 +609,7 @@ fn late_release_invalidates_the_whole_interval() {
         (19_999_900, 29_999_900, false),
     ] {
         let mut provisional = Vec::new();
-        converter.begin(at(0));
+        converter.begin(at(0), None).unwrap();
         converter
             .push(
                 SOURCE,
@@ -655,7 +657,7 @@ fn discarded_filter_history_never_reaches_a_new_interval() {
     let mut converter = begin(config(rate, 1, SampleFormat::F32));
     let fresh = convert_packets(rate as usize, &[0.2; 1_440], &[1_440]);
     for samples in [479, 480, 959, 960, 1_440] {
-        converter.begin(at(0));
+        converter.begin(at(0), None).unwrap();
         let mut provisional = Vec::new();
         converter
             .push(
@@ -674,7 +676,7 @@ fn discarded_filter_history_never_reaches_a_new_interval() {
             );
         }
 
-        converter.begin(at(0));
+        converter.begin(at(0), None).unwrap();
         let mut output = Vec::new();
         converter
             .push(
@@ -697,7 +699,7 @@ fn input_loss_invalidates_current_source_and_ignores_old_source() {
     let configuration = config(48_000, 1, SampleFormat::I16);
     let mut converter = Converter::new(SOURCE, &configuration).unwrap();
     for before_first_packet in [true, false] {
-        converter.begin(at(0));
+        converter.begin(at(0), None).unwrap();
         if !before_first_packet {
             converter
                 .push(
@@ -727,7 +729,7 @@ fn input_loss_invalidates_current_source_and_ignores_old_source() {
         );
     }
 
-    converter.begin(at(0));
+    converter.begin(at(0), None).unwrap();
     assert_eq!(converter.input_lost(SOURCE - 1), CaptureError::StaleSource);
     assert_eq!(
         converter.push(
@@ -762,7 +764,7 @@ fn full_and_disconnected_sinks_reject_the_interval_including_during_finish() {
 
     let mut converter = begin(config(48_000, 1, SampleFormat::I16));
     for disconnected in [false, true] {
-        converter.begin(at(0));
+        converter.begin(at(0), None).unwrap();
         let (sender, receiver) = sync_channel(0);
         let _receiver = (!disconnected).then_some(receiver);
         converter
@@ -824,4 +826,49 @@ fn stereo_is_downmixed_before_rate_conversion() {
         converter.finish(end, collect(&mut output)).unwrap();
         assert!(output == convert_packets(rate, &vec![0.25; frames], &[frames]));
     }
+}
+
+#[test]
+fn ceiling_clips_without_confirming_the_release() {
+    let mut converter = begin(config(16_000, 1, SampleFormat::I16));
+    let ceiling = at(4 * 62_500);
+    for (end, result) in [
+        (at(3 * 62_500), Ok(())),
+        (ceiling, Ok(())),
+        (at(2 * 62_500), Err(CaptureError::InvalidInterval)),
+        (at(5 * 62_500), Err(CaptureError::InvalidInterval)),
+    ] {
+        let mut output = Vec::new();
+        converter.begin(at(0), Some(ceiling)).unwrap();
+        converter
+            .push(
+                SOURCE,
+                &[1_i16; 3],
+                &callback(0, 0),
+                None,
+                collect(&mut output),
+            )
+            .unwrap();
+        if end == ceiling {
+            converter
+                .push(
+                    SOURCE,
+                    &[2_i16, i16::MAX],
+                    &callback(3 * 62_500, 0),
+                    None,
+                    collect(&mut output),
+                )
+                .unwrap();
+        }
+        assert_eq!(converter.finish(end, collect(&mut output)), result);
+        match end {
+            e if e == ceiling => assert_eq!(output, [(at(0), vec![1, 1, 1, 2])]),
+            e if e == at(3 * 62_500) => assert_eq!(output, [(at(0), vec![1, 1, 1])]),
+            _ => assert!(output.is_empty()),
+        }
+    }
+    assert_eq!(
+        converter.begin(ceiling, Some(at(0))),
+        Err(CaptureError::InvalidInterval)
+    );
 }
