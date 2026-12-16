@@ -4,9 +4,31 @@ Use the printed API URL as the base for the paths below. It already ends in `/v1
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/capabilities` | Identify the running Liquid profile and check capacity |
 | GET | `/models` or `/audio/voices` | List models or voices |
 | POST | `/audio/speech` or `/audio/transcriptions` | Read text or transcribe a recording |
 | GET with a WebSocket upgrade | `/realtime` | Start a conversation |
+
+## Discover before recording
+
+Before asking for microphone access or sending personal content, request `GET /capabilities` with the [same credentials as `/models`](#choosing-a-connection). For a native client on the same computer, using the default port without `--require-key`, try `curl -fsS http://127.0.0.1:2682/v1/capabilities`.
+
+Liquid returns its catalog ID and the current phone status. For example, an idle LFM3 Audio server returns
+
+```json
+{
+  "object": "boubou.capabilities", "api_version": 1,
+  "profile": "liquid", "profile_id": "LFM3-Audio-2B", "state": "idle",
+  "components": null, "model": null, "queue": null,
+  "speech": null, "transcription": null, "realtime": null
+}
+```
+
+During a phone visit, `state` is `busy`. The read runs no inference and reserves no slot. In either state, `/models` lists no models and the three `null` operations are unavailable to apps. The phone page still works.
+
+Refresh on connection, configuration changes or a capability error. Stop on an unknown API version. Only a discovery `404` allows a compatibility check with `GET /models` using the same credentials. Modular profiles currently return this `404`, as can older servers.
+
+For that fallback, independently verify that you trust the local installation and that `/models` lists `boubou`. Use only buffered WAV speech with the default voice listed first by `/audio/voices`. Stop if you need an exact voice. Never fall back after denial, infer support from a version string or probe with personal content.
 
 ## Choosing a connection
 
@@ -32,7 +54,7 @@ For keyed Realtime on loopback, use a Bearer header or the browser offers. With 
 
 - **Local native app.** Connect directly to the printed loopback address. Both ends of the connection must be on loopback, with one `Host` naming a loopback IP or `localhost` and the printed port. Omit the key or set the SDK API key to `unused` for `Authorization: Bearer unused`.
 - **Browser or proxy.** Use the real key even on this computer. Any `Origin` (including `null`), `Sec-Fetch-*` or forwarding header requires it. This includes SDK calls that use Node 24's built-in `fetch`, which sends `Sec-Fetch-Mode`.
-- **Realtime robot.** A device connecting directly over a private IPv4 LAN can omit the key or send `Authorization: Bearer DUMMY`. [Approve the connection in the terminal](#approving-a-robot). Listing models or voices and sending either audio POST require HTTPS and the real key.
+- **Realtime robot.** A device connecting directly over a private IPv4 LAN can omit the key or send `Authorization: Bearer DUMMY`. [Approve the connection in the terminal](#approving-a-robot). All API reads and both audio POSTs require HTTPS and the real key.
 
 ### Approving a robot
 

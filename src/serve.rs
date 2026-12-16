@@ -106,8 +106,7 @@ struct Desk {
     line: Mutex<VecDeque<ThreadId>>,
     /// Proves the network address to browsers.
     identity: Option<Arc<ServerConfig>>,
-    /// The model server's own API for robots and programs, where it has one.
-    api: Option<Api>,
+    service: Service,
     approvals: Arc<Approvals>,
     /// Dropping the door releases anyone still waiting for a terminal answer.
     asks: Weak<Prompts>,
@@ -199,6 +198,21 @@ impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let me = thread::current().id();
         self.0.line.lock().unwrap().retain(|text| *text != me);
+    }
+}
+
+/// Liquid exposes only its catalog ID. Modular profiles also serve voice requests.
+pub enum Service {
+    Liquid(&'static str),
+    Modular(Api),
+}
+
+impl Service {
+    fn api(&self) -> Option<&Api> {
+        match self {
+            Self::Liquid(_) => None,
+            Self::Modular(api) => Some(api),
+        }
     }
 }
 
@@ -485,9 +499,14 @@ impl Links {
                 format!("{dim}Use serve/<LAN IP>/certificate.der in Boubou's cache."),
             ]);
         }
-        if self.require_key {
+        if self.require_key || self.voice.is_none() {
             let mut body = vec![
-                "Use this key in every API client, even on this computer.".into(),
+                if self.require_key {
+                    "Use this key in every API client, even on this computer."
+                } else {
+                    "Only a native app on this computer can omit the key."
+                }
+                .into(),
                 String::new(),
                 format!("   API key   {bold}{accent}{}", self.key),
                 format!("   API URL   {bold}{accent}{}", self.api_here),
@@ -501,7 +520,7 @@ impl Links {
                     format!("   Voice     {bold}{accent}{voice}"),
                 ]);
             } else {
-                body.push("This model supports only GET /v1/models.".into());
+                body.push("Liquid supports only GET /v1/capabilities and GET /v1/models.".into());
             }
             body.extend(api_help);
             section("API", body);
@@ -612,17 +631,15 @@ pub struct Door {
 
 impl Door {
     /// Starts serving and tells the person where to connect. `cache` keeps the certificate
-    /// between starts. `api` is the model server's own API for robots and programs, where it
-    /// has one.
-    pub fn open(options: &Options, cache: &Path, api: Option<Api>) -> Result<Self> {
+    /// between starts.
+    pub fn open(options: &Options, cache: &Path, service: Service) -> Result<Self> {
         let network = network_address().filter(|_| !options.local);
-        let service = (!options.self_signed).then_some(names::SERVICE);
         let (door, links) = Self::bind(
             options.port,
             cache,
             network,
-            api,
             service,
+            (!options.self_signed).then_some(names::SERVICE),
             options.require_key,
         )?;
         let note = "Ready. Choose how to connect below.";
@@ -647,16 +664,16 @@ impl Door {
     }
 
     /// Listens on `network` as well as loopback when this computer has such an address, by a
-    /// name certified by the names `service` when it is given and answers.
+    /// name certified by the names service when it is given and answers.
     fn bind(
         port: u16,
         cache: &Path,
         network: Option<Ipv4Addr>,
-        api: Option<Api>,
-        service: Option<&str>,
+        service: Service,
+        names_service: Option<&str>,
         require_key: bool,
     ) -> Result<(Self, Links)> {
-        let names = match (network, service) {
+        let names = match (network, names_service) {
             (Some(_), Some(service)) => Some(names::start(cache, service)?),
             _ => None,
         };
@@ -698,14 +715,14 @@ impl Door {
                 None => by_address.clone(),
             },
             fallback: named.as_ref().and(by_address),
-            bare: api
-                .as_ref()
+            bare: service
+                .api()
                 .and(network)
                 .filter(|_| !require_key)
                 .map(|address| (address, port)),
             api_here,
             api_elsewhere,
-            voice: api.as_ref().map(|api| {
+            voice: service.api().map(|api| {
                 // The list offers the voice that reads when a text names none first.
                 let voices = serde_json::from_str::<serde_json::Value>(&api.voices);
                 voices
@@ -714,7 +731,7 @@ impl Door {
                     .unwrap_or("default".into())
             }),
         };
-        let door = Self::listen(listener, cache, key, require_key, identity, api, accept)?;
+        let door = Self::listen(listener, cache, key, require_key, identity, service, accept)?;
         Ok((door, links))
     }
 
@@ -724,11 +741,11 @@ impl Door {
         key: String,
         require_key: bool,
         identity: Option<Arc<ServerConfig>>,
-        api: Option<Api>,
+        service: Service,
         accept: fn(TcpStream, &Arc<Desk>) -> Result<Option<Guest>>,
     ) -> Result<Self> {
         let approvals = Arc::new(Approvals::load(cache));
-        let approvals_active = identity.is_some() && api.is_some() && !require_key;
+        let approvals_active = identity.is_some() && service.api().is_some() && !require_key;
         let asks = Arc::new(Prompts::default());
         let desk = Arc::new(Desk {
             key,
@@ -736,7 +753,7 @@ impl Door {
             seated: AtomicBool::new(false),
             line: Mutex::default(),
             identity,
-            api,
+            service,
             approvals: approvals.clone(),
             asks: Arc::downgrade(&asks),
         });
@@ -1142,6 +1159,7 @@ fn accept_from(
 
 /// The public routes are the same even on a model without its own API.
 enum Route {
+    Capabilities,
     Models,
     Voices,
     Speech,
@@ -1152,6 +1170,7 @@ enum Route {
 impl Route {
     fn at(path: &str) -> Option<(&'static str, Self)> {
         match path {
+            "/v1/capabilities" => Some(("GET", Self::Capabilities)),
             "/v1/models" => Some(("GET", Self::Models)),
             "/v1/audio/voices" => Some(("GET", Self::Voices)),
             "/v1/audio/speech" => Some(("POST", Self::Speech)),
@@ -1499,7 +1518,7 @@ fn answer(
             Ok(Access::Granted) => None,
             Ok(Access::DeviceApproval(robot)) => {
                 // Never ask about a device when this model has no Realtime API.
-                if desk.api.is_none() {
+                if desk.service.api().is_none() {
                     return refuse(Refusal::NotFound, &mut stream);
                 }
                 let allowed;
@@ -1510,37 +1529,42 @@ fn answer(
                 allowed
             }
         };
-        // Lists need no seat. A text waits for the texts before it. A visitor never waits.
-        let api = match (route, desk.api.as_ref()) {
-            (Route::Models, api) => {
-                let data = api.map(|_| {
+        // Reads need no seat. A text waits for the texts before it. A visitor never waits.
+        let mut json =
+            |body: &str| respond(&mut stream, "200 OK", "application/json", cors, Some(body));
+        let api = match (route, &desk.service) {
+            (Route::Capabilities, Service::Liquid(id)) => {
+                let state = if desk.seated.load(Ordering::SeqCst) {
+                    "busy"
+                } else {
+                    "idle"
+                };
+                let snapshot = serde_json::json!({
+                    "object": "boubou.capabilities", "api_version": 1,
+                    "profile": "liquid", "profile_id": id, "state": state,
+                    "components": null, "model": null, "queue": null,
+                    "speech": null, "transcription": null, "realtime": null,
+                });
+                return json(&snapshot.to_string());
+            }
+            (Route::Capabilities, Service::Modular(_)) => {
+                return refuse(Refusal::NotFound, &mut stream);
+            }
+            (Route::Models, service) => {
+                let data = service.api().map(|_| {
                     serde_json::json!({"id": MODEL, "object": "model", "created": 0, "owned_by": "boubou"})
                 });
                 let models = serde_json::json!({"object": "list", "data": data.as_slice()});
-                return respond(
-                    &mut stream,
-                    "200 OK",
-                    "application/json",
-                    cors,
-                    Some(&models.to_string()),
-                );
+                return json(&models.to_string());
             }
-            (_, None) => {
+            (_, Service::Liquid(_)) => {
                 let reason = Refusal::UnsupportedProfile {
                     require_key: desk.require_key,
                 };
                 return refuse(reason, &mut stream);
             }
-            (Route::Voices, Some(api)) => {
-                return respond(
-                    &mut stream,
-                    "200 OK",
-                    "application/json",
-                    cors,
-                    Some(&api.voices),
-                );
-            }
-            (Route::Speech | Route::Transcriptions, Some(api)) => {
+            (Route::Voices, Service::Modular(api)) => return json(&api.voices),
+            (Route::Speech | Route::Transcriptions, Service::Modular(api)) => {
                 let end = if let Some(post) = upload::Post::new(api, path, &parsed) {
                     socket.set_read_timeout(Some(WAITING))?;
                     let turn = desk.turn(&mut stream, &mut request)?;
@@ -1562,7 +1586,7 @@ fn answer(
                     }
                 };
             }
-            (Route::Realtime, Some(api)) => api,
+            (Route::Realtime, Service::Modular(api)) => api,
         };
         let realtime = protocols(parsed.headers).any(|name| name == "realtime");
         request = realtime_request(api, query, parsed.headers, &request[head..]);
@@ -1907,8 +1931,11 @@ mod tests {
         std::env::temp_dir().join(format!("boubou-serve-{}-{next}", std::process::id()))
     }
 
+    const LIQUID: Service = Service::Liquid(crate::profiles::DEFAULT.id);
+
     fn loopback(cache: &Path, api: Option<Api>, require_key: bool) -> (Door, Links) {
-        Door::bind(0, cache, None, api, None, require_key).unwrap()
+        let service = api.map_or(LIQUID, Service::Modular);
+        Door::bind(0, cache, None, service, None, require_key).unwrap()
     }
 
     /// A door that only this computer can reach, in front of a model without a Realtime API.
@@ -2006,7 +2033,8 @@ mod tests {
             accept_from(stream, ROBOT.into(), local, desk)
         };
         let tls = Some(identity(cache, LAN, None).unwrap());
-        let door = Door::listen(listener, cache, key, require_key, tls, api, accept).unwrap();
+        let service = api.map_or(LIQUID, Service::Modular);
+        let door = Door::listen(listener, cache, key, require_key, tls, service, accept).unwrap();
         (door, link)
     }
 
@@ -2364,7 +2392,7 @@ mod tests {
         let cache = cache();
         // Loopback stands in for the Wi-Fi address.
         let network = Ipv4Addr::LOCALHOST;
-        let (door, links) = Door::bind(0, &cache, Some(network), None, None, false).unwrap();
+        let (door, links) = Door::bind(0, &cache, Some(network), LIQUID, None, false).unwrap();
         let link = links.network.unwrap();
         assert!(link.starts_with("https://127.0.0.1:"), "{link}");
 
@@ -2392,7 +2420,7 @@ mod tests {
 
         // A later start presents the same certificate and key, so a browser's trust and a
         // saved link carry over.
-        let (_, later) = Door::bind(0, &cache, Some(network), None, None, false).unwrap();
+        let (_, later) = Door::bind(0, &cache, Some(network), LIQUID, None, false).unwrap();
         assert_eq!(fs::read(&stored).unwrap(), certificate);
         assert_eq!(key(&later.here), key(&link));
         for secret in ["serve/127.0.0.1/key.der", "serve/key"] {
@@ -2401,7 +2429,7 @@ mod tests {
             assert_eq!(mode & 0o077, 0, "Only the owner may read {secret}");
         }
         fs::write(cache.join("serve/key"), "not a key").unwrap();
-        assert!(Door::bind(0, &cache, Some(network), None, None, false).is_err());
+        assert!(Door::bind(0, &cache, Some(network), LIQUID, None, false).is_err());
         fs::remove_dir_all(cache).unwrap();
     }
 
@@ -2514,7 +2542,7 @@ mod tests {
         let (service, requests) = names_service(rcgen::Issuer::new(authority, authority_key));
 
         let (door, links) =
-            Door::bind(0, &cache, Some(network), None, Some(&service), false).unwrap();
+            Door::bind(0, &cache, Some(network), LIQUID, Some(&service), false).unwrap();
         assert!(requests.try_recv().is_ok());
         let link = links.network.unwrap();
         let name = address(&link).split(':').next().unwrap().to_owned();
@@ -2550,7 +2578,7 @@ mod tests {
             .local_addr()
             .unwrap();
         let gone = format!("http://{gone}/v1/certificate");
-        let (_, later) = Door::bind(0, &cache, Some(network), None, Some(&gone), false).unwrap();
+        let (_, later) = Door::bind(0, &cache, Some(network), LIQUID, Some(&gone), false).unwrap();
         assert!(requests.try_recv().is_err());
         assert!(later.network.unwrap().contains(&name));
         let kept = fs::metadata(cache.join("serve/name/key.der")).unwrap();
@@ -2561,7 +2589,7 @@ mod tests {
 
         // Without a certificate, and the service gone, phones are sent to the address.
         fs::remove_file(cache.join("serve/name/certificate.json")).unwrap();
-        let (_, alone) = Door::bind(0, &cache, Some(network), None, Some(&gone), false).unwrap();
+        let (_, alone) = Door::bind(0, &cache, Some(network), LIQUID, Some(&gone), false).unwrap();
         assert!(alone.network.unwrap().starts_with("https://127.0.0.1:"));
         assert!(alone.fallback.is_none());
         fs::remove_dir_all(cache).unwrap();
@@ -2628,7 +2656,7 @@ mod tests {
                 assert!(response.starts_with("HTTP/1.1 404 "));
                 assert!(!response.contains("Access-Control-Allow-Methods"));
             }
-            for path in ["/v1", "/v1/missing", "/v1/models/"] {
+            for path in ["/v1", "/v1/missing", "/v1/models/", "/v1/capabilities/"] {
                 for method in ["GET", "OPTIONS"] {
                     let response = ask(method, path, "");
                     api_error(&response, 404, "not_found");
@@ -2643,6 +2671,7 @@ mod tests {
                 assert!(body.is_empty());
             }
             for (path, method) in [
+                ("/v1/capabilities", "GET"),
                 ("/v1/models", "GET"),
                 ("/v1/audio/voices", "GET"),
                 ("/v1/audio/speech", "POST"),
@@ -2663,6 +2692,7 @@ mod tests {
             for request in [
                 ask("GET", "/v1/realtime", ""),
                 ask("GET", "/v1/realtime", key_only),
+                ask("GET", "/v1/capabilities", UPGRADE),
                 ask("GET", "/v1/models", UPGRADE),
                 ask("POST", "/v1/audio/speech", "Upgrade: websocket\r\n"),
             ] {
@@ -3089,6 +3119,7 @@ mod tests {
             let upgrade = UPGRADE.replace("localhost", host);
             let auth = format!("Authorization: Bearer {}\r\n", key(link));
             for (route, fields) in [
+                ("GET /v1/capabilities", &host_header),
                 ("GET /v1/models", &host_header),
                 ("GET /v1/audio/voices", &host_header),
                 ("POST /v1/audio/speech", &host_header),
@@ -3109,6 +3140,8 @@ mod tests {
                 api_refusal(&send(&auth.repeat(2)), 400, "ambiguous_credentials");
                 let reply = send(&auth);
                 match route {
+                    "GET /v1/capabilities" if modular => api_refusal(&reply, 404, "not_found"),
+                    "GET /v1/capabilities" => assert!(reply.starts_with("HTTP/1.1 200 ")),
                     "GET /v1/models" => {
                         assert!(reply.starts_with("HTTP/1.1 200 "));
                         assert_eq!(reply.contains(r#""data":[]"#), !modular);
@@ -3162,6 +3195,7 @@ mod tests {
                 assert!(preflight.contains("Access-Control-Allow-Private-Network: true\r\n"));
 
                 for (line, fields) in [
+                    ("GET /v1/capabilities", ""),
                     ("GET /v1/models", ""),
                     ("GET /v1/audio/voices", ""),
                     ("POST /v1/audio/speech", ""),
@@ -3193,7 +3227,10 @@ mod tests {
                     let reply = encrypted(line, &headers);
                     assert_eq!(encrypted(&with_key, fields), reply);
                     match line {
-                        "GET /v1/models" => assert!(reply.starts_with("HTTP/1.1 200 ")),
+                        "GET /v1/capabilities" if modular => api_error(&reply, 404, "not_found"),
+                        "GET /v1/capabilities" | "GET /v1/models" => {
+                            assert!(reply.starts_with("HTTP/1.1 200 "))
+                        }
                         _ if !modular => api_error(&reply, 400, "unsupported_profile"),
                         "GET /v1/audio/voices" => assert!(reply.ends_with(VOICES)),
                         _ => api_error(&reply, 409, "busy"),
@@ -3317,6 +3354,15 @@ mod tests {
             assert!(door.asks.is_empty());
         }
         let (liquid, link) = lan(&cache, None, false);
+        for auth in ["", "Authorization: Bearer DUMMY\r\n"] {
+            let head = format!("GET /v1/capabilities HTTP/1.1\r\nHost: device\r\n{auth}\r\n");
+            api_refusal(&request(&link, &head), 403, "tls_required");
+            api_refusal(
+                &exchange(lan_tls(&cache, &link), &head),
+                401,
+                "invalid_api_key",
+            );
+        }
         assert_eq!(status(realtime(&link, "", None, None)), 404);
         assert_eq!(status(realtime(&link, "", Some("wrong"), None)), 403);
         assert!(liquid.asks.is_empty());
@@ -3452,11 +3498,14 @@ mod tests {
             (None, offers(api), true),
             (lan, None, true),
             (lan, offers(api), true),
+            (None, None, false),
+            (lan, None, false),
             (None, offers(api), false),
             (lan, offers(api), false),
         ] {
             let modular = api.is_some();
-            let (_, links) = Door::bind(0, &cache, network, api, None, require_key).unwrap();
+            let service = api.map_or(LIQUID, Service::Modular);
+            let (_, links) = Door::bind(0, &cache, network, service, None, require_key).unwrap();
             let guide = links.guide(&Ink::default(), 80, &[]).join("\n");
             let key = key(&links.here);
             assert!(guide.contains(&format!("API key   {key}")));
@@ -3500,6 +3549,7 @@ mod tests {
                     assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
                 }
             } else {
+                assert!(guide.contains("GET /v1/capabilities"));
                 assert!(guide.contains("GET /v1/models"));
                 assert!(!guide.contains("Realtime"));
             }
@@ -4085,7 +4135,64 @@ mod tests {
     }
 
     #[test]
-    fn admitted_clients_can_discover_that_liquid_has_no_api() {
+    fn liquid_discovery_tracks_the_phone_visit_without_taking_its_seat() {
+        for profile in crate::profiles::PROFILES {
+            let cache = cache();
+            let service = Service::Liquid(profile.id);
+            let (door, links) = Door::bind(0, &cache, None, service, None, false).unwrap();
+            fs::remove_dir_all(cache).unwrap();
+            let link = &links.here;
+            let check = |headers: &str, state: &str| {
+                let host = address(link);
+                let reply = request(
+                    link,
+                    &format!(
+                        "GET /v1/capabilities?model=ignored HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n"
+                    ),
+                );
+                let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+                assert!(head.starts_with("HTTP/1.1 200 OK"));
+                assert!(head.contains("Content-Type: application/json"));
+                assert!(head.contains("Cache-Control: no-store"));
+                assert_eq!(
+                    head.contains("Access-Control-Allow-Origin: *"),
+                    headers.contains("Origin:")
+                );
+                assert!(!reply.contains(key(link)));
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                    serde_json::json!({
+                        "object":"boubou.capabilities", "api_version":1,
+                        "profile":"liquid", "profile_id":profile.id, "state":state,
+                        "components":null, "model":null, "queue":null,
+                        "speech":null, "transcription":null, "realtime":null,
+                    })
+                );
+            };
+            check("", "idle");
+            let mut phone = plain(link, key(link)).unwrap();
+            let guest = door
+                .next_guest(&AtomicBool::new(false), || Ok(()))
+                .unwrap()
+                .unwrap();
+            let (mut remote, frames) = guest.start();
+            let web = format!("Origin: null\r\nAuthorization: Bearer {}\r\n", key(link));
+            check(&web, "busy");
+            assert_eq!(status(plain(link, key(link))), 409);
+            remote.enqueue(&[1, 2]).unwrap();
+            assert_eq!(phone.read().unwrap().into_data().as_ref(), [1, 0, 2, 0]);
+            phone.close(None).unwrap();
+            assert!(matches!(
+                frames.recv_timeout(Duration::from_secs(5)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
+            check("Authorization: Bearer unused\r\n", "idle");
+            assert!(door.asks.is_empty());
+        }
+    }
+
+    #[test]
+    fn liquid_lists_no_models_and_rejects_voice_requests_even_during_a_visit() {
         let (door, link) = local();
         let _phone = plain(&link, key(&link)).unwrap();
         let ask = |route: &str, credential: &str| {
@@ -4117,10 +4224,15 @@ mod tests {
             ),
         );
         api_refusal(&sdk, 400, "unsupported_profile");
-        for route in ["GET /v1/models", "POST /v1/audio/speech"] {
+        for route in [
+            "GET /v1/capabilities",
+            "GET /v1/models",
+            "POST /v1/audio/speech",
+        ] {
             let refused = ask(route, "wrong");
             api_error(&refused, 401, "invalid_api_key");
             assert!(!refused.contains("kokoro"));
+            assert!(!refused.contains("liquid") && !refused.contains(crate::profiles::DEFAULT.id));
         }
         for route in [
             "GET /v1/audio/voices",

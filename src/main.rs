@@ -570,7 +570,9 @@ fn run() -> Result<()> {
             match model {
                 profiles::Model::Liquid(profile) => {
                     with_liquid(profile, &cache, offline, |chat, stopped| {
-                        from_browser(&door, &cache, chat, stopped)
+                        let service = serve::Service::Liquid(profile.id);
+                        let door = serve::Door::open(&door, &cache, service)?;
+                        from_browser(&door, chat, stopped)
                     })
                 }
                 profiles::Model::Modular(id) => modular::run(
@@ -859,13 +861,10 @@ impl Drop for Terminal {
 
 /// Lends the conversation to one browser page at a time, until Ctrl+C.
 fn from_browser(
-    door: &serve::Options,
-    cache: &Path,
+    door: &serve::Door,
     chat: &mut dyn Conversation,
     stopped: &AtomicBool,
 ) -> Result<()> {
-    // These models have no Realtime API for robots and programs to be carried to.
-    let door = serve::Door::open(door, cache, None)?;
     while let Some(guest) = door.wait(stopped, || chat.poll().map(drop))? {
         let (mut browser, captured) = guest.start();
         let result = live::converse(
@@ -875,7 +874,7 @@ fn from_browser(
             stopped,
             false,
             None,
-            Some(&door),
+            Some(door),
         );
         if !browser.left() || stopped.load(Ordering::SeqCst) {
             return result;
