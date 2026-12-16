@@ -589,6 +589,7 @@ fn run() -> Result<()> {
                         language.is_some(),
                         &pipeline,
                         mailboxes,
+                        &*interrupted()?,
                     );
                 }
             };
@@ -660,6 +661,7 @@ fn run() -> Result<()> {
                     language.is_some(),
                     &pipeline,
                     None,
+                    &*interrupted()?,
                 ),
             }
         }

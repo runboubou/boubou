@@ -884,7 +884,8 @@ fn model_assets(id: &str, root: &Path, dir: &Path, prepare: Option<bool>) -> Res
 }
 
 /// Talks through this computer's audio devices, or through a browser page served at `door`.
-/// With `mailboxes`, which only the per-user mailbox writer passes, a game can link.
+/// With `mailboxes`, which only the per-user mailbox writer passes, a game can link. `stopped`
+/// ends it, and its owner decides what sets it.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     id: &str,
@@ -896,9 +897,9 @@ pub fn run(
     explicit_language: bool,
     pipeline: &[String],
     mailboxes: Option<Vec<PathBuf>>,
+    stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     let installed = prepare(id, &voices, cache, offline)?;
-    let stopped = &*crate::interrupted()?;
     let dir = release_dir()?;
     let entry = dir.join(runner(&dir)?.host.entry());
     // Pipeline options may name any model, so only they let the runner reach the Hub.
