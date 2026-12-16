@@ -8,6 +8,7 @@ on:
       - 'build.rs'
       - 'src/lib.rs'
       - 'src/bin/boubou/**'
+      - 'src/modular/windows/**'
       - 'tests/*.rs'
       - 'packaging/qwen/windows/build_archive.py'
       - 'packaging/qwen/windows/test_archive.py'

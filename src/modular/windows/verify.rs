@@ -252,13 +252,18 @@ fn open(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn check_tree(root: &Path, mut tree: HashMap<&str, Option<&Entry>>) -> Result<()> {
+fn check_tree(
+    root: &Path,
+    mut tree: HashMap<&str, Option<&Entry>>,
+    check: &impl Fn() -> Result<()>,
+) -> Result<()> {
     let mut pending = vec![(root.to_owned(), String::new())];
     let mut buffer = vec![0; 1024 * 1024];
     while let Some((directory, prefix)) = pending.pop() {
         let info = directory.symlink_metadata()?;
         ensure!(ordinary(&info) && info.is_dir());
         for item in fs::read_dir(directory)? {
+            check()?;
             let item = item?;
             // On Windows this reads the cached directory listing without opening the item.
             #[cfg(windows)]
@@ -275,6 +280,7 @@ fn check_tree(root: &Path, mut tree: HashMap<&str, Option<&Entry>>) -> Result<()
             let mut hash = Sha256::new();
             let mut remaining = entry.size;
             loop {
+                check()?;
                 let read = file.read(&mut buffer)?;
                 if read == 0 {
                     break;
@@ -289,7 +295,17 @@ fn check_tree(root: &Path, mut tree: HashMap<&str, Option<&Entry>>) -> Result<()
     Ok(())
 }
 
-pub(super) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
+pub(crate) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
+    runner_until(root, index, pin, || Ok(()))
+}
+
+pub(super) fn runner_until(
+    root: &Path,
+    index: &Path,
+    pin: &str,
+    check: impl Fn() -> Result<()>,
+) -> Result<usize> {
+    check()?;
     ensure!(
         pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
         "Expected a SHA-256 index digest."
@@ -312,11 +328,14 @@ pub(super) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
         hex(&Sha256::digest(&bytes)).eq_ignore_ascii_case(pin),
         "The T1 index does not match the trusted digest."
     );
+    check()?;
     let index: Index = serde_json::from_slice(&bytes).context("Cannot parse the T1 index.")?;
     let tree = expected(&index).context("Invalid T1 index.")?;
     #[cfg(windows)]
     local(root).context("Expected a local T1 runner.")?;
-    check_tree(root, tree).context("The installed T1 runner does not match the index.")?;
+    let result = check_tree(root, tree, &check);
+    check()?;
+    result.context("The installed T1 runner does not match the index.")?;
     Ok(index.entries.len())
 }
 

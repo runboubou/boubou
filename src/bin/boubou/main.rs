@@ -11,7 +11,8 @@ fn main() {
 }
 
 #[cfg(any(windows, test))]
-mod verify;
+#[path = "../../modular/windows/mod.rs"]
+mod windows;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -47,7 +48,7 @@ fn main() -> std::process::ExitCode {
             return ExitCode::from(2);
         }
     };
-    match verify::runner(&runner, &index, &index_sha256) {
+    match windows::verify::runner(&runner, &index, &index_sha256) {
         Ok(count) => {
             let _ = writeln!(std::io::stdout(), "Verified {count} T1 runner files.");
             ExitCode::SUCCESS
