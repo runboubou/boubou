@@ -104,7 +104,8 @@ class RealtimeTest(unittest.TestCase):
         self.assertEqual(turn["input"][-1]["content"][0]["text"], "private-fixture")
 
     def test_service_failures(self):
-        for case in ("child", "pipeline", "return", "raise", "partial", "lifespan", "listen", "shutdown", "stuck"):
+        for case in ("child", "pipeline", "return", "raise", "partial", "lifespan",
+                     "listen", "lost", "shutdown", "stuck"):
             with self.subTest(case=case):
                 self.assertEqual(len(self.run_case(case)), 1)
             self.doCleanups()  # Release this case's model fixture before starting the next interpreter.
@@ -203,11 +204,17 @@ def check_service(case, options):
     owner, release, shutdown = Event(), Event(), Event()
     key = options["runner_key"]
     application = boubou_realtime.application
+    make_server = boubou_realtime._server
     workers, cleaned = [], []
     check = unittest.TestCase()
 
     def listening():
         return sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+
+    def observe_server(*args):
+        nonlocal server
+        server = make_server(*args)
+        return server
 
     @contextmanager
     def observed(**kwargs):
@@ -267,8 +274,9 @@ def check_service(case, options):
             assert not service.done() and time.monotonic() < deadline
             time.sleep(0.01)
 
-    runner = None
+    runner = server = None
     with (patch.object(boubou_realtime, "application", observed), patch.object(boubou_realtime, "Thread", launch),
+          patch.object(boubou_realtime, "_server", observe_server),
           ThreadPoolExecutor(1) as pool):
         service = pool.submit(boubou_realtime.serve, sock, owner, **options)
         try:
@@ -290,6 +298,12 @@ def check_service(case, options):
                         runner.model_process.poll.return_value = 0
                     elif case == "pipeline":
                         runner.stop_event.set()
+                    elif case == "lost":
+                        listener, = server.servers
+                        connection, = server.server_state.connections
+                        # Model a blocked write that keeps close() from releasing the peer.
+                        connection.transport.close = Mock()
+                        listener.get_loop().call_soon_threadsafe(listener.close)
                     else:
                         release.set()
                     with check.assertRaises(ConnectionClosed):
@@ -304,6 +318,8 @@ def check_service(case, options):
             owner.set()
             release.set()
     assert sock.fileno() == -1
+    if server is not None:
+        assert not server.server_state.connections
     with socket.socket() as probe:
         probe.settimeout(0.2)
         assert probe.connect_ex(address) != 0

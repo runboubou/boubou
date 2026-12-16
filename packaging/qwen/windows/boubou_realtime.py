@@ -183,6 +183,15 @@ def _server(runner, stopping, failed):
                     await self.lifespan.shutdown()
                 raise
 
+        async def shutdown(self, sockets):
+            try:
+                await super().shutdown(sockets)
+            finally:
+                # Uvicorn cancels tasks at the grace limit, but a transport
+                # can still be flushing to a peer that stopped reading.
+                for connection in self.server_state.connections:
+                    connection.transport.abort()
+
     config = uvicorn.Config(
         channel, workers=1, loop="asyncio", http="h11", ws="websockets-sansio", interface="asgi3",
         lifespan="on", proxy_headers=False, forwarded_allow_ips=[], ws_per_message_deflate=False,
@@ -235,8 +244,10 @@ def _run(sock, owner_stop, options):
             failed.set()
 
     def stopping():
-        if server is not None and server.started and server.lifespan.shutdown_event.is_set():
-            failed.set()
+        if server is not None and server.started and not server.should_exit:
+            # Windows' ProactorEventLoop closes the listener on an accept error.
+            if sock.fileno() == -1 or server.lifespan.shutdown_event.is_set():
+                failed.set()
         if runner is not None and (runner.stop_event.is_set() or runner.model_process.poll() is not None):
             if not closing.is_set():
                 failed.set()
