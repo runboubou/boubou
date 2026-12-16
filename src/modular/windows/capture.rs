@@ -34,9 +34,9 @@ struct TimedPcm<'a> {
 
 #[derive(Clone, Copy)]
 struct PacketTime {
-    observed: StreamInstant,
-    // These are nanoseconds multiplied by the source rate. One frame then takes exactly
-    // NANOS_PER_SECOND units, including at rates with fractional-nanosecond periods.
+    // Clock positions are nanoseconds multiplied by the source rate. One frame takes
+    // exactly NANOS_PER_SECOND units, including at fractional-nanosecond periods.
+    observed_start: u128,
     start: u128,
     end: u128,
     frames: usize,
@@ -60,13 +60,12 @@ impl PacketTime {
         let observed = stamp.capture.as_nanos() * rate as u128;
         let quantization = WASAPI_TICK_NS * rate as u128;
         let start = if let Some(previous) = previous {
-            let expected = previous.observed.as_nanos() * rate as u128
-                + previous.frames as u128 * NANOS_PER_SECOND;
+            let expected = previous.observed_start + previous.frames as u128 * NANOS_PER_SECOND;
             // Allow up to 250 ppm between packets, capped at a quarter of a source
             // period so a missing or duplicated frame still invalidates continuity.
             let drift =
                 (previous.frames as u128 * NANOS_PER_SECOND / 4_000).min(NANOS_PER_SECOND / 4);
-            if stamp.capture <= previous.observed
+            if observed <= previous.observed_start
                 || observed.abs_diff(expected) > quantization + drift
             {
                 return Err(CaptureError::Discontinuity);
@@ -82,12 +81,12 @@ impl PacketTime {
         } else {
             observed
         };
-        let end = start + frames as u128 * NANOS_PER_SECOND;
-        instant_at(end.div_ceil(rate as u128))?;
+        let duration = frames as u128 * NANOS_PER_SECOND;
+        instant_at((start.max(observed) + duration).div_ceil(rate as u128))?;
         Ok(Self {
-            observed: stamp.capture,
+            observed_start: observed,
             start,
-            end,
+            end: start + duration,
             frames,
         })
     }
@@ -200,7 +199,7 @@ impl Converter {
         });
     }
 
-    /// Returns the exclusive capture watermark of the source packet, rounded down.
+    /// Returns the exclusive capture watermark on the adjusted sample clock, rounded down.
     /// The nonblocking sink holds PCM locally until finish succeeds and drops provisional
     /// PCM on cancellation, input loss, a new begin, or an active interval error.
     /// Once supplied, the end is fixed. A release before any admitted sample's end
@@ -254,19 +253,22 @@ impl Converter {
         }
         let packet = PacketTime::new(self.packet, info, self.rate, frames)?;
         let scaled_rate = self.rate as u128;
-        // A whole native frame must fit in [start, end). Keep fractional source
-        // periods until both edge decisions are made, then downmix only that slice.
+        // A whole native frame must fit under both clocks before it enters the filter.
+        // Keep the adjusted phase for timestamps and progress through the stream.
+        let earliest_start = packet.start.min(packet.observed_start);
+        let latest_start = packet.start.max(packet.observed_start);
         let first = ((interval.start.as_nanos() * scaled_rate)
-            .saturating_sub(packet.start)
+            .saturating_sub(earliest_start)
             .div_ceil(NANOS_PER_SECOND))
         .min(frames as u128) as usize;
         let last = interval.end.map_or(frames, |edge| {
-            ((edge.as_nanos() * scaled_rate).saturating_sub(packet.start) / NANOS_PER_SECOND)
+            ((edge.as_nanos() * scaled_rate).saturating_sub(latest_start) / NANOS_PER_SECOND)
                 .min(frames as u128) as usize
         });
         let length = last.saturating_sub(first);
         if length != 0 {
-            interval.accepted_through = packet.start + last as u128 * NANOS_PER_SECOND;
+            let latest_end = latest_start + last as u128 * NANOS_PER_SECOND;
+            interval.accepted_through = interval.accepted_through.max(latest_end);
         }
         let admitted = &input[first * self.channels..(first + length) * self.channels];
         for (offset, frame) in admitted.chunks_exact(self.channels).enumerate() {

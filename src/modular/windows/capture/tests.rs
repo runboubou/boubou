@@ -136,6 +136,7 @@ fn rejects_unsupported_configuration_and_malformed_packets() {
     for input in [
         &[][..],
         &[0.0][..],
+        &[0.0, 0.0, 0.0],
         &[f32::NAN, 0.0],
         &[f32::INFINITY, 0.0],
         &[0.0, f32::NEG_INFINITY],
@@ -309,6 +310,18 @@ fn finishes_short_input_and_partial_frames_at_exact_duration() {
 }
 
 #[test]
+fn drains_nonzero_partial_input_like_explicit_silence() {
+    let mut source = [0.0; 1_440];
+    for (index, value) in [(0, 0.5), (480, -0.75), (958, 1.0)] {
+        source[index] = value;
+    }
+    let padded = convert_packets(48_000, &source, &[480]);
+    let partial = convert_packets(48_000, &source[..959], &[480]);
+    assert_timing(&partial, 319);
+    assert!(partial[0].1.as_slice() == &padded[0].1[..319]);
+}
+
+#[test]
 fn impulses_align_with_the_source_clock_including_at_block_boundaries() {
     for rate in RATES {
         for milliseconds in [0, 10, 15, 20, 39] {
@@ -443,6 +456,55 @@ fn keeps_only_complete_native_frames_between_fractional_edges() {
 }
 
 #[test]
+fn smoothing_never_admits_uncertain_edge_samples() {
+    for rate in RATES {
+        let frames = rate / 100;
+        let mut converter = begin(config(rate as u32, 1, SampleFormat::F32));
+        let mut packet = vec![0.0; frames];
+        for (capture, press, release, marker, clipped) in [
+            (10_000_000, 10_000_000, 20_000_000, 0, false),
+            (10_000_000, 10_000_000, 20_000_000, frames - 1, false),
+            (9_999_900, 10_000_000, 20_000_000, 0, true),
+            (9_999_800, 9_999_900, 19_999_900, 0, true),
+            (10_000_100, 10_000_000, 20_000_000, frames - 1, true),
+            (10_000_200, 10_000_100, 20_000_100, frames - 1, true),
+        ] {
+            let end = at(release);
+            converter.begin(at(press));
+            converter
+                .push(
+                    SOURCE,
+                    &packet,
+                    &callback(0, 0),
+                    Some(end),
+                    |_| unreachable!(),
+                )
+                .unwrap();
+            // An excluded non-finite sample must never reach downmix.
+            packet[marker] = if clipped { f32::NAN } else { 1.0 };
+            let mut output = Vec::new();
+            converter
+                .push(
+                    SOURCE,
+                    &packet,
+                    &callback(capture, 40_000_000),
+                    Some(end),
+                    collect(&mut output),
+                )
+                .unwrap();
+            converter.finish(end, collect(&mut output)).unwrap();
+            packet[marker] = 0.0;
+            let pcm = &output[0].1;
+            assert_eq!(
+                pcm.len(),
+                (frames - usize::from(clipped)) * OUTPUT_RATE / rate
+            );
+            assert_eq!(pcm.iter().all(|&sample| sample == 0), clipped);
+        }
+    }
+}
+
+#[test]
 fn reanchors_frame_times_to_bounded_device_clock_drift() {
     let mut converter = begin(config(48_000, 1, SampleFormat::I16));
     let mut output = Vec::new();
@@ -459,9 +521,20 @@ fn reanchors_frame_times_to_bounded_device_clock_drift() {
             .unwrap();
     }
     assert_eq!(watermark, at(40_002_900));
-    converter.finish(watermark, collect(&mut output)).unwrap();
+    let end = at(40_003_000);
+    converter
+        .push(
+            SOURCE,
+            &[0_i16; 480],
+            &callback(40_004_000, 50_000_000),
+            Some(end),
+            collect(&mut output),
+        )
+        .unwrap();
+    converter.finish(end, collect(&mut output)).unwrap();
     assert_eq!(output[0].0, StreamInstant::ZERO);
     assert_eq!(output[1].0, at(20_001_900));
+    assert_eq!(output.len(), 2);
     assert!(output.iter().all(|(_, pcm)| pcm.len() == OUTPUT_FRAME));
 }
 
@@ -488,6 +561,21 @@ fn accepts_empty_taps_but_requires_a_watermark_for_nonempty_intervals() {
             SOURCE,
             &[1_i16; 480],
             &callback(0, 0),
+            Some(at(9_000_000)),
+            |_| unreachable!(),
+        )
+        .unwrap();
+    assert_eq!(
+        converter.finish(at(10_000_000), |_| unreachable!()),
+        Err(CaptureError::InvalidInterval)
+    );
+
+    converter.begin(at(0));
+    converter
+        .push(
+            SOURCE,
+            &[1_i16; 480],
+            &callback(0, 0),
             None,
             |_| unreachable!(),
         )
@@ -501,26 +589,35 @@ fn accepts_empty_taps_but_requires_a_watermark_for_nonempty_intervals() {
 #[test]
 fn late_release_invalidates_the_whole_interval() {
     let mut converter = begin(config(48_000, 1, SampleFormat::I16));
-    for release_in_callback in [false, true] {
+    for (skew, release_in_callback) in [(0, false), (0, true), (100, false), (200, true)] {
         let mut provisional = Vec::new();
         converter.begin(at(0));
         converter
             .push(
                 SOURCE,
-                &[1_i16; 1_440],
+                &[1_i16; 960],
                 &callback(0, 0),
                 None,
                 collect(&mut provisional),
             )
             .unwrap();
+        converter
+            .push(
+                SOURCE,
+                &[1_i16; 480],
+                &callback(20_000_000 + skew, 0),
+                None,
+                collect(&mut provisional),
+            )
+            .unwrap();
         assert_eq!(provisional.len(), 1);
-        let end = at(29_999_999);
+        let end = at(29_999_999 + skew);
         let result = if release_in_callback {
             converter
                 .push(
                     SOURCE,
                     &[0_i16; 480],
-                    &callback(30_000_000, 0),
+                    &callback(30_000_000 + skew, 0),
                     Some(end),
                     |_| unreachable!(),
                 )
@@ -553,11 +650,13 @@ fn discarded_filter_history_never_reaches_a_new_interval() {
                 collect(&mut provisional),
             )
             .unwrap();
-        converter.discard();
-        assert_eq!(
-            converter.finish(at(30_000_000), |_| unreachable!()),
-            Err(CaptureError::InputUnavailable)
-        );
+        if samples != 960 {
+            converter.discard();
+            assert_eq!(
+                converter.finish(at(30_000_000), |_| unreachable!()),
+                Err(CaptureError::InputUnavailable)
+            );
+        }
 
         converter.begin(at(0));
         let mut output = Vec::new();
