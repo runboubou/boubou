@@ -84,6 +84,39 @@ def _spoken_message(message, text):
     return reply
 
 
+def _speech_items(events):
+    """Keep overlapping messages separate before 1.1.0 drops the delta indices."""
+    from openai.types.responses import (
+        ResponseCompletedEvent, ResponseOutputItemDoneEvent, ResponseOutputMessage, ResponseTextDeltaEvent,
+    )
+
+    # Stream the first open message immediately. Only later messages need
+    # to wait, in order of their first delta, until the earlier ones close.
+    messages = {}
+    for event in events:
+        delta = isinstance(event, ResponseTextDeltaEvent)
+        done = isinstance(event, ResponseOutputItemDoneEvent) and isinstance(event.item, ResponseOutputMessage)
+        index = getattr(event, "output_index", None)
+        if index is None or not (delta or done):
+            if isinstance(event, ResponseCompletedEvent) and len(messages) > 1:
+                raise ValueError("Missing boundary between overlapping messages")
+            yield event
+            continue
+        messages.setdefault(index, []).append(event)
+        if index != next(iter(messages)):
+            if delta:  # Keep cancellation observable while this message waits.
+                yield event.model_copy(update={"delta": ""})
+            continue
+        while messages:
+            current = next(iter(messages))
+            batch = messages[current]
+            yield from batch
+            if not isinstance(batch[-1], ResponseOutputItemDoneEvent):
+                batch.clear()
+                break
+            del messages[current]
+
+
 def _spoken_events(events):
     """Keep the per-reply allowance across messages and validate the rest of the stream."""
     from speech_to_speech.LLM.base_openai_compatible_language_model import (
@@ -492,6 +525,8 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 # limit. Direct audio input has its own Chat Completions hooks.
                 if "request_fn" not in kwargs:
                     optional_kwargs["max_output_tokens"] = _output_limit(turn, optional_kwargs)
+                    if turn.wants_audio:
+                        kwargs["event_iterator_fn"] = lambda stream: self._iter_stream_events(stream, speech=True)
                 return super()._generate(active_chat, original_chat, turn, optional_kwargs, **kwargs)
 
             def _consume_streaming(self, events, state, turn):
@@ -502,7 +537,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                     turn = turn.model_copy(update={"wants_audio": False})
                 return super()._consume_streaming(events, state, turn)
 
-            def _iter_stream_events(self, api_response):
+            def _iter_stream_events(self, api_response, *, speech=False):
                 # Keep the handler's local call IDs, history order and usage.
                 # Only calls and their trailing usage wait for confirmation.
                 pending = []
@@ -510,7 +545,8 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                 try:
                     request = json.loads(api_response.response.request.content, parse_float=_decimal)
                     limit = request.get("max_output_tokens")
-                    for event in super()._iter_stream_events(_checked_stream(api_response, limit)):
+                    events = _checked_stream(api_response, limit)
+                    for event in super()._iter_stream_events(_speech_items(events) if speech else events):
                         if isinstance(event, ToolCall):
                             pending.append(event)
                             continue

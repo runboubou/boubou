@@ -372,6 +372,56 @@ class ResponsesTest(unittest.TestCase):
                         self.assertEqual((result["type"], result["call_id"]), ("function_call_output", "call_a"))
                     self.assertEqual(sent, items[:-1])
 
+    def test_overlapping_speech_uses_each_message_once_in_the_next_request(self):
+        from openai.types.realtime.conversation_item import RealtimeConversationItemFunctionCallOutput
+
+        with self.handler() as model:
+            for second, expected in (("Green. Blue.", ["Red.", "Green."]), ("雪" * 160 + ".", ["Red."])):
+                items = [message("Red."), CALL, dict(message(second), id="msg_b")]
+
+                def delta(index, text):
+                    return event("response.output_text.delta", item_id=items[index]["id"],
+                                 output_index=index, content_index=0, delta=text)
+
+                for order in ((0, 1, 2), (2, 1, 0)):
+                    with self.subTest(order=order, length=len(second)):
+                        self.http.mode = (
+                            delta(0, "R") + delta(2, second[:1]) + delta(0, "ed.") + delta(2, second[1:])
+                            + b"".join(event("response.output_item.done", output_index=i, item=items[i]) for i in order)
+                            + terminal(output=items)
+                        )
+                        request = turn(output_modalities=["audio"], tools=[TOOL])
+                        *chunks, tool, usage, end = model.process(request)
+                        self.assertEqual([c.text for c in chunks], expected)
+                        self.assertEqual(usage.output_tokens, 8)
+                        self.assertTrue(end.history.complete)
+                        self.assertEqual(tool.history.items, end.history.items)
+                        end.history.write(end.response_key)
+                        end.history.clean_up(end.response_key)
+                        chat = request.runtime_config.chat
+                        chat.finalize_provisional_generation(end.response_key)
+                        chat.add_item(RealtimeConversationItemFunctionCallOutput(
+                            type="function_call_output", call_id=tool.tools[0].call_id, output="seven",
+                        ))
+                        self.http.mode = deltas("Next") + terminal()
+                        list(model.process(turn(request.runtime_config)))
+                        first, call, result, *rest = self.http.requests[-1][2]["input"][1:]
+                        self.assertEqual((first, call), (items[0], CALL))
+                        self.assertEqual((result["type"], result["call_id"]), ("function_call_output", "call_a"))
+                        self.assertEqual(rest, [dict(message(s), id="msg_b") for s in expected[1:]])
+
+    def test_unclosed_overlapping_speech_does_not_release_a_call(self):
+        items = [message("Red."), CALL, dict(message("Green."), id="msg_b")]
+        with self.handler() as model:
+            self.http.mode = (
+                event("response.output_text.delta", output_index=0, delta="Red.")
+                + event("response.output_text.delta", output_index=2, delta="Green.")
+                + event("response.output_item.done", output_index=1, item=CALL)
+                + event("response.output_item.done", output_index=2, item=items[2])
+                + terminal(output=items)
+            )
+            self.assert_no_call(model, turn(output_modalities=["audio"], tools=[TOOL]))
+
     def test_speech_does_not_hide_unconfirmed_or_incomplete_endings(self):
         from speech_to_speech.LLM.base_openai_compatible_language_model import PROVIDER_FAILURE_FALLBACK
         from speech_to_speech.pipeline.messages import LLMResponseChunk
