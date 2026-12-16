@@ -135,8 +135,11 @@ async function selectPackage() {
   }
   // A previously updated launcher owns all future checks, including fixes to this updater.
   if (selected.directory !== __dirname) return { ...selected, checked: false };
-  const commandArgs = args.filter((arg, i) => arg !== "--cache-dir" && args[i - 1] !== "--cache-dir" && !arg.startsWith("--cache-dir="));
-  if (process.env.BOUBOU_NO_UPDATE_CHECK || process.env.npm_config_offline === "true" || args.includes("--offline") || commandArgs[0] === "doctor") return selected;
+  const without = (argv, option) => argv.filter((arg, i) => arg !== option && argv[i - 1] !== option && !arg.startsWith(option + "="));
+  const commandArgs = without(args, "--cache-dir");
+  const voiceArgs = without(commandArgs, "--voices-dir");
+  const inspecting = voiceArgs[0] === "voices" && voiceArgs.some((arg) => arg === "--inspect" || arg.startsWith("--inspect="));
+  if (process.env.BOUBOU_NO_UPDATE_CHECK || process.env.npm_config_offline === "true" || args.includes("--offline") || commandArgs[0] === "doctor" || inspecting) return selected;
   // Ask npm at most once an hour, whatever its answer, so most starts never wait for the network.
   const checked = join(versions, "..", "checked");
   if (Date.now() - (await fs.stat(checked).catch(() => ({ mtimeMs: 0 }))).mtimeMs < 3600e3) return selected;

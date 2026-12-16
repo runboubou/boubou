@@ -162,6 +162,24 @@ test("offline and disabled checks reuse the newest completed version without npm
   assert.deepEqual(await f.calls(), []);
 });
 
+test("inspecting a voice skips npm and leaves the cache untouched", async (t) => {
+  const f = await fixture(t);
+  const folder = path.join(f.root, "voice library");
+  for (const args of [
+    ["voices", "--inspect", "sample"],
+    ["voices", "--json", "--inspect=sample", "--voices-dir", folder],
+    ["--voices-dir", folder, `--cache-dir=${f.cache}`, "voices", "--inspect", "sample"],
+    ["--cache-dir", f.cache, `--voices-dir=${folder}`, "voices", "--inspect=sample", "--json"],
+  ]) {
+    assert.deepEqual(result(await f.start(args).done).args, args);
+    assert.deepEqual(await f.calls(), []);
+    await assert.rejects(fs.stat(f.cache), { code: "ENOENT" });
+  }
+  // Listing the library still checks for updates.
+  assert.equal(result(await f.run(["--voices-dir", folder, "voices", "--json"])).version, "0.1.0-beta.11");
+  assert.deepEqual((await f.calls()).map((args) => args[0]), ["view", "install"]);
+});
+
 // Runs the launcher on a pseudo-terminal through Python's pty module, typing `input`.
 async function onTerminal(f, input) {
   await fs.rm(path.join(f.cache, "npm", "checked"), { force: true });

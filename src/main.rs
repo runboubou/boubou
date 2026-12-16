@@ -135,6 +135,13 @@ enum Action {
     Clone,
     /// List the voices you cloned, the commands that use them, and the folder that keeps them.
     Voices {
+        /// Inspect one clone's language, reader, terms, local ID and revision without changing
+        /// the library. Add --json for machine-readable output. Inspection grants no access.
+        #[arg(long, value_name = "NAME", conflicts_with_all = [
+            "folder", "export", "import", "names", "check", "words", "heard",
+            "accept_noncommercial", "yes", "prepare"
+        ])]
+        inspect: Option<String>,
         /// Keep voices in this folder from now on, and move them there.
         #[arg(long)]
         folder: Option<PathBuf>,
@@ -299,6 +306,15 @@ fn trace(event: &'static str, details: std::fmt::Arguments<'_>) {
 
 fn run() -> Result<()> {
     let cli = Cli::from_arg_matches(&command_line().get_matches()).unwrap_or_else(|e| e.exit());
+    // Opening the library can move old recordings out of the cache.
+    if let Some(Action::Voices {
+        inspect: Some(name),
+        json,
+        ..
+    }) = &cli.command
+    {
+        return library::inspect(cli.voices_dir, name, *json);
+    }
     let guided = cli.command.is_none();
     let mut check = None;
     let cache = cli

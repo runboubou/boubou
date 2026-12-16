@@ -63,6 +63,18 @@ If the owner starts `serve` with a cloned voice or supplies a reference recordin
 
 For apps and phones, remove any reference recording options and restart `serve` with a built-in voice or omit `--voice`. To talk with a clone on the Mac, use the local `run` command printed by `boubou voices`.
 
+#### Inspect a local voice
+
+Run `boubou voices --inspect NAME` with the clone's lowercase name. Use `--voices-dir PATH` to check a different folder. Inspection works offline without loading a model, accepting terms, moving files or repairing the library. It grants no access. Exporting a voice includes its recording and reference words.
+
+Add `--json` for one object with `language` (code), `reader` (Qwen3-TTS, VoxCPM2 or OmniVoice), `terms` (the OmniVoice notice or `null`), `entry_id`, `revision`, `grants_access` and `export_includes`. Keep both identifiers local. Neither is an API voice ID or a credential.
+
+Compare both identifiers to check a selection. Editing only the words or language keeps the local ID of the named recording. The revision covers the audio, exact reference words, language and reader. Copying an entry or replacing either file changes the revision, even with identical contents.
+
+Always inspect and choose again after a restore. The command keeps no history. Restoring the original files with all their attributes intact can reproduce an earlier result.
+
+Keep one lowercase pair, such as `sample.wav` and `sample.json`. Resolve conflicting filenames such as `sample.WAV` first. Both must be regular files without links, up to 64 MiB each. Use a WAV lasting 3 to 30 seconds. Boubou checks the recording against a saved checksum when present. It cannot verify what was said. If the folder setting or either file is invalid or changing, the command exits nonzero and explains the problem on stderr. Wait for sync to finish or specify the folder explicitly.
+
 ## Choosing a connection
 
 Connect only to the address printed by `boubou serve`. The modular voice runner uses a separate loopback port and a fresh credential on each launch. Boubou supplies it after admitting the request. The [packaged Linux language model](packaging/qwen/README.md#x86-64-linux-with-an-nvidia-gpu), LFM3 Audio and LFM3 Omni each use a private Unix socket per launch and expose no TCP port. The public API key and robot approvals work only at the gateway.
