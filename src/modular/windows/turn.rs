@@ -1,5 +1,5 @@
-//! Drive one typed, spoken turn on the private runner session.
-//! The request matches the Unix typed turn in `src/realtime.rs`. Playback keeps
+//! Keep one spoken conversation on the private runner session.
+//! The typed request matches the Unix typed turn in `src/realtime.rs`. Playback keeps
 //! the bounded look-ahead of `Speaker::refill` in `src/live.rs`, which the
 //! Windows binary cannot include.
 
@@ -93,48 +93,84 @@ fn playback(error: PlaybackError) -> anyhow::Error {
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(in crate::windows) struct Spoken {
     pub(in crate::windows) text: String,
-    /// The runner heard speech and dropped the rest of this reply.
+    /// Detected speech cut off part of the reply.
     pub(in crate::windows) interrupted: bool,
 }
 
-pub(in crate::windows) struct Turn {
+/// What one step of the conversation reports to the player.
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+pub(in crate::windows) enum Output {
+    /// Reply text from a reply that has not been talked over.
+    Text(String),
+    /// Detected speech cut off an open reply or audio that had not played.
+    Interrupted,
+}
+
+/// One private runner session, and the only reader of its events. Replies play
+/// whether or not this host asked for them, as in `src/live.rs`.
+pub(in crate::windows) struct Conversation {
     reply: Reply,
-    /// The first reply created after the request. Only its end finishes the turn.
-    id: Option<String>,
+    /// A typed request was sent and no reply has been created since.
+    awaiting: bool,
+    /// Replies created and not yet ended, muted or not. The reader reports no
+    /// end for a muted reply, so ends are tracked here from the raw ids.
+    open: Vec<String>,
     chunks: VecDeque<Vec<i16>>,
     offset: usize,
     scheduled: usize,
-    spoken: Spoken,
-    answered: bool,
     last_progress: Instant,
 }
 
-impl Turn {
+impl Conversation {
     pub(in crate::windows) fn new(now: Instant) -> Self {
         Self {
             reply: Reply::default(),
-            id: None,
+            awaiting: false,
+            open: Vec::new(),
             chunks: VecDeque::new(),
             offset: 0,
             scheduled: 0,
-            spoken: Spoken::default(),
-            answered: false,
             last_progress: now,
         }
     }
 
-    /// Applies one polled event, or none, then refills the speaker. Returns the
-    /// reply once its `response.done` has arrived and the speaker queue is empty.
+    /// No reply is awaited, open or queued, and the speaker has drained.
+    pub(in crate::windows) fn idle(&self, sink: &impl Sink) -> Result<bool> {
+        Ok(!self.awaiting
+            && self.open.is_empty()
+            && self.chunks.is_empty()
+            && sink.pending_samples().map_err(playback)? == 0)
+    }
+
+    /// Sends one typed turn. Interrupting a reply by key comes with the key handling.
+    pub(in crate::windows) fn say(
+        &mut self,
+        runner: &mut impl Runner,
+        sink: &impl Sink,
+        text: &str,
+        now: Instant,
+    ) -> Result<()> {
+        ensure!(self.idle(sink)?, "Wait for the current reply to finish.");
+        for event in request(text) {
+            runner.send_event(event)?;
+        }
+        self.awaiting = true;
+        self.last_progress = now;
+        Ok(())
+    }
+
+    /// Applies one polled event, or none, then refills the speaker.
     pub(in crate::windows) fn step(
         &mut self,
         event: Option<&Value>,
         sink: &mut impl Sink,
         now: Instant,
-    ) -> Result<Option<Spoken>> {
+    ) -> Result<Option<Output>> {
         sink.check().map_err(playback)?;
+        let mut output = None;
         if let Some(event) = event {
             self.last_progress = now;
-            self.apply(event, sink)?;
+            output = self.apply(event, sink)?;
         }
         let pending = sink.pending_samples().map_err(playback)?;
         if pending < self.scheduled {
@@ -155,61 +191,67 @@ impl Turn {
                 self.offset = end;
             }
         }
-        if self.answered && self.chunks.is_empty() && sink.pending_samples().map_err(playback)? == 0
-        {
-            return Ok(Some(std::mem::take(&mut self.spoken)));
+        // An idle session may wait for the player as long as it likes.
+        if self.idle(sink)? {
+            self.last_progress = now;
         }
         ensure!(
             now.saturating_duration_since(self.last_progress) < STALL,
             "The voice reply stopped making progress. Restart the conversation."
         );
-        Ok(None)
+        Ok(output)
     }
 
-    fn apply(&mut self, event: &Value, sink: &mut impl Sink) -> Result<()> {
-        let kind = event["type"].as_str().unwrap_or_default();
+    fn apply(&mut self, event: &Value, sink: &mut impl Sink) -> Result<Option<Output>> {
         let id = event["response"]["id"].as_str();
-        if kind == "response.created" && self.id.is_none() {
-            self.id = id.map(str::to_owned);
+        match (event["type"].as_str().unwrap_or_default(), id) {
+            ("response.created", Some(id)) => {
+                self.awaiting = false;
+                self.open.push(id.to_owned());
+            }
+            ("response.done", Some(id)) => self.open.retain(|open| open != id),
+            _ => {}
         }
-        // The reader also reports the end of an older reply, and none for a
-        // reply it muted. Only the end of this turn's reply finishes the turn.
-        let ours = kind == "response.done" && id.is_some() && id == self.id.as_deref();
-        match self.reply.process(event)? {
-            Some(ReplyEvent::Text(text)) => self.spoken.text.push_str(&text),
-            Some(ReplyEvent::Audio(pcm)) => self.chunks.push_back(pcm),
+        Ok(match self.reply.process(event)? {
+            Some(ReplyEvent::Text(text)) => Some(Output::Text(text)),
+            Some(ReplyEvent::Audio(pcm)) => {
+                self.chunks.push_back(pcm);
+                None
+            }
             Some(ReplyEvent::SpeechStarted) => {
-                // Before the end the runner mutes the rest of the reply. After it,
-                // only speech that cuts off queued audio interrupts the reply.
-                let unplayed =
-                    !self.chunks.is_empty() || sink.pending_samples().map_err(playback)? > 0;
+                let cut = !self.open.is_empty()
+                    || !self.chunks.is_empty()
+                    || sink.pending_samples().map_err(playback)? > 0;
                 self.chunks.clear();
                 self.offset = 0;
                 sink.clear().map_err(playback)?;
-                self.spoken.interrupted |= self.id.is_some() && (!self.answered || unplayed);
+                cut.then_some(Output::Interrupted)
             }
-            // Recognition and cancellation need a held key, which a typed turn never sets.
-            Some(ReplyEvent::Done | ReplyEvent::Heard(_) | ReplyEvent::Cancel) | None => {}
-        }
-        self.answered |= ours;
-        Ok(())
+            // Ends are tracked from the raw ids above. Recognition and cancellation
+            // need a held key, which comes with the key handling.
+            Some(ReplyEvent::Done | ReplyEvent::Heard(_) | ReplyEvent::Cancel) | None => None,
+        })
     }
-}
 
-/// Sends one typed turn on an idle session and plays its reply to the end.
-pub(in crate::windows) fn speak(
-    runner: &mut impl Runner,
-    sink: &mut impl Sink,
-    text: &str,
-) -> Result<Spoken> {
-    for event in request(text) {
-        runner.send_event(event)?;
-    }
-    let mut turn = Turn::new(Instant::now());
-    loop {
-        let event = runner.read()?;
-        if let Some(spoken) = turn.step(event.as_ref(), sink, Instant::now())? {
-            return Ok(spoken);
+    /// Sends one typed turn on an idle session and plays until the session is idle again.
+    pub(in crate::windows) fn speak(
+        &mut self,
+        runner: &mut impl Runner,
+        sink: &mut impl Sink,
+        text: &str,
+    ) -> Result<Spoken> {
+        self.say(runner, sink, text, Instant::now())?;
+        let mut spoken = Spoken::default();
+        loop {
+            let event = runner.read()?;
+            match self.step(event.as_ref(), sink, Instant::now())? {
+                Some(Output::Text(text)) => spoken.text.push_str(&text),
+                Some(Output::Interrupted) => spoken.interrupted = true,
+                None => {}
+            }
+            if self.idle(sink)? {
+                return Ok(spoken);
+            }
         }
     }
 }
