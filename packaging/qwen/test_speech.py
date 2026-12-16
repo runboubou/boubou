@@ -19,9 +19,10 @@ os.environ.setdefault("NLTK_DATA", str(Path(sys.executable).resolve().parents[1]
 import numpy as np
 from speech_to_speech.api.openai_realtime import server
 from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
-from speech_to_speech.baseHandler import BaseHandler
 from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse, TTSInput
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+from speech_to_speech.TTS.kitten_tts_handler import KittenTTSHandler
+from speech_to_speech.TTS.qwen3_tts_handler import Qwen3TTSHandler
 
 RUNNER_KEY = b"a" * 64
 
@@ -34,15 +35,30 @@ def record(folder, name, pitch=200):
     (folder / f"{name}.json").write_text(json.dumps({"text": "Hello.", "language": "en"}))
 
 
-class Voice(BaseHandler):
-    _initial_speaker, language, model, ref_text = "Aiden", "english", None, None
-    speaker = _initial_speaker
+class Qwen(Qwen3TTSHandler):
+    """Run the pinned CustomVoice handler up to the call into the model."""
 
-    def _model_type(self):
-        return "custom_voice"
+    def setup(self, language):
+        self.speaker = self._initial_speaker = "Ryan"
+        self.language, self.backend = language, "mlx"
+        self.ref_text = self.ref_audio = self.instruct = None
+        self.gen_kwargs, self.streaming_chunk_size = {}, 4
+        self.model = SimpleNamespace(config=SimpleNamespace(tts_model_type="custom_voice"),
+                                     generate_custom_voice=self.generate)
+
+    def generate(self, speaker, language, **options):
+        yield speaker, language
+
+    def _stream(self, blocks, **options):
+        yield from blocks
+
+
+class Kitten(KittenTTSHandler):
+    def setup(self):
+        self.voice = "Kiki"
 
     def process(self, sentence):
-        yield self.speaker
+        yield self._resolve_voice(sentence), "english"
 
 
 async def check_access(app):
@@ -68,9 +84,11 @@ async def check_access(app):
             assert events.empty()
 
 
-async def check(named_voices, folder):
+async def check(named_voices, folder, language="english"):
     stop, scope = Event(), CancelScope()
-    voice = Voice(stop, Queue(), Queue())
+    voice = Qwen(stop, Queue(), Queue(), (language,)) if named_voices else Kitten(stop, Queue(), Queue())
+    startup = ("Ryan" if named_voices else "Kiki", language)
+    reading = "auto" if language == "english" else language
     voice.cancel_scope = scope
     model = SimpleNamespace(stop_event=stop, queue_in=Queue(), queue_out=Queue(), process=None, _generate=None)
     processor = SimpleNamespace(queue_in=model.queue_out, queue_out=voice.queue_in)
@@ -83,18 +101,18 @@ async def check(named_voices, folder):
 
     # A direct voice input may have neither a Realtime response key nor a generation.
     for fields in ({}, {"response_key": "direct"}, {"cancel_generation": scope.generation}):
-        assert list(voice.process(TTSInput(text="Hello.", **fields))) == ["Aiden"]
+        assert list(voice.process(TTSInput(text="Hello.", **fields))) == [startup]
         assert voice.cancel_scope is scope
     scope.cancel()
     scope.reset()
     assert not list(voice.process(TTSInput(text="Old.", cancel_generation=0)))
 
-    def post(**fields):
+    def post(raw=None, **fields):
         incoming, outgoing = asyncio.Queue(), asyncio.Queue()
         scope = {"type": "http", "method": "POST", "path": "/v1/audio/speech", "query_string": b"",
                  "headers": [(b"content-type", b"application/json"), (b"boubou-runner-key", RUNNER_KEY)],
                  "asgi": {"spec_version": "2.3"}}
-        incoming.put_nowait({"type": "http.request", "body": json.dumps(fields).encode()})
+        incoming.put_nowait({"type": "http.request", "body": raw or json.dumps(fields).encode()})
         return asyncio.create_task(app(scope, incoming.get, outgoing.put)), incoming, outgoing
 
     async def take():
@@ -102,6 +120,34 @@ async def check(named_voices, folder):
 
     def emit(sentence, block):
         voice.queue_out.put(voice.output_for_queue(block, sentence))
+
+    def reported(head, name):
+        assert head["status"] == 200
+        assert [value for k, value in head["headers"] if k.lower() == b"boubou-voice"] == [name.lower().encode()]
+
+    async def refused(param, code="invalid_request", **fields):
+        task, _, received = post(input="Hello.", **fields)
+        await task
+        assert voice.queue_in.empty()
+        head = received.get_nowait()
+        headers = dict(head["headers"])
+        assert head["status"] == 400 and headers[b"cache-control"] == b"no-store"
+        assert headers[b"content-type"] == b"application/json" and b"boubou-voice" not in headers
+        error = json.loads(received.get_nowait()["body"])["error"]
+        assert error["type"] == "invalid_request_error" and error["code"] == code
+        assert error["param"] == param and error["message"] and received.empty()
+        return error
+
+    missing = await refused("voice", "voice_not_found", strict_voice=True)
+    for name in ("", " \t", "private", "typo", "Aiden", "default", "Kiki", f" {startup[0]} "):
+        assert await refused("voice", "voice_not_found", voice=name, strict_voice=True, stream=True) == missing
+    for value in (None, 0, 1, [], {}):
+        await refused("voice", voice=value)
+        await refused("strict_voice", voice=startup[0], strict_voice=value)
+    await refused("voice", voice=False, strict_voice=True)
+    await refused("strict_voice", strict_voice="false")
+    await refused("voice", raw=br'{"input":"Hi.","voice":"private","vo\u0069ce":"Vivian"}')
+    await refused("strict_voice", raw=b'{"input":"Hi.","strict_voice":true,"strict_voice":false}')
 
     task, client, _ = post(input="Already skipped.", stream=True)
     client.put_nowait({"type": "http.disconnect"})
@@ -118,30 +164,31 @@ async def check(named_voices, folder):
                 (folder / f"new.{suffix}").rename(folder / f"renamed.{suffix}")
 
         for name, speaker, change in (
-            ("private", "Aiden", lambda: record(folder, "private", 500)),
-            ("new", "Aiden", lambda: record(folder, "new")),
-            ("renamed", "Aiden", rename),
+            ("private", "Ryan", lambda: record(folder, "private", 500)),
+            ("new", "Ryan", lambda: record(folder, "new")),
+            ("renamed", "Ryan", rename),
             ("ViViAn", "Vivian", lambda: record(folder, "vivian")),
-            ("typo", "Aiden", lambda: (folder / "aiden.json").write_text("{")),
+            ("typo", "Ryan", lambda: (folder / "ryan.json").write_text("{")),
         ):
             task, _, received = post(input="First. Second.", voice=name, stream=True)
-            for index in range(2):
-                sentence = await take()
+            # Take both before processing, or Qwen can coalesce the two.
+            for index, sentence in enumerate((await take(), await take())):
                 if index:
                     change()
-                assert list(voice.process(sentence)) == [speaker]
+                assert list(voice.process(sentence)) == [(speaker, reading) if speaker == "Vivian" else startup]
                 assert voice.ref_audio is None and voice.ref_text is None
                 emit(sentence, first)
             emit(await take(), AUDIO_RESPONSE_DONE)
             await task
-            assert (await received.get())["status"] == 200
+            reported(await received.get(), speaker)
     for fields in ({"stream": True, "response_format": "pcm"}, {"stream": True},
                    {"stream": False, "response_format": "pcm"}, {}):
-        task, _, received = post(input="Hello.", voice="vivian", **fields)
+        name = ("Vivian" if fields.get("stream") else "Serena") if named_voices else "Kiki"
+        task, _, received = post(input="Hello.", voice=name.swapcase(), strict_voice=True,
+                                 model="boubou", metadata={"voice": None, "strict_voice": 0}, **fields)
         sentence, end = await take(), await take()
         assert isinstance(end, EndOfResponse)
-        if named_voices:
-            assert list(voice.process(sentence)) == ["Vivian"]
+        assert list(voice.process(sentence)) == [(name, reading) if named_voices else startup]
         emit(sentence, first)
         streaming = fields.get("stream")
         if streaming:
@@ -157,6 +204,7 @@ async def check(named_voices, folder):
         while not received.empty():
             body += received.get_nowait()["body"]
         headers = dict(head["headers"])
+        reported(head, name)
         if not streaming:
             assert int(headers[b"content-length"]) == len(body)
         if fields.get("response_format") == "pcm":
@@ -166,6 +214,18 @@ async def check(named_voices, folder):
             with wave.open(io.BytesIO(body)) as wav:
                 assert wav.getparams()[:3] == (1, 2, 24000)
                 assert wav.readframes(wav.getnframes()) == expected
+
+    # Neither a strict error nor the last reading changes the next default or Realtime voice.
+    assert await refused("voice", "voice_not_found", voice="private", strict_voice=True) == missing
+    assert list(voice.process(TTSInput(text="Hello."))) == [startup]
+    for fields in ({"voice": " \n"}, {"voice": "private", "strict_voice": False}, {"voice": "Kiki"}):
+        task, _, received = post(input="Hello.", **fields)
+        sentence = await take()
+        assert list(voice.process(sentence)) == [startup]
+        emit(sentence, first)
+        emit(await take(), AUDIO_RESPONSE_DONE)
+        await task
+        reported(await received.get(), startup[0])
 
     for stream, started in ((False, False), (True, False), (True, True)):
         task, client, received = post(input="One. Two.", stream=stream)
@@ -182,15 +242,14 @@ async def check(named_voices, folder):
         task, _, received = post(input="Next.", response_format="pcm")
         next_sentence, next_end = await take(), await take()
         assert voice.should_process_input(next_sentence)
-        if named_voices:
-            assert list(voice.process(next_sentence)) == ["Aiden"]
+        assert list(voice.process(next_sentence)) == [startup]
         emit(sentence, first)
         emit(end, AUDIO_RESPONSE_DONE)
         emit(next_sentence, first)
         emit(next_sentence, last)
         emit(next_end, AUDIO_RESPONSE_DONE)
         await task
-        assert (await received.get())["status"] == 200
+        reported(await received.get(), startup[0])
         assert (await received.get())["body"] == expected
         assert unit.output_queue.empty()
 
@@ -227,11 +286,17 @@ if __name__ == "__main__":
         if named:
             assert all(entry[key] is None for key in ("CLONES", "CLONER", "OWN", "VOXCPM", "OMNIVOICE"))
             record(Path(directory), "private")
-            record(Path(directory), "aiden")
+            record(Path(directory), "ryan")
             lookup = Mock(wraps=entry["cloned"])
             entry["configure_server"].__globals__["cloned"] = lookup
         entry["voice"].wait_for_speech(RUNNER_KEY)
+        # A subset deliberately omits one of Qwen's built-in speakers.
+        names = ["Ryan", "Vivian", "Serena"] if named else ["Kiki"]
+        catalog = {"voices": [{"id": name.lower(), "name": name} for name in names]}
+        os.environ["BOUBOU_PUBLIC_VOICES"] = json.dumps(catalog)
         entry["voice"].read_aloud()
+        assert "BOUBOU_PUBLIC_VOICES" not in os.environ
         asyncio.run(asyncio.wait_for(check(named, Path(directory)), timeout=20))
         if named:
+            asyncio.run(asyncio.wait_for(check(named, Path(directory), "german"), timeout=20))
             lookup.assert_not_called()

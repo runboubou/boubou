@@ -875,6 +875,7 @@ impl Voices {
             "BOUBOU_KEY",
             "BOUBOU_VOICES_DIR",
             "BOUBOU_VOICES",
+            "BOUBOU_PUBLIC_VOICES",
             "BOUBOU_VOICE",
             "BOUBOU_CLONER",
             "BOUBOU_VOXCPM",
@@ -882,6 +883,10 @@ impl Voices {
             "BOUBOU_REPLY_LANGUAGE",
         ] {
             command.env_remove(key);
+        }
+        // Give the reader the same default and IDs the gateway lists.
+        if let Some(list) = &self.public {
+            command.env("BOUBOU_PUBLIC_VOICES", list);
         }
         if !self.readers.is_empty() {
             command.env("BOUBOU_VOICES", library::folder(cache));
@@ -1145,6 +1150,7 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
                 "BOUBOU_LINK_KEY",
                 "BOUBOU_VOICES",
                 "BOUBOU_VOICES_DIR",
+                "BOUBOU_PUBLIC_VOICES",
                 "BOUBOU_VOICE",
                 "BOUBOU_CLONER",
                 "BOUBOU_VOXCPM",
@@ -1153,13 +1159,18 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
                 worker.env(name, "sample");
             }
             setup.configure(&mut worker, model.id(), &cache, false);
-            assert!(worker.get_envs().all(|(_, value)| value.is_none()));
+            let mut env = worker.get_envs().filter_map(|(k, v)| Some((k, v?)));
             let args = worker.get_args().collect::<Vec<_>>();
-            if setup.public.is_some() {
+            if let Some(list) = &setup.public {
+                assert_eq!(
+                    env.next(),
+                    Some(("BOUBOU_PUBLIC_VOICES".as_ref(), list.as_ref()))
+                );
                 assert_eq!(args, ["--qwen3_tts_speaker", "Ryan"]);
             } else {
                 assert!(args.is_empty());
             }
+            assert!(env.next().is_none());
         }
         fs::remove_dir_all(cache).unwrap();
     }

@@ -952,8 +952,8 @@ def read_aloud():
 
     import numpy as np
     import soundfile
-    from fastapi import File, Form, HTTPException, UploadFile
-    from fastapi.responses import PlainTextResponse, StreamingResponse
+    from fastapi import File, Form, HTTPException, Request, UploadFile
+    from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
     from nltk import sent_tokenize
     from scipy.signal import resample_poly
     from speech_to_speech.api.openai_realtime import server
@@ -964,6 +964,16 @@ def read_aloud():
 
     create_app = server.create_app
     turn = threading.Lock()
+
+    # Rust lists the default first. The standalone package smoke test has no
+    # gateway or public catalog and exercises only the startup speaker.
+    catalog = os.environ.pop("BOUBOU_PUBLIC_VOICES", None)
+    voices = {v["id"]: v["name"] for v in json.loads(catalog)["voices"]} if catalog else {"default": None}
+    default = next(iter(voices))
+
+    def invalid(param, message, code="invalid_request"):
+        error = {"type": "invalid_request_error", "code": code, "param": param, "message": message}
+        return JSONResponse({"error": error}, status_code=400, headers={"Cache-Control": "no-store"})
 
     def wait_for_idle(unit):
         # A conversation or reading that just disconnected can still be releasing the pipeline.
@@ -994,7 +1004,7 @@ def read_aloud():
         readings = count()
 
         class Sentence(TTSInput):
-            speaker: str
+            speaker: str | None
 
         class Mouth:
             """The pipeline tags both audio and the end marker with the input's response key."""
@@ -1088,7 +1098,23 @@ def read_aloud():
                     await super().stream_response(send)
 
         @app.post("/v1/audio/speech")
-        def speech(request: dict):
+        async def speech(body: Request):
+            # A dict would silently discard repeated controls. Only the outer
+            # object selects a voice, whatever fields SDK metadata may contain.
+            media = body.headers.get("content-type", "").partition(";")[0].strip().lower()
+            if not re.fullmatch(r"application/(?:[^/]+\+)?json", media):
+                return invalid(None, "Send a JSON object with Content-Type: application/json.")
+            try:
+                pairs = json.loads(await body.body(), object_pairs_hook=tuple)
+            except (ValueError, RecursionError):
+                pairs = None
+            if not isinstance(pairs, tuple):
+                return invalid(None, "Send a JSON object.")
+            request = {}
+            for key, value in pairs:
+                if key in ("voice", "strict_voice") and key in request:
+                    return invalid(key, f"Send {key} only once.")
+                request[key] = value
             text, wanted = request.get("input"), request.get("response_format", "wav")
             stream = request.get("stream", False)
             if not isinstance(text, str) or not text.strip():
@@ -1098,8 +1124,23 @@ def read_aloud():
             if not isinstance(stream, bool):
                 raise HTTPException(400, "Set `stream` to true or false.")
 
-            wait_for_idle(unit)
-            return Speech(pcm(text, str(request.get("voice") or "").lower()), wanted, stream)
+            name, strict = request.get("voice", ""), request.get("strict_voice", False)
+            if not isinstance(name, str):
+                return invalid("voice", "Set voice to a listed ID string.")
+            if not isinstance(strict, bool):
+                return invalid("strict_voice", "Set strict_voice to true or false.")
+            selected = name.lower() if name.isascii() else ""
+            if selected not in voices:
+                if strict:
+                    return invalid("voice", "Choose a listed voice.", "voice_not_found")
+                # Keep the startup language as well as its speaker on fallback.
+                selected, speaker = default, None
+            else:
+                speaker = voices[selected]
+            await asyncio.to_thread(wait_for_idle, unit)
+            response = Speech(pcm(text, speaker), wanted, stream)
+            response.headers["Boubou-Voice"] = selected
+            return response
 
         @app.post("/v1/audio/transcriptions")
         def transcriptions(file: UploadFile = File(...), response_format: str = Form("json")):
