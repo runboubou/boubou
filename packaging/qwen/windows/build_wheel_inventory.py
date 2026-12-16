@@ -39,18 +39,24 @@ def check_path(path, directory=False):
 
 
 @contextmanager
-def checked_archive(path, digest):
+def checked_file(path, digest):
     # Read the members through the same handle that supplied the pinned bytes.
     before = check_path(path)
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
             raise ValueError(f"SHA-256 mismatch: {path.name}")
-        with zipfile.ZipFile(stream) as archive:
-            yield archive
+        stream.seek(0)
+        yield stream
     after = check_path(path)
     if (not os.path.samestat(before, after) or before.st_size != after.st_size
             or before.st_mtime_ns != after.st_mtime_ns):
         raise ValueError(f"Archive changed while reading: {path.name}")
+
+
+@contextmanager
+def checked_archive(path, digest):
+    with checked_file(path, digest) as stream, zipfile.ZipFile(stream) as archive:
+        yield archive
 
 
 def locked_wheels(wheels):
