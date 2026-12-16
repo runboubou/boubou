@@ -266,7 +266,7 @@ class InventoryTest(unittest.TestCase):
         path.write_bytes(path.read_bytes().replace(b"\n", b" "))
         self.reject("SHA-256")
 
-    def test_missing_extra_and_ambiguous_installed_files(self):
+    def test_missing_and_extra_installed_files(self):
         for name in ("py/LICENSE.txt", "py/python.exe", "stt/manifest.json", "tts/alba.safetensors"):
             path = self.root / name
             data = path.read_bytes()
@@ -279,11 +279,17 @@ class InventoryTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.reject("Unexpected")
             (self.root / name).unlink()
+
+    def test_selected_vsix_members_have_one_windows_name(self):
         package = self.sources / "redist.vsix"
-        with zipfile.ZipFile(package, "a") as archive:
-            archive.writestr(f"{build_runtime.REDIST_DIR}.CRT/MSVCP140.dll", b"alias")
-        with patch.object(build_runtime, "REDIST_SHA256", sha256(package.read_bytes())):
-            self.reject("ambiguous Visual")
+        original = package.read_bytes()
+        library = f"{build_runtime.REDIST_DIR}.CRT/MSVCP140.dll"
+        for alias in (library, library.replace("/", "\\"), "./manifest.json", "manifest.json."):
+            package.write_bytes(original)
+            with zipfile.ZipFile(package, "a") as archive:
+                archive.writestr(alias, b"alias")
+            with self.subTest(alias=alias), patch.object(build_runtime, "REDIST_SHA256", sha256(package.read_bytes())):
+                self.reject("ambiguous Visual")
 
     def test_equal_bytes_cannot_claim_a_generated_file_twice(self):
         self.interpreter({**self.python_files, "python311._pth": (self.root / "py/python311._pth").read_bytes()})

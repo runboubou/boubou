@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import ntpath
 import re
 import tarfile
 import tomllib
@@ -100,8 +101,13 @@ class Runner:
         with wheels.checked_archive(package, build_runtime.REDIST_SHA256) as archive:
             # Only these selected VSIX members map into the runner. The rest
             # include packaging metadata outside the runner's path alphabet.
+            def windows_name(name):
+                # ZipInfo translates backslashes only on Windows.
+                return ntpath.normpath(name).rstrip(" .").upper()
+
             def selected(name):
-                matches = [item for item in archive.infolist() if item.filename.upper() == name.upper()]
+                key = windows_name(name)
+                matches = [item for item in archive.infolist() if windows_name(item.filename) == key]
                 if [item.orig_filename for item in matches] != [name]:
                     raise ValueError(f"Missing or ambiguous Visual C++ member: {name}")
                 return matches[0]
