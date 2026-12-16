@@ -949,7 +949,8 @@ fn uses_packaged_llm(pipeline: &[String]) -> bool {
 }
 
 /// Talks through this computer's audio devices, or through a browser page served at `door`.
-/// With `mailboxes`, which only the per-user mailbox writer passes, a game can link.
+/// With `mailboxes`, which only the per-user mailbox writer passes, a game can link. `stopped`
+/// ends it, and its owner decides what sets it.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     id: &'static str,
@@ -962,12 +963,8 @@ pub fn run(
     explicit_language: bool,
     pipeline: &[String],
     mailboxes: Option<Vec<PathBuf>>,
+    stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-
     if decision_model {
         ensure!(
             uses_packaged_llm(pipeline),
@@ -1013,9 +1010,6 @@ pub fn run(
     } else {
         false
     };
-    let stopped = Arc::new(AtomicBool::new(false));
-    let flag = stopped.clone();
-    ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
     let mut game = if let (None, Some(mailboxes)) = (door, mailboxes) {
         let game = crate::link::Game::new(mailboxes, crate::link::Ready::modular(id))?;
         command.env("BOUBOU_LINK_KEY", &game.runner_key);
@@ -1029,7 +1023,7 @@ pub fn run(
             command,
             Duration::from_secs(if hub { 3600 } else { 300 }),
             manual,
-            &stopped,
+            stopped,
         )?
     };
     let result = match door {
@@ -1041,12 +1035,12 @@ pub fn run(
                 tools: uses_packaged_llm(pipeline),
                 decision_model: decision,
             };
-            chat::from_browser(&mut server, door, voices.public, profile, cache, &stopped)
+            chat::from_browser(&mut server, door, voices.public, profile, cache, stopped)
         }
         None => crate::live::microphone(
             cache,
             crate::live::Model::Modular(&mut server, &mut session),
-            &stopped,
+            stopped,
             manual,
             voices
                 .selected
@@ -1056,7 +1050,7 @@ pub fn run(
             game.as_mut(),
         ),
     };
-    crate::check_cancel(&stopped)?;
+    crate::check_cancel(stopped)?;
     result
 }
 
@@ -1160,19 +1154,11 @@ pub const CLONE: &str = "qwen3-tts:clone";
 /// Opens the runner's page in a browser, where a person clones a voice into `voices`, until
 /// Ctrl+C. The page lists the folder through `boubou voices`, with the commands for each voice.
 pub fn clone(cache: &Path, voices: &Path, setup: &Voices) -> Result<()> {
-    use std::{
-        io::Read,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
-    };
+    use std::{io::Read, sync::atomic::Ordering};
 
     library::ready(voices)?;
     let installed = prepare(CLONE, setup, cache, false)?;
-    let stopped = Arc::new(AtomicBool::new(false));
-    let flag = stopped.clone();
-    ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
+    let stopped = crate::interrupted()?;
     // Only the browser Boubou opens holds the key to what the page does.
     let mut key = [0; 16];
     fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
