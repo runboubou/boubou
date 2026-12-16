@@ -76,7 +76,7 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. A higher genera
 | App → `turn` | `id`, raised `gen`, non-empty `input` (the user's words), `state` and `offered`. Use one counter `g1`, `g2`, … for all turns and events in the epoch. |
 | App → `event` | `id`, current `gen`, `kind` matching `[a-z0-9_]{1,64}`, `facts` and optionally the non-empty `call` it concerns. Explain event names in the instructions. The reply offers no tools. |
 | App → `cancel` | Raised `gen`. Use it when the user stops a reply or gives a new command outside the conversation. |
-| BouBou → `say` | `turn`, `gen`, cumulative `text` and boolean `final`. Replace the subtitle as text grows. A cancelled reply can end without a final subtitle. Only speech turns include `heard`, the transcript available so far. |
+| BouBou → `say` | `turn`, `gen`, cumulative `text` and boolean `final`. Replace the subtitle as text grows. A cancelled reply can end without a final subtitle. Only speech turns include `heard`, the transcript available so far. A speech reply containing only an action sends `say` with empty text and `final: false` before `act` so the app can check the request. |
 | BouBou → `act` | `turn`, `gen`, `call` (the runner's call ID), function `name` and `args` (an object). |
 | App → `result` | `call`, `status` and an optional non-empty `reason`. A reason is required for `failed`, `refused` and `cancelled`. |
 

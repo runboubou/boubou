@@ -1593,7 +1593,8 @@ impl Epoch {
             record.reply.clone_from(&text);
         }
         out.shown.push(Shown::ReplyDone);
-        if !text.is_empty() {
+        let silent = text.is_empty();
+        if !silent {
             self.say(reply.turn.clone(), reply.r#gen, text, true);
         }
         if let Some((call, name, arguments)) = calls.next() {
@@ -1608,6 +1609,11 @@ impl Epoch {
                 Ok(Value::Object(args)) => {
                     if let Some(record) = out.turn(&reply.turn) {
                         record.act = format!("{name} {arguments}");
+                    }
+                    // The call may be the entire reply. Send the transcript first
+                    // so the app can check the request against the proposed target.
+                    if silent && self.understood.contains_key(&reply.turn) {
+                        self.say(reply.turn.clone(), reply.r#gen, String::new(), false);
                     }
                     let act = Act {
                         call,

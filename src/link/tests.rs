@@ -953,6 +953,36 @@ const V2_CALL: Reply = Reply {
 };
 
 #[test]
+fn a_spoken_call_includes_the_request_before_the_action_even_without_reply_text() {
+    let mut examples = vectors("v2.json");
+    let mut current = v2_pending(&examples, vec![V2_CALL]);
+    current.step(0);
+    examples["offer"]["gen"] = json!(3);
+    current.send(examples["offer"].clone());
+    let mut legacy = Game::new(talk(), vec![FOLLOW_CALL]);
+    legacy.status(3, false);
+    for mut game in [legacy, current] {
+        game.speak(Some("Follow me."));
+        let mail = game.mail();
+        let messages: Vec<_> = mail
+            .iter()
+            .filter(|m| m["t"] == "say" || m["t"] == "act")
+            .collect();
+        assert_eq!(messages.len(), 2, "{mail:?}");
+        let (heard, act) = (messages[0], messages[1]);
+        assert_eq!(heard["t"], "say");
+        assert_eq!(heard["text"], "");
+        assert_eq!(heard["final"], false);
+        assert_eq!(heard["heard"], "Follow me.");
+        assert_eq!(act["t"], "act");
+        assert_eq!(heard["turn"], act["turn"]);
+        assert_eq!(heard["gen"], 3);
+        assert_eq!(act["gen"], 3);
+        assert!(game.says().is_empty());
+    }
+}
+
+#[test]
 fn v2_promotes_on_the_live_receipt_and_withdraws_outstanding_proposals_on_loss() {
     let examples = vectors("v2.json");
     let mut game = v2_pending(&examples, vec![V2_CALL, text_reply("Hi.")]);
@@ -3076,23 +3106,26 @@ fn a_spoken_answer_the_player_moved_on_from_is_cancelled() {
         text,
         calls: &[],
     };
-    let mut game = Game::new(talk(), vec![reply("Following."), reply("Stopping.")]);
-    game.status(0, false);
-    game.link.speech(game.now);
-    let item = game.runner.speech_started();
-    game.runner.deliver(&mut game.link, game.now);
-    game.link.spoken(game.now);
-    // The player types before the runner answers what it heard.
-    game.turn("g1", 1, "Stop.");
-    game.runner.hear(&item, "Follow me.");
-    game.step(0);
-    game.step(0);
-    let mail = game.mail();
-    assert!(
-        mail.iter().all(|m| m["t"] != "say" || m["turn"] == "g1"),
-        "{mail:?}"
-    );
-    assert_eq!(game.says(), ["Stopping."]);
+    for stale in [FOLLOW_CALL, reply("Following.")] {
+        let mut game = Game::new(talk(), vec![stale, reply("Stopping.")]);
+        game.status(0, false);
+        game.link.speech(game.now);
+        let item = game.runner.speech_started();
+        game.runner.deliver(&mut game.link, game.now);
+        game.link.spoken(game.now);
+        // The player types before the runner answers what it heard.
+        game.turn("g1", 1, "Stop.");
+        game.runner.hear(&item, "Follow me.");
+        game.step(0);
+        game.step(0);
+        let mail = game.mail();
+        assert!(
+            mail.iter()
+                .all(|m| m["t"] != "act" && (m["t"] != "say" || m["turn"] == "g1")),
+            "{mail:?}"
+        );
+        assert_eq!(game.says(), ["Stopping."]);
+    }
 }
 
 #[test]
