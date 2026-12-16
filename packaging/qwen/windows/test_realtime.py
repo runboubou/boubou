@@ -1,14 +1,20 @@
 """Exercise the staged Realtime composition without a GPU or model weights."""
 
 import base64
+import json
 import logging
 import os
 import secrets
+import socket
 import subprocess
 import sys
+import time
 import traceback
 import unittest
-from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
+from http.client import HTTPConnection
 from http.server import HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +23,8 @@ from unittest.mock import Mock, patch
 
 
 PRIVATE = Path(sys.executable).with_name("python311._pth").is_file()
+# Leave room for cleanup inside run_case's 180-second subprocess deadline.
+STARTUP_TIMEOUT = 150
 
 
 class RealtimeTest(unittest.TestCase):
@@ -38,7 +46,9 @@ class RealtimeTest(unittest.TestCase):
                    OPENAI_BASE_URL="https://unused.invalid", BOUBOU_REPLY_LANGUAGE="French",
                    FASTAPI_OTEL_AUTO_CONFIGURE="true", OTEL_PROPAGATORS="tracecontext,baggage,b3",
                    OTEL_PYTHON_TRACER_PROVIDER="sdk_tracer_provider",
-                   BOUBOU_LINK_KEY="a" * 32, DEBUG_MIMI="1", FIRST_CHUNK_LENGTH_SECONDS="invalid")
+                   BOUBOU_LINK_KEY="a" * 32, DEBUG_MIMI="1", FIRST_CHUNK_LENGTH_SECONDS="invalid",
+                   WEB_CONCURRENCY="invalid", FORWARDED_ALLOW_IPS="*", WEBSOCKETS_MAX_NUM_HEADERS="invalid",
+                   TMPDIR=str(work), TEMP=str(work), TMP=str(work))
         # Discovery puts the checkout first. Start a fresh interpreter with
         # python311._pth, or stage the same scripts separately on Linux.
         if not PRIVATE:
@@ -48,7 +58,11 @@ class RealtimeTest(unittest.TestCase):
             [sys.executable, "-I" if PRIVATE else "-P", "-B", str(Path(__file__).resolve()), case,
              str(http.server_port)], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180,
         )
-        self.assertEqual(result.returncode, 0, result.stdout)
+        if case in ("stuck", "stuck_setup"):
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn(b"retiring model", result.stdout)
+        else:
+            self.assertEqual(result.returncode, 0, result.stdout)
         self.assertNotIn(b"private-fixture", result.stdout)
         for path, headers, body in http.requests:
             self.assertEqual((path, body["model"]), ("/v1/responses", "qwen"))
@@ -82,6 +96,240 @@ class RealtimeTest(unittest.TestCase):
 
     def test_model_exits_during_pocket_setup(self):
         self.assertEqual(len(self.run_case("exited")), 1)
+
+    def test_private_service(self):
+        warmup, turn = self.run_case("service")
+        self.assertFalse(warmup.get("stream"))
+        self.assertTrue(turn["stream"])
+        self.assertEqual(turn["input"][-1]["content"][0]["text"], "private-fixture")
+
+    def test_service_failures(self):
+        for case in ("child", "pipeline", "return", "raise", "partial", "lifespan",
+                     "listen", "lost", "shutdown", "stuck", "stuck_setup"):
+            with self.subTest(case=case):
+                self.assertEqual(len(self.run_case(case)), 1)
+            self.doCleanups()  # Release this case's model fixture before starting the next interpreter.
+
+
+def check_reservations():
+    import boubou_realtime
+
+    def reject(sock):
+        with unittest.TestCase().assertRaises(ValueError):
+            boubou_realtime.serve(sock, Event())
+        assert sock.fileno() == -1
+
+    reject(socket.socket())
+    udp = socket.socket(type=socket.SOCK_DGRAM)
+    udp.bind(("127.0.0.1", 0))
+    reject(udp.dup())
+    with patch.object(socket.socket, "type", socket.SOCK_STREAM):
+        reject(udp)
+    if socket.has_ipv6:
+        reject(socket.socket(socket.AF_INET6))
+    with patch.object(socket.socket, "getsockname", return_value=("0.0.0.0", 1234)):
+        reject(socket.socket())
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    with socket.create_connection(listener.getsockname(), timeout=5):
+        reject(listener.accept()[0])
+    reject(listener)
+
+
+def check_channel(address, key, link):
+    from websockets.exceptions import InvalidStatus
+    from websockets.sync.client import connect
+
+    path = "/v1/realtime"
+    url = f"ws://127.0.0.1:{address[1]}"
+    header = ("BouBou-Runner-Key", key.decode())
+    check = unittest.TestCase()
+    for route in ("/", "/docs", "/v1/pool", "/v1/responses", "/v1/realtime/calls", path):
+        with closing(HTTPConnection(*address, timeout=5)) as http:
+            method = "POST" if route.endswith(("calls", "responses")) else "GET"
+            http.request(method, route, headers={header[0]: header[1]})
+            with http.getresponse() as response:
+                assert response.status == 403 and not response.read()
+    for route, headers in ((path, []), (path, [(header[0], link)]), (path, [header, header]),
+                           ("/v1/pool", [header]), ("/v1/%72ealtime", [header])):
+        with check.assertRaises(InvalidStatus) as error, connect(url + route, proxy=None, additional_headers=headers):
+            raise AssertionError("Unexpected upgrade")
+        assert error.exception.response.status_code == 403
+    forwarded = [header, ("X-Forwarded-For", "192.0.2.1"), ("X-Forwarded-Proto", "https")]
+    with connect(url + path, proxy=None, additional_headers=forwarded, subprotocols=["realtime"]) as ws:
+        assert ws.subprotocol == "realtime" and json.loads(ws.recv(5))["type"] == "session.created"
+        with connect(url + path, proxy=None, additional_headers=[header]) as busy:
+            assert json.loads(busy.recv(5))["error"]["type"] == "session_limit_reached"
+
+        def answer(request, kind):
+            ws.send(json.dumps(request))
+            assert json.loads(ws.recv(5))["type"] == "response.created"
+            deltas = []
+            while True:
+                event = json.loads(ws.recv(5))
+                if event["type"] == kind:
+                    deltas.append(event["delta"])
+                if event["type"] == "response.done":
+                    assert event["response"]["status"] == "completed"
+                    return deltas
+
+        message = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "private-fixture"}]}
+        ask = {"type": "response.create", "response": {
+            "conversation": "none", "input": [message], "tools": [], "output_modalities": ["text"],
+        }}
+        assert "".join(answer(ask, "response.output_text.delta")) == "OK"
+        audio = {"output": {"format": {"type": "audio/pcm", "rate": 24000}}}
+        ws.send(json.dumps({"type": "session.update", "session": {"type": "realtime", "audio": audio}}))
+        assert json.loads(ws.recv(5))["type"] == "session.updated"
+        speak = {"type": "boubou.link.speak", "event_id": "line", "text": "private-fixture", "key": link}
+        assert sum(len(base64.b64decode(d)) for d in answer(speak, "response.output_audio.delta")) == 1536 * 2
+
+
+def check_service(case, options):
+    import boubou_realtime
+
+    if case == "service":
+        check_reservations()
+
+    class Listener(socket.socket):
+        def listen(self, backlog):
+            if case == "listen":
+                raise OSError("private-fixture")
+            return super().listen(backlog)
+
+    sock = Listener()
+    sock.bind(("127.0.0.1", 0))
+    address = sock.getsockname()
+    owner, release, shutdown, blocked = Event(), Event(), Event(), Event()
+    key = options["runner_key"]
+    application = boubou_realtime.application
+    make_server = boubou_realtime._server
+    workers, cleaned = [], []
+    check = unittest.TestCase()
+
+    def listening():
+        return sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+
+    def observe_server(*args):
+        nonlocal server
+        server = make_server(*args)
+        return server
+
+    @contextmanager
+    def observed(**kwargs):
+        nonlocal runner
+        assert not listening()
+        with application(**kwargs) as runner:
+            assert not listening()
+            app = runner.app
+
+            async def channel(scope, receive, send):
+                if scope["type"] == "websocket":
+                    assert scope["client"][0] == "127.0.0.1" and scope["scheme"] == "ws"
+
+                async def forward(event):
+                    if (case == "lost" and event["type"] == "websocket.send"
+                            and json.loads(event["text"])["type"] == "session.updated"):
+                        # A full write buffer blocks the send and defers the transport's close.
+                        connection, = server.server_state.connections
+                        connection.pause_writing()
+                        connection.transport.close = Mock()
+                        blocked.set()
+                    if event["type"] == "lifespan.startup.complete":
+                        assert not listening() and len(workers) == 6
+                        assert all(thread.is_alive() for thread in workers)
+                        if case == "lifespan":
+                            raise RuntimeError("private-fixture")
+                    if event["type"] == "lifespan.shutdown.complete":
+                        shutdown.set()
+                        if case == "shutdown":
+                            raise RuntimeError("private-fixture")
+                    await send(event)
+
+                await app(scope, receive, forward)
+
+            runner = replace(runner, app=channel)
+            if case in ("return", "raise", "stuck"):
+                def work():
+                    release.wait()
+                    if case == "raise":
+                        raise RuntimeError("private-fixture")
+
+                runner.unit.handlers[0].run = work
+            try:
+                yield runner
+            finally:
+                cleaned.append(sock.fileno() == -1 and runner.stop_event.is_set()
+                               and all(thread.ident is not None and not thread.is_alive() for thread in workers))
+
+    def launch(*args, **kwargs):
+        thread = Thread(*args, **kwargs)
+        if runner is not None:
+            if case == "partial" and kwargs["args"][0] is runner.unit.handlers[3]:
+                thread.start = Mock(side_effect=RuntimeError("private-fixture"))
+            else:
+                # Thread.start() may return before the target gets its first timeslice.
+                workers.append(thread)
+        return thread
+
+    def wait_for(ready, timeout):
+        deadline = time.monotonic() + timeout
+        while not ready():
+            assert not service.done() and time.monotonic() < deadline
+            time.sleep(0.01)
+
+    runner = server = None
+    with (patch.object(boubou_realtime, "application", observed), patch.object(boubou_realtime, "Thread", launch),
+          patch.object(boubou_realtime, "_server", observe_server),
+          ThreadPoolExecutor(1) as pool):
+        service = pool.submit(boubou_realtime.serve, sock, owner, **options)
+        try:
+            startup_failure = case in ("partial", "lifespan", "listen", "warmup", "stuck_setup")
+            if not startup_failure:
+                wait_for(listening, STARTUP_TIMEOUT)
+                from websockets.exceptions import ConnectionClosed
+                from websockets.sync.client import connect
+
+                if case == "service":
+                    check_channel(address, key, options["link_key"])
+                    wait_for(lambda: runner.unit.session is None, 5)
+                with connect(f"ws://127.0.0.1:{address[1]}/v1/realtime", proxy=None,
+                             additional_headers={"boubou-runner-key": key.decode()}) as ws:
+                    assert json.loads(ws.recv(5))["type"] == "session.created"
+                    if case in ("service", "shutdown", "stuck"):
+                        owner.set()
+                    elif case == "child":
+                        runner.model_process.poll.return_value = 0
+                    elif case == "pipeline":
+                        runner.stop_event.set()
+                    elif case == "lost":
+                        listener, = server.servers
+                        ws.send(json.dumps({"type": "session.update", "session": {"type": "realtime"}}))
+                        assert blocked.wait(5)
+                        listener.get_loop().call_soon_threadsafe(listener.close)
+                    else:
+                        release.set()
+                    with check.assertRaises(ConnectionClosed):
+                        ws.recv(5)
+            if case == "service":
+                service.result(timeout=10)
+            else:
+                with check.assertRaises(RuntimeError) as error:
+                    service.result(timeout=STARTUP_TIMEOUT if startup_failure else 10)
+                assert "private-fixture" not in "".join(traceback.format_exception(error.exception))
+        finally:
+            owner.set()
+            release.set()
+    assert sock.fileno() == -1
+    if server is not None:
+        assert not server.server_state.connections
+    with socket.socket() as probe:
+        probe.settimeout(0.2)
+        assert probe.connect_ex(address) != 0
+    assert shutdown.is_set() == (case not in ("warmup", "partial", "lifespan"))
+    if case != "warmup":
+        assert cleaned == [True] and len(workers) == (3 if case == "partial" else 6)
 
 
 def check_application(runner, key, link):
@@ -197,7 +445,7 @@ def exercise(case, port):
     (root / "runner.args").write_text("--num_pipelines 3 --enable_llm_proxy --log_transcripts --device cuda")
     logging.basicConfig(level=logging.DEBUG, force=True)
     key = secrets.token_hex(32).encode()
-    link = secrets.token_hex(16) if case == "linked" else None
+    link = secrets.token_hex(16) if case in ("linked", "service") else None
     options = dict(server_dir=root / "server", model_dir=root / "model", parakeet_dir=root / "stt",
                    pocket_dir=root / "tts", vad_dir=root / "vad", luid=42, node=2, runner_key=key, link_key=link)
     check = unittest.TestCase()
@@ -209,6 +457,9 @@ def exercise(case, port):
                     raise AssertionError("Invalid key accepted")
     process = Mock()
     process.poll.return_value = None
+    if case in ("stuck", "stuck_setup"):
+        boubou_realtime.SHUTDOWN_TIMEOUT = 2
+        process.kill.side_effect = lambda: print("retiring model", flush=True)
     original = boubou_speech.prepare
     with ExitStack() as patches:
         if not PRIVATE:
@@ -236,7 +487,7 @@ def exercise(case, port):
             voice = patches.enter_context(patch("pocket_tts.TTSModel.load_model"))
             voice.return_value.sample_rate = 24000
             voice.return_value.generate_audio_stream.return_value = iter([torch.zeros(1536)])
-            if case == "pocket":
+            if case in ("pocket", "stuck_setup"):
                 voice.side_effect = ValueError("private-fixture")
             elif case == "exited":
                 def exit_during_setup(**kwargs):
@@ -250,26 +501,33 @@ def exercise(case, port):
         patches.enter_context(patch.object(boubou_speech, "prepare", prepare))
 
         @contextmanager
-        def launch(server_dir, model_dir, *, luid, node):
+        def launch(server_dir, model_dir, *, luid, node, _supervision=None):
             assert (server_dir, model_dir, luid, node) == (root / "server", root / "model", 42, 2)
+            if _supervision is not None:
+                _supervision.process = process
             try:
                 yield launch_llama.Server(f"http://127.0.0.1:{port}/v1", secrets.token_hex(32), process)
             finally:
                 assert client.call_args.kwargs["http_client"].is_closed
+                if case == "stuck_setup":
+                    # Pocket failed after warmup. Block cleanup before application() can yield.
+                    Event().wait(8)
                 process.poll.return_value = 0
 
         patches.enter_context(patch.object(launch_llama, "launch", launch))
-        if case in ("warmup", "pocket", "exited"):
+        if case in ("pocket", "exited"):
             with check.assertRaises(RuntimeError) as error:
                 with boubou_realtime.application(**options):
                     raise AssertionError("Accepted a startup failure")
             assert "private-fixture" not in "".join(traceback.format_exception(error.exception))
-        else:
+        elif case in ("standalone", "linked"):
             with boubou_realtime.application(**options) as runner:
                 assert runner.model_process is process
                 check_application(runner, key, link)
             assert runner.stop_event.is_set()
             assert not hasattr(runner.unit.handlers[1], "model")
+        else:
+            check_service(case, options)
         with check.assertRaisesRegex(RuntimeError, "fresh runner"), boubou_realtime.application(**options):
             raise AssertionError("Reused the interpreter")
         assert process.poll() == 0

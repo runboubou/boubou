@@ -116,11 +116,16 @@ NLTK to that directory, imports and returns the pipeline, and keeps the
 compiler cache outside the installation. Missing or damaged data stops
 startup even when the user has another copy.
 
-### Assemble one private Realtime application
+### Run the private Realtime service
 
-Call [`application`](boubou_realtime.py) once in a fresh private interpreter
-(`python.exe -I -B`), before importing the speech backends. Pass the relocated
-directories from the staging steps and the selected adapter and node.
+Call [`serve`](boubou_realtime.py) once in a dedicated private interpreter
+(`python.exe -I -B`), before importing the speech backends. Give it an IPv4
+TCP socket already bound to `127.0.0.1` with an assigned port. Leave it
+unconnected and do not call `listen()`. The service takes ownership and
+closes the socket even on failure. Set the owner's `threading.Event`
+from another thread to stop the service.
+
+Pass the relocated directories and the selected adapter and node.
 Pass the runner key as `bytes` containing 64 lowercase ASCII hex digits.
 The optional Link key is a separate `str` of 32 lowercase hex digits.
 Keep both in memory.
@@ -128,22 +133,24 @@ Keep both in memory.
 ```python
 import boubou_realtime
 
-with boubou_realtime.application(
+boubou_realtime.serve(
+    sock, owner_stop,
     server_dir=server, model_dir=model, parakeet_dir=stt, pocket_dir=tts, vad_dir=vad,
     luid=luid, node=node, runner_key=runner_key, link_key=link_key,
-) as realtime:
-    app = realtime.app
-    handlers = realtime.unit.handlers
-    stop = realtime.stop_event
-    model_process = realtime.model_process
-    # Run the ASGI app and handlers within this scope.
+)
 ```
 
-The context starts the [model server](launch_llama.py) and warms up
-`qwen` once. The caller owns the Realtime listener and handler threads.
-End the session if `model_process.poll()` returns an exit code. Stop and
-join the workers before leaving the context. It closes the private client
-before reaping the server, including on partial startup failure.
+The listener opens after [model startup](launch_llama.py), one `qwen` warmup,
+all six workers and ASGI startup. Connect to `/v1/realtime` over WebSocket
+with exactly one `Boubou-Runner-Key` header. The service admits one session
+at a time and rejects HTTP requests, including WebRTC offers.
+
+`serve()` returns on owner stop. An invalid socket raises `ValueError`.
+Startup failure, an unexpected pipeline stop or a worker or model exit
+raises `RuntimeError`. The service closes the listener and connections,
+joins the workers, then leaves `application()`, which closes the model
+client before reaping the server. If cleanup stalls for ten seconds,
+the runner exits with status 1. Never replay a turn after failure.
 
 The builder copies [voice.py](../voice.py) unchanged as `boubou_voice.py`.
 Its hooks apply to the whole process. The context suppresses Python logs
