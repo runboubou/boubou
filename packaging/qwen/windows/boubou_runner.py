@@ -22,9 +22,11 @@ HANDOFF_TIMEOUT = 10
 def _receive(handle):
     deadline = time.monotonic() + HANDOFF_TIMEOUT
     data = bytearray()
-    while len(data) < HANDOFF.size:
+    while True:
         if time.monotonic() >= deadline:
             raise TimeoutError
+        if len(data) == HANDOFF.size:
+            break
         # This process is the only reader. Never block waiting for the rest
         # of a record if the owner stalls after a short write.
         available = _winapi.PeekNamedPipe(handle)[0]

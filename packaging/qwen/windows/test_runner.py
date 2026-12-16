@@ -46,6 +46,13 @@ class HandoffTest(unittest.TestCase):
             boubou_runner._receive(42)
         self.assertEqual(self.api.ReadFile.call_count, 2)
 
+    def test_final_read_must_finish_before_the_deadline(self):
+        data = record()
+        self.api.PeekNamedPipe.return_value = (len(data), 0)
+        self.api.ReadFile.return_value = (data, 0)
+        with patch.object(time, "monotonic", side_effect=[0, 9, 11]), self.assertRaises(TimeoutError):
+            boubou_runner._receive(42)
+
     def test_invalid_records(self):
         for data in (
             record(version=b"BBR2"), record(luid=0), record(node=32), record(port=0),
