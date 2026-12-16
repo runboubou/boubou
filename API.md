@@ -32,7 +32,28 @@ For that fallback, independently verify that you trust the local installation an
 
 ## Voice access
 
-With a built-in default, `GET /audio/voices` lists the available built-in speakers, default first. For `POST /audio/speech`, use an ID from that list. An unlisted ID, including a name from the local voice library, uses the default throughout the reading. Adding, renaming or replacing a recording leaves the list and the reading unchanged.
+With a built-in default, `GET /audio/voices` lists the available speakers, default first. For `POST /audio/speech`, set `voice` to a listed `id` string. Only ASCII letter case can differ. This also works when the list has one entry. Adding, renaming or replacing a local recording leaves the list and the reading unchanged.
+
+By default, a missing, blank or unlisted ID uses the first voice for the entire reading. Set the JSON boolean `strict_voice` to `true` to reject these requests before synthesis with `400 voice_not_found` and `error.param` set to `voice`. A private name behaves exactly like an unknown one. Send `voice` and `strict_voice` at most once each.
+
+Every successful reading returns the canonical ID in `Boubou-Voice`, including streamed WAV and PCM. Check the header before playback. Older servers can ignore `strict_voice`, so use this example only with a server known to support it. A [discovery fallback](#discover-before-recording) alone cannot establish that.
+
+With the OpenAI Python client on the same computer, using the default port without `--require-key`, request a WAV in the first listed voice and keep the result in memory.
+
+```python
+from openai import OpenAI
+
+with OpenAI(base_url="http://127.0.0.1:2682/v1", api_key="unused", max_retries=0) as api:
+    listing = api.get("/audio/voices", cast_to=dict[str, object])
+    voice = listing["voices"][0]["id"]
+    reply = api.audio.speech.with_raw_response.create(
+        model="boubou", input="The next stop is Park Street.", voice=voice,
+        response_format="wav", extra_body={"strict_voice": True},
+    )
+    if reply.headers.get("Boubou-Voice") != voice:
+        raise RuntimeError("The server did not confirm the requested voice.")
+    wav = reply.content
+```
 
 If the owner starts `serve` with a cloned voice, `/audio/voices`, `/audio/speech` and the `/realtime` handshake return `403 voice_access_denied` after transport and credential checks. The phone page keeps its own sign-in rules and an authenticated `/talk` connection is refused too. API keys and robot approvals never share a recording. `GET /models` and `POST /audio/transcriptions` remain available with their usual access checks.
 
@@ -104,7 +125,7 @@ Use the cache selected by `--cache-dir` or `BOUBOU_HOME`. The usual location is 
 
 ## Audio POSTs
 
-Send JSON to `/audio/speech` and `multipart/form-data` with a `file` part to `/audio/transcriptions`. Let your HTTP client set a single `Content-Length` or use HTTP/1.1 chunked transfer.
+Send a JSON object with `Content-Type: application/json` to `/audio/speech` and `multipart/form-data` with a `file` part to `/audio/transcriptions`. Let your HTTP client set a single `Content-Length` or use HTTP/1.1 chunked transfer.
 
 With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets its turn. If you receive a [final error](#request-errors) first, skip the body. If the upload has started, stop sending when you receive the error.
 
@@ -160,7 +181,9 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 |---|---|
 | 404 `not_found` | Check the path. For a robot without a key, check that the model offers Realtime. |
 | 405 `method_not_allowed` | Use the method in `Allow`. |
-| 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check the body framing. |
+| 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check body framing. If `error.param` names a voice field, send `voice` as a string and `strict_voice` as a boolean, each at most once. |
+| 400 `voice_not_found` | Choose an ID from [the current voice list](#voice-access) before requesting strict matching. |
+| 415 `unsupported_media_type` | Set `Content-Type: application/json` on a speech request. |
 | 403 `tls_required` | Reconnect over HTTPS or WSS before sending a key on the LAN. |
 | 403 `voice_access_denied` | Ask the owner to [restart with a built-in voice](#voice-access). Changing keys or requesting another voice cannot enable speech. |
 | 403 `device_denied` | Check the [terminal decision](#approving-a-robot). Time spent behind other prompts counts toward the deadline. Reconnect after a timeout or use WSS with the real key. |
