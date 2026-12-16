@@ -80,8 +80,10 @@ def unpack_wheels(wheels, site):
 
 
 def stage_scripts(site):
-    for script in ("boubou_speech.py", "parakeet.py", "pocket.py", "vad.py", "boubou_responses.py",
-                   "launch_llama.py", "cuda_device.py", "qwen.py", "build_llama.py", "build_runtime.py"):
+    for script in (
+        "boubou_realtime.py", "boubou_responses.py", "boubou_speech.py", "parakeet.py", "pocket.py", "vad.py",
+        "launch_llama.py", "cuda_device.py", "qwen.py", "build_llama.py", "build_runtime.py",
+    ):
         shutil.copyfile(HERE / script, site / script)
     shutil.copyfile(HERE.parent / "voice.py", site / "boubou_voice.py")
 

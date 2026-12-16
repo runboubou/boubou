@@ -109,36 +109,52 @@ The check verifies loaded DLL paths and runs two offline CPU calculations
 with a 130-byte example from the locked ONNX Runtime wheel. Omit
 `--test-model` when building for distribution. The graph stays outside the runtime.
 
-In the private interpreter, call `boubou_speech.prepare()` before importing
-Pocket or the speech handlers. It verifies the DLLs and NLTK data, limits
+For standalone checks, call `boubou_speech.prepare()` in the private interpreter
+before importing Pocket or the speech handlers. The application below calls
+it for you. It verifies the DLLs and NLTK data, limits
 NLTK to that directory, imports and returns the pipeline, and keeps the
 compiler cache outside the installation. Missing or damaged data stops
 startup even when the user has another copy.
 
-### Use the private model server
+### Assemble one private Realtime application
 
-After `boubou_speech.prepare()`, give the [Responses handler](boubou_responses.py)
-the live [launcher](launch_llama.py) result and the language model's
-`HandlerContext`. Keep both contexts open for the worker's lifetime.
+Call [`application`](boubou_realtime.py) once in a fresh private interpreter
+(`python.exe -I -B`), before importing the speech backends. Pass the relocated
+directories from the staging steps and the selected adapter and node.
+Pass the runner key as `bytes` containing 64 lowercase ASCII hex digits.
+The optional Link key is a separate `str` of 32 lowercase hex digits.
+Keep both in memory.
 
 ```python
-import boubou_responses
-import launch_llama
+import boubou_realtime
 
-with launch_llama.launch(server_dir, model_dir, luid=luid, node=node) as server:
-    with boubou_responses.handler(
-        server, context.stop_event, context.queue_in, context.queue_out,
-        cancel_scope=context.cancel_scope, speculative_turns=context.speculative_turns,
-    ) as model:
-        model.run()
+with boubou_realtime.application(
+    server_dir=server, model_dir=model, parakeet_dir=stt, pocket_dir=tts, vad_dir=vad,
+    luid=luid, node=node, runner_key=runner_key, link_key=link_key,
+) as realtime:
+    app = realtime.app
+    handlers = realtime.unit.handlers
+    stop = realtime.stop_event
+    model_process = realtime.model_process
+    # Run the ASGI app and handlers within this scope.
 ```
 
-Entering the inner context warms up `qwen` once. The handler streams
+The context starts the [model server](launch_llama.py) and warms up
+`qwen` once. The caller owns the Realtime listener and handler threads.
+End the session if `model_process.poll()` returns an exit code. Stop and
+join the workers before leaving the context. It closes the private client
+before reaping the server, including on partial startup failure.
+
+The builder copies [voice.py](../voice.py) unchanged as `boubou_voice.py`.
+Its hooks apply to the whole process. The context suppresses Python logs
+and conversation output to keep replies private. Send `boubou.input_audio_boundary`
+at the end of held input. The handlers exchange 16 kHz mono PCM. Request
+24 kHz playback in `session.update` so Realtime resamples the output.
+
+The [Responses handler](boubou_responses.py) streams
 subsequent calls to the same IPv4 loopback `/v1/responses` endpoint without
 proxies, redirects or retries. Keep the launch key in memory and separate
-from the voice credential. End the session if `server.process.poll()` returns
-an exit code. The inner context closes the client before the launcher
-reaps the server.
+from the voice credentials.
 
 The handler sets `max_output_tokens` on each streamed request. T1 starts
 with 256 tokens when tools are available, 1,024 for tool-free text with
