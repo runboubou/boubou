@@ -468,6 +468,11 @@ fn an_upload_left_behind_in_the_line_never_completes_at_the_runner() {
     for (sent, expected) in [
         (post(&fixed) + &body, forwarded(&fixed) + &body),
         (post(chunked) + &chunks, forwarded(chunked) + &chunks),
+        // Bytes after the body are dropped and cannot hide that the program left.
+        (
+            post(&fixed) + &body + &"\r\n".repeat(MAX_MESSAGE / 8),
+            forwarded(&fixed) + &body,
+        ),
     ] {
         // An empty reading holds the seat.
         let reading = connect(&post("Content-Length: 0\r\n"));
