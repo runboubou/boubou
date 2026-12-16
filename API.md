@@ -143,6 +143,8 @@ Use the cache selected by `--cache-dir` or `BOUBOU_HOME`. The usual location is 
 
 Send a JSON object with `Content-Type: application/json` to `/audio/speech` and `multipart/form-data` with a `file` part to `/audio/transcriptions`. Let your HTTP client set a single `Content-Length` or use HTTP/1.1 chunked transfer. A speech body can be up to 64 KiB and a transcription body up to 26 MiB, including multipart framing. A larger `Content-Length` gets `413 body_too_large` before the request waits or reaches the voice runner. A chunked upload gets the same error once its data passes the limit.
 
+For speech, encode the JSON as UTF-8, use only finite numbers and send each field at most once. Put up to 4,096 Unicode code points of nonblank text in `input`, counting surrounding spaces. Set `response_format` to `wav` (default) or `pcm`, and `stream` to a boolean. Boubou refuses reading controls it cannot apply with `400 unsupported_parameter`. Only `speed: 1`, blank `instructions` and `stream_format: "audio"` are accepted, and these keep a buffered reading unless `stream` is `true`. A string `model` selects nothing.
+
 With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets its turn. If you receive a [final error](#request-errors) first, skip the body. If the upload has started, stop sending when you receive the error.
 
 Audio POSTs take turns in arrival order. Up to eight can wait behind the active one. A ninth gets `429 queue_full` with `Retry-After: 1`, and a POST still waiting after 30 seconds gets `503 queue_timeout`. Neither reaches the voice runner, so you can send the request again. While a Realtime visit or phone call is live, an audio POST gets `409 busy` instead of waiting.
@@ -205,7 +207,10 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 |---|---|
 | 404 `not_found` | Check the path. For a robot without a key, check that the model offers Realtime. |
 | 405 `method_not_allowed` | Use the method in `Allow`. |
-| 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check body framing. If `error.param` names a voice field, send `voice` as a string and `strict_voice` as a boolean, each at most once. |
+| 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check body framing. For speech, send a UTF-8 JSON object with finite numbers and each field at most once. Correct the type of the field in `error.param`, such as `voice` as a string and `strict_voice` as a boolean. |
+| 400 `invalid_input` | Put nonblank text in `input`. |
+| 400 `invalid_format` | Set `response_format` to `wav` or `pcm`. |
+| 400 `unsupported_parameter` | Omit the field in `error.param` or use its default, such as `speed: 1`. |
 | 400 `voice_not_found` | Choose an ID from [the current voice list](#voice-access) before requesting strict matching. |
 | 415 `unsupported_media_type` | Set `Content-Type: application/json` on a speech request. |
 | 403 `tls_required` | Reconnect over HTTPS or WSS before sending a key on the LAN. |
@@ -217,6 +222,7 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 | 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. |
 | 409 `busy` | Wait for the active request or conversation to finish. |
 | 413 `body_too_large` | Keep speech JSON within 64 KiB and the whole transcription upload within 26 MiB. |
+| 413 `input_too_long` | Split the text into readings of at most 4,096 characters. |
 | 429 `queue_full` | Eight audio POSTs are already waiting. Retry after the seconds in `Retry-After`. |
 | 503 `queue_timeout` | The POST waited 30 seconds without its turn and was not started. Try again later. |
 | 500 `inference_failed` | Speech synthesis failed before audio was sent. Ask the owner to check the voice model before requesting another reading. |
