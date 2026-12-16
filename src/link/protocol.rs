@@ -59,6 +59,9 @@ pub struct Hello {
     /// Omit this request for native selection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_model: Option<DecisionRequest>,
+    /// Request the chance to answer a user turn before generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_reply: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -103,6 +106,9 @@ pub struct Welcome {
     /// A ready v2 welcome confirms the decision status. Pending and failed welcomes omit it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_model: Option<DecisionStatus>,
+    /// Only after the runner has confirmed manual response creation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_reply: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -146,6 +152,17 @@ pub struct Turn {
     pub input: String,
     pub state: Flat,
     pub offered: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+}
+
+/// A decision about one held utterance. Omit the line to let the model answer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub turn: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -251,6 +268,9 @@ pub struct Status {
     pub state: Option<Flat>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offered: Option<Vec<String>>,
+    /// The app's decision on the speech input covered by this acknowledgement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<Review>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -299,9 +319,23 @@ impl Message {
         let kind = object.get("t").and_then(Value::as_str);
         let isolated = matches!(kind, Some("ask" | "answer"));
         let hello = kind == Some("hello");
+        let reviewed = object.contains_key("review") || object.contains_key("reply");
+        if !hello
+            && object.get("review").is_some_and(|value| {
+                !value.is_object() || value.get("reply").is_some_and(Value::is_null)
+            })
+        {
+            return Err("review must be an object, with an answer or no reply field".into());
+        }
         // Legacy greetings treat this as an extension. Too-new greetings still reach refusal.
         if hello && (reader == 1 || v == 1 || v > reader + 1) {
             object.remove("decision_model");
+        }
+        if hello && (reader == 1 || v != 2) {
+            object.remove("app_reply");
+        }
+        if object.get("app_reply").is_some_and(|flag| flag != true) {
+            return Err("request or confirm app_reply with true, otherwise omit it".into());
         }
         let has_decision = object.contains_key("decision_model");
         if has_decision && !object["decision_model"].is_string() {
@@ -333,6 +367,8 @@ impl Message {
             // Serde may quote the offending value in a diagnostic.
             if isolated {
                 "invalid fields in an ask or answer".into()
+            } else if reviewed {
+                "invalid fields in a message carrying a reply or review".into()
             } else if has_decision {
                 "invalid message with decision_model".into()
             } else {
@@ -416,6 +452,10 @@ impl Message {
                     welcome.decision_model.is_some() == (self.v == 2 && welcome.error.is_none()),
                     "only a successful v2 welcome carries decision_model",
                 )?;
+                rule(
+                    welcome.app_reply.is_none() || self.v == 2 && welcome.error.is_none(),
+                    "only a successful v2 welcome can confirm app_reply",
+                )?;
                 let ready = [
                     welcome.voice.is_some(),
                     welcome.text.is_some(),
@@ -439,6 +479,13 @@ impl Message {
                 rule(game_id(&turn.id), "a game turn id is g1, g2, ...")?;
                 rule(turn.r#gen >= 1, "a turn raises gen, so it is at least 1")?;
                 rule(!turn.input.is_empty(), "input is not empty")?;
+                if let Some(line) = &turn.reply {
+                    rule(
+                        self.v == 2 && turn.offered.is_empty() && !turn.input.trim().is_empty(),
+                        "a typed app reply requires a v2 input with words and no offers",
+                    )?;
+                    reply_line(line)?;
+                }
                 flat(&turn.state)?;
                 offered(&turn.offered)
             }
@@ -463,15 +510,7 @@ impl Message {
                         self.v == 2 && matches!(outcome.status, Ending::Done | Ending::Failed),
                         "only v2 done and failed results can supply a reply",
                     )?;
-                    rule(
-                        !reply.trim().is_empty()
-                            && reply.chars().count() <= 256
-                            && !reply.contains(|c: char| {
-                                c.is_ascii_control()
-                                    || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}')
-                            }),
-                        "a reply is one nonblank line of at most 256 characters",
-                    )?;
+                    reply_line(reply)?;
                 }
                 let reason = outcome.reason.as_ref().map(|reason| !reason.is_empty());
                 match outcome.status {
@@ -506,6 +545,15 @@ impl Message {
                 Answer::Done { id, .. } | Answer::Cancelled { id } | Answer::Failed { id, .. },
             ) => rule(!id.is_empty(), "answer needs a non-empty id"),
             Body::Status(status) => {
+                if let Some(review) = &status.review {
+                    rule(
+                        self.v == 2 && status.r#gen.is_some() && numbered(&review.turn, &['b']),
+                        "a review belongs to an app's v2 status for a speech turn",
+                    )?;
+                    if let Some(line) = &review.reply {
+                        reply_line(line)?;
+                    }
+                }
                 let boubou = [status.b.is_some(), status.mode.is_some()];
                 let game = [
                     status.r#gen.is_some(),
@@ -605,7 +653,19 @@ fn token(text: &str) -> bool {
     (8..=16).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z'))
 }
 
-/// `g` or `b` followed by a number from 1.
+fn reply_line(line: &str) -> Result<(), String> {
+    if line.trim().is_empty()
+        || line.chars().count() > 256
+        || line.contains(|c: char| {
+            c.is_ascii_control() || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}')
+        })
+    {
+        return Err("a reply is one nonblank line of at most 256 characters".into());
+    }
+    Ok(())
+}
+
+/// A supported prefix followed by a number from 1.
 fn numbered(text: &str, prefixes: &[char]) -> bool {
     text.strip_prefix(prefixes).is_some_and(|number| {
         !number.starts_with('0') && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
