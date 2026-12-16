@@ -78,6 +78,57 @@ fn opaque(fields: impl Serialize) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(serde_json::to_vec(&fields)?)))
 }
 
+fn check_recording(bytes: &[u8]) -> Result<()> {
+    const INVALID: &str =
+        "Incomplete or invalid WAV. Restore the complete recording and try again.";
+    let mut samples = recording(bytes).map_err(anyhow::Error::msg)?;
+    // Hound stops at the first data chunk. Check the entire container, including
+    // trailing metadata, and compare the declared frame size with what it decodes.
+    let mut rest = bytes;
+    ensure!(
+        hound::read_wave_header(&mut rest)? == bytes.len() as u64,
+        INVALID
+    );
+    let mut expected = None;
+    let mut audio = false;
+    while !rest.is_empty() {
+        let (kind, body) = rest.split_first_chunk::<4>().context(INVALID)?;
+        let (size, body) = body.split_first_chunk::<4>().context(INVALID)?;
+        let size = u32::from_le_bytes(*size);
+        let (chunk, tail) = body.split_at_checked(size as usize).context(INVALID)?;
+        match kind {
+            b"fmt " => {
+                ensure!(expected.is_none() && chunk.len() >= 16, INVALID);
+                let frame = u16::from_le_bytes([chunk[12], chunk[13]]);
+                expected = Some(u64::from(frame) * u64::from(samples.duration()));
+            }
+            b"data" => {
+                ensure!(!audio && expected == Some(u64::from(size)), INVALID);
+                audio = true;
+            }
+            _ => {}
+        }
+        // A pad byte separates an odd-sized chunk from the next one.
+        rest = if size % 2 == 1 && !tail.is_empty() {
+            &tail[1..]
+        } else {
+            tail
+        };
+    }
+    ensure!(
+        audio
+            && samples.spec().sample_rate > 0
+            && match samples.spec().sample_format {
+                hound::SampleFormat::Int => samples.samples::<i32>().all(|s| s.is_ok()),
+                hound::SampleFormat::Float => samples
+                    .samples::<f32>()
+                    .all(|s| s.is_ok_and(f32::is_finite)),
+            },
+        INVALID
+    );
+    Ok(())
+}
+
 pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
     ensure!(
         named(name) && !built_in(name),
@@ -109,18 +160,7 @@ pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
     let raw = words
         .read(&metadata)
         .context("Cannot read the reference words")?;
-    let mut samples = recording(bytes.as_slice()).map_err(anyhow::Error::msg)?;
-    ensure!(
-        hound::read_wave_header(&mut bytes.as_slice())? == audio.length
-            && samples.spec().sample_rate > 0
-            && match samples.spec().sample_format {
-                hound::SampleFormat::Int => samples.samples::<i32>().all(|s| s.is_ok()),
-                hound::SampleFormat::Float => samples
-                    .samples::<f32>()
-                    .all(|s| s.is_ok_and(f32::is_finite)),
-            },
-        "Incomplete or invalid WAV. Restore the complete recording and try again."
-    );
+    check_recording(&bytes)?;
     let info: Value = serde_json::from_slice(&raw)
         .context("Invalid voice metadata. Check the reference words and language")?;
     let voice = Voice::from_words(name.to_owned(), &info)

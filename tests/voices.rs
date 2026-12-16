@@ -224,6 +224,38 @@ fn copies_edits_and_identical_restores_do_not_reuse_a_selection() {
 }
 
 #[test]
+fn inspection_requires_one_complete_recording_even_with_extra_wav_chunks() {
+    let home = Home::new("chunks");
+    let folder = home.data().join("voices");
+    tone(&folder);
+    let path = folder.join("sample.wav");
+    let original = fs::read(&path).unwrap();
+    let append = |suffix: &[u8]| {
+        let mut wav = original.clone();
+        wav.extend_from_slice(suffix);
+        let size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        fs::write(&path, wav).unwrap();
+    };
+    append(b"LIST\x04\x00\x00\x00INFO");
+    home.inspect("sample");
+    for suffix in [b"LIST\x04\x00\x00\x00IN".as_slice(), &original[36..]] {
+        append(suffix);
+        home.rejects(&["--inspect", "sample"]);
+    }
+
+    // Two 16-bit channels at half the sample rate still give three seconds,
+    // but five bytes per frame would require more data than the file holds.
+    let mut wav = original;
+    wav[22..24].copy_from_slice(&2_u16.to_le_bytes());
+    wav[24..28].copy_from_slice(&8000_u32.to_le_bytes());
+    wav[28..32].copy_from_slice(&40000_u32.to_le_bytes());
+    wav[32..34].copy_from_slice(&5_u16.to_le_bytes());
+    fs::write(path, wav).unwrap();
+    home.rejects(&["--inspect", "sample"]);
+}
+
+#[test]
 fn inspection_rejects_partial_sync_invalid_input_and_other_actions() {
     let home = Home::new("reject");
     let folder = home.data().join("voices");
