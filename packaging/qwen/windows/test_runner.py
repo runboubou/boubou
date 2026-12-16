@@ -50,7 +50,7 @@ class HandoffTest(unittest.TestCase):
         for data in (
             record(version=b"BBR2"), record(luid=0), record(node=32), record(port=0),
             record(key=b"F" * 64), record(key=KEY[:-1]), record(link=LINK[:-1]),
-            record(link=b"\xff" * 32), record() + b"x",
+            record(link=b"F" * 32), record(link=b"\xff" * 32), record() + b"x",
         ):
             self.api.PeekNamedPipe.return_value = (len(data), 0)
             self.api.ReadFile.return_value = (data, 0)
@@ -58,9 +58,11 @@ class HandoffTest(unittest.TestCase):
                 boubou_runner._receive(42)
 
     def test_only_one_decimal_handle(self):
+        inherit = self.enterContext(patch.object(os, "set_handle_inheritable", create=True))
         for args in ([], ["0"], ["-1"], ["+5"], ["1_0"], [" 8"], ["８"], [str(2**64)], ["12", "other"]):
             with patch.object(sys, "argv", ["boubou_runner", *args]), self.assertRaises(ValueError):
                 boubou_runner.main()
+        inherit.assert_not_called()
 
 
 if __name__ == "boubou_realtime":
@@ -71,6 +73,13 @@ if __name__ == "boubou_realtime":
 
     sys.addaudithook(no_shell)
     assert platform.win32_ver()[1] == ".".join(map(str, sys.getwindowsversion().platform_version))
+    if Path.cwd().name == "closed":
+        # Lose the owner after a complete handoff but before entering serve().
+        Path("importing").touch()
+        deadline = time.monotonic() + 10
+        while not Path("released").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
 
 
 def serve(sock, stop, **options):
@@ -155,16 +164,20 @@ class WindowsRunnerTest(unittest.TestCase):
                 wait_for((work / "starting").exists)
             if case == "extra":
                 writer.write(b"x")
+            elif case == "closed":
+                wait_for((work / "importing").exists)
+                writer.close()
+                (work / "released").touch()
             elif case in ("split", "standalone", "truncated"):
                 writer.close()
-            expected = 0 if case in ("split", "standalone") else 1
+            expected = 0 if case in ("split", "standalone", "closed") else 1
             self.assertEqual(process.wait(timeout=15), expected)
         finally:
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=10)
 
-        if case in ("wrong-port", "nonexclusive", "truncated"):
+        if case in ("wrong-port", "nonexclusive", "truncated", "closed"):
             self.assertFalse((work / "calls").exists())
         else:
             self.assertEqual((work / "calls").read_bytes(), b"x")
@@ -174,6 +187,7 @@ class WindowsRunnerTest(unittest.TestCase):
             probe.bind(address)
 
     def test_owner_stop_during_startup(self):
+        self.transfer("closed")
         self.transfer("split")
         self.transfer("standalone")
 
