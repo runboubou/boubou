@@ -423,6 +423,7 @@ impl Link {
             tier: None,
             model: None,
             error: refusal.clone(),
+            decision_model: None,
         };
         let session = if let (
             Ready::Talk {
