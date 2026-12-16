@@ -31,6 +31,11 @@ def terminal(kind="completed", **fields):
     return event("response." + kind, response={"status": kind, **fields})
 
 
+def completed_calls(*calls):
+    items = (event("response.output_item.done", output_index=i, item=call) for i, call in enumerate(calls))
+    return b"".join(items) + terminal(output=calls)
+
+
 USAGE = {"input_tokens": 20, "output_tokens": 8, "total_tokens": 28}
 CALL = {"type": "function_call", "id": "fc_a", "call_id": "call_a", "status": "completed",
         "name": "lookup", "arguments": '{"label":"blue"}'}
@@ -204,6 +209,12 @@ class ResponsesTest(unittest.TestCase):
             check(turn(config, max_output_tokens=4096, **ASK), 1024)
             check(turn(config), 32)
 
+    def test_missing_tool_validator_stops_startup(self):
+        with patch.dict(sys.modules, {"jsonschema": None}), self.assertRaises(ImportError):
+            with self.handler():
+                self.fail("Started without the tool validator")
+        self.assertFalse(self.http.requests)
+
     def test_failed_warmup_closes_client_without_replay(self):
         import openai
 
@@ -236,10 +247,33 @@ class ResponsesTest(unittest.TestCase):
                     list(model._iter_events(model._request("one turn", {})))
                 self.assertEqual([body["input"] for _, _, body in self.http.requests], ["one turn"])
 
+    def assert_no_call(self, model, request, *, incomplete=False):
+        from speech_to_speech.pipeline.messages import EndOfResponse, LLMResponseChunk
+
+        before = len(self.http.requests)
+        if incomplete:
+            *chunks, end = model.process(request)
+            self.assertEqual((end.status, end.reason, end.error), ("incomplete", "max_output_tokens", None))
+        else:
+            with self.assertLogs("speech_to_speech", "ERROR") as logs:
+                *chunks, end = model.process(request)
+            self.assertTrue(end.error)
+            self.assertNotIn(self.server.api_key, end.error + str(logs.output))
+        self.assertIsInstance(end, EndOfResponse)
+        self.assertFalse(any(isinstance(c, EndOfResponse) for c in chunks))
+        if request.response.conversation == "none":
+            self.assertIsNone(end.history)
+        else:
+            self.assertFalse(end.history.complete)
+            self.assertFalse(end.history.items)
+        self.assertFalse(any(c.tools for c in chunks if isinstance(c, LLMResponseChunk)))
+        self.assertFalse(request.runtime_config.chat.has_pending_tool_calls())
+        self.assertFalse(request.runtime_config.chat.tool_output_call_ids())
+        self.assertEqual(len(self.http.requests), before + 1)
+
     def assert_rejected(self, model, data, status=None, *, cut=False):
         import httpx
         from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd, ToolCall
-        from speech_to_speech.pipeline.messages import EndOfResponse, LLMResponseChunk
 
         self.http.requests.clear()
         self.http.mode = data
@@ -257,19 +291,7 @@ class ResponsesTest(unittest.TestCase):
         self.assertEqual(len(self.http.requests), 1)
 
         request = turn(tools=[TOOL])
-        if status == "incomplete":
-            *chunks, end = model.process(request)
-            self.assertEqual((end.status, end.reason, end.error), ("incomplete", "max_output_tokens", None))
-        else:
-            with self.assertLogs("speech_to_speech", "ERROR") as logs:
-                *chunks, end = model.process(request)
-            self.assertTrue(end.error)
-            self.assertNotIn(self.server.api_key, end.error + str(logs.output))
-        self.assertIsInstance(end, EndOfResponse)
-        self.assertFalse(end.history.complete)
-        self.assertFalse(end.history.items)
-        self.assertFalse(any(c.tools for c in chunks if isinstance(c, LLMResponseChunk)))
-        self.assertEqual(len(self.http.requests), 2)
+        self.assert_no_call(model, request, incomplete=status == "incomplete")
 
         self.http.cut = False
         self.http.mode = event("response.output_text.delta", delta="OK") + terminal() + DONE
@@ -278,6 +300,178 @@ class ResponsesTest(unittest.TestCase):
         self.assertEqual(usage.output_tokens, 8)
         self.assertTrue(end.history.complete)
         self.assertEqual(len(self.http.requests), 3)
+
+    def test_calls_must_match_an_enabled_function_on_this_request(self):
+        from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+
+        other = dict(TOOL, name="Lookup")
+        config = RuntimeConfig(session={"type": "realtime", "tools": [TOOL, other]})
+        with self.handler() as model:
+            self.http.mode = ITEM + COMPLETE
+            for case, request in (
+                ("no tools", turn()),
+                ("empty override", turn(config, tools=[])),
+                ("isolated", turn(config, **ASK)),
+                ("different case", turn(config, tools=[other])),
+                ("missing function type", turn(config, tools=[{"name": "lookup", "parameters": {}}])),
+                ("duplicate", turn(config, tools=[TOOL, TOOL])),
+                ("disabled", turn(config, tool_choice="none")),
+                ("forced other", turn(config, tool_choice={"type": "function", "name": "Lookup"})),
+            ):
+                with self.subTest(case=case):
+                    self.assert_no_call(model, request)
+            self.http.mode = completed_calls(dict(CALL, namespace="other"))
+            self.assert_no_call(model, turn(config))
+            self.http.mode = ITEM + COMPLETE
+            config.session.tool_choice = "none"
+            self.assert_no_call(model, turn(config))
+            for choice in ("auto", "required", {"type": "function", "name": "lookup"}):
+                with self.subTest(choice=choice):
+                    chunk, _, end = model.process(turn(config, tool_choice=choice))
+                    self.assertEqual(self.http.requests[-1][2]["tool_choice"], choice)
+                    self.assertEqual([call.name for call in chunk.tools], ["lookup"])
+                    self.assertTrue(end.history.complete)
+
+    def test_arguments_must_be_one_unambiguous_json_object(self):
+        with self.handler() as model:
+            for arguments in (
+                "", "{", '{"label":[1}', "{}{}", "{} trailing", '["blue"]', '"{}"', "null", "true", "1",
+                '{"label":"blue","label":"red"}', r'{"a":[{"x":1,"\u0078":2}]}',
+                '{"a":NaN}', '{"a":[Infinity]}', '{"a":-Infinity}', '{"a":{"x":1e999}}',
+                r'{"label":"\ud800"}', r'{"\udfff":0}', '{"n":1e-999999999}', '{"n":1' + "0" * 309 + '}',
+            ):
+                with self.subTest(arguments=arguments):
+                    self.assert_rejected(model, completed_calls(dict(CALL, arguments=arguments)))
+
+    def test_parameter_schema_comes_from_the_turn(self):
+        from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+
+        config = RuntimeConfig(session={"type": "realtime", "tools": [TOOL]})
+        strict = dict(TOOL, parameters={
+            "type": "object", "required": ["label"], "additionalProperties": False,
+            "properties": {"label": {"$ref": "#/$defs/color"}},
+            "$defs": {"color": {"type": "string", "enum": ["red", "blue"]}},
+        })
+        with self.handler() as model:
+            for arguments in ('{}', '{"label":"red","extra":0}', '{"label":7}'):
+                with self.subTest(arguments=arguments):
+                    self.http.mode = completed_calls(dict(CALL, arguments=arguments))
+                    self.assert_no_call(model, turn(config, tools=[strict]))
+            # An overlapping override must not change the first stream's schema.
+            green = dict(CALL, arguments='{"label":"green"}')
+            self.http.mode = event("response.output_text.delta", delta="OK") + completed_calls(green)
+            original = model.process(turn(config))
+            self.assertEqual(next(original).text, "OK")
+            self.assert_no_call(model, turn(config, tools=[strict]))
+            chunk, _, end = original
+            self.assertEqual(chunk.tools[0].arguments, green["arguments"])
+            self.assertTrue(end.history.complete)
+            self.http.mode = ITEM + COMPLETE
+            chunk, _, end = model.process(turn(config, tools=[strict]))
+            self.assertEqual(chunk.tools[0].arguments, CALL["arguments"])
+            self.assertTrue(end.history.complete)
+
+    def test_parameter_values_use_the_offered_schema(self):
+        local = {
+            "$id": "https://json-schema.org/draft/2020-12/meta/validation",
+            "$ref": "#/properties/maxItems",
+            "properties": {"maxItems": {"const": "local"}},
+        }
+        dynamic = {
+            "$id": "https://json-schema.org/draft/2020-12/schema", "$ref": "#/$defs/nested",
+            "$defs": {"nested": {
+                "$id": "https://example.invalid/nested", "$dynamicRef": "#meta",
+                "$defs": {"value": {"$dynamicAnchor": "meta", "const": "local"}},
+            }},
+        }
+        with self.handler() as model:
+            for constraint, valid, invalid in (
+                ({"type": "integer"}, "2.0", ("true", '"2"', "1.0000000000000001", "1e-500")),
+                ({"minimum": 0, "maximum": 1}, "1e-500", ("-1e-500", "1.0000000000000001")),
+                ({"multipleOf": 0.1}, "0.3", ("0.31",)),
+                ({"const": {"$ref": "note"}}, '{"$ref":"note"}', ("{}",)),
+                ({"enum": [{"$schema": "example"}]}, '{"$schema":"example"}', ("{}",)),
+                (local, '"local"', ("2",)),
+                (dynamic, '"local"', ("{}", "false")),
+                ({"$ref": "#/properties/n/definitions/a~1b~0c/prefixItems/%30",
+                  "definitions": {"a/b~c": {"prefixItems": [{"const": 7}]}}},
+                 "7", ("8",)),
+            ):
+                tool = dict(TOOL, parameters={"type": "object", "properties": {"n": constraint}})
+                for value in (*invalid, valid):
+                    with self.subTest(constraint=constraint, value=value):
+                        arguments = '{"n":' + value + '}'
+                        self.http.mode = completed_calls(dict(CALL, arguments=arguments))
+                        if value != valid:
+                            self.assert_no_call(model, turn(tools=[tool]))
+                            continue
+                        chunk, _, end = model.process(turn(tools=[tool]))
+                        self.assertEqual(chunk.tools[0].arguments, arguments)
+                        self.assertTrue(end.history.complete)
+
+    def test_reference_names_must_be_unique_within_their_scope(self):
+        def part(identifier, value):
+            return {"$id": identifier, "$ref": "#label", "$defs": {"v": {"$anchor": "label", "const": value}}}
+
+        schema = {
+            "$id": "https://example.invalid/root", "type": "object",
+            "properties": {"a": part("https://example.invalid/first", 1), "b": part("second", 2)},
+        }
+        with self.handler() as model:
+            self.http.mode = completed_calls(dict(CALL, arguments='{"a":1,"b":2}'))
+            chunk, _, end = model.process(turn(tools=[dict(TOOL, parameters=schema)]))
+            self.assertEqual(len(chunk.tools), 1)
+            self.assertTrue(end.history.complete)
+            for alias in ("first", "https://example.invalid/first#"):
+                schema["properties"]["b"]["$id"] = alias
+                # Neither definition may win when both have the same ID.
+                for value in (1, 2):
+                    with self.subTest(alias=alias, value=value):
+                        args = json.dumps({"a": value, "b": value})
+                        self.http.mode = completed_calls(dict(CALL, arguments=args))
+                        self.assert_no_call(model, turn(tools=[dict(TOOL, parameters=schema)]))
+
+    def test_invalid_or_external_schemas_fail_offline(self):
+        with self.handler() as model, patch("urllib.request.urlopen", side_effect=AssertionError) as retrieve:
+            self.http.mode = ITEM + COMPLETE
+            for schema in (
+                None, True, {"required": ["label", "label"]}, {"$ref": "#/$defs/missing"},
+                {"$ref": "file:///schema.json"}, {"$dynamicRef": "https://example.invalid/schema"},
+                {"$ref": "https://json-schema.org/draft/2020-12/schema"},
+                {"$defs": {"a": {"$id": "same"}, "b": {"$id": "same"}}},
+                {"$ref": "#x", "$defs": {"a": {"$anchor": "x"}, "b": {"$dynamicAnchor": "x"}}},
+                {"$ref": "#/examples/0", "examples": [True], "additionalProperties": True},
+                {"$ref": "#/prefixItems/-1", "prefixItems": [True]},
+                {"$ref": "#/prefixItems/%2D1", "prefixItems": [True]},
+                {"$ref": "#/prefixItems/+0", "prefixItems": [True]},
+                {"$ref": "#/prefixItems/00", "prefixItems": [True]},
+                {"$ref": "#/$defs/~2", "$defs": {"~2": {}}},
+                {"$ref": "#/$defs/%xz", "$defs": {"%xz": {}}},
+                {"allOf": [{"$schema": "http://json-schema.org/draft-07/schema#"}]},
+                {"$ref": "#/examples/0", "examples": [{"$schema": "http://json-schema.org/draft-07/schema#"}]},
+            ):
+                with self.subTest(schema=schema):
+                    self.assert_no_call(model, turn(tools=[dict(TOOL, parameters=schema)]))
+            retrieve.assert_not_called()
+
+    def test_invalid_batch_and_unicode_recovery(self):
+        from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+
+        number = dict(TOOL, name="count", parameters={"type": "object", "properties": {"n": {"type": "integer"}}})
+        config = RuntimeConfig(session={"type": "realtime", "tools": [TOOL, number]})
+        first = dict(CALL, arguments=' { "label": "' + "雪🍎" * 100 + r'\ud83c\udf05 }" } ')
+        second = dict(CALL, id="fc_b", call_id="call_b", name="count", arguments='{"n":2}')
+        with self.handler() as model:
+            bad = dict(second, arguments=json.dumps({"n": self.server.api_key}))
+            self.http.mode = completed_calls(first, bad)
+            self.assert_no_call(model, turn(config))
+            self.http.mode = completed_calls(first, second)
+            a, b, usage, end = model.process(turn(config))
+            self.assertTrue(end.history.complete)
+            self.assertEqual(usage.output_tokens, 8)
+            self.assertEqual([a.tools[0].arguments, b.tools[0].arguments], [first["arguments"], second["arguments"]])
+            self.assertEqual(end.history.item_order, (a.tools[0].id, b.tools[0].id))
+            self.assertEqual(len(self.http.requests), 3)
 
     def test_untrustworthy_usage_discards_calls(self):
         with self.handler() as model:
@@ -477,7 +671,7 @@ class ResponsesTest(unittest.TestCase):
             ):
                 with self.subTest(case=case):
                     self.assert_rejected(model, data)
-            for field in ("id", "call_id", "name"):
+            for field in ("id", "call_id", "name", "namespace"):
                 with self.subTest(changed=field):
                     changed = event("response.output_item.added", output_index=0, item={**started, field: "other"})
                     self.assert_rejected(model, changed + ITEM + COMPLETE)
@@ -502,7 +696,7 @@ class ResponsesTest(unittest.TestCase):
                 + event("response.output_item.done", output_index=1, item=other) + ITEM
                 + terminal(id="resp_a", output=[CALL, other], usage={"input_tokens": 20, "output_tokens": 8})
             )
-            with model._request("fixture input", {}) as stream:
+            with model._request("fixture input", {"tools": [TOOL]}) as stream:
                 first, second, usage, end = model._iter_events(stream)
             self.assertIsInstance(first, ToolCall)
             self.assertEqual([first.response_item.call_id, second.response_item.call_id], ["call_b", "call_a"])
@@ -539,7 +733,7 @@ class ResponsesTest(unittest.TestCase):
         scope = CancelScope()
         with self.handler(cancel_scope=scope) as model:
             self.http.mode = "pending"
-            messages = model.process(turn())
+            messages = model.process(turn(tools=[TOOL]))
             self.assertEqual(next(messages).text, "OK")
             scope.cancel()
             self.http.resume.set()
@@ -549,7 +743,7 @@ class ResponsesTest(unittest.TestCase):
             self.assertFalse(end.history.items)
             scope.new_response()
             self.http.mode = ITEM + COMPLETE
-            chunk, _, end = model.process(turn())
+            chunk, _, end = model.process(turn(tools=[TOOL]))
             self.assertEqual(len(chunk.tools), 1)
             self.assertTrue(end.history.complete)
             self.assertEqual(len(self.http.requests), 3)
@@ -634,7 +828,8 @@ class ResponsesTest(unittest.TestCase):
         # Discovery puts the source directory on sys.path. Run the file directly
         # with python311._pth to exercise only the installed modules.
         result = subprocess.run(
-            [sys.executable, "-I", "-B", __file__, "ResponsesTest.test_warmup_and_stream"],
+            [sys.executable, "-I", "-B", __file__, "ResponsesTest.test_warmup_and_stream",
+             "ResponsesTest.test_invalid_batch_and_unicode_recovery"],
             env={**os.environ, "OPENAI_LOG": "debug"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         self.assertEqual(result.returncode, 0, result.stdout)

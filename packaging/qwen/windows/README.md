@@ -155,6 +155,12 @@ to history and discards pending calls. Calls also require a clean HTTP end
 and a single `response.completed` confirming the same calls at their original
 output indices.
 
+Before releasing any calls, the handler checks every function name against
+that request's `tools` and `tool_choice`. Each argument string must contain
+one JSON object with unique keys and finite numbers, matching the offered
+parameter schema. Validation uses JSON Schema Draft 2020-12 offline with
+local references only. One invalid call fails the whole turn.
+
 The [loopback tests](test_responses.py) above also run the installed helper
 under `python311._pth` without weights or a GPU.
 
