@@ -1050,8 +1050,8 @@ def end_input_on_request():
     router._dispatch_client_event, VADHandler.process = dispatch_route, process_route
 
 
-# Seconds a reading may go without new audio, or a recognition may take, before the runner gives up.
-# The gateway cannot see this progress before a reply starts.
+# Seconds a reading may go without new audio before the runner gives up. The gateway cannot see
+# this progress before a reply starts.
 INFERENCE_IDLE = 300
 
 
@@ -1237,10 +1237,10 @@ def read_aloud():
                     try:
                         chunk = await asyncio.to_thread(spoken.get, timeout=0.1)
                     except queue.Empty:
-                        if time.monotonic() >= deadline:
-                            raise Stalled("The voice made no progress.") from None
                         if scope.is_stale(generation):
                             raise RuntimeError("The voice did not finish.") from None
+                        if time.monotonic() >= deadline:
+                            raise Stalled("The voice made no progress.") from None
                         continue
                     deadline = time.monotonic() + INFERENCE_IDLE
                     audio = getattr(chunk, "audio", None)
@@ -1453,17 +1453,9 @@ def read_aloud():
                     return invalid("stream", "Set stream to true or false.")
                 if stream == "true":
                     return invalid("stream", "Transcription streaming is not supported.", "unsupported_parameter")
-                # Recognition is one call with no progress to watch, so bound all of it, from when it
-                # has the turn. A thread cannot be stopped: it keeps the turn until it returns.
-                started = []
-                work = asyncio.ensure_future(asyncio.to_thread(transcribe, file.file, wanted, started))
-                work.add_done_callback(lambda task: task.cancelled() or task.exception())
-                while not work.done():
-                    await asyncio.wait({work}, timeout=0.05)
-                    if started and time.monotonic() - started[0] > INFERENCE_IDLE:
-                        return invalid(None, f"Recognition took more than {INFERENCE_IDLE} seconds. "
-                                       "Ask the owner to check the speech recognizer.", "runner_timeout", 504)
-                return work.result()
+                # Recognition is one call with no progress to watch. Its thread cannot be stopped, and
+                # answering early would let another request or a Realtime visit share the recognizer.
+                return await asyncio.to_thread(transcribe, file.file, wanted)
             finally:
                 await form.close()
 
@@ -1503,7 +1495,7 @@ def read_aloud():
                 return invalid("file", "The recording has no audio frames.", "empty_audio")
             return np.concatenate(pieces)
 
-        def transcribe(recording, response_format, started):
+        def transcribe(recording, response_format):
             samples = decode(recording)
             if not isinstance(samples, np.ndarray):
                 return samples
@@ -1516,7 +1508,6 @@ def read_aloud():
             log = logging.getLogger(type(ears).__module__)
             wait_for_idle(unit)
             take_turn(unit)
-            started.append(time.monotonic())
             log.addHandler(listener)
             try:
                 heard = list(ears.process(VADAudio(audio=samples, mode="final")))
