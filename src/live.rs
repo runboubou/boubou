@@ -522,7 +522,15 @@ pub(crate) fn drive(
         model.submit(!input.active(), !speaker.playing(audio), &mut panel)?;
         panel.tick(audio.pending_samples());
     }
-    audio.clear()
+    // No pending mailbox retry may run while the device and runner shut down.
+    if let Some(game) = &mut game {
+        game.stop_writing();
+    }
+    audio.clear()?;
+    if let Some(game) = game {
+        game.finish(None);
+    }
+    Ok(())
 }
 
 /// Key-down cancels the reply and its playback, then records. The recording ends with the first

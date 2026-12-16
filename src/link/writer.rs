@@ -123,14 +123,21 @@ impl Writer {
         notice
     }
 
-    /// Stop the worker before handing the latest undelivered line back to the game.
-    pub(super) fn finish(&mut self) -> Option<String> {
-        let worker = self.worker.take()?;
+    /// Join the worker while keeping the latest snapshot available for final delivery.
+    pub(super) fn stop(&mut self) {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
         let (lock, changed) = &*self.shared;
         lock.lock().unwrap_or_else(PoisonError::into_inner).stopping = true;
         changed.notify_one();
         let _ = worker.join();
-        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Stop the worker before handing the latest undelivered line back to the game.
+    pub(super) fn finish(&mut self) -> Option<String> {
+        self.stop();
+        let mut state = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         let wanted = state.wanted.take();
         if state.delivered {
             None

@@ -1638,13 +1638,17 @@ impl Game {
         self.linked.is_some()
     }
 
+    pub(super) fn stop_writing(&mut self) {
+        self.writer.stop();
+    }
+
     /// Runner loss can precede the next mailbox write, even for an already selected
     /// fallback. Try once to deliver final messages under the usual mailbox rules.
     pub fn runner_failed(&mut self, now: Instant) {
         self.finish(Some(now));
     }
 
-    fn finish(&mut self, runner_failed: Option<Instant>) {
+    pub(super) fn finish(&mut self, runner_failed: Option<Instant>) {
         let pending = self.writer.finish();
         if pending.is_none() && runner_failed.is_none() {
             return;

@@ -1990,6 +1990,143 @@ fn dropping_a_live_mailbox_joins_the_worker_and_delivers_a_safe_pending_snapshot
 }
 
 #[test]
+fn live_stop_joins_the_writer_before_clearing_audio() {
+    use crate::live;
+    use std::sync::{atomic::Ordering, mpsc::TryRecvError};
+
+    #[derive(Default)]
+    struct Stop {
+        calls: usize,
+    }
+
+    impl live::Controls for Stop {
+        fn next(&mut self, _: &mut Panel) -> Result<Option<live::Intent>> {
+            self.calls += 1;
+            Ok(Some(live::Intent::Stop))
+        }
+    }
+
+    struct CheckClear<'a> {
+        staged: &'a Receiver<()>,
+        clears: usize,
+        quiet: Quiet,
+    }
+
+    impl Device for CheckClear<'_> {
+        fn enqueue(&mut self, pcm: &[i16]) -> Result<()> {
+            self.quiet.enqueue(pcm)
+        }
+
+        fn clear(&mut self) -> Result<()> {
+            self.clears += 1;
+            assert_eq!(
+                self.staged.try_recv(),
+                Err(TryRecvError::Disconnected),
+                "writer still running at final audio clear"
+            );
+            self.quiet.clear()
+        }
+
+        fn check_error(&self) -> Result<()> {
+            self.quiet.check_error()
+        }
+
+        fn pending_samples(&self) -> usize {
+            self.quiet.pending_samples()
+        }
+    }
+
+    let examples = vectors("valid.json");
+    let act = examples
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|value| value["t"] == "act")
+        .unwrap();
+    for (external, fail_clear, answer) in [
+        (false, false, true),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+        (false, true, false),
+    ] {
+        let mut game = Game::new(talk(), vec![text_reply("41")]);
+        if answer {
+            game.ask("a");
+            game.step(0);
+        }
+        let epoch = game.link.epoch.as_mut().unwrap();
+        epoch.queue(Message::parse_for(&act.to_string(), 1).unwrap().body);
+        let contents = game.link.file(game.now);
+        let pending: Vec<Value> = serde_json::from_str(&contents).unwrap();
+        assert!(pending.iter().any(|message| message["t"] == "act"));
+        let original = pending.iter().find(|message| message["t"] == "answer");
+        assert_eq!(original.is_some(), answer);
+
+        let root = TestMailbox::new();
+        let folder = root.folder("mod_storage/someone");
+        let path = folder.join("to_game.json");
+        let sentinel = "unpublished";
+        fs::write(&path, sentinel).unwrap();
+        let (worker, staged) = retiring_writer(0);
+        let mut live = watching(vec![folder.clone()]);
+        live.writer = worker;
+        live.writer.select(&folder);
+        live.mailbox = Some((folder.clone(), None));
+        live.link = game.link;
+        live.link.out.silence = false;
+        publish(&live.writer, &mut live.link, contents);
+        staged.recv_timeout(WATCHDOG).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), sentinel);
+
+        let mut chat = crate::tests::ScriptedChat::default();
+        let (_capture, captured) = channel();
+        let stopped = AtomicBool::new(external);
+        let mut controls = Stop::default();
+        let mut audio = CheckClear {
+            staged: &staged,
+            clears: 0,
+            quiet: Quiet { fail_clear },
+        };
+        let result = live::drive(
+            live::Model::liquid(&mut chat),
+            &mut audio,
+            &captured,
+            &stopped,
+            false,
+            Some(&mut live),
+            &mut controls,
+        );
+        assert!(stopped.load(Ordering::SeqCst));
+        assert_eq!(controls.calls, usize::from(!external));
+        assert_eq!(audio.clears, 1);
+        if fail_clear {
+            assert_eq!(result.unwrap_err().to_string(), "test audio clear failed");
+            assert_eq!(fs::read_to_string(&path).unwrap(), sentinel);
+            live.runner_failed(Instant::now());
+        } else {
+            result.unwrap();
+        }
+
+        let file = fs::read_to_string(&path).unwrap();
+        if let Some(original) = original {
+            let mail: Vec<Value> = serde_json::from_str(&file).unwrap();
+            assert_eq!(
+                mail.iter().find(|message| message["t"] == "answer"),
+                Some(original)
+            );
+            assert!(mail.iter().all(|message| message["t"] != "act"));
+        } else {
+            assert_eq!(file, sentinel);
+        }
+        assert!(!folder.join("to_game.json.tmp").exists());
+        fs::write(&path, "after drive").unwrap();
+        drop(live);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after drive");
+    }
+}
+
+#[test]
 fn a_missing_cancel_acknowledgement_ends_the_link_without_another_request() {
     let mut game = Game::new(talk(), vec![text_reply("Discard.")]);
     game.ask("a");
