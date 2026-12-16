@@ -659,6 +659,16 @@ fn offered(names: &[String]) -> Result<(), String> {
     }
 }
 
+/// A plain-name fragment: `^[A-Za-z_][-A-Za-z0-9._]*$` with no line break before the end.
+fn anchor(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 /// Whether `value` is a JSON Schema: the 2020-12 meta-schema's rule for each keyword's value.
 /// Formats and regular expressions are left to the runner that reads the schema.
 fn schema(value: &Value) -> bool {
@@ -687,9 +697,14 @@ fn schema(value: &Value) -> bool {
             | "unevaluatedItems"
             | "unevaluatedProperties"
             | "contentSchema" => schema(value),
-            "properties" | "patternProperties" | "dependentSchemas" | "$defs" => value
+            "properties" | "patternProperties" | "dependentSchemas" | "$defs" | "definitions" => {
+                value
+                    .as_object()
+                    .is_some_and(|map| map.values().all(schema))
+            }
+            "dependencies" => value
                 .as_object()
-                .is_some_and(|map| map.values().all(schema)),
+                .is_some_and(|map| map.values().all(|value| schema(value) || strings(value))),
             "allOf" | "anyOf" | "oneOf" | "prefixItems" => value
                 .as_array()
                 .is_some_and(|items| !items.is_empty() && items.iter().all(schema)),
@@ -710,14 +725,31 @@ fn schema(value: &Value) -> bool {
                 .as_object()
                 .is_some_and(|map| map.values().all(strings)),
             "enum" | "examples" => value.is_array(),
+            // A JSON Schema integer is any whole number, including 10.0 and 1e20.
             "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties"
-            | "maxProperties" | "minContains" | "maxContains" => value.is_u64(),
+            | "maxProperties" | "minContains" | "maxContains" => value
+                .as_f64()
+                .is_some_and(|count| count >= 0.0 && count.fract() == 0.0),
             "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => value.is_number(),
             "multipleOf" => value.as_f64().is_some_and(|step| step > 0.0),
             "uniqueItems" | "deprecated" | "readOnly" | "writeOnly" => value.is_boolean(),
-            "title" | "description" | "pattern" | "format" | "$comment" | "$id" | "$schema"
-            | "$ref" | "$anchor" | "$dynamicRef" | "$dynamicAnchor" | "contentEncoding"
-            | "contentMediaType" => value.is_string(),
+            "$vocabulary" => value
+                .as_object()
+                .is_some_and(|map| map.values().all(Value::is_boolean)),
+            // A base URI with at most an empty fragment. As with `anchor`, a trailing line
+            // break after `#` is refused, though Python's `$` would let it through.
+            "$id" => value.as_str().is_some_and(|id| match id.split_once('#') {
+                Some((_, fragment)) => fragment.is_empty(),
+                None => true,
+            }),
+            "$anchor" | "$dynamicAnchor" | "$recursiveAnchor" => value.as_str().is_some_and(anchor),
+            "title" | "description" | "pattern" | "format" | "$comment" | "$schema" | "$ref"
+            | "$dynamicRef" | "$recursiveRef" | "contentEncoding" | "contentMediaType" => {
+                value.is_string()
+            }
             _ => true,
         })
 }
+
+#[cfg(test)]
+mod tests;

@@ -143,7 +143,7 @@ Use the cache selected by `--cache-dir` or `BOUBOU_HOME`. The usual location is 
 
 ## Audio POSTs
 
-Send a JSON object with `Content-Type: application/json` to `/audio/speech` and `multipart/form-data` with a `file` part to `/audio/transcriptions`. Let your HTTP client set a single `Content-Length` or use HTTP/1.1 chunked transfer.
+Send a JSON object with `Content-Type: application/json` to `/audio/speech` and `multipart/form-data` with a `file` part to `/audio/transcriptions`. Let your HTTP client set a single `Content-Length` or use HTTP/1.1 chunked transfer. A speech body can be up to 64 KiB and a transcription body up to 26 MiB, including multipart framing. A larger `Content-Length` gets `413 body_too_large` before the request waits or reaches the voice runner. A chunked upload gets the same error once its data passes the limit.
 
 With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets its turn. If you receive a [final error](#request-errors) first, skip the body. If the upload has started, stop sending when you receive the error.
 
@@ -253,6 +253,7 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 | 401 `invalid_api_key` | Use the key printed by `serve`. The two placeholders work only in Bearer headers under the default rules above. |
 | 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. |
 | 409 `busy` | Wait for the active request or conversation to finish. |
+| 413 `body_too_large` | Keep speech JSON within 64 KiB and the whole transcription upload within 26 MiB. |
 | 429 `queue_full` | Eight audio POSTs are already waiting. Retry after the seconds in `Retry-After`. |
 | 503 `queue_timeout` | The POST waited 30 seconds without its turn and was not started. Try again later. |
 | 500 `inference_failed` | Speech synthesis failed before audio was sent. Ask the owner to check the voice model before requesting another reading. |
