@@ -801,9 +801,9 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
             let error = launch.join().unwrap().err().unwrap();
             assert!(format!("{error:#}").contains("Unexpected private Liquid peer"));
             let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
+            // Expect immediate EOF after joining the launcher. macOS can
+            // reject a read timeout on an already disconnected socket.
+            stream.set_nonblocking(true).unwrap();
             assert_eq!(stream.read(&mut [0]).unwrap(), 0);
             let path = fixture.socket();
             assert!(path.exists(), "Cleanup removed the unexpected listener");
