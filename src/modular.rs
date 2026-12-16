@@ -2,6 +2,9 @@
 
 mod chat;
 mod decision;
+#[cfg(target_os = "macos")]
+#[path = "../desktop/macos/host.rs"]
+pub mod desktop;
 mod incremental;
 mod integrity;
 

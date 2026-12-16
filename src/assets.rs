@@ -325,10 +325,20 @@ pub(crate) fn prefetch(spec: &Download<'_>, dir: &Path, offline: bool) -> Result
     {
         return Ok(());
     }
-    download(spec, dir)
+    download(spec, dir, &|_| Ok(()))
 }
 
 pub(crate) fn fetch(spec: &Download<'_>, dir: &Path, offline: bool) -> Result<PathBuf> {
+    fetch_observed(spec, dir, offline, &|_| Ok(()))
+}
+
+/// The writer reports the resumable prefix. Returning an error keeps that prefix for next time.
+pub(crate) fn fetch_observed(
+    spec: &Download<'_>,
+    dir: &Path,
+    offline: bool,
+    observe: &dyn Fn(u64) -> Result<()>,
+) -> Result<PathBuf> {
     let destination = dir.join(spec.name);
     if verified(&destination, spec)? {
         return Ok(destination);
@@ -344,7 +354,7 @@ pub(crate) fn fetch(spec: &Download<'_>, dir: &Path, offline: bool) -> Result<Pa
         "{} is missing or corrupted and offline mode is enabled.",
         spec.name
     );
-    download(spec, dir)?;
+    download(spec, dir, observe)?;
     ensure!(
         verified(&partial, spec)?,
         "{} failed its size or SHA-256 check; it was not installed. Run again to retry.",
@@ -400,7 +410,7 @@ pub(crate) fn download_client() -> Result<&'static Client> {
 }
 
 /// Download or resume `spec` into its `.part` file.
-fn download(spec: &Download<'_>, dir: &Path) -> Result<()> {
+fn download(spec: &Download<'_>, dir: &Path, observe: &dyn Fn(u64) -> Result<()>) -> Result<()> {
     let partial = dir.join(format!("{}.part", spec.name));
     fs::create_dir_all(dir)?;
     let offset = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
@@ -428,11 +438,11 @@ fn download(spec: &Download<'_>, dir: &Path) -> Result<()> {
             &partial,
             offset,
             &progress,
-            CHUNK,
-            CONNECTIONS,
+            (CHUNK, CONNECTIONS),
+            observe,
         )
     } else {
-        download_stream(client, spec, &partial, offset, &progress)
+        download_stream(client, spec, &partial, offset, &progress, observe)
     }
 }
 
@@ -443,6 +453,7 @@ fn download_stream(
     partial: &Path,
     offset: u64,
     progress: &Progress,
+    observe: &dyn Fn(u64) -> Result<()>,
 ) -> Result<()> {
     progress.status(&format!("Connecting to download server for {}", spec.name));
     let mut request = client
@@ -491,6 +502,7 @@ fn download_stream(
     progress.advance(start);
     let mut buffer = vec![0; 256 * 1024];
     loop {
+        observe(received)?;
         let n = response
             .read(&mut buffer)
             .with_context(|| format!("Download interrupted; run again to resume {}", spec.name))?;
@@ -526,8 +538,8 @@ fn download_ranges(
     partial: &Path,
     offset: u64,
     progress: &Progress,
-    chunk: u64,
-    connections: usize,
+    (chunk, connections): (u64, usize),
+    observe: &dyn Fn(u64) -> Result<()>,
 ) -> Result<()> {
     let count = (spec.size - offset).div_ceil(chunk) as usize;
     let window = 2 * connections;
@@ -543,6 +555,7 @@ fn download_ranges(
         .truncate(offset == 0)
         .open(partial)?;
     progress.advance(offset);
+    observe(offset)?;
     let state = Mutex::new(Chunks::default());
     let changed = Condvar::new();
     let next = AtomicUsize::new(0);
@@ -595,10 +608,11 @@ fn download_ranges(
             let written = chunks.written;
             if let Some(bytes) = chunks.ready.remove(&written) {
                 drop(chunks);
-                let appended = file.write_all(&bytes);
+                let appended = observe(offset + written as u64 * chunk)
+                    .and_then(|()| Ok(file.write_all(&bytes)?));
                 chunks = state.lock().expect("download lock");
                 if let Err(error) = appended {
-                    chunks.failure.get_or_insert(error.into());
+                    chunks.failure.get_or_insert(error);
                 } else {
                     progress.status(&format!("Receiving {}", spec.name));
                     progress.advance(bytes.len() as u64);
@@ -618,7 +632,7 @@ fn download_ranges(
     match chunks.failure {
         None => Ok(()),
         Some(_) if chunks.ignored_range && chunks.written == 0 => {
-            download_stream(client, spec, partial, offset, progress)
+            download_stream(client, spec, partial, offset, progress, observe)
         }
         Some(error) => Err(error.context(format!(
             "Download interrupted; run again to resume {}",
@@ -919,7 +933,9 @@ mod tests {
         let client = Client::builder().no_proxy().build()?;
         let partial = dir.0.join("weights.part");
         let progress = Progress::new("test", None);
-        download_ranges(&client, &spec, &partial, offset, &progress, 7, 3)?;
+        download_ranges(&client, &spec, &partial, offset, &progress, (7, 3), &|_| {
+            Ok(())
+        })?;
         Ok(fs::read(partial)?)
     }
 
@@ -967,6 +983,29 @@ mod tests {
     }
 
     #[test]
+    fn pausing_a_transfer_keeps_only_the_contiguous_prefix() {
+        let dir = TestDir::new();
+        let path = dir.0.join("weights.part");
+        let body = b"fourfive";
+        let url = serve_ranges(body, None, false);
+        let hash = sha256(&body[..], None).unwrap();
+        let spec = Download {
+            name: "weights",
+            url: &url,
+            size: 8,
+            sha256: &hash,
+        };
+        let client = Client::builder().no_proxy().build().unwrap();
+        let progress = Progress::new("test", None);
+        let result = download_ranges(&client, &spec, &path, 0, &progress, (4, 2), &|n| {
+            ensure!(n < 4, "Paused");
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"four");
+    }
+
+    #[test]
     fn ranged_download_retries_transient_failure_and_keeps_its_attempt_limit() {
         const FAILED: &str =
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -977,13 +1016,30 @@ mod tests {
         let partial = dir.0.join("weights.part");
         let progress = Progress::new("Downloading weights", Some(6));
         let (url, worker) = serve_sequence(&[FAILED, RECEIVED]);
-        download_ranges(&client, &spec(&url, &hash), &partial, 0, &progress, 6, 1).unwrap();
+        download_ranges(
+            &client,
+            &spec(&url, &hash),
+            &partial,
+            0,
+            &progress,
+            (6, 1),
+            &|_| Ok(()),
+        )
+        .unwrap();
         assert_eq!(fs::read(&partial).unwrap(), b"abcdef");
         assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 2);
 
         let (url, worker) = serve_sequence(&[FAILED, FAILED, FAILED]);
-        let error =
-            download_ranges(&client, &spec(&url, &hash), &partial, 0, &progress, 6, 1).unwrap_err();
+        let error = download_ranges(
+            &client,
+            &spec(&url, &hash),
+            &partial,
+            0,
+            &progress,
+            (6, 1),
+            &|_| Ok(()),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("run again to resume"));
         assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 3);
         assert_eq!(fs::read(&partial).unwrap(), b"");

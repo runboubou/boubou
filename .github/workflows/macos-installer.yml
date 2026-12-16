@@ -1,0 +1,165 @@
+name: Mac installer
+on:
+  workflow_call:
+    outputs:
+      sha256:
+        value: ${{ jobs.check.outputs.sha256 }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    if: github.ref_type == 'tag' && github.ref_protected && startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    timeout-minutes: 35
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      input: mac-app-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Require the reviewed version and passing Quality on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD origin/main
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          test "v$version" = "$GITHUB_REF_NAME"
+          test "$version" = "$(jq -r .version packaging/package.json)"
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/quality.yml/runs?event=push&branch=main&head_sha=$(git rev-parse HEAD)&status=success" --jq '.total_count' | grep -Eq '^[1-9]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qwen-mac-candidate
+          path: candidate
+      - name: Assemble without signing credentials
+        id: build
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo fetch --locked --target aarch64-apple-darwin
+          python -B desktop/packaging/macos/stage.py "$(dirname "$(find candidate -name runtime.json)")" unsigned
+          tar -C unsigned -cf app.tar BouBou.app
+          echo "digest=$(shasum -a 256 app.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-app-${{ github.run_attempt }}
+          path: app.tar
+          retention-days: 3
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    environment: macos-signing
+    runs-on: macos-15
+    timeout-minutes: 240
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.input }}
+      - name: Verify the same-run input and fetch only the trusted signing tool
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$DIGEST  app.tar" | shasum -a 256 -c -
+          gh api "repos/$GITHUB_REPOSITORY/contents/desktop/packaging/macos/package.py?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw+json' > package.py
+          tar -xf app.tar
+      - name: Prepare a temporary signing keychain
+        env:
+          P12: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          P8: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          SIGN_IDENTITY: ${{ vars.APPLE_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          : "${P12:?}" "${PASSWORD:?}" "${P8:?}" "${KEY_ID:?}" "${ISSUER:?}" "${SIGN_IDENTITY:?}"
+          umask 077
+          keychain="$RUNNER_TEMP/boubou.keychain-db"
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 18000 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+          printf '%s' "$P12" | base64 -D > "$RUNNER_TEMP/identity.p12"
+          security import "$RUNNER_TEMP/identity.p12" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          security find-identity -v -p codesigning "$keychain" | grep -F -- "$SIGN_IDENTITY" >/dev/null
+          printf '%s' "$P8" | base64 -D > "$RUNNER_TEMP/auth.p8"
+          xcrun notarytool store-credentials boubou --key "$RUNNER_TEMP/auth.p8" --key-id "$KEY_ID" --issuer "$ISSUER"
+          rm -f "$RUNNER_TEMP/identity.p12" "$RUNNER_TEMP/auth.p8"
+      - name: Sign, notarize and staple the runtime, app and DMG
+        env:
+          SIGN_IDENTITY: ${{ vars.APPLE_SIGN_IDENTITY }}
+        run: python -I package.py BouBou.app signed --notary-profile boubou
+      - name: Discard credentials
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/identity.p12" "$RUNNER_TEMP/auth.p8"
+          if test -f "$RUNNER_TEMP/boubou.keychain-db"; then
+            security delete-keychain "$RUNNER_TEMP/boubou.keychain-db"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mac-notary-${{ github.run_attempt }}
+          path: signed/notary-*.json
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-installer
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            signed/BouBou.dmg
+            signed/BouBou.dmg.sha256
+            signed/macos-arm64.json
+
+  check:
+    needs: sign
+    runs-on: macos-15
+    timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.check.outputs.sha256 }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mac-installer
+      - name: Check the exact image on a clean runner without signing credentials
+        id: check
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c BouBou.dmg.sha256
+          xcrun stapler validate BouBou.dmg
+          spctl --assess --type open --context context:primary-signature BouBou.dmg
+          mkdir mounted
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/mounted" BouBou.dmg
+          trap 'hdiutil detach "$PWD/mounted"' EXIT
+          ditto mounted/BouBou.app BouBou.app
+          hdiutil detach "$PWD/mounted"
+          trap - EXIT
+          runtime="BouBou.app/Contents/Helpers/BouBou Runtime.app"
+          for app in BouBou.app "$runtime"; do
+            codesign --verify --deep --strict "$app"
+            xcrun stapler validate "$app"
+            spctl --assess --type execute "$app"
+          done
+          PYTHONHOME="$PWD/$runtime/Contents/Resources" HF_HUB_OFFLINE=1 \
+            "$runtime/Contents/MacOS/python3.11" -s -P -B -c 'import mlx.core, pocket_tts, speech_to_speech.cli; print(mlx.core.default_device())'
+          echo "sha256=$(shasum -a 256 BouBou.dmg | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"

@@ -67,9 +67,19 @@ jobs:
     if: needs.tag.outputs.liquid_needed == 'true'
     uses: ./.github/workflows/liquid-macos.yml
 
+  # Leave the Mac channel closed until the signed profile is qualified.
+  mac:
+    needs: [tag, verify]
+    if: vars.BOUBOU_MACOS_INSTALLER == 'candidate' || vars.BOUBOU_MACOS_INSTALLER == 'enabled'
+    uses: ./.github/workflows/macos-installer.yml
+
   publish:
-    needs: [tag, verify, verify-liquid]
-    if: always() && needs.tag.result == 'success' && needs.verify.result == 'success' && (needs.verify-liquid.result == 'success' || needs.verify-liquid.result == 'skipped')
+    needs: [tag, verify, verify-liquid, mac]
+    if: >-
+      always() && needs.tag.result == 'success' && needs.verify.result == 'success' &&
+      (needs.verify-liquid.result == 'success' || needs.verify-liquid.result == 'skipped') &&
+      ((vars.BOUBOU_MACOS_INSTALLER != 'enabled' && needs.mac.result == 'skipped') ||
+       (needs.mac.result == 'success' && needs.mac.outputs.sha256 != ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     # Serialize registry writes, including reruns, without cancelling queued releases.
@@ -131,23 +141,48 @@ jobs:
             echo "RUNNER_URL=$url"
             echo "RUNNER_SHA=$(jq -r .sha256 "$runtime")"
           } >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: vars.BOUBOU_MACOS_INSTALLER == 'enabled'
+        with:
+          name: mac-installer
+          path: release
       # The package downloads the runner from a release, so it must be public before npm publish.
-      - name: Publish the GitHub release, with the runner if it is new
+      - name: Publish the checked release assets
         env:
+          MAC_SHA: ${{ vars.BOUBOU_MACOS_INSTALLER == 'enabled' && needs.mac.outputs.sha256 || '' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [[ -n "$MAC_SHA" ]]; then
+            echo "$MAC_SHA  release/BouBou.dmg" | sha256sum -c -
+            test "$(jq -r .sha256 release/macos-arm64.json)" = "$MAC_SHA"
+            test -s release/BouBou.dmg.sha256
+          fi
           shopt -s nullglob
           assets=(release/*)
           flags=()
           [[ "$VERSION" == *-* ]] && flags+=(--prerelease)
-          # Never replace an uploaded runner: a published package may already point at it.
+          # On retry, keep previously uploaded bytes and only complete a draft.
           if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes "${flags[@]}"
-          elif [ ${#assets[@]} -gt 0 ] && ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -Fxq "${RUNNER_URL##*/}"; then
-            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release view "$GITHUB_REF_NAME" --json assets,isDraft > existing.json
+            for file in "${assets[@]}"; do
+              name=${file##*/}
+              digest=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' existing.json)
+              if [[ -n "$digest" ]]; then
+                test "$digest" = "sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+              else
+                jq -e '.isDraft' existing.json >/dev/null
+                gh release upload "$GITHUB_REF_NAME" "$file"
+              fi
+            done
           fi
           gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+          if [[ -n "$MAC_SHA" ]]; then
+            curl -fsSL --retry 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/BouBou.dmg" -o mac-readback.dmg
+            echo "$MAC_SHA  mac-readback.dmg" | sha256sum -c -
+          fi
           curl -fsSL --retry 5 --retry-all-errors "$RUNNER_URL" -o runner-check.tar.gz
           test "$(sha256sum runner-check.tar.gz | cut -d' ' -f1)" = "$RUNNER_SHA" || {
             echo "The release already holds a different runner. Release a new version instead."
