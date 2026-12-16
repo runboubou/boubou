@@ -224,6 +224,29 @@ fn copies_edits_and_identical_restores_do_not_reuse_a_selection() {
 }
 
 #[test]
+fn inspection_requires_unambiguous_lowercase_filenames() {
+    let home = Home::new("case");
+    let folder = home.data().join("voices");
+    tone(&folder);
+    for extension in ["wav", "json"] {
+        let lower = folder.join(format!("sample.{extension}"));
+        let upper = lower.with_extension(extension.to_ascii_uppercase());
+        let bytes = fs::read(&lower).unwrap();
+        fs::remove_file(&lower).unwrap();
+        fs::write(&upper, &bytes).unwrap();
+        home.rejects(&["--inspect", "sample"]);
+        if !lower.exists() {
+            // A case-sensitive folder can also hold both spellings at once.
+            fs::write(&lower, &bytes).unwrap();
+            home.rejects(&["--inspect", "sample"]);
+        }
+        fs::remove_file(upper).unwrap();
+        fs::write(lower, bytes).unwrap();
+        home.inspect("sample");
+    }
+}
+
+#[test]
 fn inspection_requires_one_complete_recording_even_with_extra_wav_chunks() {
     let home = Home::new("chunks");
     let folder = home.data().join("voices");

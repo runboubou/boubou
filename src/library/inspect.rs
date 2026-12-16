@@ -1,7 +1,7 @@
 //! Read just the selected pair. Neither migration nor the editor's repairs belong here.
 
 use super::{
-    LARGEST, NOTICE, SETTING, Voice, built_in, data, digest, named, recording, saved_path,
+    LARGEST, NOTICE, SETTING, Voice, built_in, data, digest, named, parts, recording, saved_path,
 };
 use crate::modular::{Reader, reader};
 use anyhow::{Context, Result, ensure};
@@ -76,6 +76,27 @@ fn saved_folder(data: &Path) -> Result<(PathBuf, Option<Version>)> {
 
 fn opaque(fields: impl Serialize) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(serde_json::to_vec(&fields)?)))
+}
+
+// A direct lookup can ignore case. The library groups extensions without regard
+// to case but requires the actual filenames to be lowercase.
+fn check_names(folder: &Path, name: &str) -> Result<()> {
+    const LOWER: &str = "Keep one lowercase .wav file and one lowercase .json file for this voice.";
+    let mut found = 0;
+    for entry in fs::read_dir(folder).context("Cannot check filenames in the voice folder")? {
+        let entry = entry?;
+        let path = entry.path();
+        if let Some((stem, extension)) = parts(&path)
+            && stem == name
+            && matches!(extension.as_str(), "wav" | "json")
+            && entry.file_type()?.is_file()
+        {
+            ensure!(path.extension() == Some(extension.as_ref()), LOWER);
+            found += 1;
+        }
+    }
+    ensure!(found == 2, LOWER);
+    Ok(())
 }
 
 fn check_recording(bytes: &[u8]) -> Result<()> {
@@ -154,6 +175,7 @@ pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
         ))
     };
     let (audio, words) = versions()?;
+    check_names(&folder, name)?;
     let bytes = audio
         .read(&wav)
         .context("Cannot read the voice recording")?;
@@ -186,6 +208,7 @@ pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
         voice.language,
         reader,
     ))?;
+    check_names(&folder, name)?;
     ensure!(
         select()? == (folder, setting) && versions()? == (audio, words),
         CHANGED
