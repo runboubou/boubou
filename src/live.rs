@@ -423,6 +423,7 @@ pub(crate) fn drive(
             }
         }
         let linked = game.as_ref().is_some_and(|game| game.linked());
+        let configuring = game.as_deref().is_some_and(Game::configuring);
         if let Some(intent) = controls.next(&mut panel)? {
             match intent {
                 Intent::Stop => {
@@ -441,7 +442,7 @@ pub(crate) fn drive(
                     trace("pause.latched", format_args!(""));
                     panel.note(Note::Paused);
                 }
-                Intent::Talk if game.as_deref().is_some_and(Game::configuring) => {}
+                Intent::Talk if configuring => {}
                 Intent::Talk => {
                     let now = Instant::now();
                     if listening.is_none() {
@@ -455,8 +456,10 @@ pub(crate) fn drive(
                         } else {
                             Key::Down
                         };
-                        if let (Key::Down, Some(game)) = (&key, &mut game) {
-                            game.speech(now);
+                        if let (Key::Down, Some(game), Model::Modular(_, session)) =
+                            (&key, &mut game, &mut model)
+                        {
+                            game.speech(now, session)?;
                         }
                         push_to_talk(
                             key,
@@ -499,6 +502,11 @@ pub(crate) fn drive(
                     "The audio device disconnected. Restart after checking the selected devices."
                 ),
             };
+            // Drain capture and surface device errors during negotiation. Even a
+            // silent append counts as uncommitted input on a manual session.
+            if configuring {
+                continue;
+            }
             if matches!(segment, Some(Segment::Start(_))) {
                 begin_turn(&mut model, &mut speaker, audio, &mut panel)?;
             }
