@@ -1188,8 +1188,12 @@ fn the_live_link_reports_runner_loss_once_even_while_an_ask_waits() {
         let mut link = Link::new("nextboot".into(), talk());
         assert_eq!(link.read(&game.file, game.now), [1]);
         link.tick(game.now);
-        assert_eq!(link.out.runner.len(), 1);
-        assert_eq!(link.out.runner[0]["type"], "session.update");
+        assert!(link.out.runner.is_empty());
+        assert!(link.session().is_none());
+        let mail: Vec<Value> = serde_json::from_str(&link.file(game.now)).unwrap();
+        assert_eq!(mail.len(), 1);
+        assert_eq!(mail[0]["t"], "welcome");
+        assert_eq!(mail[0]["b"], "nextboot");
     }
     fs::remove_dir_all(folder).unwrap();
 }
@@ -2203,13 +2207,293 @@ fn a_restart_counts_the_lines_already_read_as_handled() {
     // BouBou starts again: it answers the hello and leaves the turn, which it may have answered.
     game.link = Link::new("q5n1c8vy".into(), talk());
     game.runner.restart();
+    let sessions = game.runner.sessions.len();
     game.step(0);
+    assert!(game.link.session().is_none());
+    assert_eq!(game.runner.sessions.len(), sessions);
     game.link.heartbeat(false, false);
     let mail = game.mail();
     assert_eq!(
         (&mail[0]["b"], &mail[1]["ack"]),
         (&json!("q5n1c8vy"), &json!(2))
     );
+}
+
+#[test]
+fn an_inherited_epoch_only_advertises_the_new_boot() {
+    let now = Instant::now();
+    let hello = vectors("valid.json")[0].clone();
+    let mut game = Game {
+        link: Link::new("q5n1c8vy".into(), talk()),
+        runner: Runner::default(),
+        file: format!("{hello}\n"),
+        s: 1,
+        now,
+    };
+    game.append(json!({"t":"status","ack":1,"gen":0,"paused":false,"state":{},"offered":[]}));
+    assert_eq!(game.link.read(&game.file, now), [1]);
+    assert!(game.link.session().is_none());
+    assert!(game.link.out.runner.is_empty());
+    assert!(game.link.epoch.as_ref().unwrap().receipts.is_empty());
+    game.link.heartbeat(false, false);
+    let initial = game.mail();
+    assert_eq!(
+        initial,
+        [
+            json!({"v":1,"e":"k3h9x0qa","s":1,"t":"welcome","b":"q5n1c8vy",
+                "boubou":env!("CARGO_PKG_VERSION"),"voice":true,"text":true,"tier":"T3","model":"qwen3.5-9b"}),
+            json!({"v":1,"e":"k3h9x0qa","s":2,"t":"status","b":"q5n1c8vy","ack":2,"mode":"idle"}),
+        ]
+    );
+    let snapshot = game.file.clone();
+    assert!(game.link.read(&snapshot, now).is_empty());
+
+    for ack in [2, 100] {
+        game.append(json!({"t":"status","ack":ack,"gen":4,"paused":true,
+            "state":{"health":42},"offered":["follow"]}));
+        assert!(game.link.read(&game.file, now).is_empty());
+        assert_eq!(game.mail(), initial);
+    }
+
+    // The app rewrites the file without the greeting or the acknowledged prefix.
+    game.file.clear();
+    for body in [
+        json!({"t":"turn","id":"g1","gen":4,"input":"Follow me.","state":{},"offered":["follow"]}),
+        json!({"t":"event","id":"g2","gen":4,"kind":"arrival","facts":{}}),
+        ask("a"),
+        json!({"t":"cancel","gen":5}),
+        json!({"t":"result","call":"c1","status":"done"}),
+        json!({"t":"report","note":"Odd.","turns":[],"mods":[],"log":"game.log"}),
+    ] {
+        game.append(body);
+        assert!(Message::parse(game.file.lines().last().unwrap()).is_ok());
+    }
+    let malformed = r#"{"e":"k3h9x0qa","s":20,"v":1,"t":"report","note":"Old diagnostic"}"#;
+    assert!(Message::parse(malformed).is_err());
+    game.file += &format!("{malformed}\n");
+    let log_len = game.link.out.log.len();
+    assert!(game.link.read(&game.file, now).is_empty());
+    assert!(game.link.read(&snapshot, now).is_empty());
+    game.link.speech(now);
+    game.link.spoken(now);
+    assert!(
+        game.link
+            .runner_event(
+                &json!({"type":"response.created","response":{"id":"late"}}),
+                now
+            )
+            .is_none()
+    );
+    game.link.tick(now);
+    let epoch = game.link.epoch.as_ref().unwrap();
+    assert_eq!(epoch.r#gen, 0);
+    assert_eq!(epoch.requests, 0);
+    assert!(epoch.game.is_none() && epoch.ask.is_none() && epoch.speaking.is_none());
+    assert!(epoch.tools.is_empty() && epoch.next.is_empty() && epoch.calls.is_empty());
+    assert!(game.link.out.report.is_none());
+    assert!(game.link.out.turns.is_empty() && game.link.out.shown.is_empty());
+    assert_eq!(game.link.out.log.len(), log_len);
+    assert!(
+        game.link
+            .out
+            .log
+            .iter()
+            .all(|line| !line.contains("example"))
+    );
+    assert!(game.link.out.runner.is_empty());
+    game.link.heartbeat(false, false);
+    assert_eq!(
+        game.mail(),
+        [
+            initial[0].clone(),
+            json!({"v":1,"e":"k3h9x0qa","s":3,"t":"status","b":"q5n1c8vy","ack":20,"mode":"idle"}),
+        ]
+    );
+}
+
+#[test]
+fn a_fresh_epoch_opens_before_or_after_the_inherited_advertisement_expires() {
+    for expire in [false, true] {
+        let start = Instant::now();
+        let published = start + Duration::from_millis(100);
+        let mut hello = vectors("valid.json")[0].clone();
+        let mut old_ask = ask("old");
+        (old_ask["v"], old_ask["e"], old_ask["s"]) = (json!(1), hello["e"].clone(), json!(2));
+        let snapshot = format!("{hello}\n{old_ask}\n");
+        let mut link = Link::new("q5n1c8vy".into(), talk());
+        assert_eq!(link.read(&snapshot, start), [1]);
+        assert!(link.session().is_none());
+        link.heartbeat(false, false);
+        let initial = link.file(published);
+        let mut now = published;
+        if expire {
+            let last_status = json!({"v":1,"e":"k3h9x0qa","s":3,"t":"status","ack":2,
+                "gen":2,"paused":false,"state":{},"offered":[]});
+            let rewritten = format!("{hello}\n{last_status}\n");
+            now = published + Duration::from_millis(4_999);
+            assert!(link.read(&rewritten, now).is_empty());
+            now += Duration::from_millis(1);
+            link.tick(now);
+            assert_eq!(link.file(now), initial);
+            now += Duration::from_millis(1);
+            link.tick(now);
+            assert_eq!(link.file(now), "[]\n");
+            assert!(link.session().is_none() && link.out.shown.is_empty());
+            assert!(link.read(&format!("{hello}\n"), now).is_empty());
+            old_ask["s"] = json!(4);
+            assert!(
+                link.read(&format!("{rewritten}{old_ask}\n"), now)
+                    .is_empty()
+            );
+            assert_eq!(link.file(now), "[]\n");
+        }
+
+        hello["e"] = json!("p8d2w6mf");
+        hello["instructions"] = json!("Fresh instructions.");
+        hello["voices"] = json!({});
+        assert_eq!(link.read(&format!("{hello}\n"), now), [1]);
+        assert_eq!(link.session(), Some("p8d2w6mf"));
+        let mail: Vec<Value> = serde_json::from_str(&link.file(now)).unwrap();
+        assert_eq!(mail.len(), 1);
+        assert_eq!(
+            (&mail[0]["e"], &mail[0]["s"], &mail[0]["b"]),
+            (&hello["e"], &json!(1), &json!("q5n1c8vy"))
+        );
+        let epoch = link.epoch.as_ref().unwrap();
+        assert_eq!(epoch.r#gen, 0);
+        assert!(epoch.game.is_none() && epoch.ask.is_none());
+        assert!(link.out.report.is_none() && link.out.turns.is_empty());
+        let mut runner = Runner {
+            replies: [text_reply("Once.")].into(),
+            ..Runner::default()
+        };
+        runner.exchange(&mut link, now);
+        assert_eq!(
+            runner.sessions,
+            [json!({"type":"realtime","instructions":"Fresh instructions.","tools":[]})]
+        );
+        let mut fresh_ask = ask("fresh");
+        (fresh_ask["v"], fresh_ask["e"], fresh_ask["s"]) = (json!(1), hello["e"].clone(), json!(2));
+        assert_eq!(link.read(&format!("{fresh_ask}\n"), now), [2]);
+        link.tick(now);
+        runner.exchange(&mut link, now);
+        runner.deliver(&mut link, now);
+        let answered = link.file(now);
+        let mail: Vec<Value> = serde_json::from_str(&answered).unwrap();
+        assert_eq!(mail.len(), 2);
+        assert_eq!(
+            mail[1],
+            json!({"v":1,"e":"p8d2w6mf","s":2,"t":"answer","id":"fresh",
+            "status":"done","text":"Once."})
+        );
+
+        assert!(link.read(&snapshot, now).is_empty());
+        assert_eq!(link.session(), Some("p8d2w6mf"));
+        assert_eq!(link.epoch.as_ref().unwrap().handled, 2);
+        assert!(link.out.runner.is_empty());
+        assert_eq!(link.file(now), answered);
+        assert_eq!(runner.responses, 1);
+    }
+}
+
+#[test]
+fn startup_waits_for_a_complete_snapshot_unless_its_prefix_proves_inheritance() {
+    let now = Instant::now();
+    let hello = vectors("valid.json")[0].clone();
+    let status = json!({"v":1,"e":"k3h9x0qa","s":2,"t":"status","ack":0,"gen":0,
+        "paused":false,"state":{},"offered":[]});
+    let mut link = Link::new("q5n1c8vy".into(), talk());
+    for first in [
+        String::new(),
+        "{\n".into(),
+        format!("{hello}"),
+        format!("{hello}\n{status}"),
+    ] {
+        assert!(link.read(&first, now).is_empty(), "{first}");
+        assert_eq!(link.file(now), "[]\n");
+    }
+    assert_eq!(link.read(&format!("{hello}\n{status}\n"), now), [1]);
+    assert!(link.session().is_none());
+
+    let mut link = Link::new("q5n1c8vy".into(), talk());
+    let malformed = json!({"v":1,"e":"k3h9x0qa","s":7,"t":"turn"});
+    assert!(Message::parse(&malformed.to_string()).is_err());
+    assert_eq!(
+        link.read(&format!("{hello}\r\n{malformed}\r\n{hello}\r\n{{"), now),
+        [1]
+    );
+    assert!(link.session().is_none());
+    link.heartbeat(false, false);
+    let mail: Vec<Value> = serde_json::from_str(&link.file(now)).unwrap();
+    assert_eq!(mail[1]["ack"], 7);
+}
+
+#[test]
+fn startup_notes_an_unreadable_greeting_once_without_opening_a_session() {
+    let now = Instant::now();
+    let hello = &vectors("valid.json")[0];
+    let status = json!({"v":1,"e":"k3h9x0qa","s":2,"t":"status","ack":0,"gen":0,
+        "paused":false,"state":{},"offered":[]});
+    let private = "synthetic private report note";
+    let report = json!({"v":1,"e":"k3h9x0qa","s":7,"t":"report","note":private,"turns":true});
+    assert!(Message::parse(&report.to_string()).is_err());
+
+    for invalid in [
+        r#"{"t":"hello","e":"k3h9x0qa","v":1,"s":1,"tools":true}"#,
+        r#"{"e":"k3h9x0qa","v":1,"s":1,"t":"hello","fallback":"bad"}"#,
+        "bad wire",
+    ] {
+        let mut link = Link::new("q5n1c8vy".into(), talk());
+        assert!(link.read("", now).is_empty());
+        assert!(link.read(invalid, now).is_empty());
+        assert!(link.out.log.is_empty());
+
+        for copies in 1..=4 {
+            assert!(
+                link.read(&format!("{invalid}\n").repeat(copies), now)
+                    .is_empty()
+            );
+            assert_eq!(link.out.log.len(), 1, "{invalid}");
+            assert!(link.session().is_none() && link.out.runner.is_empty());
+            assert_eq!(link.file(now), "[]\n");
+        }
+        let diagnostic = link.out.log.back().unwrap();
+        assert!(diagnostic.contains("Could not read the game") && diagnostic.contains("hello"));
+
+        assert!(link.read(&format!("{status}\n{report}\n"), now).is_empty());
+        assert_eq!(link.out.log.len(), 1);
+        assert!(!link.out.log.back().unwrap().contains(private));
+        assert!(link.out.report.is_none());
+
+        assert_eq!(link.read(&format!("{hello}\n{status}\n"), now), [1]);
+        assert!(link.session().is_none() && link.out.runner.is_empty());
+        let mail: Vec<Value> = serde_json::from_str(&link.file(now)).unwrap();
+        assert_eq!(mail.len(), 1);
+        assert_eq!(mail[0]["t"], "welcome");
+        assert_eq!(mail[0]["b"], "q5n1c8vy");
+    }
+}
+
+#[test]
+fn only_identifiable_activity_of_the_startup_greeting_counts() {
+    let now = Instant::now();
+    let hello = vectors("valid.json")[0].clone();
+    let other = json!({"v":1,"e":"p8d2w6mf","s":20,"t":"cancel","gen":1});
+    let unreadable = json!({"v":1,"e":"k3h9x0qa","s":"21","t":"cancel","gen":1});
+    let snapshot = format!("{other}\n{unreadable}\n{hello}\n{hello}\n");
+    let mut link = Link::new("q5n1c8vy".into(), talk());
+    // An old file without a greeting leaves the start rule available.
+    link.start_closed(&format!("{other}\n"));
+    assert!(link.read("bad wire\n", now).is_empty());
+    assert!(link.read(&format!("{snapshot}{{"), now).is_empty());
+    assert_eq!(link.read(&snapshot, now), [1]);
+    assert!(link.read(&snapshot, now).is_empty());
+    let mut runner = Runner::default();
+    runner.exchange(&mut link, now);
+    assert_eq!(link.session(), Some("k3h9x0qa"));
+    assert_eq!(runner.sessions.len(), 1);
+    assert_eq!(runner.sessions[0]["instructions"], hello["instructions"]);
+    assert_eq!(runner.sessions[0]["audio"]["output"]["voice"], "af_heart");
 }
 
 #[test]

@@ -99,6 +99,8 @@ pub(crate) struct Link {
     ready: Ready,
     /// The first read of a mailbox applies the start rule.
     started: bool,
+    /// The startup epoch whose app messages belong to the previous boot.
+    inherited: Option<String>,
     /// The `e` of the last epoch opened: only a `hello` of another opens one, even once it closed.
     opened: String,
     /// The last unreadable line noted while no epoch is open, so it is noted once.
@@ -256,6 +258,7 @@ impl Link {
             b,
             ready,
             started: false,
+            inherited: None,
             opened: String::new(),
             unreadable: String::new(),
             epoch: None,
@@ -290,19 +293,32 @@ impl Link {
     /// returns the `s` of each message it acted on.
     pub fn read(&mut self, contents: &str, now: Instant) -> Vec<u64> {
         let lines = lines(contents);
-        if !std::mem::replace(&mut self.started, true) {
-            // On start, open the epoch of the last hello and count every line as handled.
+        if !self.started {
             let Some(hello) = last_hello(&lines) else {
+                // A compacted mailbox can contain earlier work without its greeting.
+                if let Some(&line) = lines.iter().rev().find(|line| {
+                    Message::parse(line).is_err() && envelope(line).is_none_or(|(_, s)| s <= 1)
+                }) && self.unreadable != line
+                {
+                    self.unreadable = line.to_owned();
+                    self.out.note(
+                        "Could not read the game's line. Expected a valid hello at s 1.".into(),
+                    );
+                }
                 return Vec::new();
             };
-            let e = hello.e.clone();
-            self.open(hello, now);
-            let epoch = self.epoch.as_mut().expect("opened");
-            epoch.handled = lines
+            // Until it reads a welcome, the app only sends hello at s:1.
+            let handled = lines
                 .iter()
-                .filter_map(|line| envelope(line).filter(|(of, _)| *of == e))
-                .map(|(_, s)| s)
+                .filter_map(|line| envelope(line))
+                .filter_map(|(e, s)| (e == hello.e).then_some(s))
                 .fold(1, u64::max);
+            if handled == 1 && !contents.ends_with('\n') {
+                return Vec::new();
+            }
+            self.started = true;
+            self.inherited = (handled > 1).then(|| hello.e.clone());
+            self.open(hello, now, handled);
             return vec![1];
         }
         let mut acted = Vec::new();
@@ -310,14 +326,19 @@ impl Link {
             let message = match Message::parse(line) {
                 Ok(message) => message,
                 Err(rule) => {
-                    // Dropped, logged and counted as handled.
-                    if let (Some(epoch), Some((e, s))) = (&mut self.epoch, envelope(line))
+                    let from = envelope(line);
+                    let inherited = from
+                        .as_ref()
+                        .is_some_and(|(e, _)| self.inherited.as_ref() == Some(e));
+                    if let (Some(epoch), Some((e, s))) = (&mut self.epoch, from)
                         && e == epoch.e
                         && s > epoch.handled
                     {
                         epoch.handled = s;
-                        self.out.note(format!("Dropped the game's s {s}: {rule}"));
-                    } else if self.epoch.is_none() && self.unreadable != *line {
+                        if !inherited {
+                            self.out.note(format!("Dropped the game's s {s}: {rule}"));
+                        }
+                    } else if !inherited && self.epoch.is_none() && self.unreadable != *line {
                         // Such as a hello that cannot open an epoch.
                         self.unreadable = line.to_string();
                         self.out
@@ -329,9 +350,12 @@ impl Link {
             if matches!(message.body, Body::Hello(_)) {
                 // Rereading an older hello before the current one must not reset
                 // handled sequence numbers and replay a turn or an ask.
-                if message.e != self.opened && last_hello(&lines[index + 1..]).is_none() {
+                if message.e != self.opened
+                    && self.inherited.as_ref() != Some(&message.e)
+                    && last_hello(&lines[index + 1..]).is_none()
+                {
                     acted.push(message.s);
-                    self.open(message, now);
+                    self.open(message, now, 1);
                 }
                 continue;
             }
@@ -342,6 +366,9 @@ impl Link {
                 continue;
             }
             epoch.handled = message.s;
+            if self.inherited.as_ref() == Some(&epoch.e) {
+                continue;
+            }
             acted.push(message.s);
             self.handle(message, now);
         }
@@ -351,17 +378,21 @@ impl Link {
     /// Starts on a file no game has written to lately, left by a game that has quit: the epoch
     /// of its last hello stays closed.
     pub fn start_closed(&mut self, contents: &str) {
-        self.started = true;
-        if let Some(hello) = last_hello(&lines(contents)) {
+        self.inherited = None;
+        let hello = last_hello(&lines(contents));
+        self.started = hello.is_some();
+        if let Some(hello) = hello {
             self.opened = hello.e;
         }
     }
 
-    fn open(&mut self, message: Message, now: Instant) {
+    fn open(&mut self, message: Message, now: Instant, handled: u64) {
         self.close("a new epoch started");
         self.opened.clone_from(&message.e);
         // A report covers only the turns of one load.
         self.out.turns.clear();
+        self.out.report = None;
+        let inherited = handled > 1;
         let Body::Hello(hello) = message.body else {
             unreachable!("only a hello opens an epoch")
         };
@@ -404,43 +435,50 @@ impl Link {
         {
             (welcome.voice, welcome.text) = (Some(true), Some(true));
             (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
-            let mut session = json!({
-                "type": "realtime",
-                "instructions": hello.instructions,
-                "tools": [],
-            });
-            if let Some(voice) = hello.voices.get(engine) {
-                session["audio"] = json!({"output": {"voice": voice}});
-            }
-            Some(session)
+            (!inherited).then(|| {
+                let mut session = json!({
+                    "type": "realtime",
+                    "instructions": hello.instructions,
+                    "tools": [],
+                });
+                if let Some(voice) = hello.voices.get(engine) {
+                    session["audio"] = json!({"output": {"voice": voice}});
+                }
+                session
+            })
         } else {
             None
         };
-        self.out.note(format!(
-            "Epoch {} opened: {} {}, mod {}{}",
-            message.e,
-            hello.game,
-            hello.game_version,
-            hello.mod_version,
-            refusal
-                .as_ref()
-                .map_or(String::new(), |r| format!(", refused: {}", r.fix)),
-        ));
-        self.out.shown.push(Shown::Note(match &refusal {
-            None => format!(
-                "Linked with {} {} · {}",
-                hello.game, hello.game_version, hello.name
-            ),
-            Some(refusal) => format!(
-                "Cannot link with {} {}. {}",
-                hello.game, hello.game_version, refusal.fix
-            ),
-        }));
+        if inherited && refusal.is_none() {
+            self.out
+                .note("Advertising the boot to an inherited epoch".into());
+        } else {
+            self.out.note(format!(
+                "Epoch {} opened: {} {}, mod {}{}",
+                message.e,
+                hello.game,
+                hello.game_version,
+                hello.mod_version,
+                refusal
+                    .as_ref()
+                    .map_or(String::new(), |r| format!(", refused: {}", r.fix)),
+            ));
+            self.out.shown.push(Shown::Note(match &refusal {
+                None => format!(
+                    "Linked with {} {} · {}",
+                    hello.game, hello.game_version, hello.name
+                ),
+                Some(refusal) => format!(
+                    "Cannot link with {} {}. {}",
+                    hello.game, hello.game_version, refusal.fix
+                ),
+            }));
+        }
         let mut epoch = Epoch {
             e: message.e,
-            talking: welcome.error.is_none(),
+            talking: session.is_some(),
             hello: *hello,
-            handled: 1,
+            handled,
             next_s: 1,
             sent: Vec::new(),
             waiting: VecDeque::new(),
@@ -479,7 +517,9 @@ impl Link {
             self.out.runner.clear();
             self.out.silence = true;
             self.out.note(format!("Epoch {} closed: {why}", epoch.e));
-            self.out.shown.push(Shown::Note(format!("Unlinked: {why}")));
+            if self.inherited.as_ref() != Some(&epoch.e) {
+                self.out.shown.push(Shown::Note(format!("Unlinked: {why}")));
+            }
         }
     }
 
@@ -598,6 +638,9 @@ impl Link {
         let (Some(epoch), out) = (&mut self.epoch, &mut self.out) else {
             return None;
         };
+        if self.inherited.as_ref() == Some(&epoch.e) {
+            return None;
+        }
         // A missing or rejected write leaves the conversation or tool selection uncertain.
         // Never answer from a partial turn or retry an action in a new session.
         if epoch.missing_ack(now) {
@@ -1673,7 +1716,7 @@ impl Game {
             if let Ok(meta) = fs::metadata(&path) {
                 let stamp = (meta.len(), meta.modified()?);
                 // A line may be written as this reads it; the reader skips an incomplete last line.
-                // A failed read is tried again, since an empty file would use up the start rule.
+                // Retry a failed read on the next tick.
                 if *seen != Some(stamp)
                     && let Ok(contents) = fs::read(&path)
                 {
