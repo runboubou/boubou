@@ -218,6 +218,7 @@ enum Write {
     Session,
     Decision,
     Item,
+    Delete,
     DiscardedCall,
 }
 
@@ -603,7 +604,7 @@ impl Link {
                 if let Some(review) = status.review
                     && !game.paused
                 {
-                    epoch.review(review, r#gen, game.ack, now);
+                    epoch.review(review, r#gen, game.ack, out, now);
                 }
                 epoch.sent.retain(|message| message.s > game.ack);
                 epoch.game = Some(game);
@@ -1176,7 +1177,11 @@ impl Epoch {
             out,
             now,
         );
-        self.write(Write::Item, user_message(&turn.input), out, now);
+        // The context item also supersedes any late transcript. An app-only
+        // question would look unanswered to the next model turn.
+        if turn.reply.is_none() {
+            self.write(Write::Item, user_message(&turn.input), out, now);
+        }
         self.next.push_back(Next::answer(
             turn.id,
             turn.r#gen,
@@ -1230,7 +1235,7 @@ impl Epoch {
         Some(speech)
     }
 
-    fn review(&mut self, review: Review, r#gen: u64, ack: u64, now: Instant) {
+    fn review(&mut self, review: Review, r#gen: u64, ack: u64, out: &mut Out, now: Instant) {
         if let Some(speech) = &self.speaking
             && speech.turn == review.turn
             && speech.r#gen == r#gen
@@ -1239,6 +1244,19 @@ impl Epoch {
                 .is_some_and(|(s, until)| ack >= s && now < until)
         {
             let speech = self.take_speech().expect("reviewed speech");
+            if review.reply.is_some() {
+                // The runner has already recorded the question. Remove just this
+                // hold's item before reading the answer outside the conversation.
+                let id = speech.item.expect("transcribed speech");
+                out.runner.push(json!({
+                    "type":"conversation.item.delete", "event_id":id, "item_id":id
+                }));
+                self.receipts.push(Receipt {
+                    id,
+                    kind: Write::Delete,
+                    deadline: now + ACK_LIMIT,
+                });
+            }
             // No event may insert a new user item ahead of the reviewed transcript.
             self.next.push_front(Next::answer(
                 speech.turn,
@@ -1580,7 +1598,13 @@ impl Epoch {
         if kind == "conversation.item.created" {
             let id = event["item"]["id"].as_str()?;
             self.receipts
-                .retain(|r| matches!(r.kind, Write::Session | Write::Decision) || r.id != id);
+                .retain(|r| !matches!(r.kind, Write::Item | Write::DiscardedCall) || r.id != id);
+            return None;
+        }
+        if kind == "conversation.item.deleted" {
+            let id = item?;
+            self.receipts
+                .retain(|r| r.kind != Write::Delete || r.id != id);
             return None;
         }
         let request = event["response"]["metadata"]["boubou_request"].as_str();

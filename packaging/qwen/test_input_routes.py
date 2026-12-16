@@ -165,6 +165,23 @@ async def link_holds():
     assert request.turn_id == turns[-1].turn_id and runner.service.text_prompt_queue.empty()
     assert [item.content[0].text for item in runner.chat.copy().buffer] == ["Last."]
 
+    # A question answered by the app must not influence the next model decision.
+    runner = Runner()
+    await runner.dispatch(manual)
+    earlier = runner.chat.add_item(make_user_message("Earlier.")).id
+    await runner.dispatch(hold)
+    await runner.append(1000, 16 * 512)
+    await runner.dispatch(BOUNDARY)
+    (spoken,), _ = runner.run()
+    events = runner.service.dispatch_pipeline_event(runner.session, TranscriptionCompletedEvent(
+        transcript="When is the ferry?", turn_id=spoken.turn_id, turn_revision=spoken.turn_revision))
+    heard, = (e for e in events if e.type == "conversation.item.input_audio_transcription.completed")
+    assert runner.chat.item_ids() == {earlier, heard.item_id}
+    await runner.dispatch({"type": "conversation.item.delete", "item_id": heard.item_id, "event_id": heard.item_id})
+    deleted, = runner.transport.send_events.await_args.args[0]
+    assert (deleted.type, deleted.item_id) == ("conversation.item.deleted", heard.item_id)
+    assert runner.chat.item_ids() == {earlier} and runner.service.text_prompt_queue.empty()
+
     # Neither the old onset nor its transcript may cancel or replace a newer typed reply.
     runner = Runner()
     await runner.dispatch(manual)

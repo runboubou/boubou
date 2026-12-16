@@ -327,6 +327,9 @@ impl Runner {
                     let output = item["output"].as_str().unwrap();
                     self.outputs.push((call.into(), output.into()));
                 }
+                "conversation.item.delete" => self.events.push_back(json!({
+                    "type":"conversation.item.deleted", "item_id":event["item_id"]
+                })),
                 "conversation.item.create" => {
                     let item = &event["item"];
                     assert_eq!(item["type"], "message");
@@ -1011,10 +1014,7 @@ fn a_typed_app_reply_requires_negotiation_but_not_the_decision_model() {
     assert_eq!(welcome["app_reply"], true);
     game.send(turn.clone());
     game.send(turn);
-    assert_eq!(
-        game.runner.inputs,
-        [format!("{STATE_MARK} {{}}"), "What color?".into()]
-    );
+    assert_eq!(game.runner.inputs, [format!("{STATE_MARK} {{}}")]);
     assert_eq!(game.says(), [line]);
     assert_eq!(game.runner.readings, [line]);
     assert_eq!(game.runner.played, [vec![1, -2]]);
@@ -1079,7 +1079,20 @@ fn one_held_input_needs_release_a_final_transcript_and_its_own_ack() {
     let line = "You said green.";
     decision["review"]["reply"] = json!(line);
     game.send(decision.clone());
+    // A local answer must not leave an unanswered question in the next prompt.
+    assert_eq!(game.runner.events[0]["type"], "conversation.item.deleted");
+    assert_eq!(game.runner.events[0]["item_id"], item);
+    assert!(game.runner.readings.is_empty());
+    for wrong in [
+        json!({"type":"conversation.item.created","item":{"id":item}}),
+        json!({"type":"conversation.item.deleted","item_id":"someone-else"}),
+    ] {
+        game.link.runner_event(&wrong, game.now);
+        game.link.tick(game.now);
+        assert!(game.link.out.runner.is_empty());
+    }
     game.send(decision);
+    game.step(0);
     assert_eq!(game.says(), [line]);
     assert_eq!(game.runner.readings, [line]);
     assert_eq!(game.runner.played, [vec![1, -2]]);
