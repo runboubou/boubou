@@ -1,0 +1,284 @@
+//! Check the installed files described by packaging/qwen/windows/build_archive.py.
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, de::IgnoredAny};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    io::Read,
+    path::Path,
+};
+
+#[derive(Deserialize)]
+struct Index {
+    version: u8,
+    profile: String,
+    size: u64,
+    sha256: String,
+    installed_size: u64,
+    entries: Vec<Entry>,
+    // Flattening requires an object (Serde also accepts positional arrays for
+    // ordinary structs). Both objects must have exactly the known fields.
+    #[serde(flatten)]
+    extra: HashMap<String, IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    path: String,
+    size: u64,
+    sha256: String,
+    offset: u64,
+    compressed_size: u64,
+    compressed_sha256: String,
+    #[serde(flatten)]
+    extra: HashMap<String, IgnoredAny>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn safe_name(name: &str) -> bool {
+    if !(1..=255).contains(&name.len())
+        || name.ends_with([' ', '.'])
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_+.() -".contains(&b))
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_bytes(),
+        b"CON"
+            | b"PRN"
+            | b"AUX"
+            | b"NUL"
+            | [b'C', b'O', b'M', b'1'..=b'9']
+            | [b'L', b'P', b'T', b'1'..=b'9']
+    )
+}
+
+// None marks a directory. Check aliases at every level, including parents
+// spelled differently by two otherwise distinct file names.
+fn expected(index: &Index) -> Result<HashMap<&str, Option<&Entry>>> {
+    ensure!(
+        index.extra.is_empty()
+            && index.version == 1
+            && index.profile == "T1"
+            && digest(&index.sha256)
+    );
+    let mut tree = HashMap::new();
+    let mut components = HashSet::new();
+    let (mut offset, mut installed) = (0u64, 0u64);
+    let mut previous = "";
+    for entry in &index.entries {
+        let path = entry.path.as_str();
+        // T1 uses at most 14 names per relative path. Bound prefix work
+        // independently of the developer's chosen installation directory.
+        ensure!(entry.extra.is_empty() && path.split('/').count() <= 32);
+        ensure!(path > previous && path.split('/').all(safe_name));
+        previous = path;
+        let (component, _) = path.split_once('/').context("Missing component")?;
+        components.insert(component);
+        for (i, _) in path.match_indices('/') {
+            ensure!(tree.entry(&path[..i]).or_insert(None).is_none());
+        }
+        ensure!(tree.insert(path, Some(entry)).is_none());
+        ensure!(digest(&entry.sha256) && digest(&entry.compressed_sha256));
+        ensure!(entry.offset == offset && entry.compressed_size > 0);
+        offset = offset
+            .checked_add(entry.compressed_size)
+            .context("Archive size overflow")?;
+        installed = installed
+            .checked_add(entry.size)
+            .context("Installed size overflow")?;
+    }
+    ensure!(components == HashSet::from(["py", "llm", "model", "stt", "tts", "vad"]));
+    ensure!(offset == index.size && installed == index.installed_size);
+    let mut unique = HashSet::new();
+    ensure!(
+        tree.keys()
+            .all(|path| unique.insert(path.to_ascii_lowercase()))
+    );
+    Ok(tree)
+}
+
+// Check the drive before any file access and every parent before descending.
+// A local-looking path can otherwise traverse a junction or a mapped share.
+#[cfg(windows)]
+fn local(path: &Path) -> Result<()> {
+    use std::path::{Component, PathBuf, Prefix, absolute};
+    use windows_sys::Win32::{
+        Storage::FileSystem::GetDriveTypeW,
+        System::WindowsProgramming::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
+    };
+
+    let path = absolute(path)?;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        anyhow::bail!("Expected a drive");
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        anyhow::bail!("Expected a local path");
+    };
+    let drive = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: drive is a NUL-terminated UTF-16 drive root.
+    let kind = unsafe { GetDriveTypeW(drive.as_ptr()) };
+    ensure!(matches!(
+        kind,
+        DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
+    ));
+    let mut current = PathBuf::new();
+    for part in path.components() {
+        current.push(part);
+        if let Component::Normal(name) = part {
+            ensure!(!name.as_encoded_bytes().contains(&b':'));
+            ensure!(ordinary(&current.symlink_metadata()?));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ordinary(info: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    info.file_attributes()
+        & (FILE_ATTRIBUTE_REPARSE_POINT
+            | FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+        == 0
+}
+
+#[cfg(unix)]
+fn ordinary(info: &fs::Metadata) -> bool {
+    !info.is_symlink()
+}
+
+fn open(path: &Path) -> Result<File> {
+    let info = path.symlink_metadata()?;
+    ensure!(ordinary(&info) && info.is_file());
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let info = file.metadata()?;
+    ensure!(ordinary(&info) && info.is_file());
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut data = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle stays open and data is writable for the call.
+        ensure!(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut data) } != 0);
+        ensure!(data.nNumberOfLinks == 1);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(info.nlink() == 1);
+    }
+    Ok(file)
+}
+
+fn check_tree(root: &Path, mut tree: HashMap<&str, Option<&Entry>>) -> Result<()> {
+    let mut pending = vec![(root.to_owned(), String::new())];
+    let mut buffer = vec![0; 1024 * 1024];
+    while let Some((directory, prefix)) = pending.pop() {
+        let info = directory.symlink_metadata()?;
+        ensure!(ordinary(&info) && info.is_dir());
+        for item in fs::read_dir(directory)? {
+            let item = item?;
+            // Always walk actual names. Windows lookups alone accept case and short-name aliases.
+            let name = item.file_name();
+            let relative = format!("{prefix}{}", name.to_str().context("Invalid file name")?);
+            let Some(entry) = tree.remove(relative.as_str()).context("Unexpected entry")? else {
+                pending.push((item.path(), relative + "/"));
+                continue;
+            };
+            let mut file = open(&item.path())?;
+            ensure!(file.metadata()?.len() == entry.size);
+            let mut hash = Sha256::new();
+            let mut remaining = entry.size;
+            loop {
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                remaining = remaining.checked_sub(read as u64).context("File grew")?;
+                hash.update(&buffer[..read]);
+            }
+            ensure!(remaining == 0 && hex(&hash.finalize()) == entry.sha256);
+        }
+    }
+    ensure!(tree.is_empty());
+    Ok(())
+}
+
+pub(super) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
+    ensure!(
+        pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Expected a SHA-256 index digest."
+    );
+    // Bound the untrusted read before parsing. The T1 index is about 11 MiB.
+    const MAX_INDEX: u64 = 32 * 1024 * 1024;
+    #[cfg(windows)]
+    local(index).context("Expected a local T1 index.")?;
+    let mut bytes = Vec::new();
+    open(index)
+        .context("Cannot open the T1 index.")?
+        .take(MAX_INDEX + 1)
+        .read_to_end(&mut bytes)
+        .context("Cannot read the T1 index.")?;
+    ensure!(
+        bytes.len() as u64 <= MAX_INDEX,
+        "The T1 index exceeds 32 MiB."
+    );
+    ensure!(
+        hex(&Sha256::digest(&bytes)).eq_ignore_ascii_case(pin),
+        "The T1 index does not match the trusted digest."
+    );
+    let index: Index = serde_json::from_slice(&bytes).context("Cannot parse the T1 index.")?;
+    let tree = expected(&index).context("Invalid T1 index.")?;
+    #[cfg(windows)]
+    local(root).context("Expected a local T1 runner.")?;
+    check_tree(root, tree).context("The installed T1 runner does not match the index.")?;
+    Ok(index.entries.len())
+}
+
+#[cfg(test)]
+mod tests;

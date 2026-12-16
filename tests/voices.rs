@@ -1,4 +1,5 @@
 //! Exercise the real CLI with a private home and a generated three-second recording.
+#![cfg(unix)]
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
