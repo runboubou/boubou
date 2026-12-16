@@ -961,6 +961,7 @@ def read_aloud():
         AUDIO_RESPONSE_DONE, EndOfResponse, Transcription, TTSInput, VADAudio,
     )
     from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+    from speech_to_speech.TTS.qwen3_tts_handler import Qwen3TTSHandler
 
     create_app = server.create_app
     turn = threading.Lock()
@@ -972,7 +973,8 @@ def read_aloud():
     default = next(iter(voices))
 
     def invalid(param, message, code="invalid_request", status=400):
-        error = {"type": "invalid_request_error", "code": code, "param": param, "message": message}
+        kind = "server_error" if status >= 500 else "invalid_request_error"
+        error = {"type": kind, "code": code, "param": param, "message": message}
         return JSONResponse({"error": error}, status_code=status, headers={"Cache-Control": "no-store"})
 
     def wait_for_idle(unit):
@@ -994,7 +996,6 @@ def read_aloud():
     def with_speech(pool, **options):
         from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 
-        app = create_app(pool=pool, **options)
         unit = pool[0]
         # The voice is the handler that fills the queue of audio for the client.
         voice = next(handler for handler in unit.handlers
@@ -1005,6 +1006,42 @@ def read_aloud():
 
         class Sentence(TTSInput):
             speaker: str | None
+
+        # Both pins catch Qwen generation errors, even after yielding audio.
+        # The serial voice worker must see the selected generator finish, not
+        # just the independent end marker queued by the HTTP request.
+        process, qwen = voice.process, isinstance(voice, Qwen3TTSHandler)
+        finished = False
+
+        def confirm(generate):
+            def blocks(*args, **kwargs):
+                nonlocal finished
+                yield from generate(*args, **kwargs)
+                finished = True
+            return blocks
+
+        if qwen:
+            voice._process_custom_voice = confirm(voice._process_custom_voice)
+            voice._process_voice_design = confirm(voice._process_voice_design)
+            voice._process_voice_clone = confirm(voice._process_voice_clone)
+
+        def read(item):
+            nonlocal finished
+            if not isinstance(item, Sentence):
+                yield from process(item)
+                return
+            finished, heard = not qwen, False
+            for block in process(item):
+                if len(block):
+                    heard = True
+                    yield block
+            if not finished or not heard:
+                raise RuntimeError("The voice did not finish.")
+
+        # Install inside order_replies so its failure path also skips queued
+        # sentences for this reading before the HTTP task sees the error.
+        voice.process = read
+        app = create_app(pool=pool, **options)
 
         class Mouth:
             """The pipeline tags both audio and the end marker with the input's response key."""
@@ -1048,12 +1085,12 @@ def read_aloud():
                         chunk = await asyncio.to_thread(spoken.get, timeout=0.1)
                     except queue.Empty:
                         if scope.is_stale(generation) or time.monotonic() >= deadline:
-                            raise HTTPException(500, "The voice did not finish.") from None
+                            raise RuntimeError("The voice did not finish.") from None
                         continue
                     deadline = time.monotonic() + 300
                     audio = getattr(chunk, "audio", None)
                     if audio is None or scope.is_stale(generation):
-                        raise HTTPException(500, "The voice did not finish.")
+                        raise RuntimeError("The voice did not finish.")
                     if isinstance(audio, bytes) and audio == AUDIO_RESPONSE_DONE:
                         done = True
                         block = resampler.flush()
@@ -1078,12 +1115,21 @@ def read_aloud():
             # Wait for audio before committing a 200, and close the generator on a failed send.
             async def stream_response(self, send):
                 async with aclosing(self.body_iterator) as chunks:
-                    if self.streaming:
-                        first = await anext(chunks, b"")
-                    else:
-                        first = b"".join([part async for part in chunks])
+                    try:
+                        if self.streaming:
+                            first = await anext(chunks, b"")
+                        else:
+                            first = b"".join([part async for part in chunks])
+                    except HTTPException:
+                        raise  # The pipeline is busy.
+                    except Exception:
+                        first = b""
                     if not first:
-                        raise HTTPException(500, "The voice said nothing.")
+                        error = invalid(None, "The reading failed. Check the voice model before trying again.",
+                                        "inference_failed", 500)
+                        await send({"type": "http.response.start", "status": error.status_code,
+                                    "headers": error.raw_headers})
+                        return await send({"type": "http.response.body", "body": error.body})
                     if self.media_type == "audio/wav":
                         first = wav_header(None if self.streaming else len(first)) + first
                     if not self.streaming:
@@ -1091,8 +1137,12 @@ def read_aloud():
 
                     async def body():
                         yield first
-                        async for part in chunks:
-                            yield part
+                        try:
+                            async for part in chunks:
+                                yield part
+                        except Exception:
+                            # Let the server close the connection without a final chunk.
+                            raise RuntimeError("The reading failed.") from None
 
                     self.body_iterator = body()
                     await super().stream_response(send)

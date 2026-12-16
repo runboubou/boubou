@@ -75,6 +75,40 @@ fn an_informational_reply_keeps_the_upload_open_until_the_final_response() {
 }
 
 #[test]
+fn a_failed_reading_preserves_the_error_or_the_incomplete_audio_stream() {
+    let cache = cache();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_door, links) = loopback(&cache, offers(listener.local_addr().unwrap()), true);
+    let link = &links.here;
+    let error = r#"{"error":{"code":"inference_failed","type":"server_error","param":null,"message":"Check the model."}}"#;
+    let failure = format!(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{error}",
+        error.len()
+    );
+    let audio = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nBoubou-Voice: default\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\x01\x00\r\n";
+    for reply in [failure, audio.into(), format!("{audio}0\r\n\r\n")] {
+        let mut client = robot_stream(&cache, link, false);
+        let body = r#"{"input":"Hello.","stream":true,"response_format":"pcm"}"#;
+        write!(
+            client,
+            "POST /v1/audio/speech HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            key(link),
+            body.len()
+        )
+        .unwrap();
+        let (mut runner, _) = listener.accept().unwrap();
+        assert!(fixed_post(&runner).ends_with(body.as_bytes()));
+        runner.write_all(reply.as_bytes()).unwrap();
+        drop(runner);
+        let expected = reply.replacen("\r\n", &format!("\r\n{API_CORS}"), 1);
+        expect(&mut client, expected.as_bytes());
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    }
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
 fn a_refused_post_can_finish_writing_without_blocking_another_post() {
     let cache = cache();
     let runner = TcpListener::bind("127.0.0.1:0").unwrap();

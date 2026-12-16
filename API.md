@@ -147,6 +147,12 @@ With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets it
 
 Boubou forwards one operation, its content type and the framed body to the local voice runner. The URL query and client credentials stay at the gateway. Keep secrets out of the body, which passes through unchanged.
 
+### Completing a reading
+
+By default, `/audio/speech` returns the complete WAV or PCM with its exact `Content-Length`. If synthesis fails or produces no audio, Boubou discards any buffered samples and returns `500 inference_failed`.
+
+With `stream: true`, playback can start with the first audio block. A `200` confirms only that playback can begin. If synthesis then fails, Boubou closes the transfer without the final HTTP chunk. No JSON follows the audio. On a read error or incomplete transfer, stop playback, discard the partial reading and [do not retry automatically](#request-errors).
+
 ## Browser Realtime
 
 Use the printed API URL as `apiURL` and enter the real `key` at runtime only on a page you trust. These WebSocket offers keep the key out of the URL and work with or without `--require-key`.
@@ -208,6 +214,7 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 | 401 `invalid_api_key` | Use the key printed by `serve`. The two placeholders work only in Bearer headers under the default rules above. |
 | 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. |
 | 409 `busy` | Wait for the active request or conversation to finish. |
+| 500 `inference_failed` | Speech synthesis failed before audio was sent. Ask the owner to check the voice model before requesting another reading. |
 
 For both audio POSTs, disable automatic retries in the OpenAI SDK (`max_retries=0` in Python or `maxRetries: 0` in JavaScript). If the reply is lost, the work may already have started.
 
