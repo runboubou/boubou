@@ -562,6 +562,11 @@ fn same(a: &Path, b: &Path) -> bool {
 /// The first lines of each launcher Boubou writes, by which it knows its own.
 const MADE: &str = "#!/bin/sh\n# Made by Boubou for the voice";
 
+/// The local command shown by `voices` and the editor, and run by Finder.
+fn talk(program: &str, name: &str, elsewhere: &str) -> String {
+    format!("{program} run {} --voice {name}{elsewhere}", model())
+}
+
 /// What `<name>.command` holds: double-clicked in Finder, Terminal talks with the voice. The
 /// person's own login shell starts Boubou, so it finds npx as their terminal does. `elsewhere`
 /// finds the voice's folder.
@@ -572,7 +577,7 @@ fn launcher(name: &str, elsewhere: &str) -> String {
         Some(package) => format!("npx --yes {package}"),
         None => program.to_owned(),
     };
-    let talk = format!("{program} run {} --voice {name}{elsewhere}", model());
+    let talk = talk(&program, name, elsewhere);
     let talk = shlex::try_quote(&talk).map_or_else(|_| talk.clone(), |quoted| quoted.into_owned());
     format!(
         "{MADE} {name}. Double-click it to talk with {name}; close the window to stop.\n\
@@ -773,30 +778,6 @@ pub fn accept_command(ticked: bool) -> Result<()> {
     Ok(())
 }
 
-/// What a person types to use the voice `name`: to talk with it, to share it with phones and
-/// apps, and to read a text aloud through the API while `serve` runs. `elsewhere` finds the
-/// voice's folder.
-pub fn commands(name: &str, elsewhere: &str) -> [(&'static str, String); 3] {
-    let program = crate::update::program();
-    let body = json!({"voice": name, "input": "Hello."});
-    [
-        (
-            "Talk",
-            format!("{program} run {} --voice {name}{elsewhere}", model()),
-        ),
-        (
-            "Share",
-            format!("{program} serve {} --voice {name}{elsewhere}", model()),
-        ),
-        (
-            "API",
-            format!(
-                "curl http://127.0.0.1:2682/v1/audio/speech -H 'Content-Type: application/json' -d '{body}' -o {name}.wav"
-            ),
-        ),
-    ]
-}
-
 /// The folder and what it holds, as the clone page reads it.
 pub fn listing(folder: &Path) -> Value {
     let scan = scan(folder);
@@ -805,17 +786,14 @@ pub fn listing(folder: &Path) -> Value {
         .voices
         .iter()
         .map(|voice| {
-            let commands: Vec<_> = commands(&voice.name, &elsewhere)
-                .into_iter()
-                .map(|(title, command)| json!({"title": title, "command": command}))
-                .collect();
+            let command = talk(crate::update::program(), &voice.name, &elsewhere);
             let reader = crate::modular::reader(voice.speaks());
             json!({
                 "name": voice.name,
                 "language": voice.language,
                 "speaks": voice.speaks(),
                 "text": voice.text,
-                "commands": commands,
+                "commands": [{"title": "Talk", "command": command}],
                 "launcher": launcher_of(folder, &voice.name),
                 "reader": format!("{reader:?}"),
                 "noncommercial": reader == crate::modular::Reader::OmniVoice,
@@ -872,9 +850,8 @@ pub fn print(folder: &Path) {
                 );
             }
         }
-        for (title, command) in commands(&voice.name, &elsewhere(folder)) {
-            println!("  {title:<6} {command}");
-        }
+        let command = talk(crate::update::program(), &voice.name, &elsewhere(folder));
+        println!("  Talk   {command}");
         if let Some(launcher) = launcher_of(folder, &voice.name) {
             println!("  Or double-click {} in Finder.", launcher.display());
         }
@@ -1122,7 +1099,7 @@ mod tests {
         assert_eq!(model_for(gib(16)), "qwen3-tts:0.6b-customvoice");
         assert_eq!(model_for(gib(8)), "qwen3-tts:0.6b-customvoice");
         assert_eq!(model_for(None), "qwen3-tts:0.6b-customvoice");
-        assert!(commands("me", "")[0].1.contains(model()));
+        assert!(talk("boubou", "me", "").contains(model()));
     }
 
     #[test]
@@ -1382,9 +1359,12 @@ mod tests {
         let words = shlex::split(&talk).unwrap();
         assert_eq!(words.last().map(PathBuf::from).as_ref(), Some(folder));
 
-        // The commands to type find the folder too; the folder Boubou keeps voices in needs no flag.
+        // The editor offers just the local command, with the same folder as Finder.
         assert_eq!(elsewhere(folder), flag);
-        assert!(commands("mother", &elsewhere(folder))[1].1.ends_with(&flag));
+        assert_eq!(
+            listing(folder)["voices"][0]["commands"],
+            json!([{"title": "Talk", "command": talk}])
+        );
         assert_eq!(elsewhere(&kept(&data().unwrap())), "");
     }
 

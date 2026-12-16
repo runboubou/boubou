@@ -30,6 +30,14 @@ Refresh on connection, configuration changes or a capability error. Stop on an u
 
 For that fallback, independently verify that you trust the local installation and that `/models` lists `boubou`. Use only buffered WAV speech with the default voice listed first by `/audio/voices`. Stop if you need an exact voice. Never fall back after denial, infer support from a version string or probe with personal content.
 
+## Voice access
+
+With a built-in default, `GET /audio/voices` lists the available built-in speakers, default first. For `POST /audio/speech`, use an ID from that list. An unlisted ID, including a name from the local voice library, uses the default throughout the reading. Adding, renaming or replacing a recording leaves the list and the reading unchanged.
+
+If the owner starts `serve` with a cloned voice, `/audio/voices`, `/audio/speech` and the `/realtime` handshake return `403 voice_access_denied` after transport and credential checks. The phone page keeps its own sign-in rules and an authenticated `/talk` connection is refused too. API keys and robot approvals never share a recording. `GET /models` and `POST /audio/transcriptions` remain available with their usual access checks.
+
+For apps and phones, restart `serve` with a built-in voice or omit `--voice`. To talk with a clone on the Mac, use the local `run` command printed by `boubou voices`.
+
 ## Choosing a connection
 
 Connect only to the address printed by `boubou serve`. The modular voice runner uses a separate loopback port and a fresh credential on each launch. Boubou supplies it after admitting the request. The [packaged Linux language model](packaging/qwen/README.md#x86-64-linux-with-an-nvidia-gpu), LFM3 Audio and LFM3 Omni each use a private Unix socket per launch and expose no TCP port. The public API key and robot approvals work only at the gateway.
@@ -118,7 +126,7 @@ See the [Realtime mapping](docs/link.md#realtime-mapping) for app context, event
 
 ## Realtime voice
 
-Public Realtime clients cannot select a voice. Boubou uses the startup voice by default. When the language changes, Kokoro can switch to that language's default speaker.
+Public Realtime clients cannot select a voice. Boubou uses the [built-in startup voice](#voice-access) by default. When the language changes, Kokoro can switch to that language's default speaker.
 
 You can set audio formats, instructions and tools. Omit `session.audio.output.voice` and `session.voice` in `session.update`, and `response.audio.output.voice` and `response.voice` in `response.create`. A `null` voice has the same effect as omitting it.
 
@@ -146,7 +154,7 @@ If cleanup takes more than 10 seconds, the runner stops and the connection close
 
 ## Request errors
 
-Boubou checks the route, method and upgrade, then the transport and credentials, before consulting approvals or reserving the model. When the gateway refuses a request, read `error.code` in the JSON response. A `HEAD` response has no body. Errors from the model server can have a different format.
+Boubou checks the route, method and upgrade, then the transport, credentials and voice access, before asking for approval or reserving the model. When the gateway refuses a request, read `error.code` in the JSON response. A `HEAD` response has no body. Errors from the model server can have a different format.
 
 | Status and code | What to do |
 |---|---|
@@ -154,6 +162,7 @@ Boubou checks the route, method and upgrade, then the transport and credentials,
 | 405 `method_not_allowed` | Use the method in `Allow`. |
 | 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check the body framing. |
 | 403 `tls_required` | Reconnect over HTTPS or WSS before sending a key on the LAN. |
+| 403 `voice_access_denied` | Ask the owner to [restart with a built-in voice](#voice-access). Changing keys or requesting another voice cannot enable speech. |
 | 403 `device_denied` | Check the [terminal decision](#approving-a-robot). Time spent behind other prompts counts toward the deadline. Reconnect after a timeout or use WSS with the real key. |
 | 400 `ambiguous_credentials` | Send one key by Bearer header, WebSocket offer or query. Remove duplicates even if they agree. |
 | 400 `key_in_url` | Remove the `key` query parameter entirely, even if its value is empty. Use a Bearer header or the browser offers. |
