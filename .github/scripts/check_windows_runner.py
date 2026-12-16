@@ -156,13 +156,14 @@ def websocket_fixture(sock, stop, case, key, link):
             item = await receive()
             assert item["type"] == "conversation.item.create"
             assert item["item"] == {
-                "type": "message", "id": "fixture-question", "role": "user",
+                "type": "message", "role": "user",
                 "content": [{"type": "input_text", "text": "Count to two."}],
             }
-            await send("conversation.item.created", event_id="fixture-item", item=item["item"])
+            await send("conversation.item.created", event_id="fixture-item",
+                       item=dict(item["item"], id="fixture-question"))
             response = await receive()
             assert response == {"type": "response.create", "response": {
-                "output_modalities": ["text"], "tools": [],
+                "output_modalities": ["audio"], "tools": [], "tool_choice": "none",
             }}
             count("turns")
             if name == "session-crash":
@@ -170,9 +171,14 @@ def websocket_fixture(sock, stop, case, key, link):
                 await expect_disconnect()
                 return
             await send("response.created", response={"id": "fixture-answer", "status": "in_progress"})
-            for delta in ("One", ", two."):
-                await send("response.output_text.delta", response_id="fixture-answer",
-                     item_id="fixture-message", output_index=0, content_index=0, delta=delta)
+            part = dict(response_id="fixture-answer", item_id="fixture-message",
+                        output_index=0, content_index=0)
+            await send("response.output_audio_transcript.delta", delta="One", **part)
+            # Deltas that end inside a 2,400-sample speaker write and on an odd count.
+            for pcm in ([-32768, -1, 0, 1, 32767], [7] * 4800, [-7] * 2401):
+                audio = base64.b64encode(struct.pack(f"<{len(pcm)}h", *pcm)).decode()
+                await send("response.output_audio.delta", delta=audio, **part)
+            await send("response.output_audio_transcript.delta", delta=", two.", **part)
             await send("response.done", response={"id": "fixture-answer", "status": "completed"})
             await expect_disconnect()
         except Exception:

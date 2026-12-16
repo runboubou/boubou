@@ -1,6 +1,6 @@
 use super::*;
 use crate::windows::capture::hold::Outcome;
-use crate::windows::reply::{Reply, ReplyEvent};
+use crate::windows::turn::{self, FakeSink, Spoken};
 use cpal::{InputCallbackInfo, InputStreamTimestamp, SampleFormat, SupportedBufferSize};
 use std::net::Ipv4Addr;
 
@@ -464,7 +464,7 @@ fn discarded_fixture_holds(owner: &mut Owner) -> Result<()> {
 }
 
 fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -> Result<()> {
-    use serde_json::{Value, json};
+    use serde_json::Value;
     use std::{
         fs,
         time::{Duration, Instant},
@@ -611,50 +611,27 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         }
         assert_eq!(next(owner)?["type"], "fixture.queued");
     }
-    owner.send_event(json!({"type":"conversation.item.create","item":{
-        "type":"message","id":"fixture-question","role":"user",
-        "content":[{"type":"input_text","text":"Count to two."}]
-    }}))?;
-    let item = next(owner)?;
-    assert_eq!(item["type"], "conversation.item.created");
-    assert_eq!(item["item"]["id"], "fixture-question");
-    owner.send_event(json!({"type":"response.create","response":{
-        "output_modalities":["text"],"tools":[]
-    }}))?;
-    let response = next(owner);
+    let mut speaker = FakeSink {
+        instant: true,
+        ..FakeSink::default()
+    };
+    let spoken = turn::speak(owner, &mut speaker, "Count to two.");
     if name == "session-crash" {
-        failure(response.map(drop), "status 42", secrets);
+        failure(spoken.map(drop), "status 42", secrets);
         return Ok(());
     }
-    let response = response?;
-    assert_eq!(response["type"], "response.created");
-    assert_eq!(response["response"]["id"], "fixture-answer");
-    let mut reply = Reply::default();
-    assert_eq!(reply.process(&response)?, None);
-    assert!(reply.busy());
-    let mut events = Vec::new();
-    while events.last() != Some(&ReplyEvent::Done) {
-        let event = next(owner)?;
-        if event["type"] == "response.done" {
-            assert_eq!(event["response"]["id"], "fixture-answer");
-            assert_eq!(event["response"]["status"], "completed");
-        } else {
-            assert_eq!(event["type"], "response.output_text.delta");
-            assert_eq!(event["response_id"], "fixture-answer");
-        }
-        if let Some(event) = reply.process(&event)? {
-            events.push(event);
-        }
-    }
     assert_eq!(
-        events,
-        [
-            ReplyEvent::Text("One".into()),
-            ReplyEvent::Text(", two.".into()),
-            ReplyEvent::Done
-        ]
+        spoken?,
+        Spoken {
+            text: "One, two.".into(),
+            interrupted: false,
+        }
     );
-    assert!(!reply.busy());
+    let mut pcm = vec![i16::MIN, -1, 0, 1, i16::MAX];
+    pcm.extend([7; 4_800]);
+    pcm.extend([-7; 2_401]);
+    assert_eq!(speaker.played, pcm);
+    assert!(speaker.writes.iter().all(|&n| n <= 2_400));
     assert!(owner.read()?.is_none());
     owner.stop()
 }
