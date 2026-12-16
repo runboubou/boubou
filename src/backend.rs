@@ -10,7 +10,8 @@ use hyper_util::rt::TokioIo;
 use std::{
     fs::{self, DirBuilder, File, Metadata},
     io::{self, BufRead, BufReader, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener},
+    os::fd::OwnedFd,
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt},
         net::UnixStream,
@@ -311,7 +312,7 @@ pub struct Backend {
     profile: &'static Profile,
     child: Arc<Mutex<Child>>,
     endpoint: Endpoint,
-    output: Option<JoinHandle<bool>>,
+    output: Option<(UnixStream, JoinHandle<bool>)>,
 }
 
 impl Backend {
@@ -359,19 +360,19 @@ impl Backend {
             Protocol::Realtime => {
                 let socket = PrivateSocket::new()
                     .context("Cannot create the private Liquid socket directory")?;
-                let (reader, writer) = io::pipe()?;
+                let (reader, writer) = UnixStream::pair()?;
                 let output = thread::Builder::new()
                     .name("boubou-liquid-output".into())
                     .spawn(move || context_exhausted(reader))?;
                 let child = spawn(
                     socket
                         .command(&assets.server)
-                        .stdout(writer.try_clone()?)
-                        .stderr(writer),
+                        .stdout(OwnedFd::from(writer.try_clone()?))
+                        .stderr(OwnedFd::from(writer.try_clone()?)),
                 )?;
                 let owner = Owner::Engine(Arc::downgrade(&child));
                 let channel = Arc::new(Channel { socket, owner });
-                (child, Endpoint::Realtime(channel), Some(output))
+                (child, Endpoint::Realtime(channel), Some((writer, output)))
             }
             Protocol::LiquidAudio { .. } => {
                 let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
@@ -480,15 +481,21 @@ impl Backend {
         Ok(())
     }
 
+    fn finish_output(&mut self) -> bool {
+        self.output.take().is_some_and(|(writer, reader)| {
+            // Deliver EOF after the engine exits even if another process still
+            // holds a copy of its stdout. The reader drains bytes already sent.
+            let _ = writer.shutdown(Shutdown::Write);
+            drop(writer);
+            reader.join().unwrap_or(false)
+        })
+    }
+
     pub fn explain_failure(mut self, error: anyhow::Error) -> anyhow::Error {
         // b11960 can reset the socket while reporting context exhaustion. Drain
         // the final output before deciding whether to give recovery guidance.
         let _ = self.stop();
-        if self
-            .output
-            .take()
-            .is_some_and(|reader| reader.join().unwrap_or(false))
-        {
+        if self.finish_output() {
             return context_error(self.profile);
         }
         error
@@ -526,9 +533,7 @@ fn context_exhausted(reader: impl Read) -> bool {
 impl Drop for Backend {
     fn drop(&mut self) {
         let _ = self.stop();
-        if let Some(reader) = self.output.take() {
-            let _ = reader.join();
-        }
+        self.finish_output();
     }
 }
 
@@ -893,7 +898,15 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
     fn context_abort_reports_its_cause_and_other_failures_keep_theirs() {
         let fixture = Fixture::new("context");
         let backend = fixture.start(&DEFAULT, &AtomicBool::new(false)).unwrap();
-        let error = backend.explain_failure(tungstenite::Error::ConnectionClosed.into());
+        let error = thread::scope(|scope| {
+            let _inherited_output = backend.output.as_ref().unwrap().0.try_clone().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let error = backend.explain_failure(tungstenite::Error::ConnectionClosed.into());
+                let _ = send.send(error);
+            });
+            receive.recv_timeout(Duration::from_secs(3)).unwrap()
+        });
         assert!(
             error
                 .to_string()
