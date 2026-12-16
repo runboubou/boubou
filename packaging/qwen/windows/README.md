@@ -71,6 +71,19 @@ reply, and retirement after a refusal, missing or incorrect acknowledgement,
 cancellation or runner exit. The same host starts a fresh session after each
 failure. The unrelated control process must survive every case.
 
+The verified owner creates a fresh DXGI inventory before each runner launch.
+It chooses NVIDIA hardware by exact dedicated video memory bytes, breaking
+ties by the smaller unsigned LUID. It requires a complete, current inventory
+and confirms exactly one physical adapter per candidate through
+[the Windows physical adapter count query](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ne-d3dkmthk-_kmtqueryadapterinfotype).
+The selected LUID and node zero go through the private handoff. Startup
+stops on an invalid candidate, a linked adapter, or a stale inventory.
+
+The ordinary tests exercise native enumeration without an NVIDIA requirement.
+The driver checks two synthetic inventories through the real handoff and
+verifies that failed selection leaves the host ready for a fresh launch.
+Use the physical test below to qualify an actual selection and model startup.
+
 ## Review the unpacked runner offline
 
 Use host Python 3.11 and the checkout that built the runner. Keep the
@@ -143,6 +156,29 @@ the full [GPU UUID](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appen
 Only the server child receives that UUID in `CUDA_VISIBLE_DEVICES`.
 Expect exactly one visible device, `CUDA0`. Keep identifiers out of reports.
 [Check actual placement](#check-t1-placement-on-windows) after staging the model.
+
+On a Windows 11 NVIDIA PC, inspect the current DXGI inventory independently,
+including adapters without display outputs. Disconnect from the network and
+run the owner against a relocated, complete T1 installation. Obtain the
+index digest from the trusted build machine as for the offline check above.
+
+```powershell
+$env:BOUBOU_TEST_T1_ROOT = (Resolve-Path .\runner).Path
+$env:BOUBOU_TEST_T1_INDEX = (Resolve-Path .\t1\index.json).Path
+$env:BOUBOU_TEST_T1_PIN = Read-Host "Trusted index SHA-256"
+cargo test --locked --target x86_64-pc-windows-msvc --bin boubou -- --ignored --exact windows::runner::tests::selected_gpu_realtime
+```
+
+The test uses the normal owner to select, start, connect to the authenticated
+Realtime session and shut down. Inspect `Endpoint::handoff` locally in a
+debugger to compare the chosen identity with the largest eligible card.
+Confirm actual CUDA placement on that card and check that the runner,
+server, and listeners exit. Repeat with a different enumeration order,
+a hybrid laptop, and two NVIDIA cards where available. Remove or disable
+the selected device during startup and check that startup fails without
+switching cards. Keep adapter and CUDA identifiers out of reports.
+Memory admission and [process-tree memory measurements](https://github.com/runboubou/boubou/issues/192)
+are separate from this selection check.
 
 ## Stage and check Qwen3.5-4B
 
