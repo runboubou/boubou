@@ -591,7 +591,7 @@ pub(super) fn from_browser(
         runner_key: channel.key.clone(),
         voices,
     };
-    let door = crate::serve::Door::open(door, cache, Some(api))?;
+    let door = crate::serve::Door::open(door, cache, crate::serve::Service::Modular(api))?;
     while let Some(guest) = door.wait(stopped, || server.check())? {
         let mut session = match server.session(false, stopped) {
             Ok(session) => session,
