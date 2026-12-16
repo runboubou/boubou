@@ -111,6 +111,13 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertFalse(list(self.output.rglob("*.onnx")))
         self.assertEqual(self.model.read_bytes(), b"test graph")
 
+    def test_shared_voice_helper_is_unchanged(self):
+        self.mock_inputs()
+        build_runtime.build(self.output)
+        site = self.output / "Lib/site-packages"
+        self.assertEqual((site / "boubou_voice.py").read_bytes(),
+                         (Path(__file__).resolve().parents[1] / "voice.py").read_bytes())
+
     def test_interrupted_publication_cleans_up_both_outputs(self):
         self.mock_inputs()
         with patch.object(Path, "rename", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):

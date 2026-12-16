@@ -3,6 +3,7 @@ name: Qwen Windows CPU speech
 on:
   pull_request:
     paths:
+      - 'packaging/qwen/voice.py'
       - 'packaging/qwen/windows/**'
       - '!packaging/qwen/windows/**/*.md'
       - '.github/workflows/qwen-windows.yml'
