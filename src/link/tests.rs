@@ -50,6 +50,194 @@ fn invalid_messages_break_a_rule() {
     }
 }
 
+#[test]
+fn valid_v2_messages_parse_and_write_back_the_same() {
+    let examples = vectors("v2/valid.json");
+    let examples = examples.as_array().unwrap();
+    assert!(!examples.is_empty());
+    for (index, value) in examples.iter().enumerate() {
+        let line = value.to_string();
+        let message = Message::parse_for(&line, 2)
+            .unwrap_or_else(|rule| panic!("v2 example {index}: {rule}"));
+        let written = ascii(&message);
+        assert!(written.is_ascii());
+        assert_eq!(
+            serde_json::from_str::<Value>(&written).unwrap(),
+            *value,
+            "v2 example {index}"
+        );
+    }
+}
+
+#[test]
+fn invalid_v2_messages_break_a_rule() {
+    let examples = vectors("v2/invalid.json");
+    let examples = examples.as_array().unwrap();
+    assert!(!examples.is_empty());
+    for case in examples {
+        let line = case["message"].to_string();
+        assert!(Message::parse_for(&line, 2).is_err(), "{}", case["why"]);
+    }
+}
+
+#[test]
+fn ready_and_ordinary_messages_use_the_agreed_version() {
+    let v1 = vectors("valid.json");
+    for value in v1.as_array().unwrap() {
+        if matches!(value["t"].as_str(), Some("hello" | "welcome")) {
+            continue;
+        }
+        assert!(Message::parse_for(&value.to_string(), 2).is_err());
+        let mut v2 = value.clone();
+        v2["v"] = json!(2);
+        let line = v2.to_string();
+        let message = Message::parse_for(&line, 2).unwrap_or_else(|rule| panic!("{rule}: {line}"));
+        assert_eq!(serde_json::from_str::<Value>(&ascii(&message)).unwrap(), v2);
+        assert!(Message::parse(&line).is_err());
+    }
+
+    for value in v1
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|value| value["t"] == "welcome" && value.get("error").is_some())
+    {
+        for version in [1, 2, 3] {
+            let mut error = value.clone();
+            error["v"] = json!(version);
+            for reader in [1, 2] {
+                assert!(Message::parse_for(&error.to_string(), reader).is_ok());
+                let mut with_decision = error.clone();
+                with_decision["decision_model"] = json!("disabled");
+                assert!(Message::parse_for(&with_decision.to_string(), reader).is_err());
+            }
+        }
+    }
+
+    let mut welcome = v1[3].clone();
+    let line = welcome.to_string();
+    assert!(Message::parse(&line).is_ok());
+    assert!(Message::parse_for(&line, 2).is_err());
+    welcome["decision_model"] = json!("disabled");
+    assert!(Message::parse(&welcome.to_string()).is_err());
+    welcome["v"] = json!(2);
+    for status in ["disabled", "enabled", "unavailable"] {
+        welcome["decision_model"] = json!(status);
+        assert!(Message::parse(&welcome.to_string()).is_err());
+    }
+}
+
+#[test]
+fn greeting_extensions_depend_on_the_reader_and_wire_versions() {
+    let mut base = vectors("valid.json")[1].clone();
+    // A greeting crosses versions, so a mismatch cannot mask an unsupported reader.
+    for reader in [0, 1, 2, 3] {
+        assert_eq!(
+            Message::parse_for(&base.to_string(), reader).is_ok(),
+            matches!(reader, 1 | 2),
+            "reader {reader}"
+        );
+    }
+    let decode = |value: &Value, reader| {
+        let message = Message::parse_for(&value.to_string(), reader).unwrap();
+        serde_json::from_str::<Value>(&ascii(&message)).unwrap()
+    };
+    let marker = "synthetic-marker";
+    for decision in [
+        json!(null),
+        json!(true),
+        json!(false),
+        json!(42),
+        json!([]),
+        json!({}),
+        json!({"enabled": null}),
+        json!("enabled"),
+        json!(marker),
+    ] {
+        let mut hello = base.clone();
+        hello["mood"] = json!("calm");
+        hello["decision_model"] = decision;
+        for reader in [1, 2] {
+            assert_eq!(decode(&hello, reader), base);
+        }
+        hello["v"] = json!(2);
+        let mut expected = base.clone();
+        expected["v"] = json!(2);
+        assert_eq!(decode(&hello, 1), expected);
+        if hello["decision_model"] == "enabled" {
+            expected["decision_model"] = json!("enabled");
+            assert_eq!(decode(&hello, 2), expected);
+        } else {
+            let error = Message::parse_for(&hello.to_string(), 2).unwrap_err();
+            assert!(!error.contains(marker));
+        }
+    }
+
+    let mut welcome = vectors("v2/valid.json")[4].clone();
+    welcome["decision_model"] = json!(marker);
+    let error = Message::parse_for(&welcome.to_string(), 2).unwrap_err();
+    assert!(!error.contains(marker));
+
+    base["v"] = json!(2);
+    base["decision_model"] = json!("enabled");
+    for (field, value) in [
+        ("fallback", json!([["Say that again?"], ["Please wait."]])),
+        ("tools", json!([["wait", "Wait here.", {"type": "object"}]])),
+    ] {
+        let mut hello = base.clone();
+        hello[field] = value;
+        assert!(Message::parse_for(&hello.to_string(), 2).is_err());
+    }
+    let mut hello = base.clone();
+    hello["fallback"]["decision_model"] = json!("enabled");
+    assert!(Message::parse_for(&hello.to_string(), 2).is_err());
+
+    base["v"] = json!(3);
+    let mut hello = base.clone();
+    hello["mood"] = json!("calm");
+    assert_eq!(decode(&hello, 2), base);
+
+    hello["v"] = json!(4);
+    hello["decision_model"] = json!({"future": true});
+    base["v"] = json!(4);
+    base.as_object_mut().unwrap().remove("decision_model");
+    assert_eq!(decode(&hello, 2), base);
+}
+
+#[test]
+fn the_v1_host_handles_new_greetings_without_decision_settings() {
+    let mut hello = vectors("valid.json")[1].clone();
+    hello["v"] = json!(2);
+    hello["decision_model"] = json!("enabled");
+    let mut game = Game::with_hello(talk(), vec![], hello.clone());
+    game.link.heartbeat(false, false);
+    let mail = game.mail();
+    let welcome = mail.iter().find(|value| value["t"] == "welcome").unwrap();
+    assert_eq!(welcome["v"], 1);
+    assert_eq!(welcome["model"], "qwen3.5-9b");
+    assert!(welcome.get("error").is_none());
+    assert!(welcome.get("decision_model").is_none());
+    let status = mail.iter().find(|value| value["t"] == "status").unwrap();
+    assert_eq!(status["v"], 1);
+
+    let [session] = game.runner.sessions.as_slice() else {
+        panic!("expected exactly one session update");
+    };
+    assert_eq!(session["tools"], json!([]));
+    assert!(session.get("decision_model").is_none());
+    assert!(session.get("decision_model_confirmed").is_none());
+
+    hello["v"] = json!(3);
+    hello["decision_model"] = json!({"future": true});
+    let mut game = Game::with_hello(talk(), vec![], hello);
+    let mail = game.mail();
+    let welcome = mail.iter().find(|value| value["t"] == "welcome").unwrap();
+    assert_eq!(welcome["v"], 1);
+    assert_eq!(welcome["error"]["code"], "update_boubou");
+    assert!(welcome.get("decision_model").is_none());
+    assert!(game.runner.sessions.is_empty());
+}
+
 /// One response of the model: the tools it must be offered, its text and its calls.
 struct Reply {
     tools: &'static [&'static str],

@@ -1,4 +1,5 @@
-//! Mailbox v1. See `docs/link.md` for the contract and `vectors/` for the shared examples.
+//! The host speaks mailbox v1. The reader validates v1 and v2 messages.
+//! See `docs/link.md` for the contract and `vectors/` for the shared examples.
 
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, ser::CharEscape};
@@ -55,6 +56,16 @@ pub struct Hello {
     pub tools: Vec<Tool>,
     pub voices: BTreeMap<String, String>,
     pub fallback: Fallback,
+    /// Omit this request for native selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_model: Option<DecisionRequest>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionRequest {
+    Disabled,
+    Enabled,
 }
 
 /// Lines by situation, used in turn.
@@ -89,6 +100,17 @@ pub struct Welcome {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Refusal>,
+    /// A ready v2 welcome confirms the decision status. Pending and failed welcomes omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_model: Option<DecisionStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionStatus {
+    Disabled,
+    Enabled,
+    Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -249,6 +271,15 @@ pub struct Report {
 impl Message {
     /// Reads one line. An error names the rule the message breaks.
     pub fn parse(line: &str) -> Result<Self, String> {
+        Self::parse_for(line, VERSION)
+    }
+
+    /// Use the reader's supported version for greetings and the agreed version for
+    /// ordinary messages and ready welcomes.
+    pub fn parse_for(line: &str, version: u64) -> Result<Self, String> {
+        if !matches!(version, 1 | 2) {
+            return Err("unsupported reader version".into());
+        }
         let mut object: Map<String, Value> =
             serde_json::from_str(line).map_err(|error| error.to_string())?;
         let mut number = |key: &str| object.remove(key).and_then(|value| value.as_u64());
@@ -261,7 +292,16 @@ impl Message {
         // and null for absent fields. The wire format has just one spelling of each.
         let kind = object.get("t").and_then(Value::as_str);
         let isolated = matches!(kind, Some("ask" | "answer"));
-        if kind == Some("hello") {
+        let hello = kind == Some("hello");
+        // Legacy greetings treat this as an extension. Too-new greetings still reach refusal.
+        if hello && (version == 1 || v == 1 || v > version + 1) {
+            object.remove("decision_model");
+        }
+        let has_decision = object.contains_key("decision_model");
+        if has_decision && !object["decision_model"].is_string() {
+            return Err("decision_model must be a string".into());
+        }
+        if hello {
             if !object.get("fallback").is_some_and(Value::is_object)
                 || !object
                     .get("tools")
@@ -287,24 +327,29 @@ impl Message {
             // Serde may quote the offending value in a diagnostic.
             if isolated {
                 "invalid fields in an ask or answer".into()
+            } else if has_decision {
+                "invalid message with decision_model".into()
             } else {
                 error.to_string()
             }
         })?;
         let message = Self { v, e, s, body };
-        message.check()?;
+        message.check(version)?;
         Ok(message)
     }
 
     /// Rules beyond the shapes the types enforce. Size errors need a reply, so the link
     /// checks the content limit after parsing.
-    fn check(&self) -> Result<(), String> {
+    fn check(&self, version: u64) -> Result<(), String> {
         let rule = |holds: bool, rule: &str| if holds { Ok(()) } else { Err(rule.to_owned()) };
         rule(token(&self.e), "e is 8 to 16 characters from 0-9a-z")?;
-        // A welcome with an error and a hello are read in every version; the rest are v 1.
+        // A welcome with an error and a hello are read in every version.
         let error_welcome = matches!(&self.body, Body::Welcome(w) if w.error.is_some());
         let any_version = error_welcome || matches!(self.body, Body::Hello(_));
-        rule(any_version || self.v == VERSION, "this message is v 1")?;
+        rule(
+            any_version || self.v == version,
+            "message version must match the reader version",
+        )?;
         match &self.body {
             Body::Hello(hello) => {
                 rule(self.s == 1, "hello is always s 1")?;
@@ -361,6 +406,10 @@ impl Message {
             Body::Welcome(welcome) => {
                 rule(token(&welcome.b), "b is 8 to 16 characters from 0-9a-z")?;
                 rule(!welcome.boubou.is_empty(), "boubou names a version")?;
+                rule(
+                    welcome.decision_model.is_some() == (self.v == 2 && welcome.error.is_none()),
+                    "only a successful v2 welcome carries decision_model",
+                )?;
                 let ready = [
                     welcome.voice.is_some(),
                     welcome.text.is_some(),
