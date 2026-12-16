@@ -195,6 +195,8 @@ async def check_transcriptions(app, unit):
         yield from outcome() if callable(outcome) else outcome
 
     ears.process = recognize
+    # The route must listen on the recognizer's own module logger, not the base class's.
+    ears.__class__ = type("Ears", (BaseSTTHandler,), {"__module__": "boubou_test_ears"})
 
     async def post(media, body):
         incoming, outgoing = asyncio.Queue(), asyncio.Queue()
@@ -277,11 +279,16 @@ async def check_transcriptions(app, unit):
         audio = heard[0].audio
         assert audio.dtype == np.float32 and np.allclose(audio[200:-200], level / 32768, atol=1e-4), parts
 
-    log = logging.getLogger(BaseSTTHandler.__module__)
+    log = logging.getLogger("boubou_test_ears")
 
-    def logged(text):
+    def logged(text, thread=False):
         # Shipped recognizers log a failure and then yield empty text.
-        log.error("PRIVATE")
+        if thread:
+            other = Thread(target=log.error, args=("Realtime session",))
+            other.start()
+            other.join()
+        else:
+            log.error("PRIVATE")
         yield Transcription(text=text)
 
     # A failure is never reported as silence, and the next request still works.
@@ -295,6 +302,9 @@ async def check_transcriptions(app, unit):
     # A logged side failure, such as language detection, keeps the text.
     outcome = lambda: logged("Park Street.")
     assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
+    # Another thread's error is not this request's failure.
+    outcome = lambda: logged("", thread=True)
+    assert json.loads((await post(*multipart(recording)))[1]) == {"text": ""}
     outcome = []
     heard.clear()
     assert json.loads((await post(*multipart(recording)))[1]) == {"text": ""}
