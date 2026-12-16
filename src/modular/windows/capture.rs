@@ -1,4 +1,6 @@
 //! Convert typed CPAL packets in the WASAPI stream clock domain.
+//! CPAL 0.18.2 does not expose WASAPI's timestamp-error or silent flags here.
+//! The stream owner must separately report observable xruns and endpoint loss.
 
 use cpal::{FromSample, InputCallbackInfo, Sample, SampleFormat, SizedSample, StreamInstant};
 use sonora_common_audio::audio_util::float_to_s16;
@@ -19,6 +21,9 @@ enum CaptureError {
     MalformedPacket,
     InvalidClock,
     Discontinuity,
+    InvalidInterval,
+    InputUnavailable,
+    StaleSource,
     OutputRejected,
 }
 
@@ -105,7 +110,29 @@ fn instant_at(nanos: u128) -> Result<StreamInstant, CaptureError> {
     ))
 }
 
+struct Interval {
+    start: StreamInstant,
+    end: Option<StreamInstant>,
+    accepted_through: u128,
+}
+
+impl Interval {
+    fn set_end(&mut self, end: StreamInstant, rate: usize) -> Result<(), CaptureError> {
+        if end < self.start
+            || self.end.is_some_and(|known| known != end)
+            || end.as_nanos() * (rate as u128) < self.accepted_through
+        {
+            // Moving an edge behind admitted samples cannot undo their filter contribution.
+            return Err(CaptureError::InvalidInterval);
+        }
+        self.end = Some(end);
+        Ok(())
+    }
+}
+
 struct Converter {
+    source: u64,
+    interval: Option<Interval>,
     rate: usize,
     channels: usize,
     format: SampleFormat,
@@ -113,8 +140,8 @@ struct Converter {
     resampler: Option<SincResampler>,
     input: [f32; MAX_INPUT_BLOCK],
     input_len: usize,
-    accepted: usize,
-    produced: usize,
+    accepted: u128,
+    produced: u128,
     pending_time: Option<StreamInstant>,
     output: [i16; OUTPUT_FRAME],
     output_len: usize,
@@ -122,7 +149,8 @@ struct Converter {
 }
 
 impl Converter {
-    fn new(config: &cpal::SupportedStreamConfig) -> Result<Self, CaptureError> {
+    /// The owner assigns a distinct source ID to each stream instance and tags callbacks with it.
+    fn new(source: u64, config: &cpal::SupportedStreamConfig) -> Result<Self, CaptureError> {
         let rate = config.sample_rate() as usize;
         let channels = usize::from(config.channels());
         let format = config.sample_format();
@@ -142,6 +170,8 @@ impl Converter {
             return Err(CaptureError::UnsupportedConfig);
         }
         Ok(Self {
+            source,
+            interval: None,
             rate,
             channels,
             format,
@@ -159,19 +189,40 @@ impl Converter {
         })
     }
 
-    /// The sink holds provisional audio locally and must discard it on any error.
+    /// The owner supplies edge times from the stream clock, adjusted inward for any
+    /// uncertainty in mapping the accepted edges to that clock.
+    fn begin(&mut self, start: StreamInstant) {
+        self.discard();
+        self.interval = Some(Interval {
+            start,
+            end: None,
+            accepted_through: 0,
+        });
+    }
+
+    /// Returns the exclusive capture watermark of the source packet, rounded down.
+    /// The nonblocking sink holds PCM locally until finish succeeds and drops provisional
+    /// PCM on cancellation, input loss, a new begin, or an active interval error.
+    /// Once supplied, the end is fixed. A release before any admitted sample's end
+    /// invalidates the interval. The owner supplies the hold deadline and bounds its sink.
+    /// A callback tagged with a different source is ignored.
     fn push<T: SizedSample>(
         &mut self,
+        source: u64,
         input: &[T],
         info: &InputCallbackInfo,
+        end: Option<StreamInstant>,
         mut emit: impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError>,
     ) -> Result<StreamInstant, CaptureError>
     where
         f64: FromSample<T>,
     {
-        let result = self.push_packet(input, info, &mut emit);
+        if source != self.source {
+            return Err(CaptureError::StaleSource);
+        }
+        let result = self.push_packet(input, info, end, &mut emit);
         if result.is_err() {
-            self.reset();
+            self.discard();
         }
         result
     }
@@ -180,11 +231,19 @@ impl Converter {
         &mut self,
         input: &[T],
         info: &InputCallbackInfo,
+        end: Option<StreamInstant>,
         emit: &mut impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError>,
     ) -> Result<StreamInstant, CaptureError>
     where
         f64: FromSample<T>,
     {
+        let interval = self
+            .interval
+            .as_mut()
+            .ok_or(CaptureError::InputUnavailable)?;
+        if let Some(end) = end {
+            interval.set_end(end, self.rate)?;
+        }
         let frames = input.len() / self.channels;
         if T::FORMAT != self.format
             || frames == 0
@@ -194,12 +253,28 @@ impl Converter {
             return Err(CaptureError::MalformedPacket);
         }
         let packet = PacketTime::new(self.packet, info, self.rate, frames)?;
-        for (index, frame) in input.chunks_exact(self.channels).enumerate() {
-            if self.accepted.is_multiple_of(self.rate / 50) {
+        let scaled_rate = self.rate as u128;
+        // A whole native frame must fit in [start, end). Keep fractional source
+        // periods until both edge decisions are made, then downmix only that slice.
+        let first = ((interval.start.as_nanos() * scaled_rate)
+            .saturating_sub(packet.start)
+            .div_ceil(NANOS_PER_SECOND))
+        .min(frames as u128) as usize;
+        let last = interval.end.map_or(frames, |edge| {
+            ((edge.as_nanos() * scaled_rate).saturating_sub(packet.start) / NANOS_PER_SECOND)
+                .min(frames as u128) as usize
+        });
+        let length = last.saturating_sub(first);
+        if length != 0 {
+            interval.accepted_through = packet.start + last as u128 * NANOS_PER_SECOND;
+        }
+        let admitted = &input[first * self.channels..(first + length) * self.channels];
+        for (offset, frame) in admitted.chunks_exact(self.channels).enumerate() {
+            if self.accepted.is_multiple_of((self.rate / 50) as u128) {
                 // A 20 ms output frame starts on an exact native frame at all four rates.
                 // Keep its source time until the filter has enough lookahead to emit it.
                 debug_assert!(self.pending_time.is_none());
-                self.pending_time = Some(packet.instant(index, self.rate)?);
+                self.pending_time = Some(packet.instant(first + offset, self.rate)?);
             }
             self.accept(mono(frame)?, emit)?;
         }
@@ -281,22 +356,55 @@ impl Converter {
         Ok(())
     }
 
+    /// Drain the filter only after capture reached the confirmed end of the interval.
     fn finish(
         &mut self,
+        end: StreamInstant,
         mut emit: impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError>,
     ) -> Result<(), CaptureError> {
-        let result = self.drain(&mut emit);
-        self.reset();
+        let result = self.finish_interval(end, &mut emit);
+        self.discard();
         result
+    }
+
+    fn finish_interval(
+        &mut self,
+        end: StreamInstant,
+        emit: &mut impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError>,
+    ) -> Result<(), CaptureError> {
+        let interval = self
+            .interval
+            .as_mut()
+            .ok_or(CaptureError::InputUnavailable)?;
+        interval.set_end(end, self.rate)?;
+        if end != interval.start
+            && !self
+                .packet
+                .is_some_and(|packet| packet.end >= end.as_nanos() * self.rate as u128)
+        {
+            return Err(CaptureError::InputUnavailable);
+        }
+        self.drain(emit)
+    }
+
+    /// A stream error arrives independently of the audio sink and can precede data delivery.
+    fn input_lost(&mut self, source: u64) -> CaptureError {
+        if source != self.source {
+            return CaptureError::StaleSource;
+        }
+        self.discard();
+        CaptureError::InputUnavailable
     }
 
     fn drain(
         &mut self,
         emit: &mut impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError>,
     ) -> Result<(), CaptureError> {
-        let target = self.accepted * OUTPUT_RATE / self.rate;
-        if target > self.produced {
-            self.resample(target - self.produced, emit)?;
+        let target = self.accepted * OUTPUT_RATE as u128 / self.rate as u128;
+        let remaining = target - self.produced;
+        if remaining != 0 {
+            // The unproduced positions span at most a partial block plus filter lookahead.
+            self.resample(remaining as usize, emit)?;
         }
         if self.output_len != 0 {
             self.emit(emit)?;
@@ -304,7 +412,8 @@ impl Converter {
         Ok(())
     }
 
-    fn reset(&mut self) {
+    fn discard(&mut self) {
+        self.interval = None;
         self.packet = None;
         if let Some(resampler) = &mut self.resampler {
             resampler.flush();
