@@ -302,16 +302,78 @@ pub(super) fn microphone(
     result
 }
 
+/// What a control source asks of the shared loop. The terminal maps Ctrl+C, Esc and Enter here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Intent {
+    /// End the conversation.
+    Stop,
+    /// Pause listening and drop the reply, unless a linked game owns pausing.
+    Pause,
+    /// Resume after a pause. In manual mode, also the next push-to-talk press or release.
+    Talk,
+}
+
+/// Where the loop reads intents. It polls without blocking, once per pass.
+pub(crate) trait Controls {
+    fn next(&mut self, panel: &mut Panel) -> Result<Option<Intent>>;
+}
+
+/// The terminal adapter: the only place the loop enters raw mode or reads keys, from stdin or
+/// from the phone page's controls.
+struct Keys<'a> {
+    _raw: Terminal,
+    door: Option<&'a crate::serve::Door>,
+}
+
+impl Controls for Keys<'_> {
+    fn next(&mut self, panel: &mut Panel) -> Result<Option<Intent>> {
+        let event = match self.door {
+            Some(door) => door.phone_event(|line| panel.notice(line))?,
+            None => next_event(Duration::ZERO)?,
+        };
+        Ok(event.and_then(intent))
+    }
+}
+
+fn intent(event: Event) -> Option<Intent> {
+    let Event::Key(key) = event else {
+        return None;
+    };
+    match key.code {
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(Intent::Stop),
+        KeyCode::Esc => Some(Intent::Pause),
+        KeyCode::Enter => Some(Intent::Talk),
+        _ => None,
+    }
+}
+
 pub(super) fn converse(
+    model: Model<'_>,
+    audio: &mut dyn Device,
+    captured: &Receiver<CaptureFrame>,
+    stopped: &AtomicBool,
+    manual: bool,
+    game: Option<&mut Game>,
+    door: Option<&crate::serve::Door>,
+) -> Result<()> {
+    let mut keys = Keys {
+        _raw: Terminal::enter()?,
+        door,
+    };
+    drive(model, audio, captured, stopped, manual, game, &mut keys)
+}
+
+/// The shared live loop. It never touches the terminal: `controls` supplies every intent, and
+/// `stopped` ends it from anywhere.
+pub(crate) fn drive(
     mut model: Model<'_>,
     audio: &mut dyn Device,
     captured: &Receiver<CaptureFrame>,
     stopped: &AtomicBool,
     manual: bool,
     mut game: Option<&mut Game>,
-    door: Option<&crate::serve::Door>,
+    controls: &mut dyn Controls,
 ) -> Result<()> {
-    let _terminal = Terminal::enter()?;
     let mut panel = Panel::new(manual);
     panel.note(Note::Intro);
     let mut input = Input::new(manual);
@@ -349,18 +411,14 @@ pub(super) fn converse(
             }
         }
         let linked = game.as_ref().is_some_and(|game| game.linked());
-        let event = match door {
-            Some(door) => door.phone_event(|line| panel.notice(line))?,
-            None => next_event(Duration::ZERO)?,
-        };
-        if let Some(Event::Key(key)) = event {
-            match key.code {
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        if let Some(intent) = controls.next(&mut panel)? {
+            match intent {
+                Intent::Stop => {
                     stopped.store(true, Ordering::SeqCst);
                     break;
                 }
                 // A linked game pauses the conversation itself.
-                KeyCode::Esc if !linked && listening.take().is_some() => {
+                Intent::Pause if !linked && listening.take().is_some() => {
                     trace(
                         "pause.key",
                         format_args!("queued_samples={}", audio.pending_samples()),
@@ -371,7 +429,7 @@ pub(super) fn converse(
                     trace("pause.latched", format_args!(""));
                     panel.note(Note::Paused);
                 }
-                KeyCode::Enter => {
+                Intent::Talk => {
                     let now = Instant::now();
                     if listening.is_none() {
                         listening = Some(now);
@@ -398,7 +456,7 @@ pub(super) fn converse(
                         )?;
                     }
                 }
-                _ => {}
+                Intent::Pause => {}
             }
         }
         // Bound both sides: neither a hot microphone nor a burst of output can starve keys.
