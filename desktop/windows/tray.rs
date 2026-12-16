@@ -4,7 +4,7 @@
 use super::startup::{self, Keys, Startup};
 use std::{
     io, mem, ptr,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     thread,
     time::Duration,
 };
@@ -21,12 +21,12 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
             DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
-            GetCursorPos, GetMessageW, GetWindowThreadProcessId, IDI_APPLICATION, LoadIconW,
-            MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-            RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
-            TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-            TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL,
-            WNDCLASSEXW, WS_OVERLAPPED,
+            GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+            IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+            PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
+            SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
+            TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+            WM_ENDSESSION, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
         },
     },
 };
@@ -46,6 +46,17 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
 /// Explorer broadcasts this after it restarts, when every icon must be added again.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// While the menu is open, its loop still dispatches messages; a second request does nothing.
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// What opened the menu decides where focus goes when it is dismissed.
+#[derive(Clone, Copy)]
+enum From {
+    /// The icon, which gets keyboard focus back.
+    Icon,
+    /// A second launch, which hands focus back to the window the person was using.
+    Launch,
+}
 
 /// Shows the icon and runs the message loop until Quit or the end of the session.
 pub(super) fn run() -> io::Result<()> {
@@ -141,12 +152,12 @@ unsafe extern "system" fn procedure(
                         x: (wparam & 0xffff) as i16 as i32,
                         y: ((wparam >> 16) & 0xffff) as i16 as i32,
                     };
-                    show_menu(window, at);
+                    show_menu(window, at, From::Icon);
                 }
                 0
             }
             REVEAL => {
-                show_menu(window, anchor(window));
+                show_menu(window, anchor(window), From::Launch);
                 0
             }
             WM_CLOSE => {
@@ -173,7 +184,16 @@ unsafe extern "system" fn procedure(
 
 /// The compact menu: the name, Start with Windows, then Quit. Escape or a click elsewhere
 /// dismisses it.
-unsafe fn show_menu(window: HWND, at: POINT) {
+unsafe fn show_menu(window: HWND, at: POINT, from: From) {
+    if MENU_OPEN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: called on the window's thread, as `show_menu` is.
+    unsafe { track_menu(window, at, from) };
+    MENU_OPEN.store(false, Ordering::Relaxed);
+}
+
+unsafe fn track_menu(window: HWND, at: POINT, from: From) {
     // SAFETY: the menu is created, shown and destroyed here, on the window's thread.
     unsafe {
         let menu = CreatePopupMenu();
@@ -203,6 +223,7 @@ unsafe fn show_menu(window: HWND, at: POINT) {
         AppendMenuW(menu, MF_STRING, QUIT, quit.as_ptr());
         // A notification-area menu must belong to the foreground window to close when the
         // person clicks elsewhere.
+        let previous = GetForegroundWindow();
         SetForegroundWindow(window);
         let chosen = TrackPopupMenuEx(
             menu,
@@ -219,10 +240,14 @@ unsafe fn show_menu(window: HWND, at: POINT) {
                 PostMessageW(window, WM_CLOSE, 0, 0);
             }
             START_WITH_WINDOWS => toggle_startup(window, &keys, startup),
-            _ => {
-                // Return keyboard focus to the icon after Escape.
-                notify(window, NIM_SETFOCUS, |_| {});
-            }
+            // Escape or a click elsewhere.
+            _ => match from {
+                From::Icon => notify(window, NIM_SETFOCUS, |_| {}),
+                From::Launch if !previous.is_null() && previous != window => {
+                    SetForegroundWindow(previous);
+                }
+                From::Launch => {}
+            },
         }
     }
 }

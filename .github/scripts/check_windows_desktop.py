@@ -156,6 +156,13 @@ def check(exe, data):
     if second.wait(timeout=20) != 0:
         raise AssertionError("A second launch must exit successfully")
     menu = wait(lambda: menu_of(owner.pid), "the menu a second launch opens")
+    # Another launch while the menu is open leaves that menu alone.
+    third = start(exe, env)
+    if third.wait(timeout=20) != 0:
+        raise AssertionError("A launch while the menu is open must exit successfully")
+    time.sleep(1)
+    if menu_of(owner.pid) != menu:
+        raise AssertionError("A launch while the menu is open must keep that menu open")
     user32.PostMessageW(menu, WM_KEYDOWN, VK_ESCAPE, 0)
     wait(lambda: not menu_of(owner.pid), "Escape to dismiss the menu")
     if owner.poll() is not None or user32.FindWindowW(CLASS, None) != window:
