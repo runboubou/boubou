@@ -84,10 +84,11 @@ async def check_access(app):
             assert events.empty()
 
 
-async def check(named_voices, folder, language="english"):
+async def check(handler, names, folder, language):
     stop, scope = Event(), CancelScope()
-    voice = Qwen(stop, Queue(), Queue(), (language,)) if named_voices else Kitten(stop, Queue(), Queue())
-    startup = ("Ryan" if named_voices else "Kiki", language)
+    voice = handler(stop, Queue(), Queue(), (language,) if handler is Qwen else ())
+    startup = ("Ryan" if handler is Qwen else "Kiki", language)
+    default, named_voices = names[0], len(names) > 1
     reading = "auto" if language == "english" else language
     voice.cancel_scope = scope
     model = SimpleNamespace(stop_event=stop, queue_in=Queue(), queue_out=Queue(), process=None, _generate=None)
@@ -142,7 +143,8 @@ async def check(named_voices, folder, language="english"):
     for media in (None, b"text/plain", b"application/octet-stream", b"text/foo+json"):
         await refused(None, "unsupported_media_type", 415, media=media, strict_voice=True)
     missing = await refused("voice", "voice_not_found", strict_voice=True)
-    for name in ("", " \t", "private", "typo", "Aiden", "default", "Kiki", f" {startup[0]} "):
+    unlisted = "Ryan" if default == "Default" else "default"
+    for name in ("", " \t", "private", "typo", "Aiden", unlisted, "Kiki", f" {default} "):
         assert await refused("voice", "voice_not_found", voice=name, strict_voice=True, stream=True) == missing
     for value in (None, 0, 1, [], {}):
         await refused("voice", voice=value)
@@ -187,7 +189,7 @@ async def check(named_voices, folder, language="english"):
             reported(await received.get(), speaker)
     for fields in ({"stream": True, "response_format": "pcm"}, {"stream": True},
                    {"stream": False, "response_format": "pcm"}, {}):
-        name = ("Vivian" if fields.get("stream") else "Serena") if named_voices else "Kiki"
+        name = ("Vivian" if fields.get("stream") else "Serena") if named_voices else default
         media = b"Application/JSON; charset=utf-8" if fields.get("stream") else b"application/vnd.test+json"
         task, _, received = post(input="Hello.", voice=name.swapcase(), strict_voice=True, media=media,
                                  model="boubou", metadata={"voice": None, "strict_voice": 0}, **fields)
@@ -230,7 +232,7 @@ async def check(named_voices, folder, language="english"):
         emit(sentence, first)
         emit(await take(), AUDIO_RESPONSE_DONE)
         await task
-        reported(await received.get(), startup[0])
+        reported(await received.get(), default)
 
     for stream, started in ((False, False), (True, False), (True, True)):
         task, client, received = post(input="One. Two.", stream=stream)
@@ -254,7 +256,7 @@ async def check(named_voices, folder, language="english"):
         emit(next_sentence, last)
         emit(next_end, AUDIO_RESPONSE_DONE)
         await task
-        reported(await received.get(), startup[0])
+        reported(await received.get(), default)
         assert (await received.get())["body"] == expected
         assert unit.output_queue.empty()
 
@@ -296,18 +298,20 @@ if __name__ == "__main__":
             entry["configure_server"].__globals__["cloned"] = lookup
         entry["voice"].wait_for_speech(RUNNER_KEY)
 
-        def launch(names, *languages):
+        def launch(handler, names, *languages):
             catalog = {"voices": [{"id": name.lower(), "name": name} for name in names]}
             os.environ["BOUBOU_PUBLIC_VOICES"] = json.dumps(catalog)
             with patch.object(server, "create_app", server.create_app):
                 entry["voice"].read_aloud()
                 assert "BOUBOU_PUBLIC_VOICES" not in os.environ
                 for language in languages:
-                    case = check(len(names) > 1, Path(directory), language)
+                    case = check(handler, names, Path(directory), language)
                     asyncio.run(asyncio.wait_for(case, timeout=20))
 
-        launch(["Kiki"], "english")
+        launch(Kitten, ["Kiki"], "english")
         if named:
+            # An external model's default is a public ID, never a speaker named "Default".
+            launch(Qwen, ["Default"], "english")
             # A subset deliberately omits one of Qwen's built-in speakers.
-            launch(["Ryan", "Vivian", "Serena"], "english", "german")
+            launch(Qwen, ["Ryan", "Vivian", "Serena"], "english", "german")
             lookup.assert_not_called()

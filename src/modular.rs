@@ -547,18 +547,113 @@ impl Voices {
         }
     }
 
-    pub fn serve(model: profiles::Model, selected: Option<profiles::Voice>) -> Self {
+    pub fn serve(
+        model: profiles::Model,
+        selected: Option<profiles::Voice>,
+        language: Option<&str>,
+        pipeline: &[String],
+        cache: &Path,
+    ) -> Self {
         // Never consult the folder again. A renamed or removed entry is still private.
         // Keep the chosen recognizer, but don't configure a clone even for warmup.
         if model.library_voice(selected.as_ref().map(|(name, _)| name.as_str())) {
             return Self::default();
         }
         Self {
-            public: Some(voices(model.id(), selected.as_ref())),
+            public: public_voices(model, selected.as_ref(), language, pipeline, cache),
             selected,
             readers: Vec::new(),
         }
     }
+}
+
+/// Pipeline flags follow --voice. Keep the original arguments and downloads, but
+/// publish only speakers the active synthesizer can actually select.
+fn public_voices(
+    model: profiles::Model,
+    selected: Option<&profiles::Voice>,
+    language: Option<&str>,
+    pipeline: &[String],
+    cache: &Path,
+) -> Option<String> {
+    let id = model.id();
+    let option = |name: &str| {
+        pipeline.iter().enumerate().rev().find_map(|(i, arg)| {
+            let flag = arg.strip_prefix("--")?;
+            let (key, value) = match flag.split_once('=') {
+                Some(pair) => pair,
+                None => (flag, pipeline.get(i + 1)?.as_str()),
+            };
+            // Both runners accept hyphens, underscores and unambiguous prefixes.
+            (!key.is_empty() && name.starts_with(&key.replace('-', "_"))).then_some(value)
+        })
+    };
+    let family = id.split(':').next()?;
+    let preset = match family {
+        "qwen3-tts" => "qwen3",
+        "kitten-tts" => "kitten",
+        "pocket-tts" => "pocket",
+        "chattts" => "chatTTS",
+        "mms-tts" => "facebookMMS",
+        other => other,
+    };
+    let active = option("tts").unwrap_or(preset);
+    // A reference or voice file is not a public speaker. Never copy a path or
+    // arbitrary model-specific name into the response or the public catalog.
+    let private = match active {
+        "qwen3" => option("qwen3_tts_ref_audio").or_else(|| option("qwen3_tts_ref_spk")),
+        "omnivoice" => option("omnivoice_ref_audio")
+            .or_else(|| option("omnivoice_ref_voices_dir"))
+            .or_else(|| option("omnivoice_voice_clone_prompt")),
+        "pocket" => {
+            option("pocket_tts_voice").filter(|name| !profiles::POCKET_VOICES.contains(name))
+        }
+        "drama3" => option("drama3_ref_audio"),
+        "irodori" => option("irodori_ref_audio"),
+        _ => None,
+    };
+    if private.is_some() {
+        return None;
+    }
+    let prefix = match active {
+        "qwen3" | "phonon" | "supertonic" | "pocket" => format!("{active}_tts"),
+        _ => active.to_owned(),
+    };
+    let custom =
+        || json!({"voices":[{"id":"default","name":"Default","languages":[]}]}).to_string();
+    if active != preset || option(&format!("{prefix}_model_name")).is_some() {
+        return Some(custom());
+    }
+    let field = if active == "qwen3" {
+        "speaker"
+    } else {
+        "voice"
+    };
+    let Some(name) = option(&format!("{prefix}_{field}")) else {
+        return Some(voices(id, selected));
+    };
+    // A raw Qwen speaker option doesn't change the recognizer or name a clone.
+    let choice = if active == "qwen3" {
+        profiles::VOICES
+            .into_iter()
+            .find(|(speaker, _)| speaker.eq_ignore_ascii_case(name))
+            .map(|(speaker, own)| {
+                (
+                    speaker.to_owned(),
+                    selected.filter(|_| language.is_some()).map_or(own, |v| v.1),
+                )
+            })
+    } else {
+        model
+            .voiced(Some(name), language, cache)
+            .ok()
+            .and_then(|(_, voice)| voice)
+    };
+    Some(
+        choice
+            .as_ref()
+            .map_or_else(custom, |voice| voices(id, Some(voice))),
+    )
 }
 
 /// What `GET /v1/audio/voices` answers for a model: the voices a text to read aloud can name,
@@ -1082,6 +1177,99 @@ mod tests {
     }
 
     #[test]
+    fn public_voices_follow_the_final_active_speaker_without_rewriting_startup() {
+        let cache = env::temp_dir().join(format!("boubou-speakers-{}", std::process::id()));
+        let catalog = |id, voice, language, pipeline: &str| {
+            let (model, selected) = profiles::Model::Modular(id)
+                .voiced(voice, language, &cache)
+                .unwrap();
+            let args = shlex::split(pipeline).unwrap();
+            let setup = Voices::serve(model, selected.clone(), language, &args, &cache);
+            assert_eq!(setup.selected, selected);
+            let mut worker = Command::new("python3");
+            setup.configure(&mut worker, model.id(), &cache, language.is_some());
+            let listed = setup.public.unwrap();
+            assert!(worker.get_envs().any(|(key, value)| {
+                key == "BOUBOU_PUBLIC_VOICES" && value == Some(listed.as_ref())
+            }));
+            serde_json::from_str::<serde_json::Value>(&listed).unwrap()["voices"].clone()
+        };
+        let qwen = "qwen3-tts:0.6b-customvoice";
+        for (speaker, _) in profiles::VOICES {
+            let args = format!("--qwen3_tts_speaker Aiden --qwen3-tts-speaker={speaker}");
+            let list = catalog(qwen, Some("Ryan"), None, &args);
+            assert_eq!(list[0]["name"], speaker);
+            assert_eq!(list[0]["id"], speaker.to_ascii_lowercase());
+            assert_eq!(list.as_array().unwrap().len(), profiles::VOICES.len());
+        }
+        let args = "--qwen3_tts_speaker vIvIaN --kitten_voice Luna --stt whisper";
+        assert_eq!(catalog(qwen, None, None, args)[0]["id"], "vivian");
+        let list = catalog(qwen, Some("Ryan"), Some("de"), args);
+        assert_eq!(list[0]["languages"][0]["code"], "de");
+
+        let kitten = "kitten-tts:nano-0.8-int8";
+        let args = "--kitten_voice Leo --kitten-voice=Luna";
+        let list = catalog(kitten, Some("Kiki"), None, args);
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["id"], "luna");
+        let args = "--kitten_voice Leo --kitten-voic=Luna";
+        assert_eq!(catalog(kitten, None, None, args)[0]["id"], "luna");
+        let args = "--tts=kitten --qwen3-tts-speaker Vivian --stt whisper";
+        assert_eq!(catalog(kitten, Some("Kiki"), None, args)[0]["id"], "kiki");
+        for (id, args, expected) in [
+            (kitten, "--kitten_voice expr-voice-3-f", "luna"),
+            (
+                "kitten-tts:mini-0.1",
+                "--kitten-voice expr-voice-3-f",
+                "expr-voice-3-f",
+            ),
+            ("kokoro:82m", "--kokoro_voice ef_dora", "ef_dora"),
+            ("pocket-tts:french_24l", "--pocket-tts-voice lola", "lola"),
+            ("supertonic:3", "--supertonic_tts_voice F2", "f2"),
+            (
+                "phonon:31m-en",
+                "--phonon-tts-voice 'Old Mortlake'",
+                "old mortlake",
+            ),
+        ] {
+            let list = catalog(id, None, None, args);
+            assert_eq!(list.as_array().unwrap().len(), 1);
+            assert_eq!(list[0]["id"], expected);
+        }
+        assert!(!cache.exists());
+    }
+
+    #[test]
+    fn pipeline_overrides_cannot_publish_paths_or_inherit_another_models_speakers() {
+        let model = profiles::Model::Modular("qwen3-tts:0.6b-customvoice");
+        let cache = env::temp_dir().join(format!("boubou-speaker-paths-{}", std::process::id()));
+        let list = |options: &str| {
+            let args = shlex::split(options).unwrap();
+            Voices::serve(model, None, None, &args, &cache).public
+        };
+        for args in [
+            "--tts kitten --kitten_voice Luna",
+            "--qwen3-tts-model-name=/other/model --qwen3_tts_speaker private",
+            "--qwen3_tts_speaker private",
+        ] {
+            let body: serde_json::Value = serde_json::from_str(&list(args).unwrap()).unwrap();
+            assert_eq!(
+                body["voices"],
+                json!([{"id":"default","name":"Default","languages":[]}])
+            );
+        }
+        assert!(list("--qwen3_tts_ref_audio /private.wav").is_none());
+        assert!(list("--tts=pocket --pocket-tts-voice=/private.wav").is_none());
+        assert!(list("--tts omnivoice --omnivoice_voice_clone_prompt private").is_none());
+        assert!(
+            list("--pocket_tts_voice /private.wav")
+                .unwrap()
+                .contains("ryan")
+        );
+        assert!(!cache.exists());
+    }
+
+    #[test]
     fn serve_keeps_the_library_out_of_model_selection_and_the_runner() {
         let cache = env::temp_dir().join(format!("boubou-private-{}", std::process::id()));
         let folder = cache.join("voices");
@@ -1130,10 +1318,10 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
         // A rename during startup must neither make the old choice public nor cause
         // a built-in selection to rescan the library and repair the renamed entry.
         fs::rename(folder.join("sample.wav"), folder.join("later.wav")).unwrap();
-        let private = Voices::serve(whisper, selected);
+        let private = Voices::serve(whisper, selected, None, &[], &cache);
         assert!(private.public.is_none());
         let (_, selected) = model.voiced(Some("RyAn"), None, &cache).unwrap();
-        let built_in = Voices::serve(model, selected);
+        let built_in = Voices::serve(model, selected, None, &[], &cache);
         let list: serde_json::Value =
             serde_json::from_str(built_in.public.as_ref().unwrap()).unwrap();
         assert_eq!(list["voices"][0]["id"], "ryan");
@@ -1381,7 +1569,7 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
             let voice = voice.map(|name| (name.to_owned(), "French"));
             let files = needed(
                 id,
-                &Voices::serve(profiles::Model::Modular(id), voice),
+                &Voices::serve(profiles::Model::Modular(id), voice, None, &[], &cache),
                 &root,
             )?;
             Ok(files

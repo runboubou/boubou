@@ -1135,6 +1135,9 @@ def read_aloud():
                     return invalid("voice", "Choose a listed voice.", "voice_not_found")
                 # Keep the startup language as well as its speaker on fallback.
                 selected, speaker = default, None
+            elif selected == "default":
+                # This ID denotes the configured voice, even for an external model.
+                speaker = None
             else:
                 speaker = voices[selected]
             await asyncio.to_thread(wait_for_idle, unit)

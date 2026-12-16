@@ -34,6 +34,8 @@ For that fallback, independently verify that you trust the local installation an
 
 With a built-in default, `GET /audio/voices` lists the available speakers, default first. For `POST /audio/speech`, set `voice` to a listed `id` string. Only ASCII letter case can differ. This also works when the list has one entry. Adding, renaming or replacing a local recording leaves the list and the reading unchanged.
 
+The last speaker option for the active synthesizer sets the default. For example, `--voice Kiki --kitten_voice Luna` on KittenTTS 0.8 lists only `luna`. Replacing the synthesizer or its model exposes only `default`, which keeps the configured voice. A reference recording or a private voice stays [restricted](#private-voices).
+
 By default, a missing, blank or unlisted ID uses the first voice for the entire reading. Set the JSON boolean `strict_voice` to `true` to reject these requests before synthesis with `400 voice_not_found` and `error.param` set to `voice`. A private name behaves exactly like an unknown one. Send `voice` and `strict_voice` at most once each.
 
 Every successful reading returns the canonical ID in `Boubou-Voice`, including streamed WAV and PCM. Check the header before playback. Older servers can ignore `strict_voice`, so use this example only with a server known to support it. A [discovery fallback](#discover-before-recording) alone cannot establish that.
@@ -55,9 +57,11 @@ with OpenAI(base_url="http://127.0.0.1:2682/v1", api_key="unused", max_retries=0
     wav = reply.content
 ```
 
-If the owner starts `serve` with a cloned voice, `/audio/voices`, `/audio/speech` and the `/realtime` handshake return `403 voice_access_denied` after transport and credential checks. The phone page keeps its own sign-in rules and an authenticated `/talk` connection is refused too. API keys and robot approvals never share a recording. `GET /models` and `POST /audio/transcriptions` remain available with their usual access checks.
+### Private voices
 
-For apps and phones, restart `serve` with a built-in voice or omit `--voice`. To talk with a clone on the Mac, use the local `run` command printed by `boubou voices`.
+If the owner starts `serve` with a cloned voice or supplies a reference recording to the speech pipeline, `/audio/voices`, `/audio/speech` and the `/realtime` handshake return `403 voice_access_denied` after transport and credential checks. The phone page keeps its own sign-in rules and an authenticated `/talk` connection is refused too. API keys and robot approvals never share a recording. `GET /models` and `POST /audio/transcriptions` remain available with their usual access checks.
+
+For apps and phones, remove any reference recording options and restart `serve` with a built-in voice or omit `--voice`. To talk with a clone on the Mac, use the local `run` command printed by `boubou voices`.
 
 ## Choosing a connection
 

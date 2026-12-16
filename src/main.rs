@@ -588,7 +588,8 @@ fn run() -> Result<()> {
                 )
             };
             let (model, voice) = model.voiced(voice.as_deref(), language.as_deref(), &cache)?;
-            let voices = modular::Voices::serve(model, voice);
+            let voices =
+                modular::Voices::serve(model, voice, language.as_deref(), &pipeline, &cache);
             let _checklist = checklist(command, check.take(), model, &voices, &cache, true);
             match model {
                 profiles::Model::Liquid(profile) => {
