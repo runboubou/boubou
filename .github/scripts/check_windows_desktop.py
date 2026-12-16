@@ -1,5 +1,6 @@
 """Run the Windows desktop owner: one per user, no console, one icon that survives an Explorer
-restart, Start with Windows on only at the first launch, and it quits when asked."""
+restart, Start with Windows on only at the first launch, a second launch that opens its menu, and
+it quits when asked."""
 
 import ctypes
 import os
@@ -17,6 +18,9 @@ RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 OWN = r"Software\BouBou"
 OFFERED = "StartWithWindowsOffered"
 WM_CLOSE = 0x0010
+WM_KEYDOWN = 0x0100
+VK_ESCAPE = 0x1B
+MENU_CLASS = "#32768"
 IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -28,6 +32,8 @@ user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
 user32.RegisterWindowMessageW.restype = wintypes.UINT
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 NIM_MODIFY, NIM_DELETE = 1, 2
@@ -88,6 +94,16 @@ def restore(key, name, saved):
             pass
 
 
+def menu_of(pid):
+    """The visible popup menu that belongs to process `pid`, if any."""
+    menu = user32.FindWindowW(MENU_CLASS, None)
+    if not menu or not user32.IsWindowVisible(menu):
+        return None
+    owner = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(menu, ctypes.byref(owner))
+    return menu if owner.value == pid else None
+
+
 def wait(condition, what, seconds=20):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -133,10 +149,22 @@ def check(exe, data):
     user32.PostMessageW(window, taskbar_created, 0, 0)
     wait(lambda: icon(window, NIM_MODIFY), "the icon after Explorer restarted")
 
-    # A second launch for the same user leaves the owner alone and exits at once.
+    # A second launch for the same user opens the owner's menu, keeps the owner and exits.
+    if menu_of(owner.pid):
+        raise AssertionError("The menu must stay closed until someone asks for it")
     second = start(exe, env)
     if second.wait(timeout=20) != 0:
         raise AssertionError("A second launch must exit successfully")
+    menu = wait(lambda: menu_of(owner.pid), "the menu a second launch opens")
+    # Another launch while the menu is open leaves that menu alone.
+    third = start(exe, env)
+    if third.wait(timeout=20) != 0:
+        raise AssertionError("A launch while the menu is open must exit successfully")
+    time.sleep(1)
+    if menu_of(owner.pid) != menu:
+        raise AssertionError("A launch while the menu is open must keep that menu open")
+    user32.PostMessageW(menu, WM_KEYDOWN, VK_ESCAPE, 0)
+    wait(lambda: not menu_of(owner.pid), "Escape to dismiss the menu")
     if owner.poll() is not None or user32.FindWindowW(CLASS, None) != window:
         raise AssertionError("A second launch must keep the first owner")
 
@@ -164,13 +192,13 @@ def main():
     exe = Path(sys.argv[1]).resolve()
     saved = value(RUN, "BouBou"), value(OWN, OFFERED)
     try:
-        with TemporaryDirectory() as data:
+        with TemporaryDirectory(ignore_cleanup_errors=True) as data:
             check(exe, Path(data))
     finally:
         restore(RUN, "BouBou", saved[0])
         restore(OWN, OFFERED, saved[1])
     print("The desktop owner started once per user, turned Start with Windows on once, kept its"
-          " icon and quit when closed.")
+          " icon, showed its menu to a second launch and quit when closed.")
 
 
 if __name__ == "__main__":

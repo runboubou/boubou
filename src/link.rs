@@ -6,6 +6,7 @@
 mod protocol;
 #[cfg(test)]
 mod tests;
+mod writer;
 
 use crate::{
     audio::{CaptureFrame, Device},
@@ -23,9 +24,9 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, mpsc::Receiver},
-    thread,
     time::{Duration, Instant, SystemTime},
 };
+use writer::Writer;
 
 const HEARTBEAT: Duration = Duration::from_secs(1);
 /// The link closes when the game's status has been missing this long after the welcome.
@@ -1777,7 +1778,7 @@ pub(crate) struct Game {
     /// A launcher secret, separate from the boot token the game sees.
     pub(crate) runner_key: String,
     mailbox: Option<(PathBuf, Option<(u64, SystemTime)>)>,
-    written: String,
+    writer: Writer,
     beat: Instant,
     /// The epoch whose session holds the runner.
     linked: Option<String>,
@@ -1796,7 +1797,7 @@ impl Game {
             link,
             runner_key: token::<16>()?,
             mailbox: None,
-            written: String::new(),
+            writer: Writer::start(writer::attempt)?,
             beat: Instant::now(),
             linked: None,
         })
@@ -1814,27 +1815,91 @@ impl Game {
     /// Runner loss can precede the next mailbox write, even for an already selected
     /// fallback. Try once to deliver final messages under the usual mailbox rules.
     pub fn runner_failed(&mut self, now: Instant) {
-        let (Some((folder, _)), Some(epoch)) = (&self.mailbox, &mut self.link.epoch) else {
+        self.finish(Some(now));
+    }
+
+    /// Join before audio teardown. Its outcome determines which messages finish can deliver.
+    pub(super) fn stop_writing(&mut self) {
+        self.writer.stop();
+    }
+
+    pub(super) fn finish(&mut self, runner_failed: Option<Instant>) {
+        let pending = self.writer.finish();
+        if pending.is_none() && runner_failed.is_none() {
+            return;
+        }
+        let Some((folder, _)) = &self.mailbox else {
             return;
         };
-        epoch.expire_ask(&mut self.link.out, now);
-        let id = match epoch.response.take().map(|response| response.target) {
-            Some(Target::Ask(id)) => Some(id),
-            _ => epoch.ask.take().map(|(ask, _)| ask.id),
+        let Some(epoch) = &mut self.link.epoch else {
+            if pending.is_some() {
+                writer::flush(folder, "[]\n", runner_failed.is_some());
+            }
+            return;
         };
-        if let Some(id) = id {
-            epoch.queue(Body::Answer(Answer::Failed {
-                id,
-                reason: Failure::Error,
-            }));
+        let clear_due = pending.as_deref() == Some("[]\n");
+        let dirty = pending.is_some() && !clear_due;
+        let before = epoch.next_s;
+        if let Some(now) = runner_failed {
+            epoch.expire_ask(&mut self.link.out, now);
+            let id = match epoch.response.take().map(|response| response.target) {
+                Some(Target::Ask(id)) => Some(id),
+                _ => epoch.ask.take().map(|(ask, _)| ask.id),
+            };
+            if let Some(id) = id {
+                epoch.queue(Body::Answer(Answer::Failed {
+                    id,
+                    reason: Failure::Error,
+                }));
+            }
+            if epoch.waiting.iter().any(terminal) {
+                // Admit messages under the usual pause, backlog and ordering rules.
+                let _ = epoch.file(now);
+            }
         }
-        if epoch
-            .waiting
-            .iter()
-            .any(|body| matches!(body, Body::Answer(_) | Body::Say(Say { done: true, .. })))
+
+        let contents = if runner_failed.is_none()
+            && dirty
+            && !epoch
+                .sent
+                .iter()
+                .any(|message| matches!(message.body, Body::Act(_)))
         {
-            let _ = replace(folder, &epoch.file(now));
+            ascii(&epoch.sent) + "\n"
+        } else if epoch
+            .sent
+            .iter()
+            .any(|message| terminal(&message.body) && (dirty || message.s >= before))
+        {
+            let view: Vec<_> = epoch
+                .sent
+                .iter()
+                .filter(|message| {
+                    terminal(&message.body)
+                        || (message.s < before && matches!(message.body, Body::Welcome(_)))
+                })
+                .collect();
+            ascii(&view) + "\n"
+        } else if clear_due {
+            "[]\n".to_owned()
+        } else {
+            return;
+        };
+        writer::flush(folder, &contents, runner_failed.is_some());
+    }
+
+    fn runner_output(
+        writer: &Writer,
+        link: &mut Link,
+        event: &Value,
+        now: Instant,
+    ) -> Option<Vec<i16>> {
+        let was_open = link.epoch.is_some();
+        let pcm = link.runner_event(event, now);
+        if was_open && link.epoch.is_none() {
+            publish(writer, link, "[]\n".into());
         }
+        pcm
     }
 
     /// Push to talk began.
@@ -1886,8 +1951,9 @@ impl Game {
             link.close("the game moved to another folder");
             link.started = false;
             *mailbox = Some((folder.clone(), None));
-            self.written.clear();
+            self.writer.select(folder);
         }
+        let previous = link.epoch.as_ref().map(|epoch| epoch.e.clone());
         if let Some((folder, seen)) = mailbox {
             let path = folder.join("to_boubou.txt");
             if let Ok(meta) = fs::metadata(&path) {
@@ -1909,6 +1975,11 @@ impl Game {
             }
         }
         link.tick(now);
+        if previous.is_some()
+            && previous.as_deref() != link.epoch.as_ref().map(|epoch| epoch.e.as_str())
+        {
+            publish(&self.writer, link, "[]\n".into());
+        }
         if now >= self.beat {
             link.heartbeat(speaker.playing(audio), held);
             self.beat = now + HEARTBEAT;
@@ -1936,7 +2007,9 @@ impl Game {
                 // As in the microphone loop, leave time for keys, heartbeats and deadlines.
                 for _ in 0..64 {
                     let Some(event) = session.read()? else { break };
-                    if let Some(pcm) = link.runner_event(&event, Instant::now()) {
+                    if let Some(pcm) =
+                        Self::runner_output(&self.writer, link, &event, Instant::now())
+                    {
                         speaker.chunks.push_back(pcm);
                     }
                 }
@@ -1959,14 +2032,7 @@ impl Game {
                 }
             }
             let contents = link.file(Instant::now());
-            // A failed write is tried again with the next change: each second's status is one.
-            if contents != self.written {
-                if let Err(error) = replace(folder, &contents) {
-                    link.out
-                        .note(format!("Could not write to_game.json: {error}"));
-                }
-                self.written = contents;
-            }
+            publish(&self.writer, link, contents);
         }
         if (changed || was_configuring) && self.link.session().is_some() {
             if !self.configuring() {
@@ -1985,6 +2051,23 @@ impl Game {
     }
 }
 
+impl Drop for Game {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
+
+fn terminal(body: &Body) -> bool {
+    matches!(body, Body::Answer(_) | Body::Say(Say { done: true, .. }))
+}
+
+fn publish(writer: &Writer, link: &mut Link, contents: String) {
+    if let Some(kind) = writer.submit(contents) {
+        link.out
+            .note(format!("Could not write to_game.json: {kind}"));
+    }
+}
+
 fn note(panel: &mut Panel, text: &str) {
     panel.reply_close();
     panel.reply("Game link", text);
@@ -1998,20 +2081,6 @@ fn show(panel: &mut Panel, shown: &mut Vec<Shown>) {
             Shown::Input(text) => panel.heard(&text),
             Shown::Reply(who, text) => panel.reply(&who, &text),
             Shown::ReplyDone => panel.reply_close(),
-        }
-    }
-}
-
-/// Writes `to_game.json.tmp`, then replaces `to_game.json` with it. A reader holding the file
-/// open makes the replace fail on Windows, so it is retried every 20 ms for up to 500 ms.
-fn replace(folder: &Path, contents: &str) -> std::io::Result<()> {
-    let temporary = folder.join("to_game.json.tmp");
-    fs::write(&temporary, contents)?;
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        match fs::rename(&temporary, folder.join("to_game.json")) {
-            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            result => return result,
         }
     }
 }

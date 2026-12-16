@@ -1,6 +1,6 @@
 //! The Windows owner. It claims this user's desktop lock before touching anything else, so a
-//! second launch leaves the first one alone. It turns Start with Windows on at the first launch,
-//! then waits in the notification area until Quit.
+//! second launch only asks the first one to show itself. It turns Start with Windows on at the
+//! first launch, then waits in the notification area until Quit.
 
 mod startup;
 mod tray;
@@ -17,8 +17,11 @@ pub fn main() -> ExitCode {
     // No console: standard handles may be closed, so failures only set the exit code.
     let _owner = match data_folder().and_then(|folder| Owner::claim(&folder)) {
         Ok(Some(owner)) => owner,
-        // Another BouBou already runs for this user.
-        Ok(None) => return ExitCode::SUCCESS,
+        // Another BouBou already runs for this user: show it instead.
+        Ok(None) => {
+            tray::reveal();
+            return ExitCode::SUCCESS;
+        }
         Err(_) => return ExitCode::FAILURE,
     };
     // Best effort: a registry failure must not keep BouBou out of the notification area.
