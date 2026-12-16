@@ -153,6 +153,37 @@ NLTK to that directory, imports and returns the pipeline, and keeps the
 compiler cache outside the installation. Missing or damaged data stops
 startup even when the user has another copy.
 
+### Review the Windows wheels offline
+
+Keep the [locked wheels](requirements.lock) in a separate directory. To
+fetch them on a connected build machine, use the same selection as the
+[runtime builder](build_runtime.py).
+
+```sh
+python3.11 -I -m pip --isolated --disable-pip-version-check download \
+  --platform win_amd64 --python-version 3.11 --implementation cp --abi cp311 \
+  --only-binary=:all: --require-hashes --no-deps -r packaging/qwen/windows/requirements.lock -d wheels
+```
+
+Run the [inventory builder](build_wheel_inventory.py) offline with host
+Python 3.11 from the checkout that staged `py/`. Choose a new output
+directory outside both inputs.
+
+```sh
+python3.11 -B packaging/qwen/windows/build_wheel_inventory.py wheels py review
+```
+
+`review/inventory.json` maps each verified wheel to its installed files
+relative to `py/`. A `deps.zip` entry names its `member`. The report lists
+omissions, the scikit-learn edit, shipped DLLs, PYDs and EXEs, and BouBou
+helpers separately. Follow each `license_files` or `notice_candidates`
+digest to the original bytes in `review/texts/<sha256>`. Filename matches
+are only candidates. Check `without_license_file` for packages with no
+declared text and their native file counts.
+
+Review stays pending. The inventory grants no redistribution approval.
+The interpreter, non-wheel assets and embedded libraries need separate review.
+
 ### Run the private Realtime service
 
 Install the private Python in `py/`. Put the server in `llm/`, Qwen in
