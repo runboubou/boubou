@@ -111,10 +111,12 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertFalse(list(self.output.rglob("*.onnx")))
         self.assertEqual(self.model.read_bytes(), b"test graph")
 
-    def test_shared_voice_helper_is_unchanged(self):
+    def test_staged_runner_and_shared_voice_helper(self):
         self.mock_inputs()
         build_runtime.build(self.output)
         site = self.output / "Lib/site-packages"
+        self.assertEqual((site / "boubou_runner.py").read_bytes(),
+                         (build_runtime.HERE / "boubou_runner.py").read_bytes())
         self.assertEqual((site / "boubou_voice.py").read_bytes(),
                          (Path(__file__).resolve().parents[1] / "voice.py").read_bytes())
 
