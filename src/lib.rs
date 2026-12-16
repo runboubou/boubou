@@ -1,9 +1,6 @@
-// macOS compiles every module, so its build is the authoritative dead-code check.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 // On Linux, items used only by the macOS menu and audio helper are expected to be unused.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-compile_error!("Boubou supports macOS and Linux.");
+#![cfg_attr(target_os = "linux", allow(dead_code))]
 
 mod assets;
 mod audio;
@@ -199,7 +196,7 @@ enum Action {
     },
 }
 
-fn main() {
+pub fn run_cli() {
     let code = match run() {
         Ok(()) => 0,
         Err(error) if error.is::<Cancelled>() => 130,
