@@ -4,25 +4,29 @@
 use super::startup::{self, Keys, Startup};
 use std::{
     io, mem, ptr,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    thread,
+    time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Shell::{
             NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETFOCUS,
             NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
-            NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
+            NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
+            ShellExecuteW,
         },
         WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DestroyWindow, DispatchMessageW, GetMessageW, IDI_APPLICATION, LoadIconW, MF_CHECKED,
-            MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-            RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
-            TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-            TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL,
-            WNDCLASSEXW, WS_OVERLAPPED,
+            AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
+            DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
+            GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+            IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+            PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
+            SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
+            TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+            WM_ENDSESSION, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
         },
     },
 };
@@ -33,6 +37,8 @@ const CLASS: &str = "BouBou.Desktop";
 const NAME: &str = "BouBou menu";
 const ICON_ID: u32 = 1;
 const ICON_EVENT: u32 = WM_APP + 1;
+/// A second launch asks the owner to show itself.
+const REVEAL: u32 = WM_APP + 2;
 const QUIT: usize = 1;
 const START_WITH_WINDOWS: usize = 2;
 /// Enter or Space on the focused icon.
@@ -40,6 +46,17 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
 /// Explorer broadcasts this after it restarts, when every icon must be added again.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// While the menu is open, its loop still dispatches messages; a second request does nothing.
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// What opened the menu decides where focus goes when it is dismissed.
+#[derive(Clone, Copy)]
+enum From {
+    /// The icon, which gets keyboard focus back.
+    Icon,
+    /// A second launch, which hands focus back to the window the person was using.
+    Launch,
+}
 
 /// Shows the icon and runs the message loop until Quit or the end of the session.
 pub(super) fn run() -> io::Result<()> {
@@ -96,6 +113,28 @@ pub(super) fn run() -> io::Result<()> {
     }
 }
 
+/// Asks the running owner to open its menu, for a second launch. Waits briefly while the owner
+/// is still creating its window; `false` if it never appears.
+pub(super) fn reveal() -> bool {
+    let class = wide(CLASS);
+    for _ in 0..50 {
+        // SAFETY: the class name is NUL-terminated and outlives the calls.
+        unsafe {
+            let window = FindWindowW(class.as_ptr(), ptr::null());
+            if !window.is_null() {
+                // A launch the person started may hand the foreground to the owner, so the menu
+                // closes when they click elsewhere.
+                let mut owner = 0;
+                GetWindowThreadProcessId(window, &mut owner);
+                AllowSetForegroundWindow(owner);
+                return PostMessageW(window, REVEAL, 0, 0) != 0;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 unsafe extern "system" fn procedure(
     window: HWND,
     message: u32,
@@ -113,8 +152,12 @@ unsafe extern "system" fn procedure(
                         x: (wparam & 0xffff) as i16 as i32,
                         y: ((wparam >> 16) & 0xffff) as i16 as i32,
                     };
-                    show_menu(window, at);
+                    show_menu(window, at, From::Icon);
                 }
+                0
+            }
+            REVEAL => {
+                show_menu(window, anchor(window), From::Launch);
                 0
             }
             WM_CLOSE => {
@@ -141,7 +184,16 @@ unsafe extern "system" fn procedure(
 
 /// The compact menu: the name, Start with Windows, then Quit. Escape or a click elsewhere
 /// dismisses it.
-unsafe fn show_menu(window: HWND, at: POINT) {
+unsafe fn show_menu(window: HWND, at: POINT, from: From) {
+    if MENU_OPEN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: called on the window's thread, as `show_menu` is.
+    unsafe { track_menu(window, at, from) };
+    MENU_OPEN.store(false, Ordering::Relaxed);
+}
+
+unsafe fn track_menu(window: HWND, at: POINT, from: From) {
     // SAFETY: the menu is created, shown and destroyed here, on the window's thread.
     unsafe {
         let menu = CreatePopupMenu();
@@ -171,6 +223,7 @@ unsafe fn show_menu(window: HWND, at: POINT) {
         AppendMenuW(menu, MF_STRING, QUIT, quit.as_ptr());
         // A notification-area menu must belong to the foreground window to close when the
         // person clicks elsewhere.
+        let previous = GetForegroundWindow();
         SetForegroundWindow(window);
         let chosen = TrackPopupMenuEx(
             menu,
@@ -187,10 +240,16 @@ unsafe fn show_menu(window: HWND, at: POINT) {
                 PostMessageW(window, WM_CLOSE, 0, 0);
             }
             START_WITH_WINDOWS => toggle_startup(window, &keys, startup),
-            _ => {
-                // Return keyboard focus to the icon after Escape.
-                notify(window, NIM_SETFOCUS, |_| {});
-            }
+            // A click elsewhere already moved the foreground where the person wanted it. After
+            // Escape, BouBou still has it: give it back to the window a second launch came
+            // from, or to the icon.
+            _ if GetForegroundWindow() != window => {}
+            _ => match from {
+                From::Launch if !previous.is_null() && previous != window => {
+                    SetForegroundWindow(previous);
+                }
+                From::Icon | From::Launch => notify(window, NIM_SETFOCUS, |_| {}),
+            },
         }
     }
 }
@@ -216,6 +275,32 @@ fn toggle_startup(window: HWND, keys: &Keys, current: Startup) {
             Ok(())
         }
     };
+}
+
+/// The middle of the icon, or the pointer when the shell cannot place the icon.
+unsafe fn anchor(window: HWND) -> POINT {
+    // SAFETY: both structures are plain data of their declared sizes.
+    unsafe {
+        let icon = NOTIFYICONIDENTIFIER {
+            cbSize: mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: window,
+            uID: ICON_ID,
+            ..mem::zeroed()
+        };
+        let mut rect: RECT = mem::zeroed();
+        if Shell_NotifyIconGetRect(&icon, &mut rect) >= 0
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            return POINT {
+                x: rect.left + (rect.right - rect.left) / 2,
+                y: rect.top + (rect.bottom - rect.top) / 2,
+            };
+        }
+        let mut at: POINT = mem::zeroed();
+        GetCursorPos(&mut at);
+        at
+    }
 }
 
 unsafe fn add_icon(window: HWND) {
