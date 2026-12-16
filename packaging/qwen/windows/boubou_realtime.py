@@ -188,12 +188,13 @@ def _server(runner, stopping, failed):
                     await self.lifespan.shutdown()
                 raise
 
-        async def shutdown(self, sockets):
+        async def _wait_tasks_to_complete(self):
             try:
-                await super().shutdown(sockets)
+                await super()._wait_tasks_to_complete()
             finally:
-                # Uvicorn cancels tasks at the grace limit, but a transport
-                # can still be flushing to a peer that stopped reading.
+                # Uvicorn 0.57.0 limits this wait, then shuts down the lifespan.
+                # Release stalled writes first. The router closes its session
+                # during lifespan shutdown and can wait on the same writer.
                 for connection in self.server_state.connections:
                     connection.transport.abort()
 

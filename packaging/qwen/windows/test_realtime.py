@@ -201,7 +201,7 @@ def check_service(case, options):
     sock = Listener()
     sock.bind(("127.0.0.1", 0))
     address = sock.getsockname()
-    owner, release, shutdown = Event(), Event(), Event()
+    owner, release, shutdown, blocked = Event(), Event(), Event(), Event()
     key = options["runner_key"]
     application = boubou_realtime.application
     make_server = boubou_realtime._server
@@ -229,6 +229,13 @@ def check_service(case, options):
                     assert scope["client"][0] == "127.0.0.1" and scope["scheme"] == "ws"
 
                 async def forward(event):
+                    if (case == "lost" and event["type"] == "websocket.send"
+                            and json.loads(event["text"])["type"] == "session.updated"):
+                        # A full write buffer blocks the send and defers the transport's close.
+                        connection, = server.server_state.connections
+                        connection.pause_writing()
+                        connection.transport.close = Mock()
+                        blocked.set()
                     if event["type"] == "lifespan.startup.complete":
                         assert not listening() and len(workers) == 6
                         assert all(thread.is_alive() for thread in workers)
@@ -298,9 +305,8 @@ def check_service(case, options):
                         runner.stop_event.set()
                     elif case == "lost":
                         listener, = server.servers
-                        connection, = server.server_state.connections
-                        # Model a blocked write that keeps close() from releasing the peer.
-                        connection.transport.close = Mock()
+                        ws.send(json.dumps({"type": "session.update", "session": {"type": "realtime"}}))
+                        assert blocked.wait(5)
                         listener.get_loop().call_soon_threadsafe(listener.close)
                     else:
                         release.set()
