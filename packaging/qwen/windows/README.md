@@ -16,8 +16,12 @@ python3.11 -B packaging/qwen/windows/build_archive.py \
 
 The six builders stage `py/`, `llm/`, `model/`, `stt/`, `tts/` and `vad/`.
 One rename publishes `t1/runner.tar.gz` and `t1/index.json` together.
-Extract the full archive with a standard tar reader. For reproducible
-bytes, use the same staged contents and build toolchain.
+For reproducible bytes, use the same staged contents and build toolchain.
+
+Extract the full archive with a tar reader that handles concatenated gzip
+members. Python's default `tarfile.open(path)` reads them all. For streaming,
+pass a `gzip.open(path, "rb")` stream to `tarfile.open(fileobj=stream, mode="r|")`.
+Python 3.11's `r|gz` mode stops after the first member.
 
 The unsigned version 1 index records the T1 profile, archive `size` and
 `sha256`, and total `installed_size` in bytes. Each item in `entries` gives

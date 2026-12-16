@@ -57,6 +57,11 @@ class ArchiveTest(unittest.TestCase):
         with tarfile.open(self.output / "runner.tar.gz") as archive:
             self.assertEqual(archive.getnames(), sorted(FILES))
             archive.extractall(moved, filter="data")
+        with (
+            gzip.open(self.output / "runner.tar.gz", "rb") as stream,
+            tarfile.open(fileobj=stream, mode="r|") as archive,
+        ):
+            self.assertEqual({item.name: archive.extractfile(item).read() for item in archive}, FILES)
         for name, expected in FILES.items():
             path = moved / name
             self.assertEqual(path.read_bytes(), expected)
