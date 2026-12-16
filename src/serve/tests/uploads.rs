@@ -626,7 +626,7 @@ fn eight_posts_wait_their_turn_and_a_ninth_is_told_to_retry() {
 }
 
 #[test]
-fn a_post_that_waits_too_long_is_refused_without_reaching_the_runner() {
+fn a_post_waits_only_behind_posts_and_not_too_long() {
     let cache = cache();
     let runner = QueuedRunner::new();
     let (door, links) = loopback(&cache, offers(runner.address), false);
@@ -637,6 +637,33 @@ fn a_post_that_waits_too_long_is_refused_without_reaching_the_runner() {
          Content-Length: 2\r\n\r\nab",
         key(link)
     );
+
+    // Behind a conversation, every POST is busy at once, however many arrive together.
+    let mut phone = plain(link, key(link)).unwrap();
+    let remote = wait(&door);
+    {
+        let desk = door.desk.upgrade().unwrap();
+        let turn = desk.turn(&mut io::empty(), &mut Vec::new()).unwrap();
+        assert!(matches!(turn, Err(Refusal::Busy)));
+    }
+    let burst: Vec<_> = (0..MAX_WAITING + 4)
+        .map(|_| {
+            let post = post.clone();
+            let link = link.clone();
+            thread::spawn(move || request(&link, &post))
+        })
+        .collect();
+    for reply in burst {
+        api_error(&reply.join().unwrap(), 409, "busy");
+    }
+    phone.close(None).unwrap();
+    drop((phone, remote));
+    line_holds(&door, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while door.desk.upgrade().unwrap().seated.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "The visit never left");
+        thread::sleep(Duration::from_millis(2));
+    }
 
     // Behind another POST, a waiter gives up after the queue deadline.
     let active = TcpStream::connect(address(link)).unwrap();

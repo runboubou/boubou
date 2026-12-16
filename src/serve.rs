@@ -105,6 +105,8 @@ struct Desk {
     require_key: bool,
     /// Set while someone is talking, or a text is being read aloud.
     seated: AtomicBool,
+    /// Set while the seat belongs to a conversation, which no audio POST waits behind.
+    visiting: AtomicBool,
     /// The texts to read aloud, by the thread that answers each, in the order they came. The
     /// first is being read. A program sends the sentences of a reply together.
     line: Mutex<VecDeque<ThreadId>>,
@@ -117,8 +119,10 @@ struct Desk {
 }
 
 impl Desk {
-    fn seat(self: &Arc<Self>) -> Option<Seat> {
-        (!self.seated.swap(true, Ordering::SeqCst)).then(|| Seat(Arc::clone(self)))
+    fn seat(self: &Arc<Self>, visit: bool) -> Option<Seat> {
+        let seat = (!self.seated.swap(true, Ordering::SeqCst)).then(|| Seat(Arc::clone(self)))?;
+        self.visiting.store(visit, Ordering::SeqCst);
+        Some(seat)
     }
 
     /// Keep the connection available for a final check when the person answers, even
@@ -187,6 +191,9 @@ impl Desk {
         let me = thread::current().id();
         {
             let mut line = self.line.lock().unwrap();
+            if self.visiting.load(Ordering::SeqCst) {
+                return Ok(Err(Refusal::Busy));
+            }
             if line.len() > MAX_WAITING {
                 return Ok(Err(Refusal::QueueFull));
             }
@@ -356,6 +363,7 @@ struct Seat(Arc<Desk>);
 
 impl Drop for Seat {
     fn drop(&mut self) {
+        self.0.visiting.store(false, Ordering::SeqCst);
         self.0.seated.store(false, Ordering::SeqCst);
     }
 }
@@ -797,6 +805,7 @@ impl Door {
             key,
             require_key,
             seated: AtomicBool::new(false),
+            visiting: AtomicBool::new(false),
             line: Mutex::default(),
             identity,
             service,
@@ -1643,7 +1652,7 @@ fn answer(
                         Ok(turn) => turn,
                         Err(reason) => return refuse(reason, &mut stream),
                     };
-                    let Some(_seat) = desk.seat() else {
+                    let Some(_seat) = desk.seat(false) else {
                         drop(turn);
                         return refuse(Refusal::Busy, &mut stream);
                     };
@@ -1682,7 +1691,7 @@ fn answer(
         if approval.as_ref().is_some_and(|a| !a.allows()) {
             return refuse(Refusal::DeviceDenied, &mut stream);
         }
-        let Some(_seat) = desk.seat() else {
+        let Some(_seat) = desk.seat(true) else {
             return refuse(Refusal::Busy, &mut stream);
         };
         let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), Some(realtime));
@@ -1728,7 +1737,7 @@ fn answer(
         }
         _ => return respond(&mut stream, "404 Not Found", "text/html", cors, Some("")),
     };
-    let Some(seat) = desk.seat() else {
+    let Some(seat) = desk.seat(true) else {
         return respond(&mut stream, "409 Conflict", "text/html", cors, Some(""));
     };
     write!(
