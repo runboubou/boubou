@@ -12,6 +12,7 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 from tempfile import TemporaryDirectory
+from threading import Event
 
 import build_llama
 import cuda_device
@@ -39,6 +40,13 @@ class Server:
     base_url: str
     api_key: str
     process: subprocess.Popen
+
+
+@dataclass(repr=False)
+class Supervision:
+    """Share the child with the service watchdog before startup finishes."""
+    closing: Event
+    process: subprocess.Popen | None = None
 
 
 def _startup_port(stream):
@@ -151,7 +159,7 @@ def _ready(process, port, key, workers):
 
 
 @contextmanager
-def launch(server_dir, model_dir, *, luid, node):
+def launch(server_dir, model_dir, *, luid, node, _supervision: Supervision | None = None):
     """Yield the authenticated Responses base URL, key and live child until context exit."""
     with ExitStack() as cleanup:
         try:
@@ -178,6 +186,9 @@ def launch(server_dir, model_dir, *, luid, node):
         cleanup.callback(process.stdout.close)
         cleanup.callback(process.wait)
         cleanup.callback(process.kill)
+        if _supervision is not None:
+            _supervision.process = process
+            cleanup.callback(_supervision.closing.set)
         try:
             port = workers.submit(_startup_port, process.stdout).result(timeout=STARTUP_TIMEOUT)
             workers.submit(_drain, process.stdout)

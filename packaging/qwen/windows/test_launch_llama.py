@@ -10,6 +10,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 
 import build_llama
@@ -268,9 +269,18 @@ class LaunchTest(unittest.TestCase):
         self.assert_reaped()
 
     def test_worker_failure_after_spawn_reaps_child(self):
-        with patch.object(launch_llama.ThreadPoolExecutor, "submit", side_effect=RuntimeError("no worker")):
-            with self.assertRaises(RuntimeError), self.launch():
+        supervision = launch_llama.Supervision(Event())
+
+        def fail(*args):
+            self.assertIs(supervision.process, self.child)
+            self.assertFalse(supervision.closing.is_set())
+            raise RuntimeError("no worker")
+
+        with patch.object(launch_llama.ThreadPoolExecutor, "submit", side_effect=fail):
+            launch = launch_llama.launch(self.server, self.model, luid=1234, node=2, _supervision=supervision)
+            with self.assertRaisesRegex(RuntimeError, "no worker"), launch:
                 self.fail("Exposed an unverified endpoint")
+        self.assertTrue(supervision.closing.is_set())
         self.assert_reaped()
 
     def test_timeout_during_loading_and_slow_headers(self):

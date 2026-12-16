@@ -93,7 +93,7 @@ def _prepare(pocket_dir, vad_dir, parakeet_dir, runner_key, link_key):
 
 @contextmanager
 def application(*, server_dir, model_dir, parakeet_dir, pocket_dir, vad_dir, luid, node,
-                runner_key: bytes, link_key: str | None = None):
+                runner_key: bytes, link_key: str | None = None, _supervision=None):
     """Keep the private model alive until the owner has stopped and joined the workers."""
     global _started
     if type(runner_key) is not bytes or not re.fullmatch(b"[0-9a-f]{64}", runner_key):
@@ -115,7 +115,9 @@ def application(*, server_dir, model_dir, parakeet_dir, pocket_dir, vad_dir, lui
 
         def create_model(context, _config):
             nonlocal server, model
-            server = lifetime.enter_context(launch_llama.launch(server_dir, model_dir, luid=luid, node=node))
+            server = lifetime.enter_context(launch_llama.launch(
+                server_dir, model_dir, luid=luid, node=node, _supervision=_supervision,
+            ))
             model = lifetime.enter_context(boubou_responses.handler(
                 server, context.stop_event, context.queue_in, context.queue_out,
                 cancel_scope=context.cancel_scope, speculative_turns=context.speculative_turns,
@@ -144,6 +146,9 @@ def application(*, server_dir, model_dir, parakeet_dir, pocket_dir, vad_dir, lui
                 if handler is not model:
                     lifetime.callback(handler.cleanup)
             lifetime.callback(stop_event.set)
+            if _supervision is not None:
+                # Setup can fail before the caller enters this context.
+                lifetime.callback(_supervision.closing.set)
 
         yield Realtime(app, unit, stop_event, server.process)
 
@@ -233,6 +238,7 @@ def serve(sock: socket.socket, owner_stop: Event, **options):
 def _run(sock, owner_stop, options):
     runner = server = None
     failed, closing, finished = Event(), Event(), Event()
+    supervision = launch_llama.Supervision(closing)
 
     def work(handler):
         try:
@@ -248,7 +254,9 @@ def _run(sock, owner_stop, options):
             # Windows' ProactorEventLoop closes the listener on an accept error.
             if sock.fileno() == -1 or server.lifespan.shutdown_event.is_set():
                 failed.set()
-        if runner is not None and (runner.stop_event.is_set() or runner.model_process.poll() is not None):
+        process = supervision.process
+        if ((runner is not None and runner.stop_event.is_set())
+                or (process is not None and process.poll() is not None)):
             if not closing.is_set():
                 failed.set()
         return failed.is_set() or owner_stop.is_set()
@@ -265,16 +273,17 @@ def _run(sock, owner_stop, options):
         # application cleanup. Never unwind their resources under a live worker.
         if not finished.wait(SHUTDOWN_TIMEOUT):
             try:
-                if runner is not None:
-                    runner.model_process.kill()
+                if supervision.process is not None:
+                    supervision.process.kill()
             finally:
                 os._exit(1)
 
     monitor = Thread(target=watch)
     monitor.start()
     try:
-        with application(**options) as runner, ExitStack() as workers:
+        with application(**options, _supervision=supervision) as runner, ExitStack() as workers:
             try:
+                supervision.process = runner.model_process
                 if len(runner.unit.handlers) != 6:
                     raise RuntimeError
                 server = _server(runner, stopping, failed)

@@ -58,7 +58,7 @@ class RealtimeTest(unittest.TestCase):
             [sys.executable, "-I" if PRIVATE else "-P", "-B", str(Path(__file__).resolve()), case,
              str(http.server_port)], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180,
         )
-        if case == "stuck":
+        if case in ("stuck", "stuck_setup"):
             self.assertEqual(result.returncode, 1, result.stdout)
             self.assertIn(b"retiring model", result.stdout)
         else:
@@ -105,7 +105,7 @@ class RealtimeTest(unittest.TestCase):
 
     def test_service_failures(self):
         for case in ("child", "pipeline", "return", "raise", "partial", "lifespan",
-                     "listen", "lost", "shutdown", "stuck"):
+                     "listen", "lost", "shutdown", "stuck", "stuck_setup"):
             with self.subTest(case=case):
                 self.assertEqual(len(self.run_case(case)), 1)
             self.doCleanups()  # Release this case's model fixture before starting the next interpreter.
@@ -242,9 +242,6 @@ def check_service(case, options):
                 await app(scope, receive, forward)
 
             runner = replace(runner, app=channel)
-            if case == "stuck":
-                boubou_realtime.SHUTDOWN_TIMEOUT = 2
-                runner.model_process.kill.side_effect = lambda: print("retiring model", flush=True)
             for index, handler in enumerate(runner.unit.handlers):
                 def work(run=handler.run, index=index):
                     workers.append(current_thread())
@@ -280,7 +277,7 @@ def check_service(case, options):
           ThreadPoolExecutor(1) as pool):
         service = pool.submit(boubou_realtime.serve, sock, owner, **options)
         try:
-            startup_failure = case in ("partial", "lifespan", "listen", "warmup")
+            startup_failure = case in ("partial", "lifespan", "listen", "warmup", "stuck_setup")
             if not startup_failure:
                 wait_for(listening, STARTUP_TIMEOUT)
                 from websockets.exceptions import ConnectionClosed
@@ -453,6 +450,9 @@ def exercise(case, port):
                     raise AssertionError("Invalid key accepted")
     process = Mock()
     process.poll.return_value = None
+    if case in ("stuck", "stuck_setup"):
+        boubou_realtime.SHUTDOWN_TIMEOUT = 2
+        process.kill.side_effect = lambda: print("retiring model", flush=True)
     original = boubou_speech.prepare
     with ExitStack() as patches:
         if not PRIVATE:
@@ -480,7 +480,7 @@ def exercise(case, port):
             voice = patches.enter_context(patch("pocket_tts.TTSModel.load_model"))
             voice.return_value.sample_rate = 24000
             voice.return_value.generate_audio_stream.return_value = iter([torch.zeros(1536)])
-            if case == "pocket":
+            if case in ("pocket", "stuck_setup"):
                 voice.side_effect = ValueError("private-fixture")
             elif case == "exited":
                 def exit_during_setup(**kwargs):
@@ -494,12 +494,17 @@ def exercise(case, port):
         patches.enter_context(patch.object(boubou_speech, "prepare", prepare))
 
         @contextmanager
-        def launch(server_dir, model_dir, *, luid, node):
+        def launch(server_dir, model_dir, *, luid, node, _supervision=None):
             assert (server_dir, model_dir, luid, node) == (root / "server", root / "model", 42, 2)
+            if _supervision is not None:
+                _supervision.process = process
             try:
                 yield launch_llama.Server(f"http://127.0.0.1:{port}/v1", secrets.token_hex(32), process)
             finally:
                 assert client.call_args.kwargs["http_client"].is_closed
+                if case == "stuck_setup":
+                    # Pocket failed after warmup. Block cleanup before application() can yield.
+                    Event().wait(8)
                 process.poll.return_value = 0
 
         patches.enter_context(patch.object(launch_llama, "launch", launch))
