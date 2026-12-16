@@ -57,6 +57,14 @@ fn handoff_uses_the_selected_adapter_and_new_independent_keys() {
     assert!(standalone.handoff(Adapter::new(1, 0).unwrap(), [0; 628])[79..111] == [0; 32]);
 }
 
+#[test]
+fn an_unstarted_owner_rejects_session_operations() {
+    let mut owner = Owner::default();
+    assert!(owner.connect(std::time::Duration::from_secs(1)).is_err());
+    assert!(owner.read().is_err());
+    assert!(owner.send_event(serde_json::Value::Null).is_err());
+}
+
 // The Python driver observes both processes from outside the host and kills
 // the host itself in the last case. Nothing in this fixture is a CLI command.
 #[test]
