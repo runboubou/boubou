@@ -27,6 +27,7 @@ enum Phase {
     Reloading {
         worker: JoinHandle<Result<Backend>>,
         stopped: Arc<AtomicBool>,
+        notify: bool,
     },
 }
 
@@ -164,8 +165,8 @@ impl Conversation for Liquid {
 
     fn interrupt(&mut self) -> Result<bool> {
         match std::mem::replace(&mut self.phase, Phase::Idle) {
-            Phase::Reloading { worker, stopped } => {
-                self.phase = Phase::Reloading { worker, stopped };
+            phase @ Phase::Reloading { .. } => {
+                self.phase = phase;
                 return Ok(false);
             }
             Phase::Generating { worker, output } => {
@@ -187,7 +188,11 @@ impl Conversation for Liquid {
                         Backend::start(&assets, &cache, &signal)
                             .context("Cannot reload Liquid after interruption")
                     })?;
-                self.phase = Phase::Reloading { worker, stopped };
+                self.phase = Phase::Reloading {
+                    worker,
+                    stopped,
+                    notify: true,
+                };
             }
             Phase::Idle => {}
         }
@@ -206,7 +211,7 @@ impl Conversation for Liquid {
                     thread::sleep(Duration::from_millis(10));
                     return Ok(None);
                 }
-                let Phase::Reloading { worker, .. } =
+                let Phase::Reloading { worker, notify, .. } =
                     std::mem::replace(&mut self.phase, Phase::Idle)
                 else {
                     unreachable!()
@@ -216,7 +221,7 @@ impl Conversation for Liquid {
                         .join()
                         .map_err(|_| anyhow!("Liquid reload worker failed"))??,
                 );
-                Ok(Some(Output::Interrupted))
+                Ok(notify.then_some(Output::Interrupted))
             }
             Phase::Generating { output, .. } => {
                 match output.recv_timeout(Duration::from_millis(10)) {
@@ -246,6 +251,17 @@ impl Conversation for Liquid {
         self.input.clear();
         Ok(())
     }
+
+    fn end_visit(&mut self) -> Result<()> {
+        self.interrupt()?;
+        self.end_input_without_response()?;
+        // Keep reset_context for the next request, but no notices from the old visit.
+        self.context_notice = false;
+        if let Phase::Reloading { notify, .. } = &mut self.phase {
+            *notify = false;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Liquid {
@@ -258,7 +274,9 @@ impl Drop for Liquid {
                 drop(output);
                 let _ = worker.join();
             }
-            Phase::Reloading { worker, stopped } => {
+            Phase::Reloading {
+                worker, stopped, ..
+            } => {
                 stopped.store(true, Ordering::SeqCst);
                 let _ = worker.join();
             }
@@ -618,6 +636,51 @@ http.server.HTTPServer(('127.0.0.1',port),Handler).serve_forever()
             }
         }
         Ok(outputs)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phone_visits_reset_the_first_request_and_discard_partial_and_queued_audio() {
+        let fixture = Fixture::new();
+        let assets = fixture.assets();
+        let backend = Backend::start(&assets, &fixture.0, &AtomicBool::new(false)).unwrap();
+        let mut chat = Liquid::new(assets, fixture.0.clone(), backend);
+        let turn = |chat: &mut Liquid| {
+            assert!(chat.ready_for_audio().unwrap());
+            chat.append_audio(&[2; 320]).unwrap();
+            chat.finish_audio().unwrap();
+        };
+        fixture.mode("complete");
+        for _ in 0..2 {
+            turn(&mut chat);
+            assert!(drain(&mut chat).unwrap().contains(&Output::Done));
+        }
+        chat.end_visit().unwrap();
+        chat.append_audio(&[1; 320]).unwrap();
+        chat.end_visit().unwrap();
+        assert!(chat.finish_audio().is_err());
+        fixture.mode("stale");
+        turn(&mut chat);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(chat.poll().unwrap(), Some(Output::Audio(_))) {
+            assert!(Instant::now() < deadline);
+        }
+        chat.end_visit().unwrap();
+        assert!(!chat.ready_for_audio().unwrap());
+        chat.end_visit().unwrap();
+        assert!(drain(&mut chat).unwrap().is_empty());
+        fixture.mode("complete");
+        turn(&mut chat);
+        assert!(drain(&mut chat).unwrap().contains(&Output::Done));
+        assert_eq!(
+            fixture.requests(),
+            [
+                json!([true, 2]),
+                json!([false, 1]),
+                json!([true, 2]),
+                json!([true, 2])
+            ]
+        );
     }
 
     #[cfg(unix)]

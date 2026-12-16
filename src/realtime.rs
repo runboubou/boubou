@@ -19,6 +19,7 @@ const SESSION_OVERHEAD_TOKENS: usize = 512;
 const TURN_OVERHEAD_TOKENS: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+const FRESH_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 // A looping model gives one sentence whatever the user says and does not recover in that session.
 // Short answers, such as a name, and a reply the user asks to hear again may legitimately repeat.
 const MAX_IDENTICAL_REPLIES: usize = 4;
@@ -30,6 +31,7 @@ enum Phase {
     Renewing {
         worker: JoinHandle<Result<Realtime>>,
         stopped: Arc<AtomicBool>,
+        since: Instant,
     },
     Generating {
         id: Option<String>,
@@ -47,6 +49,7 @@ pub struct Realtime {
     socket: Option<WebSocket<TcpStream>>,
     address: String,
     phase: Phase,
+    between_visits: bool,
     context_tokens: usize,
     interrupted: bool,
     user_samples: usize,
@@ -92,6 +95,7 @@ impl Realtime {
             socket: Some(socket),
             address: address.to_owned(),
             phase: Phase::Idle,
+            between_visits: false,
             context_tokens: SESSION_OVERHEAD_TOKENS,
             interrupted: false,
             user_samples: 0,
@@ -132,6 +136,7 @@ impl Realtime {
         if self.busy() {
             return Ok(false);
         }
+        ensure!(self.socket.is_some(), "Liquid connection is missing");
         if self.user_samples > 0 {
             return Ok(true);
         }
@@ -162,6 +167,25 @@ impl Realtime {
         if self.can_admit(input_tokens) {
             return Ok(true);
         }
+        self.renew()?;
+        Ok(false)
+    }
+
+    /// An interruption keeps the history. A new phone needs a new session, even
+    /// if the previous phone left halfway through an uncommitted audio turn.
+    pub fn end_visit(&mut self) -> Result<()> {
+        self.interrupt()?;
+        self.user_samples = 0;
+        self.between_visits = true;
+        // A renewal already in progress has taken no input. Otherwise let an
+        // active reply finish cancelling on the old socket before replacing it.
+        if !self.busy() {
+            self.renew()?;
+        }
+        Ok(())
+    }
+
+    fn renew(&mut self) -> Result<()> {
         let mut socket = self.socket.take().context("Liquid connection is missing")?;
         let address = self.address.clone();
         let profile = self.profile;
@@ -177,7 +201,11 @@ impl Realtime {
                 Self::connect(&address, profile, &signal).context("Cannot renew Liquid context")
             })
             .context("Cannot start Liquid context renewal")?;
-        self.phase = Phase::Renewing { worker, stopped };
+        self.phase = Phase::Renewing {
+            worker,
+            stopped,
+            since: Instant::now(),
+        };
         crate::trace(
             "context.renewing",
             format_args!(
@@ -185,7 +213,7 @@ impl Realtime {
                 self.context_tokens, self.identical_replies
             ),
         );
-        Ok(false)
+        Ok(())
     }
 
     pub fn append_audio(&mut self, samples: &[i16]) -> Result<()> {
@@ -294,7 +322,7 @@ impl Realtime {
 
     /// Call even if generation has ended but buffered audio is still playing.
     pub fn interrupt(&mut self) -> Result<bool> {
-        if matches!(self.phase, Phase::Renewing { .. }) {
+        if self.between_visits || matches!(self.phase, Phase::Renewing { .. }) {
             return Ok(false);
         }
         self.interrupted = true;
@@ -314,7 +342,11 @@ impl Realtime {
     }
 
     pub fn poll(&mut self) -> Result<Option<Output>> {
-        if let Phase::Renewing { worker, .. } = &self.phase {
+        if let Phase::Renewing { worker, since, .. } = &self.phase {
+            ensure!(
+                !self.between_visits || since.elapsed() < FRESH_SESSION_TIMEOUT,
+                "Timed out starting a fresh Liquid session for the next browser"
+            );
             if !worker.is_finished() {
                 thread::sleep(Duration::from_millis(10));
                 return Ok(None);
@@ -323,11 +355,12 @@ impl Realtime {
             else {
                 unreachable!();
             };
+            let notify = !self.between_visits;
             *self = worker
                 .join()
                 .map_err(|_| anyhow!("Liquid context renewal worker failed"))??;
             crate::trace("context.renewed", format_args!(""));
-            return Ok(Some(Output::ContextCleared));
+            return Ok(notify.then_some(Output::ContextCleared));
         }
         match &self.phase {
             Phase::Generating { since, .. } => ensure!(
@@ -431,6 +464,10 @@ impl Realtime {
                 ),
             );
             self.phase = Phase::Idle;
+            if self.between_visits {
+                self.renew()?;
+                return Ok(None);
+            }
             return Ok(Some(if cancelled {
                 Output::Interrupted
             } else {
@@ -531,7 +568,9 @@ fn normalized_words(text: &str) -> String {
 
 impl Drop for Realtime {
     fn drop(&mut self) {
-        if let Phase::Renewing { worker, stopped } = std::mem::replace(&mut self.phase, Phase::Idle)
+        if let Phase::Renewing {
+            worker, stopped, ..
+        } = std::mem::replace(&mut self.phase, Phase::Idle)
         {
             stopped.store(true, Ordering::SeqCst);
             let _ = worker.join();
@@ -786,6 +825,121 @@ mod tests {
                 return output;
             }
         }
+    }
+
+    fn wait_for_next_visit(client: &mut Realtime) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.busy() {
+            assert!(Instant::now() < deadline, "Phone handoff stalled");
+            assert!(!client.ready_for_audio().unwrap());
+            assert_eq!(client.poll().unwrap(), None);
+        }
+        assert!(client.ready_for_audio().unwrap());
+        assert_eq!(client.context_tokens, SESSION_OVERHEAD_TOKENS);
+        assert_eq!((client.user_samples, client.audio_samples), (0, 0));
+        assert!(client.reply.is_empty() && client.last_reply.is_empty());
+        assert_eq!(client.identical_replies, 0);
+        assert!(!client.interrupted);
+    }
+
+    #[test]
+    fn phone_turns_share_one_session_until_disconnect_even_with_partial_input() {
+        for profile in [&DEFAULT, &crate::profiles::OMNI] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let server = thread::spawn(move || {
+                for (turns, partial) in [(2, false), (0, true), (1, false), (0, false)] {
+                    let mut ws =
+                        tungstenite::accept(accept_mock(listener.try_clone().unwrap())).unwrap();
+                    context_session_ready(&mut ws, profile);
+                    for turn in 0..turns {
+                        context_event(&mut ws, "input_audio_buffer.append");
+                        context_event(&mut ws, "response.create");
+                        text_reply(&mut ws, turn, "One two three four", "completed");
+                    }
+                    if partial {
+                        context_event(&mut ws, "input_audio_buffer.append");
+                    }
+                    assert!(matches!(ws.read().unwrap(), Message::Close(_)));
+                }
+            });
+            let mut client = Realtime::connect(&addr, profile, &AtomicBool::new(false)).unwrap();
+            let turn = |client: &mut Realtime| {
+                client.append_audio(&[1; 320]).unwrap();
+                client.finish_audio().unwrap();
+                assert!(matches!(next_context_output(client), Output::Text(_)));
+                assert_eq!(next_context_output(client), Output::Done);
+            };
+            turn(&mut client);
+            turn(&mut client);
+            crate::Conversation::end_visit(&mut client).unwrap();
+            wait_for_next_visit(&mut client);
+            client.append_audio(&[2; 320]).unwrap();
+            client.end_visit().unwrap();
+            // A pause on the new page must not commit the old page's input.
+            client.end_input_without_response().unwrap();
+            wait_for_next_visit(&mut client);
+            turn(&mut client);
+            // A renewal already underway can supply the next visit's unused session.
+            client.context_tokens = profile.context_tokens;
+            assert!(!client.ready_for_audio().unwrap());
+            client.end_visit().unwrap();
+            wait_for_next_visit(&mut client);
+            drop(client);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn phone_handoff_drains_a_slow_cancellation_before_sending_the_next_turn() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let mut old = context_session(&listener);
+            context_event(&mut old, "input_audio_buffer.append");
+            context_event(&mut old, "response.create");
+            context_event(&mut old, "response.cancel");
+            // The first cancel can arrive before prefill. Ignore it and emit late output.
+            for event in [
+                json!({"type":"response.created","response":{"id":"1"}}),
+                json!({"type":"response.output_text.delta","response_id":"1","delta":"old"}),
+                json!({"type":"response.output_audio.delta","response_id":"1","delta":"AQA="}),
+                json!({"type":"response.done","response":{"id":"other","status":"completed"}}),
+            ] {
+                old.send(Message::Text(event.to_string().into())).unwrap();
+            }
+            context_event(&mut old, "response.cancel");
+            old.send(Message::Text(
+                json!({"type":"response.done","response":{"id":"1","status":"cancelled"}})
+                    .to_string()
+                    .into(),
+            ))
+            .unwrap();
+            while let Message::Text(text) = old.read().unwrap() {
+                assert!(text.contains("response.cancel"));
+            }
+            let mut new = context_session(&listener);
+            let append = context_event(&mut new, "input_audio_buffer.append");
+            assert_eq!(append["audio"], STANDARD.encode([2, 0, 3, 0]));
+            context_event(&mut new, "response.create");
+            context_reply(&mut new, 1);
+            assert!(matches!(new.read().unwrap(), Message::Close(_)));
+        });
+        let mut client = Realtime::connect(&addr, &DEFAULT, &AtomicBool::new(false)).unwrap();
+        client.append_audio(&[1; 320]).unwrap();
+        client.finish_audio().unwrap();
+        client.end_visit().unwrap();
+        assert!(!client.interrupt().unwrap());
+        client.end_visit().unwrap();
+        let mut pending = crate::voice::PendingAudio::default();
+        pending.push(crate::voice::Segment::Start(vec![2])).unwrap();
+        pending.push(crate::voice::Segment::End(vec![3])).unwrap();
+        assert!(!crate::live::send_pending(&mut pending, &mut client, true).unwrap());
+        wait_for_next_visit(&mut client);
+        assert!(crate::live::send_pending(&mut pending, &mut client, true).unwrap());
+        assert_eq!(next_context_output(&mut client), Output::Done);
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]
@@ -1092,7 +1246,7 @@ mod tests {
 
     #[test]
     fn renewal_failure_is_reported_and_drop_cancels_its_initialization() {
-        for fail in [false, true] {
+        for (fail, visit) in [(false, false), (true, false), (true, true), (false, true)] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let (arrived, waiting) = std::sync::mpsc::channel();
@@ -1118,6 +1272,11 @@ mod tests {
             client.context_tokens = DEFAULT.context_tokens;
             assert!(!client.ready_for_audio().unwrap());
             waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+            if visit {
+                // The visitor left while an unused fresh session was already starting.
+                client.end_visit().unwrap();
+                assert!(!client.ready_for_audio().unwrap());
+            }
             if fail {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 let error = loop {
@@ -1131,6 +1290,15 @@ mod tests {
                     }
                 };
                 assert!(format!("{error:#}").contains("Renewal rejected"));
+                assert!(client.ready_for_audio().is_err());
+            } else if visit {
+                let Phase::Renewing { since, .. } = &mut client.phase else {
+                    panic!("Expected the ongoing renewal");
+                };
+                *since -= FRESH_SESSION_TIMEOUT;
+                let error = client.poll().unwrap_err();
+                assert!(error.to_string().contains("fresh Liquid session"));
+                assert!(!client.ready_for_audio().unwrap());
             }
             let began = Instant::now();
             drop(client);
