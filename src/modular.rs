@@ -949,6 +949,7 @@ fn uses_packaged_llm(pipeline: &[String]) -> bool {
 }
 
 /// Talks through this computer's audio devices, or through a browser page served at `door`.
+/// With `mailboxes`, which only the per-user mailbox writer passes, a game can link.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     id: &'static str,
@@ -960,7 +961,7 @@ pub fn run(
     voices: Voices,
     explicit_language: bool,
     pipeline: &[String],
-    mailboxes: Vec<PathBuf>,
+    mailboxes: Option<Vec<PathBuf>>,
 ) -> Result<()> {
     use std::sync::{
         Arc,
@@ -1015,7 +1016,7 @@ pub fn run(
     let stopped = Arc::new(AtomicBool::new(false));
     let flag = stopped.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
-    let mut game = if door.is_none() {
+    let mut game = if let (None, Some(mailboxes)) = (door, mailboxes) {
         let game = crate::link::Game::new(mailboxes, crate::link::Ready::modular(id))?;
         command.env("BOUBOU_LINK_KEY", &game.runner_key);
         Some(game)

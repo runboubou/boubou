@@ -12,6 +12,7 @@ mod live;
 mod media;
 mod modular;
 mod onboarding;
+mod owner;
 mod profiles;
 mod progress;
 mod quality;
@@ -551,7 +552,18 @@ fn run() -> Result<()> {
             decision_model,
             pipeline,
         } => {
-            let mailboxes = link::folders(game_folder);
+            // Only one BouBou per user answers games. Another one leaves their mailboxes alone.
+            let writer = if input.is_empty() {
+                owner::MailboxWriter::claim()?
+            } else {
+                None
+            };
+            if input.is_empty() && writer.is_none() {
+                eprintln!(
+                    "Another BouBou is already answering games for this user. This one won't link a game."
+                );
+            }
+            let mailboxes = writer.as_ref().map(|_| link::folders(game_folder));
             let command = format!(
                 "{program} run {}{}{}",
                 model.id(),
@@ -610,7 +622,10 @@ fn run() -> Result<()> {
                         stopped,
                         manual,
                         model.voice_chat_language,
-                        Some(&mut link::Game::new(mailboxes, link::Ready::liquid())?),
+                        mailboxes
+                            .map(|folders| link::Game::new(folders, link::Ready::liquid()))
+                            .transpose()?
+                            .as_mut(),
                     )
                 } else {
                     from_files(turns, output.as_deref(), chat, stopped)
@@ -668,7 +683,7 @@ fn run() -> Result<()> {
                     voices,
                     language.is_some(),
                     &pipeline,
-                    Vec::new(),
+                    None,
                 ),
             }
         }
