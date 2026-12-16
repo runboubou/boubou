@@ -161,6 +161,8 @@ struct Epoch {
     /// When the welcome went out or the game's latest status arrived.
     heard: Instant,
     game: Option<GameStatus>,
+    /// The successful welcome sequence still awaiting its first usable status reply.
+    awaiting_state: Option<u64>,
     r#gen: u64,
     /// Keep a cancelled request here until the runner acknowledges it.
     response: Option<Response>,
@@ -197,6 +199,7 @@ struct Speech {
 
 struct GameStatus {
     at: Instant,
+    ack: u64,
     paused: bool,
     state: Flat,
     offered: Vec<String>,
@@ -499,6 +502,7 @@ impl Link {
             waiting: VecDeque::new(),
             heard: now,
             game: None,
+            awaiting_state: None,
             r#gen: 0,
             response: None,
             requests: 0,
@@ -565,6 +569,11 @@ impl Link {
                 epoch.heard = now;
                 epoch.game = Some(GameStatus {
                     at: now,
+                    ack: if status.ack < epoch.next_s {
+                        status.ack
+                    } else {
+                        0
+                    },
                     paused: status.paused == Some(true),
                     state: status.state.unwrap_or_default(),
                     offered: epoch.offered(&status.offered.unwrap_or_default()),
@@ -968,6 +977,9 @@ impl Epoch {
                     // The game answers the welcome, which may wait for the session to open.
                     self.heard = now;
                 }
+                if let Body::Welcome(welcome) = &body {
+                    self.awaiting_state = (self.talking && welcome.error.is_none()).then_some(s);
+                }
                 self.sent.push(Message { v, e, s, body });
                 self.next_s += 1;
                 line = ascii(&self.sent);
@@ -977,6 +989,23 @@ impl Epoch {
         }
         self.waiting = kept;
         line + "\n"
+    }
+
+    fn take_ready_status(&mut self, now: Instant) -> bool {
+        if let Some(s) = self.awaiting_state
+            && let Some(game) = &self.game
+            && game.ack >= s
+            && !game.paused
+            && now.duration_since(game.at) <= STALE
+            && !self
+                .waiting
+                .iter()
+                .any(|body| matches!(body, Body::Welcome(_)))
+        {
+            self.awaiting_state = None;
+            return true;
+        }
+        false
     }
 
     /// Keeps the highest generation seen; a higher one cancels the active response and stops
@@ -1980,7 +2009,11 @@ impl Game {
         {
             publish(&self.writer, link, "[]\n".into());
         }
-        if now >= self.beat {
+        let first_status = link
+            .epoch
+            .as_mut()
+            .is_some_and(|epoch| epoch.take_ready_status(now));
+        if first_status || now >= self.beat {
             link.heartbeat(speaker.playing(audio), held);
             self.beat = now + HEARTBEAT;
         }
