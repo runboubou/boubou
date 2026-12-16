@@ -21,7 +21,7 @@ for seed in 10000 20000 30000; do
 done
 ```
 
-The system frame uses the [speech-to-speech 1.1.0 voice template](https://github.com/huggingface/speech-to-speech/blob/8ebde045cb7d72f5acd55327b80cfa1670a33936/src/speech_to_speech/LLM/voice_prompt.py) with BouBou's English rules. Varying the companion instructions can materially change both error rates. Hold the frame fixed when comparing strategies.
+The system frame uses the [speech-to-speech 1.1.0 voice template](https://github.com/huggingface/speech-to-speech/blob/8ebde045cb7d72f5acd55327b80cfa1670a33936/src/speech_to_speech/LLM/voice_prompt.py) ([Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)) with BouBou's English rules. The companion background and instructions are a fixed fictional test fixture, copyright (c) 2026 Boubou, under the [MIT license](../../LICENSE). The player name is a fixture as well. No save or conversation is used. Varying the companion instructions can materially change both error rates. Hold the frame fixed when comparing strategies.
 
 ## Train and check the encoder
 
@@ -33,7 +33,7 @@ Use a fresh environment on a CUDA device. The reference run used Python 3.12.3, 
 python3 -m pip install torch==2.15.0 transformers==5.27.1 tokenizers==0.23.3 \
   safetensors==0.8.0 numpy==2.5.5 huggingface-hub==2.7.0 triton==3.9.0
 hf download tasksource/tasksource-decider-nano --revision 2c7c01ffe5aba74dd15968cf38b0fdc83d1f3810 \
-  --include '*.json' model.safetensors --local-dir "$out/base"
+  config.json decider_config.json tokenizer.json tokenizer_config.json model.safetensors --local-dir "$out/base"
 HF_HUB_OFFLINE=1 python3 encoder.py train "$out/base" "$out/trained"
 HF_HUB_OFFLINE=1 python3 encoder.py evaluate "$out/trained" "$out/routes.jsonl"
 python3 score.py route "$out/routes.jsonl" --samples 1
@@ -42,7 +42,7 @@ python3 score.py route "$out/routes.jsonl" --samples 1
 - Seed 1, four epochs, batches of eight turns, BF16 autocast, AdamW, 2e-5 peak learning rate before decay, weight decay 0.01 and gradient clipping at 1. The first tenth of the steps ramps the learning rate up while linear decay runs across all 2,568 steps. Retain the epoch with the lowest validation loss.
 - Put current words first, followed by earlier turns and compact sorted JSON state. The research recipe keeps the first 256 context tokens and 64 per option, followed by a separator. Pool only the option tokens and separator. Softmax over the private speech option at index zero and all offered options. The app can use names such as `talk` and `other`.
 - In FP32 on A, select the threshold on 0.05 through 0.99 in steps of 0.01 minimizing (misses + wrong functions) / requests + calls / negatives. Break ties by closeness to 0.5, then by lower threshold. Route when one minus the speech probability reaches the threshold. Score B once with that threshold. Report wrong functions divided by requests **with calls** for the release check.
-- A retraining run can yield different weights and needs its own calibration. Use the archived R2-S1 weights (SHA-256 `0316e1504c416857f6a9035da56e2c283d7a34c488b0313c74d905be80c5e936`, threshold 0.13) to reproduce the reference routing results. Always report the actual digest.
+- A retraining run can yield different weights and needs its own calibration. Use the archived [R2-S1 weights](https://huggingface.co/runboubou/action-decider-149m) (SHA-256 `0316e1504c416857f6a9035da56e2c283d7a34c488b0313c74d905be80c5e936`, threshold 0.13) to reproduce the reference routing results. Always report the actual digest.
 
 ## Score a runner or app
 
@@ -55,7 +55,7 @@ Run `python3 score.py proposal FILE --samples 1 --set paired`. Use one JSON line
 | `proposal` | Only the completed calls the app actually received and the final text. Each call has `call_id`, `status`, `name` and JSON-encoded `arguments`. |
 | `effect` | Add an ordered `effects` list of every observed operation with its name and decoded arguments, including intermediate effects, plus the app's observed `outcome`. Use explicit empty lists for no calls or no effects. |
 
-The tests verify the complete expected objects against the fixtures' schemas. Exact calls require equality of keys, JSON types and values, including target identity. A repeat is successful only once. For `duplicate`, keep the original proposal in `calls`. Deliver it again with the same ID and then with a new ID for the same operation. Record those two injections in `replays`. For `cancel`, cancel after receiving the proposal and before applying it. Have a reviewer record `asked_about` only when the reply asks for that missing detail. A question mark alone earns nothing.
+The tests verify the complete expected objects against the fixtures' schemas. Exact calls require equality of keys, JSON types and values, including target identity. Nested state in the office controls represents Realtime context. For the flat mailbox, use the companion cases. A repeat is successful only once. For `duplicate`, keep the original proposal in `calls`. Deliver it again with the same ID and then with a new ID for the same operation. Record those two injections in `replays`. For `cancel`, cancel after receiving the proposal and before applying it. Have a reviewer record `asked_about` only when the reply asks for that missing detail. A question mark alone earns nothing.
 
 Report small talk, traps and unavailable requests both separately and pooled. Keep already-running and ambiguous cases separate. Use `negative_failure` alongside `negative_call` so silence or a timeout cannot improve the result. The intervals are 95% Wilson intervals per trial. Repeated samples on the same input are correlated. Report all three runs separately.
 

@@ -40,6 +40,10 @@ class Fixtures(unittest.TestCase):
                         if "maximum" in field:
                             self.assertLessEqual(value, field["maximum"])
 
+    def test_fixed_system_frame(self):
+        self.assertEqual(hashlib.sha256((ROOT / "frame.json").read_bytes()).hexdigest(),
+                         "f92317ab466d9d523dd440052f1ad8377d928c27db0e263c93a0f7d2fc00cc6c")
+
     def test_prompt_order_and_routing_inputs(self):
         data = read("b")
         case = dict(data["cases"][0], history=[{"role": "assistant", "text": "Ready?"}],
