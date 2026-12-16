@@ -3,6 +3,7 @@
 import json
 import sys
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
@@ -180,7 +181,6 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.dispatch(decision_model="disabled")).decision_model_confirmed)
 
     async def test_timed_out_score_blocks_reloading_until_the_worker_finishes(self):
-        from concurrent.futures import Future
         from boubou_decision import Decider
 
         # Stop waiting immediately, leaving the native operation outstanding.
@@ -189,6 +189,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
 
         def load(gate):
             model = Decider.__new__(Decider)
+            model.device = "cuda"
             model.gate = gate
             model.worker = Mock()
             model.worker.submit.return_value = active
@@ -196,8 +197,13 @@ class Controls(unittest.IsolatedAsyncioTestCase):
 
         self.load.side_effect = load
         self.assertTrue((await self.dispatch(decision_model="enabled")).decision_model_confirmed)
+        model = self.state._boubou_decider
         with self.assertRaises(TimeoutError):
-            self.state._boubou_decider.score("Start.", [], None, [TALK])
+            model.score("Start.", [], None, [TALK])
+        active.result.assert_called_once_with(timeout=10)
+        with self.assertRaisesRegex(TimeoutError, "busy"):
+            model.score("Stop.", [], None, [TALK])
+        model.worker.submit.assert_called_once()
         self.assertTrue((await self.dispatch(decision_model="disabled")).decision_model_confirmed)
         refused = await self.dispatch(decision_model="enabled")
         self.assertEqual(refused.type, "error")
@@ -205,6 +211,21 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.load.assert_called_once()
         active.set_result((0.9, 0))
         self.assertTrue((await self.dispatch(decision_model="enabled")).decision_model_confirmed)
+
+    def test_only_the_first_cuda_score_gets_extra_time(self):
+        from threading import Lock
+        from boubou_decision import Decider
+
+        for device in ("cuda", "cpu", "mps"):
+            model = Decider.__new__(Decider)
+            model.device, model.worker, model.gate = device, Mock(), Lock()
+            for timeout in (10 if device == "cuda" else 5, 5):
+                pending = Future()
+                pending.set_result((0.6, 0))
+                pending.result = Mock(wraps=pending.result)
+                model.worker.submit.return_value = pending
+                model.score("Start.", [], None, [TALK])
+                pending.result.assert_called_once_with(timeout=timeout)
 
     async def test_no_native_retry_after_decider_error(self):
         await self.dispatch(decision_model="enabled")
