@@ -8,6 +8,7 @@ on:
       - 'build.rs'
       - 'src/lib.rs'
       - 'src/bin/boubou/**'
+      - 'desktop/**'
       - 'src/modular/windows/**'
       - 'src/modular/decision.rs'
       - 'packaging/qwen/decision-model.json'
@@ -18,6 +19,7 @@ on:
       - 'packaging/qwen/windows/boubou_runner.py'
       - 'packaging/qwen/windows/test_archive.py'
       - 'packaging/qwen/windows/requirements.lock'
+      - '.github/scripts/check_windows_desktop.py'
       - '.github/scripts/check_windows_host.py'
       - '.github/scripts/check_windows_runner.py'
       - '.github/workflows/windows-host.yml'
@@ -43,8 +45,8 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy --target x86_64-pc-windows-msvc
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build the Windows x64 executable
-        run: cargo build --locked --target x86_64-pc-windows-msvc --bin boubou
+      - name: Build the Windows x64 executables
+        run: cargo build --locked --target x86_64-pc-windows-msvc --bin boubou --bin boubou-desktop
       - name: Clippy
         run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
       - name: Test
@@ -54,5 +56,7 @@ jobs:
           python-version: '3.11'
       - name: Verify a relocated fixture from the T1 builder
         run: python -B .github/scripts/check_windows_host.py target/x86_64-pc-windows-msvc/debug/boubou.exe
+      - name: Run one desktop owner in the notification area
+        run: python -B .github/scripts/check_windows_desktop.py target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
       - name: Exercise private Realtime sessions and process ownership
         run: python -B .github/scripts/check_windows_runner.py

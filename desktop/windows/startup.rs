@@ -1,0 +1,271 @@
+//! Start with Windows, through this user's `Run` key. It is on after the first launch, and
+//! later launches never turn it back on. Windows Startup apps can disable the entry without
+//! removing it; then the choice belongs to Windows settings.
+
+use std::{io, mem, ptr};
+use windows_sys::Win32::{
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR},
+    System::Registry::{
+        HKEY_CURRENT_USER, REG_DWORD, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_ANY, RRF_RT_REG_BINARY,
+        RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    },
+};
+
+/// The value name in `Run` and in Startup apps' approvals.
+const NAME: &str = "BouBou";
+/// Set once the first launch has turned Start with Windows on.
+const OFFERED: &str = "StartWithWindowsOffered";
+
+/// Where the choice lives, relative to `HKEY_CURRENT_USER`.
+pub(super) struct Keys {
+    run: String,
+    approved: String,
+    own: String,
+}
+
+impl Keys {
+    pub(super) fn user() -> Self {
+        const VERSION: &str = r"Software\Microsoft\Windows\CurrentVersion";
+        Self {
+            run: format!(r"{VERSION}\Run"),
+            approved: format!(r"{VERSION}\Explorer\StartupApproved\Run"),
+            own: r"Software\BouBou".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Startup {
+    Off,
+    On,
+    /// Registered, but turned off in Windows Startup apps.
+    Disabled,
+}
+
+/// The command that starts this executable.
+pub(super) fn command() -> io::Result<String> {
+    Ok(format!("\"{}\"", std::env::current_exe()?.display()))
+}
+
+/// Turns Start with Windows on at this user's first launch. Later, while it stays registered,
+/// points it at `command`, so a moved or updated copy still starts.
+pub(super) fn launch(keys: &Keys, command: &str) -> io::Result<()> {
+    let first = read(&keys.own, OFFERED, RRF_RT_ANY)?.is_none();
+    if first {
+        // Remember the offer before making it: if this fails, no later launch can repeat it.
+        write(&keys.own, OFFERED, REG_DWORD, &1u32.to_ne_bytes())?;
+    }
+    if first || read(&keys.run, NAME, RRF_RT_REG_SZ)?.is_some() {
+        turn_on(keys, command)?;
+    }
+    Ok(())
+}
+
+pub(super) fn state(keys: &Keys) -> io::Result<Startup> {
+    if read(&keys.run, NAME, RRF_RT_REG_SZ)?.is_none() {
+        return Ok(Startup::Off);
+    }
+    // Startup apps keeps a flag byte first: odd when the person turned the entry off.
+    Ok(match read(&keys.approved, NAME, RRF_RT_REG_BINARY)? {
+        Some(flags) if flags.first().is_some_and(|flag| flag & 1 == 1) => Startup::Disabled,
+        _ => Startup::On,
+    })
+}
+
+pub(super) fn turn_on(keys: &Keys, command: &str) -> io::Result<()> {
+    let text: Vec<u8> = wide(command)
+        .iter()
+        .flat_map(|unit| unit.to_ne_bytes())
+        .collect();
+    write(&keys.run, NAME, REG_SZ, &text)
+}
+
+pub(super) fn turn_off(keys: &Keys) -> io::Result<()> {
+    // SAFETY: both names are NUL-terminated and outlive the call.
+    let status = unsafe {
+        RegDeleteKeyValueW(
+            HKEY_CURRENT_USER,
+            wide(&keys.run).as_ptr(),
+            wide(NAME).as_ptr(),
+        )
+    };
+    match status {
+        ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
+        error => Err(os(error)),
+    }
+}
+
+/// The value's bytes, or `None` when the key or value is missing.
+fn read(key: &str, name: &str, kind: REG_ROUTINE_FLAGS) -> io::Result<Option<Vec<u8>>> {
+    let (key, name) = (wide(key), wide(name));
+    loop {
+        let mut size = 0u32;
+        // SAFETY: a null buffer asks only for the size, written to `size`.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                kind,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut size,
+            )
+        };
+        match status {
+            ERROR_SUCCESS => {}
+            ERROR_FILE_NOT_FOUND => return Ok(None),
+            error => return Err(os(error)),
+        }
+        let mut data = vec![0u8; size as usize];
+        // SAFETY: `data` holds `size` writable bytes.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                kind,
+                ptr::null_mut(),
+                data.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        match status {
+            ERROR_SUCCESS => {
+                data.truncate(size as usize);
+                return Ok(Some(data));
+            }
+            ERROR_FILE_NOT_FOUND => return Ok(None),
+            // The value grew between the two calls.
+            ERROR_MORE_DATA => continue,
+            error => return Err(os(error)),
+        }
+    }
+}
+
+/// Writes the value, creating its key if needed.
+fn write(key: &str, name: &str, kind: u32, data: &[u8]) -> io::Result<()> {
+    // SAFETY: the names are NUL-terminated and `data` is readable for its length.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            kind,
+            data.as_ptr().cast(),
+            mem::size_of_val(data) as u32,
+        )
+    };
+    match status {
+        ERROR_SUCCESS => Ok(()),
+        error => Err(os(error)),
+    }
+}
+
+fn os(error: WIN32_ERROR) -> io::Error {
+    io::Error::from_raw_os_error(error as i32)
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Registry::{REG_BINARY, RegDeleteTreeW};
+
+    /// Keys under a private branch of this user's registry, removed afterwards.
+    struct Scratch {
+        root: String,
+        keys: Keys,
+    }
+
+    impl Scratch {
+        fn new(test: &str) -> Self {
+            let root = format!(r"Software\BouBou-test-{}-{test}", std::process::id());
+            let scratch = Self {
+                keys: Keys {
+                    run: format!(r"{root}\Run"),
+                    approved: format!(r"{root}\Approved"),
+                    own: format!(r"{root}\Own"),
+                },
+                root,
+            };
+            scratch.remove();
+            scratch
+        }
+
+        fn remove(&self) {
+            // SAFETY: the name is NUL-terminated; a missing key only fails.
+            unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(&self.root).as_ptr()) };
+        }
+
+        fn command(&self) -> Option<String> {
+            let data = read(&self.keys.run, NAME, RRF_RT_REG_SZ).unwrap()?;
+            let units: Vec<u16> = data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_ne_bytes(pair))
+                .take_while(|&unit| unit != 0)
+                .collect();
+            Some(String::from_utf16(&units).unwrap())
+        }
+
+        fn approve(&self, flag: u8) {
+            let mut flags = [0u8; 12];
+            flags[0] = flag;
+            write(&self.keys.approved, NAME, REG_BINARY, &flags).unwrap();
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            self.remove();
+        }
+    }
+
+    #[test]
+    fn the_first_launch_turns_it_on_and_later_launches_follow_the_executable() {
+        let scratch = Scratch::new("first");
+        let keys = &scratch.keys;
+        assert_eq!(state(keys).unwrap(), Startup::Off);
+        launch(keys, r#""C:\one\boubou-desktop.exe""#).unwrap();
+        assert_eq!(state(keys).unwrap(), Startup::On);
+        launch(keys, r#""C:\two\boubou-desktop.exe""#).unwrap();
+        assert_eq!(
+            scratch.command().as_deref(),
+            Some(r#""C:\two\boubou-desktop.exe""#)
+        );
+    }
+
+    #[test]
+    fn a_later_launch_never_turns_it_back_on() {
+        let scratch = Scratch::new("off");
+        let keys = &scratch.keys;
+        launch(keys, "boubou").unwrap();
+        turn_off(keys).unwrap();
+        turn_off(keys).unwrap();
+        launch(keys, "boubou").unwrap();
+        assert_eq!(state(keys).unwrap(), Startup::Off);
+        assert_eq!(scratch.command(), None);
+        turn_on(keys, "boubou").unwrap();
+        assert_eq!(state(keys).unwrap(), Startup::On);
+    }
+
+    #[test]
+    fn windows_startup_apps_can_disable_and_approve_it() {
+        let scratch = Scratch::new("approved");
+        let keys = &scratch.keys;
+        launch(keys, "boubou").unwrap();
+        scratch.approve(0x03);
+        assert_eq!(state(keys).unwrap(), Startup::Disabled);
+        // A later launch keeps the path current without overriding the person's choice.
+        launch(keys, "moved").unwrap();
+        assert_eq!(state(keys).unwrap(), Startup::Disabled);
+        assert_eq!(scratch.command().as_deref(), Some("moved"));
+        scratch.approve(0x02);
+        assert_eq!(state(keys).unwrap(), Startup::On);
+    }
+}
