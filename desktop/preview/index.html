@@ -23,22 +23,19 @@
   </header>
   <main>
     <aside>
-      <h1>First conversation</h1>
-      <nav aria-label="First conversation">
-        <button data-goto="play"><span>1</span>Start playing</button>
-        <button data-goto="invite"><span>2</span>Ask to talk</button>
-        <button data-goto="web"><span>3</span>Get BouBou</button>
-        <button data-goto="setup"><span>4</span>Set up</button>
-        <button data-goto="waiting"><span>5</span>Keep playing</button>
-        <button data-goto="ready"><span>6</span>Talk in this save</button>
-        <button data-goto="return"><span>7</span>Play again</button>
+      <h1>Installation</h1>
+      <nav aria-label="Installation">
+        <button data-goto="web"><span>1</span>Download</button>
+        <button data-goto="opened"><span>2</span>Open the file</button>
+        <button data-goto="setup"><span>3</span>Set up</button>
+        <button data-goto="done"><span>4</span>Ready</button>
+        <button data-goto="menu"><span>5</span>Background menu</button>
       </nav>
       <div class="extras">
         <label for="scenario">More situations</label>
         <select id="scenario">
           <option value="" disabled selected>Choose a situation</option>
           <optgroup label="Getting started">
-            <option value="opened">Open the download</option>
             <option value="mobile">Opened on a phone</option>
             <option value="unavailable">Before release</option>
             <option value="move">Still on the disk image</option>
@@ -49,18 +46,10 @@
             <option value="offline">Lost connection</option>
             <option value="repair">Damaged files</option>
           </optgroup>
-          <optgroup label="Playing">
-            <option value="paused">Game paused</option>
-            <option value="switched">Another save loaded</option>
-            <option value="mic">Microphone unavailable</option>
-            <option value="budget">Game needs more memory</option>
-            <option value="answer">First reply</option>
-            <option value="other">Another app</option>
-          </optgroup>
           <optgroup label="Managing BouBou">
-            <option value="menu">Background menu</option>
+            <option value="voice">Microphone access</option>
             <option value="login">Login approval</option>
-            <option value="linked">Update during play</option>
+            <option value="linked">Update while in use</option>
             <option value="restored">Update failed</option>
             <option value="remove">Remove files</option>
           </optgroup>
@@ -80,32 +69,6 @@
       <span class="sr" role="status" id="announce" aria-atomic="true"></span>
     </div>
   </main>
-  <footer>
-    <span>Interactive prototype · Sample hardware and sizes · No installs, recording or data collection</span>
-    <button id="trace" data-action="trace">Mailbox example <span aria-hidden="true">↗</span></button>
-  </footer>
-  <dialog aria-labelledby="trace-title">
-    <form method="dialog"><button aria-label="Close example">×</button></form>
-    <h2 id="trace-title">The same save, one conversation</h2>
-    <p>Proposed Mailbox v1 exchange. Compare the two welcome messages. The session and boot ID stay the same. Only the later one enables input.</p>
-    <p>Each direction has its own sequence. This short example omits elapsed time and repeated heartbeats. The host sends status even during setup.</p>
-    <pre tabindex="0"></pre>
-  </dialog>
-  <!-- Synthetic, ordered v1 messages. The direction follows each message type.
-       The app never sends these messages to a real game or an external service. -->
-  <script type="application/json" id="exchange">
-[
-  {"v":1,"e":"k3h9x0qa","s":1,"t":"hello","game":"example","game_version":"1.0","mod_version":"1.0","save":"world-1","name":"Mara","instructions":"You are Mara. Guide the player home. Wait when asked.","tools":[{"name":"wait","description":"Wait here.","parameters":{"type":"object","properties":{}}}],"voices":{"pocket-tts":"alba"},"fallback":{"no_answer":["Say that again?"],"refused":["I can't do that right now."]}},
-  {"v":1,"e":"k3h9x0qa","s":1,"t":"welcome","b":"m2p7r4tz","boubou":"0.9.0","error":{"code":"not_ready","fix":"Getting ready. You can keep playing."}},
-  {"v":1,"e":"k3h9x0qa","s":2,"t":"status","ack":1,"gen":0,"paused":false,"state":{"place":"camp"},"offered":["wait"]},
-  {"v":1,"e":"k3h9x0qa","s":2,"t":"status","b":"m2p7r4tz","ack":2,"mode":"idle"},
-  {"v":1,"e":"k3h9x0qa","s":3,"t":"welcome","b":"m2p7r4tz","boubou":"0.9.0","text":true,"voice":true,"tier":"T1","model":"qwen3.5-4b"},
-  {"v":1,"e":"k3h9x0qa","s":3,"t":"status","ack":3,"gen":0,"paused":false,"state":{"place":"camp"},"offered":["wait"]},
-  {"v":1,"e":"k3h9x0qa","s":4,"t":"turn","id":"g1","gen":1,"input":"Wait here.","state":{"place":"camp"},"offered":["wait"]},
-  {"v":1,"e":"k3h9x0qa","s":4,"t":"act","turn":"g1","gen":1,"call":"c1","name":"wait","args":{}},
-  {"v":1,"e":"k3h9x0qa","s":5,"t":"result","call":"c1","status":"done"},
-  {"v":1,"e":"k3h9x0qa","s":5,"t":"say","turn":"g1","gen":1,"text":"I'll wait by the tent.","final":true}
-]
-  </script>
+  <footer>Interactive prototype · Sample requirements and sizes · No files, settings or devices are changed</footer>
 </body>
 </html>

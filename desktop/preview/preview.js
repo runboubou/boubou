@@ -1,41 +1,26 @@
 const $ = selector => document.querySelector(selector);
 const stage = $('#stage');
-const exchange = JSON.parse($('#exchange').textContent);
-const hello = exchange[0];
-const [pending, connected] = exchange.filter(message => message.t === 'welcome');
-const firstTurn = exchange.find(message => message.t === 'turn');
-const reply = exchange.find(message => message.t === 'say');
 const logo = '<img class="mark" src="../../assets/boubou-logo.png" alt="">';
 const choices = [...document.querySelectorAll('nav button')].map(button => button.dataset.goto);
 const button = (step, text, style = 'primary') => `<button class="${style}" data-goto="${step}">${text}</button>`;
 const action = (name, text, style = 'quiet') => `<button class="${style}" data-action="${name}">${text}</button>`;
-const key = text => `<kbd>${text}</kbd>`;
-const talk = () => button('type', `${key('T')} Talk`, 'hud');
 const icon = path => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
 const download = icon('<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>');
 const tick = icon('<path d="m4 13 5 5L20 6"/>');
 const file = icon('<path d="M5 3h9l5 5v13H5zM14 3v6h5M9 14h6m-6 3h4"/>');
 let mac, scene, currentStep, timer;
-let progress, voice, autoStart, kept, playerLine;
-let phase, hidden, paused, returning, micDenied;
-let attention, beforeTyping;
+let progress, voice, autoStart, kept, phase, paused, attention;
 const still = new URLSearchParams(location.search).has('still');
 
 function reset(isMac) {
   mac = isMac;
-  voice = !mac;
+  voice = false;
   autoStart = !mac;
   kept = false;
-  playerLine = firstTurn.input;
   progress = 42;
-  phase = 'setup';
-  paused = hidden = returning = micDenied = false;
+  phase = null;
+  paused = false;
   attention = null;
-  beforeTyping = 'ready';
-}
-
-function game(content, controls = '') {
-  return `<div class="game">${content}${controls && `<div class="commands">${controls}</div>`}</div>`;
 }
 
 function site(opened = false) {
@@ -43,13 +28,13 @@ function site(opened = false) {
   const installer = mac ? 'BouBou.dmg' : 'BouBou-Setup.exe';
   return `<div class="site">
     ${logo}
-    <h3>${opened ? 'Open your download' : 'Talk in your game'}</h3>
-    <p>${opened ? (mac ? 'Drag BouBou to Applications, then open it there.' : 'Open BouBou-Setup.exe from Downloads. You can return to your game while BouBou gets ready.') :
-      'BouBou runs conversations on your computer. Set it up once and play offline.'}</p>
+    <h3>${opened ? 'Open your download' : 'Download BouBou'}</h3>
+    <p>${opened ? (mac ? 'Open BouBou.dmg, then drag BouBou to Applications.' : 'Open BouBou-Setup.exe from Downloads.') :
+      mac ? 'Chat offline in your apps using text.' : 'Use voice and text offline in your apps.'}</p>
     ${opened ? action('open', `${file} ${installer} <span>Open ↗</span>`, 'file') :
       button('opened', download + ` Download for ${name}`)}
-    ${opened ? '' : `<div class="requirements">${mac ? 'Apple silicon · macOS 15 or later' : 'Windows 11 x64 · NVIDIA GPU with 8 GB+ video memory'}<br>
-      English · ${size()} GB total download · ${mac ? 13 : 14} GB free for setup</div>
+    ${opened ? '' : `<div class="requirements">${mac ? 'Apple silicon · macOS 15 or later' : 'Windows 11 x64 · NVIDIA GPU with at least 8 GB of VRAM'}<br>
+      English · ${size()} GB download · ${mac ? 13 : 14} GB free space</div>
       <div class="files">
         <button class="text" data-os="${mac ? 'windows' : 'mac'}">Switch to ${mac ? 'Windows' : 'macOS'}</button>
         ${button('details', 'File details', 'text')}
@@ -61,23 +46,27 @@ function site(opened = false) {
 function size() { return mac ? 6.5 : 5.8; }
 function openHint() { return `Open BouBou from ${mac ? 'Applications' : 'the Start menu'}.`; }
 
-function windowBox(title, body, controls = '', detail = '') {
+function windowBox(title, body, controls, detail) {
   return `<div class="window">
     <div class="bar">
       ${mac ? action('hide', '<span></span><span></span><span></span>', 'lights') : `${logo} BouBou`}
       ${mac ? '<span>BouBou</span>' : action('hide', '×', 'close')}
     </div>
     <div class="sheet">
-      <div class="eyebrow">${detail || (mac ? 'Apple M3 Pro · 36 GB' : 'NVIDIA GeForce RTX 4070 · 12 GB')}</div>
+      ${detail ? `<div class="eyebrow">${detail}</div>` : ''}
       <h3>${title}</h3>${body}
-      ${controls && `<div class="actions">${controls}</div>`}
+      <div class="actions">${controls}</div>
     </div>
   </div>`;
 }
 
-function desktop(content) {
+function desktop(content, expanded = false) {
   return `<div class="desktop">${content}
-    <div class="taskbar">${button('menu', logo + '<span>BouBou</span>', 'tray')}<span>19:42</span></div>
+    <div class="taskbar">
+      <button class="tray" aria-label="BouBou menu" aria-expanded="${expanded}"
+        data-goto="${expanded ? 'background' : 'menu'}">${logo}</button>
+      <span>19:42</span>
+    </div>
   </div>`;
 }
 
@@ -87,20 +76,21 @@ function preparing() {
   }[phase];
   const transferring = phase === 'setup';
   const msg = {
-    check: 'Checking compatibility and free space before downloading.',
-    setup: paused ? 'Your progress is saved. Resume whenever you like.' : 'You can keep playing. Your game will let you know when you can talk.',
-    verify: 'Checking that each file arrived intact.',
-    test: 'One silent check. Your microphone stays off.'
+    check: 'Checking hardware and free space.',
+    setup: paused ? 'Progress saved. Resume anytime.' : 'You can keep using your computer.',
+    verify: 'Verifying the download.',
+    test: 'Sound and microphone are off.'
   }[phase];
   return windowBox(title, `<p>${msg}</p>
     <div class="progress">
       <progress aria-label="${title}" max="100" ${transferring ? `value="${progress}"` : ''}></progress>
-      <div class="numbers">${transferring ? `${amount()}<span>${progress}%</span>` : title + '…'}</div>
+      ${transferring ? `<div class="numbers">${amount()}<span>${progress}%</span></div>` : ''}
     </div>
     <label class="settings"><input type="checkbox" id="login" ${autoStart ? 'checked' : ''}>
-      ${mac ? 'Open at login' : 'Start with Windows'}</label>`,
+      ${mac ? 'Open at Login' : 'Start with Windows'}</label>`,
     (transferring ? action('pause', paused ? 'Resume' : 'Pause', 'secondary') : '') +
-    action('hide', 'Run in background', 'secondary'));
+    action('hide', 'Run in background', 'primary'),
+    mac ? 'Apple M3 Pro · 36 GB' : 'NVIDIA GeForce RTX 4070 · 12 GB');
 }
 
 function amount() {
@@ -109,11 +99,11 @@ function amount() {
 
 function menu() {
   const login = mac ? 'Open at Login' : 'Start with Windows';
-  const busy = hidden || attention;
-  const summary = attention ? 'Setup needs attention' : hidden ? (paused ? 'Download paused' : 'Setup in progress') : 'Waiting for a game';
+  const busy = phase || attention;
+  const summary = attention ? 'Setup needs attention' : paused ? 'Download paused' : phase ? 'Setup in progress' : 'Ready';
   return `<div class="menu">
-    <div class="summary">${logo}<div><strong>BouBou</strong><small>${summary}</small></div></div>
-    ${button(attention || (hidden ? 'setup' : 'done'), busy ? 'Show setup' : 'Show status', 'item')}
+    <div class="summary"><strong>BouBou</strong><small>${summary}</small></div>
+    ${button(attention || (phase ? 'setup' : 'done'), busy ? 'Show setup' : 'Show status', 'item')}
     ${mac || busy ? '' : action('voice', 'Voice input' + (voice ? tick : ''), 'item')}
     <hr>
     <button data-action="login" aria-pressed="${autoStart}" class="item">${login} ${autoStart ? tick : ''}</button>
@@ -126,150 +116,106 @@ function menu() {
 }
 
 function comparison() {
-  const before = mac ? '<code>npx boubou@beta</code><p>Paste in Terminal, then choose a voice.</p>' : '<strong>Coming soon</strong><p>The website points to GitHub and Discord.</p>';
+  const before = mac ? '<code>npx boubou@beta</code><p>Run a command in Terminal.</p>' : '<strong>Coming soon</strong><p>No Windows installer.</p>';
   return `<div class="compare">
-    <article><small>Current website</small><div>${logo}<h3>Get started</h3>${before}</div></article>
-    <article><small>Proposed player page</small><div>${logo}<h3>Talk in your game</h3>
+    <article><small>Earlier website</small><div>${logo}<h3>Get started</h3>${before}</div></article>
+    <article><small>Proposed download page</small><div>${logo}<h3>Download BouBou</h3>
       ${button('web', download + ` Download for ${mac ? 'macOS' : 'Windows'}`)}
-      <p>Open one file. Keep playing while it gets ready.</p></div></article>
+      <p>Open one file. Setup runs in the background.</p></div></article>
   </div>`;
 }
 
 // Navigation and the notes sit outside the product. Each scene also has a direct URL.
 function screen(id) {
-  const person = hello.name;
   const place = mac ? 'menu bar' : 'system tray';
-  const speak = voice && connected.voice ? action('hold', `${key('Right Ctrl')} Hold to speak`, 'hud hold') : '';
   const recheck = action('check', 'Check again', 'primary');
-  const problem = (title, body, control, reason) =>
-    [3, title, reason, desktop(windowBox(title, `<p>${body}</p>`, control, 'BouBou setup'))];
+  const panel = (title, body, control, reason) =>
+    [id === attention ? 2 : 4, title, reason, desktop(windowBox(title, `<p>${body}</p>`, control))];
 
   switch (id) {
-    case 'play':
-      return [0, 'Play before you install', 'Try Talk, or press T. The game works without BouBou. A quiet screen is a valid end to this journey.',
-        game('', button(returning ? 'reopen' : 'invite', `${key('T')} Talk to ${person}`, 'hud'))];
-    case 'invite':
-      return [1, 'Only when you ask', 'Get BouBou opens the website. This single-player example pauses safely first. Closing keeps the game as it was.',
-        game(`<div class="prompt">
-          <h3>Talk to ${person}</h3>
-          <p>BouBou lets you chat with ${person} on this computer. Everything else works without it.</p>
-          <div class="actions">${button('web', 'Get BouBou ↗')}${button('play', 'Close', 'secondary')}</div>
-          <small>Get BouBou opens your browser.<br>Already installed? ${openHint()}</small>
-        </div>`)];
     case 'web':
-      return [2, 'One download for this computer', 'Preview of a qualified release. The real site must show tested requirements, publisher, size and verification details before enabling a download.', site()];
+      return [0, 'Download', 'Choose a platform or open the sample download.', site()];
     case 'details':
-      return [2, 'Verify the download', 'Release metadata comes from the published, signed inventory. This preview has no release to verify.',
+      return [0, 'Verify the download', 'The signed release supplies these details.',
         `<div class="site"><div class="verification"><h3>${mac ? 'BouBou.dmg' : 'BouBou-Setup.exe'}</h3>
-        <p>Publisher · Shown on release<br>Version · Preview only</p>
+        <p>Publisher · Shown on release<br>Version · Preview only<br>Installer size · ${mac ? 16 : 12} MB (example)</p>
         <code>SHA-256 · Available with the signed file</code>${button('web', 'Back to download', 'text')}</div></div>`];
     case 'mobile':
-      return [2, 'Continue on the computer you play on', 'One short public address. No phone installer, account, QR pairing or transfer of game data.',
-        `<div class="site">${logo}<h3>Playing on a computer?</h3>
-          <p>Open this address on the computer you play on to get BouBou.</p>
+      return [0, 'Continue on a computer', 'The same address works on either platform.',
+        `<div class="site">${logo}<h3>Get BouBou on your computer</h3>
+          <p>Visit this address on a Mac or Windows PC.</p>
           <strong>runboubou.com/play</strong></div>`];
     case 'unavailable':
-      return [2, 'Before qualification', 'A missing qualified release cannot fall back to an unsigned file, a CLI or a different operating system.',
-        `<div class="site">${logo}<h3>Talk isn’t available yet</h3>
-          <p>We’re still testing BouBou for ${mac ? 'Mac' : 'Windows'}. You can keep playing without it.</p></div>`];
+      return [0, 'Before qualification', 'Downloads stay off until this platform is ready.',
+        `<div class="site">${logo}<h3>Download not yet available</h3>
+          <p>We’re still testing BouBou for ${mac ? 'Mac' : 'Windows'}.</p></div>`];
     case 'opened':
-      return [2, 'Open once', 'The file row stands in for the browser’s Downloads list. The page cannot open a program or tell whether installation succeeded.', site(true)];
+      return [1, 'Open the installer', 'Select the file to simulate opening it from Downloads.', site(true)];
     case 'move':
-      return problem('Move BouBou to Applications', 'Drag BouBou into Applications, eject the disk image, then open BouBou from Applications.', action('check', 'Open from Applications', 'primary'), 'A mounted image is temporary. This review action simulates reopening the moved app. No large downloads start on the disk image.');
+      return panel('Move BouBou to Applications', 'Drag BouBou into Applications, eject the disk image, then open BouBou from Applications.', action('check', 'Open from Applications', 'primary'), 'Setup starts from Applications.');
     case 'setup':
-      return [3, 'Automatic setup', 'Time is compressed. The app checks fit, downloads missing files, verifies them and tests a reply without sound. Try Pause or Run in background.', desktop(preparing())];
-    case 'waiting':
-      return [4, 'Stay in this save', 'The player resumed the game. Only the desktop app shows bytes. Press T for status. Waiting inputs never become turns.',
-        game(`<div class="hint">${paused ? 'Download paused. Open BouBou to resume.' : pending.error.fix}</div>`, button('status', `${key('T')} Talk`, 'hud'))];
-    case 'status':
-      return [4, 'Check without starting over', 'Talk shows the current state. No second installation prompt and no queued input.',
-        game(`<div class="prompt"><h3>${paused ? 'Download paused' : 'Getting ready'}</h3><p>${paused ? openHint() + ' Resume whenever you like.' : 'You can keep playing. We’ll let you know when you can talk.'}</p>${button('waiting', 'Close')}</div>`)];
-    case 'paused':
-      return [4, 'The player keeps control', 'Even if setup finishes now, keep the link alive. Never resume the game, deliver a line or open the microphone while paused.',
-        game(`<div class="prompt compact"><h3>Paused</h3>${button('ready', 'Resume game')}</div>`)];
-    case 'switched':
-      return [4, 'A different save is open', 'A late result from the old save has no effect. Reuse verified files only. A new request starts a fresh conversation.',
-        game('', button('ready', `${key('T')} Talk in this save`, 'hud'))];
+      return [2, 'Automatic setup', 'Try pausing the download or running setup in the background.', desktop(preparing())];
+    case 'background':
+      return [phase || attention ? 2 : 4, 'Running in the background', `Select the toucan next to the clock in the ${place}.`, desktop('')];
     case 'done':
-      return [4, 'Ready on this computer', 'The desktop window can close quietly. Back to game simulates the player switching back. The app never brings a game forward.',
-        desktop(windowBox('BouBou is ready', `<p>Return to your game to talk. You’ll find BouBou in the ${place}.</p>`,
-          button('ready', 'Back to game', 'secondary'), 'Local files verified'))];
-    case 'ready':
-      return [5, 'Ready without a reload', 'Use T to try a typed turn. This preview simulates speech without a microphone. The first hint waits for the player and appears once.',
-        game('', `<div class="notice"><span>${person} is ready.</span>${talk()}${speak}</div>`)];
-    case 'type':
-      return [5, 'Type a request', 'Try “Wait here.” The host handles the action. The preview uses a fixed reply and discards text on navigation.',
-        game(`<form class="composer"><label for="line">Talk to ${person}</label><div>
-          <input autocomplete="off" maxlength="120" id="line" placeholder="${firstTurn.input}" required>
-          <button class="primary">Send</button></div><small>Esc to cancel</small></form>`)];
-    case 'answer':
-      return [5, 'First useful reply', 'A successful connection is only part of the test. Confirm the requested action happens exactly once and its reply is understandable.',
-        game(`<div class="dialogue"><span id="said"></span><p><b>${person}</b> <span id="reply"></span></p></div>`, talk())];
-    case 'return':
-      return [6, 'Next time, even offline', 'Launch the game normally. With background launch enabled, a returning player gets no prompt or repeated hint. Talk is still available.',
-        game('', talk() + speak)];
-    case 'other':
-      return [5, 'A second app, the same installation', 'An offline field guide can offer typing alone. It owns its content, can offer zero actions, and does not ask for a microphone or another download.',
-        `<div class="guide"><small>Field guide &nbsp; / &nbsp; Offline</small><h3>At the lakeshore</h3><p>Why is the water still at dawn?</p>
-        ${button('explained', 'Ask the guide')}</div>`];
-    case 'explained':
-      return [5, 'An answer, without an action', 'This synthetic text-only example uses the same verified files. It gets no conversation, memory or tools from the previous app.',
-        `<div class="guide"><small>Field guide &nbsp; / &nbsp; Offline</small><h3>At the lakeshore</h3><p>Cool air near the water often means less wind. A light breeze is enough to break the reflection.</p>${button('other', 'Back to the guide', 'secondary')}</div>`];
+      return [3, 'Setup complete', 'Apps connect separately when they need BouBou.',
+        desktop(windowBox('BouBou is ready', `<p>Use the toucan in the ${place} to manage BouBou.</p>`,
+          button('background', 'Close', 'secondary')))];
     case 'reopen':
-      return [1, 'Reopen without reinstalling', 'The game cannot distinguish Quit from a missing app. This example has a previous successful connection. It remembers that locally and respects Quit.',
-        game(`<div class="prompt"><h3>Open BouBou to talk</h3><p>${openHint()} You can stay in this save.</p>
-          <div class="actions">${button('play', 'Close')}${button('web', 'Get BouBou ↗', 'secondary')}</div></div>`)];
+      return [4, 'BouBou is closed', openHint(),
+        `<div class="site">${logo}<h3>${mac ? 'Applications' : 'Start menu'}</h3>${button(attention || (phase ? 'setup' : 'done'), 'Open BouBou')}</div>`];
     case 'unsupported':
-      return problem('This computer can’t run Talk yet', mac ?
-        'Talk needs an Apple silicon Mac with macOS 15 or later. You can still play.' :
-        'This PC has 6 GB of video memory. Talk needs an NVIDIA card with at least 8 GB. You can still play.',
-        button('play', 'Close'), 'Stop before the large download. The core game stays available. Never switch to a cloud service.');
+      return panel('This computer can’t run BouBou', mac ?
+        'BouBou needs an Apple silicon Mac with macOS 15 or later.' :
+        'This PC has 6 GB of video memory. BouBou needs an NVIDIA card with at least 8 GB.',
+        button('background', 'Close'), 'Setup stops before downloading any models.');
     case 'driver':
-      return problem('Update your graphics driver', 'Install the latest supported NVIDIA driver, then check again. No game files will change.', recheck, 'In the installed app, name the exact minimum from the release and link to the vendor. The preview simulates a successful recheck.');
+      return panel('Update your graphics driver', 'Install the latest supported NVIDIA driver, then check again. Your files won’t change.', recheck, 'The installer will show the required driver version.');
     case 'space':
-      return problem('Free up 3.2 GB', `Make room on ${mac ? 'your startup disk' : 'drive C'} to finish. Your progress is saved.`, recheck, 'Check space for unpacking and the last working copy. No automatic deletion of a player’s files.');
+      return panel('Free up 3.2 GB', `Make room on ${mac ? 'your startup disk' : 'drive C'} to finish. Your progress is saved.`, recheck, 'Allow room for setup and recovery.');
     case 'offline':
-      return problem('Waiting for a connection', `${amount()} downloaded. BouBou resumes when you’re back online. You can keep playing.`, action('resume', 'Retry now', 'primary'), 'Simulate reconnecting. Keep verified pieces and recheck the object before resuming. A working offline install stays usable.');
+      return panel('Waiting for a connection', `${amount()} downloaded. BouBou resumes when you’re back online.`, action('resume', 'Retry now', 'primary'), 'Retry from the last verified download.');
     case 'repair':
-      return problem('A voice file needs repair', 'Download 6.2 MB again to replace the damaged file. Your saves won’t change.', action('repair', 'Repair', 'primary'), 'Repair only the affected download unit. If repair fails, keep the last healthy version available.');
-    case 'mic':
-      return [5, 'Typing still works', 'Do not loop a permission prompt. The player can restore voice from the desktop menu or keep typing.',
-        game(`<div class="hint">Microphone unavailable. Press ${key('T')} to type.</div>`, talk())];
-    case 'budget':
-      return [4, 'Leave room for the game', 'Release model memory. Retry only after a new fit check and do not replay a request.',
-        game(`<div class="prompt"><h3>Talk is taking a break</h3><p>Your game needs more memory. Close other apps and try again when you’re ready.</p><div class="actions">${button('ready', 'Try again')}${button('play', 'Close', 'secondary')}</div></div>`)];
+      return panel(mac ? 'A file needs repair' : 'A voice file needs repair', 'Download 6.2 MB to replace this file. Other files stay intact.', action('repair', 'Repair', 'primary'), 'Only the damaged file is replaced.');
     case 'menu':
-      return [6, mac ? 'Menu bar' : 'System tray', 'The background app stays idle between sessions. Use the menu or reopen the app to check progress. Quit leaves the game running.', desktop(menu())];
+      return [4, mac ? 'Menu bar' : 'System tray', 'Select the toucan to open or dismiss this menu.', desktop(menu(), true)];
     case 'login':
-      return problem('Open at Login is off', 'To start BouBou when you sign in, allow it in System Settings under Login Items.', button('menu', 'Done'), 'This optional state mirrors a macOS login item that needs approval. Respect a refusal. Manual launch still works.');
+      return panel('Open at Login is off', 'To start BouBou when you sign in, allow it in System Settings under Login Items.', button('menu', 'Done'), 'You can always open BouBou from Applications.');
     case 'voice':
-      return problem('Voice input is off', 'You can still type. To speak, allow microphone access for desktop apps in Windows Settings.',
-        button('menu', 'Not now', 'secondary') + action('restore-mic', 'Open Settings', 'primary'), 'The preview simulates granting permission and returning. The game never shows a repeating prompt.');
+      return panel('Voice input is off', 'You can still type. To speak, allow microphone access for desktop apps in Windows Settings.',
+        button('menu', 'Not now', 'secondary') + action('restore-mic', 'Open Settings', 'primary'), 'Typing still works if access is denied.');
     case 'linked':
-      return problem('Updates can wait', 'We’ll check after you leave the game. You can keep playing offline.', button('return', 'Done'), 'Visible only after an explicit check. An active game blocks even a background update download.');
+      return panel('Updates can wait', 'BouBou will check again when the current session ends.', button('menu', 'Done'), 'Updates wait until BouBou is idle.');
     case 'restored':
-      return problem('The previous version is ready', 'The update didn’t finish. You can still talk and play offline.', button('menu', 'Done'), 'An interrupted or unhealthy candidate cannot replace the last working app, voice or models. No retry loop.');
+      return panel('The previous version is ready', 'The update didn’t finish. You can still use BouBou offline.', button('menu', 'Done'), 'The last working version stays available.');
     case 'updates':
-      return problem('You’re up to date', 'Your local files are ready for offline play.', button('menu', 'Done'), 'An explicit check while idle. Background checks are quiet.');
+      return panel('You’re up to date', 'BouBou is ready to use offline.', button('menu', 'Done'), 'Background checks run silently.');
     case 'reports':
-      return problem('Reports on this computer', 'No reports here yet. BouBou doesn’t send them automatically.', button('menu', 'Close'), 'The real menu opens the local reports folder. This preview never accesses personal files.');
+      return panel('Reports on this computer', 'No reports here yet. BouBou doesn’t send them automatically.', button('menu', 'Close'), 'The preview cannot access local files.');
     case 'notices':
-      return problem('Licenses', 'The installed app includes the original notices for its software, models and voices.', button('menu', 'Close'), 'Preview only. The released app must open the complete license inventory while offline.');
+      return panel('Licenses', 'The installed app includes the original notices for its software, models and voices.', button('menu', 'Close'), 'All licenses are available offline.');
     case 'remove':
-      return problem(mac ? 'Remove downloaded files?' : 'Uninstall BouBou?',
-        mac ? 'This removes 7.8 GB from this Mac. Talk will need another download. Your saves and personal voices stay.' :
-        'BouBou and its local reports will be removed. Your games, saves and personal voices stay.<label class="keep"><input type="checkbox" id="keep"> Keep downloaded models (5.1 GB)</label>',
+      return panel(mac ? 'Remove downloaded files?' : 'Uninstall BouBou?',
+        mac ? 'Free up 7.8 GB on this Mac. You’ll need to download these files again. Personal files and voices stay.' :
+        'Remove BouBou, its settings and reports from this PC. Personal files and voices stay.<label class="keep"><input type="checkbox" id="keep"> Keep downloaded models (5.1 GB)</label>',
         button('menu', 'Cancel', 'secondary') + button('removed', mac ? 'Remove files' : 'Uninstall', 'danger'),
-        mac ? 'Offer cleanup before moving the app to Trash. There is no automatic cleanup on drag to Trash.' : 'Shown from Installed apps. Make the retention decision before invoking an unattended uninstaller.');
-    case 'removed':
-      return problem(mac ? 'Downloaded files removed' : 'BouBou removed', kept && !mac ? 'Your downloaded models were kept.' : 'Your games and saves are unchanged.', button('play', 'Done'), 'Simulated only. The preview never touches your files.');
+        mac ? 'Remove downloads before moving the app to Trash.' : 'Start in Settings → Apps → Installed apps.');
+    case 'removed': {
+      const title = mac ? 'Downloaded files removed' : 'BouBou removed';
+      const message = mac ? 'Move BouBou to the Trash to remove the app.' :
+        kept ? 'Your downloaded models were kept.' : 'Your personal files are unchanged.';
+      return [4, title, 'This preview leaves all files untouched.',
+        `<div class="site">${logo}<h3>${title}</h3><p>${message}</p>${button('web', 'Done')}</div>`];
+    }
     case 'compare':
-      return [2, 'A player entry alongside the CLI', 'The left panel summarizes the existing website. The proposed route sends players straight to the download. Developers keep their terminal workflow.', comparison()];
+      return [0, 'From the website to setup', 'The installer replaces npm in stages. The CLI stays available.', comparison()];
   }
 }
 
-function show(id, announce = true) {
-  const [step, title, note, html] = screen(id) || screen('play');
+function show(id) {
+  const view = screen(id);
+  if (!view) return go('web');
+  const [step, title, note, html] = view;
   currentStep = step;
   scene = id;
   document.body.dataset.os = mac ? 'mac' : 'windows';
@@ -287,53 +233,37 @@ function show(id, announce = true) {
   const options = [...$('#scenario').options];
   for (const option of options) option.disabled = !option.value || !available(option.value);
   $('#scenario').value = options.some(option => option.value === scene) ? scene : '';
-  if (id === 'type') $('#line').focus();
-  if (id === 'answer') {
-    $('#said').textContent = playerLine;
-    $('#reply').textContent = /^wait here[.!]?$/i.test(playerLine) ? reply.text : 'I’m here.';
-  }
   if ($('.lights, .close')) $('.lights, .close').setAttribute('aria-label', 'Close window');
-  if ($('.tray')) $('.tray').setAttribute('aria-label', 'BouBou menu');
-  if ($('.hold')) $('.hold').setAttribute('aria-label', 'Hold to speak');
   if ($('[data-action="voice"]')) $('[data-action="voice"]').setAttribute('aria-pressed', voice);
-  if (announce) $('#announce').textContent = id === 'setup' ? $('.window h3').textContent : title;
+  $('#announce').textContent = id === 'setup' ? $('.window h3').textContent : title;
 }
 
 function available(id) {
   if (['login', 'move'].includes(id)) return mac;
-  return !mac || !['driver', 'mic', 'voice'].includes(id);
+  return !mac || !['driver', 'voice'].includes(id);
 }
 
 function go(id) {
-  holding = false;
-  clearTimeout(timer);
   if (!available(id)) id = 'web';
-  if (id === 'type') beforeTyping = ['mic', 'return', 'answer'].includes(scene) ? scene : 'ready';
-  if (id === 'menu' && ['unsupported', 'move', 'driver', 'space', 'offline', 'repair'].includes(scene)) attention = scene;
-  else if (id !== 'menu') attention = null;
-  if (id === 'mic') {
-    micDenied = true;
-    voice = false;
-  }
-  if (id === 'reopen') returning = true;
-  if (id === 'remove') kept = false;
-  if (id === 'answer' && scene !== 'type') playerLine = firstTurn.input;
-  if (['setup', 'waiting', 'offline'].includes(id)) {
-    if (!['setup', 'waiting', 'status', 'offline', 'menu'].includes(scene)) {
-      phase = 'setup';
-      progress = 42;
+  if (['offline', 'space'].includes(id) && !phase && !attention) progress = 42;
+  if (!['menu', 'background', 'reopen'].includes(id)) {
+    attention = ['unsupported', 'move', 'driver', 'space', 'offline', 'repair'].includes(id) ? id : null;
+    if (id === 'setup' && !phase) return begin('setup', 42);
+    if (id !== 'setup') {
+      phase = null;
       paused = false;
     }
-    hidden = id === 'waiting';
-  } else if (id === 'menu' && scene === 'setup') hidden = true;
-  else if (!['menu', 'status'].includes(id)) hidden = false;
+  }
+  if (id === 'remove') kept = false;
+  if (id === 'login') autoStart = false;
+  if (id === 'voice') voice = false;
   show(id);
   schedule();
 }
 
 function schedule() {
   clearTimeout(timer);
-  if (still || paused || !(hidden || scene === 'setup')) return;
+  if (still || paused || !phase || scene === 'reopen') return;
   timer = setTimeout(() => {
     if (phase === 'setup') {
       progress = Math.min(progress + 2, 100);
@@ -345,17 +275,25 @@ function schedule() {
       phase = 'verify';
     } else if (phase === 'check') phase = 'setup';
     else if (phase === 'verify') phase = 'test';
-    else return go(hidden && scene !== 'menu' ? 'ready' : 'done');
-    if (!hidden) show('setup');
+    else {
+      phase = null;
+      if (scene === 'menu') {
+        const focused = stage.contains(document.activeElement);
+        show('menu');
+        if (focused) $('.menu .item').focus({preventScroll: true});
+      } else if (scene === 'setup') go('done');
+      return;
+    }
+    if (scene === 'setup') show('setup');
     schedule();
   }, phase === 'setup' ? 350 : 1700);
 }
 
 function begin(start, offset = 0) {
-  clearTimeout(timer);
   progress = offset;
   phase = start;
-  paused = hidden = false;
+  paused = false;
+  attention = null;
   show('setup');
   schedule();
 }
@@ -363,36 +301,31 @@ function begin(start, offset = 0) {
 function navigate() {
   const [os, id] = location.hash.slice(1).split('/');
   reset(os === 'mac');
-  go(id && available(id) && screen(id) ? id : 'play');
+  go(id || 'web');
 }
 
 $('#scenario').onchange = event => go(event.target.value);
-stage.onsubmit = event => {
-  event.preventDefault();
-  const line = $('#line').value.trim();
-  if (!line) return;
-  playerLine = line;
-  go('answer');
-};
-
 document.addEventListener('click', event => {
   const control = event.target.closest('button');
-  if (!control || control.closest('dialog')) return;
+  if (!control) return;
   const {goto: target, action: intent, os} = control.dataset;
-  if (target) go(target);
-  if (os) {
+  if (target) {
+    go(target);
+    if (control.classList.contains('tray')) $('.menu .item, .tray').focus({preventScroll: true});
+  }
+  if (os && os !== document.body.dataset.os) {
     reset(os === 'mac');
     go(scene);
   }
   switch (intent) {
-    case 'reset': reset(mac); go('play'); break;
+    case 'reset': reset(mac); go('web'); break;
     case 'back': go(choices[Math.max(0, currentStep - 1)]); break;
     case 'next': go(choices[(currentStep + 1) % choices.length]); break;
     case 'open': mac ? go('move') : begin('check'); break;
-    case 'check': begin('check'); break;
+    case 'check': begin('check', scene === 'space' ? progress : 0); break;
     case 'resume': begin('setup', progress); break;
     case 'repair': begin('verify', 100); break;
-    case 'hide': go(scene === 'setup' ? 'waiting' : 'menu'); break;
+    case 'hide': go('background'); break;
     case 'pause':
       paused = !paused;
       show('setup');
@@ -405,23 +338,13 @@ document.addEventListener('click', event => {
       $('[data-action=login]').focus();
       break;
     case 'voice':
-      if (micDenied) go('voice');
-      else {
-        voice = !voice;
-        show('menu');
-        $('[data-action=voice]').focus();
-      }
+      voice = !voice;
+      show('menu');
+      $('[data-action=voice]').focus();
       break;
     case 'restore-mic':
-      micDenied = false;
       voice = true;
       go('menu');
-      break;
-    case 'trace':
-      $('pre').textContent = exchange.map(message =>
-        (message.b || ['act', 'say'].includes(message.t) ? 'BouBou → app' : 'App → BouBou') +
-        '\n' + JSON.stringify(message, null, 2)).join('\n\n');
-      $('dialog').showModal();
       break;
   }
   if (!control.isConnected && document.activeElement === document.body) {
@@ -433,69 +356,11 @@ stage.onchange = event => {
   if (event.target.id === 'login') autoStart = event.target.checked;
 };
 
-let holding = false;
-let heldSince;
-function startHold() {
-  if (!$('.hold') || !voice || holding) return;
-  holding = true;
-  heldSince = performance.now();
-  const control = $('.hold');
-  control.style.width = control.offsetWidth + 'px';
-  control.textContent = 'Listening…';
-  $('#announce').textContent = 'Listening';
-}
-function endHold(cancel = false) {
-  if (!holding) return;
-  holding = false;
-  // The preview uses a deliberate hold as a stand-in for a spoken phrase.
-  if (!$('.hold')) return;
-  if (cancel || performance.now() - heldSince < 300) {
-    const refocus = document.activeElement === $('.hold');
-    show(scene, false);
-    if (refocus) $('.hold').focus();
-    $('#announce').textContent = 'Cancelled';
-  } else go('answer');
-}
-stage.onpointerdown = event => {
-  const control = event.target.closest('.hold');
-  if (control) {
-    control.setPointerCapture(event.pointerId);
-    startHold();
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && scene === 'menu' && stage.contains(event.target)) {
+    go('background');
+    $('.tray').focus();
   }
-};
-stage.onpointerup = () => endHold();
-stage.onpointercancel = window.onblur = () => endHold(true);
-window.onkeydown = event => {
-  if ($('dialog').open || event.repeat || event.metaKey || event.altKey) return;
-  if (event.key === 'Escape') {
-    if (holding) return endHold(true);
-    if (scene === 'type') {
-      go(beforeTyping);
-      $('#stage [data-goto=type]').focus();
-      return;
-    }
-    if (scene === 'invite') go('play');
-    if (scene === 'status') go('waiting');
-  }
-  if (event.target.matches('input, select')) return;
-  if (event.target.matches('.hold') && event.code === 'Space') {
-    event.preventDefault();
-    startHold();
-  }
-  if (event.code === 'KeyT' && !event.ctrlKey) {
-    const destination = $('#stage .hud[data-goto]');
-    if (destination) {
-      event.preventDefault();
-      go(destination.dataset.goto);
-    }
-  }
-  if (event.code === 'ControlRight') startHold();
-};
-window.onkeyup = event => {
-  if (event.code === 'ControlRight' || event.code === 'Space') endHold();
-};
-stage.addEventListener('focusout', event => {
-  if (holding && event.target.matches('.hold')) endHold(true);
 });
 window.onhashchange = navigate;
 navigate();

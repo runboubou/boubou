@@ -1,0 +1,12 @@
+[
+  {"v":1,"e":"k3h9x0qa","s":1,"t":"hello","game":"example","game_version":"1.0","mod_version":"1.0","save":"session-1","name":"Example","instructions":"Use the provided tools when requested.","tools":[{"name":"bookmark","description":"Bookmark the current item.","parameters":{"type":"object","properties":{}}}],"voices":{},"fallback":{"no_answer":["Please try again."],"refused":["That action is unavailable."]}},
+  {"v":1,"e":"k3h9x0qa","s":1,"t":"welcome","b":"m2p7r4tz","boubou":"0.9.0","error":{"code":"not_ready","fix":"BouBou is getting ready."}},
+  {"v":1,"e":"k3h9x0qa","s":2,"t":"status","ack":1,"gen":0,"paused":false,"state":{},"offered":["bookmark"]},
+  {"v":1,"e":"k3h9x0qa","s":2,"t":"status","b":"m2p7r4tz","ack":2,"mode":"idle"},
+  {"v":1,"e":"k3h9x0qa","s":3,"t":"welcome","b":"m2p7r4tz","boubou":"0.9.0","text":true,"voice":false,"tier":"T1","model":"qwen3.5-4b"},
+  {"v":1,"e":"k3h9x0qa","s":3,"t":"status","ack":3,"gen":0,"paused":false,"state":{},"offered":["bookmark"]},
+  {"v":1,"e":"k3h9x0qa","s":4,"t":"turn","id":"g1","gen":1,"input":"Bookmark this.","state":{},"offered":["bookmark"]},
+  {"v":1,"e":"k3h9x0qa","s":4,"t":"act","turn":"g1","gen":1,"call":"c1","name":"bookmark","args":{}},
+  {"v":1,"e":"k3h9x0qa","s":5,"t":"result","call":"c1","status":"done"},
+  {"v":1,"e":"k3h9x0qa","s":5,"t":"say","turn":"g1","gen":1,"text":"Bookmarked.","final":true}
+]
