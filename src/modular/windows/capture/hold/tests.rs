@@ -321,6 +321,47 @@ fn limit_needs_owner_confirmation_and_matching_release_before_the_next_press() {
 }
 
 #[test]
+fn late_invalidation_leaves_automatically_completed_press_awaiting_release() {
+    let base = Instant::now();
+    let deadline = base + MAX_HOLD;
+    let start = CEILING_NS - 2 * NATIVE_PERIOD;
+    let ceiling = at(CEILING_NS);
+    for invalidate in [Hold::cancel, Hold::input_lost] {
+        for (sample, fresh_owner) in [(0_i16, PRESS.owner), (7, PRESS.owner), (7, 2)] {
+            let mut capture = hold(16_000);
+            assert_eq!(capture.begin(PRESS, base, at(start), ceiling), Ok(true));
+            capture.push(PRESS, &[sample; 2], &callback(start, 0), deadline);
+            if sample == 0 {
+                assert_eq!(capture.poll(deadline), Outcome::Empty(PRESS));
+            } else {
+                assert!(matches!(
+                    capture.poll(deadline),
+                    Outcome::Recording(recording)
+                        if recording.press == PRESS && recording.reason == EndReason::Limit
+                ));
+            }
+
+            invalidate(&mut capture, PRESS);
+            assert_eq!(capture.poll(deadline), Outcome::Pending);
+            let next = Press {
+                sequence: 2,
+                ..PRESS
+            };
+            assert_eq!(capture.begin(next, deadline, ceiling, ceiling), Ok(false));
+            if fresh_owner == PRESS.owner {
+                capture.release(PRESS, deadline, ceiling);
+            }
+            let fresh = Press {
+                owner: fresh_owner,
+                sequence: 3,
+                ..PRESS
+            };
+            assert_eq!(capture.begin(fresh, deadline, ceiling, ceiling), Ok(true));
+        }
+    }
+}
+
+#[test]
 fn limit_drains_and_a_coincident_release_keeps_its_earlier_safe_bound() {
     let base = Instant::now();
     let deadline = base + MAX_HOLD;
@@ -415,6 +456,26 @@ fn rejects_processing_before_a_poll_push_or_applied_release() {
         capture.poll(base + ms(19)),
         Outcome::Discarded(PRESS, Some(CaptureError::InvalidClock))
     );
+}
+
+#[test]
+fn rejects_first_processing_tick_before_the_press() {
+    let base = Instant::now();
+    for push_first in [false, true] {
+        let mut capture = hold(16_000);
+        assert_eq!(
+            capture.begin(PRESS, base + ms(1), at(0), at(CEILING_NS)),
+            Ok(true)
+        );
+        if push_first {
+            capture.push(PRESS, &[7_i16; 320], &callback(0, 0), base);
+        }
+        let poll_at = if push_first { base + ms(20) } else { base };
+        assert_eq!(
+            capture.poll(poll_at),
+            Outcome::Discarded(PRESS, Some(CaptureError::InvalidClock))
+        );
+    }
 }
 
 #[test]

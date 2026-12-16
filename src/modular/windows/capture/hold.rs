@@ -289,9 +289,6 @@ impl Hold {
     }
 
     fn discard(&mut self, press: Press, error: Option<CaptureError>) {
-        if self.awaiting_release == Some(press) {
-            self.awaiting_release = None;
-        }
         if self
             .active
             .as_ref()
