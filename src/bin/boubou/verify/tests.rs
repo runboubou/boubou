@@ -278,3 +278,25 @@ fn never_follows_symbolic_links() {
     }
     f.verify().unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn rejects_remote_or_redirected_entries_in_directory_listings() {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    for kind in [FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY] {
+        assert!(ordinary_attributes(kind));
+        for flag in [
+            FILE_ATTRIBUTE_OFFLINE,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_REPARSE_POINT,
+        ] {
+            assert!(!ordinary_attributes(kind | flag));
+        }
+    }
+}

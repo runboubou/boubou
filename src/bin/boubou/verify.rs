@@ -146,7 +146,14 @@ fn local(path: &Path) -> Result<()> {
     for part in path.components() {
         current.push(part);
         if let Component::Normal(name) = part {
-            ensure!(!name.as_encoded_bytes().contains(&b':'));
+            // FindFirstFileW takes a search pattern. Only query an exact name.
+            ensure!(
+                !name
+                    .as_encoded_bytes()
+                    .iter()
+                    .any(|b| b":*?<>\"".contains(b))
+            );
+            check_listing(&current)?;
             ensure!(ordinary(&current.symlink_metadata()?));
         }
     }
@@ -154,18 +161,48 @@ fn local(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn ordinary(info: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
+fn check_listing(path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+    };
+
+    // RECALL_ON_OPEN is only reported during enumeration. Even symlink_metadata
+    // opens a handle, so check the listing first, including for the index.
+    let wide: Vec<_> = r"\\?\"
+        .encode_utf16()
+        .chain(path.as_os_str().encode_wide())
+        .chain([0])
+        .collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: wide is a terminated absolute drive path and data is writable.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    ensure!(handle != INVALID_HANDLE_VALUE);
+    // SAFETY: the search handle was just returned and is closed exactly once.
+    ensure!(unsafe { FindClose(handle) } != 0);
+    ensure!(ordinary_attributes(data.dwFileAttributes));
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ordinary_attributes(attributes: u32) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
         FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
     };
-    info.file_attributes()
+    attributes
         & (FILE_ATTRIBUTE_REPARSE_POINT
             | FILE_ATTRIBUTE_OFFLINE
             | FILE_ATTRIBUTE_RECALL_ON_OPEN
             | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
         == 0
+}
+
+#[cfg(windows)]
+fn ordinary(info: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    ordinary_attributes(info.file_attributes())
 }
 
 #[cfg(unix)]
@@ -223,6 +260,9 @@ fn check_tree(root: &Path, mut tree: HashMap<&str, Option<&Entry>>) -> Result<()
         ensure!(ordinary(&info) && info.is_dir());
         for item in fs::read_dir(directory)? {
             let item = item?;
+            // On Windows this reads the cached directory listing without opening the item.
+            #[cfg(windows)]
+            ensure!(ordinary(&item.metadata()?));
             // Always walk actual names. Windows lookups alone accept case and short-name aliases.
             let name = item.file_name();
             let relative = format!("{prefix}{}", name.to_str().context("Invalid file name")?);
