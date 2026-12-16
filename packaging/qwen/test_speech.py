@@ -202,8 +202,9 @@ async def check(handler, names, folder, language):
 
     async def refused(param, code="invalid_request", status=400, **fields):
         task, _, received = post(input="Hello.", **fields)
-        await task
-        assert voice.queue_in.empty()
+        # A request let through would wait for audio here. Name it instead of timing out.
+        await asyncio.wait({task}, timeout=3)
+        assert task.done() and voice.queue_in.empty(), fields
         head = received.get_nowait()
         headers = dict(head["headers"])
         assert head["status"] == status and headers[b"cache-control"] == b"no-store"
@@ -234,9 +235,13 @@ async def check(handler, names, folder, language):
 
     text = '{"input":"Hi."}'
     for raw in (text.encode("utf-16"), text.encode("utf-16-le"), text.encode("utf-32"),
-                b"\xef\xbb\xbf" + text.encode(), b'{"input":"\xe9"}', b'{"input":"Hi.","speed":NaN}',
-                b'{"input":"Hi.","speed":Infinity}', b'["Hi."]', b'"Hi."', b"{"):
+                b"\xef\xbb\xbf" + text.encode(), b'{"input":"\xe9"}', b'["Hi."]', b'"Hi."', b"{"):
         await refused(None, raw=raw)
+    # Overflowing numbers count as non-finite too, even in fields Boubou otherwise ignores.
+    for key, value in (("speed", "NaN"), ("speed", "Infinity"), ("speed", "-Infinity"), ("speed", "1e999"),
+                       ("metadata", '{"a":[1,{"b":-1e400}]}'), ("extra", "[NaN]")):
+        await refused(key, raw=f'{{"input":"Hi.","{key}":{value}}}'.encode())
+    await refused("input", "invalid_input", raw=b'{"response_format":"wav"}')
     for key, value in (("input", "Hi."), ("response_format", "wav"), ("stream", False), ("model", "boubou"),
                        ("speed", 1), ("instructions", "")):
         fields = f'"{key}":{json.dumps(value)}'
@@ -264,8 +269,10 @@ async def check(handler, names, folder, language):
     await refused("instructions", "unsupported_parameter", instructions="Speak cheerfully.")
     for value in (None, 1, ["Hi."]):
         await refused("instructions", instructions=value)
-    for value in ("sse", "SSE", None):
+    for value in ("sse", "SSE", ""):
         await refused("stream_format", "unsupported_parameter", stream_format=value)
+    for value in (None, 1, True, ["audio"]):
+        await refused("stream_format", stream_format=value)
 
     # Neutral controls keep a buffered reading, up to the longest input.
     for value in ("\U0001f600" * 4096, f" {'a' * 4094} "):

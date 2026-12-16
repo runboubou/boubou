@@ -1170,13 +1170,17 @@ def read_aloud():
                 return invalid(None, "Send speech with Content-Type: application/json.", "unsupported_media_type", 415)
             # A dict would silently discard repeated controls. Only the outer
             # object selects a voice, whatever fields SDK metadata may contain.
-            # json.loads would also detect UTF-16 and UTF-32, and accept NaN and Infinity.
-            def constant(name):
-                raise ValueError(name)
+            # json.loads would also detect UTF-16 and UTF-32.
+            def finite(value):
+                if isinstance(value, float):
+                    return math.isfinite(value)
+                if isinstance(value, tuple):
+                    return all(finite(item) for _, item in value)
+                return not isinstance(value, list) or all(map(finite, value))
 
             try:
                 body = (await request.body()).decode("utf-8")
-                pairs = json.loads(body, object_pairs_hook=tuple, parse_constant=constant)
+                pairs = json.loads(body, object_pairs_hook=tuple)
             except (ValueError, RecursionError):
                 pairs = None
             if not isinstance(pairs, tuple):
@@ -1185,8 +1189,13 @@ def read_aloud():
             for key, value in pairs:
                 if key in fields:
                     return invalid(key, f"Send {key} only once.")
+                # NaN, Infinity and numbers like 1e999 that overflow to infinity.
+                if not finite(value):
+                    return invalid(key, f"Send only finite numbers in {key}.")
                 fields[key] = value
             text = fields.get("input")
+            if text is None and "input" not in fields:
+                return invalid("input", "Put the text to read in input.", "invalid_input")
             if not isinstance(text, str):
                 return invalid("input", "Put the text to read in input as a string.")
             if not text.strip():
@@ -1216,7 +1225,10 @@ def read_aloud():
                 return invalid("instructions", "Omit instructions.")
             if instructions.strip():
                 return invalid("instructions", "Speech instructions are not supported.", "unsupported_parameter")
-            if fields.get("stream_format", "audio") != "audio":
+            stream_format = fields.get("stream_format", "audio")
+            if not isinstance(stream_format, str):
+                return invalid("stream_format", "Omit stream_format or set it to audio.")
+            if stream_format != "audio":
                 return invalid("stream_format", "Use stream: true for audio streaming.", "unsupported_parameter")
 
             name, strict = fields.get("voice", ""), fields.get("strict_voice", False)
