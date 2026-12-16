@@ -51,12 +51,13 @@ extern "C" fn bou_start() {
         return;
     }
     std::thread::spawn(move || {
-        while let Err(error) = desktop::run(&receive, show) {
+        let mut retry = false;
+        while let Err(error) = desktop::run(&receive, retry, show) {
             show(Status::Attention(error.to_string()));
             if !matches!(receive.recv(), Ok(Action::Start)) {
                 break;
             }
-            bou_action(b's');
+            retry = true;
         }
     });
 }

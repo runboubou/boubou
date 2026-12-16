@@ -156,6 +156,8 @@ struct Epoch {
     welcome: Welcome,
     runner_session: Option<String>,
     talking: bool,
+    /// A waiting desktop host must see a new welcome after the initial session update.
+    promoting: bool,
     /// The highest `s` handled from the game.
     handled: u64,
     next_s: u64,
@@ -520,6 +522,7 @@ impl Link {
             e: message.e,
             version,
             talking: session.is_some(),
+            promoting: false,
             hello: *hello,
             welcome,
             runner_session: None,
@@ -907,13 +910,8 @@ fn function_output(call: &str, output: &str) -> Value {
 
 impl Epoch {
     fn configuring(&self) -> bool {
-        self.talking
-            && if self.version == 2 {
-                self.welcome.decision_model.is_none()
-            } else {
-                self.welcome.voice == Some(false)
-                    && self.receipts.iter().any(|r| r.kind == Write::Session)
-            }
+        self.promoting
+            || (self.version == 2 && self.talking && self.welcome.decision_model.is_none())
     }
 
     fn confirm(&mut self, strategy: DecisionStatus) {
@@ -930,7 +928,7 @@ impl Epoch {
             .iter()
             .position(|r| matches!(r.kind, Write::Session | Write::Decision))
             .map(|index| self.receipts.remove(index));
-        if self.version == 1 && self.welcome.voice == Some(false) && receipt.is_some() {
+        if self.version == 1 && self.promoting && receipt.is_some() {
             self.queue(Body::Welcome(self.welcome.clone()));
             return;
         }
@@ -1061,7 +1059,7 @@ impl Epoch {
         let mut line = ascii(&self.sent);
         let mut kept = VecDeque::new();
         while let Some(body) = self.waiting.pop_front() {
-            if held && matches!(&body, Body::Welcome(w) if w.voice == Some(false)) {
+            if held && self.promoting && matches!(&body, Body::Welcome(w) if w.error.is_none()) {
                 kept.push_back(body);
                 continue;
             }
@@ -1074,6 +1072,9 @@ impl Epoch {
                 }
                 if let Body::Welcome(welcome) = &body {
                     self.awaiting_state = (self.talking && welcome.error.is_none()).then_some(s);
+                    if welcome.error.is_none() {
+                        self.promoting = false;
+                    }
                 }
                 if let Body::Say(say) = &body
                     && let Some(speech) = &mut self.speaking

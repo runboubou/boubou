@@ -61,6 +61,7 @@ impl Game {
         };
         let session = session_settings(&epoch.hello, &engine);
         epoch.talking = true;
+        epoch.promoting = true;
         let welcome = &mut epoch.welcome;
         welcome.error = None;
         welcome.text = Some(true);

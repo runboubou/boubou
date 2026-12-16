@@ -196,7 +196,7 @@ impl Device for Captions {
     }
 }
 
-pub fn run(actions: &Receiver<Action>, show: impl Fn(Status) + Sync) -> Result<()> {
+pub fn run(actions: &Receiver<Action>, retry: bool, show: impl Fn(Status) + Sync) -> Result<()> {
     let _owner = MailboxWriter::claim()?.context("Quit the other copy of BouBou and try again.")?;
     let data = dirs::data_dir()
         .context("Cannot locate Application Support.")?
@@ -226,7 +226,7 @@ pub fn run(actions: &Receiver<Action>, show: impl Fn(Status) + Sync) -> Result<(
         let mut previous = None;
         let mut ready = None;
         let mut paused = false;
-        let mut requested = false;
+        let mut requested = retry;
         let mut setting_up = false;
         let mut failed = false;
         loop {

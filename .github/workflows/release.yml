@@ -70,7 +70,7 @@ jobs:
   # Leave the Mac channel closed until the signed profile is qualified.
   mac:
     needs: [tag, verify]
-    if: vars.BOUBOU_MACOS_INSTALLER == 'enabled'
+    if: vars.BOUBOU_MACOS_INSTALLER == 'candidate' || vars.BOUBOU_MACOS_INSTALLER == 'enabled'
     uses: ./.github/workflows/macos-installer.yml
 
   publish:
@@ -142,14 +142,14 @@ jobs:
             echo "RUNNER_SHA=$(jq -r .sha256 "$runtime")"
           } >> "$GITHUB_ENV"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.mac.result == 'success'
+        if: vars.BOUBOU_MACOS_INSTALLER == 'enabled'
         with:
           name: mac-installer
           path: release
       # The package downloads the runner from a release, so it must be public before npm publish.
       - name: Publish the checked release assets
         env:
-          MAC_SHA: ${{ needs.mac.outputs.sha256 }}
+          MAC_SHA: ${{ vars.BOUBOU_MACOS_INSTALLER == 'enabled' && needs.mac.outputs.sha256 || '' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -162,7 +162,7 @@ jobs:
           assets=(release/*)
           flags=()
           [[ "$VERSION" == *-* ]] && flags+=(--prerelease)
-          # Never replace an uploaded runner: a published package may already point at it.
+          # On retry, keep previously uploaded bytes and only complete a draft.
           if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes "${flags[@]}"
           else

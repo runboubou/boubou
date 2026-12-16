@@ -4620,6 +4620,10 @@ fn desktop_promotes_only_live_text_sessions_after_the_runner_receipt() {
             &json!({"type":"session.updated","session":{"id":"fresh"}}),
             now,
         );
+        live.link.read(&status(5, 1, true), now);
+        assert_eq!(live.link.file(now).trim(), "[]");
+        assert!(live.configuring());
+        live.link.read(&status(6, 1, false), now);
         let ready: Value = serde_json::from_str(&live.link.file(now)).unwrap();
         assert_eq!(ready[0]["e"], pending[0]["e"]);
         assert_eq!(ready[0]["b"], pending[0]["b"]);
@@ -4630,9 +4634,21 @@ fn desktop_promotes_only_live_text_sessions_after_the_runner_receipt() {
         assert!(live.link.epoch.as_ref().unwrap().next.is_empty());
         live.linked = Some("k3h9x0qa".into());
         assert!(live.connected_app().is_none());
-        live.link.read(&status(5, 2, false), now);
+        live.link.read(&status(7, 2, false), now);
         assert!(live.link.epoch.as_mut().unwrap().take_ready_status(now));
         assert_eq!(live.connected_app(), Some("example"));
+        // A later tool list change also gets a session.updated. It must not repeat the welcome.
+        live.link.epoch.as_mut().unwrap().write(
+            Write::Session,
+            json!({"tools":[]}),
+            &mut live.link.out,
+            now,
+        );
+        live.link.runner_event(
+            &json!({"type":"session.updated","session":{"id":"fresh"}}),
+            now,
+        );
+        assert_eq!(live.link.file(now).trim(), "[]");
         live.link.tick(now + SILENT + HEARTBEAT);
         assert!(live.reserved().is_none());
         assert!(live.connected_app().is_none());

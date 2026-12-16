@@ -1,16 +1,17 @@
 """Build the unsigned Apple silicon application using the checked Qwen candidate."""
 import argparse
+import csv
 import json
 import plistlib
+import runpy
 import shutil
 import subprocess
-import runpy
 import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 package = runpy.run_path(str(ROOT / "packaging/build-macos.py"))
-from build_runner import digest, ship_app, tree_digest
+from build_runner import digest, ship_app, tree_digest  # noqa: E402
 
 
 def bundle(path, identifier, executable, version, **properties):
@@ -25,6 +26,55 @@ def bundle(path, identifier, executable, version, **properties):
                 LSMinimumSystemVersion="15.0", LSUIElement=True, **properties)
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     return contents
+
+
+def notices(resources, data):
+    """Keep upstream texts offline, including packages missing notices in their archive."""
+    licenses = resources / "licenses"
+    rust = package["reachable_packages"]("aarch64-apple-darwin")
+    dependencies = package["write_licenses"](resources, rust)
+    shutil.copyfile(ROOT / "LICENSE", licenses / "BouBou.txt")
+    shutil.copyfile(data / "lib/python3.11/LICENSE.txt", licenses / "Python.txt")
+    shutil.copytree(data / "licenses", licenses, dirs_exist_ok=True)
+    shutil.copyfile(data / "silero/LICENSE", licenses / "silero.txt")
+    site = data / "lib/python3.11/site-packages"
+    names = ("license", "licence", "notice", "copying", "copyright", "thirdparty", "third-party", "third_party")
+    for record in sorted(site.glob("*.dist-info/RECORD")):
+        name = record.parent.name.removesuffix(".dist-info")
+        folder = licenses / "Python" / name
+        folder.mkdir(parents=True)
+        with record.open(newline="") as stream:
+            for entry, *_ in csv.reader(stream):
+                path = Path(entry)
+                if not path.name.lower().startswith(names):
+                    continue
+                if path.is_absolute() or ".." in path.parts:
+                    raise ValueError(f"Invalid notice path in {name}")
+                (folder / path.parent).mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(site / path, folder / path)
+        if name == "espeakng_loader-0.2.4":
+            shutil.copyfile(data / "licenses/espeakng-loader/LICENSE", folder / "LICENSE")
+
+    for crate in rust:
+        source = Path(crate["manifest_path"]).parent / "license"
+        if source.is_file():
+            shutil.copyfile(source, licenses / "dependencies" / f"{crate['name']}-{crate['version']}" / "license")
+    for row in Path(__file__).with_name("notices.lock").read_text().splitlines():
+        name, expected, url = row.split()
+        folder = licenses / "Python" / name
+        if not folder.exists():
+            folder = licenses / "dependencies" / name
+        if folder.exists():
+            package["fetch_license"](folder / Path(url).name, url, expected)
+
+    for category in ("Python", "dependencies"):
+        for folder in (licenses / category).iterdir():
+            if not any(p.is_file() and p.stat().st_size for p in folder.rglob("*")):
+                raise ValueError(f"Missing offline notice for {folder.name}")
+    for dep in dependencies:
+        folder = licenses / "dependencies" / f"{dep['name']}-{dep['version']}"
+        dep["included_license_files"] = sorted(path.name for path in folder.iterdir())
+    (licenses / "dependencies.json").write_text(json.dumps(dependencies, indent=2))
 
 
 def stage(source, output):
@@ -46,9 +96,7 @@ def stage(source, output):
     (data / "bin/python3.11").rename(runtime / "MacOS/python3.11")
     (data / "bin/python3").unlink()
     (data / "bin").rmdir()
-    dependencies = package["write_licenses"](resources, package["reachable_packages"]("aarch64-apple-darwin"))
-    shutil.copyfile(ROOT / "LICENSE", resources / "licenses/BouBou.txt")
-    (resources / "licenses/dependencies.json").write_text(json.dumps(dependencies, indent=2))
+    notices(resources, data)
     qwen = resources / "qwen"
     qwen.mkdir()
     ship_app(qwen)
