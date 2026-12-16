@@ -54,6 +54,8 @@ impl Connection {
         let wire = Wire {
             stream,
             read_until: deadline.map(poll_until),
+            #[cfg(any(windows, test))]
+            write_until: None,
         };
         check_until(upgrade_until, upgrade)?;
         let mut handshake = tungstenite::client(request, wire);
@@ -229,6 +231,32 @@ impl Connection {
             .map_err(|error| transport("Cannot send to the modular voice runner", error))
     }
 
+    /// Deliver only once. An error leaves the session unsafe to reuse.
+    #[cfg(any(windows, test))]
+    pub(crate) fn send_recorded_audio(
+        &mut self,
+        samples: &[i16],
+        current: impl Fn() -> Result<bool>,
+    ) -> Result<bool> {
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        self.0
+            .get_ref()
+            .stream
+            .set_nonblocking(true)
+            .map_err(|_| anyhow::anyhow!("Cannot prepare the private audio write"))?;
+        let written = write_audio(&mut self.0, samples, deadline, &current)?;
+        self.0.get_mut().write_until = None;
+        self.0
+            .get_ref()
+            .stream
+            .set_nonblocking(false)
+            .map_err(|_| anyhow::anyhow!("Cannot restore the private WebSocket mode"))?;
+        if written {
+            check_audio(deadline, &current, true)?;
+        }
+        Ok(written)
+    }
+
     pub(crate) fn shutdown(&self) {
         let _ = self.0.get_ref().stream.shutdown(Shutdown::Both);
     }
@@ -269,12 +297,66 @@ fn poll_until(deadline: Instant) -> Instant {
     deadline.min(Instant::now() + POLL)
 }
 
-struct Wire {
-    stream: TcpStream,
-    read_until: Option<Instant>,
+#[cfg(any(windows, test))]
+fn check_audio(
+    deadline: Instant,
+    current: &impl Fn() -> Result<bool>,
+    attempted: bool,
+) -> Result<bool> {
+    let current = current()?;
+    ensure!(!attempted || current, "Private audio write revoked");
+    ensure!(Instant::now() < deadline, "Private audio write timed out");
+    Ok(current)
 }
 
-impl Read for Wire {
+#[cfg(any(windows, test))]
+fn write_audio(
+    socket: &mut WebSocket<Wire<impl Read + Write>>,
+    samples: &[i16],
+    deadline: Instant,
+    current: &impl Fn() -> Result<bool>,
+) -> Result<bool> {
+    const APPEND_SAMPLES: usize = 8_000;
+    ensure!(!samples.is_empty(), "Empty private audio write");
+    let events = samples
+        .chunks(APPEND_SAMPLES)
+        .map(|chunk| audio_append(chunk.iter().copied()))
+        .chain(std::iter::once_with(audio_boundary));
+    let mut attempted = false;
+    for event in events {
+        let mut frame = Some(message(event));
+        loop {
+            if !check_audio(deadline, current, attempted)? {
+                return Ok(false);
+            }
+            socket.get_mut().write_until = Some(poll_until(deadline));
+            // Even the first send may fail after partially writing the frame.
+            attempted = true;
+            let result = match frame.take() {
+                Some(frame) => socket.send(frame),
+                // Tungstenite retains the unwritten suffix on WouldBlock.
+                None => socket.flush(),
+            };
+            match result {
+                Ok(()) => break,
+                Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+                }
+                Err(_) => bail!("Cannot deliver private audio"),
+            }
+        }
+    }
+    check_audio(deadline, current, attempted)
+}
+
+struct Wire<S = TcpStream> {
+    stream: S,
+    read_until: Option<Instant>,
+    #[cfg(any(windows, test))]
+    write_until: Option<Instant>,
+}
+
+impl<S: Read> Read for Wire<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.read_until.is_some_and(|until| Instant::now() >= until) {
             return Err(ErrorKind::WouldBlock.into());
@@ -283,8 +365,15 @@ impl Read for Wire {
     }
 }
 
-impl Write for Wire {
+impl<S: Write> Write for Wire<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(any(windows, test))]
+        if self
+            .write_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            return Err(ErrorKind::WouldBlock.into());
+        }
         self.stream.write(buf)
     }
 

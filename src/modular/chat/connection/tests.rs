@@ -124,6 +124,10 @@ fn configures_held_and_open_mic_sessions_and_exchanges_a_typed_turn() {
                 thread::sleep(POLL);
             }
 
+            send(&mut socket, json!({"type":"fixture.queued"}));
+            assert_eq!(receive(&mut socket), audio_append([17].into_iter()));
+            assert_eq!(receive(&mut socket), audio_boundary());
+
             let create = receive(&mut socket);
             assert_eq!(create["type"], "conversation.item.create");
             assert_eq!(
@@ -179,6 +183,13 @@ fn configures_held_and_open_mic_sessions_and_exchanges_a_typed_turn() {
                 }
             }
         }
+        let read_timeout = connection.0.get_ref().stream.read_timeout().unwrap();
+        assert!(connection.send_recorded_audio(&[17], || Ok(true)).unwrap());
+        assert_eq!(
+            connection.0.get_ref().stream.read_timeout().unwrap(),
+            read_timeout
+        );
+        assert_eq!(next(&mut connection, until)["type"], "fixture.queued");
         connection.send_event(json!({"type":"conversation.item.create","item":{
             "id":"question","type":"message","role":"user","content":[{"type":"input_text","text":"Count to two."}]
         }})).unwrap();
@@ -425,4 +436,205 @@ fn private_audio_events_preserve_pcm16_and_boundary() {
         audio_boundary(),
         json!({"type":"boubou.input_audio_boundary"})
     );
+}
+
+struct WriteScript<F> {
+    bytes: Vec<u8>,
+    write: F,
+}
+
+impl<F> Read for WriteScript<F> {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        panic!("Recording delivery must not read the socket");
+    }
+}
+
+impl<F: FnMut(&[u8]) -> io::Result<usize>> Write for WriteScript<F> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = (self.write)(bytes)?;
+        self.bytes.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_socket<F: FnMut(&[u8]) -> io::Result<usize>>(write: F) -> WebSocket<Wire<WriteScript<F>>> {
+    WebSocket::from_raw_socket(
+        Wire {
+            stream: WriteScript {
+                bytes: Vec::new(),
+                write,
+            },
+            read_until: None,
+            write_until: None,
+        },
+        tungstenite::protocol::Role::Client,
+        None,
+    )
+}
+
+fn decode_audio(bytes: &[u8]) -> (Vec<i16>, Vec<usize>, bool) {
+    use tungstenite::protocol::Role;
+    let mut peer = WebSocket::from_raw_socket(io::Cursor::new(bytes.to_vec()), Role::Server, None);
+    let mut pcm = Vec::new();
+    let mut sizes = Vec::new();
+    let mut boundary = false;
+    loop {
+        let event: Value = match peer.read() {
+            Ok(Message::Text(text)) => serde_json::from_str(&text).unwrap(),
+            Err(Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            )) => break,
+            other => panic!("Unexpected frame: {other:?}"),
+        };
+        assert!(!boundary, "Unexpected frame after the boundary");
+        match event["type"].as_str() {
+            Some("input_audio_buffer.append") => {
+                let decoded = STANDARD.decode(event["audio"].as_str().unwrap()).unwrap();
+                assert!(!decoded.is_empty());
+                sizes.push(decoded.len() / 2);
+                let (samples, tail) = decoded.as_chunks::<2>();
+                assert!(tail.is_empty());
+                pcm.extend(samples.iter().copied().map(i16::from_le_bytes));
+            }
+            Some("boubou.input_audio_boundary") => {
+                assert_eq!(event, audio_boundary());
+                boundary = true;
+            }
+            _ => panic!("Unexpected event kind"),
+        }
+    }
+    (pcm, sizes, boundary)
+}
+
+#[test]
+fn recorded_audio_preserves_pcm_and_resumes_short_frames_without_resending() {
+    for length in [7_999, 8_000, 8_001, 48_097, 480_000, 480_256] {
+        let mut samples: Vec<_> = (0..length)
+            .map(|i| [i16::MIN, -9, 0, 81, i16::MAX][i % 5])
+            .collect();
+        if length == 48_097 {
+            samples[7_999..39_999].fill(0);
+        }
+        let mut calls = 0;
+        let mut socket = write_socket(|bytes| {
+            calls += 1;
+            // Accept a partial first frame, then force two flush polls.
+            match calls {
+                1 => Ok(7),
+                2 | 3 => Err(ErrorKind::WouldBlock.into()),
+                _ => Ok(bytes.len()),
+            }
+        });
+        assert!(
+            write_audio(
+                &mut socket,
+                &samples,
+                Instant::now() + WRITE_TIMEOUT,
+                &|| Ok(true)
+            )
+            .unwrap()
+        );
+        let (pcm, sizes, boundary) = decode_audio(&socket.get_ref().stream.bytes);
+        assert!(boundary);
+        assert_eq!(
+            sizes,
+            samples.chunks(8_000).map(<[i16]>::len).collect::<Vec<_>>()
+        );
+        assert_eq!(pcm, samples);
+    }
+}
+
+#[test]
+fn recorded_audio_detects_partial_batch_and_boundary_failures() {
+    use std::cell::Cell;
+
+    for (mode, wanted_sizes, boundary, diagnostic) in [
+        ("revoked-before-send", &[][..], false, None),
+        (
+            "blocked-flush",
+            &[][..],
+            false,
+            Some("Private audio write revoked"),
+        ),
+        (
+            "second-append",
+            &[8000][..],
+            false,
+            Some("Cannot deliver private audio"),
+        ),
+        (
+            "boundary",
+            &[8000, 1][..],
+            false,
+            Some("Cannot deliver private audio"),
+        ),
+        (
+            "after-boundary",
+            &[8000, 1][..],
+            true,
+            Some("Fixture liveness check failed"),
+        ),
+    ] {
+        let calls = Cell::new(0);
+        let mut socket = write_socket(|bytes| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            match (mode, call) {
+                ("blocked-flush", 1) => Ok(7),
+                ("blocked-flush", _) => Err(ErrorKind::WouldBlock.into()),
+                ("second-append", 2) | ("boundary", 3) => {
+                    Err(io::Error::other("private write fixture marker"))
+                }
+                _ => Ok(bytes.len()),
+            }
+        });
+        let result = write_audio(
+            &mut socket,
+            &[17; 8_001],
+            Instant::now() + WRITE_TIMEOUT,
+            &|| match (mode, calls.get()) {
+                ("revoked-before-send", _) | ("blocked-flush", 2) => Ok(false),
+                ("after-boundary", 3) => bail!("Fixture liveness check failed"),
+                _ => Ok(true),
+            },
+        );
+        if let Some(diagnostic) = diagnostic {
+            assert_eq!(format!("{:#}", result.unwrap_err()), diagnostic, "{mode}");
+        } else {
+            assert!(!result.unwrap());
+        }
+        let (_, sizes, got_boundary) = decode_audio(&socket.get_ref().stream.bytes);
+        assert_eq!(sizes, wanted_sizes, "{mode}");
+        assert_eq!(got_boundary, boundary, "{mode}");
+        if mode == "blocked-flush" {
+            assert_eq!(socket.get_ref().stream.bytes.len(), 7);
+        }
+    }
+}
+
+#[test]
+fn recorded_audio_exhausts_one_deadline_despite_continuous_short_writes() {
+    use std::cell::Cell;
+
+    let mut socket = write_socket(|_| {
+        thread::sleep(Duration::from_millis(1));
+        Ok(1)
+    });
+    let started = Instant::now();
+    let budget = Duration::from_millis(70);
+    let checks = Cell::new(0);
+    let error = write_audio(&mut socket, &[1; 8_001], started + budget, &|| {
+        checks.set(checks.get() + 1);
+        Ok(true)
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Private audio write timed out");
+    assert!(started.elapsed() < budget + Duration::from_secs(1));
+    assert!(checks.get() > 2);
+    assert!(!socket.get_ref().stream.bytes.is_empty());
+    assert!(socket.get_ref().stream.bytes.len() < 8_000);
 }
