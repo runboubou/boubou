@@ -169,6 +169,16 @@ impl Runner {
         assert!(self.active.is_none(), "a response while another is active");
         assert!(self.pending.is_empty(), "a response while a call waits");
         let reply = self.replies.pop_front().expect("a scripted reply");
+        if event["type"] == "response.create" {
+            let response = &event["response"];
+            if reply.tools.is_empty() {
+                assert_eq!(response["tools"], json!([]));
+                assert_eq!(response["tool_choice"], "none");
+            } else {
+                assert!(response.get("tool_choice").is_none());
+                assert!(response.get("tools").is_none());
+            }
+        }
         // Like the runner, a response's own tools replace the session's.
         let tools = match event["response"]["tools"].as_array() {
             Some(tools) => tools
@@ -640,7 +650,7 @@ fn an_ask_is_one_isolated_request_and_never_plays_or_displays_its_text() {
     assert_eq!(
         game.runner.asides,
         [json!({
-            "conversation": "none", "output_modalities": ["text"], "tools": [],
+            "conversation": "none", "output_modalities": ["text"], "tools": [], "tool_choice": "none",
             "instructions": "  Return a number.\n",
             "input": [{"type":"message","role":"user","content":[{"type":"input_text","text":"Room 23.\n"}]}],
             "metadata": created["response"]["metadata"],
@@ -680,6 +690,8 @@ fn an_ask_is_one_isolated_request_and_never_plays_or_displays_its_text() {
     assert!(game.runner.outputs.is_empty());
     assert_eq!(game.runner.inputs.len(), 5);
     assert!(!game.runner.inputs.join(" ").contains("23"));
+    assert_eq!(game.runner.sessions.len(), 2);
+    assert!(game.runner.sessions[1].get("tool_choice").is_none());
 }
 
 #[test]
@@ -1390,6 +1402,37 @@ fn typed_and_held_turns_offer_only_the_selected_functions() {
     game.send(json!({"t":"turn", "id":"g2", "gen":2, "input":"Three?", "state":{}, "offered":[]}));
     game.step(0);
     assert_eq!(game.says(), ["One.", "Two.", "Three."]);
+}
+
+#[test]
+fn failed_results_and_unknown_offers_disable_tools_for_one_reply() {
+    let mut game = Game::new(
+        talk(),
+        vec![
+            FOLLOW_CALL,
+            text_reply("Blocked."),
+            text_reply("Hello."),
+            Reply {
+                tools: ALL,
+                ..text_reply("Ready.")
+            },
+        ],
+    );
+    game.turn("g1", 1, "Follow me.");
+    game.step(0);
+    game.send(json!({"t":"result","call":"c1","status":"failed","reason":"Path blocked."}));
+    game.step(0);
+    game.send(json!({"t":"turn","id":"g2","gen":2,"input":"Hi.","state":{},"offered":["unknown"]}));
+    game.step(0);
+    game.turn("g3", 3, "Ready?");
+    game.step(0);
+    assert_eq!(
+        game.runner.outputs,
+        [("c1".to_owned(), "failed: Path blocked.".to_owned())]
+    );
+    assert_eq!(game.says(), ["Blocked.", "Hello.", "Ready."]);
+    assert_eq!(game.runner.sessions.len(), 2);
+    assert!(game.runner.replies.is_empty());
 }
 
 #[test]
