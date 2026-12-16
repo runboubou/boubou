@@ -5,6 +5,7 @@ import json
 import os
 import unittest
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -275,6 +276,24 @@ class WheelInventoryTest(unittest.TestCase):
                             archive.writestr(name, content)
                 build_runtime.DEPS_SHA256 = sha256(self.deps.read_bytes())
                 self.reject(reason)
+
+    def test_archive_replaced_after_hashing_does_not_publish(self):
+        open_path = Path.open
+        replacement = self.work / "replacement"
+        for target in (self.deps, self.wheels / PURE):
+            original = target.read_bytes()
+            replacement.write_bytes(original + b"changed")
+
+            @contextmanager
+            def swap(path, *args, **kwargs):
+                with open_path(path, *args, **kwargs) as stream:
+                    yield stream
+                if path == target:
+                    replacement.replace(path)
+
+            with self.subTest(target=target.name), patch.object(Path, "open", swap):
+                self.reject("Archive changed")
+            target.write_bytes(original)
 
     def test_reparse_point_and_interrupted_publication_leave_no_report(self):
         junction = (self.site / "cpu").lstat()

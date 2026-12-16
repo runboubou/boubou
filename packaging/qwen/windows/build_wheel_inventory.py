@@ -3,9 +3,11 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import stat
 import zipfile
+from contextlib import contextmanager
 from email.parser import Parser
 from itertools import product
 from pathlib import Path
@@ -33,6 +35,22 @@ def check_path(path, directory=False):
     expected = stat.S_ISDIR if directory else stat.S_ISREG
     if not expected(info.st_mode) or is_reparse_point(info):
         raise ValueError(f"Unexpected package entry: {path.name}")
+    return info
+
+
+@contextmanager
+def checked_archive(path, digest):
+    # Read the members through the same handle that supplied the pinned bytes.
+    before = check_path(path)
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise ValueError(f"SHA-256 mismatch: {path.name}")
+        with zipfile.ZipFile(stream) as archive:
+            yield archive
+    after = check_path(path)
+    if (not os.path.samestat(before, after) or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns):
+        raise ValueError(f"Archive changed while reading: {path.name}")
 
 
 def locked_wheels(wheels):
@@ -54,18 +72,14 @@ def locked_wheels(wheels):
 
     check_path(wheels, directory=True)
     for path in sorted(wheels.iterdir(), key=lambda p: p.name):
-        check_path(path)
         wheel = re.fullmatch(r"([\w.]+)-([\w.+]+)-[\w.]+-[\w.]+-[\w.]+\.whl", path.name, re.ASCII)
         if not wheel or canonical(wheel[1]) not in pins:
             raise ValueError(f"Unexpected wheel: {path.name}")
         requirement, version, url, digest = pins.pop(canonical(wheel[1]))
         if (url and unquote(url.rsplit("/", 1)[-1]) != path.name) or (version and version != wheel[2]):
             raise ValueError(f"Wheel does not match pin: {path.name}")
-        with path.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                raise ValueError(f"SHA-256 mismatch: {path.name}")
-            with zipfile.ZipFile(stream) as archive:
-                yield archive, path.name, requirement, digest
+        with checked_archive(path, digest) as archive:
+            yield archive, path.name, requirement, digest
     if pins:
         raise ValueError(f"Missing wheel: {min(pins)}")
 
@@ -235,8 +249,7 @@ def reconcile(root, expected):
         aliases = [p.name for p in path.parent.iterdir() if p.name.rstrip(" .").upper() == path.name.upper()]
         if aliases != [path.name]:
             raise ValueError(f"Missing or ambiguous package path: {path.name}")
-    build_runtime.check_dependencies(root)
-    with zipfile.ZipFile(root / "deps.zip") as archive:
+    with checked_archive(root / "deps.zip", build_runtime.DEPS_SHA256) as archive:
         for name in members(archive):
             with archive.open(name) as stream:
                 check(name, stream, packed=True)
