@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -13,6 +14,7 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 from boubou_speech import REDIST, check_data, check_redist
+from parakeet import is_reparse_point
 
 HERE = Path(__file__).resolve().parent
 PYTHON = (
@@ -60,7 +62,11 @@ def stage_crt(root):
 
 
 def check_dependencies(root):
-    with (root / "deps.zip").open("rb") as stream:
+    path = root / "deps.zip"
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or is_reparse_point(info):
+        raise ValueError("Expected a regular file: deps.zip")
+    with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != DEPS_SHA256:
             raise ValueError("SHA-256 mismatch: deps.zip")
 

@@ -135,6 +135,17 @@ class RuntimeBuildTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             check_runtime.check_dependencies(self.output)
 
+    def test_check_rejects_links_and_special_files_before_opening_the_zip(self):
+        for mode, flags in ((stat.S_IFLNK, 0), (stat.S_IFIFO, 0), (stat.S_IFREG, stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            info = SimpleNamespace(st_mode=mode, st_file_attributes=flags)
+            with (
+                self.subTest(mode=mode, flags=flags),
+                patch.object(Path, "lstat", return_value=info),
+                patch.object(Path, "open", side_effect=AssertionError("Opened a non-regular archive")),
+                self.assertRaisesRegex(ValueError, "deps.zip"),
+            ):
+                check_runtime.check_dependencies(self.output)
+
     def test_only_app_local_release_dlls(self):
         self.mock_inputs()
         build_runtime.build(self.output)
