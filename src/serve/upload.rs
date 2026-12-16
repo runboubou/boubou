@@ -6,6 +6,11 @@ use std::{
     net::{Shutdown, TcpStream},
 };
 
+/// The most JSON a reading takes.
+pub(super) const MAX_SPEECH_BODY: u64 = 64 * 1024;
+/// A 25 MiB recording and its multipart framing.
+pub(super) const MAX_TRANSCRIPTION_BODY: u64 = 26 * 1024 * 1024;
+
 pub(super) struct Post<'a> {
     api: &'a Api,
     expect_continue: bool,
@@ -13,12 +18,16 @@ pub(super) struct Post<'a> {
     remaining: u64,
     next: Next,
     line: Vec<u8>,
+    /// Payload bytes this route accepts, and those announced so far.
+    limit: u64,
+    announced: u64,
 }
 
 pub(super) enum End {
     Done,
     EarlyReply,
     BadFraming,
+    TooLarge,
 }
 
 /// What follows the remaining payload bytes. Never pass chunk metadata through.
@@ -57,10 +66,11 @@ impl<'a> Post<'a> {
             (length, None) => {
                 // Without either field an HTTP request has no body.
                 let value = length.unwrap_or(b"0");
-                if !value.iter().all(u8::is_ascii_digit) {
+                if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
                     return None;
                 }
-                let n = str::from_utf8(value).ok()?.parse().ok()?;
+                // A length too large to count is still only too large.
+                let n = str::from_utf8(value).ok()?.parse().unwrap_or(u64::MAX);
                 write!(output, "Content-Length: {n}\r\n\r\n").unwrap();
                 (n, Next::Done)
             }
@@ -79,6 +89,11 @@ impl<'a> Post<'a> {
             }
             _ => return None,
         };
+        let limit = if path == "/v1/audio/speech" {
+            MAX_SPEECH_BODY
+        } else {
+            MAX_TRANSCRIPTION_BODY
+        };
         Some(Self {
             api,
             expect_continue,
@@ -86,7 +101,22 @@ impl<'a> Post<'a> {
             remaining,
             next,
             line: Vec::new(),
+            limit,
+            announced: remaining,
         })
+    }
+
+    /// A length or chunk size already announced more than the route accepts.
+    pub(super) fn too_large(&self) -> bool {
+        self.announced > self.limit
+    }
+
+    fn failure(&self) -> End {
+        if self.too_large() {
+            End::TooLarge
+        } else {
+            End::BadFraming
+        }
     }
 
     fn complete(&self) -> bool {
@@ -102,7 +132,7 @@ impl<'a> Post<'a> {
         cors: &'static str,
     ) -> io::Result<End> {
         if self.append(early).is_none() {
-            return Ok(End::BadFraming);
+            return Ok(self.failure());
         }
         let mut runner = self.api.connect()?;
         relay_timeouts(socket, &runner)?;
@@ -163,7 +193,7 @@ impl<'a> Post<'a> {
             } else if bytes.and_then(|b| self.append(b)).is_none() {
                 // Never prepend an unfinished runner status line to our error.
                 client.head.clear();
-                return Ok(End::BadFraming);
+                return Ok(self.failure());
             }
         }
     }
