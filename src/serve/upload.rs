@@ -115,6 +115,18 @@ impl<'a> Post<'a> {
         let mut early_reply = false;
         let mut buffer = [0; 16 * 1024];
         loop {
+            if self.complete() && !self.output.is_empty() {
+                // A program can send its whole body and leave while waiting for its turn.
+                // The bytes it left behind are still readable, so its end shows only after
+                // them. Keep the runner one byte short of a request until the client is
+                // known to be there.
+                let last = self.output.split_off(self.output.len() - 1);
+                runner.write_all(&self.output)?;
+                self.output = last;
+                if receive(&mut client, &mut buffer)?.is_none() {
+                    return Ok(End::Done);
+                }
+            }
             runner.write_all(&self.output)?;
             self.output.clear();
             let reply = match receive(&mut runner, &mut buffer) {
