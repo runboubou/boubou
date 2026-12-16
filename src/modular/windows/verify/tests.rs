@@ -199,6 +199,19 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn cancelling_an_installation_check_leaves_it_untouched() {
+    let f = Fixture::new();
+    let checks = std::cell::Cell::new(0);
+    let result = runner_until(&f.root, &f.index, &f.pin, || {
+        checks.set(checks.get() + 1);
+        ensure!(checks.get() < 5, "Cancelled");
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+    f.verify().unwrap();
+}
+
+#[test]
 fn pins_the_exact_index_bytes_before_reading_the_installation() {
     let f = Fixture::new();
     assert_eq!(f.verify().unwrap(), FILES.len());

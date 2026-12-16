@@ -1,0 +1,225 @@
+"""Exercise the Rust job owner and the real boubou_runner without models."""
+
+import _winapi
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+CASES = ("clean", "plain", "failure", "crash", "cancel", "stuck", "host")
+LOOPBACK = "127.0.0.1"
+
+
+def wait(path, host=None):
+    deadline = time.monotonic() + 30
+    while not path.exists():
+        if host is not None and host.poll() is not None:
+            raise AssertionError(f"Host exited before {path.parent.name}/{path.name}")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Missing {path.parent.name}/{path.name}")
+        time.sleep(0.01)
+
+
+def scenario():
+    work = Path(sys.executable).parents[2]
+    return work / (work / "case").read_text()
+
+
+def descendant():
+    # Keep a second listener alive independently of both the pipe and the runner.
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind((LOOPBACK, 0))
+        sock.listen()
+        case = scenario()
+        (case / "child").write_text(f"{os.getpid()} {sock.getsockname()[1]}")
+        (case / "listening").touch()
+        time.sleep(120)
+
+
+def serve(sock, stop, **options):
+    """Stand in only for boubou_realtime.serve in the staged interpreter."""
+    case = scenario()
+    with (case / "calls").open("ab") as calls:
+        calls.write(b"x")
+    assert sys.stdin is sys.stdout is sys.stderr is None
+    assert not ctypes.windll.kernel32.GetConsoleWindow()
+    assert sys.flags.isolated and sys.flags.dont_write_bytecode
+    assert sys.orig_argv[1:] == ["-I", "-B", "-m", "boubou_runner", sys.argv[1]]
+    assert not os.get_handle_inheritable(int(sys.argv[1])) and not sock.get_inheritable()
+    handle, pid = map(int, (case.parent / "sentinel").read_text().split())
+    assert ctypes.windll.kernel32.GetProcessId(ctypes.c_void_p(handle)) != pid
+    assert not os.environ.get("PATH") and Path(os.environ["USERPROFILE"]) == Path.cwd()
+    assert not set(os.environ).intersection(("BOUBOU_TEST_PIN", "PYTHONPATH", "OPENAI_API_KEY", "CUDA_VISIBLE_DEVICES"))
+    assert sock.getsockname()[0] == LOOPBACK and not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+    assert options["luid"] == 2**63 + 42 and options["node"] == 31
+    key, link = options["runner_key"], options["link_key"]
+    assert (link is None) == (case.name == "plain")
+    for secret in filter(None, (key.decode(), link)):
+        assert all(secret not in value for value in [*sys.orig_argv, *os.environ.values()])
+    digest = hashlib.sha256(key + (link or "").encode()).hexdigest()
+    (case / "runner").write_text(f"{os.getpid()} {sock.getsockname()[1]} {digest}")
+    if case.name not in ("failure", "cancel", "stuck"):
+        sock.listen()
+    child = subprocess.Popen(
+        [sys.executable, "-I", "-B", "-m", "boubou_realtime", "child"],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    if case.name == "failure":
+        wait(case / "fail")
+        raise RuntimeError("private-fixture")
+    assert stop.wait(45)
+    (case / "stopped").touch()
+    if case.name in ("stuck", "host"):
+        time.sleep(120)
+    if case.name == "clean":
+        child.kill()
+        child.wait(timeout=5)
+    # Otherwise deliberately leave the descendant behind.
+
+
+def stage(work):
+    source = Path(__file__).resolve().parents[2] / "packaging/qwen/windows"
+    sys.path.insert(0, str(source))
+    from build_archive import write_archive
+    from test_archive import FILES
+
+    root = work / "stage"
+    for name, data in FILES.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    runtime, py = Path(sys.base_prefix), root / "py"
+    for path in (runtime / "pythonw.exe", *runtime.glob("*.dll")):
+        shutil.copyfile(path, py / path.name)
+    paths = (".", runtime / "Lib", runtime / "DLLs", runtime / "python311.zip")
+    (py / "python311._pth").write_text("\n".join(map(str, paths)), encoding="utf-8")
+    shutil.copyfile(source / "boubou_runner.py", py / "boubou_runner.py")
+    shutil.copyfile(__file__, py / "boubou_realtime.py")
+    write_archive(root, work / "pair")
+    root.rename(work / "Moved 语音")
+    return hashlib.sha256((work / "pair/index.json").read_bytes()).hexdigest()
+
+
+@contextmanager
+def observe(pid):
+    # Keep the original process object, even if Windows reuses its PID.
+    handle = _winapi.OpenProcess(0x00100001, False, int(pid))  # SYNCHRONIZE | PROCESS_TERMINATE
+    try:
+        assert _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+        yield handle
+    finally:
+        if _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT:
+            _winapi.TerminateProcess(handle, 1)
+            _winapi.WaitForSingleObject(handle, 5000)
+        _winapi.CloseHandle(handle)
+
+
+def check_port(port, *, occupied):
+    with socket.socket() as probe:
+        try:
+            probe.bind((LOOPBACK, int(port)))
+        except OSError as error:
+            if not occupied or error.winerror not in (10013, 10048):
+                raise
+        else:
+            assert not occupied, "The fixture lost its reserved port"
+
+
+def exercise(case, host):
+    name = case.name
+    wait(case / "started", host)
+    wait(case / "listening", host)
+    runner, port, digest = (case / "runner").read_text().split()
+    child, child_port = (case / "child").read_text().split()
+    assert (case / "expected").read_text() == f"{port} {digest}"
+    with observe(runner) as process, observe(child) as descendant_process:
+        for active in (port, child_port):
+            check_port(active, occupied=True)
+        if name == "host":
+            host.kill()
+            host.wait(timeout=5)
+        elif name == "crash":
+            _winapi.TerminateProcess(process, 42)
+        elif name == "failure":
+            (case / "fail").touch()
+        else:
+            (case / "action").touch()
+        if name in ("clean", "plain"):
+            wait(case / "done", host)
+        # For a crash, startup error or cancellation, keep the host alive but
+        # deliberately outside Owner::check and Owner::stop until both die.
+        deadline = time.monotonic() + (20 if name == "stuck" else 10)
+        for handle in (process, descendant_process):
+            millis = max(0, int((deadline - time.monotonic()) * 1000))
+            assert _winapi.WaitForSingleObject(handle, millis) == _winapi.WAIT_OBJECT_0, name
+        for released in (port, child_port):
+            check_port(released, occupied=False)
+    assert (case / "calls").read_bytes() == b"x"
+    if name != "host":
+        assert host.poll() is None
+        assert (case / "stopped").exists() == (name not in ("failure", "crash"))
+        if name in ("cancel", "stuck"):
+            (case / "retired").touch()
+        elif name in ("failure", "crash"):
+            (case / "action").touch()
+        wait(case / "done", host)
+        (case / "next").touch()
+
+
+def check(exe, work):
+    pin = stage(work)
+    for name in CASES:
+        (work / name).mkdir()
+    sentinel = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(300)"],
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        env = dict(os.environ, BOUBOU_TEST_PIN=pin, BOUBOU_TEST_SENTINEL=str(sentinel.pid),
+                   BOUBOU_TEST_CASES=" ".join(CASES), TEMP=str(work), TMP=str(work),
+                   PYTHONPATH="private-fixture", OPENAI_API_KEY="private-fixture", CUDA_VISIBLE_DEVICES="-1")
+        host = subprocess.Popen(
+            [exe, "--ignored", "--exact", "windows::runner::tests::owner_fixture"],
+            cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        try:
+            for name in CASES:
+                exercise(work / name, host)
+                assert sentinel.poll() is None
+                print(f"{name} passed", flush=True)
+        finally:
+            if host.poll() is None:
+                host.kill()
+            output, _ = host.communicate(timeout=10)
+            assert b"private-fixture" not in output
+    finally:
+        sentinel.kill()
+        sentinel.wait(timeout=5)
+
+
+def test_executable():
+    result = subprocess.check_output([
+        "cargo", "test", "--locked", "--target", "x86_64-pc-windows-msvc",
+        "--bin", "boubou", "--no-run", "--message-format=json",
+    ])
+    exe, = (item["executable"] for item in map(json.loads, result.splitlines())
+            if item.get("executable") and item["target"]["kind"] == ["bin"] and item["profile"]["test"])
+    return Path(exe)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["child"]:
+        descendant()
+    else:
+        assert sys.version_info[:2] == (3, 11) and sys.maxsize > 2**32
+        exe = Path(sys.argv[1]).absolute() if len(sys.argv) > 1 else test_executable()
+        with TemporaryDirectory() as work:
+            check(exe, Path(work))
