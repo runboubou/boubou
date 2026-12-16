@@ -1513,6 +1513,209 @@ fn welcome_at(path: &Path) -> bool {
         .is_some_and(|mail| mail[0]["t"] == "welcome" && mail[0]["s"] == 1)
 }
 
+fn app_status(s: u64, ack: u64, paused: bool, offered: &[&str]) -> Value {
+    json!({
+        "v": 1, "e": "k3h9x0qa", "s": s, "t": "status", "ack": ack,
+        "gen": 0, "paused": paused, "state": {"health": 92}, "offered": offered,
+    })
+}
+
+fn append_app_mail(folder: &Path, batch: &[Value]) {
+    use std::io::Write as _;
+
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(folder.join("to_boubou.txt"))
+        .unwrap();
+    for message in batch {
+        writeln!(file, "{message}").unwrap();
+    }
+}
+
+fn read_host_mail(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+#[test]
+fn the_first_usable_status_is_acknowledged_on_the_reading_tick() {
+    let root = TestMailbox::new();
+    let folder = root.folder("mod_storage/someone");
+    let path = folder.join("to_game.json");
+    let mut live = watching(vec![folder.clone()]);
+    greet(&folder);
+    live.beat = Instant::now();
+    live_tick(&mut live, false).unwrap();
+    assert!(wait_for(|| welcome_at(&path)));
+    let initial = read_host_mail(&path).unwrap();
+    let boot = &initial[0]["b"];
+    assert_eq!(
+        initial[1],
+        json!({"v":1,"e":"k3h9x0qa","s":2,"t":"status","b":boot,"mode":"idle","ack":1}),
+    );
+
+    let distant = Instant::now() + Duration::from_secs(60);
+    live.beat = distant;
+    append_app_mail(
+        &folder,
+        &[
+            app_status(2, 2, false, &[]),
+            json!({"v":1,"e":"k3h9x0qa","s":4,"t":"status","ack":2}),
+        ],
+    );
+    live.tick(
+        None,
+        false,
+        true,
+        &mut Speaker::new(),
+        &mut Quiet { fail_clear: false },
+        &mut Panel::new(false),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let epoch = live.link.epoch.as_ref().unwrap();
+    let expected =
+        json!([{"v":1,"e":"k3h9x0qa","s":3,"t":"status","b":boot,"mode":"listening","ack":4}]);
+    assert_eq!(serde_json::to_value(&epoch.sent).unwrap(), expected);
+    let next_s = epoch.next_s;
+    assert_eq!(next_s, 4);
+    let state = epoch.game.as_ref().unwrap();
+    assert!(state.offered.is_empty());
+    assert_eq!(live.beat, state.at + HEARTBEAT);
+    assert!(wait_for(
+        || read_host_mail(&path).as_ref() == Some(&expected)
+    ));
+
+    live.beat = distant;
+    live_tick(&mut live, false).unwrap();
+    assert_eq!(live.link.epoch.as_ref().unwrap().next_s, next_s);
+    assert_eq!(live.beat, distant);
+    append_app_mail(&folder, &[app_status(5, 3, false, &["follow"])]);
+    live_tick(&mut live, false).unwrap();
+    assert_eq!(live.link.epoch.as_ref().unwrap().next_s, next_s);
+    assert_eq!(live.beat, distant);
+
+    live.beat = Instant::now();
+    live_tick(&mut live, false).unwrap();
+    let epoch = live.link.epoch.as_ref().unwrap();
+    assert_eq!(epoch.next_s, 5);
+    assert_eq!(
+        serde_json::to_value(&epoch.sent).unwrap(),
+        json!([{"v":1,"e":"k3h9x0qa","s":4,"t":"status","b":boot,"mode":"idle","ack":5}]),
+    );
+}
+
+#[test]
+fn each_successful_welcome_waits_for_its_own_unpaused_status() {
+    let root = TestMailbox::new();
+    let folder = root.folder("Lua/Someone");
+    let path = folder.join("to_game.json");
+    let mut live = watching(vec![folder.clone()]);
+    let distant = live.beat;
+    greet(&folder);
+    live_tick(&mut live, false).unwrap();
+    assert!(wait_for(|| welcome_at(&path)));
+    let epoch = live.link.epoch.as_ref().unwrap();
+    let Body::Welcome(welcome) = epoch.sent[0].body.clone() else {
+        panic!("expected the initial welcome");
+    };
+    assert!(welcome.error.is_none());
+    let boot = &welcome.b;
+
+    let tick_with = |live: &mut super::Game, batch: &[Value], next_s| {
+        if !batch.is_empty() {
+            append_app_mail(&folder, batch);
+        }
+        live_tick(live, false).unwrap();
+        assert_eq!(
+            live.link.epoch.as_ref().unwrap().next_s,
+            next_s,
+            "after app batch {batch:?}",
+        );
+    };
+    tick_with(&mut live, &[app_status(2, 0, false, &[])], 2);
+    tick_with(
+        &mut live,
+        &[app_status(3, 1, false, &[]), app_status(4, 1, true, &[])],
+        2,
+    );
+    live.beat = Instant::now();
+    tick_with(&mut live, &[app_status(5, 1, false, &["follow"])], 3);
+    let epoch = live.link.epoch.as_ref().unwrap();
+    assert_eq!(
+        serde_json::to_value(&epoch.sent).unwrap(),
+        json!([{"v":1,"e":"k3h9x0qa","s":2,"t":"status","b":boot,"mode":"idle","ack":5}]),
+    );
+    assert_eq!(live.beat, epoch.game.as_ref().unwrap().at + HEARTBEAT);
+
+    live.beat = distant;
+    tick_with(&mut live, &[app_status(6, 2, false, &[])], 3);
+    tick_with(&mut live, &[app_status(7, 3, false, &[])], 3);
+    let mut text_only = welcome.clone();
+    text_only.voice = Some(false);
+    text_only.text = Some(true);
+    live.link
+        .epoch
+        .as_mut()
+        .unwrap()
+        .queue(Body::Welcome(text_only));
+    tick_with(&mut live, &[], 4);
+    tick_with(&mut live, &[], 4);
+    tick_with(&mut live, &[app_status(8, 4, false, &[])], 4);
+    tick_with(
+        &mut live,
+        &[app_status(9, 3, false, &[]), app_status(10, 2, false, &[])],
+        4,
+    );
+    tick_with(&mut live, &[app_status(11, 3, true, &[])], 4);
+    tick_with(&mut live, &[app_status(12, 3, false, &[])], 5);
+    let expected =
+        json!([{"v":1,"e":"k3h9x0qa","s":4,"t":"status","b":boot,"mode":"idle","ack":12}]);
+    let epoch = live.link.epoch.as_ref().unwrap();
+    assert_eq!(serde_json::to_value(&epoch.sent).unwrap(), expected);
+    assert!(wait_for(
+        || read_host_mail(&path).as_ref() == Some(&expected)
+    ));
+
+    live.beat = distant;
+    live.link
+        .epoch
+        .as_mut()
+        .unwrap()
+        .queue(Body::Welcome(welcome.clone()));
+    tick_with(&mut live, &[app_status(13, 4, false, &[])], 6);
+    let [message] = live.link.epoch.as_ref().unwrap().sent.as_slice() else {
+        panic!("expected only the replacement welcome");
+    };
+    assert_eq!(message.s, 5);
+    assert!(matches!(&message.body, Body::Welcome(body) if body == &welcome));
+    let expected = json!([message]);
+    assert!(wait_for(
+        || read_host_mail(&path).as_ref() == Some(&expected)
+    ));
+
+    let Body::Welcome(mut pending) = Message::parse_for(&vectors("valid.json")[6].to_string(), 1)
+        .unwrap()
+        .body
+    else {
+        panic!("expected the pending welcome fixture");
+    };
+    pending.b.clone_from(boot);
+    live.link
+        .epoch
+        .as_mut()
+        .unwrap()
+        .queue(Body::Welcome(pending.clone()));
+    tick_with(&mut live, &[app_status(14, 5, false, &[])], 7);
+    let [message] = live.link.epoch.as_ref().unwrap().sent.as_slice() else {
+        panic!("expected only the pending welcome");
+    };
+    assert_eq!(message.s, 6);
+    assert!(matches!(&message.body, Body::Welcome(body) if body == &pending));
+    assert_eq!(live.beat, distant);
+    tick_with(&mut live, &[app_status(15, 6, false, &[])], 7);
+    assert_eq!(live.beat, distant);
+}
+
 fn write_notices(live: &super::Game) -> usize {
     live.link
         .out
@@ -1931,6 +2134,7 @@ fn a_live_mailbox_finishes_without_sending_an_action_proposal() {
         let contents = epoch.file(now);
         epoch.game = Some(GameStatus {
             at: now,
+            ack: 0,
             paused,
             state: Flat::default(),
             offered: Vec::new(),
