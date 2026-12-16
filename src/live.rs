@@ -328,11 +328,15 @@ pub(super) fn converse(
         }
         if let Some(game) = &mut game {
             let talk = match &mut model {
-                Model::Modular(server, session) => Some((&mut **server, &mut **session)),
+                Model::Modular(server, session) => Some((&mut **server, &mut **session, captured)),
                 Model::Liquid(..) => None,
             };
             let held = matches!(input, Input::Manual(Some(_)));
             if game.tick(talk, manual, held, &mut speaker, audio, &mut panel, stopped)? {
+                // Frames queued before this handoff must not reach the next conversation.
+                if listening.is_some() {
+                    listening = Some(Instant::now());
+                }
                 input = Input::new(game.linked() || manual);
                 // While paused, the microphone stays paused until Enter.
                 if listening.is_some() {
