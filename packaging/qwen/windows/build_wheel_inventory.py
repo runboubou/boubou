@@ -39,18 +39,24 @@ def check_path(path, directory=False):
 
 
 @contextmanager
-def checked_archive(path, digest):
+def checked_file(path, digest):
     # Read the members through the same handle that supplied the pinned bytes.
     before = check_path(path)
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
             raise ValueError(f"SHA-256 mismatch: {path.name}")
-        with zipfile.ZipFile(stream) as archive:
-            yield archive
+        stream.seek(0)
+        yield stream
     after = check_path(path)
     if (not os.path.samestat(before, after) or before.st_size != after.st_size
             or before.st_mtime_ns != after.st_mtime_ns):
         raise ValueError(f"Archive changed while reading: {path.name}")
+
+
+@contextmanager
+def checked_archive(path, digest):
+    with checked_file(path, digest) as stream, zipfile.ZipFile(stream) as archive:
+        yield archive
 
 
 def locked_wheels(wheels):
@@ -149,16 +155,19 @@ def metadata(archive, wheel, files):
     return headers, directory
 
 
+def save_notice(texts, name, data):
+    if not data.strip():
+        raise ValueError(f"Empty notice: {name}")
+    digest = hashlib.sha256(data).hexdigest()
+    target = texts / digest
+    if not target.exists():
+        target.write_bytes(data)
+    return {"size": len(data), "sha256": digest}
+
+
 def notices(archive, files, headers, directory, texts):
     def collect(member):
-        data = archive.read(member)
-        if not data.strip():
-            raise ValueError(f"Empty notice: {member}")
-        digest = hashlib.sha256(data).hexdigest()
-        target = texts / digest
-        if not target.exists():
-            target.write_bytes(data)
-        return {"member": member, "size": len(data), "sha256": digest}
+        return {"member": member, **save_notice(texts, member, archive.read(member))}
 
     folders = [f"{directory}/licenses"]
     # Older metadata occurs both in the modern layout and directly under .dist-info.
@@ -318,20 +327,29 @@ def inventory(wheels, root, report):
     }
 
 
-def build(wheels, root, output):
+@contextmanager
+def publish_inventory(output, *inputs):
     output = build_qwen.new_output(output)
-    if any(output.resolve().is_relative_to(path.resolve()) for path in (wheels, root)):
-        raise ValueError("Keep the inventory outside the wheels and private Python")
+    if any(output.resolve().is_relative_to(path.resolve()) for path in inputs):
+        raise ValueError("Keep the inventory outside its inputs")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".inventory-") as work:
         report = Path(work) / "report"
         report.mkdir()
-        data = inventory(wheels, root, report)
-        with (report / "inventory.json").open("x", encoding="utf-8", newline="\n") as stream:
-            json.dump(data, stream, indent=2)
-            stream.write("\n")
+        yield report
         build_qwen.require_new(output)
         build_qwen.publish(report, output)
+
+
+def write_inventory(report, data):
+    with (report / "inventory.json").open("x", encoding="utf-8", newline="\n") as stream:
+        json.dump(data, stream, indent=2)
+        stream.write("\n")
+
+
+def build(wheels, root, output):
+    with publish_inventory(output, wheels, root) as report:
+        write_inventory(report, inventory(wheels, root, report))
 
 
 if __name__ == "__main__":

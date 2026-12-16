@@ -30,6 +30,33 @@ member's zero-based byte `offset`, `compressed_size` and `compressed_sha256`.
 Each member contains a single regular file with its tar headers and padding.
 The final member also contains the two tar end blocks.
 
+## Review the unpacked runner offline
+
+Use host Python 3.11 and the checkout that built the runner. Keep the
+[locked wheels](#review-the-windows-wheels-offline) in `wheels/`. In
+`sources/`, keep exactly the four archives pinned by [build_runtime.py](build_runtime.py)
+as `python.tar.gz`, `redist.vsix`, `punkt_tab.zip` and
+`averaged_perceptron_tagger_eng.zip`. Point `runner` at the directory
+containing all six unpacked components. Choose a new output directory
+outside all three inputs.
+
+```sh
+python3.11 -B packaging/qwen/windows/build_inventory.py wheels sources runner review
+```
+
+`review/inventory.json` lists each installed file once in `entries`.
+Compare its `path`, `size` and `sha256` with the archive index. Each
+`owner` names a key in `components` or a wheel in `wheels.distributions`.
+`py/deps.zip` lists member counts by wheel. The full wheel report under
+`wheels` retains paths relative to `py/` and individual ZIP member names.
+`native_files` lists installed DLLs, EXEs and PYDs across the runner.
+
+Follow `license_files` and `notice_candidates` to the original bytes in
+`review/texts/<sha256>`. Check `without_license_file` for components with
+no supplied license file and `wheels.without_license_file` for missing
+`License-File` declarations. Both lists include gaps even when candidates
+exist. Review of embedded libraries and redistribution rights remains pending.
+
 ## Stage and check the CUDA server
 
 Run [build_llama.py](build_llama.py) with Python 3.11 and network access on
@@ -182,7 +209,7 @@ are only candidates. Check `without_license_file` for packages with no
 declared text and their native file counts.
 
 Review stays pending. The inventory grants no redistribution approval.
-The interpreter, non-wheel assets and embedded libraries need separate review.
+For the interpreter and other assets, [review the unpacked runner](#review-the-unpacked-runner-offline).
 
 ### Run the private Realtime service
 
