@@ -2429,6 +2429,52 @@ fn startup_waits_for_a_complete_snapshot_unless_its_prefix_proves_inheritance() 
 }
 
 #[test]
+fn startup_notes_an_unreadable_greeting_once_without_opening_a_session() {
+    let now = Instant::now();
+    let hello = &vectors("valid.json")[0];
+    let status = json!({"v":1,"e":"k3h9x0qa","s":2,"t":"status","ack":0,"gen":0,
+        "paused":false,"state":{},"offered":[]});
+    let private = "synthetic private report note";
+    let report = json!({"v":1,"e":"k3h9x0qa","s":7,"t":"report","note":private,"turns":true});
+    assert!(Message::parse(&report.to_string()).is_err());
+
+    for invalid in [
+        r#"{"t":"hello","e":"k3h9x0qa","v":1,"s":1,"tools":true}"#,
+        r#"{"e":"k3h9x0qa","v":1,"s":1,"t":"hello","fallback":"bad"}"#,
+        "bad wire",
+    ] {
+        let mut link = Link::new("q5n1c8vy".into(), talk());
+        assert!(link.read("", now).is_empty());
+        assert!(link.read(invalid, now).is_empty());
+        assert!(link.out.log.is_empty());
+
+        for copies in 1..=4 {
+            assert!(
+                link.read(&format!("{invalid}\n").repeat(copies), now)
+                    .is_empty()
+            );
+            assert_eq!(link.out.log.len(), 1, "{invalid}");
+            assert!(link.session().is_none() && link.out.runner.is_empty());
+            assert_eq!(link.file(now), "[]\n");
+        }
+        let diagnostic = link.out.log.back().unwrap();
+        assert!(diagnostic.contains("Could not read the game") && diagnostic.contains("hello"));
+
+        assert!(link.read(&format!("{status}\n{report}\n"), now).is_empty());
+        assert_eq!(link.out.log.len(), 1);
+        assert!(!link.out.log.back().unwrap().contains(private));
+        assert!(link.out.report.is_none());
+
+        assert_eq!(link.read(&format!("{hello}\n{status}\n"), now), [1]);
+        assert!(link.session().is_none() && link.out.runner.is_empty());
+        let mail: Vec<Value> = serde_json::from_str(&link.file(now)).unwrap();
+        assert_eq!(mail.len(), 1);
+        assert_eq!(mail[0]["t"], "welcome");
+        assert_eq!(mail[0]["b"], "q5n1c8vy");
+    }
+}
+
+#[test]
 fn only_identifiable_activity_of_the_startup_greeting_counts() {
     let now = Instant::now();
     let hello = vectors("valid.json")[0].clone();
@@ -2438,6 +2484,7 @@ fn only_identifiable_activity_of_the_startup_greeting_counts() {
     let mut link = Link::new("q5n1c8vy".into(), talk());
     // An old file without a greeting leaves the start rule available.
     link.start_closed(&format!("{other}\n"));
+    assert!(link.read("bad wire\n", now).is_empty());
     assert!(link.read(&format!("{snapshot}{{"), now).is_empty());
     assert_eq!(link.read(&snapshot, now), [1]);
     assert!(link.read(&snapshot, now).is_empty());

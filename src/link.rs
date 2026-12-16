@@ -295,6 +295,16 @@ impl Link {
         let lines = lines(contents);
         if !self.started {
             let Some(hello) = last_hello(&lines) else {
+                // A compacted mailbox can contain earlier work without its greeting.
+                if let Some(&line) = lines.iter().rev().find(|line| {
+                    Message::parse(line).is_err() && envelope(line).is_none_or(|(_, s)| s <= 1)
+                }) && self.unreadable != line
+                {
+                    self.unreadable = line.to_owned();
+                    self.out.note(
+                        "Could not read the game's line. Expected a valid hello at s 1.".into(),
+                    );
+                }
                 return Vec::new();
             };
             // Until it reads a welcome, the app only sends hello at s:1.
