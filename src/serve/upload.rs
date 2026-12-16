@@ -1,6 +1,6 @@
 //! One audio POST. Only its body and the information needed to read it reach the runner.
 
-use super::{Api, MAX_HTTP_HEAD, Stamped, Stream, receive, relay_timeouts};
+use super::{Api, MAX_HTTP_HEAD, MAX_MESSAGE, Stamped, Stream, receive, relay_timeouts};
 use std::{
     io::{self, Write},
     net::{Shutdown, TcpStream},
@@ -115,6 +115,25 @@ impl<'a> Post<'a> {
         let mut early_reply = false;
         let mut buffer = [0; 16 * 1024];
         loop {
+            if self.complete() && !self.output.is_empty() {
+                // A program can send its whole body and leave while waiting for its turn.
+                // The bytes it left behind are still readable, so its end shows only after
+                // them. Keep the runner one byte short of a request until the client is
+                // known to be there.
+                let last = self.output.split_off(self.output.len() - 1);
+                runner.write_all(&self.output)?;
+                self.output = last;
+                // Bytes beyond the body are dropped anyway. Read past a bounded amount
+                // of them, so they cannot hide the end.
+                let mut extra = 0;
+                while extra <= MAX_MESSAGE {
+                    match receive(&mut client, &mut buffer)? {
+                        None => return Ok(End::Done),
+                        Some([]) => break,
+                        Some(bytes) => extra += bytes.len(),
+                    }
+                }
+            }
             runner.write_all(&self.output)?;
             self.output.clear();
             let reply = match receive(&mut runner, &mut buffer) {

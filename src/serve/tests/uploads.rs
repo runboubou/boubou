@@ -400,3 +400,98 @@ fn an_incomplete_upload_ends_with_one_readable_error() {
     once_free(|| plain(link, key(link)));
     fs::remove_dir_all(cache).unwrap();
 }
+
+#[test]
+fn an_upload_left_behind_in_the_line_never_completes_at_the_runner() {
+    let cache = cache();
+    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = runner.local_addr().unwrap();
+    let (_door, links) = loopback(&cache, offers(api), false);
+    fs::remove_dir_all(cache).unwrap();
+    let link = &links.here;
+    // Fail rather than hang if the gateway never contacts the runner.
+    runner.set_nonblocking(true).unwrap();
+    let accept = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match runner.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "The runner was never contacted");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+    };
+    let connect = |request: &str| {
+        let mut client = TcpStream::connect(address(link)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        client
+    };
+    let answer = |mut runner: TcpStream, mut client: TcpStream| {
+        runner
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            .unwrap();
+        drop(runner);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+    };
+    let post = |framing: &str| {
+        format!(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nAuthorization: Bearer {}\r\n{framing}\r\n",
+            key(link)
+        )
+    };
+    let forwarded = |framing: &str| {
+        format!(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n\
+             Boubou-Runner-Key: {RUNNER_KEY}\r\n{framing}\r\n"
+        )
+    };
+    // More than the gateway keeps for a waiting upload, yet within the socket buffers,
+    // so the whole body is already sent when its program leaves.
+    let body = "x".repeat(MAX_MESSAGE + MAX_MESSAGE / 2);
+    let size = body.len();
+    let fixed = format!("Content-Length: {size}\r\n");
+    let chunked = "Transfer-Encoding: chunked\r\n";
+    let chunks = format!("{size:x}\r\n{body}\r\n0\r\n\r\n");
+    for (sent, expected) in [
+        (post(&fixed) + &body, forwarded(&fixed) + &body),
+        (post(chunked) + &chunks, forwarded(chunked) + &chunks),
+        // Bytes after the body are dropped and cannot hide that the program left.
+        (
+            post(&fixed) + &body + &"\r\n".repeat(MAX_MESSAGE / 8),
+            forwarded(&fixed) + &body,
+        ),
+    ] {
+        // An empty reading holds the seat.
+        let reading = connect(&post("Content-Length: 0\r\n"));
+        let mut first = accept();
+        expect(&mut first, forwarded("Content-Length: 0\r\n").as_bytes());
+        drop(connect(&sent));
+        // Let the gateway take what it keeps for a waiting upload.
+        thread::sleep(Duration::from_millis(300));
+        answer(first, reading);
+
+        // The runner hears all but the last byte, then the gateway goes.
+        let mut abandoned = Vec::new();
+        accept().read_to_end(&mut abandoned).unwrap();
+        assert_eq!(abandoned, &expected.as_bytes()[..expected.len() - 1]);
+
+        // A program that stays sends the same request to the end.
+        let staying = connect(&sent);
+        let mut next = accept();
+        expect(&mut next, expected.as_bytes());
+        answer(next, staying);
+    }
+}
