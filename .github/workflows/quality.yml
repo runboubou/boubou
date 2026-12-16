@@ -45,6 +45,8 @@ jobs:
         run: cargo +1.91 check --locked --workspace --all-targets --all-features
       - name: Review gate
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Action evaluation
+        run: python3 -m unittest discover -s eval/actions
       - name: npm launcher
         run: node --test packaging/cli.test.cjs
       - name: Native playback cancellation
