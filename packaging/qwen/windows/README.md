@@ -49,6 +49,22 @@ It prints the verified file count on success and exits nonzero on failure.
 It leaves the installation untouched and never starts the runner. Catalog
 trust, setup and repair are separate from this lab check.
 
+### Talk to the installed runner
+
+With an NVIDIA GPU and a default audio output, start a typed conversation
+from the same arguments:
+
+```powershell
+.\target\x86_64-pc-windows-msvc\debug\boubou.exe run .\runner .\t1\index.json --index-sha256 $pin
+```
+
+The command verifies the installation again, starts the runner and waits up
+to five minutes for its models. Type a line and press Enter. The reply text
+appears as it is spoken, and lines typed during a reply wait their turn.
+Press Ctrl+Z, then Enter, to finish the current reply and stop the runner.
+Ctrl+C also ends the runner and its processes, but may leave a
+`%TEMP%\boubou-*` work directory behind.
+
 ### Optional action decisions
 
 Native tools require only the six base components. For a host that also

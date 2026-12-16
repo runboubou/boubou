@@ -77,7 +77,7 @@ pub(in crate::windows) fn request(text: &str) -> [Value; 2] {
     ]
 }
 
-fn playback(error: PlaybackError) -> anyhow::Error {
+pub(in crate::windows) fn playback(error: PlaybackError) -> anyhow::Error {
     anyhow!(match error {
         PlaybackError::QueueFull => "The reply overflowed the 30-second playback queue.",
         PlaybackError::Storage => "Cannot reserve memory for reply playback.",
@@ -293,6 +293,30 @@ impl Sink for FakeSink {
         if self.lost {
             return Err(PlaybackError::OutputLost);
         }
+        Ok(())
+    }
+}
+
+/// Plays back scripted runner events, then reports no event, and records what was sent.
+#[cfg(test)]
+#[derive(Default)]
+pub(in crate::windows) struct Script {
+    pub(in crate::windows) events: VecDeque<Result<Value, &'static str>>,
+    pub(in crate::windows) sent: Vec<Value>,
+}
+
+#[cfg(test)]
+impl Runner for Script {
+    fn read(&mut self) -> Result<Option<Value>> {
+        match self.events.pop_front() {
+            Some(Ok(event)) => Ok(Some(event)),
+            Some(Err(message)) => Err(anyhow!(message)),
+            None => Ok(None),
+        }
+    }
+
+    fn send_event(&mut self, event: Value) -> Result<()> {
+        self.sent.push(event);
         Ok(())
     }
 }

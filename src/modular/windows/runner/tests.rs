@@ -1,5 +1,6 @@
 use super::*;
 use crate::windows::capture::hold::Outcome;
+use crate::windows::console;
 use crate::windows::turn::{Conversation, FakeSink, Spoken};
 use cpal::{InputCallbackInfo, InputStreamTimestamp, SampleFormat, SupportedBufferSize};
 use std::net::Ipv4Addr;
@@ -616,9 +617,31 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         ..FakeSink::default()
     };
     let mut talk = Conversation::new(Instant::now());
-    let turns = if name == "session-typed" { 2 } else { 1 };
     let mut pcm = Vec::new();
-    for _ in 0..turns {
+    let mut turn = || {
+        pcm.extend([i16::MIN, -1, 0, 1, i16::MAX]);
+        pcm.extend([7; 4_800]);
+        pcm.extend([-7; 2_401]);
+    };
+    if name == "session-typed" {
+        // Two lines typed at once, then the end of input, as `boubou run` reads them.
+        let (lines, input) = std::sync::mpsc::channel();
+        lines.send(Ok("Count to two.".to_owned()))?;
+        lines.send(Ok("Count to two.".to_owned()))?;
+        drop(lines);
+        let mut out = Vec::new();
+        console::converse(
+            &mut talk,
+            owner,
+            &mut speaker,
+            &input,
+            &mut out,
+            Instant::now,
+        )?;
+        assert_eq!(out, b"One, two.\nOne, two.\n");
+        turn();
+        turn();
+    } else {
         let spoken = talk.speak(owner, &mut speaker, "Count to two.");
         if name == "session-crash" {
             failure(spoken.map(drop), "status 42", secrets);
@@ -631,9 +654,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
                 interrupted: false,
             }
         );
-        pcm.extend([i16::MIN, -1, 0, 1, i16::MAX]);
-        pcm.extend([7; 4_800]);
-        pcm.extend([-7; 2_401]);
+        turn();
     }
     assert_eq!(speaker.played, pcm);
     assert!(speaker.writes.iter().all(|&n| n <= 2_400));

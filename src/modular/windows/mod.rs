@@ -10,7 +10,7 @@ pub(crate) mod verify;
 #[path = "../chat/connection.rs"]
 mod connection;
 
-// The CLI currently exposes the read-only installation check alone.
+// The CLI verifies an installation and talks with it from a console.
 #[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod runner;
@@ -34,3 +34,7 @@ mod reply;
 #[cfg(any(windows, all(test, target_os = "linux")))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod turn;
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod console;
