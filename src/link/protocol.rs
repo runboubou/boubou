@@ -700,3 +700,6 @@ fn schema(value: &Value) -> bool {
             _ => true,
         })
 }
+
+#[cfg(test)]
+mod tests;
