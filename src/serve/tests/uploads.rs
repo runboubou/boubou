@@ -79,6 +79,8 @@ fn a_refused_post_can_finish_writing_without_blocking_another_post() {
     let cache = cache();
     let runner = TcpListener::bind("127.0.0.1:0").unwrap();
     let (door, links) = loopback(&cache, offers(runner.local_addr().unwrap()), true);
+    let api = private_default(runner.local_addr().unwrap());
+    let (_private, restricted) = loopback(&cache, Some(api), true);
     fs::remove_dir_all(cache).unwrap();
     let link = &links.here;
     let mut phone = plain(link, key(link)).unwrap();
@@ -92,6 +94,13 @@ fn a_refused_post_can_finish_writing_without_blocking_another_post() {
     );
     for (target, path, extra, status, code) in [
         (link, "audio/transcriptions", "", 409, "busy"),
+        (
+            &restricted.here,
+            "audio/speech",
+            "",
+            403,
+            "voice_access_denied",
+        ),
         (&liquid, "audio/speech", "", 400, "unsupported_profile"),
         (link, "missing", "", 404, "not_found"),
         (link, "models", "", 405, "method_not_allowed"),

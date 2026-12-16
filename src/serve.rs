@@ -2009,6 +2009,13 @@ mod tests {
         })
     }
 
+    fn private_default(address: SocketAddr) -> Api {
+        Api {
+            voices: None,
+            ..offers(address).unwrap()
+        }
+    }
+
     const RUNNER_KEY: &str = "private-runner-only";
     const VOICES: &str = r#"{"voices":[{"id":"default"}]}"#;
 
@@ -2765,8 +2772,7 @@ mod tests {
     fn a_private_default_leaves_transcription_and_model_listing_available() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
-        let mut api = offers(server.local_addr().unwrap()).unwrap();
-        api.voices = None;
+        let api = private_default(server.local_addr().unwrap());
         let (door, links) = Door::bind(
             0,
             &cache,
@@ -2854,8 +2860,7 @@ mod tests {
     fn robots_cannot_approve_a_private_voice() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
-        let mut api = offers(server.local_addr().unwrap()).unwrap();
-        api.voices = None;
+        let api = private_default(server.local_addr().unwrap());
         let (door, link) = lan(&cache, Some(api), false);
         let head = |auth: &str| format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}{auth}\r\n");
         let keyed = head(&format!("Authorization: Bearer {}\r\n", key(&link)));

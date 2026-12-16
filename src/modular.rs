@@ -1088,13 +1088,39 @@ mod tests {
         let local = Voices::local(whisper.id(), selected.clone(), &cache);
         assert_eq!(owners(whisper.id(), &local), [whisper.id(), VOXCPM]);
         let mut command = Command::new("python3");
+        command
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+import json, os, runpy, sys
+from pathlib import Path
+
+entry, folder, speakers = sys.argv[1:4]
+local = runpy.run_path(entry)
+assert local["SPEAKERS"] == {s.lower(): s for s in json.loads(speakers)}
+expected = (str((Path(folder) / "sample.wav").resolve()), "Hello.", "th")
+assert local["cloned"](local["OWN"]) == expected
+
+# The same settings are ignored by serve but usable by the separate editor.
+del os.environ["BOUBOU_LINK_KEY"]
+assert runpy.run_path(entry)["cloned"]("sample") is None
+sys.argv[1] = "clone"
+assert runpy.run_path(entry)["cloned"]("sample") == expected
+"#,
+                "packaging/qwen/mac.py",
+            ])
+            .arg(&folder)
+            .arg(serde_json::to_string(&profiles::VOICES.map(|(name, _)| name)).unwrap());
         local.configure(&mut command, whisper.id(), &cache, false);
-        let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        let output = command.env("BOUBOU_LINK_KEY", "local").output().unwrap();
         assert_eq!(
-            vars[std::ffi::OsStr::new("BOUBOU_VOICE")].unwrap(),
-            "sample"
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(vars[std::ffi::OsStr::new("BOUBOU_VOICES")].unwrap(), folder);
 
         // A rename during startup must neither make the old choice public nor cause
         // a built-in selection to rescan the library and repair the renamed entry.
