@@ -194,7 +194,7 @@ class WheelInventoryTest(unittest.TestCase):
             ("h11/COM1  .md", b"bad", "Unsafe"),
             ("h11/__INIT__.py", b"alias", "duplicate ZIP"),
             ("h11/vendor", b"file and directory", "Ambiguous ZIP"),
-            ("CPU/Core.dll", b"dll", "Ambiguous package file"),
+            ("cpu/Core.dll", b"dll", "Ambiguous package file"),
             ("cpu/test.onnx", b"model", "Ambiguous package file"),
             ("sklearn/.libs/vcomp140.dll", b"dll", "Unexpected scikit-learn preload"),
             ("sklearn/_distributor_init.py", LOADER, "Unexpected scikit-learn preload"),
@@ -208,6 +208,16 @@ class WheelInventoryTest(unittest.TestCase):
         del self.files[SKLEARN]["sklearn/.libs/msvcp140.dll"]
         self.write_wheels()
         self.reject("Missing scikit-learn preload")
+
+    def test_file_and_directory_aliases_across_wheels(self):
+        for wheel, name in ((CPU, "H11"), (CPU, "H11/extra.py"), (PURE, "cpu/test.onnx/extra.py")):
+            with self.subTest(name=name), patch.dict(self.files[wheel], {name: b"extra"}):
+                self.write_wheels()
+                path = self.site / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"extra")
+                self.reject("Ambiguous")
+                path.unlink()
 
     def test_windows_aliases_at_the_package_roots(self):
         listing = Path.iterdir

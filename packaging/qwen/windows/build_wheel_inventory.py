@@ -70,10 +70,11 @@ def locked_wheels(wheels):
         raise ValueError(f"Missing wheel: {min(pins)}")
 
 
-def members(archive, *, allow_directories=False):
+def members(archive, *, allow_directories=False, folders=None):
     files = []
     seen = set()
-    folders = {}
+    if folders is None:
+        folders = {}
     for entry in archive.infolist():
         name = entry.filename
         parts = name.removesuffix("/").split("/")
@@ -264,9 +265,11 @@ def reconcile(root, expected):
 def inventory(wheels, root, report):
     texts = report / "texts"
     texts.mkdir()
+    # Loose files and deps.zip share Windows package paths across all wheels.
+    folders = {}
     expected, distributions, native, undeclared = {}, [], [], []
     for archive, wheel, requirement, digest in locked_wheels(wheels):
-        files = members(archive, allow_directories=True)
+        files = members(archive, allow_directories=True, folders=folders)
         headers, directory = metadata(archive, wheel, files)
         name = headers["Name"]
         declared, candidates = notices(archive, files, headers, directory, texts)
@@ -290,6 +293,10 @@ def inventory(wheels, root, report):
         for path in sorted(Path(scripts).iterdir(), key=lambda p: p.name):
             with path.open("rb") as stream:
                 helpers.append(expect(expected, path.name, fingerprint(stream)))
+    # A later wheel can also put a directory at an earlier file's path.
+    for key in folders:
+        if key in expected:
+            raise ValueError(f"Ambiguous package file: {folders[key]}")
     reconcile(root, expected)
     return {
         "version": 1, "profile": "T1", "review": "pending", "deps_zip_sha256": build_runtime.DEPS_SHA256,
