@@ -1096,6 +1096,11 @@ def read_aloud():
     default = next(iter(voices))
     # A reading takes at most this many Unicode code points.
     MAX_INPUT_CHARS = 4096
+    # A transcription takes one file part of at most 25 MiB that decodes to at most 600 seconds.
+    MAX_FILE_BYTES = 25 * 1024 * 1024
+    MAX_SECONDS = 600
+    # Above this rate a short file could still decode to too many frames.
+    MAX_RATE = 384000
 
     def invalid(param, message, code="invalid_request", status=400):
         kind = "server_error" if status >= 500 else "invalid_request_error"
@@ -1404,6 +1409,8 @@ def read_aloud():
                 file = fields.get("file")
                 if not isinstance(file, UploadFile):
                     return invalid("file", "Send the recording in a file part named file.")
+                if file.size > MAX_FILE_BYTES:
+                    return invalid("file", "Send a recording file of at most 25 MiB.", "file_too_large", 413)
                 for key in settings:
                     if not isinstance(fields.get(key, ""), str):
                         return invalid(key, f"Send {key} as a text field.")
@@ -1440,13 +1447,18 @@ def read_aloud():
                 return unreadable
             with source:
                 rate = source.samplerate
+                if rate > MAX_RATE:
+                    return invalid("file", "Send audio sampled at 384 kHz or less.", "invalid_audio")
                 # Decode in blocks of at most 1 Mi samples, so memory follows the 16 kHz result
-                # rather than the source.
+                # rather than the source. Count decoded frames: MP3 and Ogg headers only estimate them.
                 size, frames, pieces = max(1, (1 << 20) // source.channels), 0, []
                 resampler = soxr.ResampleStream(rate, 16000, 1, dtype="float32") if rate != 16000 else None
                 try:
                     while len(block := source.read(size, dtype="float32", always_2d=True)):
                         frames += len(block)
+                        if frames > MAX_SECONDS * rate:
+                            return invalid("file", f"Send at most {MAX_SECONDS} seconds of audio.",
+                                           "audio_too_long", 413)
                         block = block.mean(axis=1)
                         pieces.append(resampler.resample_chunk(block) if resampler else block)
                 except Exception:

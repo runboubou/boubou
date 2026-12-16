@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("NLTK_DATA", str(Path(sys.executable).resolve().parents[1] / "nltk_data"))
 
 import numpy as np
+import soundfile
 from speech_to_speech.api.openai_realtime import server
 from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse, TTSInput
@@ -258,6 +259,36 @@ async def check_transcriptions(app, unit):
         await refused(key, "unsupported_parameter", 400, recording, (key, "word"), (key, "segment"))
     await refused("file", "invalid_audio", 400, ("file", "a.wav", b"RIFF not really audio"))
     await refused("file", "empty_audio", 400, ("file", "a.wav", wav_bytes(0)))
+
+    # Limits: 25 MiB of file, 600 decoded seconds and 384 kHz, each checked before recognition.
+    largest = wav_bytes(6553589, 48000, 2)
+    assert len(largest) == 25 * 1024 * 1024
+    await refused("file", "file_too_large", 413, ("file", "a.wav", largest + b"\0"))
+    limit = 600 * 2000
+    reads = []
+    read = soundfile.SoundFile.read
+
+    def counted(source, frames=-1, *args, **kwargs):
+        block = read(source, frames, *args, **kwargs)
+        reads.append((frames * source.channels, len(block)))
+        return block
+
+    unknown = bytearray(wav_bytes(limit + 1, 2000))
+    # A WAV header with no length, as a streaming writer leaves it.
+    unknown[4:8] = unknown[40:44] = b"\xff\xff\xff\xff"
+    with patch.object(soundfile.SoundFile, "read", counted):
+        for body in (wav_bytes(limit + 1, 2000), bytes(unknown), wav_bytes(2 * limit, 2000, 3)):
+            reads.clear()
+            await refused("file", "audio_too_long", 413, ("file", "long.wav", body))
+            # Decoding stops at the block that passes the limit, and no block exceeds 1 Mi samples.
+            assert all(0 < asked <= 1 << 20 for asked, _ in reads), reads
+            assert sum(got for _, got in reads) <= limit + (1 << 20), reads
+    await refused("file", "invalid_audio", 400, ("file", "a.wav", wav_bytes(10, 384001)))
+    for body, frames in ((largest, 2184530), (wav_bytes(limit, 2000), 600 * 16000), (wav_bytes(384, 384000), 16)):
+        heard.clear()
+        head, content = await post(*multipart(("file", "a.wav", body)))
+        assert head["status"] == 200, content
+        assert len(heard) == 1 and abs(len(heard[0].audio) - frames) <= 1, len(heard[0].audio)
 
     # Neutral settings and unrelated metadata, even repeated, are accepted in any order.
     stereo = ("file", "b.wav", wav_bytes(4800, 48000, 2))
