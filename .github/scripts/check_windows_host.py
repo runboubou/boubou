@@ -12,7 +12,9 @@ from test_archive import FILES
 
 
 def check(exe, work):
-    stage, pair = work / "stage", work / "pair"
+    private = work / "private 语音"
+    private.mkdir()
+    stage, pair = work / "stage", private / "pair"
     for name, data in FILES.items():
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -20,8 +22,10 @@ def check(exe, work):
     write_archive(stage, pair)
     index = pair / "index.json"
     pin = hashlib.sha256(index.read_bytes()).hexdigest()
-    runner = stage.rename(work / "private 语音")
-    command = [exe, "verify", runner, index, "--index-sha256", pin]
+    runner = stage.rename(private / "moved runner")
+
+    def command(root=runner, manifest=index, digest=pin):
+        return [exe, "verify", root, manifest, "--index-sha256", digest]
 
     def run(args, expected):
         result = subprocess.run(args, capture_output=True)
@@ -30,18 +34,33 @@ def check(exe, work):
         if result.returncode != expected:
             raise AssertionError(f"Expected status {expected}, received {result.returncode}")
 
-    run(command, 0)
-    run(command + [runner], 2)
-    run(command[:-1] + ["0" * 64], 1)
+    def junction(link, target):
+        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", link, target],
+                       check=True, stdout=subprocess.DEVNULL)
+        if not link.samefile(target):
+            raise AssertionError("The junction must lead to the original directory")
+
+    run(command(), 0)
+    run(command() + [runner], 2)
+    run(command(digest="0" * 64), 1)
     python = runner / "py/python.exe"
     python.write_bytes(b"PYTHON")
-    run(command, 1)
+    run(command(), 1)
     python.write_bytes(FILES["py/python.exe"])
-    run(command, 0)
+    run(command(), 0)
+
+    # Each junction leads to the correct bytes. Reject the redirection itself.
+    parent = work / "private parent"
+    junction(parent, private)
+    run(command(root=parent / runner.name), 1)
+    run(command(manifest=parent / "pair/index.json"), 1)
+    alias = work / "private root"
+    junction(alias, runner)
+    run(command(root=alias), 1)
+    run(command(), 0)
     original = (runner / "py").rename(work / "original")
-    subprocess.run(["cmd", "/d", "/c", "mklink", "/J", runner / "py", original],
-                   check=True, stdout=subprocess.DEVNULL)
-    run(command, 1)
+    junction(runner / "py", original)
+    run(command(), 1)
 
 
 if __name__ == "__main__":
