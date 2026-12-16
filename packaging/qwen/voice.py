@@ -1069,15 +1069,18 @@ def read_aloud():
 
     import numpy as np
     import soundfile
-    from fastapi import File, Form, HTTPException, Request, UploadFile
+    from fastapi import HTTPException, Request
     from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
     from nltk import sent_tokenize
     from scipy.signal import resample_poly
+    from starlette.datastructures import UploadFile
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+    from starlette.formparsers import MultiPartException
     from speech_to_speech.api.openai_realtime import server
     from speech_to_speech.pipeline.console import console
     from speech_to_speech.pipeline.events import ResponseFailedEvent
     from speech_to_speech.pipeline.messages import (
-        AUDIO_RESPONSE_DONE, EndOfResponse, Transcription, TTSInput, VADAudio,
+        AUDIO_RESPONSE_DONE, EndOfResponse, Transcription, TranscriptionFailure, TTSInput, VADAudio,
     )
     from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
     from speech_to_speech.TTS.qwen3_tts_handler import Qwen3TTSHandler
@@ -1369,16 +1372,68 @@ def read_aloud():
             response.headers["Boubou-Voice"] = selected
             return response
 
+        # OpenAI options this recognizer cannot honor. Refuse them rather than ignore them.
+        unsupported = {"timestamp_granularities", "timestamp_granularities[]", "include", "include[]",
+                       "chunking_strategy", "known_speaker_names", "known_speaker_names[]",
+                       "known_speaker_references", "known_speaker_references[]"}
+        settings = ("model", "response_format", "language", "prompt", "temperature", "stream")
+
         @app.post("/v1/audio/transcriptions")
-        def transcriptions(file: UploadFile = File(...), response_format: str = Form("json")):
-            if response_format not in ("json", "text", "verbose_json"):
-                raise HTTPException(400, "Set `response_format` to `json`, `text` or `verbose_json`.")
+        async def transcriptions(request: Request):
+            media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+            if media != "multipart/form-data":
+                return invalid(None, "Send the recording as multipart/form-data.", "unsupported_media_type", 415)
             try:
-                samples, rate = soundfile.read(file.file, dtype="float32", always_2d=True)
+                form = await request.form()
+            # Starlette's own exception, which FastAPI's subclasses.
+            except (MultiPartException, StarletteHTTPException):
+                return invalid(None, "Send valid multipart/form-data with one file part.")
+            try:
+                fields = {}
+                # A mapping would keep only one of each repeated field.
+                for key, value in form.multi_items():
+                    if key in unsupported:
+                        return invalid(key, f"Remove {key}. It is not supported.", "unsupported_parameter")
+                    if key in fields:
+                        return invalid(key, f"Send {key} only once.")
+                    fields[key] = value
+                file = fields.get("file")
+                if not isinstance(file, UploadFile):
+                    return invalid("file", "Send the recording in a file part named file.")
+                for key in settings:
+                    if not isinstance(fields.get(key, ""), str):
+                        return invalid(key, f"Send {key} as a text field.")
+                wanted = fields.get("response_format", "json")
+                if wanted not in ("json", "text", "verbose_json"):
+                    return invalid("response_format", "Set response_format to json, text or verbose_json.",
+                                   "invalid_format")
+                for key in ("language", "prompt"):
+                    if fields.get(key, "").strip():
+                        return invalid(key, f"Remove {key}. It is not supported.", "unsupported_parameter")
+                try:
+                    temperature = float(fields.get("temperature", "0"))
+                except ValueError:
+                    temperature = math.nan
+                if not math.isfinite(temperature):
+                    return invalid("temperature", "Set temperature to 0 or omit it.")
+                if temperature:
+                    return invalid("temperature", "Only temperature 0 is supported.", "unsupported_parameter")
+                stream = fields.get("stream", "false")
+                if stream not in ("true", "false"):
+                    return invalid("stream", "Set stream to true or false.")
+                if stream == "true":
+                    return invalid("stream", "Transcription streaming is not supported.", "unsupported_parameter")
+                return await asyncio.to_thread(transcribe, file.file, wanted)
+            finally:
+                await form.close()
+
+        def transcribe(recording, response_format):
+            try:
+                samples, rate = soundfile.read(recording, dtype="float32", always_2d=True)
             except Exception:
-                raise HTTPException(400, "Send the recording as WAV, FLAC, Ogg or MP3.") from None
+                return invalid("file", "Send the recording as WAV, FLAC, Ogg or MP3.", "invalid_audio")
             if not len(samples):
-                raise HTTPException(400, "The recording is empty.")
+                return invalid("file", "The recording has no audio frames.", "empty_audio")
             # The pipeline hears one channel at 16 kHz.
             samples = samples.mean(axis=1)
             if rate != 16000:
@@ -1387,10 +1442,16 @@ def read_aloud():
             wait_for_idle(unit)
             take_turn(unit)
             try:
-                heard = [said for said in ears.process(VADAudio(audio=samples, mode="final"))
-                         if isinstance(said, Transcription)]
+                heard = list(ears.process(VADAudio(audio=samples, mode="final")))
+            except Exception:
+                heard = None
             finally:
                 turn.release()
+            # A failed recognition is not silence.
+            if heard is None or any(isinstance(said, TranscriptionFailure) for said in heard):
+                return invalid(None, "Recognition failed. Check the speech recognizer before trying again.",
+                               "inference_failed", 500)
+            heard = [said for said in heard if isinstance(said, Transcription)]
             text = heard[-1].text.strip() if heard else ""
             if response_format == "text":
                 return PlainTextResponse(text)
