@@ -26,3 +26,7 @@ mod capture;
 #[cfg(any(windows, all(test, target_os = "linux")))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod playback;
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod reply;
