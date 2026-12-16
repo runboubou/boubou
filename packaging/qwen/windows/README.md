@@ -49,6 +49,23 @@ It prints the verified file count on success and exits nonzero on failure.
 It leaves the installation untouched and never starts the runner. Catalog
 trust, setup and repair are separate from this lab check.
 
+### Test runner ownership without models
+
+Run these checks from the repository root with Windows x64 Python 3.11
+and the MSVC toolchain. They need no GPU, speech packages or model files.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc --bin boubou
+python -B .github/scripts/check_windows_runner.py
+```
+
+The [driver](../../../.github/scripts/check_windows_runner.py) builds the
+Rust test executable, or accepts its path as the only argument. It stages
+the [real entry point](boubou_runner.py) with a stand-in service and a
+descendant holding a second port. It checks ordinary shutdown, startup
+failure and cancellation, forced cleanup, runner and host crashes, and
+reuse in one host. The unrelated control process must survive each case.
+
 ## Review the unpacked runner offline
 
 Use host Python 3.11 and the checkout that built the runner. Keep the
@@ -240,13 +257,15 @@ The Windows host owns process creation and job assignment.
 1. Set `SO_EXCLUSIVEADDRUSE` on an IPv4 TCP socket before binding it to
    `127.0.0.1:0`. Keep the assigned port. Leave the socket unconnected
    and do not call `listen()`.
-2. Create an anonymous pipe. Start `py\pythonw.exe -I -B -m boubou_runner HANDLE`
-   by absolute path with `CREATE_NO_WINDOW`. Set `STARTF_USESTDHANDLES` and
-   three null standard handles. Pass only the inheritable read handle in
-   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`. Use its decimal value for `HANDLE`
-   and close the host's read end after launch.
-3. Assign the process to a kill-on-close job **before writing any bytes**.
-   If assignment fails, close the pipe and socket and end the child. Otherwise call
+2. Create an anonymous pipe and a private kill-on-close job. Start
+   `py\pythonw.exe -I -B -m boubou_runner HANDLE` by absolute path with
+   `CREATE_NO_WINDOW` and `CREATE_SUSPENDED`. Set `STARTF_USESTDHANDLES`
+   and three null standard handles. Pass only the inheritable read handle
+   in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` and its decimal value for `HANDLE`.
+   Assign the job at creation with `PROC_THREAD_ATTRIBUTE_JOB_LIST`.
+3. Close the host's read end. The [Rust owner](../../../src/modular/windows/runner.rs)
+   confirms job membership before resuming the interpreter. If assignment
+   fails, close the pipe and socket and end the child. Otherwise call
    `WSADuplicateSocketW` for the child PID, close the original socket and
    write one 739-byte record. The runner allows ten seconds for the whole
    record. Keep both keys out of arguments, environment and logs.

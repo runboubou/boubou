@@ -56,3 +56,106 @@ fn handoff_uses_the_selected_adapter_and_new_independent_keys() {
     let standalone = Endpoint::new(address, false).unwrap();
     assert!(standalone.handoff(Adapter::new(1, 0).unwrap(), [0; 628])[79..111] == [0; 32]);
 }
+
+// The Python driver observes both processes from outside the host and kills
+// the host itself in the last case. Nothing in this fixture is a CLI command.
+#[test]
+#[ignore = "run .github/scripts/check_windows_runner.py with Windows Python 3.11"]
+fn owner_fixture() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        env, fs,
+        os::windows::io::{FromRawHandle, OwnedHandle},
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    fn wait(path: &Path) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while !path.exists() {
+            ensure!(
+                Instant::now() < deadline,
+                "The fixture driver stopped responding."
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    let pid: u32 = env::var("BOUBOU_TEST_SENTINEL")?.parse()?;
+    // SAFETY: deliberately create an unrelated inheritable handle. The runner
+    // must not receive it, even when it is open for every launch.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 1, pid) };
+    ensure!(!handle.is_null());
+    // SAFETY: OpenProcess returned a new handle owned by this test.
+    let _sentinel = unsafe { OwnedHandle::from_raw_handle(handle) };
+    fs::write("sentinel", format!("{} {pid}", handle as usize))?;
+
+    let root = Path::new("Moved 语音");
+    let index = Path::new("pair/index.json");
+    let pin = env::var("BOUBOU_TEST_PIN")?;
+    let adapter = || Adapter::new((1 << 63) + 42, 31);
+    let mut owner = Owner::default();
+    assert!(
+        owner
+            .start(
+                root,
+                index,
+                &"0".repeat(64),
+                adapter()?,
+                true,
+                Arc::default()
+            )
+            .is_err()
+    );
+    for name in env::var("BOUBOU_TEST_CASES")?.split_whitespace() {
+        let case = Path::new(name);
+        fs::write("case", name)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        owner.start(
+            root,
+            index,
+            &pin,
+            adapter()?,
+            name != "plain",
+            cancelled.clone(),
+        )?;
+        let endpoint = owner.check()?;
+        let mut hash = Sha256::new();
+        hash.update(&endpoint.runner_key);
+        hash.update(endpoint.link_key.as_deref().unwrap_or_default());
+        fs::write(
+            case.join("expected"),
+            format!(
+                "{} {}",
+                endpoint.address.port(),
+                verify::hex(&hash.finalize())
+            ),
+        )?;
+        if name == "clean" {
+            assert!(
+                Owner::default()
+                    .start(root, index, &pin, adapter()?, false, Arc::default())
+                    .is_err()
+            );
+        }
+        fs::write(case.join("started"), [])?;
+        wait(&case.join("action"))?;
+        match name {
+            "plain" => drop(std::mem::take(&mut owner)),
+            "failure" | "crash" => assert!(owner.check().is_err()),
+            "cancel" | "stuck" => {
+                cancelled.store(true, Ordering::Release);
+                wait(&case.join("retired"))?;
+                assert_eq!(owner.stop().is_err(), name == "stuck");
+            }
+            "host" => bail!("The host should have been terminated."),
+            _ => owner.stop()?,
+        }
+        assert!(owner.check().is_err());
+        owner.stop()?;
+        fs::write(case.join("done"), [])?;
+        wait(&case.join("next"))?;
+    }
+    Ok(())
+}
