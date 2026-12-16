@@ -15,3 +15,7 @@ pub(crate) mod runner;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod adapter;
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod capture;

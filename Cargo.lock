@@ -224,6 +224,7 @@ dependencies = [
  "shlex",
  "socket2",
  "sonora",
+ "sonora-common-audio",
  "tar",
  "tokio",
  "tungstenite",
