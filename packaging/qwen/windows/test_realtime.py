@@ -36,6 +36,8 @@ class RealtimeTest(unittest.TestCase):
         work = Path(self.enterContext(TemporaryDirectory()))
         env = dict(os.environ, OPENAI_LOG="debug", OPENAI_API_KEY="ambient-key", AZURE_OPENAI_AD_TOKEN="ambient-ad",
                    OPENAI_BASE_URL="https://unused.invalid", BOUBOU_REPLY_LANGUAGE="French",
+                   FASTAPI_OTEL_AUTO_CONFIGURE="true", OTEL_PROPAGATORS="tracecontext,baggage,b3",
+                   OTEL_PYTHON_TRACER_PROVIDER="sdk_tracer_provider",
                    BOUBOU_LINK_KEY="a" * 32, DEBUG_MIMI="1", FIRST_CHUNK_LENGTH_SECONDS="invalid")
         # Discovery puts the checkout first. Start a fresh interpreter with
         # python311._pth, or stage the same scripts separately on Linux.
@@ -94,6 +96,7 @@ def check_application(runner, key, link):
     unit = runner.unit
     vad, stt, notifier, model, processor, tts = unit.handlers
     assert openai.azure_ad_token is None
+    assert "FASTAPI_OTEL_AUTO_CONFIGURE" not in os.environ
     assert torch.get_num_threads() == 1
     assert vad.vad == "silero" and vad.iterator.min_silence_samples == 30 * 16000
     assert vad.smart_turn_analyzer is not None

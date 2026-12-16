@@ -63,10 +63,12 @@ def _unit(pipeline, vad_dir, create_model, stop_event, ledger):
 
 
 def _prepare(pocket_dir, vad_dir, parakeet_dir, runner_key, link_key):
-    # The SDK reads provider settings on import. Pocket also reads a debug
-    # audio switch and a chunk duration before its handler is constructed.
+    # FastAPI imports OpenTelemetry propagators and looks up providers on
+    # the first request. The private interpreter has no external plugins.
+    # The SDK and Pocket also read settings at import time.
     for name in tuple(os.environ):
-        if name.startswith(("OPENAI_", "AZURE_OPENAI_")) or name in (
+        if name.startswith(("OPENAI_", "AZURE_OPENAI_", "OTEL_")) or name in (
+            "FASTAPI_OTEL_AUTO_CONFIGURE",
             "BOUBOU_LINK_KEY", "BOUBOU_REPLY_LANGUAGE", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
             "DEBUG_MIMI", "FIRST_CHUNK_LENGTH_SECONDS", "KPOCKET_TTS_ERROR_WITHOUT_EOS",
         ):
