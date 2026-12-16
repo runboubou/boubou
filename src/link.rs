@@ -3,6 +3,8 @@
 //! BouBou replaces `to_game.json` with every message the game has not acknowledged. The app
 //! supplies the instructions and tools. See `docs/link.md` for the Realtime mapping.
 
+#[cfg(target_os = "macos")]
+mod desktop;
 mod protocol;
 #[cfg(test)]
 mod tests;
@@ -283,6 +285,21 @@ impl Next {
     }
 }
 
+fn session_settings(hello: &Hello, engine: &str) -> Value {
+                let mut session = json!({
+                    "type": "realtime",
+                    "instructions": hello.instructions,
+                    "tools": [],
+                });
+                if let Some(voice) = hello.voices.get(engine) {
+                    session["audio"] = json!({"output": {"voice": voice}});
+                }
+                // Link interrupts at key-down and requests a reply after transcription.
+                // A delayed speech event must neither cancel nor start a newer reply.
+                session["audio"]["input"]["turn_detection"] = reviewed_detection();
+                session
+}
+
 impl Link {
     pub fn new(b: String, ready: Ready) -> Self {
         Self {
@@ -470,20 +487,7 @@ impl Link {
         {
             (welcome.voice, welcome.text) = (Some(true), Some(true));
             (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
-            (!inherited).then(|| {
-                let mut session = json!({
-                    "type": "realtime",
-                    "instructions": hello.instructions,
-                    "tools": [],
-                });
-                if let Some(voice) = hello.voices.get(engine) {
-                    session["audio"] = json!({"output": {"voice": voice}});
-                }
-                // Link interrupts at key-down and requests a reply after transcription.
-                // A delayed speech event must neither cancel nor start a newer reply.
-                session["audio"]["input"]["turn_detection"] = reviewed_detection();
-                session
-            })
+            (!inherited).then(|| session_settings(&hello, engine))
         } else {
             None
         };
@@ -903,7 +907,11 @@ fn function_output(call: &str, output: &str) -> Value {
 
 impl Epoch {
     fn configuring(&self) -> bool {
-        self.version == 2 && self.talking && self.welcome.decision_model.is_none()
+        self.talking && if self.version == 2 {
+            self.welcome.decision_model.is_none()
+        } else {
+            self.welcome.voice == Some(false) && self.receipts.iter().any(|r| r.kind == Write::Session)
+        }
     }
 
     fn confirm(&mut self, strategy: DecisionStatus) {
@@ -920,6 +928,10 @@ impl Epoch {
             .iter()
             .position(|r| matches!(r.kind, Write::Session | Write::Decision))
             .map(|index| self.receipts.remove(index));
+        if self.version == 1 && self.welcome.voice == Some(false) && receipt.is_some() {
+            self.queue(Body::Welcome(self.welcome.clone()));
+            return;
+        }
         if !self.configuring() {
             // A live session can withdraw a capability, never grant it unsolicited.
             if self.welcome.decision_model == Some(DecisionStatus::Enabled)
@@ -1047,6 +1059,10 @@ impl Epoch {
         let mut line = ascii(&self.sent);
         let mut kept = VecDeque::new();
         while let Some(body) = self.waiting.pop_front() {
+            if held && matches!(&body, Body::Welcome(w) if w.voice == Some(false)) {
+                kept.push_back(body);
+                continue;
+            }
             let immediate = matches!(body, Body::Status(_) | Body::Welcome(_));
             if immediate || (kept.is_empty() && !held && line.len() < FULL) {
                 let (v, e, s) = (self.version, self.e.clone(), self.next_s);

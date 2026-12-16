@@ -11,6 +11,8 @@ mod liquid;
 mod live;
 mod media;
 mod modular;
+#[cfg(target_os = "macos")]
+pub use modular::desktop;
 mod onboarding;
 mod owner;
 mod profiles;

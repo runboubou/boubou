@@ -17,6 +17,19 @@ fn main() {
         Ok("x86_64") => "x86_64",
         _ => panic!("The native audio helper supports macOS arm64 and x86_64"),
     };
+    println!("cargo:rerun-if-changed=desktop/macos/menu.m");
+    if architecture == "arm64" {
+        let menu = output.with_file_name("menu.o");
+        let status = Command::new("clang")
+            .args(["-arch", "arm64", "-fobjc-arc", "-mmacosx-version-min=15.0", "-O2", "-c", "desktop/macos/menu.m", "-o"])
+            .arg(&menu)
+            .status()
+            .expect("AppKit requires the Xcode Command Line Tools");
+        assert!(status.success(), "Failed to compile the menu bar app");
+        for argument in [menu.to_str().unwrap(), "-framework", "AppKit", "-framework", "ServiceManagement", "-framework", "Foundation"] {
+            println!("cargo:rustc-link-arg-bin=boubou-desktop={argument}");
+        }
+    }
     let status = Command::new("clang")
         .args([
             "-O2",

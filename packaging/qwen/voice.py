@@ -16,8 +16,8 @@ PROMPT = ("You are Boubou, a helpful and friendly AI voice assistant. You are po
 # Voices chosen by listening, so a model without preset speakers keeps one voice across
 # sentences and restarts. Upstream would sample or design a new voice instead.
 VOICES = Path(__file__).resolve().parent / "voices"
-# The runner holds the interpreter and its data; Boubou's npm package holds these scripts.
-RUNNER = Path(sys.executable).resolve().parents[1]
+# The desktop interpreter lives in MacOS, with its Python home in Resources.
+RUNNER = Path(sys.prefix)
 
 
 def local_module(name):
