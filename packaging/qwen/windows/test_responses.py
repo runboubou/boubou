@@ -242,6 +242,8 @@ class ResponsesTest(unittest.TestCase):
                 ("Wait until 2 p.m. The clinic opens then. Hurry.", ["Wait until 2 p.m.", "The clinic opens then."]),
                 ("The U.S. team won. More soon. Last.", ["The U.S. team won.", "More soon."]),
                 ("Room No. 3 is free. Go. Now.", ["Room No. 3 is free.", "Go."]),
+                ("Room No. **3** is free. Go. Now.", ["Room No. 3 is free.", "Go."]),
+                ("The U.S. _team_ won. More soon. Last.", ["The U.S. team won.", "More soon."]),
                 ("Wait… “Go!” He ran.", ["Wait…", '"Go!"']),
                 ("Hello.\u3000World.\u3000Beyond.", ["Hello.", "World."]),
                 ("雪。光！星？", ["雪。", "光！"]),
@@ -278,6 +280,16 @@ class ResponsesTest(unittest.TestCase):
             self.assertEqual(usage.output_tokens, 8)
             self.assertEqual(end.history.items[0].content[0].text, "Look up. The sky is clear.")
             self.assertEqual(len(self.http.requests), 2)
+
+    def test_partial_markdown_does_not_shorten_the_next_sentence(self):
+        # A trailing # looks like a heading until the number arrives.
+        with self.handler() as model:
+            for second, expected in (("#2 is free.", ["Yes.", "#2 is free."]), ("#2" + "é" * 153 + ".", ["Yes."])):
+                raw = "Yes.\n" + second
+                self.http.mode = deltas("Yes.\n#", second[1:]) + completed_calls(message(raw))
+                *chunks, _, end = model.process(turn(output_modalities=["audio"]))
+                self.assertEqual([c.text for c in chunks], expected)
+                self.assertEqual(end.history.items[0].content[0].text, " ".join(expected))
 
     def test_text_and_isolated_memory_keep_the_original_deltas(self):
         parts = ("**One. Two. Three.**\n", "雪🍎" * 100)

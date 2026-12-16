@@ -6,6 +6,7 @@ import re
 from contextlib import contextmanager
 from decimal import Decimal
 from fractions import Fraction
+from itertools import islice
 from types import FunctionType
 from urllib.parse import unquote
 
@@ -134,13 +135,15 @@ def _spoken_events(events):
         nonlocal pending
         if not pending:
             return
-        # 1.1.0 protects entire Markdown spans from sentence splitting.
-        # Count the sentences inside the formatting that TTS will hear.
+        # Clean the original item each time. A partial Markdown delimiter
+        # can disappear and change the word after a period, as in "No. **3**".
         clean = remove_markdown(pending).lstrip()
-        for sentence, punctuated in _sentences(clean, complete):
-            # A closing emphasis or code delimiter may arrive in the next delta.
-            if not complete and re.search(r"`|(?<!\w)[*_]\S", sentence):
-                break
+        if complete:
+            pending = ""
+        elif marker := re.search(r"`|(?<!\w)[*_](?!\s)|[+-]$", clean):
+            clean = clean[:marker.start()]
+        # Skip sentences already streamed from this item.
+        for sentence, punctuated in islice(_sentences(clean, complete), len(spoken) - saved, None):
             if len(" ".join([*spoken, sentence])) > _SPOKEN_CHARACTERS:
                 if not spoken:
                     spoken.append(_TOO_LONG)
@@ -155,8 +158,6 @@ def _spoken_events(events):
             if len(spoken) == _SPOKEN_SENTENCES:
                 pending = None
                 return
-            clean = clean[len(sentence):].lstrip()
-            pending = clean
 
     for event in events:
         if isinstance(event, TextDelta):
