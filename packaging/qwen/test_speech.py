@@ -228,6 +228,59 @@ async def check(handler, names, folder, language):
     await refused("strict_voice", raw=b'{"input":"Hi.","strict_voice":true,"strict_voice":false}')
     await refused("strict_voice", raw=b'{"input":"Hi.","strict_voice":true,"strict_voice":true}')
 
+    # Check the whole request before any text reaches the voice.
+    def body(**fields):
+        return json.dumps({"input": "Hello.", **fields}).encode()
+
+    text = '{"input":"Hi."}'
+    for raw in (text.encode("utf-16"), text.encode("utf-16-le"), text.encode("utf-32"),
+                b"\xef\xbb\xbf" + text.encode(), b'{"input":"\xe9"}', b'{"input":"Hi.","speed":NaN}',
+                b'{"input":"Hi.","speed":Infinity}', b'["Hi."]', b'"Hi."', b"{"):
+        await refused(None, raw=raw)
+    for key, value in (("input", "Hi."), ("response_format", "wav"), ("stream", False), ("model", "boubou"),
+                       ("speed", 1), ("instructions", "")):
+        fields = f'"{key}":{json.dumps(value)}'
+        await refused(key, raw=f'{{"input":"Hi.",{fields},{fields}}}'.encode())
+    for value in (None, 1, ["Hi."], {"text": "Hi."}):
+        await refused("input", raw=body(input=value))
+    for value in ("", " \t\n", "　"):
+        await refused("input", "invalid_input", raw=body(input=value))
+    await refused("input", "invalid_input", raw=b'{"input":"Hi \\ud800."}')
+    # Code points count, not bytes, and surrounding space counts too.
+    for value in ("a" * 4097, f" {'a' * 4095} ", "\U0001f600" * 4097):
+        await refused("input", "input_too_long", 413, raw=body(input=value))
+    for value in ("mp3", "WAV", "opus", ""):
+        await refused("response_format", "invalid_format", response_format=value)
+    for value in (None, 1, ["wav"]):
+        await refused("response_format", response_format=value)
+    for value in (None, "true", 1):
+        await refused("stream", stream=value)
+    for value in (None, 1, {"id": "boubou"}):
+        await refused("model", model=value)
+    for value in (0.5, 1.25, 4, 0):
+        await refused("speed", "unsupported_parameter", speed=value)
+    for value in (None, True, "1"):
+        await refused("speed", speed=value)
+    await refused("instructions", "unsupported_parameter", instructions="Speak cheerfully.")
+    for value in (None, 1, ["Hi."]):
+        await refused("instructions", instructions=value)
+    for value in ("sse", "SSE", None):
+        await refused("stream_format", "unsupported_parameter", stream_format=value)
+
+    # Neutral controls keep a buffered reading, up to the longest input.
+    for value in ("\U0001f600" * 4096, f" {'a' * 4094} "):
+        task, _, received = post(raw=body(input=value, speed=1.0, instructions=" ", stream_format="audio",
+                                           model="tts-1", metadata={"input": None}))
+        sentence = await take()
+        assert sentence.text.strip() == value.strip()
+        emit(sentence, np.ones(160, dtype="<i2"))
+        emit(await take(), AUDIO_RESPONSE_DONE)
+        await task
+        head = await received.get()
+        assert head["status"] == 200 and b"content-length" in dict(head["headers"])
+        while not received.empty():
+            received.get_nowait()
+
     task, client, _ = post(input="Already skipped.", stream=True)
     client.put_nowait({"type": "http.disconnect"})
     await task
