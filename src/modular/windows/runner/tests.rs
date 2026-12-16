@@ -4,11 +4,19 @@ use std::net::Ipv4Addr;
 #[test]
 fn cancelled_start_does_not_read_an_index_or_claim_a_runner() {
     let mut owner = Owner::default();
+    let result = owner.start_with(
+        Path::new("."),
+        Path::new("absent"),
+        "",
+        false,
+        Arc::new(AtomicBool::new(true)),
+        || panic!("Cancelled startup reached adapter selection."),
+    );
+    assert_eq!(result.unwrap_err().to_string(), "T1 startup cancelled.");
     let result = owner.start(
         Path::new("."),
         Path::new("absent"),
         "",
-        Adapter::new(1, 0).unwrap(),
         false,
         Arc::new(AtomicBool::new(true)),
     );
@@ -184,6 +192,35 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
     owner.stop()
 }
 
+fn fixture_adapter(name: &str, current: bool) -> Result<Adapter> {
+    use adapter::{Descriptor, Luid, select_luid};
+
+    let first = Descriptor {
+        luid: Luid(i32::MIN, 77),
+        vendor: 0x10de,
+        flags: 0,
+        dedicated_bytes: 8 << 30,
+    };
+    let second = Descriptor {
+        luid: Luid(-1, 77),
+        dedicated_bytes: first.dedicated_bytes - 1,
+        ..first
+    };
+    let snapshot = match name {
+        "clean" | "selection-stale" => [second, first],
+        "plain" => [
+            first,
+            Descriptor {
+                dedicated_bytes: first.dedicated_bytes + 1,
+                ..second
+            },
+        ],
+        _ => return Adapter::new((1 << 63) + 42, 31),
+    };
+    let luid = select_luid(&snapshot, |_| Ok(1), || current, &|| Ok(()))?;
+    Adapter::new(luid, 0)
+}
+
 // The Python driver observes both processes from outside the host and kills
 // the host itself in the last case. Nothing in this fixture is a CLI command.
 #[test]
@@ -191,6 +228,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
 fn owner_fixture() -> Result<()> {
     use sha2::{Digest, Sha256};
     use std::{
+        cell::Cell,
         env, fs,
         os::windows::io::{FromRawHandle, OwnedHandle},
     };
@@ -208,33 +246,59 @@ fn owner_fixture() -> Result<()> {
     let root = Path::new("Moved 语音");
     let index = Path::new("pair/index.json");
     let pin = env::var("BOUBOU_TEST_PIN")?;
-    let adapter = || Adapter::new((1 << 63) + 42, 31);
     // A missing optional package leaves the verified base usable.
     let mut owner = Owner::with_decision_model(PathBuf::from("absent"));
-    assert!(
-        owner
-            .start(
-                root,
-                index,
-                &"0".repeat(64),
-                adapter()?,
-                true,
-                Arc::default()
-            )
-            .is_err()
+    fs::write("case", "selection-unverified")?;
+    let error = owner
+        .start_with(root, index, &"0".repeat(64), true, Arc::default(), || {
+            panic!("An untrusted installation reached adapter selection.")
+        })
+        .unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "The T1 index does not match the trusted digest."
     );
+
+    for (name, expected) in [
+        ("selection-stale", "The T1 adapter inventory changed."),
+        ("selection-cancelled", "T1 startup cancelled."),
+    ] {
+        fs::write("case", name)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let error = owner
+            .start_with(root, index, &pin, false, cancelled.clone(), || {
+                assert!(OCCUPIED.load(Ordering::Acquire));
+                let adapter = fixture_adapter(name, false)?;
+                cancelled.store(true, Ordering::Release);
+                Ok(adapter)
+            })
+            .unwrap_err();
+        assert_eq!(format!("{error:#}"), expected);
+        assert!(owner.check().is_err());
+        assert!(!OCCUPIED.load(Ordering::Acquire));
+        assert!(!Path::new(name).join("calls").exists());
+        for entry in fs::read_dir(env::temp_dir())? {
+            assert!(!entry?.file_name().to_string_lossy().starts_with("boubou-"));
+        }
+    }
+
     for name in env::var("BOUBOU_TEST_CASES")?.split_whitespace() {
         let case = Path::new(name);
         fs::write("case", name)?;
         let cancelled = Arc::new(AtomicBool::new(false));
-        owner.start(
+        let calls = Cell::new(0);
+        owner.start_with(
             root,
             index,
             &pin,
-            adapter()?,
             name != "plain",
             cancelled.clone(),
+            || {
+                calls.set(calls.get() + 1);
+                fixture_adapter(name, true)
+            },
         )?;
+        assert_eq!(calls.get(), 1);
         let endpoint = owner.check()?;
         let mut hash = Sha256::new();
         hash.update(&endpoint.runner_key);
@@ -250,7 +314,9 @@ fn owner_fixture() -> Result<()> {
         if name == "clean" {
             assert!(
                 Owner::default()
-                    .start(root, index, &pin, adapter()?, false, Arc::default())
+                    .start_with(root, index, &pin, false, Arc::default(), || {
+                        panic!("An occupied slot reached adapter selection.")
+                    })
                     .is_err()
             );
         }
@@ -274,4 +340,25 @@ fn owner_fixture() -> Result<()> {
         wait(&case.join("next"))?;
     }
     Ok(())
+}
+
+// Use a relocated installation and a digest obtained from the trusted build.
+#[test]
+#[ignore = "requires a verified Windows T1 installation and a physical NVIDIA GPU"]
+fn selected_gpu_realtime() -> Result<()> {
+    use std::env;
+
+    let root = env::var_os("BOUBOU_TEST_T1_ROOT").context("Set BOUBOU_TEST_T1_ROOT.")?;
+    let index = env::var_os("BOUBOU_TEST_T1_INDEX").context("Set BOUBOU_TEST_T1_INDEX.")?;
+    let pin = env::var("BOUBOU_TEST_T1_PIN").context("Set BOUBOU_TEST_T1_PIN.")?;
+    let mut owner = Owner::default();
+    owner.start(
+        Path::new(&root),
+        Path::new(&index),
+        &pin,
+        false,
+        Arc::default(),
+    )?;
+    owner.connect(Duration::from_secs(300))?;
+    owner.stop()
 }

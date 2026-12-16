@@ -4,7 +4,7 @@
 mod process;
 mod socket;
 
-use super::{connection::Connection, verify};
+use super::{adapter, connection::Connection, verify};
 use anyhow::{Context, Result, bail, ensure};
 use process::{Job, Process, random_hex};
 use serde_json::Value;
@@ -76,6 +76,11 @@ fn retire(job: &Job) -> Result<()> {
     Ok(())
 }
 
+fn check_startup(cancelled: &AtomicBool) -> Result<()> {
+    ensure!(!cancelled.load(Ordering::Acquire), "T1 startup cancelled.");
+    Ok(())
+}
+
 #[derive(Default)]
 pub(crate) struct Owner {
     running: Option<Running>,
@@ -97,16 +102,26 @@ impl Owner {
         root: &Path,
         index: &Path,
         pin: &str,
-        adapter: Adapter,
         link: bool,
         cancelled: Arc<AtomicBool>,
     ) -> Result<()> {
+        self.start_with(root, index, pin, link, cancelled.clone(), || {
+            adapter::select(&|| check_startup(&cancelled))
+        })
+    }
+
+    fn start_with(
+        &mut self,
+        root: &Path,
+        index: &Path,
+        pin: &str,
+        link: bool,
+        cancelled: Arc<AtomicBool>,
+        select: impl FnOnce() -> Result<Adapter>,
+    ) -> Result<()> {
         ensure!(self.running.is_none(), "The T1 runner is already started.");
         let root = absolute(root)?;
-        let check = || {
-            ensure!(!cancelled.load(Ordering::Acquire), "T1 startup cancelled.");
-            Ok(())
-        };
+        let check = || check_startup(&cancelled);
         verify::runner_until(&root, &absolute(index)?, pin, check)?;
         // An unavailable optional package must not disable native tools or speech.
         let decision = self
@@ -128,8 +143,8 @@ impl Owner {
             decision.as_deref(),
             socket,
             endpoint,
-            adapter,
             cancelled,
+            select,
         ) {
             Ok(running) => Some(running),
             Err(error) => {
@@ -231,13 +246,15 @@ impl Running {
         decision: Option<&Path>,
         socket: Reservation,
         endpoint: Endpoint,
-        adapter: Adapter,
         cancelled: Arc<AtomicBool>,
+        select: impl FnOnce() -> Result<Adapter>,
     ) -> Result<Self> {
-        ensure!(!cancelled.load(Ordering::Acquire), "T1 startup cancelled.");
+        check_startup(&cancelled)?;
+        let adapter = select()?;
+        check_startup(&cancelled)?;
         let (process, pid, mut control) = job.spawn(root, decision)?;
         let record = endpoint.handoff(adapter, socket.duplicate(pid)?);
-        ensure!(!cancelled.load(Ordering::Acquire), "T1 startup cancelled.");
+        check_startup(&cancelled)?;
         ensure!(
             control.write(&record)? == record.len(),
             "Incomplete T1 handoff."
