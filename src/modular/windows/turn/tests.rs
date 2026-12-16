@@ -22,6 +22,10 @@ fn speech() -> Value {
     json!({"type":"input_audio_buffer.speech_started"})
 }
 
+fn text(delta: &str) -> Option<Output> {
+    Some(Output::Text(delta.into()))
+}
+
 fn spoken(text: &str, interrupted: bool) -> Spoken {
     Spoken {
         text: text.into(),
@@ -29,16 +33,16 @@ fn spoken(text: &str, interrupted: bool) -> Spoken {
     }
 }
 
-/// Feeds events one per step at the same instant and returns each step's result.
+/// Feeds events one per step at the same instant and returns each step's output.
 fn run(
-    turn: &mut Turn,
+    talk: &mut Conversation,
     sink: &mut FakeSink,
     events: &[Value],
     now: Instant,
-) -> Vec<Option<Spoken>> {
+) -> Vec<Option<Output>> {
     events
         .iter()
-        .map(|event| turn.step(Some(event), sink, now).unwrap())
+        .map(|event| talk.step(Some(event), sink, now).unwrap())
         .collect()
 }
 
@@ -46,6 +50,27 @@ fn instant() -> FakeSink {
     FakeSink {
         instant: true,
         ..FakeSink::default()
+    }
+}
+
+#[derive(Default)]
+struct Script {
+    events: VecDeque<Result<Value, &'static str>>,
+    sent: Vec<Value>,
+}
+
+impl Runner for Script {
+    fn read(&mut self) -> Result<Option<Value>> {
+        match self.events.pop_front() {
+            Some(Ok(event)) => Ok(Some(event)),
+            Some(Err(message)) => Err(anyhow!(message)),
+            None => Ok(None),
+        }
+    }
+
+    fn send_event(&mut self, event: Value) -> Result<()> {
+        self.sent.push(event);
+        Ok(())
     }
 }
 
@@ -66,37 +91,48 @@ fn the_request_is_one_typed_message_and_a_spoken_reply_without_tools() {
 }
 
 #[test]
-fn a_spoken_reply_plays_and_finishes_on_its_own_end() {
+fn a_spoken_reply_plays_and_the_conversation_returns_to_idle() {
     let now = Instant::now();
-    let mut turn = Turn::new(now);
+    let mut talk = Conversation::new(now);
     let mut sink = instant();
+    let mut runner = Script::default();
+    assert!(talk.idle(&sink).unwrap());
+    talk.say(&mut runner, &sink, "Count to two.", now).unwrap();
+    assert_eq!(runner.sent, request("Count to two."));
+    // The request waits for its reply even before the runner creates it.
     let item = json!({"type":"conversation.item.created","item":{"id":"question"}});
+    assert_eq!(run(&mut talk, &mut sink, &[item], now), [None]);
+    assert!(!talk.idle(&sink).unwrap());
+
     let steps = run(
-        &mut turn,
+        &mut talk,
         &mut sink,
         &[
-            item,
             created("a"),
             transcript("a", "One"),
             audio("a", &[1, -1, i16::MIN]),
             transcript("a", ", two."),
-            done("a", "completed"),
         ],
         now,
     );
-    assert!(steps[..5].iter().all(Option::is_none));
-    assert_eq!(steps[5], Some(spoken("One, two.", false)));
+    assert_eq!(steps, [None, text("One"), None, text(", two.")]);
+    assert!(!talk.idle(&sink).unwrap());
+    assert_eq!(
+        run(&mut talk, &mut sink, &[done("a", "completed")], now),
+        [None]
+    );
+    assert!(talk.idle(&sink).unwrap());
     assert_eq!(sink.played, [1, -1, i16::MIN]);
 }
 
 #[test]
 fn playback_stays_five_seconds_ahead_in_short_writes() {
     let now = Instant::now();
-    let mut turn = Turn::new(now);
+    let mut talk = Conversation::new(now);
     let mut sink = FakeSink::default();
     let long: Vec<i16> = (0..12 * 24_000).map(|i| (i % 1_000) as i16).collect();
     run(
-        &mut turn,
+        &mut talk,
         &mut sink,
         &[created("a"), audio("a", &long)],
         now,
@@ -104,31 +140,29 @@ fn playback_stays_five_seconds_ahead_in_short_writes() {
     assert_eq!(sink.pending, AHEAD);
     assert!(sink.writes.iter().all(|&n| n <= CHUNK));
     let writes = sink.writes.len();
-    assert_eq!(turn.step(None, &mut sink, now).unwrap(), None);
+    assert_eq!(talk.step(None, &mut sink, now).unwrap(), None);
     assert_eq!(sink.writes.len(), writes);
 
     sink.pending -= 24_000;
-    turn.step(None, &mut sink, now).unwrap();
+    talk.step(None, &mut sink, now).unwrap();
     assert_eq!(sink.pending, AHEAD);
     assert_eq!(sink.played.len(), AHEAD + 24_000);
 
-    run(&mut turn, &mut sink, &[done("a", "completed")], now);
+    run(&mut talk, &mut sink, &[done("a", "completed")], now);
     while sink.played.len() < long.len() {
         sink.pending = 0;
-        assert_eq!(turn.step(None, &mut sink, now).unwrap(), None);
+        talk.step(None, &mut sink, now).unwrap();
+        assert!(!talk.idle(&sink).unwrap());
     }
     assert_eq!(sink.played, long);
     sink.pending = 0;
-    assert_eq!(
-        turn.step(None, &mut sink, now).unwrap(),
-        Some(spoken("", false))
-    );
+    assert!(talk.idle(&sink).unwrap());
 }
 
 #[test]
 fn deltas_split_across_writes_play_in_order() {
     let now = Instant::now();
-    let mut turn = Turn::new(now);
+    let mut talk = Conversation::new(now);
     let mut sink = instant();
     let parts: [Vec<i16>; 3] = [
         vec![i16::MIN, -1, 0, 1, i16::MAX],
@@ -138,8 +172,8 @@ fn deltas_split_across_writes_play_in_order() {
     let mut events = vec![created("a")];
     events.extend(parts.iter().map(|pcm| audio("a", pcm)));
     events.push(done("a", "completed"));
-    let steps = run(&mut turn, &mut sink, &events, now);
-    assert_eq!(steps.last().unwrap(), &Some(spoken("", false)));
+    run(&mut talk, &mut sink, &events, now);
+    assert!(talk.idle(&sink).unwrap());
     assert_eq!(sink.played, parts.concat());
     assert_eq!(sink.writes, [5, 2_400, 2_400, 2_400, 1]);
 }
@@ -147,105 +181,71 @@ fn deltas_split_across_writes_play_in_order() {
 #[test]
 fn the_end_waits_for_queued_and_unqueued_audio() {
     let now = Instant::now();
-    let mut turn = Turn::new(now);
+    let mut talk = Conversation::new(now);
     let mut sink = FakeSink::default();
-    run(&mut turn, &mut sink, &[created("a")], now);
-    turn.chunks.push_back(vec![3; 6 * 24_000]);
+    run(&mut talk, &mut sink, &[created("a")], now);
+    talk.chunks.push_back(vec![3; 6 * 24_000]);
     // The end arrives while the speaker is empty and audio still waits here.
-    assert_eq!(
-        turn.step(Some(&done("a", "completed")), &mut sink, now)
-            .unwrap(),
-        None
-    );
+    run(&mut talk, &mut sink, &[done("a", "completed")], now);
+    assert!(!talk.idle(&sink).unwrap());
     assert_eq!(sink.pending, AHEAD);
     sink.pending = 0;
-    assert_eq!(turn.step(None, &mut sink, now).unwrap(), None);
+    talk.step(None, &mut sink, now).unwrap();
     assert_eq!(sink.pending, 24_000);
+    assert!(!talk.idle(&sink).unwrap());
     sink.pending = 1;
-    assert_eq!(turn.step(None, &mut sink, now).unwrap(), None);
+    talk.step(None, &mut sink, now).unwrap();
+    assert!(!talk.idle(&sink).unwrap());
     sink.pending = 0;
-    assert_eq!(
-        turn.step(None, &mut sink, now).unwrap(),
-        Some(spoken("", false))
-    );
+    assert!(talk.idle(&sink).unwrap());
 }
 
 #[test]
-fn an_older_reply_ending_does_not_end_the_turn() {
+fn every_created_reply_must_end_before_the_conversation_is_idle() {
     let now = Instant::now();
-    let mut turn = Turn::new(now);
+    let mut talk = Conversation::new(now);
     let mut sink = instant();
-    let steps = run(
-        &mut turn,
-        &mut sink,
-        &[created("a"), done("b", "completed"), done("a", "completed")],
-        now,
-    );
-    assert_eq!(steps, [None, None, Some(spoken("", false))]);
+    // An older reply's end creates nothing to wait for.
+    run(&mut talk, &mut sink, &[done("b", "completed")], now);
+    assert!(talk.idle(&sink).unwrap());
+    for event in [created("a"), created("c"), done("c", "completed")] {
+        talk.step(Some(&event), &mut sink, now).unwrap();
+        assert!(!talk.idle(&sink).unwrap());
+    }
+    run(&mut talk, &mut sink, &[done("a", "completed")], now);
+    assert!(talk.idle(&sink).unwrap());
+}
 
-    // An older reply may also end before this turn's reply is created, and a
-    // second reply does not replace the first.
-    let mut turn = Turn::new(now);
+#[test]
+fn a_reply_the_host_did_not_request_still_plays() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = FakeSink::default();
     let steps = run(
-        &mut turn,
+        &mut talk,
         &mut sink,
         &[
-            done("b", "completed"),
-            created("a"),
-            created("c"),
-            done("c", "completed"),
-            done("a", "completed"),
+            created("r"),
+            transcript("r", "Hello."),
+            audio("r", &[2; 50]),
+            done("r", "completed"),
         ],
         now,
     );
-    assert_eq!(steps, [None, None, None, None, Some(spoken("", false))]);
-}
-
-#[test]
-fn speech_after_the_end_interrupts_only_unplayed_audio() {
-    let now = Instant::now();
-    let mut turn = Turn::new(now);
-    let mut sink = FakeSink::default();
-    let events = [
-        created("a"),
-        transcript("a", "One, two."),
-        audio("a", &vec![6; 10 * 24_000]),
-        done("a", "completed"),
-    ];
-    assert!(
-        run(&mut turn, &mut sink, &events, now)
-            .iter()
-            .all(Option::is_none)
-    );
-    assert_eq!(
-        turn.step(Some(&speech()), &mut sink, now).unwrap(),
-        Some(spoken("One, two.", true))
-    );
-    assert_eq!(sink.played.len(), AHEAD);
-
-    // Speech that arrives just after the speaker drained cuts nothing off.
-    let mut turn = Turn::new(now);
-    let mut sink = FakeSink::default();
-    let events = [created("a"), audio("a", &[6; 100]), done("a", "completed")];
-    assert!(
-        run(&mut turn, &mut sink, &events, now)
-            .iter()
-            .all(Option::is_none)
-    );
+    assert_eq!(steps, [None, text("Hello."), None, None]);
+    assert_eq!(sink.played, [2; 50]);
+    assert!(!talk.idle(&sink).unwrap());
     sink.pending = 0;
-    assert_eq!(
-        turn.step(Some(&speech()), &mut sink, now).unwrap(),
-        Some(spoken("", false))
-    );
+    assert!(talk.idle(&sink).unwrap());
 }
 
 #[test]
-fn detected_speech_drops_playback_and_ends_on_the_muted_reply() {
+fn detected_speech_drops_playback_and_mutes_the_rest_of_the_reply() {
     let now = Instant::now();
-    let mut turn = Turn::new(now);
+    let mut talk = Conversation::new(now);
     let mut sink = FakeSink::default();
     run(
-        &mut turn,
+        &mut talk,
         &mut sink,
         &[
             created("a"),
@@ -257,39 +257,88 @@ fn detected_speech_drops_playback_and_ends_on_the_muted_reply() {
     assert_eq!(sink.pending, AHEAD);
     let played = sink.played.len();
     let steps = run(
-        &mut turn,
+        &mut talk,
         &mut sink,
-        &[
-            speech(),
-            transcript("a", ", two."),
-            audio("a", &[9; 100]),
-            done("a", "cancelled"),
-        ],
+        &[speech(), transcript("a", ", two."), audio("a", &[9; 100])],
         now,
     );
-    assert_eq!(steps[..3], [None, None, None]);
-    assert_eq!(steps[3], Some(spoken("One", true)));
+    assert_eq!(steps, [Some(Output::Interrupted), None, None]);
     assert_eq!(sink.pending, 0);
     assert_eq!(sink.played.len(), played);
+    // The talked-over reply stays open until the runner ends it.
+    assert!(!talk.idle(&sink).unwrap());
+    run(&mut talk, &mut sink, &[done("a", "cancelled")], now);
+    assert!(talk.idle(&sink).unwrap());
 }
 
 #[test]
-fn a_silent_runner_fails_after_the_stall_bound() {
+fn speech_after_the_end_interrupts_only_unplayed_audio() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = FakeSink::default();
+    let events = [
+        created("a"),
+        audio("a", &vec![6; 10 * 24_000]),
+        done("a", "completed"),
+    ];
+    run(&mut talk, &mut sink, &events, now);
+    assert_eq!(
+        run(&mut talk, &mut sink, &[speech()], now),
+        [Some(Output::Interrupted)]
+    );
+    assert_eq!(sink.played.len(), AHEAD);
+    assert!(talk.idle(&sink).unwrap());
+
+    // Speech that arrives just after the speaker drained cuts nothing off.
+    let mut talk = Conversation::new(now);
+    let mut sink = FakeSink::default();
+    let events = [created("a"), audio("a", &[6; 100]), done("a", "completed")];
+    run(&mut talk, &mut sink, &events, now);
+    sink.pending = 0;
+    assert_eq!(run(&mut talk, &mut sink, &[speech()], now), [None]);
+}
+
+#[test]
+fn audio_after_detected_speech_starts_at_its_first_sample() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = FakeSink::default();
+    let late: Vec<i16> = (1..=3_000).collect();
+    run(
+        &mut talk,
+        &mut sink,
+        &[created("a"), audio("a", &vec![5; 10 * 24_000]), speech()],
+        now,
+    );
+    let played = sink.played.len();
+    run(
+        &mut talk,
+        &mut sink,
+        &[created("b"), audio("b", &late), done("b", "completed")],
+        now,
+    );
+    assert_eq!(sink.played[played..], late);
+}
+
+#[test]
+fn a_request_without_a_reply_fails_after_the_stall_bound() {
     let start = Instant::now();
-    let mut turn = Turn::new(start);
+    let mut talk = Conversation::new(start);
     let mut sink = FakeSink::default();
     let ms = Duration::from_millis(1);
+    talk.say(&mut Script::default(), &sink, "Hello.", start)
+        .unwrap();
     assert_eq!(
-        turn.step(None, &mut sink, start + STALL - ms).unwrap(),
+        talk.step(None, &mut sink, start + STALL - ms).unwrap(),
         None
     );
     let later = start + STALL - ms;
-    turn.step(Some(&created("a")), &mut sink, later).unwrap();
+    talk.step(Some(&created("a")), &mut sink, later).unwrap();
     assert_eq!(
-        turn.step(None, &mut sink, later + STALL - ms).unwrap(),
+        talk.step(None, &mut sink, later + STALL - ms).unwrap(),
         None
     );
-    let error = turn.step(None, &mut sink, later + STALL).unwrap_err();
+    let error = talk.step(None, &mut sink, later + STALL).unwrap_err();
     assert_eq!(
         error.to_string(),
         "The voice reply stopped making progress. Restart the conversation."
@@ -297,12 +346,27 @@ fn a_silent_runner_fails_after_the_stall_bound() {
 }
 
 #[test]
+fn an_idle_conversation_never_stalls() {
+    let start = Instant::now();
+    let mut talk = Conversation::new(start);
+    let mut sink = instant();
+    let hour = Duration::from_secs(3_600);
+    assert_eq!(talk.step(None, &mut sink, start + hour).unwrap(), None);
+    // A reply that starts long after the last one gets a fresh bound.
+    let later = start + 2 * hour;
+    run(&mut talk, &mut sink, &[created("a")], later);
+    let almost = later + STALL - Duration::from_millis(1);
+    assert_eq!(talk.step(None, &mut sink, almost).unwrap(), None);
+    assert!(talk.step(None, &mut sink, later + STALL).is_err());
+}
+
+#[test]
 fn draining_counts_as_progress_but_a_stuck_speaker_does_not() {
     let start = Instant::now();
-    let mut turn = Turn::new(start);
+    let mut talk = Conversation::new(start);
     let mut sink = FakeSink::default();
     run(
-        &mut turn,
+        &mut talk,
         &mut sink,
         &[
             created("a"),
@@ -315,9 +379,40 @@ fn draining_counts_as_progress_but_a_stuck_speaker_does_not() {
     for _ in 0..3 {
         now += STALL - Duration::from_millis(1);
         sink.pending -= 1;
-        assert_eq!(turn.step(None, &mut sink, now).unwrap(), None);
+        assert_eq!(talk.step(None, &mut sink, now).unwrap(), None);
     }
-    assert!(turn.step(None, &mut sink, now + STALL).is_err());
+    assert!(talk.step(None, &mut sink, now + STALL).is_err());
+}
+
+#[test]
+fn a_typed_turn_waits_until_the_conversation_is_idle() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = FakeSink::default();
+    let mut runner = Script::default();
+    // A talked-over reply is still being generated.
+    run(&mut talk, &mut sink, &[created("a"), speech()], now);
+    let refused = talk.say(&mut runner, &sink, "Hello.", now).unwrap_err();
+    assert_eq!(refused.to_string(), "Wait for the current reply to finish.");
+    // Its end leaves audio of an unrequested reply playing.
+    run(
+        &mut talk,
+        &mut sink,
+        &[
+            done("a", "cancelled"),
+            created("b"),
+            audio("b", &[1; 10]),
+            done("b", "completed"),
+        ],
+        now,
+    );
+    assert!(talk.say(&mut runner, &sink, "Hello.", now).is_err());
+    assert!(runner.sent.is_empty());
+    sink.pending = 0;
+    talk.say(&mut runner, &sink, "Hello.", now).unwrap();
+    assert_eq!(runner.sent, request("Hello."));
+    // A second request waits for the first reply.
+    assert!(talk.say(&mut runner, &sink, "Hello.", now).is_err());
 }
 
 #[test]
@@ -349,11 +444,13 @@ fn failures_are_reported_in_fixed_words() {
         lost: true,
         ..FakeSink::default()
     };
-    let lost = Turn::new(now).step(None, &mut sink, now).unwrap_err();
+    let lost = Conversation::new(now)
+        .step(None, &mut sink, now)
+        .unwrap_err();
     assert_eq!(lost.to_string(), messages[3].1);
 
     let private = json!({"type":"error","error":{"message":"private-fixture"}});
-    let error = Turn::new(now)
+    let error = Conversation::new(now)
         .step(Some(&private), &mut instant(), now)
         .unwrap_err();
     assert_eq!(
@@ -361,82 +458,80 @@ fn failures_are_reported_in_fixed_words() {
         "The modular voice runner reported an error"
     );
 
-    let mut turn = Turn::new(now);
-    turn.step(Some(&created("a")), &mut instant(), now).unwrap();
+    let mut talk = Conversation::new(now);
+    talk.step(Some(&created("a")), &mut instant(), now).unwrap();
     assert!(
-        turn.step(Some(&done("a", "failed")), &mut instant(), now)
+        talk.step(Some(&done("a", "failed")), &mut instant(), now)
             .is_err()
     );
 }
 
-#[derive(Default)]
-struct Script {
-    events: VecDeque<Result<Value, &'static str>>,
-    sent: Vec<Value>,
-}
-
-impl Runner for Script {
-    fn read(&mut self) -> Result<Option<Value>> {
-        match self.events.pop_front() {
-            Some(Ok(event)) => Ok(Some(event)),
-            Some(Err(message)) => Err(anyhow!(message)),
-            None => Ok(None),
-        }
-    }
-
-    fn send_event(&mut self, event: Value) -> Result<()> {
-        self.sent.push(event);
-        Ok(())
-    }
-}
-
 #[test]
-fn speak_sends_the_request_and_plays_the_reply() {
+fn speak_plays_typed_turns_on_one_conversation() {
     let mut runner = Script::default();
-    runner.events.extend(
+    let reply = |pcm: i16| {
         [
             json!({"type":"conversation.item.created","item":{"id":"question"}}),
             created("a"),
             transcript("a", "One"),
-            audio("a", &[4; 3_000]),
+            audio("a", &[pcm; 3_000]),
             transcript("a", ", two."),
             done("a", "completed"),
         ]
+        .map(Ok)
+    };
+    let mut talk = Conversation::new(Instant::now());
+    let mut sink = instant();
+    runner.events.extend(reply(4));
+    let first = talk.speak(&mut runner, &mut sink, "Count to two.").unwrap();
+    runner.events.extend(reply(-4));
+    let second = talk.speak(&mut runner, &mut sink, "Again.").unwrap();
+    assert_eq!(
+        [first, second],
+        [spoken("One, two.", false), spoken("One, two.", false)]
+    );
+    assert_eq!(
+        runner.sent,
+        [request("Count to two."), request("Again.")].concat()
+    );
+    assert_eq!(sink.played, [[4; 3_000], [-4; 3_000]].concat());
+    assert_eq!(sink.writes, [2_400, 600, 2_400, 600]);
+
+    runner.events.extend(
+        [
+            created("b"),
+            audio("b", &vec![1; 10 * 24_000]),
+            speech(),
+            done("b", "cancelled"),
+        ]
         .map(Ok),
     );
-    let mut sink = instant();
-    let reply = speak(&mut runner, &mut sink, "Count to two.").unwrap();
-    assert_eq!(reply, spoken("One, two.", false));
-    assert_eq!(runner.sent, request("Count to two."));
-    assert_eq!(sink.played, [4; 3_000]);
-    assert_eq!(sink.writes, [2_400, 600]);
+    let cut = Conversation::new(Instant::now())
+        .speak(&mut runner, &mut instant(), "Hello.")
+        .unwrap();
+    assert_eq!(cut, spoken("", true));
 
     let mut stopped = Script::default();
     stopped
         .events
         .extend([Ok(created("a")), Err("The T1 runner stopped.")]);
-    let error = speak(&mut stopped, &mut instant(), "Count to two.").unwrap_err();
+    let error = Conversation::new(Instant::now())
+        .speak(&mut stopped, &mut instant(), "Count to two.")
+        .unwrap_err();
     assert_eq!(error.to_string(), "The T1 runner stopped.");
 }
 
 #[test]
-fn audio_after_detected_speech_starts_at_its_first_sample() {
+fn speech_before_any_audio_interrupts_an_open_reply() {
     let now = Instant::now();
-    let mut turn = Turn::new(now);
-    let mut sink = FakeSink::default();
-    let late: Vec<i16> = (1..=3_000).collect();
-    run(
-        &mut turn,
+    let mut talk = Conversation::new(now);
+    let mut sink = instant();
+    let steps = run(
+        &mut talk,
         &mut sink,
-        &[created("a"), audio("a", &vec![5; 10 * 24_000]), speech()],
+        &[speech(), created("a"), speech(), audio("a", &[3; 10])],
         now,
     );
-    let played = sink.played.len();
-    run(
-        &mut turn,
-        &mut sink,
-        &[created("b"), audio("b", &late), done("b", "completed")],
-        now,
-    );
-    assert_eq!(sink.played[played..], late);
+    assert_eq!(steps, [None, None, Some(Output::Interrupted), None]);
+    assert!(sink.played.is_empty());
 }

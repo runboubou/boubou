@@ -153,33 +153,35 @@ def websocket_fixture(sock, stop, case, key, link):
                     assert await receive() == {"type": "boubou.input_audio_boundary"}
                     count("recordings")
 
-            item = await receive()
-            assert item["type"] == "conversation.item.create"
-            assert item["item"] == {
-                "type": "message", "role": "user",
-                "content": [{"type": "input_text", "text": "Count to two."}],
-            }
-            await send("conversation.item.created", event_id="fixture-item",
-                       item=dict(item["item"], id="fixture-question"))
-            response = await receive()
-            assert response == {"type": "response.create", "response": {
-                "output_modalities": ["audio"], "tools": [], "tool_choice": "none",
-            }}
-            count("turns")
-            if name == "session-crash":
-                (case / "turn-started").touch()
-                await expect_disconnect()
-                return
-            await send("response.created", response={"id": "fixture-answer", "status": "in_progress"})
-            part = dict(response_id="fixture-answer", item_id="fixture-message",
-                        output_index=0, content_index=0)
-            await send("response.output_audio_transcript.delta", delta="One", **part)
-            # Deltas that end inside a 2,400-sample speaker write and on an odd count.
-            for pcm in ([-32768, -1, 0, 1, 32767], [7] * 4800, [-7] * 2401):
-                audio = base64.b64encode(struct.pack(f"<{len(pcm)}h", *pcm)).decode()
-                await send("response.output_audio.delta", delta=audio, **part)
-            await send("response.output_audio_transcript.delta", delta=", two.", **part)
-            await send("response.done", response={"id": "fixture-answer", "status": "completed"})
+            # session-typed sends two typed turns on one session. Both reuse the reply id.
+            for _ in range(2 if name == "session-typed" else 1):
+                item = await receive()
+                assert item["type"] == "conversation.item.create"
+                assert item["item"] == {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "Count to two."}],
+                }
+                await send("conversation.item.created", event_id="fixture-item",
+                           item=dict(item["item"], id="fixture-question"))
+                response = await receive()
+                assert response == {"type": "response.create", "response": {
+                    "output_modalities": ["audio"], "tools": [], "tool_choice": "none",
+                }}
+                count("turns")
+                if name == "session-crash":
+                    (case / "turn-started").touch()
+                    await expect_disconnect()
+                    return
+                await send("response.created", response={"id": "fixture-answer", "status": "in_progress"})
+                part = dict(response_id="fixture-answer", item_id="fixture-message",
+                            output_index=0, content_index=0)
+                await send("response.output_audio_transcript.delta", delta="One", **part)
+                # Deltas that end inside a 2,400-sample speaker write and on an odd count.
+                for pcm in ([-32768, -1, 0, 1, 32767], [7] * 4800, [-7] * 2401):
+                    audio = base64.b64encode(struct.pack(f"<{len(pcm)}h", *pcm)).decode()
+                    await send("response.output_audio.delta", delta=audio, **part)
+                await send("response.output_audio_transcript.delta", delta=", two.", **part)
+                await send("response.done", response={"id": "fixture-answer", "status": "completed"})
             await expect_disconnect()
         except Exception:
             (case / "fixture-error").touch()
@@ -364,7 +366,7 @@ def exercise(case, host):
                     "session-cancelled", "session-recording-revoked"):
             assert not turns.exists()
         else:
-            assert turns.read_bytes() == b"x"
+            assert turns.read_bytes() == (b"xx" if name == "session-typed" else b"x")
         if name == "session-recording-revoked":
             assert (case / "audio-prefix").exists()
             assert not (case / "recordings").exists()
