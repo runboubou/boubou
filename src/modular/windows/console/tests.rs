@@ -276,3 +276,42 @@ fn a_closed_console_ends_the_conversation() {
     assert!(result.is_err());
     assert_eq!(runner.sent, request("First."));
 }
+
+fn heard(transcript: &str) -> Result<Value, &'static str> {
+    Ok(
+        json!({"type":"conversation.item.input_audio_transcription.completed",
+        "item_id":"take","content_index":0,"transcript":transcript}),
+    )
+}
+
+/// Typed input stays open, as while the player holds the key, until the script ends.
+fn listen(runner: &mut Script, sink: &mut impl Sink) -> (Result<()>, String) {
+    runner.events.push_back(Err("end"));
+    let (_open, input) = mpsc::channel();
+    talk(runner, sink, &input)
+}
+
+#[test]
+fn heard_speech_prints_on_its_own_line_before_the_reply() {
+    let mut runner = Script::default();
+    runner.events.push_back(heard(" Count to two. "));
+    runner
+        .events
+        .extend(reply("a", &["One", ", two."], &[1; 10]));
+    let (result, out) = listen(&mut runner, &mut instant());
+    assert_eq!(result.unwrap_err().to_string(), "end");
+    assert_eq!(out, "You: Count to two.\nOne, two.\n");
+    assert!(runner.sent.is_empty());
+}
+
+#[test]
+fn heard_speech_during_reply_text_starts_a_new_line() {
+    let mut runner = Script::default();
+    let mut events = reply("a", &["Hi"], &[1; 10]);
+    events.insert(3, heard("Stop."));
+    runner.events.extend(events);
+    // The reply ends after the heard line without printing another newline.
+    let (result, out) = listen(&mut runner, &mut instant());
+    assert_eq!(result.unwrap_err().to_string(), "end");
+    assert_eq!(out, "Hi\nYou: Stop.\n");
+}
