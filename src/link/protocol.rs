@@ -715,7 +715,8 @@ fn schema(value: &Value) -> bool {
             "$vocabulary" => value
                 .as_object()
                 .is_some_and(|map| map.values().all(Value::is_boolean)),
-            // A base URI with at most an empty fragment.
+            // A base URI with at most an empty fragment. As with `anchor`, a trailing line
+            // break after `#` is refused, though Python's `$` would let it through.
             "$id" => value.as_str().is_some_and(|id| match id.split_once('#') {
                 Some((_, fragment)) => fragment.is_empty(),
                 None => true,
