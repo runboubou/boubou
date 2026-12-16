@@ -164,9 +164,8 @@ impl Connection {
         let until = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
         loop {
             check_until(until, kind)?;
-            self.0.get_mut().read_until = deadline.map(poll_until);
             let event = self
-                .read()
+                .read_event(deadline.map(poll_until), deadline.is_some())
                 .with_context(|| format!("While awaiting {kind}"))?;
             if let Some(event) = event {
                 match event["type"].as_str() {
@@ -191,14 +190,24 @@ impl Connection {
     }
 
     pub(crate) fn read(&mut self) -> Result<Option<Value>> {
+        // The socket timeout bounds a single receive. Bound repeated receives
+        // too so the Windows owner can check liveness between polls.
+        let until = cfg!(windows).then(|| Instant::now() + POLL);
+        self.read_event(until, false)
+    }
+
+    fn read_event(
+        &mut self,
+        read_until: Option<Instant>,
+        nonblocking: bool,
+    ) -> Result<Option<Value>> {
+        self.0.get_mut().read_until = read_until;
         match self.0.read() {
             Ok(Message::Text(text)) => serde_json::from_str(&text)
                 .map(Some)
                 .map_err(|error| transport("Invalid Realtime event JSON", error)),
             Ok(Message::Ping(_)) => match self.0.flush() {
-                Err(ref error) if self.0.get_ref().read_until.is_some() && would_wait(error) => {
-                    Ok(None)
-                }
+                Err(ref error) if nonblocking && would_wait(error) => Ok(None),
                 result => result.map(|()| None).map_err(|error| {
                     transport("Cannot acknowledge the private WebSocket ping", error)
                 }),

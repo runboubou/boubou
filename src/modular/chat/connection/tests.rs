@@ -290,6 +290,66 @@ fn rejects_failed_negotiations() {
 }
 
 #[test]
+fn read_budget_preserves_a_partial_frame_for_the_next_poll() {
+    let (progress, ready) = mpsc::channel();
+    let (resume, waiting) = mpsc::channel();
+    let event = json!({"type":"response.output_text.delta","delta":"two"});
+    let payload = event.to_string().into_bytes();
+    let (stream, address, server) = fixture(move |wire| {
+        let mut socket = accept(wire, StatusCode::SWITCHING_PROTOCOLS).unwrap();
+        created(&mut socket);
+        let update = receive(&mut socket);
+        send(&mut socket, updated(&update));
+
+        // Split a single final text frame across two writes. The second write
+        // waits for a poll to return with the payload still incomplete.
+        let mut frame = Vec::new();
+        Frame::message(payload, OpCode::Data(Data::Text), true)
+            .format(&mut frame)
+            .unwrap();
+        let (prefix, rest) = frame.split_at(3);
+        socket.get_mut().write_all(prefix).unwrap();
+        progress.send(()).unwrap();
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        socket.get_mut().write_all(rest).unwrap();
+        progress.send(()).unwrap();
+    });
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut connection =
+        Connection::connect(stream, address, KEY, None, Some(until), || Ok(())).unwrap();
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        connection
+            .read_event(Some(poll_until(until)), false)
+            .unwrap()
+            .is_none()
+    );
+    resume.send(()).unwrap();
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    // Even with the rest of the frame available, an expired poll must yield.
+    // Inject the expiry instead of relying on sub-millisecond packet timing.
+    assert!(
+        connection
+            .read_event(Some(Instant::now()), false)
+            .unwrap()
+            .is_none()
+    );
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(Instant::now() < until);
+        if let Some(value) = connection
+            .read_event(Some(poll_until(until)), false)
+            .unwrap()
+        {
+            assert_eq!(value, event);
+            break;
+        }
+    }
+    server.join().unwrap();
+}
+
+#[test]
 fn bounds_upgrade_creation_and_acknowledgement() {
     for phase in [
         "private WebSocket upgrade",
