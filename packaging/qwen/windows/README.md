@@ -30,6 +30,25 @@ member's zero-based byte `offset`, `compressed_size` and `compressed_sha256`.
 Each member contains a single regular file with its tar headers and padding.
 The final member also contains the two tar end blocks.
 
+## Verify an installed T1 runner on Windows
+
+From the repository root in PowerShell, use Rust 1.91 or later with the x64
+MSVC toolchain. Use a local drive. Put the six unpacked components in
+`runner` and keep the index outside it. Get the SHA-256 of the exact
+`index.json` bytes separately from the trusted build machine. Computing it
+from the copy under test would also trust any changes to that copy.
+
+```powershell
+cargo build --locked --target x86_64-pc-windows-msvc --bin boubou
+$pin = Read-Host "Trusted index SHA-256"
+.\target\x86_64-pc-windows-msvc\debug\boubou.exe verify .\runner .\t1\index.json --index-sha256 $pin
+```
+
+The developer command checks the index and every installed file offline.
+It prints the verified file count on success and exits nonzero on failure.
+It leaves the installation untouched and never starts the runner. Catalog
+trust, setup and repair are separate from this lab check.
+
 ## Review the unpacked runner offline
 
 Use host Python 3.11 and the checkout that built the runner. Keep the
