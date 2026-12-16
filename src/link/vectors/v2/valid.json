@@ -15,5 +15,11 @@
   {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "app_reply": true},
   {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "When is the ferry?", "state": {}, "offered": [], "reply": "At nine."},
   {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "gen": 1, "ack": 3, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1"}},
-  {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "status", "gen": 1, "ack": 3, "paused": false, "state": {}, "offered": [], "review": {"turn": "b2", "reply": "At nine."}}
+  {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "status", "gen": 1, "ack": 3, "paused": false, "state": {}, "offered": [], "review": {"turn": "b2", "reply": "At nine."}},
+  {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "decision_model": "enabled", "app_reply": true, "tool_choice": true},
+  {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "enabled", "app_reply": true, "tool_choice": true},
+  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Get a ticket for the next ferry.", "state": {}, "offered": ["buy_ticket", "look_up"], "tool_choice": {"type": "function", "name": "buy_ticket"}},
+  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "How are you?", "state": {}, "offered": ["buy_ticket", "look_up"], "tool_choice": "none"},
+  {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "gen": 1, "ack": 3, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "tool_choice": {"type": "function", "name": "buy_ticket"}}},
+  {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "gen": 1, "ack": 3, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "tool_choice": "none"}}
 ]

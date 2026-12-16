@@ -77,7 +77,7 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. A higher genera
 
 | Message | Fields and handling |
 | --- | --- |
-| App → `turn` | `id`, raised `gen`, non-empty `input` (the user's words), `state` and `offered`. Use one counter `g1`, `g2`, … for all turns and events in the epoch. A negotiated v2 session can add a [typed reply](#answer-a-question-from-the-app). |
+| App → `turn` | `id`, raised `gen`, non-empty `input` (the user's words), `state` and `offered`. Use one counter `g1`, `g2`, … for all turns and events in the epoch. A negotiated v2 session can add a [typed reply](#answer-a-question-from-the-app) or a [tool choice](#choose-a-tool-for-one-turn). |
 | App → `event` | `id`, current `gen`, `kind` matching `[a-z0-9_]{1,64}`, `facts` and optionally the non-empty `call` it concerns. Explain event names in the instructions. The reply offers no tools. |
 | App → `cancel` | Raised `gen`. Use it when the user stops a reply or gives a new command outside the conversation. |
 | BouBou → `say` | `turn`, `gen`, cumulative `text` and boolean `final`. Replace the subtitle as text grows. A cancelled reply can end without a final subtitle. Only speech turns include `heard`, the transcript available so far. A speech reply containing only an action sends `say` with empty text and `final: false` before `act` so the app can check the request. |
@@ -130,6 +130,18 @@ To let the model answer, send `"review":{"turn":"b1"}`. BouBou uses the transcri
 
 Use the same [one-line limit and playback rules](#an-exact-reply-to-a-result) as a result. For an app answer, BouBou keeps the typed question out of the model conversation or removes the matching voice transcript before playback. The supplied line goes to the final subtitle and local voice, outside the model's history. No tool runs. The local mailbox and a report requested by the user can contain the question and answer.
 
+### Choose a tool for one turn
+
+An app that recognizes a clear request can narrow the model's choices. Include `"tool_choice":true`, `"app_reply":true` and `"decision_model":"enabled"` in a v2 `hello`. Wait for all three in the current successful `welcome`. If any is missing or assistance is lost, omit `tool_choice`. Older hosts can ignore the request.
+
+Set `turn.tool_choice` for typing or `status.review.tool_choice` for [held speech](#answer-a-question-from-the-app). Omit it for ordinary selection, use `"none"` for conversation without actions, or name one function. Never combine a choice with `reply`.
+
+```json
+{"v":2,"e":"k3h9x0qa","s":2,"t":"turn","id":"g1","gen":1,"input":"Get a ticket for the next ferry.","state":{},"offered":["buy_ticket","look_up"],"tool_choice":{"type":"function","name":"buy_ticket"}}
+```
+
+The name must be in `hello.tools` and the original offers. Speech uses the offers at key-down, even if the reviewing status has different ones. BouBou rejects an invalid choice without trying another tool. The model receives the user's words and generates the arguments. Check the proposed action and arguments against the request and live permissions before acting. The same restriction applies to the one permitted correction. It ends with this turn.
+
 ## Isolated text
 
 Send an `ask` with a fresh non-empty string `id` and non-empty strings `instructions` and `input`. The app supplies all the information the request needs. For example, the following lines show a request and the corresponding element of the return array.
@@ -172,7 +184,8 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | Mailbox | Realtime |
 | --- | --- |
 | `hello.instructions` | `session.update` with `session.instructions` |
-| v2 `hello.decision_model` | Explicit changes use `tools:[]` and `tool_choice:"auto"`. Wait for `session.updated` with both the matching `session.decision_model` and server-only top-level `decision_model_confirmed:true`. Older runners can echo arbitrary settings. Forced and named choices are socket-only. |
+| v2 `hello.decision_model` | Explicit changes use `tools:[]` and `tool_choice:"auto"`. Wait for `session.updated` with both the matching `session.decision_model` and server-only top-level `decision_model_confirmed:true`. Older runners can echo arbitrary settings. |
+| v2 `turn.tool_choice` or `status.review.tool_choice` | `response.create` sets the choice and the matching single function or empty tool list for this response. Explicit choices skip automatic scoring. Session settings stay unchanged. |
 | `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. Explicit requests with no eligible tools send `tools:[]` and `tool_choice:"none"` for one response, leaving session tools unchanged. |
 | `hello.voices` and `hello.fallback` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |
 | `state` | A separate user `input_text` starting with `[context, not said by the user]` followed by the JSON object |

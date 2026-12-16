@@ -266,25 +266,8 @@ struct ReplyTo {
     turn: String,
     r#gen: u64,
     tools: Vec<String>,
+    choice: Option<ToolChoice>,
     correction: bool,
-}
-
-impl Next {
-    fn answer(turn: String, r#gen: u64, tools: Vec<String>, reply: Option<String>) -> Self {
-        match reply {
-            Some(text) => Self::Reading {
-                subtitle_for: Some(turn),
-                r#gen,
-                text,
-            },
-            None => Self::Reply(ReplyTo {
-                turn,
-                r#gen,
-                tools,
-                correction: false,
-            }),
-        }
-    }
 }
 
 fn session_settings(hello: &Hello, engine: &str) -> Value {
@@ -477,6 +460,7 @@ impl Link {
             error: refusal.clone(),
             decision_model: None,
             app_reply: None,
+            tool_choice: None,
         };
         let session = if let (
             Ready::Talk {
@@ -917,6 +901,10 @@ impl Epoch {
     fn confirm(&mut self, strategy: DecisionStatus) {
         self.welcome.decision_model = Some(strategy);
         self.welcome.app_reply = self.hello.app_reply;
+        self.welcome.tool_choice = self
+            .hello
+            .tool_choice
+            .filter(|_| strategy == DecisionStatus::Enabled);
         self.queue(Body::Welcome(self.welcome.clone()));
     }
 
@@ -1178,14 +1166,59 @@ impl Epoch {
             .collect()
     }
 
+    fn answer(
+        &self,
+        turn: String,
+        r#gen: u64,
+        mut tools: Vec<String>,
+        reply: Option<String>,
+        choice: Option<ToolChoice>,
+    ) -> Option<Next> {
+        if let Some(text) = reply {
+            return Some(Next::Reading {
+                subtitle_for: Some(turn),
+                r#gen,
+                text,
+            });
+        }
+        // Narrow both the model request and the proposals we can forward, including a correction.
+        if let Some(selection) = &choice {
+            self.welcome.tool_choice?;
+            match selection {
+                ToolChoice::None => tools.clear(),
+                ToolChoice::Function(name) if tools.contains(name) => tools.retain(|t| t == name),
+                ToolChoice::Function(_) => return None,
+            }
+        }
+        Some(Next::Reply(ReplyTo {
+            turn,
+            r#gen,
+            tools,
+            choice,
+            correction: false,
+        }))
+    }
+
     fn turn(&mut self, turn: Turn, out: &mut Out, now: Instant) {
         if turn.r#gen < self.r#gen
-            || (turn.reply.is_some()
-                && (self.welcome.app_reply.is_none() || turn.r#gen == self.r#gen))
+            || (turn.reply.is_some() && self.welcome.app_reply.is_none())
+            || (turn.r#gen == self.r#gen
+                && (turn.reply.is_some() || self.welcome.tool_choice.is_some()))
         {
             return;
         }
+        // Consume the generation even if the chosen name is absent from this session.
+        // A repeated turn without the invalid choice must not reopen automatic selection.
         self.see(turn.r#gen, out, now);
+        let Some(next) = self.answer(
+            turn.id.clone(),
+            turn.r#gen,
+            self.offered(&turn.offered),
+            turn.reply,
+            turn.tool_choice,
+        ) else {
+            return;
+        };
         self.take_speech();
         out.shown.push(Shown::Input(turn.input.clone()));
         out.record(&turn.id, turn.input.clone(), now);
@@ -1198,15 +1231,10 @@ impl Epoch {
         );
         // The context item also supersedes any late transcript. An app-only
         // question would look unanswered to the next model turn.
-        if turn.reply.is_none() {
+        if matches!(next, Next::Reply(_)) {
             self.write(Write::Item, user_message(&turn.input), out, now);
         }
-        self.next.push_back(Next::answer(
-            turn.id,
-            turn.r#gen,
-            self.offered(&turn.offered),
-            turn.reply,
-        ));
+        self.next.push_back(next);
     }
 
     /// The game's state and tools belong to the press that captured the audio.
@@ -1263,9 +1291,16 @@ impl Epoch {
                 .is_some_and(|(s, until)| ack >= s && now < until)
         {
             let speech = self.take_speech().expect("reviewed speech");
-            if review.reply.is_some() {
+            let next = self.answer(
+                speech.turn,
+                speech.r#gen,
+                speech.tools,
+                review.reply,
+                review.tool_choice,
+            );
+            if !matches!(next, Some(Next::Reply(_))) {
                 // The runner has already recorded the question. Remove just this
-                // hold's item before reading the answer outside the conversation.
+                // hold's item if it won't receive an in-conversation response.
                 let id = speech.item.expect("transcribed speech");
                 out.runner.push(json!({
                     "type":"conversation.item.delete", "event_id":id, "item_id":id
@@ -1277,32 +1312,32 @@ impl Epoch {
                 });
             }
             // No event may insert a new user item ahead of the reviewed transcript.
-            self.next.push_front(Next::answer(
-                speech.turn,
-                speech.r#gen,
-                speech.tools,
-                review.reply,
-            ));
+            if let Some(next) = next {
+                self.next.push_front(next);
+            }
         }
+    }
+
+    fn entries(&self, tools: &[String]) -> Vec<Value> {
+        tools
+            .iter()
+            .filter_map(|name| self.hello.tools.iter().find(|a| &a.name == name))
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                })
+            })
+            .collect()
     }
 
     fn offer(&mut self, tools: &[String], out: &mut Out, now: Instant) {
         if self.tools != tools {
-            let entries: Vec<Value> = tools
-                .iter()
-                .filter_map(|name| self.hello.tools.iter().find(|a| &a.name == name))
-                .map(|tool| {
-                    json!({
-                        "type": "function",
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters,
-                    })
-                })
-                .collect();
             self.write(
                 Write::Session,
-                json!({"type": "realtime", "tools": entries}),
+                json!({"type": "realtime", "tools": self.entries(tools)}),
                 out,
                 now,
             );
@@ -1365,6 +1400,7 @@ impl Epoch {
             Ending::Started | Ending::Cancelled => {}
             Ending::Done | Ending::Failed => self.next.push_back(Next::Reply(ReplyTo {
                 tools: Vec::new(),
+                choice: None,
                 correction: false,
                 ..call
             })),
@@ -1432,8 +1468,9 @@ impl Epoch {
                 return;
             }
             let s = self.speaking.take().expect("transcribed speech");
-            self.next
-                .push_front(Next::answer(s.turn, s.r#gen, s.tools, None));
+            if let Some(next) = self.answer(s.turn, s.r#gen, s.tools, None, None) {
+                self.next.push_front(next);
+            }
         }
         while let Some(next) = self.next.pop_front() {
             match next {
@@ -1472,6 +1509,7 @@ impl Epoch {
                         turn: event.id,
                         r#gen: event.r#gen,
                         tools: Vec::new(),
+                        choice: None,
                         correction: false,
                     }));
                     return;
@@ -1480,6 +1518,8 @@ impl Epoch {
                     let response = if reply.tools.is_empty() {
                         // An event or follow-up can disable tools for just this reply.
                         json!({"tools": [], "tool_choice": "none"})
+                    } else if let Some(choice) = &reply.choice {
+                        json!({"tools": self.entries(&reply.tools), "tool_choice":choice})
                     } else {
                         self.offer(&reply.tools, out, now);
                         if !self.receipts.is_empty() {

@@ -62,6 +62,8 @@ pub struct Hello {
     /// Request the chance to answer a user turn before generation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,6 +111,8 @@ pub struct Welcome {
     /// Only after the runner has confirmed manual response creation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,6 +158,8 @@ pub struct Turn {
     pub offered: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
 }
 
 /// A decision about one held utterance. Omit the line to let the model answer.
@@ -163,6 +169,44 @@ pub struct Review {
     pub turn: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+}
+
+/// Link accepts a subset of Realtime choices. Omission keeps normal selection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Value", into = "Value")]
+pub enum ToolChoice {
+    None,
+    Function(String),
+}
+
+impl TryFrom<Value> for ToolChoice {
+    type Error = &'static str;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        if value == "none" {
+            return Ok(Self::None);
+        }
+        if let Value::Object(fields) = value
+            && fields.len() == 2
+            && fields.get("type").is_some_and(|kind| kind == "function")
+            && let Some(Value::String(name)) = fields.get("name")
+            && tool_name(name)
+        {
+            return Ok(Self::Function(name.clone()));
+        }
+        Err("choose none or one function by name")
+    }
+}
+
+impl From<ToolChoice> for Value {
+    fn from(choice: ToolChoice) -> Self {
+        match choice {
+            ToolChoice::None => Value::from("none"),
+            ToolChoice::Function(name) => serde_json::json!({"type":"function","name":name}),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -319,13 +363,18 @@ impl Message {
         let kind = object.get("t").and_then(Value::as_str);
         let isolated = matches!(kind, Some("ask" | "answer"));
         let hello = kind == Some("hello");
-        let reviewed = object.contains_key("review") || object.contains_key("reply");
+        let welcome = kind == Some("welcome");
+        let reviewed = object.contains_key("review")
+            || object.contains_key("reply")
+            || object.contains_key("tool_choice");
         if !hello
             && object.get("review").is_some_and(|value| {
-                !value.is_object() || value.get("reply").is_some_and(Value::is_null)
+                !value.is_object()
+                    || value.get("reply").is_some_and(Value::is_null)
+                    || value.get("tool_choice").is_some_and(Value::is_null)
             })
         {
-            return Err("review must be an object, with an answer or no reply field".into());
+            return Err("review must be an object without null fields".into());
         }
         // Legacy greetings treat this as an extension. Too-new greetings still reach refusal.
         if hello && (reader == 1 || v == 1 || v > reader + 1) {
@@ -333,9 +382,20 @@ impl Message {
         }
         if hello && (reader == 1 || v != 2) {
             object.remove("app_reply");
+            object.remove("tool_choice");
         }
         if object.get("app_reply").is_some_and(|flag| flag != true) {
             return Err("request or confirm app_reply with true, otherwise omit it".into());
+        }
+        if (hello || welcome)
+            && let Some(flag) = object.get("tool_choice")
+            && (flag != true
+                || !object.contains_key("app_reply")
+                || object.get("decision_model").is_none_or(|v| v != "enabled"))
+        {
+            return Err(
+                "tool_choice requires true, app_reply and an enabled decision model".into(),
+            );
         }
         let has_decision = object.contains_key("decision_model");
         if has_decision && !object["decision_model"].is_string() {
@@ -368,7 +428,7 @@ impl Message {
             if isolated {
                 "invalid fields in an ask or answer".into()
             } else if reviewed {
-                "invalid fields in a message carrying a reply or review".into()
+                "invalid fields in a message carrying a reply, review or choice".into()
             } else if has_decision {
                 "invalid message with decision_model".into()
             } else {
@@ -422,11 +482,7 @@ impl Message {
                 }
                 for (i, tool) in hello.tools.iter().enumerate() {
                     rule(
-                        (1..=64).contains(&tool.name.len())
-                            && tool
-                                .name
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                        tool_name(&tool.name),
                         "a tool name is 1 to 64 of a-z, A-Z, 0-9, _ and -",
                     )?;
                     rule(
@@ -479,6 +535,15 @@ impl Message {
                 rule(game_id(&turn.id), "a game turn id is g1, g2, ...")?;
                 rule(turn.r#gen >= 1, "a turn raises gen, so it is at least 1")?;
                 rule(!turn.input.is_empty(), "input is not empty")?;
+                if let Some(choice) = &turn.tool_choice {
+                    rule(
+                        self.v == 2 && turn.reply.is_none() && !turn.input.trim().is_empty(),
+                        "a tool choice requires a v2 input with words and no app reply",
+                    )?;
+                    if let ToolChoice::Function(name) = choice {
+                        rule(turn.offered.contains(name), "choose an offered function")?;
+                    }
+                }
                 if let Some(line) = &turn.reply {
                     rule(
                         self.v == 2 && turn.offered.is_empty() && !turn.input.trim().is_empty(),
@@ -551,6 +616,10 @@ impl Message {
                         "a review belongs to an app's v2 status for a speech turn",
                     )?;
                     if let Some(line) = &review.reply {
+                        rule(
+                            review.tool_choice.is_none(),
+                            "a review can answer or choose a tool",
+                        )?;
                         reply_line(line)?;
                     }
                 }
@@ -705,6 +774,13 @@ fn flat(facts: &Flat) -> Result<(), String> {
     } else {
         Err("state and facts are flat".into())
     }
+}
+
+fn tool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn offered(names: &[String]) -> Result<(), String> {
