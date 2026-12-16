@@ -17,7 +17,7 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::{Arc, Mutex, OnceLock, Weak, atomic::AtomicBool},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -28,7 +28,8 @@ use tokio::{net::UnixStream as AsyncStream, runtime, time::timeout};
 struct PrivateSocket {
     directory: PathBuf,
     original: Metadata,
-    bound: OnceLock<Metadata>,
+    // A rejected first peer leaves its socket in place, even on shutdown.
+    bound: OnceLock<Option<Metadata>>,
 }
 
 fn same_file(a: &Metadata, b: &Metadata) -> bool {
@@ -61,8 +62,10 @@ exec 3<&0
 (
     cd "$1"
     # Removing an empty directory first closes the race with a late bind.
-    if ! IFS= read -r line && [ . -ef "$1" ] && ! /bin/rmdir "$1"; then
-        [ ! -S liquid.sock ] || /bin/rm -f liquid.sock
+    if ! IFS= read -r inode && [ . -ef "$1" ] && ! /bin/rmdir "$1"; then
+        # EOF before the first probe leaves inode empty. Never follow links
+        # or descend into a directory in place of the engine socket.
+        /usr/bin/find liquid.sock -prune -type s ${inode:+-inum "$inode"} -exec /bin/rm -f {} \;
         /bin/rmdir "$1"
     fi
     kill -KILL "-$$"
@@ -113,12 +116,12 @@ exec "$@" </dev/null
             "The private Liquid directory changed"
         );
         let socket = self.path().symlink_metadata()?;
+        let expected = self
+            .bound
+            .get()
+            .is_none_or(|bound| bound.as_ref().is_some_and(|file| same_file(file, &socket)));
         ensure!(
-            socket.file_type().is_socket()
-                && self
-                    .bound
-                    .get()
-                    .is_none_or(|bound| same_file(bound, &socket)),
+            socket.file_type().is_socket() && expected,
             "The private Liquid socket changed"
         );
         Ok(socket)
@@ -168,18 +171,33 @@ impl Channel {
         // Check the connected stream, then check the child before sending even
         // a probe. A PID alone can be reused after a previous launch is reaped.
         let peer = stream.peer_cred()?.pid();
-        let pid = match &self.owner {
+        let confirm = |pid: u32, watcher: Option<&mut ChildStdin>| -> Result<()> {
+            let owned = peer == Some(pid as i32);
+            let inode = socket.ino();
+            if self.socket.bound.set(owned.then_some(socket)).is_ok()
+                && let Some(watcher) = watcher
+            {
+                // Leave the line unfinished until normal shutdown. On EOF
+                // the watcher can still distinguish a replacement by inode.
+                if owned {
+                    write!(watcher, "{inode}")?;
+                } else {
+                    watcher.write_all(b"\n")?;
+                }
+            }
+            ensure!(owned, "Unexpected private Liquid peer");
+            Ok(())
+        };
+        match &self.owner {
             Owner::Engine(child) => {
                 let child = child.upgrade().context("Liquid backend has stopped")?;
                 let mut child = child.lock().unwrap();
                 ensure!(child.try_wait()?.is_none(), "Liquid backend has exited");
-                child.id()
+                confirm(child.id(), child.stdin.as_mut())?;
             }
             #[cfg(test)]
-            Owner::InProcess => std::process::id(),
-        };
-        ensure!(peer == Some(pid as i32), "Unexpected private Liquid peer");
-        self.socket.bound.get_or_init(|| socket);
+            Owner::InProcess => confirm(std::process::id(), None)?,
+        }
         self.socket.check()?;
         Ok(stream)
     }
@@ -767,25 +785,29 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .unwrap();
             assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            let path = fixture.socket();
+            assert!(path.exists(), "Cleanup removed the unexpected listener");
+            fs::remove_file(&path).unwrap();
+            fs::remove_dir(path.parent().unwrap()).unwrap();
         });
         fixture.assert_stopped();
     }
 
-    fn lose_owner(fixture: &Fixture, backend: &Backend) {
+    fn lose_owner(backend: &Backend) {
         drop(backend.child.lock().unwrap().stdin.take());
         let deadline = Instant::now() + Duration::from_secs(3);
         while backend.check().is_ok() {
             assert!(Instant::now() < deadline, "Liquid survived its owner");
             thread::sleep(Duration::from_millis(10));
         }
-        fixture.assert_stopped();
     }
 
     #[test]
     fn losing_the_host_pipe_stops_the_engine_and_removes_its_socket() {
         let fixture = Fixture::new("ok");
         let backend = fixture.start(&DEFAULT, &AtomicBool::new(false)).unwrap();
-        lose_owner(&fixture, &backend);
+        lose_owner(&backend);
+        fixture.assert_stopped();
     }
 
     #[test]
@@ -802,7 +824,44 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
             thread::sleep(Duration::from_millis(10));
         }
         assert!(libc::WIFSTOPPED(status));
-        lose_owner(&fixture, &backend);
+        lose_owner(&backend);
+        fixture.assert_stopped();
+    }
+
+    #[test]
+    fn cleanup_preserves_a_replaced_socket_and_its_neighbors() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        for crash in [false, true] {
+            for link in [false, true] {
+                let fixture = Fixture::new("ok");
+                let backend = fixture.start(&DEFAULT, &AtomicBool::new(false)).unwrap();
+                let path = fixture.socket();
+                let other = path.with_file_name("other.sock");
+                fs::remove_file(&path).unwrap();
+                let _neighbor = UnixListener::bind(&other).unwrap();
+                let _replacement = if link {
+                    symlink(&other, &path).unwrap();
+                    None
+                } else {
+                    Some(UnixListener::bind(&path).unwrap())
+                };
+                if crash {
+                    lose_owner(&backend);
+                }
+                drop(backend);
+                let preserved = path.exists();
+                if preserved {
+                    fs::remove_file(&path).unwrap();
+                }
+                fs::remove_file(&other).unwrap();
+                fs::remove_dir(path.parent().unwrap()).unwrap();
+                assert!(
+                    preserved,
+                    "Removed a replacement (crash={crash}, link={link})"
+                );
+                fixture.assert_stopped();
+            }
+        }
     }
 
     #[test]
