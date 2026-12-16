@@ -4,8 +4,14 @@
 mod process;
 mod socket;
 
-use super::{adapter, connection::Connection, verify};
+use super::{
+    adapter,
+    capture::hold::{Hold, Press, Recording, next_identity},
+    connection::Connection,
+    verify,
+};
 use anyhow::{Context, Result, bail, ensure};
+use cpal::StreamInstant;
 use process::{Job, Process, random_hex};
 use serde_json::Value;
 use socket::Reservation;
@@ -86,6 +92,30 @@ pub(crate) struct Owner {
     running: Option<Running>,
 }
 
+/// Keep this handle with the accepted press. An input watcher can revoke it
+/// even while the owner is writing or after the hold finalized.
+#[derive(Clone)]
+pub(in crate::windows) struct PressPermit {
+    press: Press,
+    revoked: Arc<AtomicBool>,
+}
+
+impl PressPermit {
+    pub(in crate::windows) fn press(&self) -> Press {
+        self.press
+    }
+
+    pub(in crate::windows) fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::windows) enum Delivery {
+    Written,
+    Discarded,
+}
+
 impl Owner {
     /// Verify and send one handoff. The same cancellation flag covers hashing
     /// and model startup without installing a terminal or process-wide handler.
@@ -137,12 +167,17 @@ impl Owner {
         self.check()?;
         let run = self.running.as_mut().unwrap();
         ensure!(
-            run.connection.is_none(),
+            run.session.is_none(),
             "The T1 session is already connected."
         );
+        let identity = next_identity()?;
         match run.connect(patience) {
             Ok(connection) => {
-                run.connection = Some(connection);
+                run.session = Some(Configured {
+                    connection,
+                    identity,
+                    expected: None,
+                });
                 Ok(())
             }
             Err(error) => {
@@ -163,23 +198,51 @@ impl Owner {
     }
 
     pub(crate) fn read(&mut self) -> Result<Option<Value>> {
-        self.exchange(Connection::read)
+        self.exchange(|session, _| session.connection.read())
     }
 
     pub(crate) fn send_event(&mut self, event: Value) -> Result<()> {
-        self.exchange(|connection| connection.send_event(event))
+        self.exchange(|session, _| session.connection.send_event(event))
     }
 
-    fn exchange<T>(&mut self, exchange: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    /// Issue authority only for a genuine press accepted by the hold on the
+    /// configured session. The input owner applies invalidations before polling.
+    pub(in crate::windows) fn begin_hold(
+        &mut self,
+        hold: &mut Hold,
+        source: u64,
+        started_at: Instant,
+        start: StreamInstant,
+        ceiling: StreamInstant,
+    ) -> Result<Option<PressPermit>> {
         self.check()?;
-        let connection = self
-            .running
+        self.running
             .as_mut()
             .unwrap()
-            .connection
+            .session
             .as_mut()
-            .context("No configured T1 session.")?;
-        let result = exchange(connection);
+            .context("No configured T1 session.")?
+            .begin_hold(hold, source, started_at, start, ceiling)
+    }
+
+    /// The input owner tracks the current press through release and capture
+    /// drain. This check must be nonblocking. The live loop consumes replies.
+    pub(in crate::windows) fn send_recording(
+        &mut self,
+        recording: Recording<'_>,
+        current: impl Fn() -> Option<Press>,
+    ) -> Result<Delivery> {
+        self.exchange(|session, check| session.send_recording(recording, current, check))
+    }
+
+    fn exchange<T>(
+        &mut self,
+        exchange: impl FnOnce(&mut Configured, &dyn Fn() -> Result<()>) -> Result<T>,
+    ) -> Result<T> {
+        self.check()?;
+        let run = self.running.as_mut().unwrap();
+        let session = run.session.as_mut().context("No configured T1 session.")?;
+        let result = exchange(session, &|| run.child.check(&run.watcher));
         if result.is_err() {
             self.stop()?;
         } else {
@@ -192,8 +255,11 @@ impl Owner {
         let Some(mut run) = self.running.take() else {
             return Ok(());
         };
-        if let Some(connection) = run.connection.take() {
-            connection.shutdown();
+        if let Some(session) = run.session.take() {
+            session.connection.shutdown();
+            if let Some(expected) = session.expected {
+                expected.revoke();
+            }
         }
         run.child.stop.store(true, Ordering::Release);
         run.watcher
@@ -208,11 +274,65 @@ impl Drop for Owner {
     }
 }
 
+struct Configured {
+    connection: Connection,
+    identity: u64,
+    expected: Option<PressPermit>,
+}
+
+impl Configured {
+    fn begin_hold(
+        &mut self,
+        hold: &mut Hold,
+        source: u64,
+        started_at: Instant,
+        start: StreamInstant,
+        ceiling: StreamInstant,
+    ) -> Result<Option<PressPermit>> {
+        let press = Press::issue(self.identity, source)?;
+        let accepted = hold.begin(press, started_at, start, ceiling);
+        if matches!(accepted, Ok(false)) {
+            return Ok(None);
+        }
+        if let Some(previous) = self.expected.take() {
+            previous.revoke();
+        }
+        accepted.map_err(|error| anyhow::anyhow!("Cannot begin the T1 audio hold ({error:?})."))?;
+        let permit = PressPermit {
+            press,
+            revoked: Arc::default(),
+        };
+        self.expected = Some(permit.clone());
+        Ok(Some(permit))
+    }
+
+    fn send_recording(
+        &mut self,
+        recording: Recording<'_>,
+        current: impl Fn() -> Option<Press>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Delivery> {
+        let (press, samples) = recording.into_audio();
+        let Some(permit) = self.expected.take_if(|expected| expected.press == press) else {
+            return Ok(Delivery::Discarded);
+        };
+        let written = self.connection.send_recorded_audio(samples, || {
+            check()?;
+            Ok(current() == Some(press) && !permit.revoked.load(Ordering::Acquire))
+        })?;
+        Ok(if written {
+            Delivery::Written
+        } else {
+            Delivery::Discarded
+        })
+    }
+}
+
 struct Running {
     child: Arc<Child>,
     watcher: JoinHandle<Result<()>>,
     endpoint: Endpoint,
-    connection: Option<Connection>,
+    session: Option<Configured>,
 }
 
 impl Running {
@@ -252,22 +372,12 @@ impl Running {
             child,
             watcher,
             endpoint,
-            connection: None,
+            session: None,
         })
     }
 
     fn check(&self) -> Result<()> {
-        ensure!(
-            !self.child.cancelled.load(Ordering::Acquire),
-            "T1 session cancelled."
-        );
-        ensure!(
-            !self.child.stopping()
-                && !self.watcher.is_finished()
-                && matches!(self.child.process.wait(0), Ok(None)),
-            "The T1 runner stopped."
-        );
-        Ok(())
+        self.child.check(&self.watcher)
     }
 
     fn connect(&self, patience: Duration) -> Result<Connection> {
@@ -315,6 +425,18 @@ struct Child {
 }
 
 impl Child {
+    fn check(&self, watcher: &JoinHandle<Result<()>>) -> Result<()> {
+        ensure!(
+            !self.cancelled.load(Ordering::Acquire),
+            "T1 session cancelled."
+        );
+        ensure!(
+            !self.stopping() && !watcher.is_finished() && matches!(self.process.wait(0), Ok(None)),
+            "The T1 runner stopped."
+        );
+        Ok(())
+    }
+
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
     }
