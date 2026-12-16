@@ -377,6 +377,13 @@ class ResponsesTest(unittest.TestCase):
             "$ref": "#/properties/maxItems",
             "properties": {"maxItems": {"const": "local"}},
         }
+        dynamic = {
+            "$id": "https://json-schema.org/draft/2020-12/schema", "$ref": "#/$defs/nested",
+            "$defs": {"nested": {
+                "$id": "https://example.invalid/nested", "$dynamicRef": "#meta",
+                "$defs": {"value": {"$dynamicAnchor": "meta", "const": "local"}},
+            }},
+        }
         with self.handler() as model:
             for constraint, valid, invalid in (
                 ({"type": "integer"}, "2.0", ("true", '"2"', "1.0000000000000001", "1e-500")),
@@ -385,6 +392,7 @@ class ResponsesTest(unittest.TestCase):
                 ({"const": {"$ref": "note"}}, '{"$ref":"note"}', ("{}",)),
                 ({"enum": [{"$schema": "example"}]}, '{"$schema":"example"}', ("{}",)),
                 (local, '"local"', ("2",)),
+                (dynamic, '"local"', ("{}", "false")),
                 ({"$ref": "#/properties/n/definitions/a~1b~0c/prefixItems/%30",
                   "definitions": {"a/b~c": {"prefixItems": [{"const": 7}]}}},
                  "7", ("8",)),

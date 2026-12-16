@@ -140,10 +140,9 @@ def _validate_parameters(schema, arguments):
     Validator(Validator.META_SCHEMA, registry=registry, format_checker=Validator.FORMAT_CHECKER).validate(schema)
 
     root = DRAFT202012.create_resource(schema)
-    # Register nested IDs before jsonschema adds its bundled schemas. A
-    # fragment must still resolve within the tool if the IDs coincide.
     registry = registry.with_resource(root.id() or "", root).crawl()
-    pending = [(root, registry.resolver_with_root(root))]
+    local = registry.resolver_with_root(root)
+    pending = [(root, local)]
     while pending:
         resource, resolver = pending.pop()
         current = resource.contents
@@ -167,7 +166,9 @@ def _validate_parameters(schema, arguments):
                     raise ValueError("Invalid schema pointer")
                 resolver.lookup(ref)
         pending.extend((child, resolver.in_subresource(child)) for child in resource.subresources())
-    Validator(schema, registry=registry).validate(arguments)
+    # jsonschema 4.26 otherwise merges in bundled dynamic anchors, even
+    # when the tool has already registered a resource under the same ID.
+    Validator(schema, registry=registry, _resolver=local).validate(arguments)
 
 
 def _check_tool(request, item):
