@@ -1,6 +1,7 @@
 //! One icon in the notification area and its menu. A hidden top-level window owns both. It is
 //! not a message-only window, so it still hears Explorer announce a new taskbar.
 
+use super::startup::{self, Keys, Startup};
 use std::{
     io, mem, ptr,
     sync::atomic::{AtomicU32, Ordering},
@@ -12,15 +13,16 @@ use windows_sys::Win32::{
         Shell::{
             NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETFOCUS,
             NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
-            NOTIFYICONDATAW, Shell_NotifyIconW,
+            NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DestroyWindow, DispatchMessageW, GetMessageW, IDI_APPLICATION, LoadIconW, MF_GRAYED,
-            MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-            RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD,
-            TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
-            WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
+            DestroyWindow, DispatchMessageW, GetMessageW, IDI_APPLICATION, LoadIconW, MF_CHECKED,
+            MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+            RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
+            TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+            TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL,
+            WNDCLASSEXW, WS_OVERLAPPED,
         },
     },
 };
@@ -32,6 +34,7 @@ const NAME: &str = "BouBou menu";
 const ICON_ID: u32 = 1;
 const ICON_EVENT: u32 = WM_APP + 1;
 const QUIT: usize = 1;
+const START_WITH_WINDOWS: usize = 2;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -136,7 +139,8 @@ unsafe extern "system" fn procedure(
     }
 }
 
-/// The compact menu: the name, then Quit. Escape or a click elsewhere dismisses it.
+/// The compact menu: the name, Start with Windows, then Quit. Escape or a click elsewhere
+/// dismisses it.
 unsafe fn show_menu(window: HWND, at: POINT) {
     // SAFETY: the menu is created, shown and destroyed here, on the window's thread.
     unsafe {
@@ -146,7 +150,23 @@ unsafe fn show_menu(window: HWND, at: POINT) {
         }
         let name = wide("BouBou");
         let quit = wide("Quit BouBou");
+        let start = wide("Start with Windows");
+        // Read each time, so a change in Windows Startup apps shows at once.
+        let keys = Keys::user();
+        let startup = startup::state(&keys).unwrap_or(Startup::Off);
+        let checked = if startup == Startup::On {
+            MF_CHECKED
+        } else {
+            0
+        };
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, name.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(
+            menu,
+            MF_STRING | checked,
+            START_WITH_WINDOWS,
+            start.as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, QUIT, quit.as_ptr());
         // A notification-area menu must belong to the foreground window to close when the
@@ -162,13 +182,40 @@ unsafe fn show_menu(window: HWND, at: POINT) {
         );
         PostMessageW(window, WM_NULL, 0, 0);
         DestroyMenu(menu);
-        if chosen as usize == QUIT {
-            PostMessageW(window, WM_CLOSE, 0, 0);
-        } else {
-            // Return keyboard focus to the icon after Escape.
-            notify(window, NIM_SETFOCUS, |_| {});
+        match chosen as usize {
+            QUIT => {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+            START_WITH_WINDOWS => toggle_startup(window, &keys, startup),
+            _ => {
+                // Return keyboard focus to the icon after Escape.
+                notify(window, NIM_SETFOCUS, |_| {});
+            }
         }
     }
+}
+
+/// The menu shows the result the next time it opens. Windows settings keep a choice made there.
+fn toggle_startup(window: HWND, keys: &Keys, current: Startup) {
+    let _ = match current {
+        Startup::On => startup::turn_off(keys),
+        Startup::Off => startup::command().and_then(|command| startup::turn_on(keys, &command)),
+        Startup::Disabled => {
+            let page = wide("ms-settings:startupapps");
+            // SAFETY: the page name is NUL-terminated and outlives the call.
+            unsafe {
+                ShellExecuteW(
+                    window,
+                    ptr::null(),
+                    page.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            Ok(())
+        }
+    };
 }
 
 unsafe fn add_icon(window: HWND) {
