@@ -60,7 +60,8 @@ umask 077
 exec 3<&0
 (
     cd "$1"
-    if ! IFS= read -r line && [ . -ef "$1" ]; then
+    # Removing an empty directory first closes the race with a late bind.
+    if ! IFS= read -r line && [ . -ef "$1" ] && ! /bin/rmdir "$1"; then
         [ ! -S liquid.sock ] || /bin/rm -f liquid.sock
         /bin/rmdir "$1"
     fi
@@ -519,6 +520,9 @@ print('private startup https://example.invalid/?key=sentinel', flush=True)
 mode = (root/'mode').read_text()
 if mode == 'exit': sys.exit(3)
 if mode == 'wait': time.sleep(30)
+if mode == 'binding':
+    (root/'armed').touch()
+    while not (root/'bind').exists(): time.sleep(0.0001)
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def reply(self, status, body):
@@ -540,6 +544,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         if mode == 'context':
+            print('x' * 262144, flush=True)
             print('E srv    send_error: task id = 0, error: the conversation does not fit in the context', file=sys.stderr, flush=True)
         (root/'ready').touch()
         self.reply(200, b'{"status":"ok"}')
@@ -769,6 +774,31 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
     }
 
     #[test]
+    fn host_loss_during_bind_leaves_no_socket() {
+        let fixture = Fixture::new("binding");
+        let socket = PrivateSocket::new().unwrap();
+        let mut child = socket
+            .command(&fixture.0.join("server"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !fixture.0.join("armed").exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(child.stdin.take());
+        File::create(fixture.0.join("bind")).unwrap();
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Check before dropping the Rust guard. Only the watcher can clean up.
+        fixture.assert_stopped();
+    }
+
+    #[test]
     fn context_abort_reports_its_cause_and_other_failures_keep_theirs() {
         let fixture = Fixture::new("context");
         let backend = fixture.start(&DEFAULT, &AtomicBool::new(false)).unwrap();
@@ -792,5 +822,8 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
         let backend = fixture.start(&DEFAULT, &AtomicBool::new(false)).unwrap();
         let error = backend.explain_failure(anyhow!("Microphone disconnected"));
         assert_eq!(error.to_string(), "Microphone disconnected");
+        let backend = fixture.start(&DEFAULT, &AtomicBool::new(false)).unwrap();
+        let error = backend.explain_failure(tungstenite::Error::ConnectionClosed.into());
+        assert!(error.is::<tungstenite::Error>());
     }
 }
