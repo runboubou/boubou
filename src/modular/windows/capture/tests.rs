@@ -26,7 +26,9 @@ pub(super) fn callback(capture: u64, delay: u64) -> InputCallbackInfo {
 
 type Output = Vec<(StreamInstant, Vec<i16>)>;
 
-fn collect(output: &mut Output) -> impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError> + '_ {
+pub(super) fn collect(
+    output: &mut Output,
+) -> impl FnMut(TimedPcm<'_>) -> Result<(), CaptureError> + '_ {
     |frame| {
         output.push((frame.captured_at, frame.samples.to_vec()));
         Ok(())
@@ -214,7 +216,7 @@ fn rejected_output_clears_buffered_audio() {
 
 const RATES: [usize; 4] = [16_000, 44_100, 48_000, 96_000];
 
-fn packet_time(source_index: usize, rate: usize) -> u64 {
+pub(super) fn packet_time(source_index: usize, rate: usize) -> u64 {
     // Match the native QPC quantization before CPAL converts to nanoseconds.
     (source_index as u64 * 10_000_000 / rate as u64) * 100
 }

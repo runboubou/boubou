@@ -27,6 +27,7 @@ pub(super) enum CaptureError {
     Discontinuity,
     InvalidInterval,
     InputUnavailable,
+    DrainExpired,
     StaleSource,
     OutputRejected,
 }
@@ -408,6 +409,13 @@ impl Converter {
             return Err(CaptureError::InputUnavailable);
         }
         self.drain(emit)
+    }
+
+    fn confirm_end(&mut self, end: StreamInstant) -> Result<(), CaptureError> {
+        self.interval
+            .as_mut()
+            .ok_or(CaptureError::InputUnavailable)?
+            .set_end(end, self.rate)
     }
 
     /// A stream error arrives independently of the audio sink and can precede data delivery.
