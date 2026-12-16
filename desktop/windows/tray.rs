@@ -1,10 +1,16 @@
 //! One icon in the notification area and its menu. A hidden top-level window owns both. It is
 //! not a message-only window, so it still hears Explorer announce a new taskbar.
 
-use super::startup::{self, Keys, Startup};
+use super::{
+    icon,
+    startup::{self, Keys, Startup},
+};
 use std::{
     io, mem, ptr,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -21,12 +27,13 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
             DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
-            GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-            IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-            PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
-            SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
-            TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-            WM_ENDSESSION, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
+            GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+            GetWindowThreadProcessId, HICON, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_GRAYED,
+            MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+            RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL, SetForegroundWindow,
+            TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+            TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL,
+            WNDCLASSEXW, WS_OVERLAPPED,
         },
     },
 };
@@ -304,9 +311,17 @@ unsafe fn anchor(window: HWND) -> POINT {
 }
 
 unsafe fn add_icon(window: HWND) {
-    // SAFETY: the stock application icon needs no instance and is never destroyed.
+    // Made once at the small-icon size and kept for the life of the owner, which re-adds it
+    // after Explorer restarts.
+    static TOUCAN: OnceLock<usize> = OnceLock::new();
+    // SAFETY: the toucan stays alive with the process; the stock application icon, used only
+    // if Windows cannot make the toucan, needs no instance and is never destroyed.
     unsafe {
-        let icon = LoadIconW(ptr::null_mut(), IDI_APPLICATION);
+        let toucan = *TOUCAN.get_or_init(|| icon::load(GetSystemMetrics(SM_CXSMICON)) as usize);
+        let icon = match toucan {
+            0 => LoadIconW(ptr::null_mut(), IDI_APPLICATION),
+            toucan => toucan as HICON,
+        };
         notify(window, NIM_ADD, |data| {
             data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
             data.uCallbackMessage = ICON_EVENT;
