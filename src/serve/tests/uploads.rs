@@ -1,5 +1,5 @@
 use super::*;
-use crate::serve::upload::{MAX_SPEECH_BODY, MAX_TRANSCRIPTION_BODY};
+use crate::serve::upload::{MAX_SPEECH_BODY, MAX_TRANSCRIPTION_BODY, RUNNER_IDLE, UPLOAD_IDLE};
 
 fn expect(stream: &mut impl Read, bytes: &[u8]) {
     let mut actual = vec![0; bytes.len()];
@@ -829,4 +829,123 @@ fn chunked_payload_over_the_route_limit_stops_before_the_runner_has_a_request() 
     }
     runner.set_nonblocking(true).unwrap();
     assert_eq!(runner.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+fn speech_head(link: &str, framing: &str) -> String {
+    format!(
+        "POST /v1/audio/speech HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n{framing}\r\n\r\n",
+        key(link)
+    )
+}
+
+/// Reads the whole reply, and how long it took to end.
+fn timed_reply(client: &mut TcpStream) -> (String, Duration) {
+    let started = Instant::now();
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).unwrap();
+    (String::from_utf8_lossy(&reply).into(), started.elapsed())
+}
+
+#[test]
+fn a_stalled_upload_times_out_and_a_slow_one_finishes() {
+    let cache = cache();
+    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_door, links) = loopback(&cache, offers(runner.local_addr().unwrap()), false);
+    let link = &links.here;
+    for (framing, part) in [
+        ("Content-Length: 4", "{}"),
+        ("Transfer-Encoding: chunked", "4\r\n{}"),
+        ("Transfer-Encoding: chunked", "4\r\n{}\"}\r\n"),
+    ] {
+        let mut client = TcpStream::connect(address(link)).unwrap();
+        client.set_read_timeout(Some(UPLOAD_IDLE * 4)).unwrap();
+        write!(client, "{}{part}", speech_head(link, framing)).unwrap();
+        let mut held = runner_connection(&runner);
+        let (reply, waited) = timed_reply(&mut client);
+        assert!(waited >= UPLOAD_IDLE.mul_f32(0.9), "{waited:?}");
+        api_error(&reply, 408, "upload_timeout");
+        // The runner never gets a whole request.
+        let mut sent = Vec::new();
+        held.read_to_end(&mut sent).unwrap();
+        assert!(
+            sent.ends_with(b"{}") || sent.ends_with(b"{}\"}\r\n"),
+            "{sent:?}"
+        );
+    }
+    // Each byte resets the clock, so a slow upload that keeps moving finishes.
+    let body = "{\"input\":1}";
+    let mut client = TcpStream::connect(address(link)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let framing = format!("Content-Length: {}", body.len());
+    client
+        .write_all(speech_head(link, &framing).as_bytes())
+        .unwrap();
+    let held = runner_connection(&runner);
+    let started = Instant::now();
+    for byte in body.as_bytes().chunks(3) {
+        client.write_all(byte).unwrap();
+        thread::sleep(UPLOAD_IDLE.mul_f32(0.6));
+    }
+    assert!(started.elapsed() > UPLOAD_IDLE * 2);
+    assert!(fixed_post(&held).ends_with(body.as_bytes()));
+    (&held)
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+        .unwrap();
+    drop(held);
+    let (reply, _) = timed_reply(&mut client);
+    assert!(
+        reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with("OK"),
+        "{reply}"
+    );
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn a_silent_runner_times_out_or_its_reply_is_cut_short() {
+    let cache = cache();
+    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_door, links) = loopback(&cache, offers(runner.local_addr().unwrap()), false);
+    let link = &links.here;
+    let audio = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\x01\x00\r\n";
+    for answer in ["", "HTTP/1.1 20", audio] {
+        let mut client = TcpStream::connect(address(link)).unwrap();
+        client.set_read_timeout(Some(RUNNER_IDLE * 2)).unwrap();
+        write!(client, "{}{{}}", speech_head(link, "Content-Length: 2")).unwrap();
+        let mut held = runner_connection(&runner);
+        assert!(fixed_post(&held).ends_with(b"{}"));
+        held.write_all(answer.as_bytes()).unwrap();
+        let (reply, waited) = timed_reply(&mut client);
+        assert!(waited >= RUNNER_IDLE.mul_f32(0.9), "{waited:?}");
+        if answer == audio {
+            // The client sees the stream end without its last chunk.
+            let cut = audio.replacen("\r\n", &format!("\r\n{API_CORS}"), 1);
+            assert_eq!(reply, cut);
+        } else {
+            // Never an unfinished runner status line in front of the error.
+            api_error(&reply, 504, "runner_timeout");
+        }
+        held.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(held.read(&mut [0]).unwrap(), 0);
+    }
+    // Each byte resets the clock, so a slow reply that keeps moving finishes.
+    let mut client = TcpStream::connect(address(link)).unwrap();
+    client.set_read_timeout(Some(RUNNER_IDLE * 3)).unwrap();
+    write!(client, "{}{{}}", speech_head(link, "Content-Length: 2")).unwrap();
+    let mut held = runner_connection(&runner);
+    assert!(fixed_post(&held).ends_with(b"{}"));
+    let started = Instant::now();
+    for part in ["HTTP/1.1 200 OK\r\n", "Content-Length: 2\r\n\r\n", "OK"] {
+        thread::sleep(RUNNER_IDLE.mul_f32(0.6));
+        held.write_all(part.as_bytes()).unwrap();
+    }
+    drop(held);
+    let (reply, _) = timed_reply(&mut client);
+    assert!(started.elapsed() > RUNNER_IDLE);
+    assert!(
+        reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with("OK"),
+        "{reply}"
+    );
+    fs::remove_dir_all(cache).unwrap();
 }
