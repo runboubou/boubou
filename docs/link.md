@@ -43,7 +43,7 @@ Every message is an object with `v` (version 1), `e` (epoch), `s` (sequence numb
 Write compact ASCII JSON with no spaces outside strings and one LF per line. Readers accept CRLF and equivalent JSON escapes. Write integers as decimal integers. Escape quotes, backslashes, LF, CR and tab as `\"`, `\\`, `\n`, `\r` and `\t`. Escape everything else outside U+0020–U+007E as `\u` and four lowercase hex digits per UTF-16 unit. For example, 😀 takes `\ud83d\ude00`. Leave other characters literal.
 
 - **App to BouBou.** Append one object per line to `to_boubou.txt`. When an append takes the file past 16,384 bytes, rewrite it with only unacknowledged messages in sequence order. BouBou reads complete lines from the start on each change and ignores an unfinished last line.
-- **BouBou to app.** BouBou writes `to_game.json.tmp` and replaces `to_game.json` with one line containing all unacknowledged messages in order, or `[]`. It retries a failed rename every 20 ms for up to 500 ms. A later write includes undelivered messages.
+- **BouBou to app.** BouBou writes `to_game.json.tmp` and replaces `to_game.json` with one line containing all unacknowledged messages in order, or `[]`. Delivery is recorded after replacement succeeds. While the link is running, a background writer retries the latest snapshot every 20 ms for the first 500 ms after a failure and every 200 ms thereafter, even when the array is empty. Retries preserve message sequence numbers.
 - BouBou assigns `s` on adding a message to the array. Only `status` can be added while the array already occupies at least 8,192 bytes, or the app's latest status indicates a pause or is over two seconds old. Other messages wait in order. A single message can take the array past the threshold. A new `say` replaces an unacknowledged `say` for that turn.
 
 ## Turns and actions
@@ -100,7 +100,7 @@ Each `answer` repeats the request's `id`. Match by ID, since a second request ca
 | `cancelled` | None. A higher generation or new held speech cancels even before the request starts. |
 | `failed` | `reason` is `busy` (another request is pending), `too_long`, `timeout` or `error` (runner failure). |
 
-The 30-second deadline starts when BouBou handles the request. Queue time counts and partial output never extends it. A timeout or cancellation discards partial and late output. If the runner connection breaks, BouBou tries to deliver a failure before exiting. If the app or session disconnects, discard unfinished work. No reply is guaranteed across disconnection.
+The 30-second deadline starts when BouBou handles the request. Queue time counts and partial output never extends it. A timeout or cancellation discards partial and late output. If the runner connection breaks, BouBou makes a final attempt to deliver ready answers, including a failure for an unfinished request, and final subtitles without sending another action proposal. If the app or session disconnects, discard unfinished work. No reply is guaranteed across disconnection.
 
 ### Content limit
 
