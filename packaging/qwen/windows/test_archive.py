@@ -5,7 +5,9 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import stat
+import sys
 import tarfile
 import unittest
 import zlib
@@ -183,3 +185,71 @@ class ArchiveTest(unittest.TestCase):
             ):
                 self.pack()
             self.assertFalse(self.output.exists())
+
+
+class ArchiveBuildTest(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(TemporaryDirectory()))
+        self.gguf = self.work / "source.gguf"
+        self.nemo = self.work / "source.nemo"
+        self.output = self.work / "New 归档"
+        self.enterContext(patch("socket.socket.connect", side_effect=AssertionError))
+        for builder, name, inputs in (
+            ("build_qwen", "model", (self.gguf,)),
+            ("build_parakeet", "stt", (self.nemo,)),
+            ("build_runtime", "py", ()),
+            ("build_llama", "llm", ()),
+            ("build_pocket", "tts", ()),
+            ("build_vad", "vad", ()),
+        ):
+            def stage(*args, component=name, sources=inputs):
+                self.assertEqual(args[:-1], sources)
+                directory = args[-1]
+                self.assertEqual(directory.name, component)
+                self.assertFalse(self.output.exists())
+                directory.mkdir()
+                (directory / "data").write_bytes(component.encode())
+                # Scratch files outside the six components must stay out of the archive.
+                (directory.parent.parent / "mul_1.onnx").touch()
+
+            self.enterContext(patch(f"{builder}.build", side_effect=stage))
+
+    def test_cli_publishes_only_the_pair_in_a_new_directory(self):
+        script = build_archive.__file__
+        with patch.object(sys, "argv", [script, str(self.gguf), str(self.nemo), str(self.output)]):
+            runpy.run_path(script, run_name="__main__")
+        self.assertEqual(list(self.work.iterdir()), [self.output])
+        self.assertEqual({p.name for p in self.output.iterdir()}, {"runner.tar.gz", "index.json"})
+        with tarfile.open(self.output / "runner.tar.gz") as archive:
+            components = ("llm", "model", "py", "stt", "tts", "vad")
+            self.assertEqual(archive.getnames(), [f"{name}/data" for name in components])
+        with self.assertRaises(FileExistsError):
+            build_archive.build(self.gguf, self.nemo, self.output)
+        build_archive.build_qwen.build.assert_called_once()
+
+    def test_interruption_and_failed_publication_allow_a_clean_retry(self):
+        output = self.output / ".." / self.output.name
+        for target, error in (
+            ("build_vad.build", OSError),
+            ("build_archive.MemberWriter.write", KeyboardInterrupt),
+            ("json.dump", KeyboardInterrupt),
+            ("build_qwen.publish", OSError),
+        ):
+            with self.subTest(target=target), patch(target, side_effect=error), self.assertRaises(error):
+                build_archive.build(self.gguf, self.nemo, output)
+            self.assertEqual(list(self.work.iterdir()), [])
+        build_archive.build(self.gguf, self.nemo, output)
+        self.assertTrue((self.output / "index.json").is_file())
+
+    @unittest.skipUnless(sys.platform in ("linux", "win32"), "Windows and Linux builders")
+    def test_another_writer_wins_after_the_final_check(self):
+        publish = build_archive.build_qwen.publish
+
+        def race(pair, output):
+            output.mkdir()
+            publish(pair, output)
+
+        with patch("build_qwen.publish", side_effect=race), self.assertRaises(OSError):
+            build_archive.build(self.gguf, self.nemo, self.output)
+        self.assertEqual(list(self.work.iterdir()), [self.output])
+        self.assertEqual(list(self.output.iterdir()), [])

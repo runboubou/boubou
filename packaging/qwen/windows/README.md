@@ -1,5 +1,31 @@
 # Windows T1 packaging
 
+## Build the complete lab archive
+
+Run [build_archive.py](build_archive.py) from the repository root on Linux
+or Windows. Use 64-bit Python 3.11 with pip, network access and the
+[Parakeet conversion dependencies](#convert-parakeet). Download the pinned
+[Qwen GGUF](#stage-and-check-qwen35-4b) and [Parakeet NeMo](#convert-parakeet)
+files first. Choose a new output directory on a volume with room for both
+the staged runner and the archive.
+
+```sh
+python3.11 -B packaging/qwen/windows/build_archive.py \
+  Qwen3.5-4B-Q4_K_M.gguf parakeet-tdt-0.6b-v3.nemo t1
+```
+
+The six builders stage `py/`, `llm/`, `model/`, `stt/`, `tts/` and `vad/`.
+One rename publishes `t1/runner.tar.gz` and `t1/index.json` together.
+Extract the full archive with a standard tar reader. For reproducible
+bytes, use the same staged contents and build toolchain.
+
+The unsigned version 1 index records the T1 profile, archive `size` and
+`sha256`, and total `installed_size` in bytes. Each item in `entries` gives
+the relative POSIX `path`, installed `size` and `sha256`, and one gzip
+member's zero-based byte `offset`, `compressed_size` and `compressed_sha256`.
+Each member contains a single regular file with its tar headers and padding.
+The final member also contains the two tar end blocks.
+
 ## Stage and check the CUDA server
 
 Run [build_llama.py](build_llama.py) with Python 3.11 and network access on

@@ -1,13 +1,21 @@
-"""Pack the Windows T1 runner and its file range index."""
+"""Build the Windows T1 runner archive and its file range index."""
 
+import argparse
 import gzip
 import hashlib
 import json
 import re
 import stat
 import tarfile
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
+from tempfile import TemporaryDirectory
 
+import build_llama
+import build_parakeet
+import build_pocket
+import build_qwen
+import build_runtime
+import build_vad
 from parakeet import is_reparse_point
 
 COMPONENTS = {"py", "llm", "model", "stt", "tts", "vad"}
@@ -108,3 +116,30 @@ def write_archive(root, output):
     with (output / "index.json").open("x", encoding="utf-8", newline="\n") as stream:
         json.dump(index, stream, indent=2)
         stream.write("\n")
+
+
+def build(gguf, nemo, output):
+    output = build_qwen.new_output(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent, prefix=".t1-") as work:
+        root = Path(work) / "runner"
+        root.mkdir()
+        build_qwen.build(gguf, root / "model")
+        build_parakeet.build(nemo, root / "stt")
+        build_runtime.build(root / "py")
+        build_llama.build(root / "llm")
+        build_pocket.build(root / "tts")
+        build_vad.build(root / "vad")
+        pair = Path(work) / "pair"
+        write_archive(root, pair)
+        build_qwen.require_new(output)
+        build_qwen.publish(pair, output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("gguf", type=Path, help="Local Qwen3.5-4B-Q4_K_M.gguf")
+    parser.add_argument("nemo", type=Path, help="Local parakeet-tdt-0.6b-v3.nemo")
+    parser.add_argument("output", type=Path, help="New directory for runner.tar.gz and index.json")
+    args = parser.parse_args()
+    build(args.gguf, args.nemo, args.output)
