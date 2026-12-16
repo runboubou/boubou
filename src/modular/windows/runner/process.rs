@@ -11,6 +11,7 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -65,6 +66,7 @@ impl Drop for Work {
 pub(super) struct Job {
     handle: OwnedHandle,
     work: Work,
+    unconfirmed_exit: AtomicBool,
 }
 
 impl Job {
@@ -96,6 +98,7 @@ impl Job {
         Ok(Self {
             handle,
             work: Work(path),
+            unconfirmed_exit: AtomicBool::new(false),
         })
     }
 
@@ -117,11 +120,11 @@ impl Job {
         // Confirm that exact job before letting the interpreter execute any code.
         if unsafe { IsProcessInJob(info.hProcess, job, &mut member) } == 0 || member == 0 {
             // SAFETY: this is our own suspended child, even if assignment failed.
-            unsafe { TerminateProcess(info.hProcess, 1) };
-            ensure!(
-                child.wait(5000)?.is_some(),
-                "The unassigned T1 runner did not exit."
-            );
+            let wait = unsafe {
+                TerminateProcess(info.hProcess, 1);
+                WaitForSingleObject(info.hProcess, 5000)
+            };
+            self.record_unassigned_exit(wait);
             bail!("The T1 runner did not join its job.");
         }
         // SAFETY: the sole initial thread was created suspended.
@@ -130,6 +133,12 @@ impl Job {
             "Cannot start the T1 runner."
         );
         Ok((child, info.dwProcessId, writer))
+    }
+
+    fn record_unassigned_exit(&self, wait: u32) {
+        // An empty job cannot prove that a child outside it exited.
+        self.unconfirmed_exit
+            .store(wait != WAIT_OBJECT_0, Ordering::Relaxed);
     }
 
     fn empty(&self) -> Result<bool> {
@@ -151,6 +160,15 @@ impl Job {
     }
 
     pub(super) fn retire(&self) -> Result<()> {
+        self.terminate_members()?;
+        ensure!(
+            !self.unconfirmed_exit.load(Ordering::Relaxed),
+            "Cannot confirm that the unassigned T1 runner exited."
+        );
+        Ok(())
+    }
+
+    fn terminate_members(&self) -> Result<()> {
         if self.empty()? {
             return Ok(());
         }
@@ -166,6 +184,17 @@ impl Job {
             thread::sleep(Duration::from_millis(10));
         }
         Ok(())
+    }
+}
+
+#[test]
+fn empty_job_requires_proof_of_unassigned_child_exit() {
+    use windows_sys::Win32::Foundation::WAIT_FAILED;
+
+    for wait in [WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_FAILED] {
+        let job = Job::new().unwrap();
+        job.record_unassigned_exit(wait);
+        assert_eq!(job.retire().is_ok(), wait == WAIT_OBJECT_0);
     }
 }
 
