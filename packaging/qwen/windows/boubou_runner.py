@@ -71,6 +71,8 @@ def _run(handle):
         import boubou_realtime
 
         if not _owner_open(handle):
+            # Report a bad reservation even when the owner stopped before serve().
+            boubou_realtime.check_reservation(sock)
             return
         stop, finished = Event(), Event()
 

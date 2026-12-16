@@ -80,7 +80,9 @@ if __name__ == "boubou_realtime":
 
     sys.addaudithook(no_shell)
     assert platform.win32_ver()[1] == ".".join(map(str, sys.getwindowsversion().platform_version))
-    if Path.cwd().name == "closed":
+    from _installed_realtime import check_reservation
+
+    if Path.cwd().name in ("closed", "closed-listener"):
         # Lose the owner after a complete handoff but before entering serve().
         Path("importing").touch()
         deadline = time.monotonic() + 10
@@ -124,6 +126,7 @@ class WindowsRunnerTest(unittest.TestCase):
             shutil.copyfile(path, cls.py / path.name)
         paths = (runtime / "Lib", runtime / "DLLs", cls.py, runtime / "Lib/site-packages")
         (cls.py / "python311._pth").write_text("\n".join(map(str, paths)), encoding="utf-8")
+        shutil.copyfile(runtime / "Lib/site-packages/boubou_realtime.py", cls.py / "_installed_realtime.py")
         shutil.copyfile(__file__, cls.py / "boubou_realtime.py")
 
     def transfer(self, case):
@@ -133,6 +136,8 @@ class WindowsRunnerTest(unittest.TestCase):
         if case != "nonexclusive":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         sock.bind(("127.0.0.1", 0))
+        if case == "closed-listener":
+            sock.listen()
         address = sock.getsockname()
         rd, wr = os.pipe()
         reader = self.enterContext(os.fdopen(rd, "rb", buffering=0))
@@ -171,7 +176,7 @@ class WindowsRunnerTest(unittest.TestCase):
                 wait_for((work / "starting").exists)
             if case == "extra":
                 writer.write(b"x")
-            elif case == "closed":
+            elif case in ("closed", "closed-listener"):
                 wait_for((work / "importing").exists)
                 writer.close()
                 (work / "released").touch()
@@ -184,7 +189,7 @@ class WindowsRunnerTest(unittest.TestCase):
                 process.kill()
                 process.wait(timeout=10)
 
-        if case in ("wrong-port", "nonexclusive", "truncated", "closed"):
+        if case in ("wrong-port", "nonexclusive", "truncated", "closed", "closed-listener"):
             self.assertFalse((work / "calls").exists())
         else:
             self.assertEqual((work / "calls").read_bytes(), b"x")
@@ -199,6 +204,6 @@ class WindowsRunnerTest(unittest.TestCase):
         self.transfer("standalone")
 
     def test_rejected_handoffs_and_service_failure(self):
-        for case in ("truncated", "wrong-port", "nonexclusive", "extra", "failure"):
+        for case in ("truncated", "wrong-port", "nonexclusive", "closed-listener", "extra", "failure"):
             with self.subTest(case=case):
                 self.transfer(case)
