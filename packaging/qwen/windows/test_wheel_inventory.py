@@ -177,12 +177,25 @@ class WheelInventoryTest(unittest.TestCase):
             ("../escape", b"bad", "Unsafe"),
             ("h11/COM1  .md", b"bad", "Unsafe"),
             ("h11/__INIT__.py", b"alias", "duplicate ZIP"),
+            ("h11/vendor", b"file and directory", "Ambiguous ZIP"),
             ("CPU/Core.dll", b"dll", "Ambiguous package file"),
+            ("sklearn/.libs/vcomp140.dll", b"dll", "Ambiguous package file"),
             ("boubou_voice.py", b"helper", "Ambiguous package file"),
         ):
             with self.subTest(name=name), patch.dict(self.files[PURE], {name: content}):
                 self.write_wheels()
                 self.reject(reason)
+
+    def test_windows_aliases_at_the_package_roots(self):
+        listing = Path.iterdir
+        for alias in (self.root / "DEPS.ZIP", self.root / "lib", self.root / "Lib/Site-Packages"):
+            def entries(path):
+                yield from listing(path)
+                if path == alias.parent:
+                    yield alias
+
+            with self.subTest(alias=alias), patch.object(Path, "iterdir", entries):
+                self.reject("ambiguous package path")
 
     def test_missing_modern_text_and_ambiguous_legacy_text(self):
         self.files[SKLEARN]["scikit_learn-3.dist-info/licenses/LICENSE"] = TERMS

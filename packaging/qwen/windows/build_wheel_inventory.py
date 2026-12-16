@@ -72,6 +72,7 @@ def locked_wheels(wheels):
 def members(archive, *, allow_directories=False):
     files = []
     seen = set()
+    folders = {}
     for entry in archive.infolist():
         name = entry.filename
         parts = name.removesuffix("/").split("/")
@@ -85,8 +86,17 @@ def members(archive, *, allow_directories=False):
                        for part in parts)):
             raise ValueError(f"Unsafe or duplicate ZIP entry: {name}")
         seen.add(key)
+        # A ZIP can name directories only implicitly, or also use their names as files.
+        folder = name.rpartition("/")[0]
+        while folder:
+            if folders.setdefault(folder.upper(), folder) != folder:
+                raise ValueError(f"Ambiguous ZIP directory: {folder}")
+            folder = folder.rpartition("/")[0]
         if not entry.is_dir():
             files.append(name)
+    for name in files:
+        if name.upper() in folders:
+            raise ValueError(f"Ambiguous ZIP file: {name}")
     return sorted(files)
 
 
@@ -149,6 +159,10 @@ def expect(expected, name, content, packed=False):
     # A loose copy can shadow an import in deps.zip. Give each Windows path one owner.
     if name.upper() in expected:
         raise ValueError(f"Ambiguous package file: {name}")
+    if content is None:
+        # An omitted member still has a single owner and must stay absent.
+        expected[name.upper()] = None
+        return
     expected[name.upper()] = name, packed, content
     location = {"path": "deps.zip", "member": name} if packed else {"path": f"{SITE}/{name}"}
     return {**location, **content}
@@ -171,6 +185,7 @@ def installed_files(archive, files, expected):
         with archive.open(name) as stream:
             source = fingerprint(stream)
         if reason := omission(name):
+            expect(expected, name, None)
             omitted.append({"member": name, "reason": reason, **source})
         elif name == LOADER:
             # Reproduce the one preload edit in build_runtime.unpack_wheels.
@@ -198,6 +213,10 @@ def reconcile(root, expected):
     site = root / SITE
     for directory in (root, root / "Lib", site):
         check_path(directory, directory=True)
+    for path in (root / "Lib", site, root / "deps.zip"):
+        aliases = [p.name for p in path.parent.iterdir() if p.name.rstrip(" .").upper() == path.name.upper()]
+        if aliases != [path.name]:
+            raise ValueError(f"Missing or ambiguous package path: {path.name}")
     build_runtime.check_dependencies(root)
     with zipfile.ZipFile(root / "deps.zip") as archive:
         for name in members(archive):
@@ -210,7 +229,7 @@ def reconcile(root, expected):
         for path in folders.pop().iterdir():
             info = path.lstat()
             name = path.relative_to(site).as_posix()
-            if is_reparse_point(info) or path.name.upper() in seen:
+            if is_reparse_point(info) or path.name.endswith((" ", ".")) or path.name.upper() in seen:
                 raise ValueError(f"Unexpected package entry: {name}")
             seen.add(path.name.upper())
             if stat.S_ISDIR(info.st_mode):
@@ -220,8 +239,9 @@ def reconcile(root, expected):
                     check(name, stream)
             else:
                 raise ValueError(f"Unexpected package entry: {name}")
-    if expected:
-        raise ValueError(f"Missing installed file: {expected[min(expected)][0]}")
+    for item in expected.values():
+        if item is not None:
+            raise ValueError(f"Missing installed file: {item[0]}")
 
 
 def inventory(wheels, root, report):
