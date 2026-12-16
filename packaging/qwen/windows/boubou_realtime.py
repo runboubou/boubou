@@ -127,6 +127,9 @@ def application(*, server_dir, model_dir, parakeet_dir, pocket_dir, vad_dir, lui
 
             unit = _unit(pipeline, vad_dir, create_model, stop_event, ledger)
             app = realtime.create_app(pool=[unit], stop_event=stop_event)
+            # 1.1.0 enables FastAPI's HTML documentation and schema by default.
+            # Keep only the private runner's API routes, even for an authenticated host.
+            app.router.routes[:] = [route for route in app.routes if route.path.startswith("/v1/")]
             if server is None or server.process.poll() is not None:
                 raise RuntimeError("The Windows model server exited")
         except Exception:

@@ -124,6 +124,9 @@ def check_application(runner, key, link):
         assert client.get("/v1/pool").status_code == 403
         assert client.get("/v1/pool", headers=[header, header]).status_code == 403
         assert client.get("/v1/pool", headers=[header]).json()["size"] == 1
+        for path in ("/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"):
+            assert client.get(path).status_code == 403
+            assert client.get(path, headers=[header]).status_code == 404
         # 1.1.0 mounts both proxy routes even when forwarding is disabled.
         assert client.post("/v1/responses", headers=[header]).status_code == 501
         try:
