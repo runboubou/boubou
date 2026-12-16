@@ -462,6 +462,25 @@ fn replay(name: &str, scenario: &Value) {
     assert_eq!(said, script.inputs, "{name}");
 }
 
+#[test]
+fn the_first_status_and_session_ack_get_their_full_window_after_handoff() {
+    let mut link = Link::new("m2p7r4tz".into(), talk());
+    let now = Instant::now();
+    link.read(&format!("{}\n", vectors("valid.json")[0]), now);
+    let ready = now + ACK_LIMIT + HEARTBEAT;
+    link.session_ready(ready);
+    link.tick(ready);
+    assert!(link.session().is_some());
+    let epoch = link.epoch.as_ref().unwrap();
+    assert!(!epoch.missing_ack(ready + ACK_LIMIT - Duration::from_millis(1)));
+    assert!(epoch.missing_ack(ready + ACK_LIMIT));
+    link.tick(ready + SILENT + Duration::from_millis(1));
+    assert!(
+        link.session().is_none(),
+        "a silent game must still time out"
+    );
+}
+
 /// A game linked with BouBou, for the rules the scenarios do not show.
 struct Game {
     link: Link,

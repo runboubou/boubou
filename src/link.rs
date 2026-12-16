@@ -8,7 +8,7 @@ mod protocol;
 mod tests;
 
 use crate::{
-    audio::Device,
+    audio::{CaptureFrame, Device},
     live::Speaker,
     modular::{Server, Session},
     talk::Panel,
@@ -22,7 +22,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{atomic::AtomicBool, mpsc::Receiver},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -269,6 +269,21 @@ impl Link {
             .as_ref()
             .filter(|epoch| epoch.talking)
             .map(|epoch| epoch.e.as_str())
+    }
+
+    // The game cannot answer a welcome, or the runner acknowledge the
+    // initial update, while the previous session is still being replaced.
+    fn session_ready(&mut self, now: Instant) {
+        if let Some(epoch) = &mut self.epoch
+            && epoch.talking
+        {
+            epoch.heard = now;
+            if let Some(first) = epoch.receipts.first_mut()
+                && first.kind == Write::Session
+            {
+                first.deadline = now + ACK_LIMIT;
+            }
+        }
     }
 
     /// Handles the complete lines of `to_boubou.txt` not handled yet, in file order, and
@@ -1618,7 +1633,7 @@ impl Game {
     #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
-        talk: Option<(&mut Server, &mut Session)>,
+        talk: Option<(&mut Server, &mut Session, &Receiver<CaptureFrame>)>,
         manual: bool,
         held: bool,
         speaker: &mut Speaker,
@@ -1679,7 +1694,7 @@ impl Game {
             self.beat = now + HEARTBEAT;
         }
         let wanted = link.session().map(str::to_owned);
-        if let Some((server, session)) = talk {
+        if let Some((server, session, captured)) = talk {
             changed |= wanted != self.linked;
             // Stop the old audio before waiting for a session or collecting new PCM.
             let silence = std::mem::take(&mut link.out.silence);
@@ -1687,7 +1702,8 @@ impl Game {
                 speaker.clear(audio, panel)?;
             }
             if changed {
-                session.restart(server, wanted.is_some() || manual, stopped)?;
+                session.restart(server, wanted.is_some() || manual, stopped, captured)?;
+                link.session_ready(Instant::now());
                 self.linked = wanted;
                 if self.linked.is_some() {
                     note(

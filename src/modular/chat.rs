@@ -3,7 +3,9 @@
 //! microphone, speakers and echo cancellation.
 
 use crate::{
-    Output, live,
+    Output,
+    audio::CaptureFrame,
+    live,
     voice::{FRAME, MAX_TURN_SAMPLES, Segment},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -16,7 +18,11 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::AtomicBool,
+        mpsc::{Receiver, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -317,6 +323,28 @@ pub(crate) struct Session {
     held: bool,
 }
 
+// Opening a fresh runner session can take longer than the microphone queue.
+// Keep the device clocked, but never carry speech across owners. Only the
+// handshake runs on the scoped worker and its normal deadline still applies.
+fn handoff<T: Send>(
+    captured: &Receiver<CaptureFrame>,
+    connect: impl FnOnce() -> Result<T> + Send,
+) -> Result<T> {
+    thread::scope(|scope| {
+        let opening = scope.spawn(connect);
+        while !opening.is_finished() {
+            match captured.recv_timeout(Duration::from_millis(10)) {
+                Ok(CaptureFrame::Error(message)) => bail!("{message}"),
+                Err(RecvTimeoutError::Disconnected) => bail!("The microphone stopped."),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        opening
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
 impl Session {
     fn connect(
         stream: TcpStream,
@@ -422,10 +450,11 @@ impl Session {
         server: &mut Server,
         push_to_talk: bool,
         stopped: &AtomicBool,
+        captured: &Receiver<CaptureFrame>,
     ) -> Result<()> {
         // The runner lets go of this conversation once its connection ends.
         let _ = self.socket.get_ref().shutdown(std::net::Shutdown::Both);
-        *self = server.session(push_to_talk, stopped)?;
+        *self = handoff(captured, || server.session(push_to_talk, stopped))?;
         Ok(())
     }
 
@@ -623,6 +652,31 @@ pub(super) fn from_browser(
 mod tests {
     use super::*;
     use std::sync::{Arc, atomic::Ordering};
+
+    #[test]
+    fn opening_a_game_session_drains_more_than_one_microphone_queue() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let result = handoff(&rx, || {
+            for _ in 0..=crate::audio::CAPTURE_QUEUE {
+                tx.send(CaptureFrame::Discontinuity).unwrap();
+            }
+            Ok("linked")
+        });
+        assert_eq!(result.unwrap(), "linked");
+        assert!(rx.try_recv().is_err());
+        let error = handoff(&rx, || -> Result<()> { bail!("runner unavailable") });
+        assert_eq!(error.unwrap_err().to_string(), "runner unavailable");
+    }
+
+    #[test]
+    fn a_device_error_during_handoff_is_not_discarded_as_stale_speech() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let result = handoff(&rx, || {
+            tx.send(CaptureFrame::Error("unplugged".into())).unwrap();
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "unplugged");
+    }
 
     #[test]
     fn failed_runner_does_not_leave_its_native_child_running() {
