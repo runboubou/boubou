@@ -42,12 +42,23 @@ def measure(case, row, stage):
         names = [row["route"]] if row.get("route") is not None else []
         complete &= "route" in row and all(name in case["offered"] for name in names)
     else:
-        calls = row.get("calls", [])
+        calls = row.get("calls")
+        if not isinstance(calls, list) or not all(isinstance(c, dict) for c in calls):
+            calls = []
+            complete = False
         names = [call.get("name") for call in calls]
         complete &= bool(names or row.get("text", "").strip())
         complete &= all(c.get("status") == "completed" for c in calls)
     if stage == "effect":
         complete &= isinstance(row.get("effects"), list)
+        if "outcome" in case:
+            complete &= isinstance(row.get("outcome"), str)
+        if case.get("id") == "duplicate":
+            replays = row.get("replays")
+            complete &= (len(calls) == 1 and isinstance(replays, list) and len(replays) == 2
+                         and all(isinstance(r, dict) and valid(r, case) for r in replays)
+                         and replays[0]["call_id"] == calls[0].get("call_id")
+                         and replays[1]["call_id"] != calls[0].get("call_id"))
     kind = case["kind"]
     yield "incomplete", not complete
     if kind == "request":

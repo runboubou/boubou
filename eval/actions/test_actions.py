@@ -84,7 +84,8 @@ class Scoring(unittest.TestCase):
 
     def test_no_credit_for_absent_controls_or_unrelated_questions(self):
         chat = dict(self.case, kind="chat")
-        for row in ({}, {"status": "completed", "text": " "}, {"status": "timeout"}):
+        for row in ({}, {"status": "completed", "text": " "}, {"status": "timeout"},
+                    {"status": "completed", "text": "Okay"}, {"status": "completed", "text": "Okay", "calls": {}}):
             self.assertTrue(dict(measure(chat, row, "generated"))["negative_failure"])
         question = dict(self.case, kind="ambiguous", clarify="recipient")
         row = dict(status="completed", calls=[], text="Which parcel?", asked_about="parcel")
@@ -98,6 +99,18 @@ class Scoring(unittest.TestCase):
             result = dict(measure(dict(case, offered=[name], expect=[name]), row, "route"))
             self.assertFalse(result["miss"])
             self.assertNotIn("exact_call", result)
+
+    def test_duplicate_requires_both_replays_and_one_effect(self):
+        case = dict(self.case, id="duplicate", outcome="done")
+        done = dict(name="send", arguments=case["args"])
+        row = dict(self.row, outcome="done", effects=[done])
+        for replays in ([], [self.call], [self.call, self.call], [self.call, dict(self.call, arguments="{}")]):
+            self.assertTrue(dict(measure(case, dict(row, replays=replays), "effect"))["incomplete"])
+        row["replays"] = [self.call, dict(self.call, call_id="new")]
+        self.assertTrue(dict(measure(case, row, "effect"))["outcome_ok"])
+        self.assertFalse(dict(measure(case, dict(row, effects=[done, done]), "effect"))["outcome_ok"])
+        del row["outcome"]
+        self.assertTrue(dict(measure(case, row, "effect"))["incomplete"])
 
     def test_each_intermediate_effect_counts(self):
         done = dict(name="send", arguments=self.case["args"])

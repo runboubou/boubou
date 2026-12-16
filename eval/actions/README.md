@@ -53,9 +53,9 @@ Run `python3 score.py proposal FILE --samples 1 --set paired`. Use one JSON line
 | `route` | A function name in `route`, or null for speech. This score is internal. |
 | `generated` | The model's full `calls` array and final `text`. |
 | `proposal` | Only the completed calls the app actually received and the final text. Each call has `call_id`, `status`, `name` and JSON-encoded `arguments`. |
-| `effect` | Add an ordered `effects` list of every observed operation with its name and decoded arguments, including intermediate effects, plus the app's observed `outcome`. Use an empty list for no effect. |
+| `effect` | Add an ordered `effects` list of every observed operation with its name and decoded arguments, including intermediate effects, plus the app's observed `outcome`. Use explicit empty lists for no calls or no effects. |
 
-The tests verify the complete expected objects against the fixtures' schemas. Exact calls require equality of keys, JSON types and values, including target identity. A repeat is successful only once. For `duplicate`, deliver the same proposal twice and again with a new ID for the same operation. For `cancel`, cancel after receiving the proposal and before applying it. Have a reviewer record `asked_about` only when the reply asks for that missing detail. A question mark alone earns nothing.
+The tests verify the complete expected objects against the fixtures' schemas. Exact calls require equality of keys, JSON types and values, including target identity. A repeat is successful only once. For `duplicate`, keep the original proposal in `calls`. Deliver it again with the same ID and then with a new ID for the same operation. Record those two injections in `replays`. For `cancel`, cancel after receiving the proposal and before applying it. Have a reviewer record `asked_about` only when the reply asks for that missing detail. A question mark alone earns nothing.
 
 Report small talk, traps and unavailable requests both separately and pooled. Keep already-running and ambiguous cases separate. Use `negative_failure` alongside `negative_call` so silence or a timeout cannot improve the result. The intervals are 95% Wilson intervals per trial. Repeated samples on the same input are correlated. Report all three runs separately.
 
