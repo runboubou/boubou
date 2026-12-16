@@ -18,6 +18,7 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
+        HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext},
         Shell::{
             NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETFOCUS,
             NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
@@ -71,6 +72,9 @@ pub(super) fn run() -> io::Result<()> {
     // SAFETY: every pointer passed below refers to a live, NUL-terminated buffer or a zeroed
     // structure of the declared size, and the window procedure matches WNDPROC.
     unsafe {
+        // Without this Windows reports 96 DPI sizes and stretches a 16-pixel icon at any scale.
+        // Before any window exists; if it fails, the icon is only blurrier.
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         let instance = GetModuleHandleW(ptr::null());
         let window_class = WNDCLASSEXW {
             cbSize: mem::size_of::<WNDCLASSEXW>() as u32,

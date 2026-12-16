@@ -34,6 +34,11 @@ user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
 user32.RegisterWindowMessageW.restype = wintypes.UINT
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetWindowDpiAwarenessContext.argtypes = [wintypes.HWND]
+user32.GetWindowDpiAwarenessContext.restype = ctypes.c_void_p
+user32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+user32.GetAwarenessFromDpiAwarenessContext.restype = ctypes.c_int
+DPI_AWARENESS_SYSTEM_AWARE = 1
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 NIM_MODIFY, NIM_DELETE = 1, 2
@@ -136,6 +141,10 @@ def check(exe, data):
         raise AssertionError(f"The first launch must start this executable with Windows: {command}")
     if value(OWN, OFFERED) is None:
         raise AssertionError("The first launch must remember that it turned Start with Windows on")
+    # Otherwise Windows reports 96 DPI sizes and stretches the icon.
+    awareness = user32.GetAwarenessFromDpiAwarenessContext(user32.GetWindowDpiAwarenessContext(window))
+    if awareness != DPI_AWARENESS_SYSTEM_AWARE:
+        raise AssertionError(f"The owner must be system DPI aware, not {awareness}")
     if user32.IsWindowVisible(window):
         raise AssertionError("The owner window must stay hidden")
     if not (data / "BouBou/desktop.lock").is_file():

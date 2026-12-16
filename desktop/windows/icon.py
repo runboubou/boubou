@@ -1,5 +1,6 @@
 """Make the notification-area icon from the BouBou logo: the white around the toucan becomes
-transparent, the toucan keeps its white body, and each size is a PNG inside one .ico.
+transparent, the toucan keeps its white body and gets a thin light rim so its dark outline still
+reads on a dark taskbar, and each size is a PNG inside one .ico.
 
     python -I desktop/windows/icon.py assets/boubou-logo.png desktop/windows/boubou.ico
 """
@@ -106,6 +107,24 @@ def shrink(pixels, size):
     return out
 
 
+def rim(size, rgba, light=(255, 255, 255), strength=0.9):
+    """Lay the image over a one-pixel light rim that follows its silhouette."""
+    alpha = lambda x, y: rgba[4 * (y * size + x) + 3] / 255 if 0 <= x < size and 0 <= y < size else 0.0
+    out = bytearray()
+    for y in range(size):
+        for x in range(size):
+            under = strength * max(alpha(x + dx, y + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+            r, g, b, a = rgba[4 * (y * size + x):4 * (y * size + x) + 4]
+            a /= 255
+            total = a + under * (1 - a)
+            if total == 0:
+                out += bytes(4)
+                continue
+            mix = lambda top, bottom: (top * a + bottom * under * (1 - a)) / total
+            out += bytes(round(mix(c, k)) for c, k in zip((r, g, b), light)) + bytes([round(total * 255)])
+    return out
+
+
 def write_png(size, rgba):
     chunk = lambda kind, body: (struct.pack(">I", len(body)) + kind + body
                                 + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
@@ -117,7 +136,7 @@ def write_png(size, rgba):
 def main():
     source, target = sys.argv[1], sys.argv[2]
     pixels = cut_out(*read_png(source))
-    images = [(size, write_png(size, shrink(pixels, size))) for size in SIZES]
+    images = [(size, write_png(size, rim(size, shrink(pixels, size)))) for size in SIZES]
     header = struct.pack("<HHH", 0, 1, len(images))
     offset, entries, bodies = 6 + 16 * len(images), b"", b""
     for size, png in images:
