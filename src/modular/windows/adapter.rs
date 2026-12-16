@@ -79,12 +79,17 @@ pub(super) fn select_luid(
 }
 
 #[cfg(windows)]
+pub(super) use native::select;
+
+#[cfg(windows)]
 mod native {
     use super::*;
+    use crate::windows::runner::Adapter;
     use ::windows::{
         Wdk::Graphics::Direct3D::{
             D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_PHYSICAL_ADAPTER_COUNT,
-            D3DKMT_QUERYADAPTERINFO, KMTQAITYPE_PHYSICALADAPTERCOUNT,
+            D3DKMT_QUERYADAPTERINFO, D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid,
+            D3DKMTQueryAdapterInfo, KMTQAITYPE_PHYSICALADAPTERCOUNT,
         },
         Win32::{
             Foundation::{LUID, NTSTATUS, STATUS_SUCCESS},
@@ -154,6 +159,30 @@ mod native {
             unavailable
         );
         Ok(count.Count)
+    }
+
+    pub(in crate::windows) fn select(check: &impl Fn() -> Result<()>) -> Result<Adapter> {
+        check()?;
+        let factory = factory()?;
+        let snapshot = enumerate(|index| descriptor(&factory, index), check)?;
+        let luid = select_luid(
+            &snapshot,
+            |luid| {
+                physical_count(
+                    luid,
+                    // SAFETY: open receives a live, initialized adapter request.
+                    |adapter| unsafe { D3DKMTOpenAdapterFromLuid(adapter) },
+                    // SAFETY: the opened handle and writable count buffer are live.
+                    |query| unsafe { D3DKMTQueryAdapterInfo(query) },
+                    // SAFETY: the handle was opened by D3DKMTOpenAdapterFromLuid.
+                    |adapter| unsafe { D3DKMTCloseAdapter(adapter) },
+                )
+            },
+            // SAFETY: the factory stays live throughout selection.
+            || unsafe { factory.IsCurrent() }.as_bool(),
+            check,
+        )?;
+        Adapter::new(luid, 0)
     }
 
     #[cfg(test)]

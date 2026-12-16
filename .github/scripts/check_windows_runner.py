@@ -25,6 +25,7 @@ SESSION_CASES = (
     "session-crash", "session-after-crash",
 )
 CASES = ("clean", "plain", "failure", "crash", "cancel", "stuck", *SESSION_CASES, "host")
+NO_LAUNCH = ("selection-unverified", "selection-stale", "selection-cancelled")
 PRIVATE = "private-fixture"
 LOOPBACK = "127.0.0.1"
 
@@ -178,7 +179,11 @@ def serve(sock, stop, **options):
     assert not os.environ.get("PATH") and Path(os.environ["USERPROFILE"]) == Path.cwd()
     assert not set(os.environ).intersection(("BOUBOU_TEST_PIN", "PYTHONPATH", "OPENAI_API_KEY", "CUDA_VISIBLE_DEVICES"))
     assert sock.getsockname()[0] == LOOPBACK and not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
-    assert options["luid"] == 2**63 + 42 and options["node"] == 31
+    luid, node = {
+        "clean": (0x800000000000004d, 0),
+        "plain": (0xffffffff0000004d, 0),
+    }.get(case.name, (2**63 + 42, 31))
+    assert (options["luid"], options["node"]) == (luid, node)
     key, link = options["runner_key"], options["link_key"]
     assert (link is None) == (case.name == "plain")
     for secret in filter(None, (key.decode(), link)):
@@ -337,7 +342,7 @@ def exercise(case, host):
 
 def check(exe, work):
     pin = stage(work)
-    for name in CASES:
+    for name in (*CASES, *NO_LAUNCH):
         (work / name).mkdir()
     sentinel = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(300)"],
                                 creationflags=subprocess.CREATE_NO_WINDOW)
@@ -355,6 +360,7 @@ def check(exe, work):
                 exercise(work / name, host)
                 assert sentinel.poll() is None
                 print(f"{name} passed", flush=True)
+            assert all(not any((work / name).iterdir()) for name in NO_LAUNCH)
         finally:
             if host.poll() is None:
                 host.kill()
