@@ -331,7 +331,7 @@ pub fn named(name: &str) -> bool {
 }
 
 /// Qwen3-TTS's own speakers keep their names.
-fn built_in(name: &str) -> bool {
+pub fn built_in(name: &str) -> bool {
     profiles::VOICES
         .iter()
         .any(|(speaker, _)| speaker.eq_ignore_ascii_case(name))

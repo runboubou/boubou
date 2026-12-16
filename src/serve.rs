@@ -214,6 +214,10 @@ impl Service {
             Self::Modular(api) => Some(api),
         }
     }
+
+    fn private_voice(&self) -> bool {
+        self.api().is_some_and(|api| api.voices.is_none())
+    }
 }
 
 /// A model server's own API for robots and programs.
@@ -221,8 +225,8 @@ pub struct Api {
     pub address: SocketAddr,
     pub reservation: Weak<socket2::Socket>,
     pub runner_key: String,
-    /// What `GET /v1/audio/voices` answers: the voices a text to read aloud can name.
-    pub voices: String,
+    /// The public list, default first. A private default disables every visitor's speech.
+    pub voices: Option<String>,
 }
 
 impl Api {
@@ -402,8 +406,9 @@ struct Links {
     api_here: String,
     /// Its address for a web app or another device, by name where there is one.
     api_elsewhere: String,
-    /// The default voice, absent when only model discovery is available.
+    /// The public default, absent for Liquid and for a private library voice.
     voice: Option<String>,
+    private_voice: bool,
 }
 
 impl Links {
@@ -430,7 +435,9 @@ impl Links {
                 false => format!("  {line}{reset}"),
             }));
         };
-        if let Some(link) = &self.network {
+        if !self.private_voice
+            && let Some(link) = &self.network
+        {
             let mut body = match code {
                 [] => vec![
                     "Open this link on the phone, on the same Wi-Fi:".into(),
@@ -519,6 +526,12 @@ impl Links {
                     format!("   Model     {bold}{accent}{MODEL}"),
                     format!("   Voice     {bold}{accent}{voice}"),
                 ]);
+            } else if self.private_voice {
+                body.extend([
+                    format!("   Model     {bold}{accent}{MODEL}"),
+                    "The default voice is private. Only model listing and file transcription are available.".into(),
+                    "Restart serve with a built-in voice for apps and phones, or use run to talk locally.".into(),
+                ]);
             } else {
                 body.push("Liquid supports only GET /v1/capabilities and GET /v1/models.".into());
             }
@@ -548,7 +561,9 @@ impl Links {
             body.extend(api_help);
             section(APP_ELSEWHERE, body);
         }
-        section(progress::HERE, vec![self.here.clone()]);
+        if !self.private_voice {
+            section(progress::HERE, vec![self.here.clone()]);
+        }
         lines.push(String::new());
         lines
     }
@@ -649,7 +664,9 @@ impl Door {
         let ink = Ink::detect();
         // A terminal that shows colors can show the code.
         let code = match &links.network {
-            Some(link) if !ink.accent.is_empty() => code(tui::Paint::detect(), link)?,
+            Some(link) if !links.private_voice && !ink.accent.is_empty() => {
+                code(tui::Paint::detect(), link)?
+            }
             _ => Vec::new(),
         };
         let columns = crossterm::terminal::size().map_or(80, |(columns, _)| columns as usize);
@@ -717,19 +734,24 @@ impl Door {
             fallback: named.as_ref().and(by_address),
             bare: service
                 .api()
+                .filter(|api| api.voices.is_some())
                 .and(network)
                 .filter(|_| !require_key)
                 .map(|address| (address, port)),
             api_here,
             api_elsewhere,
-            voice: service.api().map(|api| {
-                // The list offers the voice that reads when a text names none first.
-                let voices = serde_json::from_str::<serde_json::Value>(&api.voices);
-                voices
-                    .ok()
-                    .and_then(|list| Some(list["voices"][0]["id"].as_str()?.into()))
-                    .unwrap_or("default".into())
-            }),
+            private_voice: service.private_voice(),
+            voice: service
+                .api()
+                .and_then(|api| api.voices.as_ref())
+                .map(|list| {
+                    // The list offers the voice that reads when a text names none first.
+                    let voices = serde_json::from_str::<serde_json::Value>(list);
+                    voices
+                        .ok()
+                        .and_then(|list| Some(list["voices"][0]["id"].as_str()?.into()))
+                        .unwrap_or("default".into())
+                }),
         };
         let door = Self::listen(listener, cache, key, require_key, identity, service, accept)?;
         Ok((door, links))
@@ -745,7 +767,9 @@ impl Door {
         accept: fn(TcpStream, &Arc<Desk>) -> Result<Option<Guest>>,
     ) -> Result<Self> {
         let approvals = Arc::new(Approvals::load(cache));
-        let approvals_active = identity.is_some() && service.api().is_some() && !require_key;
+        let approvals_active = identity.is_some()
+            && service.api().is_some_and(|api| api.voices.is_some())
+            && !require_key;
         let asks = Arc::new(Prompts::default());
         let desk = Arc::new(Desk {
             key,
@@ -1327,6 +1351,7 @@ enum Refusal {
     Framing,
     TlsRequired,
     DeviceDenied,
+    VoiceAccessDenied,
     KeyInUrl,
     InvalidKey,
     AmbiguousCredentials,
@@ -1367,6 +1392,11 @@ impl Refusal {
                 "device_denied",
                 "Ask the person running Boubou for approval or use WSS with the API key.",
             ),
+            Self::VoiceAccessDenied => (
+                "403 Forbidden",
+                "voice_access_denied",
+                "Ask the person running Boubou to restart serve with a built-in voice.",
+            ),
             Self::KeyInUrl => (
                 "400 Bad Request",
                 "key_in_url",
@@ -1398,7 +1428,7 @@ impl Refusal {
             ),
         };
         let kind = match self {
-            Self::TlsRequired | Self::DeviceDenied => "permission_error",
+            Self::TlsRequired | Self::DeviceDenied | Self::VoiceAccessDenied => "permission_error",
             Self::InvalidKey => "authentication_error",
             Self::Busy => "conflict_error",
             _ => "invalid_request_error",
@@ -1506,8 +1536,7 @@ fn answer(
             return refuse(Refusal::Upgrade, &mut stream);
         }
 
-        let mut early = Vec::new();
-        let approval = match route.access(
+        let access = match route.access(
             parsed.headers,
             query,
             &transport,
@@ -1515,19 +1544,7 @@ fn answer(
             desk.require_key,
         ) {
             Err(reason) => return refuse(reason, &mut stream),
-            Ok(Access::Granted) => None,
-            Ok(Access::DeviceApproval(robot)) => {
-                // Never ask about a device when this model has no Realtime API.
-                if desk.service.api().is_none() {
-                    return refuse(Refusal::NotFound, &mut stream);
-                }
-                let allowed;
-                (stream, allowed) = desk.lets_in(robot, stream, socket, &mut early)?;
-                if allowed.is_none() {
-                    return refuse(Refusal::DeviceDenied, &mut stream);
-                }
-                allowed
-            }
+            Ok(access) => access,
         };
         // Reads need no seat. A text waits for the texts before it. A visitor never waits.
         let mut json =
@@ -1557,13 +1574,27 @@ fn answer(
                 let models = serde_json::json!({"object": "list", "data": data.as_slice()});
                 return json(&models.to_string());
             }
+            (_, Service::Liquid(_)) if matches!(access, Access::DeviceApproval(_)) => {
+                return refuse(Refusal::NotFound, &mut stream);
+            }
             (_, Service::Liquid(_)) => {
                 let reason = Refusal::UnsupportedProfile {
                     require_key: desk.require_key,
                 };
                 return refuse(reason, &mut stream);
             }
-            (Route::Voices, Service::Modular(api)) => return json(&api.voices),
+            (
+                Route::Voices,
+                Service::Modular(Api {
+                    voices: Some(list), ..
+                }),
+            ) => return json(list),
+            (
+                Route::Voices | Route::Speech | Route::Realtime,
+                Service::Modular(Api { voices: None, .. }),
+            ) => {
+                return refuse(Refusal::VoiceAccessDenied, &mut stream);
+            }
             (Route::Speech | Route::Transcriptions, Service::Modular(api)) => {
                 let end = if let Some(post) = upload::Post::new(api, path, &parsed) {
                     socket.set_read_timeout(Some(WAITING))?;
@@ -1587,6 +1618,19 @@ fn answer(
                 };
             }
             (Route::Realtime, Service::Modular(api)) => api,
+        };
+        // Only ask about a robot that can use this run's Realtime voice.
+        let mut early = Vec::new();
+        let approval = match access {
+            Access::Granted => None,
+            Access::DeviceApproval(robot) => {
+                let allowed;
+                (stream, allowed) = desk.lets_in(robot, stream, socket, &mut early)?;
+                if allowed.is_none() {
+                    return refuse(Refusal::DeviceDenied, &mut stream);
+                }
+                allowed
+            }
         };
         let realtime = protocols(parsed.headers).any(|name| name == "realtime");
         request = realtime_request(api, query, parsed.headers, &request[head..]);
@@ -1633,6 +1677,9 @@ fn answer(
             return Ok(None);
         }
         ("GET", "/talk", Some(accept)) if trusted && (keyed() || peer.is_loopback() && home) => {
+            if desk.service.private_voice() {
+                return Refusal::VoiceAccessDenied.send(&mut stream, cors, false);
+            }
             accept
         }
         _ => return respond(&mut stream, "404 Not Found", "text/html", cors, Some("")),
@@ -1958,7 +2005,7 @@ mod tests {
             address,
             reservation: Arc::downgrade(&RUNNER),
             runner_key: RUNNER_KEY.into(),
-            voices: VOICES.into(),
+            voices: Some(VOICES.into()),
         })
     }
 
@@ -2715,6 +2762,133 @@ mod tests {
                            Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
 
     #[test]
+    fn a_private_default_leaves_transcription_and_model_listing_available() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        let mut api = offers(server.local_addr().unwrap()).unwrap();
+        api.voices = None;
+        let (door, links) = Door::bind(
+            0,
+            &cache,
+            Some(Ipv4Addr::LOCALHOST),
+            Service::Modular(api),
+            None,
+            false,
+        )
+        .unwrap();
+        fs::remove_dir_all(cache).unwrap();
+        let link = &links.here;
+        let host = address(link);
+        let guide = links
+            .guide(&Ink::default(), 80, &["<QR>".into()])
+            .join("\n");
+        assert!(guide.contains("built-in voice") && guide.contains("transcription"));
+        for unavailable in ["<QR>", "/#", "/realtime", "DUMMY", "Voice     ", "Liquid"] {
+            assert!(!guide.contains(unavailable), "{guide}");
+        }
+        assert!(!door.approvals_active && links.bare.is_none());
+        assert!(request(link, "GET / HTTP/1.1\r\n\r\n").ends_with(PAGE));
+        assert_eq!(status(plain(link, "wrong")), 404);
+        assert_eq!(status(plain(link, key(link))), 403);
+        let upgrade = UPGRADE.replace("localhost", host);
+        let home = format!("GET /talk HTTP/1.1\r\n{upgrade}Origin: http://{host}\r\n\r\n");
+        api_refusal(&request(link, &home), 403, "voice_access_denied");
+
+        // Hold a transcription open. Denied work cannot wait in line or report busy.
+        let mut client = TcpStream::connect(host).unwrap();
+        write!(
+            client,
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {host}\r\nContent-Length: 3\r\n\r\nwav"
+        )
+        .unwrap();
+        let (ready, arrived) = mpsc::channel();
+        let listener = server.try_clone().unwrap();
+        thread::spawn(move || ready.send(listener.accept().unwrap().0).unwrap());
+        let mut runner = arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+        let sent = fixed_post(&runner);
+        assert!(sent.starts_with(b"POST /v1/audio/transcriptions ") && sent.ends_with(b"wav"));
+        let models = request(
+            link,
+            &format!("GET /v1/models HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        );
+        assert!(models.starts_with("HTTP/1.1 200 ") && models.contains(r#""id":"boubou""#));
+        let here = format!("Host: {host}\r\n");
+        for (method, path, headers) in [
+            ("GET", "/v1/audio/voices", &here),
+            ("POST", "/v1/audio/speech", &here),
+            ("GET", "/v1/realtime", &upgrade),
+        ] {
+            let ask = |method, extra| {
+                request(
+                    link,
+                    &format!("{method} {path} HTTP/1.1\r\n{headers}{extra}\r\n"),
+                )
+            };
+            assert!(ask("OPTIONS", "Origin: null\r\n").starts_with("HTTP/1.1 204 "));
+            api_error(
+                &ask(method, "Origin: null\r\nAuthorization: Bearer wrong\r\n"),
+                401,
+                "invalid_api_key",
+            );
+            api_refusal(&ask(method, ""), 403, "voice_access_denied");
+            let auth = format!("Origin: null\r\nAuthorization: Bearer {}\r\n", key(link));
+            let denied = ask(method, &auth);
+            api_error(&denied, 403, "voice_access_denied");
+            assert!(denied.contains("built-in voice") && !denied.contains(key(link)));
+        }
+        let post = format!(
+            "POST /v1/audio/speech HTTP/1.1\r\n{here}Content-Length: bad\r\nExpect: 100-continue\r\n\r\n"
+        );
+        api_refusal(&request(link, &post), 403, "voice_access_denied");
+        runner
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            .unwrap();
+        drop(runner);
+        assert!(exchange(client, "").ends_with("\r\n\r\nOK"));
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert!(door.asks.is_empty() && door.arrivals.try_recv().is_err());
+    }
+
+    #[test]
+    fn robots_cannot_approve_a_private_voice() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        let mut api = offers(server.local_addr().unwrap()).unwrap();
+        api.voices = None;
+        let (door, link) = lan(&cache, Some(api), false);
+        let head = |auth: &str| format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}{auth}\r\n");
+        let keyed = head(&format!("Authorization: Bearer {}\r\n", key(&link)));
+        api_refusal(&request(&link, &keyed), 403, "tls_required");
+        let tls = || lan_tls(&cache, &link);
+        api_refusal(
+            &exchange(tls(), &head("Authorization: Bearer wrong\r\n")),
+            401,
+            "invalid_api_key",
+        );
+        api_refusal(&exchange(tls(), &keyed), 403, "voice_access_denied");
+        assert_eq!(status(talk(&link, "", tls())), 404);
+        assert_eq!(status(talk(&link, key(&link), tls())), 403);
+        for saved in [false, true] {
+            if saved {
+                remember_both(&door.approvals);
+            }
+            for encrypted in [false, true] {
+                let stream = robot_stream(&cache, &link, encrypted);
+                api_refusal(
+                    &exchange(stream, &head("Authorization: Bearer DUMMY\r\n")),
+                    403,
+                    "voice_access_denied",
+                );
+                assert!(door.asks.is_empty());
+            }
+        }
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
     fn realtime_negotiates_with_the_client_and_keeps_credentials_out_of_the_runner() {
         use std::io::BufRead;
         const FRAME: &[u8] = b"\x81\x82\x01\x02\x03\x04ik"; // Masked "hi".
@@ -3455,6 +3629,7 @@ mod tests {
             api_here: "http://127.0.0.1:2682/v1".into(),
             api_elsewhere: "https://name:2682/v1".into(),
             voice: Some("serena".into()),
+            private_voice: false,
         };
         // In a log: the same sections, without escape codes or a code to scan.
         let plain = links.guide(&Ink::default(), 80, &[]).join("\n");

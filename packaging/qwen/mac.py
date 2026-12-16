@@ -29,11 +29,14 @@ one_voice = voice.read_aloud
 # more, and OmniVoice's of BOUBOU_OMNIVOICE for the rest Whisper hears, once the person accepted its
 # noncommercial terms. BOUBOU_VOICE names a cloned voice that speaks first. The clone page may choose
 # another folder.
-CLONES, CLONER, VOXCPM, OMNIVOICE, OWN = (os.environ.get(name) for name in (
+# Only local run (including Link) and the separate editor open the voice library.
+LOCAL = bool(os.environ.get("BOUBOU_LINK_KEY")) or sys.argv[1:2] == ["clone"]
+CLONES, CLONER, VOXCPM, OMNIVOICE, OWN = (os.environ.get(name) if LOCAL else None for name in (
     "BOUBOU_VOICES", "BOUBOU_CLONER", "BOUBOU_VOXCPM", "BOUBOU_OMNIVOICE", "BOUBOU_VOICE"))
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 # Qwen3-TTS CustomVoice's own speakers keep their names.
-SPEAKERS = {"aiden", "ryan", "ono_anna", "sohee", "vivian", "serena", "uncle_fu", "dylan", "eric"}
+SPEAKERS = {name.lower(): name for name in (
+    "Aiden", "Ryan", "Ono_Anna", "Sohee", "Vivian", "Serena", "Uncle_Fu", "Dylan", "Eric")}
 # The languages Qwen3-TTS speaks, and the twenty more VoxCPM2 reads cloned voices in. OmniVoice reads
 # the other languages Whisper hears.
 LANGUAGES = {"en", "ja", "zh", "ko", "es", "fr", "de", "pt", "it", "ru"}
@@ -181,12 +184,7 @@ def arguments(model_id, cache, manifest, work):
 
 
 def configure_server():
-    """Let a text name who reads it: `voice`, a Qwen3-TTS speaker or a voice cloned on this Mac,
-    which Qwen3-TTS's Base weights, VoxCPM2 or OmniVoice read, by its language.
-
-    Any other name, such as OpenAI's own, keeps the voice Boubou started with, as every other
-    model does. voice.py reads in that voice only.
-    """
+    """Only a built-in speaker can be named in a reading. Other IDs keep the startup voice."""
     from mlx_audio.tts.utils import load_model
     from speech_to_speech.api.openai_realtime import server
     from speech_to_speech.pipeline.messages import EndOfResponse
@@ -200,9 +198,7 @@ def configure_server():
         reader = next((handler for handler in pool[0].handlers if hasattr(handler, "_initial_speaker")), None)
         if reader is None:
             return app
-        # Base weights, which a cloned voice starts with, have no speakers of their own.
-        speakers = {name.lower(): name for name in reader._supported_speakers() or (CLONER and SPEAKERS) or ()}
-        speaker = OWN if cloned(OWN) else reader._initial_speaker
+        speaker = OWN if OWN and cloned(OWN) else reader._initial_speaker
         own, process = (speaker, reader.language), reader.process
         # A named speaker reads a text in the text's language, as the Whisper entries speak, unless
         # --language named one other than English: Qwen3-TTS's own guess garbles German, for one.
@@ -213,15 +209,14 @@ def configure_server():
             if isinstance(sentence, EndOfResponse):
                 return process(sentence)
             # A streamed response outlives its HTTP endpoint. Each queued sentence carries the name.
-            name = getattr(sentence, "speaker", "")
-            clone = cloned(name)
-            asked = speakers.get(name) or (name if clone and kind(clone) in weights else None)
+            asked = SPEAKERS.get(getattr(sentence, "speaker", ""))
             # Upstream keeps a speaker until a conversation ends, and a reading is none.
             if asked:
                 reader.speaker, reader.language = asked, reading
+                clone = None
             else:
                 reader.speaker, reader.language = own
-                clone = cloned(reader.speaker)
+                clone = cloned(OWN) if OWN else None
             if CLONER or VOXCPM or OMNIVOICE:
                 which = kind(clone)
                 if isinstance(weights[which], str):

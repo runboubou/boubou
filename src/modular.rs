@@ -199,12 +199,7 @@ fn tree_matches(installed: &Path, tree: &str) -> Result<bool> {
     Ok(integrity::tree_digest(installed)?.as_deref() == Some(tree))
 }
 
-pub fn prepare(
-    id: &str,
-    voice: Option<&profiles::Voice>,
-    cache: &Path,
-    offline: bool,
-) -> Result<PathBuf> {
+pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result<PathBuf> {
     let dir = release_dir()?;
     let runner = runner(&dir)?;
     check_host(&runner)?;
@@ -223,7 +218,7 @@ pub fn prepare(
     if !current && runner.url.is_some() {
         assets::prefetch(&runner.archive(), &engine, offline)?;
     }
-    for f in needed(id, voice, cache, &dir)? {
+    for f in needed(id, voices, &dir)? {
         integrity::safe_destination(&root, &f.path)?;
         let path = root.join(&f.path);
         assets::prefetch(
@@ -238,7 +233,7 @@ pub fn prepare(
     } else {
         Some(archive(&runner, &dir, &engine, offline)?)
     };
-    for id in owners(id, voice, cache) {
+    for id in owners(id, voices) {
         model_assets(&id, &root, &dir, Some(offline))?;
     }
     progress::step(Step::Start);
@@ -255,11 +250,7 @@ pub fn prepare(
 }
 
 /// The checklist's download chips: speech-to-text, language model, voice and runner.
-pub fn parts(
-    id: &str,
-    voice: Option<&profiles::Voice>,
-    cache: &Path,
-) -> Result<Vec<progress::Part>> {
+pub fn parts(id: &str, voices: &Voices, cache: &Path) -> Result<Vec<progress::Part>> {
     let dir = release_dir()?;
     let runner = runner(&dir)?;
     let root = cache.join("qwen");
@@ -292,7 +283,7 @@ pub fn parts(
         let size = incremental::estimate(&runner, &root, &engine.join("installed"));
         parts[3].files.push((archive, size.unwrap_or(runner.size)));
     }
-    for f in needed(id, voice, cache, &dir)? {
+    for f in needed(id, voices, &dir)? {
         let path = f.path.to_string_lossy().to_lowercase();
         let part = if path.contains("parakeet") || path.contains("whisper") {
             0
@@ -518,49 +509,62 @@ fn base(id: &str) -> Option<&'static str> {
     }
 }
 
-/// The Base weights that read the voices cloned in `cache`, for a Qwen3-TTS entry, once one
-/// speaks a language Qwen3-TTS does, and for `boubou clone`, those of the size this computer
-/// clones with.
-fn cloner(id: &str, cache: &Path) -> Option<&'static str> {
-    if id == CLONE {
-        return base(library::model());
+/// Resolve the voice once, before the checklist, downloads and runner startup.
+#[derive(Default)]
+pub struct Voices {
+    selected: Option<profiles::Voice>,
+    /// Environment variable and weight profile for each local reader.
+    readers: Vec<(&'static str, &'static str)>,
+    /// Only a server with a built-in default offers voices to visitors.
+    public: Option<String>,
+}
+
+impl Voices {
+    pub fn local(id: &str, selected: Option<profiles::Voice>, cache: &Path) -> Self {
+        let mut readers = Vec::new();
+        if id == CLONE || base(id).is_some() {
+            let cloned = clones(cache);
+            let reads = |which| cloned.iter().any(|(_, language)| reader(language) == which);
+            let cloner = if id == CLONE {
+                base(library::model())
+            } else {
+                base(id).filter(|_| reads(Reader::Qwen))
+            };
+            if let Some(profile) = cloner {
+                readers.push(("BOUBOU_CLONER", profile));
+            }
+            if reads(Reader::VoxCpm) {
+                readers.push(("BOUBOU_VOXCPM", VOXCPM));
+            }
+            if reads(Reader::OmniVoice) {
+                readers.push(("BOUBOU_OMNIVOICE", OMNIVOICE));
+            }
+        }
+        Self {
+            selected,
+            readers,
+            public: None,
+        }
     }
-    base(id).filter(|_| reads(cache, Reader::Qwen))
-}
 
-/// Whether a voice cloned in `cache` that can speak is read by `which`.
-fn reads(cache: &Path, which: Reader) -> bool {
-    clones(cache)
-        .iter()
-        .any(|(_, speaks)| reader(speaks) == which)
-}
-
-/// VoxCPM2 or OmniVoice, as `which` names, for a Qwen3-TTS entry or `boubou clone`, once a voice
-/// cloned in `cache` that can speak is read by it. The clone page fetches it when such a voice
-/// first speaks.
-fn other(which: Reader, id: &str, cache: &Path) -> Option<&'static str> {
-    let profile = match which {
-        Reader::VoxCpm => VOXCPM,
-        Reader::OmniVoice => OMNIVOICE,
-        Reader::Qwen => return None,
-    };
-    let qwen = id == CLONE || base(id).is_some();
-    (qwen && reads(cache, which)).then_some(profile)
-}
-
-fn voxcpm(id: &str, cache: &Path) -> Option<&'static str> {
-    other(Reader::VoxCpm, id, cache)
-}
-
-fn omnivoice(id: &str, cache: &Path) -> Option<&'static str> {
-    other(Reader::OmniVoice, id, cache)
+    pub fn serve(model: profiles::Model, selected: Option<profiles::Voice>) -> Self {
+        // Never consult the folder again. A renamed or removed entry is still private.
+        // Keep the chosen recognizer, but don't configure a clone even for warmup.
+        if model.library_voice(selected.as_ref().map(|(name, _)| name.as_str())) {
+            return Self::default();
+        }
+        Self {
+            public: Some(voices(model.id(), selected.as_ref())),
+            selected,
+            readers: Vec::new(),
+        }
+    }
 }
 
 /// What `GET /v1/audio/voices` answers for a model: the voices a text to read aloud can name,
-/// first the one that reads when none is named. Qwen3-TTS has its speakers and the voices
-/// `cloned` on this computer, each with the language Boubou talks with it in; every other model
-/// has the one voice it starts with.
-fn voices(id: &str, voice: Option<&profiles::Voice>, cloned: &[profiles::Voice]) -> String {
+/// first the one that reads when none is named. Qwen3-TTS offers its built-in speakers.
+/// Every other model offers the one voice it starts with.
+fn voices(id: &str, voice: Option<&profiles::Voice>) -> String {
     let named = |name: &str, speaks: &[&str]| {
         let languages: Vec<_> = speaks
             .iter()
@@ -577,12 +581,7 @@ fn voices(id: &str, voice: Option<&profiles::Voice>, cloned: &[profiles::Voice])
         let own = voice.map_or(if whisper(id) { "Vivian" } else { "Aiden" }, |voice| {
             &voice.0
         });
-        let speakers = profiles::VOICES
-            .iter()
-            .map(|&(name, speaks)| (name, speaks));
-        let mut speakers: Vec<_> = speakers
-            .chain(cloned.iter().map(|(name, speaks)| (name.as_str(), *speaks)))
-            .collect();
+        let mut speakers = profiles::VOICES;
         speakers.sort_by_key(|(name, _)| *name != own);
         speakers
             .iter()
@@ -669,32 +668,30 @@ impl ModelFile {
     }
 }
 
-/// The profiles whose files `id` reads with `voice`: its own, the Base weights that read voices
-/// cloned in `cache`, and the voice state of a Pocket TTS preset it does not start with. The
+/// The profiles whose files `id` reads: its own, any local clone readers,
+/// and the voice state of a Pocket TTS preset it does not start with. The
 /// runner reads one voice state per Pocket TTS profile, so each other preset has a profile of
 /// its own, `<id>/<voice>`, and only the voice chosen is downloaded.
-fn owners(id: &str, voice: Option<&profiles::Voice>, cache: &Path) -> Vec<String> {
+fn owners(id: &str, voices: &Voices) -> Vec<String> {
     let preset = profiles::pocket(id)
-        .zip(voice)
+        .zip(voices.selected.as_ref())
         .filter(|((_, own), (name, _))| own != name)
         .map(|(_, (name, _))| format!("{id}/{name}"));
     [id.to_owned()]
         .into_iter()
-        .chain(cloner(id, cache).map(str::to_owned))
-        .chain(voxcpm(id, cache).map(str::to_owned))
-        .chain(omnivoice(id, cache).map(str::to_owned))
+        .chain(
+            voices
+                .readers
+                .iter()
+                .map(|(_, profile)| (*profile).to_owned()),
+        )
         .chain(preset)
         .collect()
 }
 
-/// The files `id` reads with `voice`.
-fn needed(
-    id: &str,
-    voice: Option<&profiles::Voice>,
-    cache: &Path,
-    dir: &Path,
-) -> Result<Vec<ModelFile>> {
-    let ids = owners(id, voice, cache);
+/// The files `id` reads with `voices`.
+fn needed(id: &str, voices: &Voices, dir: &Path) -> Result<Vec<ModelFile>> {
+    let ids = owners(id, voices);
     let mut files = model_files(id, dir)?;
     files.retain(|f| ids.iter().any(|id| f.applies_to(id)));
     Ok(files)
@@ -729,7 +726,7 @@ fn estimate(id: &str, cache: &Path, dir: &Path) -> Result<Requirements> {
     };
     let root = cache.join("qwen");
     let mut download = 0;
-    for file in needed(id, None, cache, dir)? {
+    for file in needed(id, &Voices::local(id, None, cache), dir)? {
         integrity::safe_destination(&root, &file.path)?;
         if !root
             .join(&file.path)
@@ -799,7 +796,7 @@ pub fn run(
     offline: bool,
     door: Option<&crate::serve::Options>,
     manual: bool,
-    voice: Option<&crate::profiles::Voice>,
+    voices: Voices,
     explicit_language: bool,
     pipeline: &[String],
     mailboxes: Vec<PathBuf>,
@@ -809,7 +806,7 @@ pub fn run(
         atomic::{AtomicBool, Ordering},
     };
 
-    let installed = prepare(id, voice, cache, offline)?;
+    let installed = prepare(id, &voices, cache, offline)?;
     let dir = release_dir()?;
     let entry = dir.join(runner(&dir)?.host.entry());
     // Pipeline options may name any model, so only they let the runner reach the Hub.
@@ -817,7 +814,6 @@ pub fn run(
     let stopped = Arc::new(AtomicBool::new(false));
     let flag = stopped.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
-    let cloned = clones(cache);
     let mut command = chat::Server::command(installed.join("bin/python3"));
     command
         .args(["-I", "-B"])
@@ -825,40 +821,12 @@ pub fn run(
         .arg(id)
         .arg(cache.join("qwen"))
         .arg(dir.join("models.json"));
-    // The runner reads cloned voices with the Base weights, VoxCPM2 or OmniVoice that preparing
-    // verified.
-    let readers = [
-        ("BOUBOU_CLONER", cloner(id, cache)),
-        ("BOUBOU_VOXCPM", voxcpm(id, cache)),
-        ("BOUBOU_OMNIVOICE", omnivoice(id, cache)),
-    ];
-    if readers.iter().any(|(_, profile)| profile.is_some()) {
-        command.env("BOUBOU_VOICES", library::folder(cache));
-    }
-    for (name, profile) in readers {
-        if let Some(profile) = profile {
-            command.env(name, profile);
-        }
-    }
     // Later options replace earlier ones: the voice replaces the model's own speaker, and
     // pipeline options replace both.
-    command.env_remove("BOUBOU_REPLY_LANGUAGE");
-    if let Some(voice) = voice {
-        if id.starts_with("qwen3-tts:") && cloned.iter().any(|(clone, _)| *clone == voice.0) {
-            command.env("BOUBOU_VOICE", &voice.0);
-        }
-        let (options, language) = speech(id, voice, &cloned, explicit_language);
-        command.args(options);
-        if let Some(language) = language {
-            command.env("BOUBOU_REPLY_LANGUAGE", language);
-        }
-    }
+    voices.configure(&mut command, id, cache, explicit_language);
     command
         .args(pipeline)
         .env("HF_HUB_OFFLINE", if hub { "0" } else { "1" });
-    // Never enable the link's private speech path on a public runner, even
-    // if the parent environment contains a key.
-    command.env_remove("BOUBOU_LINK_KEY");
     let mut game = if door.is_none() {
         let game = crate::link::Game::new(mailboxes, crate::link::Ready::modular(id))?;
         command.env("BOUBOU_LINK_KEY", &game.runner_key);
@@ -879,20 +847,16 @@ pub fn run(
         Some(door) => {
             // Starting proved the runner ready; its one conversation goes to whoever visits.
             drop(session);
-            chat::from_browser(
-                &mut server,
-                door,
-                voices(id, voice, &cloned),
-                cache,
-                &stopped,
-            )
+            chat::from_browser(&mut server, door, voices.public, cache, &stopped)
         }
         None => crate::live::microphone(
             cache,
             crate::live::Model::Modular(&mut server, &mut session),
             &stopped,
             manual,
-            voice
+            voices
+                .selected
+                .as_ref()
                 .map_or_else(|| language(id), |(_, language)| (*language).into())
                 .trim_end_matches(" (Whisper)"),
             game.as_mut(),
@@ -902,11 +866,44 @@ pub fn run(
     result
 }
 
+impl Voices {
+    fn configure(&self, command: &mut Command, id: &str, cache: &Path, explicit_language: bool) {
+        // Never inherit a library, a reader, a default or a private Link from the shell.
+        for key in [
+            "BOUBOU_LINK_KEY",
+            "BOUBOU_BIN",
+            "BOUBOU_KEY",
+            "BOUBOU_VOICES_DIR",
+            "BOUBOU_VOICES",
+            "BOUBOU_VOICE",
+            "BOUBOU_CLONER",
+            "BOUBOU_VOXCPM",
+            "BOUBOU_OMNIVOICE",
+            "BOUBOU_REPLY_LANGUAGE",
+        ] {
+            command.env_remove(key);
+        }
+        if !self.readers.is_empty() {
+            command.env("BOUBOU_VOICES", library::folder(cache));
+            command.envs(self.readers.iter().copied());
+        }
+        if let Some(voice) = &self.selected {
+            if id.starts_with("qwen3-tts:") && !library::built_in(&voice.0) {
+                command.env("BOUBOU_VOICE", &voice.0);
+            }
+            let (options, language) = speech(id, voice, explicit_language);
+            command.args(options);
+            if let Some(language) = language {
+                command.env("BOUBOU_REPLY_LANGUAGE", language);
+            }
+        }
+    }
+}
+
 /// The speech options and any fixed reply language that replaces the profile's default.
 fn speech(
     id: &str,
     voice: &profiles::Voice,
-    cloned: &[profiles::Voice],
     explicit_language: bool,
 ) -> (Vec<String>, Option<&'static str>) {
     let (name, language) = (voice.0.as_str(), voice.1);
@@ -942,7 +939,7 @@ fn speech(
     } else {
         // The runner finds a cloned voice by its name instead of a speaker option.
         let mut options = Vec::new();
-        if !cloned.iter().any(|(clone, _)| clone == name) {
+        if library::built_in(name) {
             options.extend(["--qwen3_tts_speaker", name]);
         }
         if explicit_language {
@@ -963,7 +960,7 @@ pub const CLONE: &str = "qwen3-tts:clone";
 
 /// Opens the runner's page in a browser, where a person clones a voice into `voices`, until
 /// Ctrl+C. The page lists the folder through `boubou voices`, with the commands for each voice.
-pub fn clone(cache: &Path, voices: &Path) -> Result<()> {
+pub fn clone(cache: &Path, voices: &Path, setup: &Voices) -> Result<()> {
     use std::{
         io::Read,
         sync::{
@@ -973,7 +970,7 @@ pub fn clone(cache: &Path, voices: &Path) -> Result<()> {
     };
 
     library::ready(voices)?;
-    let installed = prepare(CLONE, None, cache, false)?;
+    let installed = prepare(CLONE, setup, cache, false)?;
     let stopped = Arc::new(AtomicBool::new(false));
     let flag = stopped.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
@@ -991,7 +988,7 @@ pub fn clone(cache: &Path, voices: &Path) -> Result<()> {
         .env("BOUBOU_VOICES", voices)
         .env(
             "BOUBOU_CLONER",
-            cloner(CLONE, cache).context("No Base weights clone here.")?,
+            base(library::model()).context("No Base weights clone here.")?,
         )
         // Fetched by `boubou voices --prepare` when a voice they read first speaks.
         .env("BOUBOU_VOXCPM", VOXCPM)
@@ -1023,10 +1020,9 @@ mod tests {
 
     #[test]
     fn a_model_lists_the_voices_a_text_can_name_with_its_own_first() {
-        let cloned = [("mom".to_owned(), "Chinese")];
-        let ids = |id, voice: Option<(&str, &'static str)>, cloned: &[profiles::Voice]| {
+        let ids = |id, voice: Option<(&str, &'static str)>| {
             let voice = voice.map(|(name, speaks)| (name.to_owned(), speaks));
-            let listed = voices(id, voice.as_ref(), cloned);
+            let listed = voices(id, voice.as_ref());
             let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
             let voices = listed["voices"].as_array().unwrap().iter();
             let ids = voices.map(|voice| voice["id"].as_str().unwrap().to_owned());
@@ -1034,67 +1030,112 @@ mod tests {
         };
         let small = "qwen3-tts:0.6b-customvoice";
         let whisper = "qwen3-tts:0.6b-customvoice-whisper";
-        assert_eq!(ids(small, None, &[]).len(), 9);
-        assert_eq!(ids(small, None, &[])[..3], ["aiden", "ryan", "ono_anna"]);
-        assert_eq!(ids(whisper, None, &[])[..2], ["vivian", "aiden"]);
-        let anna = ids(whisper, Some(("Ono_Anna", "Japanese")), &[]);
+        assert_eq!(ids(small, None).len(), 9);
+        assert_eq!(ids(small, None)[..3], ["aiden", "ryan", "ono_anna"]);
+        assert_eq!(ids(whisper, None)[..2], ["vivian", "aiden"]);
+        let anna = ids(whisper, Some(("Ono_Anna", "Japanese")));
         assert_eq!(anna[..3], ["ono_anna", "aiden", "ryan"]);
-        // Cloned voices follow the speakers, unless one speaks first.
-        assert_eq!(ids(small, None, &cloned)[8..], ["eric", "mom"]);
         assert_eq!(
-            ids(small, Some(("mom", "Chinese")), &cloned)[..2],
-            ["mom", "aiden"]
-        );
-        assert!(voices(small, None, &cloned).ends_with(
-            r#"{"id":"mom","languages":[{"code":"zh","title":"Chinese"}],"name":"mom"}]}"#
-        ));
-        assert_eq!(
-            voices(whisper, None, &[]).split_once(',').unwrap().0,
+            voices(whisper, None).split_once(',').unwrap().0,
             r#"{"voices":[{"id":"vivian""#
         );
-        assert!(voices(whisper, None, &[]).contains(
+        assert!(voices(whisper, None).contains(
             r#"{"id":"ono_anna","languages":[{"code":"ja","title":"Japanese"}],"name":"Ono_Anna"}"#
         ));
         assert_eq!(
-            voices("pocket-tts:french_24l", None, &cloned),
+            voices("pocket-tts:french_24l", None),
             r#"{"voices":[{"id":"default","languages":[{"code":"fr","title":"French"}],"name":"Default"}]}"#
         );
         let both =
             r#""languages":[{"code":"zh","title":"Chinese"},{"code":"en","title":"English"}]"#;
-        assert!(voices("chattts:whisper", None, &[]).contains(both));
-        assert_eq!(ids("kokoro:82m", None, &cloned), ["default"]);
+        assert!(voices("chattts:whisper", None).contains(both));
+        assert_eq!(ids("kokoro:82m", None), ["default"]);
         assert_eq!(
-            voices("kokoro:82m-whisper", None, &cloned),
-            voices("kokoro:82m", None, &cloned)
+            voices("kokoro:82m-whisper", None),
+            voices("kokoro:82m", None)
         );
         assert_eq!(
-            voices(
-                "kokoro:82m-whisper",
-                Some(&("hf_alpha".into(), "Hindi")),
-                &cloned
-            ),
+            voices("kokoro:82m-whisper", Some(&("hf_alpha".into(), "Hindi"))),
             r#"{"voices":[{"id":"hf_alpha","languages":[{"code":"hi","title":"Hindi"}],"name":"hf_alpha"}]}"#
         );
         // The speaker that speaks first is listed in the language --language named.
         assert!(
-            voices(whisper, Some(&("Ryan".into(), "German")), &[]).starts_with(
+            voices(whisper, Some(&("Ryan".into(), "German"))).starts_with(
                 r#"{"voices":[{"id":"ryan","languages":[{"code":"de","title":"German"}],"name":"Ryan"},{"id":"aiden","languages":[{"code":"en","title":"English"}]"#
             )
         );
         // Supertonic lists the voice --voice named, in the language --language named.
         assert_eq!(
-            voices("supertonic:3", Some(&("F1".into(), "Swedish")), &cloned),
+            voices("supertonic:3", Some(&("F1".into(), "Swedish"))),
             r#"{"voices":[{"id":"f1","languages":[{"code":"sv","title":"Swedish"}],"name":"F1"}]}"#
         );
         // Kokoro lists the voice --voice named, in that voice's language.
         assert_eq!(
-            voices(
-                "kokoro:82m-9b",
-                Some(&("ef_dora".into(), "Spanish")),
-                &cloned
-            ),
+            voices("kokoro:82m-9b", Some(&("ef_dora".into(), "Spanish"))),
             r#"{"voices":[{"id":"ef_dora","languages":[{"code":"es","title":"Spanish"}],"name":"ef_dora"}]}"#
         );
+    }
+
+    #[test]
+    fn serve_keeps_the_library_out_of_model_selection_and_the_runner() {
+        let cache = env::temp_dir().join(format!("boubou-private-{}", std::process::id()));
+        let folder = cache.join("voices");
+        library::keep(&folder, "sample", "th");
+        library::keep(&folder, "ryan", "en"); // Conflicts with a built-in speaker.
+        let model = profiles::Model::Modular("qwen3-tts:0.6b-customvoice");
+        let (whisper, selected) = model.voiced(Some("Sample"), None, &cache).unwrap();
+        assert!(super::whisper(whisper.id()));
+        let local = Voices::local(whisper.id(), selected.clone(), &cache);
+        assert_eq!(owners(whisper.id(), &local), [whisper.id(), VOXCPM]);
+        let mut command = Command::new("python3");
+        local.configure(&mut command, whisper.id(), &cache, false);
+        let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        assert_eq!(
+            vars[std::ffi::OsStr::new("BOUBOU_VOICE")].unwrap(),
+            "sample"
+        );
+        assert_eq!(vars[std::ffi::OsStr::new("BOUBOU_VOICES")].unwrap(), folder);
+
+        // A rename during startup must neither make the old choice public nor cause
+        // a built-in selection to rescan the library and repair the renamed entry.
+        fs::rename(folder.join("sample.wav"), folder.join("later.wav")).unwrap();
+        let private = Voices::serve(whisper, selected);
+        assert!(private.public.is_none());
+        let (_, selected) = model.voiced(Some("RyAn"), None, &cache).unwrap();
+        let built_in = Voices::serve(model, selected);
+        let list: serde_json::Value =
+            serde_json::from_str(built_in.public.as_ref().unwrap()).unwrap();
+        assert_eq!(list["voices"][0]["id"], "ryan");
+        assert_eq!(
+            list["voices"].as_array().unwrap().len(),
+            profiles::VOICES.len()
+        );
+        assert!(!folder.join("later.json").exists());
+        library::keep(&folder, "sample", "en");
+        for (model, setup) in [(whisper, private), (model, built_in)] {
+            assert_eq!(owners(model.id(), &setup), [model.id()]);
+            let mut worker = Command::new("python3");
+            for name in [
+                "BOUBOU_LINK_KEY",
+                "BOUBOU_VOICES",
+                "BOUBOU_VOICES_DIR",
+                "BOUBOU_VOICE",
+                "BOUBOU_CLONER",
+                "BOUBOU_VOXCPM",
+                "BOUBOU_OMNIVOICE",
+            ] {
+                worker.env(name, "sample");
+            }
+            setup.configure(&mut worker, model.id(), &cache, false);
+            assert!(worker.get_envs().all(|(_, value)| value.is_none()));
+            let args = worker.get_args().collect::<Vec<_>>();
+            if setup.public.is_some() {
+                assert_eq!(args, ["--qwen3_tts_speaker", "Ryan"]);
+            } else {
+                assert!(args.is_empty());
+            }
+        }
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]
@@ -1102,12 +1143,11 @@ mod tests {
         let cache = std::env::temp_dir().join(format!("boubou-speech-{}", std::process::id()));
         library::keep(&cache.join("voices"), "mom", "zh");
         library::keep(&cache.join("voices"), "nok", "th");
-        let cloned = clones(&cache);
         let options = |id, name, language, expected| {
             let (model, voice) = profiles::Model::Modular(id)
                 .voiced(Some(name), language, &cache)
                 .unwrap();
-            let (options, reply) = speech(model.id(), &voice.unwrap(), &cloned, language.is_some());
+            let (options, reply) = speech(model.id(), &voice.unwrap(), language.is_some());
             assert_eq!(reply, expected, "{id} {name}");
             options
         };
@@ -1177,7 +1217,8 @@ mod tests {
     fn cloned_voices_are_listed_and_bring_the_base_weights_of_their_size() {
         let cache = std::env::temp_dir().join(format!("boubou-clones-{}", std::process::id()));
         let small = "qwen3-tts:0.6b-customvoice-whisper";
-        assert_eq!(cloner(small, &cache), None);
+        let local = |id| owners(id, &Voices::local(id, None, &cache));
+        assert_eq!(local(small), [small]);
         let voices = cache.join("voices");
         library::keep(&voices, "mom", "zh");
         library::keep(&voices, "dad", "en");
@@ -1196,34 +1237,26 @@ mod tests {
         fs::rename(voices.join("mother.wav"), voices.join("mom.wav")).unwrap();
         fs::rename(voices.join("mother.json"), voices.join("mom.json")).unwrap();
         assert_eq!(clones(&cache), both);
-        assert_eq!(cloner(small, &cache), Some("qwen3-tts:0.6b-base"));
         let large = "qwen3-tts:1.7b-customvoice-27b";
-        assert_eq!(cloner(large, &cache), Some("qwen3-tts:1.7b-base"));
-        assert_eq!(cloner("kokoro:82m", &cache), None);
+        assert_eq!(local(small), [small, "qwen3-tts:0.6b-base"]);
+        assert_eq!(local(large), [large, "qwen3-tts:1.7b-base"]);
         // `boubou clone` speaks with the Base weights of the size this computer clones with.
-        let size = library::model();
-        assert_eq!(cloner(CLONE, &cache), base(size));
-        assert!(owners(CLONE, None, &cache).contains(&base(size).unwrap().to_owned()));
+        assert_eq!(local(CLONE), [CLONE, base(library::model()).unwrap()]);
         // VoxCPM2 comes once a voice speaks a language Qwen3-TTS does not, and only then.
-        assert_eq!(voxcpm(small, &cache), None);
         library::keep(&voices, "nok", "th");
         assert_eq!(clones(&cache)[2], ("nok".into(), "Thai"));
         for id in [small, large, CLONE] {
-            assert_eq!(voxcpm(id, &cache), Some(VOXCPM), "{id}");
+            assert!(local(id).contains(&VOXCPM.to_owned()), "{id}");
         }
-        assert_eq!(voxcpm("kokoro:82m", &cache), None);
-        let owned = owners(small, None, &cache);
-        assert!(
-            owned.contains(&"qwen3-tts:0.6b-base".to_owned()) && owned.contains(&VOXCPM.to_owned())
-        );
+        assert_eq!(local("kokoro:82m"), ["kokoro:82m"]);
+        assert_eq!(local(small), [small, "qwen3-tts:0.6b-base", VOXCPM]);
         // With only such voices, no Base weights are fetched.
         for name in ["mom", "dad"] {
             for extension in ["wav", "json"] {
                 fs::remove_file(voices.join(format!("{name}.{extension}"))).unwrap();
             }
         }
-        assert_eq!(cloner(small, &cache), None);
-        assert_eq!(voxcpm(small, &cache), Some(VOXCPM));
+        assert_eq!(local(small), [small, VOXCPM]);
         assert_eq!(
             ["Chinese", "Thai", "Cantonese"].map(reader),
             [Reader::Qwen, Reader::VoxCpm, Reader::OmniVoice]
@@ -1309,7 +1342,11 @@ mod tests {
         fs::write(root.join("models.json"), files.to_string())?;
         let paths = |voice: Option<&str>| -> Result<Vec<String>> {
             let voice = voice.map(|name| (name.to_owned(), "French"));
-            let files = needed(id, voice.as_ref(), &cache, &root)?;
+            let files = needed(
+                id,
+                &Voices::serve(profiles::Model::Modular(id), voice),
+                &root,
+            )?;
             Ok(files
                 .into_iter()
                 .map(|f| f.path.display().to_string())
@@ -1321,7 +1358,10 @@ mod tests {
             assert_eq!(paths(Some("lola"))?, ["model", "estelle", "lola"]);
             let phonon = ("Zoey".to_owned(), "English");
             assert_eq!(
-                owners("phonon:31m-en", Some(&phonon), &cache),
+                owners(
+                    "phonon:31m-en",
+                    &Voices::local("phonon:31m-en", Some(phonon), &cache)
+                ),
                 ["phonon:31m-en"]
             );
             Ok(())
