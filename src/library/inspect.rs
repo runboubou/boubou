@@ -60,18 +60,18 @@ impl Version {
     }
 }
 
-// Only an absent setting selects the default. A damaged setting might otherwise
-// direct the owner to a different recording with the same name.
-fn saved_folder() -> Result<PathBuf> {
-    let data = data()?;
+// Only an absent setting selects the default. Keep the version too, so changing
+// the choice and restoring the same path during inspection is still detected.
+fn saved_folder(data: &Path) -> Result<(PathBuf, Option<Version>)> {
     let setting = data.join(SETTING);
     let version = match setting.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(data.join("voices")),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((data.join("voices"), None)),
         other => Version::of(other?)?,
     };
     let bytes = version.read(&setting)?;
     ensure!(Version::at(&setting)? == version, CHANGED);
-    saved_path(std::str::from_utf8(&bytes)?).context("Expected an absolute folder")
+    let path = saved_path(std::str::from_utf8(&bytes)?).context("Expected an absolute folder")?;
+    Ok((path, Some(version)))
 }
 
 fn opaque(fields: impl Serialize) -> Result<String> {
@@ -137,10 +137,10 @@ pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
     let select = || {
         chosen
             .clone()
-            .map_or_else(saved_folder, Ok)
+            .map_or_else(|| saved_folder(&data()?), |path| Ok((path, None)))
             .context("Cannot read the saved voice folder. Choose one with --voices-dir")
     };
-    let folder = select()?;
+    let (folder, setting) = select()?;
     let wav = folder.join(format!("{name}.wav"));
     let metadata = folder.join(format!("{name}.json"));
     // Check both names before either read and again after consuming both files. A
@@ -187,7 +187,7 @@ pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
         reader,
     ))?;
     ensure!(
-        select()? == folder && versions()? == (audio, words),
+        select()? == (folder, setting) && versions()? == (audio, words),
         CHANGED
     );
     if json {
@@ -214,4 +214,20 @@ pub fn inspect(chosen: Option<PathBuf>, name: &str, json: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn replacing_the_saved_choice_breaks_an_inspection_even_if_the_path_matches() {
+    let data = std::env::temp_dir().join(format!("boubou-saved-choice-{}", std::process::id()));
+    fs::create_dir(&data).unwrap();
+    let setting = data.join(SETTING);
+    let read = || saved_folder(&data).unwrap();
+    let absent = read();
+    let choice = format!("{}\n", absent.0.display());
+    super::write(&setting, choice.as_bytes()).unwrap();
+    let selected = read();
+    assert!(selected != absent && selected == read());
+    super::write(&setting, choice.as_bytes()).unwrap();
+    assert!(read() != selected);
+    fs::remove_dir_all(data).unwrap();
 }
