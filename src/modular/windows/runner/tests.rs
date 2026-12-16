@@ -1,6 +1,6 @@
 use super::*;
 use crate::windows::capture::hold::Outcome;
-use crate::windows::turn::{self, FakeSink, Spoken};
+use crate::windows::turn::{Conversation, FakeSink, Spoken};
 use cpal::{InputCallbackInfo, InputStreamTimestamp, SampleFormat, SupportedBufferSize};
 use std::net::Ipv4Addr;
 
@@ -615,21 +615,26 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         instant: true,
         ..FakeSink::default()
     };
-    let spoken = turn::speak(owner, &mut speaker, "Count to two.");
-    if name == "session-crash" {
-        failure(spoken.map(drop), "status 42", secrets);
-        return Ok(());
-    }
-    assert_eq!(
-        spoken?,
-        Spoken {
-            text: "One, two.".into(),
-            interrupted: false,
+    let mut talk = Conversation::new(Instant::now());
+    let turns = if name == "session-typed" { 2 } else { 1 };
+    let mut pcm = Vec::new();
+    for _ in 0..turns {
+        let spoken = talk.speak(owner, &mut speaker, "Count to two.");
+        if name == "session-crash" {
+            failure(spoken.map(drop), "status 42", secrets);
+            return Ok(());
         }
-    );
-    let mut pcm = vec![i16::MIN, -1, 0, 1, i16::MAX];
-    pcm.extend([7; 4_800]);
-    pcm.extend([-7; 2_401]);
+        assert_eq!(
+            spoken?,
+            Spoken {
+                text: "One, two.".into(),
+                interrupted: false,
+            }
+        );
+        pcm.extend([i16::MIN, -1, 0, 1, i16::MAX]);
+        pcm.extend([7; 4_800]);
+        pcm.extend([-7; 2_401]);
+    }
     assert_eq!(speaker.played, pcm);
     assert!(speaker.writes.iter().all(|&n| n <= 2_400));
     assert!(owner.read()?.is_none());
