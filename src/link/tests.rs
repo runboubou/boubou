@@ -1897,7 +1897,7 @@ fn a_live_mailbox_finishes_without_sending_an_action_proposal() {
             .iter()
             .find(|value| value["t"] == kind && value["s"] == s)
             .unwrap();
-        Message::parse(&value.to_string()).unwrap().body
+        Message::parse_for(&value.to_string(), 1).unwrap().body
     };
     for (loss, paused, numbered, answer) in [
         (true, false, true, true),
