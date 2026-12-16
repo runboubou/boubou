@@ -118,9 +118,13 @@ See the [Realtime mapping](docs/link.md#realtime-mapping) for app context, event
 
 ## Realtime voice
 
-Public Realtime conversations use the voice selected when Boubou started. You can set audio formats, instructions and tools. Omit `audio.output.voice` and the legacy `voice` field in both `session.update` and `response.create`. A `null` voice has the same effect as omitting it.
+Public Realtime clients cannot select a voice. Boubou uses the startup voice by default. When the language changes, Kokoro can switch to that language's default speaker.
 
-A name, custom voice object or other non-null value rejects the entire event. No settings change and no reply starts. The `error` event carries `error.code` of `unsupported_parameter`, the full field path in `error.param` (for example, `response.audio.output.voice`) and your event ID in `error.event_id` if supplied. Remove the field and resend on the same connection.
+You can set audio formats, instructions and tools. Omit `session.audio.output.voice` and `session.voice` in `session.update`, and `response.audio.output.voice` and `response.voice` in `response.create`. A `null` voice has the same effect as omitting it.
+
+Boubou rejects the entire event for a name, custom voice object or any other non-null voice value. No settings change and no new reply starts. The `error` event carries `unsupported_parameter` in `error.code`, the full field path in `error.param` and your `event_id` in `error.event_id` if you supplied a string. Requesting a transcription session returns `invalid_session_type` in `error.type` even if you specify a voice.
+
+After `unsupported_parameter`, remove the voice fields and retry on the same connection. An active reply continues. Wait for its `response.done` before sending another `response.create`.
 
 Separate [HTTP readings](#audio-posts) and the [local game link](docs/link.md#realtime-mapping) keep their own voice choices.
 
