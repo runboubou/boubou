@@ -630,6 +630,18 @@ async def check_interruptions(outcome):
         assert all(event.get("response_id", response_id) == response_id for event in events), events
         return events
 
+    def disconnect():
+        # With no VAD or STT here, pass SESSION_END to the first worker ourselves.
+        websocket_router._release_session(unit, session)
+        prompts.put(unit.input_queue.get_nowait())
+
+    async def reconnect():
+        nonlocal session
+        await asyncio.wait_for(asyncio.gather(*websocket_router._release_tasks), 3)
+        assert unit.session is None and wire.empty()
+        session = service.register()
+        unit.session = pipeline_unit.SessionState(transport=transport, session_id=session)
+
     async def speak(name, line):
         await send("boubou.link.speak", key=LINK_KEY, event_id=name, text=line)
         event, = await until("response.created")
@@ -670,11 +682,24 @@ async def check_interruptions(outcome):
                     assert not state.in_response and not state.response_pending and state.current_response_key is None
                     assert prompts.empty() and dequeued.empty() and not log
 
-        for name, fields in (("normal", {}), ("next", {"audio": {"output": {"voice": None}}})):
-            events = await done(await create(name, input=[message], tools=[tool], **fields), "completed")
+        # Reject another choice while a valid reply is in flight, without cancelling it.
+        request = await create("preparing", input=[message], tools=[tool])
+        assert await asyncio.to_thread(preparing.wait, 3)
+        await send("response.create", response={"voice": "Luna"})
+        event, = await until("error")
+        assert event["error"]["code"] == "unsupported_parameter" and event["error"].get("event_id") is None
+        assert state.current_response_id == request
+        resume.set()
+        first = await done(request, "completed")
+
+        disconnect()
+        await reconnect()
+        assert not service._state(session).runtime_config.session.tools
+        second = await done(await create("next", input=[message], audio={"output": {"voice": None}}), "completed")
+        for events in (first, second):
             assert any(event["type"] == "response.output_audio.delta" for event in events)
             assert events[-1]["response"]["audio"]["output"]["voice"] is None
-        assert log == ["model normal", ("normal", "startup"), "model next", ("next", "startup")]
+        assert log == ["model preparing", ("preparing", "startup"), "model next", ("next", "startup")]
 
     async def check_link(message):
         from speech_to_speech.TTS.openai_compatible_handler import OpenAICompatibleTTSHandler
@@ -730,7 +755,6 @@ async def check_interruptions(outcome):
         assert pcm(events) == pcm(normal) and log[-2:] == ["model next", ("next", "Luna")]
 
     async def run(timer):
-        nonlocal session
         tool = dict(type="function", name="lookup", parameters=dict(type="object", properties={}))
         await send("session.update", session=dict(type="realtime", tools=[tool]))
         await until("session.updated")
@@ -762,21 +786,17 @@ async def check_interruptions(outcome):
             error, = await until("error")
             assert error["error"]["event_id"] == "busy" and "Never read." not in str(error)
         if outcome == "link disconnect":
-            # With no VAD or STT in this fixture, pass SESSION_END to the first
-            # worker ourselves. The unit stays claimed until the voice drains.
+            # The unit stays claimed until the voice drains.
             previous = unit.session
-            websocket_router._release_session(unit, session)
-            prompts.put(unit.input_queue.get_nowait())
+            disconnect()
             assert await asyncio.to_thread(cancelled.wait, 3)
             release_decoder.set()
             assert await asyncio.to_thread(joining.wait, 3)
             assert unit.session is previous and not previous.drained.is_set()
             release_producer.set()
-            await asyncio.wait_for(asyncio.gather(*websocket_router._release_tasks), 3)
-            assert previous.drained.is_set() and unit.session is None and wire.empty()
+            await reconnect()
+            assert previous.drained.is_set()
             timer.return_value.cancel.assert_called_once()
-            session = service.register()
-            unit.session = pipeline_unit.SessionState(transport=transport, session_id=session)
             events = await done(await create("next"), "completed")
             assert any(event["type"] == "response.output_audio.delta" for event in events)
             assert log[-2:] == ["model next", "speech next"], log
