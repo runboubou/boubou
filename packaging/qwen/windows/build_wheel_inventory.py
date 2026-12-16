@@ -105,7 +105,8 @@ def metadata(archive, wheel, files):
     name, version, *tags = wheel.removesuffix(".whl").split("-")
     directory = f"{name}-{version}.dist-info"
     path = f"{directory}/METADATA"
-    if [f for f in files if re.fullmatch(r"[^/]+\.dist-info/METADATA", f)] != [path]:
+    roots = {member.partition("/")[0] for member in files}
+    if path not in files or {root for root in roots if root.lower().endswith(".dist-info")} != {directory}:
         raise ValueError(f"Missing or ambiguous METADATA: {wheel}")
     headers = Parser().parsestr(archive.read(path).decode("utf-8"), headersonly=True)
     if (headers.defects or len(headers.get_all("Name", [])) != 1
@@ -124,8 +125,12 @@ def metadata(archive, wheel, files):
     expanded = ["-".join(tag) for tag in product(*(part.split(".") for part in tags))]
     if info.defects or sorted(info.get_all("Tag", [])) != sorted(expanded):
         raise ValueError(f"WHEEL tags do not match filename: {wheel}")
-    if canonical(name) == "scikit-learn" and not REMOVED.union({LOADER}).issubset(files):
-        raise ValueError("Missing scikit-learn preload files")
+    preload = REMOVED | {LOADER}
+    if canonical(name) == "scikit-learn":
+        if not preload.issubset(files):
+            raise ValueError("Missing scikit-learn preload files")
+    elif not preload.isdisjoint(files):
+        raise ValueError(f"Unexpected scikit-learn preload files: {wheel}")
     return headers, directory
 
 

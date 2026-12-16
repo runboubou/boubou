@@ -187,18 +187,27 @@ class WheelInventoryTest(unittest.TestCase):
         for name, content, reason in (
             ("h11-1.dist-info/METADATA", b"Metadata-Version: 2.4\nName: other\nVersion: 1", "metadata mismatch"),
             ("other-1.dist-info/METADATA", b"ambiguous", "ambiguous METADATA"),
+            ("other-1.DIST-INFO/metadata", b"alias", "ambiguous METADATA"),
+            ("cpu-2+cpu.dist-info/licenses/extra", b"foreign", "ambiguous METADATA"),
             ("h11-1.dist-info/licenses/nested/TERMS", b"", "Empty notice"),
             ("../escape", b"bad", "Unsafe"),
             ("h11/COM1  .md", b"bad", "Unsafe"),
             ("h11/__INIT__.py", b"alias", "duplicate ZIP"),
             ("h11/vendor", b"file and directory", "Ambiguous ZIP"),
             ("CPU/Core.dll", b"dll", "Ambiguous package file"),
-            ("sklearn/.libs/vcomp140.dll", b"dll", "Ambiguous package file"),
+            ("cpu/test.onnx", b"model", "Ambiguous package file"),
+            ("sklearn/.libs/vcomp140.dll", b"dll", "Unexpected scikit-learn preload"),
+            ("sklearn/_distributor_init.py", LOADER, "Unexpected scikit-learn preload"),
             ("boubou_voice.py", b"helper", "Ambiguous package file"),
         ):
             with self.subTest(name=name), patch.dict(self.files[PURE], {name: content}):
                 self.write_wheels()
                 self.reject(reason)
+
+    def test_scikit_learn_must_own_the_preload_inputs(self):
+        del self.files[SKLEARN]["sklearn/.libs/msvcp140.dll"]
+        self.write_wheels()
+        self.reject("Missing scikit-learn preload")
 
     def test_windows_aliases_at_the_package_roots(self):
         listing = Path.iterdir
