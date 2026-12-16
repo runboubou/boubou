@@ -1,10 +1,15 @@
-use crate::{Output, profiles::Profile, voice::MAX_TURN_SAMPLES};
+use crate::{
+    Output,
+    backend::{Channel, context_error},
+    profiles::Profile,
+    voice::MAX_TURN_SAMPLES,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::ErrorKind,
-    net::TcpStream,
+    os::unix::net::UnixStream,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -46,8 +51,8 @@ enum Phase {
 
 pub struct Realtime {
     profile: &'static Profile,
-    socket: Option<WebSocket<TcpStream>>,
-    address: String,
+    socket: Option<WebSocket<UnixStream>>,
+    channel: Arc<Channel>,
     phase: Phase,
     between_visits: bool,
     context_tokens: usize,
@@ -60,14 +65,19 @@ pub struct Realtime {
 }
 
 impl Realtime {
-    pub fn connect(address: &str, profile: &'static Profile, stopped: &AtomicBool) -> Result<Self> {
+    pub fn connect(
+        channel: &Arc<Channel>,
+        profile: &'static Profile,
+        stopped: &AtomicBool,
+    ) -> Result<Self> {
         crate::check_cancel(stopped)?;
-        let stream = TcpStream::connect_timeout(&address.parse()?, Duration::from_secs(1))
+        let stream = channel
+            .stream()
             .context("Cannot connect to the local Liquid backend")?;
-        stream.set_nonblocking(true)?;
+        crate::check_cancel(stopped)?;
         stream.set_write_timeout(Some(Duration::from_secs(3)))?;
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut handshake = tungstenite::client(format!("ws://{address}/v1/realtime"), stream);
+        let mut handshake = tungstenite::client("ws://localhost/v1/realtime", stream);
         let (socket, _) = loop {
             crate::check_cancel(stopped)?;
             ensure!(
@@ -93,7 +103,7 @@ impl Realtime {
         let mut this = Self {
             profile,
             socket: Some(socket),
-            address: address.to_owned(),
+            channel: channel.clone(),
             phase: Phase::Idle,
             between_visits: false,
             context_tokens: SESSION_OVERHEAD_TOKENS,
@@ -187,7 +197,7 @@ impl Realtime {
 
     fn renew(&mut self) -> Result<()> {
         let mut socket = self.socket.take().context("Liquid connection is missing")?;
-        let address = self.address.clone();
+        let channel = self.channel.clone();
         let profile = self.profile;
         let stopped = Arc::new(AtomicBool::new(false));
         let signal = stopped.clone();
@@ -199,7 +209,7 @@ impl Realtime {
             .spawn(move || {
                 let _ = socket.close(None);
                 drop(socket);
-                let session = Self::connect(&address, profile, &signal)
+                let session = Self::connect(&channel, profile, &signal)
                     .context("Cannot renew Liquid context")?;
                 Ok((session, since.elapsed()))
             })
@@ -331,9 +341,9 @@ impl Realtime {
         self.interrupted = true;
         if let Phase::Generating { id, .. } = &self.phase {
             let id = id.clone();
-            crate::trace("response.cancel.send", format_args!("id={id:?}"));
+            crate::trace("response.cancel.send", format_args!(""));
             self.send(json!({"type":"response.cancel"}))?;
-            crate::trace("response.cancel.sent", format_args!("id={id:?}"));
+            crate::trace("response.cancel.sent", format_args!(""));
             let now = Instant::now();
             self.phase = Phase::Cancelling {
                 id,
@@ -405,7 +415,7 @@ impl Realtime {
     fn process(&mut self, event: Value) -> Result<Option<Output>> {
         let kind = event["type"].as_str().unwrap_or_default();
         if kind == "error" {
-            bail!("Liquid: {}", event["error"]["message"]);
+            return Err(self.engine_error(&event));
         }
         if kind == "response.created" {
             let new_id = event["response"]["id"]
@@ -413,7 +423,7 @@ impl Realtime {
                 .context("Response is missing its ID")?;
             crate::trace(
                 "response.created",
-                format_args!("id={new_id} cancelling={}", self.cancelling()),
+                format_args!("cancelling={}", self.cancelling()),
             );
             match &mut self.phase {
                 Phase::Generating { id, .. } | Phase::Cancelling { id, .. } => {
@@ -435,10 +445,7 @@ impl Realtime {
         };
         if expected.is_none() || id != expected {
             if kind == "response.done" {
-                crate::trace(
-                    "response.drop_mismatched",
-                    format_args!("kind={kind} id={id:?} expected={expected:?}"),
-                );
+                crate::trace("response.drop_mismatched", format_args!(""));
             }
             return Ok(None);
         }
@@ -447,7 +454,7 @@ impl Realtime {
             let status = event["response"]["status"].as_str().unwrap_or_default();
             ensure!(
                 status == "completed" || status == "cancelled",
-                "Liquid response failed (status: {status})"
+                "Liquid did not complete the response"
             );
             if let Some(tokens) = event["response"]["usage"]["output_tokens"]
                 .as_u64()
@@ -470,7 +477,7 @@ impl Realtime {
             crate::trace(
                 "response.done",
                 format_args!(
-                    "id={id:?} status={status} cancelling={cancelled} audio_samples={} identical_replies={}",
+                    "status={status} cancelling={cancelled} audio_samples={} identical_replies={}",
                     self.audio_samples, self.identical_replies
                 ),
             );
@@ -495,14 +502,15 @@ impl Realtime {
                 Ok(Some(Output::Text(delta.to_owned())))
             }
             "response.output_audio.delta" => {
-                let bytes =
-                    STANDARD.decode(event["delta"].as_str().context("Invalid audio delta")?)?;
+                let bytes = STANDARD
+                    .decode(event["delta"].as_str().context("Invalid audio delta")?)
+                    .map_err(|_| anyhow!("Liquid returned invalid base64 audio"))?;
                 ensure!(
                     bytes.len() % 2 == 0,
                     "Liquid returned an incomplete PCM16 sample"
                 );
                 if self.audio_samples == 0 {
-                    crate::trace("response.first_audio", format_args!("id={id:?}"));
+                    crate::trace("response.first_audio", format_args!(""));
                 }
                 self.audio_samples += bytes.len() / 2;
                 Ok(Some(Output::Audio(
@@ -519,6 +527,17 @@ impl Realtime {
         }
     }
 
+    fn engine_error(&self, event: &Value) -> anyhow::Error {
+        // Engine error strings can echo the request.
+        if event["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("the conversation does not fit in the context"))
+        {
+            return context_error(self.profile);
+        }
+        anyhow!("Liquid rejected the realtime request")
+    }
+
     fn wait_for(&mut self, kind: &str, stopped: &AtomicBool) -> Result<Value> {
         let started = Instant::now();
         loop {
@@ -529,7 +548,7 @@ impl Realtime {
             );
             if let Some(event) = self.read()? {
                 if event["type"] == "error" {
-                    bail!("Liquid: {}", event["error"]["message"]);
+                    return Err(self.engine_error(&event));
                 }
                 if event["type"] == kind {
                     return Ok(event);
@@ -599,9 +618,9 @@ mod tests {
     const AUDIO_SAMPLES_PER_TOKEN: usize = DEFAULT.audio_samples_per_token;
     const MAX_AUDIO_INPUT_TOKENS: usize = MAX_TURN_SAMPLES.div_ceil(AUDIO_SAMPLES_PER_TOKEN);
     use super::*;
-    use std::{net::TcpListener, thread};
+    use std::{os::unix::net::UnixListener, thread};
 
-    fn accept_mock(listener: TcpListener) -> TcpStream {
+    fn accept_mock(listener: UnixListener) -> UnixStream {
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
@@ -632,8 +651,7 @@ mod tests {
     fn startup_cancellation_covers_handshake_and_session_initialization() {
         use std::sync::{Arc, atomic::Ordering};
         for stage in 0..3 {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap().to_string();
+            let (address, listener) = Channel::mock();
             let stopped = Arc::new(AtomicBool::new(false));
             let signal = stopped.clone();
             let server = std::thread::spawn(move || {
@@ -669,10 +687,9 @@ mod tests {
         }
     }
     fn mock_server(
-        work: impl FnOnce(WebSocket<TcpStream>) + Send + 'static,
-    ) -> (String, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap().to_string();
+        work: impl FnOnce(WebSocket<UnixStream>) + Send + 'static,
+    ) -> (Arc<Channel>, thread::JoinHandle<()>) {
+        let (address, listener) = Channel::mock();
         let worker = thread::spawn(move || {
             let stream = accept_mock(listener);
             let mut ws = tungstenite::accept(stream).unwrap();
@@ -781,13 +798,13 @@ mod tests {
         server.join().expect("Mock server assertions failed");
     }
 
-    fn context_event(ws: &mut WebSocket<TcpStream>, kind: &str) -> Value {
+    fn context_event(ws: &mut WebSocket<UnixStream>, kind: &str) -> Value {
         let event: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(event["type"], kind);
         event
     }
 
-    fn context_session_ready(ws: &mut WebSocket<TcpStream>, profile: &Profile) {
+    fn context_session_ready(ws: &mut WebSocket<UnixStream>, profile: &Profile) {
         ws.send(Message::Text(
             json!({"type":"session.created","session":{"audio":{
                 "input":{"format":{"rate":16000}},"output":{"format":{"rate":24000}}
@@ -809,13 +826,13 @@ mod tests {
         .unwrap();
     }
 
-    fn context_session(listener: &TcpListener) -> WebSocket<TcpStream> {
+    fn context_session(listener: &UnixListener) -> WebSocket<UnixStream> {
         let mut ws = tungstenite::accept(accept_mock(listener.try_clone().unwrap())).unwrap();
         context_session_ready(&mut ws, &DEFAULT);
         ws
     }
 
-    fn context_reply(ws: &mut WebSocket<TcpStream>, id: usize) {
+    fn context_reply(ws: &mut WebSocket<UnixStream>, id: usize) {
         for event in [
             json!({"type":"response.created","response":{"id":id.to_string()}}),
             json!({"type":"response.done","response":{"id":id.to_string(),"status":"completed",
@@ -856,8 +873,7 @@ mod tests {
     #[test]
     fn phone_turns_share_one_session_until_disconnect_even_with_partial_input() {
         for profile in [&DEFAULT, &crate::profiles::OMNI] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap().to_string();
+            let (addr, listener) = Channel::mock();
             let server = thread::spawn(move || {
                 for (turns, partial) in [(2, false), (0, true), (1, false), (0, false)] {
                     let mut ws =
@@ -913,8 +929,7 @@ mod tests {
 
     #[test]
     fn phone_handoff_drains_a_slow_cancellation_before_sending_the_next_turn() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let (addr, listener) = Channel::mock();
         let server = thread::spawn(move || {
             let mut old = context_session(&listener);
             context_event(&mut old, "input_audio_buffer.append");
@@ -972,8 +987,7 @@ mod tests {
             instructions: "Use the selected profile.",
             ..DEFAULT
         };
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap().to_string();
+        let (address, listener) = Channel::mock();
         let server = thread::spawn(move || {
             for session in 0..2 {
                 let mut ws =
@@ -1154,8 +1168,7 @@ mod tests {
 
     #[test]
     fn repeated_turns_renew_sessions_beyond_the_context_window() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let (addr, listener) = Channel::mock();
         let server = thread::spawn(move || {
             let mut completed = 0;
             let mut sessions = 0;
@@ -1204,8 +1217,7 @@ mod tests {
 
     #[test]
     fn delayed_renewal_keeps_capture_responsive_and_queued_turns_separate() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let (addr, listener) = Channel::mock();
         let (arrived, waiting) = std::sync::mpsc::channel();
         let (resume, resumed) = std::sync::mpsc::channel();
         let server = thread::spawn(move || {
@@ -1268,8 +1280,7 @@ mod tests {
     #[test]
     fn renewal_failure_is_reported_and_drop_cancels_its_initialization() {
         for (fail, visit) in [(false, false), (true, false), (true, true), (false, true)] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap().to_string();
+            let (addr, listener) = Channel::mock();
             let (arrived, waiting) = std::sync::mpsc::channel();
             let server = thread::spawn(move || {
                 let mut old = context_session(&listener);
@@ -1310,7 +1321,8 @@ mod tests {
                         Ok(output) => assert_eq!(output, None),
                     }
                 };
-                assert!(format!("{error:#}").contains("Renewal rejected"));
+                assert!(format!("{error:#}").contains("Cannot renew Liquid context"));
+                assert!(!format!("{error:#}").contains("Renewal rejected"));
                 assert!(client.ready_for_audio().is_err());
             } else if visit {
                 let Phase::Renewing { since, .. } = &mut client.phase else {
@@ -1331,8 +1343,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_replaced_socket_never_receives_the_next_phone_visit() {
+        let (channel, listener) = Channel::mock();
+        let path = listener
+            .local_addr()
+            .unwrap()
+            .as_pathname()
+            .unwrap()
+            .to_owned();
+        let server = thread::spawn(move || {
+            let mut old = context_session(&listener);
+            assert!(matches!(old.read().unwrap(), Message::Close(_)));
+        });
+        let mut client = Realtime::connect(&channel, &DEFAULT, &AtomicBool::new(false)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // Even a replacement with the same peer PID must not receive the handshake.
+        let other = UnixListener::bind(&path).unwrap();
+        other.set_nonblocking(true).unwrap();
+        client.end_visit().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.poll().is_ok() {
+            assert!(Instant::now() < deadline);
+        }
+        assert!(client.ready_for_audio().is_err());
+        assert!(channel.token_count("sample").is_err());
+        assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        server.join().unwrap();
+        drop((client, channel));
+        assert!(path.exists(), "Cleanup removed another listener");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn errors_and_invalid_statuses_cannot_echo_private_text() {
+        let (channel, server) = mock_server(|mut ws| {
+            assert!(matches!(ws.read().unwrap(), Message::Close(_)));
+        });
+        let mut client = Realtime::connect(&channel, &DEFAULT, &AtomicBool::new(false)).unwrap();
+        let secret = "private https://example.invalid/?key=sentinel";
+        client.phase = Phase::Generating {
+            id: Some("selected".into()),
+            since: Instant::now(),
+        };
+        for event in [
+            json!({"type":"error","error":{"message":secret}}),
+            json!({"type":"response.done","response":{"id":"selected","status":secret}}),
+        ] {
+            let error = client.process(event).unwrap_err();
+            assert!(!format!("{error:#}").contains("sentinel"));
+        }
+        let error = client
+            .process(json!({"type":"error","error":{
+                "message":"the conversation does not fit in the context"
+            }}))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("context capacity (32768 tokens)")
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+
     // Skips cancellation retries and playback notices, which depend on client timing.
-    fn skip_to(ws: &mut WebSocket<TcpStream>, kind: &str) -> Value {
+    fn skip_to(ws: &mut WebSocket<UnixStream>, kind: &str) -> Value {
         loop {
             let event: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
             if event["type"] == kind {
@@ -1345,7 +1422,7 @@ mod tests {
         }
     }
 
-    fn text_reply(ws: &mut WebSocket<TcpStream>, id: usize, text: &str, status: &str) {
+    fn text_reply(ws: &mut WebSocket<UnixStream>, id: usize, text: &str, status: &str) {
         for event in [
             json!({"type":"response.created","response":{"id":id.to_string()}}),
             json!({"type":"response.output_text.delta","response_id":id.to_string(),"delta":text}),
@@ -1368,8 +1445,7 @@ mod tests {
             ("You're very welcome! Have a great day!", false),
             ("You're very welcome. Have a great day.", false),
         ];
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let (addr, listener) = Channel::mock();
         let server = thread::spawn(move || {
             let mut ws = context_session(&listener);
             for (id, (text, cancelled)) in REPLIES.iter().enumerate() {
@@ -1495,8 +1571,12 @@ mod tests {
             let assets = crate::assets::prepare(profile, &cache, true).unwrap();
             let backend =
                 crate::backend::Backend::start(&assets, &cache, &AtomicBool::new(false)).unwrap();
-            let mut client =
-                Realtime::connect(&backend.address, profile, &AtomicBool::new(false)).unwrap();
+            let mut client = Realtime::connect(
+                backend.realtime().unwrap(),
+                profile,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
             client
                 .text_turn("Count slowly from one to one hundred. Say every number.")
                 .unwrap();
@@ -1540,9 +1620,22 @@ mod tests {
             assert!(samples > 0, "Next turn produced no audio");
             assert!(
                 text.to_lowercase().contains("ready"),
-                "Unexpected next turn: {text}"
+                "Unexpected next turn"
             );
             eprintln!("{}: next turn produced {samples} audio samples", profile.id);
+            let old = backend.realtime().unwrap().clone();
+            drop(client);
+            drop(backend);
+            let backend =
+                crate::backend::Backend::start(&assets, &cache, &AtomicBool::new(false)).unwrap();
+            assert!(old.stream().is_err());
+            let mut restarted = Realtime::connect(
+                backend.realtime().unwrap(),
+                profile,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert!(restarted.ready_for_audio().unwrap());
         }
     }
 
@@ -1555,36 +1648,18 @@ mod tests {
         let assets = crate::assets::prepare(&DEFAULT, &cache, true).unwrap();
         let backend =
             crate::backend::Backend::start(&assets, &cache, &AtomicBool::new(false)).unwrap();
-        let http = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
+        let channel = backend.realtime().unwrap();
         let prompt = format!(
             "Remember this code word: mango. Privacy marker: BOUBOU_PRIVACY_SENTINEL. The following is padding:{}\nReply only with the code word.",
             " ocean".repeat(9000)
         );
-        let tokens: Value = serde_json::from_str(
-            &http
-                .post(format!("http://{}/tokenize", backend.address))
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(json!({"content": prompt, "add_special": false}).to_string())
-                .send()
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .text()
-                .unwrap(),
-        )
-        .unwrap();
-        let token_count = tokens["tokens"].as_array().unwrap().len();
+        let token_count = channel.token_count(&prompt).unwrap();
         assert!(
             token_count > 8192,
             "The regression must cross the old capacity"
         );
         assert!(token_count + 2048 < DEFAULT.context_tokens);
-        let mut chat =
-            Realtime::connect(&backend.address, &DEFAULT, &AtomicBool::new(false)).unwrap();
+        let mut chat = Realtime::connect(channel, &DEFAULT, &AtomicBool::new(false)).unwrap();
         let rounds = DEFAULT.context_tokens / token_count + 2;
         let mut renewals = 0;
         for _ in 0..rounds {
@@ -1611,20 +1686,14 @@ mod tests {
                 }
                 assert!(
                     reply.to_lowercase().contains("mango"),
-                    "Lost conversation context: {reply}"
+                    "Lost conversation context"
                 );
                 assert!(audio_samples > 0, "No speech across context renewal");
             }
         }
         assert!(renewals > 0, "No context renewal occurred");
         assert!(rounds * token_count > DEFAULT.context_tokens);
-        assert!(
-            http.get(format!("http://{}/health", backend.address))
-                .send()
-                .unwrap()
-                .status()
-                .is_success()
-        );
+        assert!(channel.ready().unwrap());
         eprintln!(
             "CONTEXT_REGRESSION input_tokens={} context={} renewals={renewals} backend_alive=true",
             rounds * token_count,
@@ -1632,35 +1701,10 @@ mod tests {
         );
         drop(chat);
         drop(backend);
-        let log = std::fs::read_to_string(
-            cache
-                .join("logs")
-                .join(format!("backend-{}.log", std::process::id())),
-        )
-        .unwrap();
-        assert!(
-            !log.contains("BOUBOU_PRIVACY_SENTINEL"),
-            "Backend log persisted input text"
-        );
-        assert!(
-            !log.to_lowercase().contains("mango"),
-            "Backend log persisted a conversation word"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let metadata = std::fs::metadata(
-                cache
-                    .join("logs")
-                    .join(format!("backend-{}.log", std::process::id())),
-            )
-            .unwrap();
-            assert_eq!(
-                metadata.permissions().mode() & 0o077,
-                0,
-                "Backend diagnostics must be private"
-            );
-        }
+        let log = cache
+            .join("logs")
+            .join(format!("backend-{}.log", std::process::id()));
+        assert!(!log.exists(), "Liquid saved raw engine output");
     }
 
     #[test]
@@ -1744,8 +1788,12 @@ mod tests {
         let assets = crate::assets::prepare(&DEFAULT, &cache, true).unwrap();
         let backend =
             crate::backend::Backend::start(&assets, &cache, &AtomicBool::new(false)).unwrap();
-        let mut client =
-            Realtime::connect(&backend.address, &DEFAULT, &AtomicBool::new(false)).unwrap();
+        let mut client = Realtime::connect(
+            backend.realtime().unwrap(),
+            &DEFAULT,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         // Roughly 15-20 minutes of spoken conversation, enough to cross one context renewal.
         let turns = 3 * TURNS.len();
         let began = Instant::now();
@@ -1804,22 +1852,9 @@ mod tests {
         );
         assert!(renewals > 0, "The session never crossed a context renewal");
         assert!(interruptions > 0, "No reply was interrupted");
-        assert!(longest <= 2, "Replies looped: {replies:#?}");
-        assert!(
-            repeated * 10 < replies.len(),
-            "Too many repeated replies: {replies:#?}"
-        );
-        assert!(
-            reqwest::blocking::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap()
-                .get(format!("http://{}/health", backend.address))
-                .send()
-                .unwrap()
-                .status()
-                .is_success()
-        );
+        assert!(longest <= 2, "Replies looped");
+        assert!(repeated * 10 < replies.len(), "Too many repeated replies");
+        assert!(backend.realtime().unwrap().ready().unwrap());
     }
 
     #[test]
@@ -1837,8 +1872,12 @@ mod tests {
         let backend =
             crate::backend::Backend::start(&assets, &cache, &AtomicBool::new(false)).unwrap();
         for size in [1600, 320] {
-            let mut client =
-                Realtime::connect(&backend.address, &DEFAULT, &AtomicBool::new(false)).unwrap();
+            let mut client = Realtime::connect(
+                backend.realtime().unwrap(),
+                &DEFAULT,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
             for chunk in pcm.chunks(size) {
                 client.append_audio(chunk).unwrap();
             }
@@ -1849,10 +1888,10 @@ mod tests {
                     text.push_str(&delta);
                 }
             }
-            eprintln!("CHUNK_SAMPLES={size} REPLY={text}");
+            eprintln!("CHUNK_SAMPLES={size}");
             assert!(
                 text.to_lowercase().contains("blue"),
-                "The same question was not preserved: {text}"
+                "The same question was not preserved"
             );
         }
     }

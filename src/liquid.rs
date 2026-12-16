@@ -116,8 +116,7 @@ impl Conversation for Liquid {
             .backend
             .as_ref()
             .context("Liquid backend is missing")?
-            .address
-            .clone();
+            .audio_address()?;
         let profile = self.assets.profile;
         let reset_context = self.reset_context;
         let pcm = std::mem::take(&mut self.input);
@@ -882,14 +881,14 @@ http.server.HTTPServer(('127.0.0.1',port),Handler).serve_forever()
             }
             eprintln!("{}: cancellation and reload passed", profile.id);
             finish(&mut chat, &inputs[0]);
-            let address = chat.backend.as_ref().unwrap().address.parse().unwrap();
+            let address = chat.backend.as_ref().unwrap().audio_address().unwrap();
             drop(chat);
             assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
             let assets = crate::assets::prepare(profile, &cache, true).unwrap();
             let backend = Backend::start(&assets, &cache, &AtomicBool::new(false)).unwrap();
             let mut chat = Liquid::new(assets, cache.clone(), backend);
             finish(&mut chat, &inputs[0]);
-            let address = chat.backend.as_ref().unwrap().address.parse().unwrap();
+            let address = chat.backend.as_ref().unwrap().audio_address().unwrap();
             drop(chat);
             assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
             eprintln!(
