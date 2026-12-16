@@ -2663,7 +2663,11 @@ mod tests {
                     assert!(!response.contains("secret"));
                 }
             }
-            for (path, status) in [("/v1/missing", 404), ("/v1/models", 405)] {
+            for (path, status) in [
+                ("/v1/missing", 404),
+                ("/v1/models", 405),
+                ("/v1/capabilities", 405),
+            ] {
                 let response = ask("HEAD", path, "");
                 let (headers, body) = response.split_once("\r\n\r\n").unwrap();
                 assert!(headers.starts_with(&format!("HTTP/1.1 {status} ")));
@@ -2682,10 +2686,15 @@ mod tests {
                 let wrong = ask(wrong_method, path, "Upgrade: websocket\r\n");
                 api_error(&wrong, 405, "method_not_allowed");
                 assert!(wrong.contains(&format!("\r\nAllow: {method}\r\n")));
-                let headers = format!("Access-Control-Request-Method: {method}\r\n");
+                let headers = format!(
+                    "Access-Control-Request-Method: {method}\r\nAccess-Control-Request-Headers: authorization\r\n"
+                );
                 let preflight = ask("OPTIONS", path, &headers);
                 assert!(preflight.starts_with("HTTP/1.1 204 No Content\r\n"));
+                assert!(preflight.contains(ANY_SITE));
                 assert!(preflight.contains(&format!("Access-Control-Allow-Methods: {method}\r\n")));
+                assert!(preflight.contains("Authorization"));
+                assert!(preflight.contains("Access-Control-Allow-Private-Network: true\r\n"));
                 assert!(!preflight.contains("Set-Cookie"));
             }
             let key_only = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
@@ -3303,6 +3312,7 @@ mod tests {
             }
             assert_eq!(status(talk(&link, "", lan_tls(&cache, &link))), 404);
             for route in [
+                "GET /v1/capabilities",
                 "GET /v1/models",
                 "GET /v1/audio/voices",
                 "POST /v1/audio/speech",
@@ -4135,6 +4145,41 @@ mod tests {
     }
 
     #[test]
+    fn discovery_checks_browser_and_proxy_credentials_before_revealing_the_profile() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        for api in [None, offers(server.local_addr().unwrap())] {
+            let modular = api.is_some();
+            let cache = cache();
+            let (door, links) = loopback(&cache, api, false);
+            fs::remove_dir_all(cache).unwrap();
+            let link = &links.here;
+            let get = |fields: &str| {
+                let host = address(link);
+                let head = format!("GET /v1/capabilities HTTP/1.1\r\nHost: {host}\r\n{fields}\r\n");
+                request(link, &head)
+            };
+            for auth in ["", "Authorization: Bearer unused\r\n"] {
+                api_error(
+                    &get(&format!("Origin: null\r\n{auth}")),
+                    401,
+                    "invalid_api_key",
+                );
+                for marker in ["Sec-Fetch-Mode: cors", "X-Forwarded-For: 127.0.0.1"] {
+                    api_refusal(&get(&format!("{marker}\r\n{auth}")), 401, "invalid_api_key");
+                }
+                if modular {
+                    api_refusal(&get(auth), 404, "not_found");
+                } else {
+                    assert!(get(auth).starts_with("HTTP/1.1 200 "));
+                }
+            }
+            assert!(door.asks.is_empty());
+        }
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
     fn liquid_discovery_tracks_the_phone_visit_without_taking_its_seat() {
         for profile in crate::profiles::PROFILES {
             let cache = cache();
@@ -4169,24 +4214,34 @@ mod tests {
                     })
                 );
             };
-            check("", "idle");
-            let mut phone = plain(link, key(link)).unwrap();
-            let guest = door
-                .next_guest(&AtomicBool::new(false), || Ok(()))
-                .unwrap()
-                .unwrap();
-            let (mut remote, frames) = guest.start();
             let web = format!("Origin: null\r\nAuthorization: Bearer {}\r\n", key(link));
-            check(&web, "busy");
-            assert_eq!(status(plain(link, key(link))), 409);
-            remote.enqueue(&[1, 2]).unwrap();
-            assert_eq!(phone.read().unwrap().into_data().as_ref(), [1, 0, 2, 0]);
-            phone.close(None).unwrap();
-            assert!(matches!(
-                frames.recv_timeout(Duration::from_secs(5)),
-                Err(mpsc::RecvTimeoutError::Disconnected)
-            ));
-            check("Authorization: Bearer unused\r\n", "idle");
+            let wait = Duration::from_secs(5);
+            check("", "idle");
+            for malformed in [false, true] {
+                let mut phone = plain(link, key(link)).unwrap();
+                phone.get_ref().set_read_timeout(Some(wait)).unwrap();
+                // The upgrade owns the seat even before the conversation is ready.
+                check("", "busy");
+                let (mut remote, frames) = door.arrivals.recv_timeout(wait).unwrap().start();
+                check(&web, "busy");
+                assert_eq!(status(plain(link, key(link))), 409);
+                remote.enqueue(&[1, 2]).unwrap();
+                assert_eq!(phone.read().unwrap().into_data().as_ref(), [1, 0, 2, 0]);
+                if malformed {
+                    phone
+                        .send(tungstenite::Message::Binary(vec![0].into()))
+                        .unwrap();
+                } else {
+                    phone.close(None).unwrap();
+                }
+                // The audio thread releases the seat before dropping its capture sender.
+                assert!(matches!(
+                    frames.recv_timeout(wait),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ));
+                assert!(remote.left());
+                check("Authorization: Bearer unused\r\n", "idle");
+            }
             assert!(door.asks.is_empty());
         }
     }
