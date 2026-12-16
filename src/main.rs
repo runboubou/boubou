@@ -610,7 +610,7 @@ fn with_liquid(
         profiles::Protocol::Realtime => {
             let mut connection = {
                 let _progress = progress::Progress::new("Connecting the voice session", None);
-                Realtime::connect(&backend.address, files.profile, &stopped)?
+                Realtime::connect(backend.realtime()?, files.profile, &stopped)?
             };
             converse(&mut connection, &stopped).map_err(|error| backend.explain_failure(error))
         }

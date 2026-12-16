@@ -209,7 +209,10 @@ dependencies = [
  "form_urlencoded",
  "fs2",
  "hound",
+ "http-body-util",
  "httparse",
+ "hyper",
+ "hyper-util",
  "libc",
  "qrcode",
  "rcgen",
@@ -222,6 +225,7 @@ dependencies = [
  "socket2",
  "sonora",
  "tar",
+ "tokio",
  "tungstenite",
  "zip",
 ]
