@@ -171,10 +171,9 @@ impl Input {
                     .is_some_and(|end| frame.captured_at > end)
                 {
                     // Frames arrive in order: only now do we have everything before Enter.
+                    // A tap or a hold that captured nothing still ends; it carries no audio.
                     if recording.samples == 0 {
-                        recording.submit_at = None;
-                        panel.note(Note::NoAudioYet);
-                        return Ok(None);
+                        panel.note(Note::NothingRecorded);
                     }
                     *self = Self::Manual(None);
                     return Ok(Some(Segment::End(Vec::new())));

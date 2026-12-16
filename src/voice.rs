@@ -19,6 +19,8 @@ pub struct PendingAudio {
     samples: usize,
     next_id: u64,
     skipping: bool,
+    /// Samples pushed to the newest turn, sent or not.
+    newest: usize,
 }
 
 impl PendingAudio {
@@ -26,6 +28,7 @@ impl PendingAudio {
         self.turns.clear();
         self.samples = 0;
         self.skipping = false;
+        self.newest = 0;
     }
 
     /// Reserve room for a whole turn at onset. A slow backend must never truncate a turn.
@@ -40,6 +43,7 @@ impl PendingAudio {
                 if !self.skipping {
                     self.next_id += 1;
                     self.turns.push_back((self.next_id, Vec::new(), false));
+                    self.newest = 0;
                 }
                 (pcm, false)
             }
@@ -47,6 +51,12 @@ impl PendingAudio {
             Segment::End(pcm) => (pcm, true),
         };
         if self.skipping {
+            return Ok(None);
+        }
+        self.newest += pcm.len();
+        // A turn that ends without audio was never spoken: drop it rather than submit silence.
+        if end && self.newest == 0 && matches!(self.turns.back(), Some((.., false))) {
+            self.turns.pop_back();
             return Ok(None);
         }
         let (id, buffer, complete) = self
@@ -311,5 +321,28 @@ mod tests {
             pending.take(true),
             Some((2, [vec![3; 320], vec![4; 320]].concat(), true))
         );
+    }
+
+    #[test]
+    fn a_turn_that_ends_without_audio_is_dropped_but_a_streamed_turn_still_ends() {
+        let mut pending = PendingAudio::default();
+        assert_eq!(pending.push(Segment::Start(vec![1])).unwrap(), Some(1));
+        pending.push(Segment::End(vec![2])).unwrap();
+        // A tap: the turn opens and ends with no audio.
+        assert_eq!(pending.push(Segment::Start(vec![])).unwrap(), Some(2));
+        assert_eq!(pending.push(Segment::End(vec![])).unwrap(), None);
+        assert_eq!(pending.take(true), Some((1, vec![1, 2], true)));
+        assert_eq!(pending.take(true), None);
+        // A second end after the tap cannot remove an earlier turn.
+        pending.push(Segment::Start(vec![3])).unwrap();
+        pending.push(Segment::End(vec![4])).unwrap();
+        assert_eq!(pending.push(Segment::End(vec![])).unwrap(), Some(3));
+        assert_eq!(pending.take(true), Some((3, vec![3, 4], true)));
+        // Audio already sent still lets its turn finish with an empty end.
+        pending.push(Segment::Start(vec![5])).unwrap();
+        assert_eq!(pending.take(true), Some((4, vec![5], false)));
+        assert_eq!(pending.push(Segment::End(vec![])).unwrap(), Some(4));
+        assert_eq!(pending.take(true), Some((4, vec![], true)));
+        assert_eq!(pending.samples, 0);
     }
 }
