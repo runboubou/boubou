@@ -141,6 +141,18 @@ def websocket_fixture(sock, stop, case, key, link):
                 (case / "audio-prefix").touch()
                 await expect_disconnect()
                 return
+            async def answer():
+                await send("response.created", response={"id": "fixture-answer", "status": "in_progress"})
+                part = dict(response_id="fixture-answer", item_id="fixture-message",
+                            output_index=0, content_index=0)
+                await send("response.output_audio_transcript.delta", delta="One", **part)
+                # Deltas that end inside a 2,400-sample speaker write and on an odd count.
+                for pcm in ([-32768, -1, 0, 1, 32767], [7] * 4800, [-7] * 2401):
+                    audio = base64.b64encode(struct.pack(f"<{len(pcm)}h", *pcm)).decode()
+                    await send("response.output_audio.delta", delta=audio, **part)
+                await send("response.output_audio_transcript.delta", delta=", two.", **part)
+                await send("response.done", response={"id": "fixture-answer", "status": "completed"})
+
             if name in ("session-recording", "session-after-recording-revoked"):
                 await send("fixture.queued")
                 takes = (
@@ -152,6 +164,13 @@ def websocket_fixture(sock, stop, case, key, link):
                         await append(pcm[offset:offset + 8000])
                     assert await receive() == {"type": "boubou.input_audio_boundary"}
                     count("recordings")
+                if name == "session-recording":
+                    # The runner answers a recording itself. The host must not ask.
+                    await send("conversation.item.input_audio_transcription.completed",
+                               item_id="fixture-heard", content_index=0,
+                               transcript=" Count to two. ")
+                    await answer()
+                    count("heard")
 
             # session-typed sends two typed turns on one session. Both reuse the reply id.
             for _ in range(2 if name == "session-typed" else 1):
@@ -172,16 +191,7 @@ def websocket_fixture(sock, stop, case, key, link):
                     (case / "turn-started").touch()
                     await expect_disconnect()
                     return
-                await send("response.created", response={"id": "fixture-answer", "status": "in_progress"})
-                part = dict(response_id="fixture-answer", item_id="fixture-message",
-                            output_index=0, content_index=0)
-                await send("response.output_audio_transcript.delta", delta="One", **part)
-                # Deltas that end inside a 2,400-sample speaker write and on an odd count.
-                for pcm in ([-32768, -1, 0, 1, 32767], [7] * 4800, [-7] * 2401):
-                    audio = base64.b64encode(struct.pack(f"<{len(pcm)}h", *pcm)).decode()
-                    await send("response.output_audio.delta", delta=audio, **part)
-                await send("response.output_audio_transcript.delta", delta=", two.", **part)
-                await send("response.done", response={"id": "fixture-answer", "status": "completed"})
+                await answer()
             await expect_disconnect()
         except Exception:
             (case / "fixture-error").touch()
@@ -372,6 +382,9 @@ def exercise(case, host):
             assert not (case / "recordings").exists()
         if name == "session-recording":
             assert (case / "recordings").read_bytes() == b"xx"
+            assert (case / "heard").read_bytes() == b"x"
+        else:
+            assert not (case / "heard").exists()
         if name == "session-after-recording-revoked":
             assert (case / "recordings").read_bytes() == b"x"
         assert (case / "update").exists() == (name != "session-refused")

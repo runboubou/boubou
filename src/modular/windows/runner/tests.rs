@@ -1,7 +1,7 @@
 use super::*;
 use crate::windows::capture::hold::Outcome;
 use crate::windows::console;
-use crate::windows::turn::{Conversation, FakeSink, Spoken};
+use crate::windows::turn::{Conversation, FakeSink, Output, Spoken};
 use cpal::{InputCallbackInfo, InputStreamTimestamp, SampleFormat, SupportedBufferSize};
 use std::net::Ipv4Addr;
 
@@ -623,6 +623,26 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         pcm.extend([7; 4_800]);
         pcm.extend([-7; 2_401]);
     };
+    if name == "session-recording" {
+        // The runner answers the recordings without a request. The next request
+        // the fixture receives must be the typed turn below.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut outputs = Vec::new();
+        while outputs.len() < 3 || !talk.idle(&speaker)? {
+            ensure!(Instant::now() < deadline, "Missing fixture reply.");
+            let event = owner.read()?;
+            outputs.extend(talk.step(event.as_ref(), &mut speaker, Instant::now())?);
+        }
+        assert_eq!(
+            outputs,
+            [
+                Output::Heard("Count to two.".into()),
+                Output::Text("One".into()),
+                Output::Text(", two.".into()),
+            ]
+        );
+        turn();
+    }
     if name == "session-typed" {
         // Two lines typed at once, then the end of input, as `boubou run` reads them.
         let (lines, input) = std::sync::mpsc::channel();

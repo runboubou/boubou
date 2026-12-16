@@ -1,4 +1,4 @@
-//! Typed conversation with the private T1 runner from a console (`boubou run`).
+//! Conversation with the private T1 runner from a console (`boubou run`).
 
 use super::turn::{Conversation, Output, Runner, Sink};
 use anyhow::{Result, bail};
@@ -7,8 +7,9 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
 /// Sends each typed line once the conversation is idle, so lines typed during
-/// a reply wait in order, and prints reply text as it arrives. Ends once the
-/// input has closed and the conversation is idle.
+/// a reply wait in order, and prints reply text as it arrives. What the runner
+/// heard from a held recording prints on its own line. Ends once the input has
+/// closed and the conversation is idle.
 pub(in crate::windows) fn converse(
     talk: &mut Conversation,
     runner: &mut impl Runner,
@@ -47,6 +48,14 @@ pub(in crate::windows) fn converse(
                 write!(out, "{text}")?;
                 out.flush()?;
                 open = true;
+            }
+            Some(Output::Heard(text)) => {
+                if open {
+                    writeln!(out)?;
+                }
+                writeln!(out, "You: {text}")?;
+                out.flush()?;
+                open = false;
             }
             Some(Output::Interrupted) => {
                 writeln!(out, "{}[interrupted]", if open { " " } else { "" })?;

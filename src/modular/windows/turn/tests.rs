@@ -514,3 +514,88 @@ fn speech_before_any_audio_interrupts_an_open_reply() {
     assert_eq!(steps, [None, None, Some(Output::Interrupted), None]);
     assert!(sink.played.is_empty());
 }
+
+fn heard(transcript: &str) -> Value {
+    json!({"type":"conversation.item.input_audio_transcription.completed",
+        "item_id":"take","content_index":0,"transcript":transcript})
+}
+
+#[test]
+fn a_recording_reports_what_was_heard_and_its_reply_plays_unrequested() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = FakeSink::default();
+    let pcm: Vec<i16> = (0..5_000).map(|i| i as i16).collect();
+    let steps = run(
+        &mut talk,
+        &mut sink,
+        &[
+            heard(" Count to two. "),
+            created("a"),
+            transcript("a", "One"),
+            audio("a", &pcm),
+            done("a", "completed"),
+        ],
+        now,
+    );
+    assert_eq!(
+        steps,
+        [
+            Some(Output::Heard("Count to two.".into())),
+            None,
+            text("One"),
+            None,
+            None
+        ]
+    );
+    assert_eq!(sink.played, pcm);
+    assert!(sink.writes.iter().all(|&n| n <= CHUNK));
+    assert!(!talk.idle(&sink).unwrap());
+    sink.pending = 0;
+    assert!(talk.idle(&sink).unwrap());
+}
+
+#[test]
+fn a_recording_without_words_or_a_reply_leaves_the_conversation_idle() {
+    let start = Instant::now();
+    let mut talk = Conversation::new(start);
+    let mut sink = instant();
+    let steps = run(&mut talk, &mut sink, &[heard(""), heard("   ")], start);
+    assert_eq!(steps, [None, None]);
+    assert!(talk.idle(&sink).unwrap());
+    // Words heard without a reply never count as a stalled reply.
+    run(&mut talk, &mut sink, &[heard("Hello.")], start);
+    assert!(talk.idle(&sink).unwrap());
+    let later = start + STALL + Duration::from_secs(1);
+    assert_eq!(talk.step(None, &mut sink, later).unwrap(), None);
+}
+
+#[test]
+fn speech_heard_during_a_reply_does_not_mute_it() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = instant();
+    let steps = run(
+        &mut talk,
+        &mut sink,
+        &[
+            created("a"),
+            transcript("a", "One"),
+            heard("Stop."),
+            transcript("a", ", two."),
+            audio("a", &[4; 10]),
+        ],
+        now,
+    );
+    assert_eq!(
+        steps,
+        [
+            None,
+            text("One"),
+            Some(Output::Heard("Stop.".into())),
+            text(", two."),
+            None
+        ]
+    );
+    assert_eq!(sink.played, [4; 10]);
+}

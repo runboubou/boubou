@@ -100,6 +100,8 @@ pub(in crate::windows) struct Spoken {
 /// What one step of the conversation reports to the player.
 #[cfg_attr(test, derive(Debug, Eq, PartialEq))]
 pub(in crate::windows) enum Output {
+    /// What the runner recognized from a held recording. Its reply follows unrequested.
+    Heard(String),
     /// Reply text from a reply that has not been talked over.
     Text(String),
     /// Detected speech cut off an open reply or audio that had not played.
@@ -110,7 +112,8 @@ pub(in crate::windows) enum Output {
 /// whether or not this host asked for them, as in `src/live.rs`.
 pub(in crate::windows) struct Conversation {
     reply: Reply,
-    /// A typed request was sent and no reply has been created since.
+    /// A typed request was sent and no reply has been created since. Recordings
+    /// never set this: a tap or a hold with no words gets no reply.
     awaiting: bool,
     /// Replies created and not yet ended, muted or not. The reader reports no
     /// end for a muted reply, so ends are tracked here from the raw ids.
@@ -227,9 +230,10 @@ impl Conversation {
                 sink.clear().map_err(playback)?;
                 cut.then_some(Output::Interrupted)
             }
-            // Ends are tracked from the raw ids above. Recognition and cancellation
-            // need a held key, which comes with the key handling.
-            Some(ReplyEvent::Done | ReplyEvent::Heard(_) | ReplyEvent::Cancel) | None => None,
+            Some(ReplyEvent::Heard(text)) => Some(Output::Heard(text)),
+            // Ends are tracked from the raw ids above. Cancelling a reply created
+            // while the key is held comes with the key handling.
+            Some(ReplyEvent::Done | ReplyEvent::Cancel) | None => None,
         })
     }
 
@@ -247,7 +251,7 @@ impl Conversation {
             match self.step(event.as_ref(), sink, Instant::now())? {
                 Some(Output::Text(text)) => spoken.text.push_str(&text),
                 Some(Output::Interrupted) => spoken.interrupted = true,
-                None => {}
+                Some(Output::Heard(_)) | None => {}
             }
             if self.idle(sink)? {
                 return Ok(spoken);
