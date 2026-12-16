@@ -118,27 +118,41 @@ startup even when the user has another copy.
 
 ### Run the private Realtime service
 
-Call [`serve`](boubou_realtime.py) once in a dedicated private interpreter
-(`python.exe -I -B`), before importing the speech backends. Give it an IPv4
-TCP socket already bound to `127.0.0.1` with an assigned port. Leave it
-unconnected and do not call `listen()`. The service takes ownership and
-closes the socket even on failure. Set the owner's `threading.Event`
-from another thread to stop the service.
+Install the private Python in `py/`. Put the server in `llm/`, Qwen in
+`model/`, Parakeet in `stt/`, Pocket in `tts/` and both detectors in `vad/`
+beside `py/`. The [runner](boubou_runner.py) finds them from its executable.
+The Windows host owns process creation and job assignment.
 
-Pass the relocated directories and the selected adapter and node.
-Pass the runner key as `bytes` containing 64 lowercase ASCII hex digits.
-The optional Link key is a separate `str` of 32 lowercase hex digits.
-Keep both in memory.
+1. Set `SO_EXCLUSIVEADDRUSE` on an IPv4 TCP socket before binding it to
+   `127.0.0.1:0`. Keep the assigned port. Leave the socket unconnected
+   and do not call `listen()`.
+2. Create an anonymous pipe. Start `py\pythonw.exe -I -B -m boubou_runner HANDLE`
+   by absolute path with `CREATE_NO_WINDOW`. Set `STARTF_USESTDHANDLES` and
+   three null standard handles. Pass only the inheritable read handle in
+   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`. Use its decimal value for `HANDLE`
+   and close the host's read end after launch.
+3. Assign the process to a kill-on-close job **before writing any bytes**.
+   If assignment fails, close the pipe and socket and end the child. Otherwise call
+   `WSADuplicateSocketW` for the child PID, close the original socket and
+   write one 739-byte record. The runner allows ten seconds for the whole
+   record. Keep both keys out of arguments, environment and logs.
 
-```python
-import boubou_realtime
+Use little-endian fields without padding (`<4sQBH64s32s628s`).
 
-boubou_realtime.serve(
-    sock, owner_stop,
-    server_dir=server, model_dir=model, parakeet_dir=stt, pocket_dir=tts, vad_dir=vad,
-    luid=luid, node=node, runner_key=runner_key, link_key=link_key,
-)
-```
+| Byte offset | Field |
+|---|---|
+| 0 | Four ASCII bytes `BBR1` |
+| 4 | Nonzero unsigned 64-bit DXGI adapter LUID |
+| 12 | One-byte node index, 0–31 |
+| 13 | Assigned port as an unsigned 16-bit integer |
+| 15 | Runner key, 64 lowercase ASCII hex digits |
+| 79 | Link key, 32 lowercase ASCII hex digits or 32 NUL bytes if absent |
+| 111 | The 628-byte Windows x64 `WSAPROTOCOL_INFOW` duplicate |
+
+Keep the write end open without sending more data. Closing it signals
+stop, including during startup. The runner calls [`serve`](boubou_realtime.py)
+once with the reserved socket. It exits with status 0 on owner stop or 1
+on an invalid or truncated handoff, extra data or service failure.
 
 The listener opens after [model startup](launch_llama.py), one `qwen` warmup,
 all six workers and ASGI startup. Connect to `/v1/realtime` over WebSocket

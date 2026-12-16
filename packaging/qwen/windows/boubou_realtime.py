@@ -208,26 +208,31 @@ def _server(runner, stopping, failed):
     return Server(config)
 
 
+def check_reservation(sock: socket.socket):
+    """Require a private, bound IPv4 loopback TCP socket that has not started listening."""
+    try:
+        sock.set_inheritable(False)
+        host, port = sock.getsockname()
+        # A socket wrapped around an existing handle can have a caller-supplied type.
+        if (sock.family != socket.AF_INET or sock.type != socket.SOCK_STREAM
+                or sock.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
+                or sock.proto not in (0, socket.IPPROTO_TCP) or host != "127.0.0.1" or not port
+                or sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+            raise ValueError
+        try:
+            sock.getpeername()
+        except OSError:
+            pass
+        else:
+            raise ValueError
+    except (OSError, ValueError):
+        raise ValueError("Invalid Windows Realtime socket") from None
+
+
 def serve(sock: socket.socket, owner_stop: Event, **options):
     """Own a reserved socket and run until the owner stops this dedicated process."""
     with sock:
-        try:
-            sock.set_inheritable(False)
-            host, port = sock.getsockname()
-            # A socket wrapped around an existing handle can have a caller-supplied type.
-            if (sock.family != socket.AF_INET or sock.type != socket.SOCK_STREAM
-                    or sock.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
-                    or sock.proto not in (0, socket.IPPROTO_TCP) or host != "127.0.0.1" or not port
-                    or sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
-                raise ValueError
-            try:
-                sock.getpeername()
-            except OSError:
-                pass
-            else:
-                raise ValueError
-        except (OSError, ValueError):
-            raise ValueError("Invalid Windows Realtime socket") from None
+        check_reservation(sock)
         if owner_stop.is_set():
             return
         try:
