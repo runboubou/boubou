@@ -83,8 +83,19 @@ exec "$@" </dev/null
             .env_remove("LLAMA_ARG_LOG_VERBOSITY")
             .env_remove("LLAMA_API_KEY")
             .env_remove("LLAMA_ARG_API_KEY_FILE")
-            .process_group(0)
             .stdin(Stdio::piped());
+        // A stopped process group gets SIGHUP when it becomes orphaned. Give
+        // the engine and watcher their own session from the start, so losing
+        // Boubou cannot hang up the watcher or let unrelated jobs join its group.
+        // SAFETY: setsid is async-signal-safe and runs only in the forked child.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         command
     }
 
@@ -760,10 +771,7 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
         fixture.assert_stopped();
     }
 
-    #[test]
-    fn losing_the_host_pipe_stops_the_engine_and_removes_its_socket() {
-        let fixture = Fixture::new("ok");
-        let backend = fixture.start(&DEFAULT, &AtomicBool::new(false)).unwrap();
+    fn lose_owner(fixture: &Fixture, backend: &Backend) {
         drop(backend.child.lock().unwrap().stdin.take());
         let deadline = Instant::now() + Duration::from_secs(3);
         while backend.check().is_ok() {
@@ -771,6 +779,30 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
             thread::sleep(Duration::from_millis(10));
         }
         fixture.assert_stopped();
+    }
+
+    #[test]
+    fn losing_the_host_pipe_stops_the_engine_and_removes_its_socket() {
+        let fixture = Fixture::new("ok");
+        let backend = fixture.start(&DEFAULT, &AtomicBool::new(false)).unwrap();
+        lose_owner(&fixture, &backend);
+    }
+
+    #[test]
+    fn a_stopped_engine_cannot_hang_up_its_watcher_on_owner_loss() {
+        let fixture = Fixture::new("ok");
+        let backend = fixture.start(&DEFAULT, &AtomicBool::new(false)).unwrap();
+        let pid = backend.child.lock().unwrap().id() as libc::pid_t;
+        assert_eq!(unsafe { libc::getsid(pid) }, pid);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut status = 0;
+        while unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) } == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(libc::WIFSTOPPED(status));
+        lose_owner(&fixture, &backend);
     }
 
     #[test]
