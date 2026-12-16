@@ -7,10 +7,11 @@ import os
 import runpy
 import sys
 import wave
+from contextlib import redirect_stdout
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -20,6 +21,7 @@ import numpy as np
 from speech_to_speech.api.openai_realtime import server
 from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse, TTSInput
+from speech_to_speech.pipeline.events import ResponseFailedEvent
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 from speech_to_speech.TTS.kitten_tts_handler import KittenTTSHandler
 from speech_to_speech.TTS.qwen3_tts_handler import Qwen3TTSHandler
@@ -58,7 +60,12 @@ class Kitten(KittenTTSHandler):
         self.voice = "Kiki"
 
     def process(self, sentence):
-        yield self._resolve_voice(sentence), "english"
+        if sentence.text == "Empty.":
+            yield np.empty(0, dtype="<i2")
+        elif sentence.text == "Odd.":
+            yield b"\x01"
+        else:
+            yield self._resolve_voice(sentence), "english"
 
 
 async def check_access(app):
@@ -82,6 +89,72 @@ async def check_access(app):
                 assert status["status"] == 403 and RUNNER_KEY not in str(status).encode()
                 assert events.get_nowait()["body"] == b""
             assert events.empty()
+
+
+def failed(received):
+    head = received.get_nowait()
+    headers = dict(head["headers"])
+    assert head["status"] == 500 and headers[b"cache-control"] == b"no-store"
+    assert headers[b"content-type"] == b"application/json" and b"boubou-voice" not in headers
+    body = received.get_nowait()
+    assert not body.get("more_body") and received.empty()
+    error = json.loads(body["body"])["error"]
+    assert error["type"] == "server_error" and error["code"] == "inference_failed"
+    assert error["param"] is None and error["message"] and "PRIVATE" not in str(body)
+
+
+async def check_failures(voice, post, unit, name):
+    """Run the pinned worker, including Qwen's own exception handling and end marker."""
+    calls = []
+    samples = np.full(128, 4096, dtype="<i2")
+    converter = StreamingPcm16Resampler(16000, 24000)
+    prefix = converter.push(samples.tobytes())
+    complete = prefix + converter.flush()
+
+    def generate(text, speaker, **options):
+        calls.append((text, speaker))
+        if text == "Failed.":
+            raise RuntimeError("PRIVATE model error")
+        if text == "Empty.":
+            return
+        yield samples.astype(np.float32) / 32768, 16000, None
+        if text == "Partial.":
+            raise RuntimeError("PRIVATE model error")
+
+    voice.model.generate_custom_voice = generate
+    voice.blocksize = len(samples)
+    voice._stream = Qwen3TTSHandler._stream.__get__(voice)
+    # Keep the second call distinct even when both sentences are already queued.
+    voice._coalesce_pending_tts_input = lambda item: (item.text, None)
+    worker = Thread(target=voice.run)
+    worker.start()
+    try:
+        for stream in (False, True):
+            for parts in (["Failed."], ["Partial."], ["First.", "Failed."], ["First.", "Empty."]):
+                calls.clear()
+                task, _, received = post(input=" ".join([*parts, "Skipped."]), voice=name,
+                                         response_format="pcm", stream=stream)
+                if stream and parts != ["Failed."]:
+                    try:
+                        await task
+                    except RuntimeError as error:
+                        assert "PRIVATE" not in str(error)
+                    head, body = received.get_nowait(), received.get_nowait()
+                    assert head["status"] == 200 and dict(head["headers"])[b"boubou-voice"] == name.lower().encode()
+                    assert body["body"] == prefix and body["more_body"] and received.empty()
+                else:
+                    await task
+                    failed(received)
+                task, _, received = post(input="Next.", response_format="pcm")
+                await task
+                assert received.get_nowait()["status"] == 200 and received.get_nowait()["body"] == complete
+                speaker = "Ryan" if name == "Default" else name
+                assert calls == [(text, speaker) for text in parts] + [("Next.", "Ryan")], calls
+                assert unit.output_queue.empty()
+    finally:
+        voice.stop_event.set()
+        await asyncio.to_thread(worker.join, 3)
+        assert not worker.is_alive()
 
 
 async def check(handler, names, folder, language):
@@ -251,6 +324,7 @@ async def check(handler, names, folder, language):
         assert voice.should_process_input(next_sentence)
         assert list(voice.process(next_sentence)) == [startup]
         emit(sentence, first)
+        voice.queue_out.put(ResponseFailedEvent(response_key=sentence.response_key, message="PRIVATE"))
         emit(end, AUDIO_RESPONSE_DONE)
         emit(next_sentence, first)
         emit(next_sentence, last)
@@ -274,14 +348,34 @@ async def check(handler, names, folder, language):
     assert unit.cancel_scope.generation == current and unit.output_queue.empty()
     unit.session = None
 
+    # A worker can take another sentence before the HTTP task reads a failure.
+    # Some speakers report it directly to the queue, others yield no usable PCM.
+    for text in (["Failed.", "Empty.", "Odd."] if handler is Kitten else ["Failed."]):
+        task, _, received = post(input=f"First. {text} Skipped.")
+        initial, broken, skipped, end = await take(), await take(), await take(), await take()
+        emit(initial, first)
+        if text == "Failed.":
+            voice.queue_out.put(ResponseFailedEvent(response_key=broken.response_key, message="PRIVATE"))
+        else:
+            for block in voice.process(broken):
+                emit(broken, block)
+        assert not list(voice.process(skipped))
+        emit(end, AUDIO_RESPONSE_DONE)
+        await task
+        failed(received)
+
     task, _, received = post(input="Empty.", stream=True)
     await take()
     emit(await take(), AUDIO_RESPONSE_DONE)
     await task
-    assert (await received.get())["status"] == 500
+    failed(received)
     task, _, received = post(input="Hello.", stream="false")
     await task
     assert (await received.get())["status"] == 400 and voice.queue_in.empty()
+    if handler is Qwen and language == "english":
+        with redirect_stdout(io.StringIO()) as output:
+            await check_failures(voice, post, unit, "Vivian" if named_voices else default)
+        assert "Partial." not in output.getvalue() and "Next." not in output.getvalue()
 
 
 if __name__ == "__main__":
@@ -309,9 +403,9 @@ if __name__ == "__main__":
                     asyncio.run(asyncio.wait_for(case, timeout=20))
 
         launch(Kitten, ["Kiki"], "english")
+        # An external model's default is a public ID, never a speaker named "Default".
+        launch(Qwen, ["Default"], "english")
         if named:
-            # An external model's default is a public ID, never a speaker named "Default".
-            launch(Qwen, ["Default"], "english")
             # A subset deliberately omits one of Qwen's built-in speakers.
             launch(Qwen, ["Ryan", "Vivian", "Serena"], "english", "german")
             lookup.assert_not_called()
