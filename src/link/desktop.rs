@@ -3,10 +3,13 @@ use super::*;
 
 impl Game {
     pub(crate) fn waiting(folder: PathBuf) -> Result<Self> {
-        Self::new(vec![folder], Ready::Refuse(Refusal {
-            code: Code::NotReady,
-            fix: "Wait for BouBou to finish getting ready.".into(),
-        }))
+        Self::new(
+            vec![folder],
+            Ready::Refuse(Refusal {
+                code: Code::NotReady,
+                fix: "Wait for BouBou to finish getting ready.".into(),
+            }),
+        )
     }
 
     pub(crate) fn reserved(&self) -> Option<&str> {
@@ -18,9 +21,13 @@ impl Game {
     }
 
     pub(crate) fn eligible(&self) -> bool {
-        self.reserved().is_some() && self.link.epoch.as_ref().is_some_and(|epoch| {
-            epoch.game.as_ref().is_some_and(|status| !status.paused && status.at.elapsed() <= STALE)
-        })
+        self.reserved().is_some()
+            && self.link.epoch.as_ref().is_some_and(|epoch| {
+                epoch
+                    .game
+                    .as_ref()
+                    .is_some_and(|status| !status.paused && status.at.elapsed() <= STALE)
+            })
     }
 
     pub(crate) fn busy(&mut self, busy: bool) {
@@ -28,7 +35,11 @@ impl Game {
             && let Some(error) = epoch.welcome.error.as_mut()
             && error.code == Code::NotReady
         {
-            let fix = if busy { "BouBou is in use." } else { "Wait for BouBou to finish getting ready." };
+            let fix = if busy {
+                "BouBou is in use."
+            } else {
+                "Wait for BouBou to finish getting ready."
+            };
             if error.fix != fix {
                 error.fix = fix.into();
                 epoch.queue(Body::Welcome(epoch.welcome.clone()));
@@ -37,8 +48,17 @@ impl Game {
     }
 
     pub(crate) fn activate_text(&mut self, profile: &str) {
-        let Some(epoch) = &mut self.link.epoch else { return };
-        let Ready::Talk { model, tier, engine } = Ready::modular(profile) else { unreachable!() };
+        let Some(epoch) = &mut self.link.epoch else {
+            return;
+        };
+        let Ready::Talk {
+            model,
+            tier,
+            engine,
+        } = Ready::modular(profile)
+        else {
+            unreachable!()
+        };
         let session = session_settings(&epoch.hello, &engine);
         epoch.talking = true;
         let welcome = &mut epoch.welcome;
@@ -52,9 +72,14 @@ impl Game {
 
     pub(crate) fn connected_app(&self) -> Option<&str> {
         let epoch = self.link.epoch.as_ref()?;
-        (self.linked() && self.eligible() && !epoch.configuring()
+        (self.linked()
+            && self.eligible()
+            && !epoch.configuring()
             && epoch.awaiting_state.is_none()
-            && !epoch.waiting.iter().any(|body| matches!(body, Body::Welcome(_))))
-            .then_some(&epoch.hello.game)
+            && !epoch
+                .waiting
+                .iter()
+                .any(|body| matches!(body, Body::Welcome(_))))
+        .then_some(&epoch.hello.game)
     }
 }

@@ -608,7 +608,8 @@ fn download_ranges(
             let written = chunks.written;
             if let Some(bytes) = chunks.ready.remove(&written) {
                 drop(chunks);
-                let appended = observe(offset + written as u64 * chunk).and_then(|()| Ok(file.write_all(&bytes)?));
+                let appended = observe(offset + written as u64 * chunk)
+                    .and_then(|()| Ok(file.write_all(&bytes)?));
                 chunks = state.lock().expect("download lock");
                 if let Err(error) = appended {
                     chunks.failure.get_or_insert(error);
@@ -932,7 +933,9 @@ mod tests {
         let client = Client::builder().no_proxy().build()?;
         let partial = dir.0.join("weights.part");
         let progress = Progress::new("test", None);
-        download_ranges(&client, &spec, &partial, offset, &progress, (7, 3), &|_| Ok(()))?;
+        download_ranges(&client, &spec, &partial, offset, &progress, (7, 3), &|_| {
+            Ok(())
+        })?;
         Ok(fs::read(partial)?)
     }
 
@@ -980,6 +983,29 @@ mod tests {
     }
 
     #[test]
+    fn pausing_a_transfer_keeps_only_the_contiguous_prefix() {
+        let dir = TestDir::new();
+        let path = dir.0.join("weights.part");
+        let body = b"fourfive";
+        let url = serve_ranges(body, None, false);
+        let hash = sha256(&body[..], None).unwrap();
+        let spec = Download {
+            name: "weights",
+            url: &url,
+            size: 8,
+            sha256: &hash,
+        };
+        let client = Client::builder().no_proxy().build().unwrap();
+        let progress = Progress::new("test", None);
+        let result = download_ranges(&client, &spec, &path, 0, &progress, (4, 2), &|n| {
+            ensure!(n < 4, "Paused");
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"four");
+    }
+
+    #[test]
     fn ranged_download_retries_transient_failure_and_keeps_its_attempt_limit() {
         const FAILED: &str =
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -990,13 +1016,30 @@ mod tests {
         let partial = dir.0.join("weights.part");
         let progress = Progress::new("Downloading weights", Some(6));
         let (url, worker) = serve_sequence(&[FAILED, RECEIVED]);
-        download_ranges(&client, &spec(&url, &hash), &partial, 0, &progress, (6, 1), &|_| Ok(())).unwrap();
+        download_ranges(
+            &client,
+            &spec(&url, &hash),
+            &partial,
+            0,
+            &progress,
+            (6, 1),
+            &|_| Ok(()),
+        )
+        .unwrap();
         assert_eq!(fs::read(&partial).unwrap(), b"abcdef");
         assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 2);
 
         let (url, worker) = serve_sequence(&[FAILED, FAILED, FAILED]);
-        let error =
-            download_ranges(&client, &spec(&url, &hash), &partial, 0, &progress, (6, 1), &|_| Ok(())).unwrap_err();
+        let error = download_ranges(
+            &client,
+            &spec(&url, &hash),
+            &partial,
+            0,
+            &progress,
+            (6, 1),
+            &|_| Ok(()),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("run again to resume"));
         assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 3);
         assert_eq!(fs::read(&partial).unwrap(), b"");

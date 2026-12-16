@@ -33,6 +33,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     NSButton *_preference, *_action;
     NSString *_state, *_app;
     BOOL _initial, _installed, _started;
+    uint64_t _downloaded;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
@@ -145,6 +146,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     _state = state;
     BOOL preparing = [state isEqual:@"Preparing"];
     BOOL ready = [state isEqual:@"Ready"];
+    if (ready) _downloaded = done;
     BOOL connected = [state isEqual:@"Connected"];
     BOOL paused = [state isEqual:@"Paused"];
     BOOL checking = [state isEqual:@"Checking"];
@@ -169,7 +171,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     _action.hidden = !(preparing || checking || paused || [state isEqual:@"Needs attention"] || !_started);
     _action.title = !_started ? @"Quit" : paused ? @"Resume" : (preparing || checking) ? @"Pause" : @"Retry";
     [self menuNeedsUpdate:_icon.menu];
-    if (changed) {
+    if (changed && ![state isEqual:@"Standby"]) {
         NSAccessibilityPostNotificationWithUserInfo(_window, NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey: _title.stringValue,
               NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
@@ -180,6 +182,8 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
         });
     }
     if ([state isEqual:@"Removed"]) {
+        if (SMAppService.mainAppService.status == SMAppServiceStatusEnabled)
+            [SMAppService.mainAppService unregisterAndReturnError:nil];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:@"Paused"];
         [NSApp terminate:nil];
     }
@@ -271,7 +275,8 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
 - (void)remove:(id)sender {
     if (![_state isEqual:@"Ready"]) return;
     NSAlert *alert = [NSAlert new];
-    alert.messageText = @"Remove downloaded files from this Mac?";
+    alert.messageText = [NSString stringWithFormat:@"Remove %@ of downloaded files from this Mac?",
+        [NSByteCountFormatter stringFromByteCount:_downloaded countStyle:NSByteCountFormatterCountStyleFile]];
     alert.informativeText = @"BouBou will quit. Your saves and personal voices stay in place. To uninstall, move BouBou to the Trash.";
     [alert addButtonWithTitle:@"Cancel"];
     [alert addButtonWithTitle:@"Remove downloaded files"];
@@ -295,6 +300,9 @@ void bou_update(const char *state, const char *detail, uint64_t done, uint64_t t
 
 void bou_run(void) {
     @autoreleasepool {
+        // CLI diagnostics can include conversation text. The desktop never forwards it to Console.
+        freopen("/dev/null", "w", stdout);
+        freopen("/dev/null", "w", stderr);
         NSApplication *application = NSApplication.sharedApplication;
         BouBou *delegate = [BouBou new];
         application.delegate = delegate;

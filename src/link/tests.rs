@@ -4584,3 +4584,57 @@ fn speech_with_no_words_leaves_the_next_turn_its_reply() {
     assert_eq!(game.says(), ["Hi there."]);
     assert!(game.runner.readings.is_empty() && game.runner.played.is_empty());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn desktop_promotes_only_live_text_sessions_after_the_runner_receipt() {
+    for version in [1, 2] {
+        let root = TestMailbox::new();
+        let mut live = super::Game::waiting(root.folder("example")).unwrap();
+        let now = Instant::now();
+        let mut hello = vectors("valid.json")[0].clone();
+        hello["v"] = json!(version);
+        hello["tools"] = json!([]);
+        live.link.read(&format!("{hello}\n"), now);
+        let pending: Value = serde_json::from_str(&live.link.file(now)).unwrap();
+        assert_eq!(pending[0]["error"]["code"], "not_ready");
+        assert!(!live.eligible());
+        let status = |s, ack, paused| {
+            let mut status = app_status(s, ack, paused, &[]);
+            status["v"] = json!(version);
+            format!("{status}\n")
+        };
+        live.link.read(&status(2, 1, true), now);
+        assert!(!live.eligible());
+        live.link.read(&status(3, 1, false), now);
+        assert!(live.eligible());
+        live.activate_text("pocket-tts:english_2026-10");
+        assert!(live.configuring());
+        assert_eq!(live.link.file(now).trim(), "[]");
+        let mut turn = vectors("valid.json")[8].clone();
+        turn["s"] = json!(4);
+        turn["v"] = json!(version);
+        turn["offered"] = json!([]);
+        assert_eq!(live.link.read(&format!("{turn}\n"), now), [4]);
+        live.link.runner_event(
+            &json!({"type":"session.updated","session":{"id":"fresh"}}),
+            now,
+        );
+        let ready: Value = serde_json::from_str(&live.link.file(now)).unwrap();
+        assert_eq!(ready[0]["e"], pending[0]["e"]);
+        assert_eq!(ready[0]["b"], pending[0]["b"]);
+        assert_eq!(ready[0]["s"], 2);
+        assert_eq!(ready[0]["text"], true);
+        assert_eq!(ready[0]["voice"], false);
+        assert_eq!(ready[0].get("decision_model").is_some(), version == 2);
+        assert!(live.link.epoch.as_ref().unwrap().next.is_empty());
+        live.linked = Some("k3h9x0qa".into());
+        assert!(live.connected_app().is_none());
+        live.link.read(&status(5, 2, false), now);
+        assert!(live.link.epoch.as_mut().unwrap().take_ready_status(now));
+        assert_eq!(live.connected_app(), Some("example"));
+        live.link.tick(now + SILENT + HEARTBEAT);
+        assert!(live.reserved().is_none());
+        assert!(live.connected_app().is_none());
+    }
+}

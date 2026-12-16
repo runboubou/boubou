@@ -286,18 +286,18 @@ impl Next {
 }
 
 fn session_settings(hello: &Hello, engine: &str) -> Value {
-                let mut session = json!({
-                    "type": "realtime",
-                    "instructions": hello.instructions,
-                    "tools": [],
-                });
-                if let Some(voice) = hello.voices.get(engine) {
-                    session["audio"] = json!({"output": {"voice": voice}});
-                }
-                // Link interrupts at key-down and requests a reply after transcription.
-                // A delayed speech event must neither cancel nor start a newer reply.
-                session["audio"]["input"]["turn_detection"] = reviewed_detection();
-                session
+    let mut session = json!({
+        "type": "realtime",
+        "instructions": hello.instructions,
+        "tools": [],
+    });
+    if let Some(voice) = hello.voices.get(engine) {
+        session["audio"] = json!({"output": {"voice": voice}});
+    }
+    // Link interrupts at key-down and requests a reply after transcription.
+    // A delayed speech event must neither cancel nor start a newer reply.
+    session["audio"]["input"]["turn_detection"] = reviewed_detection();
+    session
 }
 
 impl Link {
@@ -907,11 +907,13 @@ fn function_output(call: &str, output: &str) -> Value {
 
 impl Epoch {
     fn configuring(&self) -> bool {
-        self.talking && if self.version == 2 {
-            self.welcome.decision_model.is_none()
-        } else {
-            self.welcome.voice == Some(false) && self.receipts.iter().any(|r| r.kind == Write::Session)
-        }
+        self.talking
+            && if self.version == 2 {
+                self.welcome.decision_model.is_none()
+            } else {
+                self.welcome.voice == Some(false)
+                    && self.receipts.iter().any(|r| r.kind == Write::Session)
+            }
     }
 
     fn confirm(&mut self, strategy: DecisionStatus) {

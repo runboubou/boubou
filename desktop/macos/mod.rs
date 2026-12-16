@@ -1,6 +1,10 @@
 //! AppKit owns the main thread. No UI callback waits for a download or a model.
 use boubou::desktop::{self, Action, Status};
-use std::{ffi::{CString, c_char}, process::ExitCode, sync::{OnceLock, mpsc}};
+use std::{
+    ffi::{CString, c_char},
+    process::ExitCode,
+    sync::{OnceLock, mpsc},
+};
 
 unsafe extern "C" {
     fn bou_run();
@@ -29,7 +33,7 @@ fn show(status: Status) {
         Status::Download(done, total) => (c"Preparing", "", done, total),
         Status::Testing => (c"Testing", "", 0, 0),
         Status::Paused => (c"Paused", "", 0, 0),
-        Status::Ready => (c"Ready", "", 0, 0),
+        Status::Ready(bytes) => (c"Ready", "", bytes, 0),
         Status::Loading => (c"Connecting", "", 0, 0),
         Status::Connected(ref name) => (c"Connected", name.as_str(), 0, 0),
         Status::Attention(ref message) => (c"Needs attention", message.as_str(), 0, 0),
@@ -47,8 +51,12 @@ extern "C" fn bou_start() {
         return;
     }
     std::thread::spawn(move || {
-        if let Err(error) = desktop::run(receive, show) {
+        while let Err(error) = desktop::run(&receive, show) {
             show(Status::Attention(error.to_string()));
+            if !matches!(receive.recv(), Ok(Action::Start)) {
+                break;
+            }
+            bou_action(b's');
         }
     });
 }
