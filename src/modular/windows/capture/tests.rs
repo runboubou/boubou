@@ -1,9 +1,9 @@
 use super::*;
 use cpal::{InputStreamTimestamp, SupportedBufferSize, SupportedStreamConfig};
 
-const SOURCE: u64 = 2;
+pub(super) const SOURCE: u64 = 2;
 
-fn at(nanos: u64) -> StreamInstant {
+pub(super) fn at(nanos: u64) -> StreamInstant {
     StreamInstant::from_nanos(nanos)
 }
 
@@ -13,11 +13,11 @@ fn begin(configuration: SupportedStreamConfig) -> Converter {
     converter
 }
 
-fn config(rate: u32, channels: u16, format: SampleFormat) -> SupportedStreamConfig {
+pub(super) fn config(rate: u32, channels: u16, format: SampleFormat) -> SupportedStreamConfig {
     SupportedStreamConfig::new(channels, rate, SupportedBufferSize::Unknown, format)
 }
 
-fn callback(capture: u64, delay: u64) -> InputCallbackInfo {
+pub(super) fn callback(capture: u64, delay: u64) -> InputCallbackInfo {
     InputCallbackInfo::new(InputStreamTimestamp {
         capture: StreamInstant::from_nanos(capture),
         callback: StreamInstant::from_nanos(capture + delay),

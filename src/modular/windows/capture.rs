@@ -2,6 +2,8 @@
 //! CPAL 0.18.2 does not expose WASAPI's timestamp-error or silent flags here.
 //! The stream owner must separately report observable xruns and endpoint loss.
 
+pub(super) mod hold;
+
 use cpal::{FromSample, InputCallbackInfo, Sample, SampleFormat, SizedSample, StreamInstant};
 use sonora_common_audio::audio_util::float_to_s16;
 use sonora_common_audio::sinc_resampler::{SincResampler, SincResamplerCallback};
@@ -18,7 +20,7 @@ const NANOS_PER_SECOND: u128 = 1_000_000_000;
 const WASAPI_TICK_NS: u128 = 100;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CaptureError {
+pub(super) enum CaptureError {
     UnsupportedConfig,
     MalformedPacket,
     InvalidClock,
