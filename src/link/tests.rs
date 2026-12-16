@@ -998,7 +998,7 @@ fn a_typed_app_reply_requires_negotiation_but_not_the_decision_model() {
     let detection = game.runner.detection.as_ref().unwrap();
     assert_eq!(
         *detection,
-        json!({"type":"server_vad","interrupt_response":true,
+        json!({"type":"server_vad","interrupt_response":false,
                                   "silence_duration_ms":30000,"create_response":false})
     );
     game.runner.events.clear();
@@ -3041,7 +3041,7 @@ fn hello_passes_on_only_the_apps_instructions_and_selected_voice() {
         game.runner.sessions,
         [json!({
             "type": "realtime", "instructions": instructions, "tools": [],
-            "audio": {"input": {"turn_detection": {"type":"server_vad","interrupt_response":true,
+            "audio": {"input": {"turn_detection": {"type":"server_vad","interrupt_response":false,
                       "create_response":false,"silence_duration_ms":30000}}, "output": {"voice": "af_heart"}}
         })]
     );
@@ -4155,7 +4155,7 @@ fn a_fresh_epoch_opens_before_or_after_the_inherited_advertisement_expires() {
             runner.sessions,
             [
                 json!({"type":"realtime","instructions":"Fresh instructions.","tools":[],
-                 "audio":{"input":{"turn_detection":{"type":"server_vad","interrupt_response":true,
+                 "audio":{"input":{"turn_detection":{"type":"server_vad","interrupt_response":false,
                  "create_response":false,"silence_duration_ms":30000}}}})
             ]
         );
