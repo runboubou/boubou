@@ -44,6 +44,25 @@ struct Installation {
     root: PathBuf,
 }
 
+/// The progress bar counts the whole transfer. A resumable prefix is already on disk.
+fn transfer_size(files: &[(&Path, &Download<'_>)], free: u64) -> Result<u64> {
+    let mut total = 0;
+    let mut additional = 0;
+    for (path, spec) in files {
+        let partial = path.with_file_name(format!("{}.part", spec.name));
+        total += spec.size;
+        additional += spec
+            .size
+            .saturating_sub(partial.metadata().map_or(0, |meta| meta.len()));
+    }
+    ensure!(
+        free >= additional,
+        "Free up {} MB and try again.",
+        (additional - free).div_ceil(1_000_000)
+    );
+    Ok(total)
+}
+
 impl Installation {
     fn prepare(&self, stop: &AtomicBool, show: &impl Fn(Status), offline: bool) -> Result<u64> {
         if !offline {
@@ -69,23 +88,16 @@ impl Installation {
             specs.push((root.join(&file.path), file.download()?));
         }
         let mut missing = Vec::new();
-        let mut total = 0;
         for ((path, spec), valid) in specs.iter().zip(assets::verified_all(&specs)?) {
             if !valid {
-                total += spec.size;
-                missing.push((path, spec));
+                missing.push((path.as_path(), spec));
             }
         }
         ensure!(
             !offline || missing.is_empty(),
             "Open BouBou to finish setup."
         );
-        let free = fs2::available_space(root)?;
-        ensure!(
-            free >= total,
-            "Free up {:.1} GB and try again.",
-            (total - free) as f64 / 1e9
-        );
+        let total = transfer_size(&missing, fs2::available_space(root)?)?;
         let cache = dirs::cache_dir().map(|dir| dir.join("boubou/qwen"));
         let mut done = 0;
         for (path, spec) in missing {
@@ -384,4 +396,23 @@ pub fn run(actions: &Receiver<Action>, retry: bool, show: impl Fn(Status) + Sync
             }));
         }
     })
+}
+
+#[test]
+fn resume_requires_only_space_for_the_remaining_bytes() {
+    let folder = env::temp_dir().join(format!("boubou-space-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("model.bin");
+    let spec = Download {
+        name: "model.bin",
+        size: 100,
+        url: "",
+        sha256: "",
+    };
+    let files = [(file.as_path(), &spec)];
+    assert!(transfer_size(&files, 40).is_err());
+    fs::write(folder.join("model.bin.part"), [0; 60]).unwrap();
+    assert!(transfer_size(&files, 39).is_err());
+    assert_eq!(transfer_size(&files, 40).unwrap(), 100);
+    fs::remove_dir_all(folder).unwrap();
 }
