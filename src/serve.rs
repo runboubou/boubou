@@ -859,7 +859,7 @@ impl Door {
                 .api()
                 .filter(|api| api.voices.is_some())
                 .and(network)
-                .filter(|_| !require_key)
+                .filter(|_| !require_key && !headless)
                 .map(|address| (address, port)),
             api_here,
             api_elsewhere,
@@ -903,7 +903,8 @@ impl Door {
         let approvals = Arc::new(Approvals::load(cache));
         let approvals_active = identity.is_some()
             && service.api().is_some_and(|api| api.voices.is_some())
-            && !require_key;
+            && !require_key
+            && !headless;
         let asks = Arc::new(Prompts::default());
         let desk = Arc::new(Desk {
             key,
@@ -1734,6 +1735,7 @@ fn answer(
             &transport,
             &desk.key,
             desk.require_key,
+            !desk.headless,
         ) {
             Err(reason) => return refuse(reason, &mut stream),
             Ok(access) => access,
