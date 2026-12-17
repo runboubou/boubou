@@ -5776,10 +5776,18 @@ mod tests {
     fn a_request_head_up_to_the_limits_is_answered_and_a_longer_one_refused() {
         let (_door, link) = local();
         let key = key(&link);
-        // A head of exactly `len` bytes, padded in its last field, then `body`.
+        // A head of exactly `len` bytes, padded in its last field, then `body`. A body
+        // goes with a speech POST, which Liquid refuses only after reading the head.
         let head = |len: usize, fields: usize, body: &str| {
-            let mut text = format!("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer {key}\r\n");
-            for n in 2..fields {
+            let mut text = if body.is_empty() {
+                format!("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer {key}\r\n")
+            } else {
+                format!(
+                    "POST /v1/audio/speech HTTP/1.1\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n",
+                    body.len()
+                )
+            };
+            for n in text.matches("\r\n").count()..fields {
                 text.push_str(&format!("X-{n}: 1\r\n"));
             }
             let pad = len - text.len() - "X-Pad: \r\n\r\n".len();
@@ -5801,8 +5809,11 @@ mod tests {
         };
         assert!(ok(&head(MAX_HTTP_HEAD - 1, 2, "")));
         assert!(ok(&head(MAX_HTTP_HEAD, 2, "")));
-        // Body bytes read with the head do not count toward it.
-        assert!(ok(&head(MAX_HTTP_HEAD - 10, 2, &"b".repeat(3000))));
+        // Body bytes read with the head do not count toward it: the head is answered.
+        let posted = head(MAX_HTTP_HEAD - 10, 3, &"b".repeat(3000));
+        for answer in [request(&link, &posted), split(&posted)] {
+            api_refusal(&answer, 400, "unsupported_profile");
+        }
         assert!(ok(&head(1024, MAX_HEADERS, "")));
         for text in [
             head(MAX_HTTP_HEAD + 1, 2, ""),
