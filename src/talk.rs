@@ -44,6 +44,18 @@ enum Mic {
     Recording,
 }
 
+/// `text` on one line without control characters. Names and text from a game or the model
+/// could otherwise carry terminal commands, or fake a line of their own.
+pub(crate) fn plain(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
+/// The same for text that may break into lines, which then end with `end`.
+pub(crate) fn plain_lines(text: &str, end: &str) -> String {
+    let lines: Vec<_> = text.replace("\r\n", "\n").split('\n').map(plain).collect();
+    lines.join(end)
+}
+
 pub struct Panel {
     live: Option<Live>,
     manual: bool,
@@ -184,6 +196,7 @@ impl Panel {
 
     /// What the speech recogniser heard (Qwen pipelines).
     pub fn heard(&mut self, text: &str) {
+        let text = plain(text);
         let Some(live) = &mut self.live else {
             if self.reply_open {
                 print!("\r\n");
@@ -197,28 +210,29 @@ impl Panel {
         live.end_line();
         live.thinking = true;
         live.who = Some("You".into());
-        live.append(text);
+        live.append(&text);
         live.end_line();
         live.redraw();
     }
 
     /// Streamed reply text from `who`.
     pub fn reply(&mut self, who: &str, text: &str) {
+        let who = plain(who);
         let open = std::mem::replace(&mut self.reply_open, true);
         let Some(live) = &mut self.live else {
             if !open {
                 eprint!("{who}: ");
             }
-            print!("{}", text.replace('\n', "\r\n"));
+            print!("{}", plain_lines(text, "\r\n"));
             let _ = io::stdout().flush();
             return;
         };
         live.thinking = false;
         if !open {
             live.end_line();
-            live.who = Some(who.into());
+            live.who = Some(who);
         }
-        live.append(text);
+        live.append(&plain_lines(text, "\n"));
         live.redraw();
     }
 
@@ -606,6 +620,17 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn printed_text_carries_no_control_characters_or_faked_lines() {
+        assert_eq!(
+            plain("Sky\x1b[2Jrim\r\nYou: \u{9b}2Jno\x07"),
+            "Sky [2Jrim  You:  2Jno "
+        );
+        let reply = "Hi\x1b]0;x\x07 there.\r\nOne\ttwo\n";
+        assert_eq!(plain_lines(reply, "\n"), "Hi ]0;x  there.\nOne two\n");
+        assert_eq!(plain_lines(reply, "\r\n"), "Hi ]0;x  there.\r\nOne two\r\n");
     }
 
     #[test]

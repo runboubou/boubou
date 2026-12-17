@@ -58,7 +58,7 @@ impl Host for Terminal<'_> {
         match shown {
             Shown::Note(text) => {
                 self.panel.reply_close();
-                self.panel.reply("Game link", &text);
+                self.panel.reply("Game link", &crate::talk::plain(&text));
                 self.panel.reply_done();
             }
             Shown::Input(text) => self.panel.heard(&text),
