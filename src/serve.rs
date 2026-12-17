@@ -93,6 +93,12 @@ const ADMITTING: Duration = Duration::from_millis(5);
 /// How long stopping gives admitted requests to answer before the runner stops and Boubou
 /// exits. Each notices the stop within `WAITING`.
 const LEAVING: Duration = Duration::from_secs(1);
+/// How long stopping lets an audio POST at the runner finish before cancelling it. With
+/// `LEAVING` and the runner's own 10 seconds, Boubou stops within launchd's 20.
+#[cfg(not(test))]
+const DRAIN: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const DRAIN: Duration = Duration::from_millis(500);
 /// Audio POSTs that can wait behind the active one.
 const MAX_WAITING: usize = 8;
 /// How long an audio POST can wait for its turn. Tests wait out the limit.
@@ -125,6 +131,8 @@ struct Desk {
     headless: bool,
     /// Set once Boubou is stopping: nothing new reaches the model.
     closing: Arc<AtomicBool>,
+    /// Set once stopping has waited long enough for the audio POST at the runner.
+    cancelled: AtomicBool,
 }
 
 impl Desk {
@@ -814,6 +822,23 @@ pub struct Door {
 impl Drop for Door {
     fn drop(&mut self) {
         self.stop_admission();
+        // Let the audio POST at the runner finish, but not for long: then tell its program.
+        if let Some(desk) = self.desk.upgrade() {
+            let until = Instant::now() + DRAIN;
+            let posting =
+                || desk.seated.load(Ordering::SeqCst) && !desk.visiting.load(Ordering::SeqCst);
+            if posting() {
+                // Someone may be waiting at the terminal: say why it has not returned yet.
+                eprintln!(
+                    "Finishing an audio request for up to {} seconds before stopping.\r",
+                    DRAIN.as_secs()
+                );
+            }
+            while posting() && Instant::now() < until {
+                thread::sleep(ADMITTING);
+            }
+            desk.cancelled.store(true, Ordering::SeqCst);
+        }
         // Give admitted requests the moment they need to say so, before the runner stops and
         // the process exits. A request already at the runner may take all of it.
         let until = Instant::now() + LEAVING;
@@ -997,6 +1022,7 @@ impl Door {
             asks: Arc::downgrade(&asks),
             headless,
             closing: Arc::default(),
+            cancelled: AtomicBool::new(false),
         });
         let closing = desk.closing.clone();
         let weak = Arc::downgrade(&desk);
@@ -1925,7 +1951,7 @@ fn answer(
                         drop(turn);
                         return refuse(Refusal::Busy, &mut stream);
                     };
-                    post.relay(&mut stream, socket, &request[head..], cors)?
+                    post.relay(&mut stream, socket, &request[head..], cors, &desk.cancelled)?
                 } else {
                     upload::End::BadFraming
                 };
@@ -1937,6 +1963,7 @@ fn answer(
                     upload::End::UploadTimeout => refuse(Refusal::UploadTimeout, &mut stream),
                     upload::End::Stalled => Ok(None),
                     upload::End::Unavailable => refuse(Refusal::RunnerUnavailable, &mut stream),
+                    upload::End::ShuttingDown => refuse(Refusal::ShuttingDown, &mut stream),
                     upload::End::EarlyReply => {
                         let _ = finish_refused_upload(socket);
                         Ok(None)

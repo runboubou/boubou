@@ -1143,9 +1143,22 @@ fn stopping_admits_no_one_new_and_tells_waiting_requests_but_lets_the_runner_fin
     }
 
     let began = Instant::now();
-    drop(door);
-    // The request at the runner holds the desk, so stopping waits for it, but not forever.
-    assert!(began.elapsed() >= LEAVING && began.elapsed() < LEAVING + Duration::from_millis(500));
+    let answer = runner.answers.clone().unwrap();
+    thread::scope(|scope| {
+        // The runner answers while stopping waits for it.
+        scope.spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            answer.send(()).unwrap();
+        });
+        drop(door);
+    });
+    // Stopping waited for the runner's answer, then up to a second for the early connection.
+    let took = began.elapsed();
+    assert!(
+        took >= LEAVING && took < DRAIN + LEAVING + Duration::from_millis(300),
+        "{took:?}"
+    );
+    assert!(read_reply(&active).ends_with("OK"));
     api_refusal(&read_reply(&waiting), 503, "shutting_down");
     let refused = TcpStream::connect(address(&link)).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
@@ -1156,13 +1169,75 @@ fn stopping_admits_no_one_new_and_tells_waiting_requests_but_lets_the_runner_fin
         key(&link)
     );
     api_refusal(&exchange(early, &models), 503, "shutting_down");
-    // What already reached the runner still gets its answer, and nothing else reaches it.
-    runner.answer();
-    assert!(read_reply(&active).ends_with("OK"));
+    // Nothing else reached the runner.
     assert!(
         runner
             .arrived
             .recv_timeout(Duration::from_millis(200))
             .is_err()
     );
+}
+
+/// A runner that takes one request, sends `reply`, and then says nothing more.
+fn silent_runner(reply: &'static [u8]) -> (SocketAddr, Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (arrived, arrivals) = mpsc::channel();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        fixed_post(&stream);
+        (&stream).write_all(reply).unwrap();
+        arrived.send(()).unwrap();
+        // Hold the connection open until the test ends.
+        thread::sleep(Duration::from_secs(10));
+        drop(stream);
+    });
+    (address, arrivals)
+}
+
+#[test]
+fn stopping_cancels_an_upload_the_runner_has_not_answered_after_a_short_wait() {
+    for (reply, expected) in [
+        (&b""[..], None),
+        (
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nOK"[..],
+            Some("OK"),
+        ),
+    ] {
+        let cache = cache();
+        let (address_of_runner, arrivals) = silent_runner(reply);
+        let (door, links) = loopback(&cache, offers(address_of_runner), false);
+        fs::remove_dir_all(cache).unwrap();
+        let link = &links.here;
+        let body = r#"{"input":"Hello."}"#;
+        let mut client = TcpStream::connect(address(link)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            client,
+            "POST /v1/audio/speech HTTP/1.1\r\nAuthorization: Bearer {}\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            key(link),
+            body.len()
+        )
+        .unwrap();
+        arrivals.recv_timeout(Duration::from_secs(5)).unwrap();
+        let began = Instant::now();
+        drop(door);
+        // A refused upload keeps reading what its program still sends, within `LEAVING`.
+        let took = began.elapsed();
+        let most = DRAIN + LEAVING + Duration::from_millis(800);
+        assert!(took >= DRAIN && took < most, "{took:?} {expected:?}");
+        let reply = read_reply(&client);
+        match expected {
+            // Nothing had reached the client, so it learns why.
+            None => api_refusal(&reply, 503, "shutting_down"),
+            // A reply already under way is cut short, never followed by a second status.
+            Some(start) => {
+                assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
+                assert!(reply.ends_with(start) && !reply.contains("503"), "{reply}");
+            }
+        }
+    }
 }

@@ -4,6 +4,7 @@ use super::{Api, MAX_HTTP_HEAD, MAX_MESSAGE, Stamped, Stream, receive, relay_tim
 use std::{
     io::{self, Write},
     net::{Shutdown, TcpStream},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -43,6 +44,8 @@ pub(super) enum End {
     Stalled,
     /// The runner could not be reached, or failed before a final status reached the client.
     Unavailable,
+    /// Boubou stopped before the runner's final status reached the client.
+    ShuttingDown,
 }
 
 /// What follows the remaining payload bytes. Never pass chunk metadata through.
@@ -145,6 +148,7 @@ impl<'a> Post<'a> {
         socket: &TcpStream,
         early: &[u8],
         cors: &'static str,
+        cancelled: &AtomicBool,
     ) -> io::Result<End> {
         if self.append(early).is_none() {
             return Ok(self.failure());
@@ -168,6 +172,16 @@ impl<'a> Post<'a> {
         // The first failed write to the runner and when it happened. Nothing more is sent.
         let mut refused: Option<(io::Error, Instant)> = None;
         loop {
+            // A pass usually takes a few milliseconds, so a stop is seen promptly. Only a write
+            // to a peer that stops reading can hold it, for up to its 5-second timeout.
+            if cancelled.load(Ordering::SeqCst) {
+                if client.final_started() {
+                    // Closing shows the reply is cut short.
+                    return Ok(End::Stalled);
+                }
+                client.head.clear();
+                return Ok(End::ShuttingDown);
+            }
             if refused.is_none() && self.complete() && !self.output.is_empty() {
                 // A program can send its whole body and leave while waiting for its turn.
                 // The bytes it left behind are still readable, so its end shows only after
@@ -182,6 +196,11 @@ impl<'a> Post<'a> {
                 // of them, so they cannot hide the end.
                 let mut extra = 0;
                 while extra <= MAX_MESSAGE {
+                    // A program that keeps sending must not hold off a stop.
+                    if cancelled.load(Ordering::SeqCst) {
+                        client.head.clear();
+                        return Ok(End::ShuttingDown);
+                    }
                     match receive(&mut client, &mut buffer)? {
                         None => return Ok(End::Done),
                         Some([]) => break,
