@@ -1,6 +1,9 @@
 use super::*;
 use crate::windows::capture::hold::Outcome;
-use crate::windows::console;
+use crate::windows::console::{
+    self,
+    held::{Edge, Hands, Held, Scripted},
+};
 use crate::windows::turn::{Conversation, FakeSink, Output, Spoken};
 use cpal::{InputCallbackInfo, InputStreamTimestamp, SampleFormat, SupportedBufferSize};
 use std::net::Ipv4Addr;
@@ -464,6 +467,71 @@ fn discarded_fixture_holds(owner: &mut Owner) -> Result<()> {
     Ok(())
 }
 
+/// Console output shared with a watcher thread.
+#[derive(Clone, Default)]
+struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Shared {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl Write for Shared {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Nonzero 16 kHz samples for a held take. `check_windows_runner.py` expects them.
+fn held_take() -> Vec<i16> {
+    (0..8_000).map(|i| (i % 200) as i16 + 1).collect()
+}
+
+/// Real-time key edges that begin once the console shows the first reply text:
+/// a tap at once, then a take held from 300 to 800 milliseconds.
+struct Gated {
+    out: Shared,
+    hands: Option<Scripted>,
+}
+
+impl Hands for Gated {
+    fn edge(&mut self, now: Instant) -> Option<Edge> {
+        if self.hands.is_none() && self.out.text().contains("One") {
+            let ms = Duration::from_millis;
+            let mut hands = Scripted::new(now);
+            hands.edges.extend([
+                Edge::Press(now),
+                Edge::Release(now + ms(20)),
+                Edge::Press(now + ms(300)),
+                Edge::Release(now + ms(800)),
+            ]);
+            hands.capture(ms(300), &held_take(), 320);
+            self.hands = Some(hands);
+        }
+        self.hands.as_mut()?.edge(now)
+    }
+
+    fn interval(&self, at: Instant) -> Option<(cpal::StreamInstant, cpal::StreamInstant)> {
+        self.hands.as_ref()?.interval(at)
+    }
+
+    fn bound(&self, at: Instant) -> Option<cpal::StreamInstant> {
+        self.hands.as_ref()?.bound(at)
+    }
+
+    fn feed(&mut self, hold: &mut Hold, press: Press, now: Instant) {
+        if let Some(hands) = &mut self.hands {
+            hands.feed(hold, press, now);
+        }
+    }
+}
+
 fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -> Result<()> {
     use serde_json::Value;
     use std::{
@@ -654,6 +722,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
             &mut talk,
             owner,
             &mut speaker,
+            &mut (),
             &input,
             &mut out,
             Instant::now,
@@ -661,6 +730,44 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         assert_eq!(out, b"One, two.\nOne, two.\n");
         turn();
         turn();
+    } else if name == "session-held" {
+        // A tap interrupts the typed reply and sends nothing. A held take is
+        // heard and answered. Typed input closes once the answer has printed.
+        let out = Shared::default();
+        let mut voice = Held::new(
+            Gated {
+                out: out.clone(),
+                hands: None,
+            },
+            capture(),
+            SOURCE,
+        );
+        let expected = "One [interrupted]\nYou: Count to two.\nOne, two.\n";
+        let (lines, input) = std::sync::mpsc::channel();
+        lines.send(Ok("Count to two.".to_owned()))?;
+        let result = thread::scope(|scope| {
+            let watched = out.clone();
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !watched.text().contains(expected) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                drop(lines);
+            });
+            console::converse(
+                &mut talk,
+                owner,
+                &mut speaker,
+                &mut voice,
+                &input,
+                &mut out.clone(),
+                Instant::now,
+            )
+        });
+        result?;
+        assert_eq!(out.text(), expected);
+        turn();
+        pcm.splice(0..0, [5; 100]);
     } else if name == "session-interrupt" {
         // The key is pressed once the reply has started to speak.
         talk.say(owner, &speaker, "Count to two.", Instant::now())?;
