@@ -88,6 +88,11 @@ const CERTIFICATE_DAYS: u32 = 397;
 /// How long a robot or program without the key waits for the person to let it in. Tests wait
 /// out an unanswered question.
 const ASKING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// Connections from one address that may wait for approval at once, over WS and WSS together.
+const ASKING_PER_ADDRESS: usize = 4;
+/// Connections that may wait for approval at once, so that waiting robots leave half of
+/// `MAX_REQUESTS` to clients with the key.
+const ASKING_IN_ALL: usize = MAX_REQUESTS / 2;
 /// How often to recheck a connection waiting for approval or for its turn to read aloud.
 const WAITING: Duration = Duration::from_millis(20);
 /// Every holder of a cache lock writes a few small files and lets go, so a longer
@@ -189,14 +194,16 @@ impl Desk {
                 connected: Box::new(live.clone()),
                 answer,
             };
-            // Once Boubou stops, nobody asks: the caller says that it is stopping.
-            match self.asks.upgrade() {
+            // Once Boubou stops, nobody asks: the caller says that it is stopping. Too many
+            // connections already waiting are denied without a question.
+            let asked = match self.asks.upgrade() {
                 Some(asks) if !self.closing() => asks.join(robot, waiter),
-                _ => {
-                    let (stream, _) = client.lock().unwrap().take().context("The robot left")?;
-                    socket.set_nonblocking(false)?;
-                    return Ok((stream, None));
-                }
+                _ => false,
+            };
+            if !asked {
+                let (stream, _) = client.lock().unwrap().take().context("The robot left")?;
+                socket.set_nonblocking(false)?;
+                return Ok((stream, None));
             }
             let allowed = loop {
                 let left = until.saturating_duration_since(Instant::now());
@@ -416,10 +423,24 @@ impl Prompts {
         prompts
     }
 
-    fn join(&self, robot: Robot, waiter: Waiter) {
+    /// Adds a connection to the question about its robot. Returns false, adding nothing, if
+    /// too many connections from its address or in all are already waiting.
+    fn join(&self, robot: Robot, waiter: Waiter) -> bool {
         // Only overlapping retries share an answer. Once the last caller has left,
         // even the same address must get a new question.
         let mut prompts = self.pending();
+        let waiting = |same: &dyn Fn(&Prompt) -> bool| -> usize {
+            prompts
+                .iter()
+                .filter(|p| same(p))
+                .map(|p| p.waiting.len())
+                .sum()
+        };
+        if waiting(&|p| p.robot.peer() == robot.peer()) >= ASKING_PER_ADDRESS
+            || waiting(&|_| true) >= ASKING_IN_ALL
+        {
+            return false;
+        }
         if let Some(prompt) = prompts.iter_mut().find(|prompt| prompt.robot == robot) {
             prompt.waiting.push(waiter);
         } else {
@@ -429,6 +450,7 @@ impl Prompts {
                 waiting: vec![waiter],
             });
         }
+        true
     }
 
     fn next(&self) -> Option<(ThreadId, Robot)> {
@@ -2745,15 +2767,29 @@ mod tests {
 
     fn queue_robot(door: &Door, robot: Robot) -> Receiver<Option<Arc<Approval>>> {
         let (answer, replies) = mpsc::channel();
-        door.asks.join(
+        assert!(door.asks.join(
             robot,
             Waiter {
                 until: Instant::now() + Duration::from_secs(5),
                 connected: Box::new(|| true),
                 answer,
             },
-        );
+        ));
         replies
+    }
+
+    /// Adds a connection that waits for `robot` until the returned flag is cleared, if
+    /// there is room for it.
+    fn hold_question(door: &Door, robot: Robot) -> Option<Arc<AtomicBool>> {
+        let (answer, _) = mpsc::channel();
+        let connected = Arc::new(AtomicBool::new(true));
+        let held = connected.clone();
+        let waiter = Waiter {
+            until: Instant::now() + Duration::from_secs(5),
+            connected: Box::new(move || held.load(Ordering::SeqCst)),
+            answer,
+        };
+        door.asks.join(robot, waiter).then_some(connected)
     }
 
     /// Visits without the key while the person answers as `decide` says, when asked.
@@ -4668,6 +4704,64 @@ mod tests {
             assert_eq!(approvals.get(WSS), None);
             assert_eq!(fs::read_to_string(&file).unwrap(), body);
         }
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn robots_waiting_for_approval_leave_room_for_other_addresses_and_clients_with_the_key() {
+        let server = model_server();
+        let stopped = AtomicBool::new(false);
+        let cache = cache();
+        let (door, link) = lan(&cache, offers(server), false);
+        // Refused at once, without a question, where an asked robot waits out `ASKING`.
+        let refused_at_once = || {
+            let started = Instant::now();
+            assert_eq!(status(robot(&cache, &link, false)), 403);
+            assert!(
+                started.elapsed() < ASKING,
+                "The robot waited for a question"
+            );
+        };
+        // One address shares four places over WS and WSS.
+        let mut held: Vec<_> = [WS, WS, WSS, WS]
+            .into_iter()
+            .map(|robot| hold_question(&door, robot).unwrap())
+            .collect();
+        assert!(hold_question(&door, WSS).is_none());
+        refused_at_once();
+        assert_eq!(door.asks.pending().len(), 2);
+        // Another address still gets its own question.
+        let other = hold_question(&door, OTHER).unwrap();
+        // A place left by a robot that gave up lets the next one be asked.
+        held.pop().unwrap().store(false, Ordering::SeqCst);
+        thread::scope(|scope| {
+            let visit = scope.spawn(|| robot(&cache, &link, false));
+            let until = Instant::now() + ASKING;
+            while door.asks.pending()[0].waiting.len() != 3 {
+                assert!(Instant::now() < until, "The robot was not asked");
+                thread::sleep(Duration::from_millis(2));
+            }
+            let ask = question(&door);
+            assert_eq!(ask.1, WS);
+            door.settle(ask, &stopped, || Ok(Some(Decision::UntilExit)))
+                .unwrap();
+            let mut socket = visit.join().unwrap().unwrap();
+            assert_eq!(socket.read().unwrap().to_text().unwrap(), "created");
+        });
+        drop((held, other));
+        door.asks.0.lock().unwrap().clear();
+        // Robots from many addresses wait in at most half of the 32 connections.
+        let many: Vec<_> = (1..=16)
+            .map(|n| {
+                let robot = Robot::realtime(Ipv4Addr::new(192, 168, 2, n), false);
+                hold_question(&door, robot).unwrap()
+            })
+            .collect();
+        assert!(hold_question(&door, OTHER).is_none());
+        assert_eq!(status(robot(&cache, &link, true)), 403);
+        many[0].store(false, Ordering::SeqCst);
+        assert!(hold_question(&door, OTHER).is_some());
+        drop(many);
         fs::remove_dir_all(cache).unwrap();
     }
 
