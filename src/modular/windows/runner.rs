@@ -12,7 +12,8 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use cpal::StreamInstant;
-use process::{Job, Process, random_hex};
+pub(crate) use process::random_hex;
+use process::{Job, Process};
 use serde_json::Value;
 use socket::Reservation;
 use std::{

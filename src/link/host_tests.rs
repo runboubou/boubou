@@ -1,0 +1,189 @@
+//! One mailbox conversation on a scripted host, on every platform.
+use super::*;
+
+/// Confirms each session, and answers each request with one line of speech.
+#[derive(Default)]
+struct Scripted {
+    restarts: Vec<bool>,
+    sent: Vec<Value>,
+    events: VecDeque<Value>,
+    played: Vec<i16>,
+    silenced: usize,
+    shown: Vec<String>,
+}
+
+impl Host for Scripted {
+    fn talking(&self) -> bool {
+        true
+    }
+
+    fn restart(&mut self, linked: bool) -> Result<()> {
+        self.restarts.push(linked);
+        self.events.clear();
+        Ok(())
+    }
+
+    fn send_event(&mut self, event: Value) -> Result<()> {
+        match event["type"].as_str().unwrap() {
+            "session.update" => {
+                let mut session = event["session"].clone();
+                session["id"] = json!("session");
+                self.events
+                    .push_back(json!({"type": "session.updated", "session": session}));
+            }
+            "conversation.item.create" => self
+                .events
+                .push_back(json!({"type": "conversation.item.created", "item": event["item"]})),
+            "response.create" => {
+                let response = |status| json!({"id": "reply", "status": status, "metadata": event["response"]["metadata"]});
+                let part = |kind, delta| json!({"type": kind, "response_id": "reply", "item_id": "said", "output_index": 0, "content_index": 0, "delta": delta});
+                self.events.extend([
+                    json!({"type": "response.created", "response": response("in_progress")}),
+                    part("response.output_audio_transcript.delta", "Hello."),
+                    part(
+                        "response.output_audio.delta",
+                        &STANDARD.encode([1i16, -2].map(i16::to_le_bytes).concat()),
+                    ),
+                    json!({"type": "response.done", "response": response("completed")}),
+                ]);
+            }
+            _ => {}
+        }
+        self.sent.push(event);
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<Option<Value>> {
+        Ok(self.events.pop_front())
+    }
+
+    fn playing(&self) -> bool {
+        false
+    }
+
+    fn play(&mut self, pcm: Vec<i16>) {
+        self.played.extend(pcm);
+    }
+
+    fn silence(&mut self) -> Result<()> {
+        self.silenced += 1;
+        Ok(())
+    }
+
+    fn show(&mut self, shown: Shown) {
+        if let Shown::Reply(who, text) = shown {
+            self.shown.push(format!("{who}: {text}"));
+        }
+    }
+}
+
+struct Mailbox(PathBuf);
+
+impl Mailbox {
+    fn new() -> Self {
+        let name = format!("boubou-link-host-{}", token::<6>().unwrap());
+        let folder = std::env::temp_dir().join(name);
+        fs::create_dir(&folder).unwrap();
+        Self(folder)
+    }
+
+    fn app(&self, lines: &[Value]) {
+        use std::io::Write;
+
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.0.join("to_boubou.txt"))
+            .unwrap();
+        for line in lines {
+            writeln!(file, "{line}").unwrap();
+        }
+    }
+
+    fn host(&self) -> Vec<Value> {
+        let file = fs::read(self.0.join("to_game.json")).unwrap_or_default();
+        serde_json::from_slice(&file).unwrap_or_default()
+    }
+}
+
+impl Drop for Mailbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn hello(epoch: &str) -> Value {
+    json!({"v": 1, "e": epoch, "s": 1, "t": "hello", "game": "example", "game_version": "1",
+        "mod_version": "1", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.",
+        "tools": [], "voices": {}, "fallback": {"no_answer": ["What?"], "refused": ["No."]}})
+}
+
+fn status(epoch: &str, s: u64, ack: u64) -> Value {
+    json!({"v": 1, "e": epoch, "s": s, "t": "status", "ack": ack, "gen": 0, "paused": false,
+        "state": {}, "offered": []})
+}
+
+/// Runs the loop until the game can read a message that `wanted` accepts.
+fn until(
+    game: &mut Game,
+    host: &mut Scripted,
+    mailbox: &Mailbox,
+    wanted: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        game.tick_with(host, false).unwrap();
+        if let Some(found) = mailbox.host().into_iter().find(&wanted) {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "{:?}", mailbox.host());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
+    let mailbox = Mailbox::new();
+    let mut host = Scripted::default();
+    let ready = Ready::Talk {
+        model: "Qwen3.5-4B".into(),
+        tier: Tier::T1,
+        engine: "pocket-tts".into(),
+    };
+    let mut game = Game::new(vec![mailbox.0.clone()], ready).unwrap();
+    let welcomed = |epoch: &'static str| {
+        move |m: &Value| m["t"] == "welcome" && m["e"] == epoch && m["text"] == true
+    };
+
+    mailbox.app(&[hello("k3h9x0qa")]);
+    let welcome = until(&mut game, &mut host, &mailbox, welcomed("k3h9x0qa"));
+    assert_eq!(welcome["model"], "Qwen3.5-4B");
+    assert_eq!(welcome["tier"], "T1");
+    assert_eq!(host.restarts, [true]);
+    assert!(game.linked());
+
+    mailbox.app(&[
+        status("k3h9x0qa", 2, 1),
+        json!({"v": 1, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hi.",
+            "state": {}, "offered": []}),
+    ]);
+    let say = until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "say" && m["final"] == true
+    });
+    assert_eq!(
+        (&say["turn"], &say["text"]),
+        (&json!("g1"), &json!("Hello."))
+    );
+    assert_eq!(host.played, [1, -2]);
+    assert_eq!(host.shown.concat().matches("Hello.").count(), 1);
+
+    let silenced = host.silenced;
+    mailbox.app(&[hello("m4j0y1rb")]);
+    until(&mut game, &mut host, &mailbox, welcomed("m4j0y1rb"));
+    assert_eq!(host.restarts, [true, true]);
+    assert!(host.silenced > silenced);
+
+    // Neither the launcher secret nor an old message reaches the next game.
+    let file = fs::read_to_string(mailbox.0.join("to_game.json")).unwrap();
+    assert!(!file.contains(&game.runner_key) && !file.contains("Hello."));
+}

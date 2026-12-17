@@ -14,6 +14,19 @@ fn main() {
 #[path = "../../modular/windows/mod.rs"]
 mod windows;
 
+/// The parts of the library that the Windows host shares. `boubou run` does not link a
+/// game yet.
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../.."]
+mod shared {
+    pub(crate) mod link;
+    pub(crate) mod trace;
+    pub(crate) mod voice;
+}
+#[cfg(windows)]
+use shared::{trace::trace, voice};
+
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use clap::Parser;

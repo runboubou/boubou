@@ -10,12 +10,6 @@ pub(crate) mod verify;
 #[path = "../chat/connection.rs"]
 mod connection;
 
-// Writes the game's mailbox file. `boubou run` does not link a game yet.
-#[cfg(windows)]
-#[cfg_attr(not(test), allow(dead_code))]
-#[path = "../../link/writer.rs"]
-mod writer;
-
 // The CLI verifies an installation and talks with it from a console.
 #[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]

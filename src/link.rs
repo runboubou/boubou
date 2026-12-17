@@ -5,17 +5,17 @@
 
 #[cfg(target_os = "macos")]
 mod desktop;
-mod protocol;
 #[cfg(test)]
+mod host_tests;
+mod protocol;
+#[cfg(unix)]
+mod terminal;
+#[cfg(all(test, unix))]
 mod tests;
 mod writer;
 
-use crate::{
-    audio::{CaptureFrame, Device},
-    live::Speaker,
-    modular::{Server, Session},
-    talk::Panel,
-};
+#[cfg(windows)]
+use crate::windows::runner::random_hex as token;
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use protocol::*;
@@ -25,7 +25,6 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, mpsc::Receiver},
     time::{Duration, Instant, SystemTime},
 };
 use writer::Writer;
@@ -71,6 +70,7 @@ pub(crate) enum Ready {
 
 impl Ready {
     /// A modular model: its language model, a tier by that model's size, and its speech engine.
+    #[cfg(unix)]
     pub fn modular(id: &str) -> Self {
         let model = crate::profiles::presets()
             .iter()
@@ -130,7 +130,7 @@ struct Out {
     report: Option<Report>,
 }
 
-enum Shown {
+pub(crate) enum Shown {
     Note(String),
     Input(String),
     Reply(String, String),
@@ -856,12 +856,12 @@ impl Link {
 }
 
 impl Out {
-    fn send(&mut self, session: &mut Session, key: &str) -> Result<()> {
+    fn send(&mut self, key: &str, mut send: impl FnMut(Value) -> Result<()>) -> Result<()> {
         for mut event in self.runner.drain(..) {
             if matches!(event["type"].as_str(), Some(SPEAK | HOLD)) {
                 event["key"] = json!(key);
             }
-            session.send_event(event)?;
+            send(event)?;
         }
         Ok(())
     }
@@ -2047,6 +2047,7 @@ fn anonymous(text: &str) -> String {
     out + &text[from..]
 }
 
+#[cfg(unix)]
 fn token<const N: usize>() -> Result<String> {
     let mut bytes = [0; N];
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -2077,6 +2078,21 @@ pub(crate) fn folders(given: Vec<PathBuf>) -> Vec<PathBuf> {
                 .map(move |mailbox| game.join(mailbox))
         })
         .collect()
+}
+
+/// What a linked game takes over: the runner's one conversation, its playback and the screen.
+pub(crate) trait Host {
+    /// Whether there is a conversation to hand over.
+    fn talking(&self) -> bool;
+    /// Start a fresh conversation, for a game if `linked`, or back for the microphone.
+    fn restart(&mut self, linked: bool) -> Result<()>;
+    fn send_event(&mut self, event: Value) -> Result<()>;
+    fn read(&mut self) -> Result<Option<Value>>;
+    fn playing(&self) -> bool;
+    fn play(&mut self, pcm: Vec<i16>);
+    /// Drop the reply that is playing or waiting to play.
+    fn silence(&mut self) -> Result<()>;
+    fn show(&mut self, shown: Shown);
 }
 
 /// A game linked through the first of `folders` whose `to_boubou.txt` changed last. While an
@@ -2212,11 +2228,11 @@ impl Game {
     }
 
     /// Push to talk began.
-    pub fn speech(&mut self, now: Instant, session: &mut Session) -> Result<()> {
+    fn speech_with(&mut self, now: Instant, send: impl FnMut(Value) -> Result<()>) -> Result<()> {
         self.link.speech(now);
         // Capture can send PCM before the next mailbox tick.
         if self.linked.is_some() {
-            self.link.out.send(session, &self.runner_key)?;
+            self.link.out.send(&self.runner_key, send)?;
         }
         Ok(())
     }
@@ -2228,17 +2244,7 @@ impl Game {
 
     /// Reads and writes the mailbox, and hands the runner's conversation to the epoch that talks
     /// or back to the microphone. Returns whether it changed hands.
-    #[allow(clippy::too_many_arguments)]
-    pub fn tick(
-        &mut self,
-        talk: Option<(&mut Server, &mut Session, &Receiver<CaptureFrame>)>,
-        manual: bool,
-        held: bool,
-        speaker: &mut Speaker,
-        audio: &mut dyn Device,
-        panel: &mut Panel,
-        stopped: &AtomicBool,
-    ) -> Result<bool> {
+    pub(crate) fn tick_with(&mut self, host: &mut impl Host, held: bool) -> Result<bool> {
         let now = Instant::now();
         let was_configuring = self.configuring();
         let (link, mailbox) = (&mut self.link, &mut self.mailbox);
@@ -2299,31 +2305,32 @@ impl Game {
             .as_mut()
             .is_some_and(|epoch| epoch.take_ready_status(now));
         if first_status || now >= self.beat {
-            link.heartbeat(speaker.playing(audio), held);
+            link.heartbeat(host.playing(), held);
             self.beat = now + HEARTBEAT;
         }
         let wanted = link.session().map(str::to_owned);
-        if let Some((server, session, captured)) = talk {
+        if host.talking() {
             changed |= wanted != self.linked;
             // Stop the old audio before waiting for a session or collecting new PCM.
             let silence = std::mem::take(&mut link.out.silence);
             if changed || (self.linked.is_some() && silence) {
-                speaker.clear(audio, panel)?;
+                host.silence()?;
             }
             if changed {
-                session.restart(server, wanted.is_some() || manual, stopped, captured)?;
+                host.restart(wanted.is_some())?;
                 link.session_ready(Instant::now());
                 self.linked = wanted;
             }
             if self.linked.is_some() {
-                link.out.send(session, &self.runner_key)?;
+                link.out
+                    .send(&self.runner_key, |event| host.send_event(event))?;
                 // As in the microphone loop, leave time for keys, heartbeats and deadlines.
                 for _ in 0..64 {
-                    let Some(event) = session.read()? else { break };
+                    let Some(event) = host.read()? else { break };
                     if let Some(pcm) =
                         Self::runner_output(&self.writer, link, &event, Instant::now())
                     {
-                        speaker.chunks.push_back(pcm);
+                        host.play(pcm);
                     }
                 }
             }
@@ -2333,14 +2340,16 @@ impl Game {
         }
         // Only a linked game's replies play; a refused one leaves the conversation alone.
         if std::mem::take(&mut link.out.silence) && self.linked.is_some() {
-            speaker.clear(audio, panel)?;
+            host.silence()?;
         }
-        show(panel, &mut link.out.shown);
+        link.out.shown.drain(..).for_each(|item| host.show(item));
         if let Some((folder, _)) = mailbox {
             if let Some(report) = link.out.report.take() {
                 let bundle = link.bundle(&report, folder);
                 match save_report(&bundle) {
-                    Ok(path) => note(panel, &format!("Report saved to {}", path.display())),
+                    Ok(path) => {
+                        host.show(Shown::Note(format!("Report saved to {}", path.display())))
+                    }
                     Err(error) => link.out.note(format!("Could not save the report: {error}")),
                 }
             }
@@ -2349,15 +2358,13 @@ impl Game {
         }
         if (changed || was_configuring) && self.link.session().is_some() {
             if !self.configuring() {
-                note(
-                    panel,
-                    "Press Enter to talk to the game, and Enter again to send.",
-                );
+                host.show(Shown::Note(
+                    "Press Enter to talk to the game, and Enter again to send.".into(),
+                ));
             } else if changed {
-                note(
-                    panel,
-                    "Setting up game speech. Wait for the prompt before talking.",
-                );
+                host.show(Shown::Note(
+                    "Setting up game speech. Wait for the prompt before talking.".into(),
+                ));
             }
         }
         Ok(changed)
@@ -2381,25 +2388,8 @@ fn publish(writer: &Writer, link: &mut Link, contents: String) {
     }
 }
 
-fn note(panel: &mut Panel, text: &str) {
-    panel.reply_close();
-    panel.reply("Game link", text);
-    panel.reply_done();
-}
-
-fn show(panel: &mut Panel, shown: &mut Vec<Shown>) {
-    for item in shown.drain(..) {
-        match item {
-            Shown::Note(text) => note(panel, &text),
-            Shown::Input(text) => panel.heard(&text),
-            Shown::Reply(who, text) => panel.reply(&who, &text),
-            Shown::ReplyDone => panel.reply_close(),
-        }
-    }
-}
-
 fn save_report(report: &str) -> Result<PathBuf> {
-    let folder = dirs::data_dir()
+    let folder = dirs::data_local_dir()
         .context("Cannot find a folder for reports")?
         .join("boubou/reports");
     fs::create_dir_all(&folder)?;
