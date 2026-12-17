@@ -1,5 +1,7 @@
 //! Conversation with the private T1 runner from a console (`boubou run`).
 
+mod held;
+
 use super::turn::{Conversation, Output, Runner, Sink};
 use anyhow::{Result, bail};
 use std::io::{self, Write};
