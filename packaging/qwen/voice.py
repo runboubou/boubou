@@ -889,6 +889,27 @@ def runner_access(key):
     return protect
 
 
+def print_literally():
+    """Keep the conversation transcript from failing on text that looks like Rich markup.
+
+    The pinned handlers print each heard and spoken text inside a Rich markup string, so a reply
+    or reading with an unmatched closing tag such as "[/red]" would fail before or after it reaches
+    the voice. Print such a line as written instead. Other lines keep their colors.
+    """
+    from rich.errors import MarkupError
+    from speech_to_speech.pipeline.console import console
+
+    show = console.print
+
+    def show_literally(*objects, **options):
+        try:
+            return show(*objects, **options)
+        except MarkupError:
+            return show(*objects, **{**options, "markup": False})
+
+    console.print = show_literally
+
+
 def wait_for_speech(runner_key, link_key=None, decision_dir=None):
     from speech_to_speech.api.openai_realtime import server, websocket_router
     create_app = server.create_app
@@ -907,6 +928,7 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
         link_line = link_speech(link_key)
     else:
         websocket_router._dispatch_client_event = keep_startup_voice(websocket_router._dispatch_client_event)
+        print_literally()
 
     def with_ordered_replies(pool, *args, **kwargs):
         nonlocal decision_dir
