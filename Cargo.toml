@@ -19,6 +19,8 @@ path = "desktop/main.rs"
 anyhow = "1"
 base64 = "0.23"
 clap = { version = "4.5", features = ["derive", "env"] }
+fs2 = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -59,7 +61,6 @@ dirs = "7"
 earshot = "1.2"
 flate2 = "1"
 form_urlencoded = "1"
-fs2 = "0.4"
 hound = "3.5"
 http-body-util = "0.1"
 httparse = "1"
@@ -68,7 +69,6 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 shlex = "2"
 socket2 = "0.6"

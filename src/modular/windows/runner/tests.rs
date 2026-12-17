@@ -628,6 +628,16 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
     if name == "session-delayed" {
         assert!(started.elapsed() >= Duration::from_millis(350));
     }
+    let enable = || {
+        serde_json::json!({"type":"session.update","session":{
+            "type":"realtime","decision_model":"enabled","tools":[],"tool_choice":"auto"
+        }})
+    };
+    if name == "session-assistance" {
+        let offline = owner.prepare_decision(true, |_, _| {})?;
+        assert!(offline().is_err());
+        assert!(owner.send_event(enable()).is_err());
+    }
     assert!(owner.connect(budget).is_err());
     if name == "session-recording-revoked" {
         let mut hold = capture();
@@ -805,6 +815,19 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
     }
     assert_eq!(speaker.played, pcm);
     assert!(speaker.writes.iter().all(|&n| n <= 2_400));
+    if name == "session-assistance" {
+        // No weights at launch. After a full chat turn, deliver a tiny
+        // package through the same verifier, on a separate setup worker.
+        let target = owner.running.as_mut().unwrap().decision.as_mut().unwrap();
+        let package = verify::tests::install_fixture(target.root());
+        let check = target.prepare(false);
+        thread::spawn(move || check(&package, &|_, _| {}))
+            .join()
+            .unwrap()?;
+        owner.send_event(enable())?;
+        assert_eq!(next(owner)?["decision_model_confirmed"], true);
+        assert!(owner.send_event(enable()).is_err());
+    }
     assert!(owner.read()?.is_none());
     owner.stop()
 }
@@ -902,6 +925,11 @@ fn owner_fixture() -> Result<()> {
 
     for name in env::var("BOUBOU_TEST_CASES")?.split_whitespace() {
         let case = Path::new(name);
+        if name == "session-assistance" {
+            let directory = case.join("Action 语音");
+            fs::create_dir(&directory)?;
+            owner = Owner::with_decision_model(directory);
+        }
         fs::write("case", name)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let calls = Cell::new(0);
@@ -968,6 +996,9 @@ fn owner_fixture() -> Result<()> {
         }
         assert!(owner.check().is_err());
         owner.stop()?;
+        if name == "session-assistance" {
+            owner = Owner::default();
+        }
         fs::write(case.join("done"), [])?;
         wait(&case.join("next"))?;
     }

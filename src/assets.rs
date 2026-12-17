@@ -1,3 +1,5 @@
+mod stream;
+
 use crate::{
     profiles::{Download, Profile},
     progress::{self, Phase, Progress, Step},
@@ -456,40 +458,7 @@ fn download_stream(
     observe: &dyn Fn(u64) -> Result<()>,
 ) -> Result<()> {
     progress.status(&format!("Connecting to download server for {}", spec.name));
-    let mut request = client
-        .get(spec.url)
-        .header(header::ACCEPT_ENCODING, "identity");
-    if offset > 0 {
-        request = request.header(header::RANGE, format!("bytes={offset}-"));
-    }
-    let mut response = request
-        .send()
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| format!("Cannot download {}", spec.name))?;
-    let start = match response.status() {
-        StatusCode::OK => 0,
-        StatusCode::PARTIAL_CONTENT => {
-            let expected = format!("bytes {offset}-{}/{}", spec.size - 1, spec.size);
-            ensure!(
-                response
-                    .headers()
-                    .get(header::CONTENT_RANGE)
-                    .and_then(|h| h.to_str().ok())
-                    == Some(expected.as_str()),
-                "{} returned an inconsistent Content-Range; partial download preserved",
-                spec.name
-            );
-            offset
-        }
-        status => bail!("Download of {} failed: HTTP {status}", spec.name),
-    };
-    if let Some(length) = response.content_length() {
-        ensure!(
-            length == spec.size - start,
-            "{} returned an unexpected download size; partial download preserved",
-            spec.name
-        );
-    }
+    let (response, start) = stream::open(client.get(spec.url), spec.name, spec.size, offset)?;
     progress.status(&format!("Receiving {}", spec.name));
 
     let mut file = OpenOptions::new()
@@ -498,28 +467,19 @@ fn download_stream(
         .append(start > 0)
         .truncate(start == 0)
         .open(partial)?;
-    let mut received = start;
-    progress.advance(start);
-    let mut buffer = vec![0; 256 * 1024];
-    loop {
-        observe(received)?;
-        let n = response
-            .read(&mut buffer)
-            .with_context(|| format!("Download interrupted; run again to resume {}", spec.name))?;
-        if n == 0 {
-            break;
-        }
-        ensure!(
-            received + n as u64 <= spec.size,
-            "{} exceeded its expected size; download was not installed",
-            spec.name
-        );
-        file.write_all(&buffer[..n])?;
-        received += n as u64;
-        progress.advance(n as u64);
-    }
-    file.sync_all()?;
-    Ok(())
+    let mut previous = 0;
+    stream::write(
+        response,
+        &mut file,
+        spec.name,
+        spec.size,
+        start,
+        |received| {
+            progress.advance(received - previous);
+            previous = received;
+            observe(received)
+        },
+    )
 }
 
 #[derive(Default)]

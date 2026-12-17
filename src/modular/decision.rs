@@ -19,3 +19,7 @@ pub(super) fn package() -> Package {
     serde_json::from_str(include_str!("../../packaging/qwen/decision-model.json"))
         .expect("invalid built-in decision model manifest")
 }
+
+pub(super) fn url(revision: &str, name: &str) -> String {
+    format!("https://huggingface.co/runboubou/action-decider-149m/resolve/{revision}/{name}")
+}

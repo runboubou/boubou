@@ -198,12 +198,7 @@ impl Drop for Fixture {
     }
 }
 
-#[test]
-fn decision_package_is_pinned_and_separate_from_the_base_installation() {
-    let f = Fixture::new();
-    let root = f.home.join("Action 语音");
-    assert!(decision(&root).is_err());
-    fs::create_dir(&root).unwrap();
+pub(in crate::windows) fn install_fixture(root: &Path) -> super::super::decision::Package {
     let mut package = super::super::decision::package();
     // Exercise the real file list without downloading any weights.
     for file in &mut package.files {
@@ -212,18 +207,126 @@ fn decision_package_is_pinned_and_separate_from_the_base_installation() {
         file.size = data.len() as u64;
         file.sha256 = hex(&Sha256::digest(data));
     }
+    package
+}
+
+#[test]
+fn decision_package_is_pinned_and_separate_from_the_base_installation() {
+    let f = Fixture::new();
+    let root = f.home.join("Action 语音");
+    assert!(decision(&root).is_err());
+    fs::create_dir(&root).unwrap();
+    let mut link = DecisionTarget::new(root.clone()).unwrap();
+    let quiet = |_, _| panic!("offline verification attempted a transfer");
+    assert!(!link.take_ready());
+    assert!(link.prepare(true)(&super::super::decision::package(), &quiet).is_err());
+    let package = install_fixture(&root);
     assert!(decision(&root).is_err());
     let verify = || decision_until(&root, &package, || Ok(()));
     assert_eq!(verify().unwrap(), package.files.len());
+    assert_eq!(link.root(), root);
+    let cancelled = link.prepare(true);
+    link.cancel();
+    assert!(cancelled(&package, &quiet).is_err());
+    let stale = link.prepare(true);
+    let current = link.prepare(true);
+    assert!(stale(&package, &quiet).is_err());
+    assert!(!link.take_ready());
+    current(&package, &quiet).unwrap();
+    assert!(link.take_ready());
+    assert!(!link.take_ready());
     let weights = root.join("model.safetensors");
     fs::write(&weights, b"Model.safetensors").unwrap();
     assert!(verify().is_err());
+    assert!(link.prepare(true)(&package, &quiet).is_err());
+    assert!(!link.take_ready());
     fs::write(&weights, b"model.safetensors").unwrap();
     fs::remove_file(root.join("NOTICE")).unwrap();
     assert!(verify().is_err());
     f.verify().unwrap();
     fs::rename(&root, f.root.join("decision")).unwrap();
     assert!(f.verify().is_err());
+}
+
+#[test]
+fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    for changed in [false, true] {
+        let f = Fixture::new();
+        let root = f.home.join("Action");
+        fs::create_dir(&root)?;
+        let package = install_fixture(&root);
+        let notice = root.join("NOTICE");
+        fs::write(&notice, b"BROKEN")?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let server = std::thread::spawn(move || {
+            let reply = |range, response: &str| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .to_ascii_lowercase();
+                assert!(request.starts_with("get /notice "));
+                assert_eq!(request.contains("range: bytes=3-"), range);
+                assert_eq!(request.contains("if-range: \"a\""), range);
+                // The fixture accepts a new socket for every response, including
+                // the full retry after an inconsistent partial response.
+                let (status, rest) = response.split_once("\r\n").unwrap();
+                write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\n{rest}").unwrap();
+            };
+            reply(
+                false,
+                "200 OK\r\nContent-Length: 6\r\nETag: \"a\"\r\n\r\nNOT",
+            );
+            if changed {
+                reply(
+                    true,
+                    "206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nETag: \"b\"\r\nContent-Length: 3\r\n\r\nBAD",
+                );
+                reply(
+                    false,
+                    "200 OK\r\nContent-Length: 6\r\nETag: \"b\"\r\n\r\nNOTICE",
+                );
+            } else {
+                reply(
+                    true,
+                    "206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nETag: \"a\"\r\nContent-Length: 3\r\n\r\nICE",
+                );
+            }
+        });
+        let done = std::cell::Cell::new(0);
+        let repair = || {
+            prepare::install(
+                &root,
+                &package,
+                &|| Ok(()),
+                &|bytes, total| {
+                    assert_eq!(total, 6);
+                    done.set(bytes);
+                },
+                |_, name| format!("http://{address}/{name}"),
+            )
+        };
+        assert!(repair().is_err());
+        assert_eq!(done.get(), 0);
+        assert_eq!(fs::read(&notice)?, b"BROKEN");
+        repair()?;
+        server.join().unwrap();
+        assert_eq!(done.get(), 6);
+        assert_eq!(fs::read(&notice)?, b"NOTICE");
+        assert_eq!(
+            fs::read(f.home.join("Action.download/NOTICE.bad"))?,
+            b"BROKEN"
+        );
+        decision_until(&root, &package, || Ok(()))?;
+    }
+    Ok(())
 }
 
 #[test]

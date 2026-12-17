@@ -21,6 +21,7 @@ SESSION_CASES = (
     "session-typed",
     "session-interrupt",
     "session-held",
+    "session-assistance",
     "session-delayed",
     "session-refused", "session-after-refused",
     "session-withheld", "session-after-withheld",
@@ -235,6 +236,13 @@ def websocket_fixture(sock, stop, case, key, link):
                     await send("response.done", response={"id": "fixture-cut", "status": "cancelled"})
                     continue
                 await answer()
+            if name == "session-assistance":
+                assert await receive() == {"type": "session.update", "session": {
+                    "type": "realtime", "decision_model": "enabled", "tools": [], "tool_choice": "auto",
+                }}
+                assert (case / "Action 语音/model.safetensors").read_bytes() == b"model.safetensors"
+                await send("session.updated", session={"id": session_id, "decision_model": "enabled"},
+                           decision_model_confirmed=True)
             await expect_disconnect()
         except Exception:
             (case / "fixture-error").touch()
@@ -268,7 +276,11 @@ def serve(sock, stop, **options):
     assert ctypes.windll.kernel32.GetProcessId(ctypes.c_void_p(handle)) != pid
     assert not os.environ.get("PATH") and Path(os.environ["USERPROFILE"]) == Path.cwd()
     assert not set(os.environ).intersection(("BOUBOU_TEST_PIN", "PYTHONPATH", "OPENAI_API_KEY", "CUDA_VISIBLE_DEVICES"))
-    assert "BOUBOU_DECISION_MODEL" not in os.environ
+    if case.name == "session-assistance":
+        directory = Path(os.environ.pop("BOUBOU_DECISION_MODEL"))
+        assert directory == case / "Action 语音" and not list(directory.iterdir())
+    else:
+        assert "BOUBOU_DECISION_MODEL" not in os.environ
     assert sock.getsockname()[0] == LOOPBACK and not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
     luid, node = {
         "clean": (0x800000000000004d, 0),

@@ -11,6 +11,7 @@ on:
       - 'desktop/**'
       - 'src/modular/windows/**'
       - 'src/modular/decision.rs'
+      - 'src/assets/stream.rs'
       - 'packaging/qwen/decision-model.json'
       - 'src/modular/chat.rs'
       - 'src/modular/chat/**'

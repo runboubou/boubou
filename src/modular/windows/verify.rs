@@ -7,7 +7,11 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Deserialize)]
@@ -217,10 +221,14 @@ fn ordinary(info: &fs::Metadata) -> bool {
 }
 
 fn open(path: &Path) -> Result<File> {
+    open_file(path, false)
+}
+
+fn open_file(path: &Path, writable: bool) -> Result<File> {
     let info = path.symlink_metadata()?;
     ensure!(ordinary(&info) && info.is_file());
     let mut options = File::options();
-    options.read(true);
+    options.read(true).write(writable);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -258,6 +266,30 @@ fn open(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+fn matches_file(
+    mut file: File,
+    size: u64,
+    sha256: &str,
+    buffer: &mut [u8],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
+    if file.metadata()?.len() != size {
+        return Ok(false);
+    }
+    let mut hash = Sha256::new();
+    let mut remaining = size;
+    loop {
+        check()?;
+        let read = file.read(buffer)?;
+        if read == 0 {
+            break;
+        }
+        remaining = remaining.checked_sub(read as u64).context("File grew")?;
+        hash.update(&buffer[..read]);
+    }
+    Ok(remaining == 0 && hex(&hash.finalize()) == sha256)
+}
+
 fn check_tree(root: &Path, mut tree: Tree<'_>, check: &impl Fn() -> Result<()>) -> Result<()> {
     let mut pending = vec![(root.to_owned(), String::new())];
     let mut buffer = vec![0; 1024 * 1024];
@@ -279,20 +311,8 @@ fn check_tree(root: &Path, mut tree: Tree<'_>, check: &impl Fn() -> Result<()>) 
                 pending.push((item.path(), relative + "/"));
                 continue;
             };
-            let mut file = open(&item.path())?;
-            ensure!(file.metadata()?.len() == size);
-            let mut hash = Sha256::new();
-            let mut remaining = size;
-            loop {
-                check()?;
-                let read = file.read(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                remaining = remaining.checked_sub(read as u64).context("File grew")?;
-                hash.update(&buffer[..read]);
-            }
-            ensure!(remaining == 0 && hex(&hash.finalize()) == sha256);
+            let file = open(&item.path())?;
+            ensure!(matches_file(file, size, sha256, &mut buffer, check)?);
         }
     }
     ensure!(tree.is_empty());
@@ -301,6 +321,60 @@ fn check_tree(root: &Path, mut tree: Tree<'_>, check: &impl Fn() -> Result<()>) 
 
 pub(crate) fn decision(root: &Path) -> Result<usize> {
     decision_until(root, &super::decision::package(), || Ok(()))
+}
+
+mod prepare;
+
+/// A Link launch may name its own empty local folder before the download.
+/// Only a completed check of that folder permits one enable on this launch.
+pub(super) struct DecisionTarget {
+    root: PathBuf,
+    ready: Option<Arc<AtomicBool>>,
+}
+
+impl DecisionTarget {
+    pub(super) fn new(root: PathBuf) -> Result<Self> {
+        #[cfg(windows)]
+        local(&root)?;
+        ensure!(root.is_dir(), "Expected a local decision folder.");
+        Ok(Self { root, ready: None })
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        offline: bool,
+    ) -> impl FnOnce(&super::decision::Package, &dyn Fn(u64, u64)) -> Result<()> + use<> {
+        let root = self.root.clone();
+        // Replacement, opt-out and dropping the runner all revoke the worker.
+        let ready = Arc::downgrade(self.ready.insert(Arc::default()));
+        move |package, progress| {
+            let active = || ready.upgrade().context("Decision check cancelled.");
+            let check = || active().map(drop);
+            let verified = decision_until(&root, package, check);
+            if offline || verified.is_ok() {
+                verified?;
+            } else {
+                prepare::install(&root, package, &check, progress, super::decision::url)?;
+                decision_until(&root, package, check)?;
+            }
+            active()?.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.ready = None;
+    }
+
+    pub(super) fn take_ready(&mut self) -> bool {
+        self.ready
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+    }
 }
 
 pub(super) fn decision_until(
@@ -373,4 +447,4 @@ pub(super) fn runner_until(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

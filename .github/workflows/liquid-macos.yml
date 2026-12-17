@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - 'src/assets.rs'
+      - 'src/assets/stream.rs'
       - 'src/backend.rs'
       - 'src/liquid.rs'
       - 'src/profiles.rs'
