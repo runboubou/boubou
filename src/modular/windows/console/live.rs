@@ -88,6 +88,10 @@ impl Hands for Live {
              Restart boubou run to talk again. Typing still works.",
         )
     }
+
+    fn stopped(&self) -> bool {
+        self.lost || self.capture.dead()
+    }
 }
 
 #[cfg(test)]

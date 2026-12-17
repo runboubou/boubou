@@ -153,6 +153,10 @@ impl<S: Sink> Guest<Owner, S> for Game {
             queue,
             shown: Vec::new(),
         };
+        if voice.stopped() {
+            // Later calls find nothing left to change.
+            self.voice_lost();
+        }
         let at = Instant::now();
         let pass = self.tick_with(&mut desk, voice.busy()).and_then(|changed| {
             // A press from before the link or during its setup must not reach the game.
