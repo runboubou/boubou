@@ -1013,8 +1013,13 @@ def end_input_on_request():
     A session that sets `turn_detection` to null ends its turns itself. The runner then holds the
     input instead of detecting speech, and `input_audio_buffer.commit` submits it as one turn without
     requesting a reply, and `input_audio_buffer.clear` discards it. As in OpenAI's manual mode, no
-    speech_started or speech_stopped is sent.
+    speech_started or speech_stopped is sent. A held turn may run 60 seconds at the session's input
+    rate. One sample more discards all of it with `input_audio_buffer_too_long`, and the runner then
+    ignores audio until the client clears or commits.
     """
+    import base64
+    from fractions import Fraction
+
     import numpy as np
     from speech_to_speech.api.openai_realtime import runtime_config, service, websocket_router as router
     from speech_to_speech.api.openai_realtime.handlers.audio import CHUNK_SIZE_BYTES, PIPELINE_SAMPLE_RATE
@@ -1027,6 +1032,8 @@ def end_input_on_request():
     boundary, release, clear = object(), object(), object()
     dispatch, process, session_end = router._dispatch_client_event, VADHandler.process, VADHandler.on_session_end
     create, pipeline = RuntimeConfig.create_response_enabled, RealtimeService.dispatch_pipeline_event
+    unregister, held = RealtimeService.unregister, {}  # Seconds of manual input per session, None past the limit.
+    limit = 60  # Seconds of input one manual turn may hold.
 
     def manual(config):
         # Only an explicit null. A session that never chose a mode keeps the server's VAD.
@@ -1061,21 +1068,51 @@ def end_input_on_request():
             state.audio_remainder = b""
         state.audio_buffer_has_data = False
 
+    def discard(unit, state, config):
+        state.input_audio_resampler = state.input_audio_resampler_rate = None
+        state.audio_remainder, state.audio_buffer_has_data = b"", False
+        unit.input_queue.put((clear, config))
+
     async def dispatch_route(unit, session_id, raw, transport, *, transport_kind="websocket"):
         state = unit.service._state(session_id)
         config = state.runtime_config
-        if raw.get("type") == "input_audio_buffer.clear" and manual(config):
+        kind = raw.get("type")
+        if not manual(config) or kind == "input_audio_buffer.clear" or (
+                kind == "boubou.input_audio_boundary" and transport_kind == "websocket"):
+            held.pop(session_id, None)  # Collection starts over. A boundary submits like a commit.
+        elif kind == "input_audio_buffer.append":
+            size = held.get(session_id, 0)
+            if size is None:
+                return  # Past the limit: ignore the rest until the client clears or commits.
+            rate = getattr(config.session.audio.input.format, "rate", None) or PIPELINE_SAMPLE_RATE
+            try:  # 16-bit samples, timed at the rate they arrive at.
+                size += Fraction(len(base64.b64decode(raw.get("audio"))), 2 * rate)
+            except (TypeError, ValueError):
+                pass  # Upstream reports audio it cannot decode.
+            if size > limit:
+                # One sample over discards the whole turn. No prefix or tail reaches the model.
+                held[session_id] = None
+                discard(unit, state, config)
+                error = unit.service.make_error(
+                    f"The input audio passed {limit} seconds, so the turn was discarded.", "invalid_request_error")
+                error.error.code = "input_audio_buffer_too_long"
+                if isinstance(raw.get("event_id"), str):
+                    error.error.event_id = raw["event_id"]
+                return await transport.send_events([error])
+            held[session_id] = size
+        if kind == "input_audio_buffer.clear" and manual(config):
             # Only a manual session needs the OpenAI types.
             from openai.types.realtime import InputAudioBufferClearedEvent
 
-            state.input_audio_resampler = state.input_audio_resampler_rate = None
-            state.audio_remainder, state.audio_buffer_has_data = b"", False
-            unit.input_queue.put((clear, config))
+            discard(unit, state, config)
             return await transport.send_events([InputAudioBufferClearedEvent(
                 type="input_audio_buffer.cleared", event_id=unit.service._next_event_id())])
-        if raw.get("type") == "input_audio_buffer.commit" and manual(config):
+        if kind == "input_audio_buffer.commit" and manual(config):
             # Less than one 32 ms VAD chunk is empty, as upstream counts it.
             chunks, error = unit.service.handle_audio_commit(session_id)
+            if error is None or held.get(session_id) is None:
+                # Collection starts over, except after a short commit, which keeps its samples.
+                held.pop(session_id, None)
             for chunk in chunks:
                 unit.input_queue.put((chunk, config))
             if error is not None:
@@ -1085,7 +1122,7 @@ def end_input_on_request():
             flush(unit, session_id, config)
             unit.input_queue.put((release, config))
             return
-        if raw.get("type") != "boubou.input_audio_boundary" or transport_kind != "websocket":
+        if kind != "boubou.input_audio_boundary" or transport_kind != "websocket":
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
         flush(unit, session_id, config)
         unit.input_queue.put((boundary, config))
@@ -1179,8 +1216,13 @@ def end_input_on_request():
         vad._boubou_input = None
         return session_end(vad)
 
+    def forget(service, conn_id):
+        held.pop(conn_id, None)
+        return unregister(service, conn_id)
+
     router._dispatch_client_event, VADHandler.process = dispatch_route, process_route
     VADHandler.on_session_end, RealtimeService.dispatch_pipeline_event = end_session, pipeline_route
+    RealtimeService.unregister = forget
 
 
 # Seconds a reading may go without new audio before the runner gives up. The gateway cannot see
