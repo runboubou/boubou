@@ -44,7 +44,7 @@ If confirmation fails or assistance is lost, BouBou sends `unavailable`, withdra
 
 ## Delivery and epochs
 
-Every message is an object with `v` (version), `e` (epoch), `s` (sequence number) and `t` (type), plus the fields for that type. Omit absent fields. Only `hello` allows extra top-level fields, which readers ignore. Versions and sequence numbers are positive integers. A sender at version N can read N and N−1. Use the lower supported version for the entire epoch, including pending and ready welcomes. A hello more than one version ahead gets `update_boubou`. Read an error welcome in any version.
+Every message is an object with `v` (version), `e` (epoch), `s` (sequence number) and `t` (type), plus the fields for that type. Omit absent fields. Only `hello` allows extra top-level fields, which readers ignore. Versions and sequence numbers are positive integers. A sender at version N can read N and N−1. Use the lower supported version for the entire epoch, including pending and ready welcomes. A hello more than one version ahead gets `update_boubou`. BouBou reads only its envelope, so the rest may take any shape. A hello one version ahead must still read as the version before it: it may add top-level fields, but not change, remove or add fields inside existing ones. Read an error welcome in any version.
 
 - `e` and `b` are random strings of 8 to 16 lowercase ASCII letters or digits. Each app load starts a new epoch. After the welcome, start another if BouBou goes silent for five seconds or a `welcome` or `status` for this epoch carries a different `b`. Check `b` before `s` so a restart is visible even at `s:1`.
 - Reset sequence numbers, acknowledgements, turns, generation, calls and pending requests on each new epoch. Forget the old files' contents. Never replay a turn, action or request on reconnect.
@@ -215,7 +215,7 @@ On user request the app can send `report` with `note` (text), `turns` (turn IDs)
 
 ## Shared examples
 
-Check individual messages against the [valid v1](../src/link/vectors/valid.json), [invalid v1](../src/link/vectors/invalid.json), [valid v2](../src/link/vectors/v2/valid.json) and [invalid v2](../src/link/vectors/v2/invalid.json) examples.
+Check individual messages against the [valid v1](../src/link/vectors/valid.json), [invalid v1](../src/link/vectors/invalid.json), [valid v2](../src/link/vectors/v2/valid.json) and [invalid v2](../src/link/vectors/v2/invalid.json) examples. Each [too-new hello](../src/link/vectors/v2/too_new.json) gets an `update_boubou` welcome.
 
 The [v2 handshake examples](../src/link/vectors/v2.json) cover version pairs and runner receipts. Replay `hello`, `pending`, `empty`, `ready`, `offer` and `turn`. Then interrupt before a proposal, or follow `proposal` with `loss` and a delayed result. A new boot reading the used epoch returns `restart`.
 
