@@ -39,7 +39,7 @@ use windows_sys::Win32::{
     },
 };
 
-pub(super) fn random_hex<const N: usize>() -> Result<String> {
+pub(crate) fn random_hex<const N: usize>() -> Result<String> {
     let mut bytes = [0; N];
     // SAFETY: the system provider takes a null algorithm and a writable byte buffer.
     ensure!(

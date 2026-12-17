@@ -21,6 +21,7 @@ mod quality;
 mod realtime;
 mod serve;
 mod talk;
+mod trace;
 mod tui;
 mod update;
 mod voice;
@@ -39,8 +40,9 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use trace::trace;
 
 #[derive(Parser)]
 #[command(
@@ -317,21 +319,6 @@ impl Conversation for Realtime {
     }
     fn end_visit(&mut self) -> Result<()> {
         self.end_visit()
-    }
-}
-
-// Opt-in control metadata only: never pass speech, transcripts, or PCM here.
-fn trace(event: &'static str, details: std::fmt::Arguments<'_>) {
-    static START: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
-    if let Some(started) = START.get_or_init(|| {
-        std::env::var("BOUBOU_TRACE")
-            .is_ok_and(|value| value == "1")
-            .then(Instant::now)
-    }) {
-        eprintln!(
-            "\r\n[trace +{}ms] {event} {details}\r",
-            started.elapsed().as_millis()
-        );
     }
 }
 

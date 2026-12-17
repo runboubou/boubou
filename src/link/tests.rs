@@ -2,7 +2,11 @@
 //! speech-to-speech server.
 
 use super::*;
-use std::sync::mpsc::{Sender, channel};
+use crate::{audio::Device, live::Speaker, talk::Panel};
+use std::sync::{
+    atomic::AtomicBool,
+    mpsc::{Receiver, Sender, channel},
+};
 
 const ALL: &[&str] = &["follow", "wait", "go_to_marker", "rest", "give_item"];
 
