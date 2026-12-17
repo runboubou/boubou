@@ -91,6 +91,10 @@ On the Liquid phone page, keep the same `/talk` connection open for follow-ups. 
 - **On the LAN**, omit `--local`. Use the printed HTTPS base or WSS endpoint. The only plaintext exception is an approved address-only robot under the default rules below. A proxy connecting to Boubou over the LAN also needs TLS, even if it sends `X-Forwarded-Proto: https`.
 - **For LAN access with `--self-signed` or `--offline`**, use the printed LAN IP. Both options work with `--require-key`. For HTTPS or WSS by IP, copy `serve/<LAN IP>/certificate.der` from Boubou's cache over a trusted channel. Configure your client to trust that self-signed certificate for this IP. Keep `key.der` private.
 
+### Running as a service
+
+To keep Boubou running for apps on this computer without a terminal, for example under launchd or systemd, run `boubou serve kokoro:82m --headless`. Add `--offline` once the model is downloaded. A service listens on loopback only and offers no phone page or `/talk`. It prints no key, QR code or key-bearing link. When it is ready it prints the API base and the path of the key file, `serve/key` in Boubou's cache. Apps read the key from that file, which must be readable only by its owner. Boubou refuses to start if other users can read it. A service never checks for updates, including through the npm launcher, and keeps running with stdin closed. When its service manager stops it with SIGTERM, Boubou exits with status 0. Started through the npm launcher, the launcher then ends by the same signal, which systemd treats as a clean stop. Liquid profiles have no voice API, so they cannot run headless.
+
 ### Migrating saved URLs
 
 Remove `?key=` from HTTP and WS URLs, even on loopback. For REST, use a Bearer header. HTTPS REST accepts query keys for one transition release.
