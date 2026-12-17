@@ -371,7 +371,8 @@ impl Api {
             result["realtime"] = json!({
                 "ready": true, "sample_rate_hz": 24000, "tools": self.profile.tools,
                 "decision_model": self.profile.decision_model, "turn_detection": ["server_vad"],
-                "item_retrieve": false, "item_truncate": false
+                "item_retrieve": false, "item_truncate": false,
+                "max_message_bytes": MAX_MESSAGE
             });
         }
         result
@@ -5557,7 +5558,7 @@ mod tests {
         assert_eq!(public["transcription"]["max_seconds"], 600);
         let queue = serde_json::json!({"max_waiters": 8, "max_wait_seconds": QUEUE_WAIT.as_secs()});
         assert_eq!(public["queue"], queue);
-        assert!(public["realtime"].get("max_message_bytes").is_none());
+        assert_eq!(public["realtime"]["max_message_bytes"], 65536);
         api.voices = Some(r#"{"voices":[{"id":"aiden"}]}"#.into());
         api.profile.id = "kitten-tts:mini-0.8";
         let single = api.capabilities("idle");

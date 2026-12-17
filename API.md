@@ -45,13 +45,14 @@ A modular profile returns `model: "boubou"`, the current speech components and t
   },
   "realtime": {
     "ready": true, "sample_rate_hz": 24000, "tools": true, "decision_model": false,
-    "turn_detection": ["server_vad"], "item_retrieve": false, "item_truncate": false
+    "turn_detection": ["server_vad"], "item_retrieve": false, "item_truncate": false,
+    "max_message_bytes": 65536
   },
   "queue": {"max_waiters": 8, "max_wait_seconds": 30}
 }
 ```
 
-The `max_` fields in `speech` and `transcription` are the limits this server enforces: Unicode code points of speech `input`, bytes of request body, bytes of the transcription file and seconds of decoded audio. `queue` gives how many audio POSTs can wait behind an active audio POST, and for how many seconds. `state` is `busy` while a Realtime visit, a phone call or an audio POST holds the voice runner. During a visit or call, an audio POST gets `409 busy` instead of waiting. A private voice hides speech and Realtime. A custom pipeline reports `custom` instead of publishing local settings. For a built-in voice, check `realtime.tools` and `realtime.decision_model` independently. Treat missing flags as unsupported. A true flag permits negotiation and does not enable the option.
+The `max_` fields in `speech`, `transcription` and `realtime` are the limits this server enforces: Unicode code points of speech `input`, bytes of request body, bytes of the transcription file, seconds of decoded audio and bytes of one incoming Realtime event. Boubou counts a Realtime event across its frames, Base64 audio included, and does not negotiate WebSocket compression. A larger event closes the session with code 1009 before the voice runner has all of it, so split audio into several `input_audio_buffer.append` events. `queue` gives how many audio POSTs can wait behind an active audio POST, and for how many seconds. `state` is `busy` while a Realtime visit, a phone call or an audio POST holds the voice runner. During a visit or call, an audio POST gets `409 busy` instead of waiting. A private voice hides speech and Realtime. A custom pipeline reports `custom` instead of publishing local settings. For a built-in voice, check `realtime.tools` and `realtime.decision_model` independently. Treat missing flags as unsupported. A true flag permits negotiation and does not enable the option.
 
 Refresh on connection, configuration changes or a capability error. Stop on an unknown API version. Only a readable `404` response to `GET /capabilities` from an older server allows a compatibility check with `GET /models` using the same credentials. If the browser reports a network error or blocks the preflight, stop.
 

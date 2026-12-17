@@ -2222,7 +2222,7 @@
             "name": "Sec-WebSocket-Extensions",
             "in": "header",
             "required": false,
-            "description": "Optional, valid extension grammar.",
+            "description": "Optional, valid extension grammar. Boubou negotiates no extension.",
             "schema": {
               "type": "string"
             }
@@ -3007,7 +3007,8 @@
           "decision_model",
           "turn_detection",
           "item_retrieve",
-          "item_truncate"
+          "item_truncate",
+          "max_message_bytes"
         ],
         "properties": {
           "ready": {
@@ -3038,6 +3039,10 @@
           },
           "item_truncate": {
             "const": false
+          },
+          "max_message_bytes": {
+            "const": 65536,
+            "description": "Bytes of the largest incoming Realtime event, counted across its frames. A larger event closes the session with code 1009."
           }
         },
         "additionalProperties": false
