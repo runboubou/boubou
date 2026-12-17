@@ -236,5 +236,8 @@ impl Drop for Keys {
     }
 }
 
+#[cfg(windows)]
+pub(in crate::windows) mod win;
+
 #[cfg(test)]
 mod tests;
