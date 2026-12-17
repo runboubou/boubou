@@ -283,6 +283,19 @@ enum Target {
     },
 }
 
+impl Target {
+    fn purpose(&self) -> &'static str {
+        match self {
+            Self::Reply(reply) if reply.after_action => "action follow-up",
+            Self::Reply(reply) if reply.event => "event reply",
+            Self::Reply(_) => "player reply",
+            Self::Reading => "reading",
+            Self::Ask(_) => "app query",
+            Self::Cancelled { .. } => "cancelled request",
+        }
+    }
+}
+
 enum Next {
     Event(Event),
     /// A reply to a turn, or a follow-up to a result, offering these tools.
@@ -1847,13 +1860,18 @@ impl Epoch {
         if kind == "error" {
             // A rejected create has no response.done. Generation errors after creation
             // do have one. Never include a runner's message (possibly app input) in a report.
-            out.note("The runner reported an error.".into());
-            let request = event["error"]["event_id"].as_str()?;
+            let request = event["error"]["event_id"].as_str();
             if let Some(response) = self
                 .response
-                .take_if(|r| r.id.is_none() && r.request == request)
+                .take_if(|r| r.id.is_none() && Some(r.request.as_str()) == request)
             {
+                let purpose = response.target.purpose();
+                out.note(format!(
+                    "The runner rejected response.create for the {purpose}."
+                ));
                 self.done(response, "failed", out, now);
+            } else {
+                out.note("The runner reported an error.".into());
             }
             return None;
         }
@@ -1877,6 +1895,12 @@ impl Epoch {
                 };
             if matches_id || confirmed {
                 let response = self.response.take().expect("matched response");
+                if matches!(status, "failed" | "incomplete") {
+                    let purpose = response.target.purpose();
+                    out.note(format!(
+                        "The runner ended the {purpose} with status {status}."
+                    ));
+                }
                 self.done(response, status, out, now);
             }
             return None;

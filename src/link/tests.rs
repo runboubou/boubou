@@ -2195,6 +2195,14 @@ fn ask_errors_and_unsuccessful_terminals_discard_partial_text() {
             json!({"id":"a","status":"failed","reason":"error"})
         };
         assert_eq!(game.answers(), [expected]);
+        let diagnostic = game.link.out.log.back().unwrap();
+        match status {
+            "rejected" => {
+                assert!(diagnostic.contains("rejected response.create for the app query"))
+            }
+            "cancelled" => assert!(diagnostic.ends_with("The runner reported an error.")),
+            _ => assert!(diagnostic.contains(&format!("app query with status {status}"))),
+        }
         game.ask("b");
         game.link.runner_event(&error, game.now);
         game.step(1);
@@ -3883,6 +3891,14 @@ fn a_runner_error_fails_one_turn_not_the_link() {
     let error = json!({"type": "error", "error": {"message": "busy", "event_id": request}});
     (game.runner.events, game.runner.active) = Default::default();
     game.link.runner_event(&error, game.now);
+    assert!(
+        game.link
+            .out
+            .log
+            .back()
+            .unwrap()
+            .contains("rejected response.create for the player reply")
+    );
     assert_eq!(game.says(), ["Say that again?"]);
     game.step(0);
     game.step(0);
