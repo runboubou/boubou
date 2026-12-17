@@ -383,3 +383,13 @@ fn lost_input_after_a_press_without_a_hold_lets_replies_play() {
     rig.events(&[created("a")], 200);
     assert_eq!(cancels(&rig.runner.sent), 0);
 }
+
+#[test]
+fn an_edge_stamped_after_the_tick_waits_for_a_later_tick() {
+    let mut rig = rig();
+    rig.press(100);
+    rig.tick(50);
+    assert!(!rig.held.busy());
+    rig.tick(100);
+    assert!(rig.held.busy());
+}

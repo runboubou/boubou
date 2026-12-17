@@ -20,8 +20,9 @@ pub(in crate::windows) enum Edge {
 
 /// The talk key and the microphone.
 pub(in crate::windows) trait Hands {
-    /// The next edge, oldest first. Never blocks.
-    fn edge(&mut self) -> Option<Edge>;
+    /// The next edge that happened by `now`, oldest first. An edge stamped after
+    /// `now` waits for a later tick. Never blocks.
+    fn edge(&mut self, now: Instant) -> Option<Edge>;
     /// Conservative stream bounds for a press: its start and the press plus
     /// 30 seconds. `None` means the clocks cannot be mapped, and the press gets
     /// no hold.
@@ -40,6 +41,54 @@ enum State {
     Released(PressPermit),
     /// The 30-second limit sent the hold. The next press needs this release.
     Limited(Press),
+}
+
+/// The talk key as the console loop drives it.
+pub(in crate::windows) trait Voice {
+    /// A hold is open or its recording is unsent. Typed input waits meanwhile.
+    fn busy(&self) -> bool;
+    /// Applies key edges and captured audio. Reports `Interrupted` when a press
+    /// cut a reply off.
+    fn tick(
+        &mut self,
+        talk: &mut Conversation,
+        runner: &mut impl Holds,
+        sink: &mut impl Sink,
+        now: Instant,
+    ) -> Result<Option<Output>>;
+}
+
+/// No talk key: typed input only.
+impl Voice for () {
+    fn busy(&self) -> bool {
+        false
+    }
+
+    fn tick(
+        &mut self,
+        _: &mut Conversation,
+        _: &mut impl Holds,
+        _: &mut impl Sink,
+        _: Instant,
+    ) -> Result<Option<Output>> {
+        Ok(None)
+    }
+}
+
+impl<H: Hands> Voice for Held<H> {
+    fn busy(&self) -> bool {
+        Self::busy(self)
+    }
+
+    fn tick(
+        &mut self,
+        talk: &mut Conversation,
+        runner: &mut impl Holds,
+        sink: &mut impl Sink,
+        now: Instant,
+    ) -> Result<Option<Output>> {
+        Self::tick(self, talk, runner, sink, now)
+    }
 }
 
 pub(in crate::windows) struct Held<H> {
@@ -76,7 +125,7 @@ impl<H: Hands> Held<H> {
         now: Instant,
     ) -> Result<Option<Output>> {
         let mut cut = false;
-        while let Some(edge) = self.hands.edge() {
+        while let Some(edge) = self.hands.edge(now) {
             match edge {
                 Edge::Press(at) => cut |= self.press(talk, runner, sink, at)?,
                 Edge::Release(at) => self.release(talk, at),
@@ -249,8 +298,12 @@ impl Scripted {
 
 #[cfg(test)]
 impl Hands for Scripted {
-    fn edge(&mut self) -> Option<Edge> {
-        self.edges.pop_front()
+    fn edge(&mut self, now: Instant) -> Option<Edge> {
+        let due = match self.edges.front()? {
+            Edge::Press(at) | Edge::Release(at) => *at <= now,
+            Edge::Lost => true,
+        };
+        if due { self.edges.pop_front() } else { None }
     }
 
     fn interval(&self, at: Instant) -> Option<(StreamInstant, StreamInstant)> {

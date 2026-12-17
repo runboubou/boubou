@@ -1,34 +1,35 @@
 //! Conversation with the private T1 runner from a console (`boubou run`).
 
-mod held;
+pub(in crate::windows) mod held;
 
-use super::turn::{Conversation, Output, Runner, Sink};
+use super::turn::{Conversation, Holds, Output, Sink};
 use anyhow::{Result, bail};
+use held::Voice;
 use std::io::{self, Write};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
-/// Sends each typed line once the conversation is idle, so lines typed during
-/// a reply wait in order, and prints reply text as it arrives. What the runner
-/// heard from a held recording prints on its own line. Ends once the input has
-/// closed and the conversation is idle.
+/// Sends each typed line once the conversation is idle and no hold is open or
+/// unsent, so lines typed during a reply or a hold wait in order. Prints reply
+/// text as it arrives. What the runner heard from a held recording prints on
+/// its own line. Ends once the input has closed, no hold is pending and the
+/// conversation is idle.
 pub(in crate::windows) fn converse(
     talk: &mut Conversation,
-    runner: &mut impl Runner,
+    runner: &mut impl Holds,
     sink: &mut impl Sink,
+    voice: &mut impl Voice,
     input: &Receiver<io::Result<String>>,
     out: &mut impl Write,
     mut now: impl FnMut() -> Instant,
 ) -> Result<()> {
-    // Reply text has been printed without its closing newline.
-    let mut open = false;
+    let mut console = Console { out, open: false };
     loop {
-        if talk.idle(sink)? {
-            if open {
-                writeln!(out)?;
-                out.flush()?;
-                open = false;
-            }
+        // Key edges first, so a press cuts the reply before more of it is read.
+        let output = voice.tick(talk, runner, sink, now())?;
+        console.show(output)?;
+        if !voice.busy() && talk.idle(sink)? {
+            console.close()?;
             match input.try_recv() {
                 Ok(Ok(line)) => {
                     let text = line.trim();
@@ -44,27 +45,46 @@ pub(in crate::windows) fn converse(
             }
         }
         // The runner waits briefly for an event, so this loop does not spin.
-        match talk.poll(runner, sink, now())? {
+        let output = talk.poll(runner, sink, now())?;
+        console.show(output)?;
+    }
+}
+
+struct Console<'a, W> {
+    out: &'a mut W,
+    /// Reply text has been printed without its closing newline.
+    open: bool,
+}
+
+impl<W: Write> Console<'_, W> {
+    fn show(&mut self, output: Option<Output>) -> Result<()> {
+        match output {
             Some(Output::Text(text)) => {
-                write!(out, "{text}")?;
-                out.flush()?;
-                open = true;
+                write!(self.out, "{text}")?;
+                self.open = true;
             }
             Some(Output::Heard(text)) => {
-                if open {
-                    writeln!(out)?;
-                }
-                writeln!(out, "You: {text}")?;
-                out.flush()?;
-                open = false;
+                self.close()?;
+                writeln!(self.out, "You: {text}")?;
             }
             Some(Output::Interrupted) => {
-                writeln!(out, "{}[interrupted]", if open { " " } else { "" })?;
-                out.flush()?;
-                open = false;
+                let space = if self.open { " " } else { "" };
+                writeln!(self.out, "{space}[interrupted]")?;
+                self.open = false;
             }
-            None => {}
+            None => return Ok(()),
         }
+        self.out.flush()?;
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<()> {
+        if self.open {
+            writeln!(self.out)?;
+            self.out.flush()?;
+            self.open = false;
+        }
+        Ok(())
     }
 }
 
@@ -102,6 +122,8 @@ pub(crate) fn run(root: &std::path::Path, index: &std::path::Path, pin: &str) ->
         &mut Conversation::new(Instant::now()),
         &mut owner,
         &mut speaker,
+        // No talk key until the Right Ctrl source and the microphone land.
+        &mut (),
         &input,
         &mut io::stdout().lock(),
         Instant::now,

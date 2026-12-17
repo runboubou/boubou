@@ -1,7 +1,9 @@
 use super::*;
+use crate::windows::capture::hold::{Delivery, Hold, Press, PressPermit, Recording};
 use crate::windows::playback::PlaybackError;
-use crate::windows::turn::{FakeSink, Script, request};
+use crate::windows::turn::{FakeSink, Runner, Script, request};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use cpal::StreamInstant;
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -40,7 +42,7 @@ fn instant() -> FakeSink {
 }
 
 fn talk(
-    runner: &mut impl Runner,
+    runner: &mut impl Holds,
     sink: &mut impl Sink,
     input: &Receiver<io::Result<String>>,
 ) -> (Result<()>, String) {
@@ -49,6 +51,7 @@ fn talk(
         &mut Conversation::new(Instant::now()),
         runner,
         sink,
+        &mut (),
         input,
         &mut out,
         Instant::now,
@@ -89,6 +92,28 @@ struct Watched {
     replies: VecDeque<Vec<Result<Value, &'static str>>>,
     speaker: Draining,
     queued_at_send: Vec<usize>,
+}
+
+impl Holds for Watched {
+    fn begin_hold(
+        &mut self,
+        hold: &mut Hold,
+        source: u64,
+        started_at: Instant,
+        start: StreamInstant,
+        ceiling: StreamInstant,
+    ) -> Result<Option<PressPermit>> {
+        self.script
+            .begin_hold(hold, source, started_at, start, ceiling)
+    }
+
+    fn send_recording(
+        &mut self,
+        recording: Recording<'_>,
+        current: impl Fn() -> Option<Press>,
+    ) -> Result<Delivery> {
+        self.script.send_recording(recording, current)
+    }
 }
 
 impl Runner for Watched {
@@ -236,6 +261,7 @@ fn a_reply_that_never_comes_fails_after_the_stall_bound() {
         &mut Conversation::new(start),
         &mut runner,
         &mut instant(),
+        &mut (),
         &typed(&["Hello."]),
         &mut out,
         clock,
@@ -269,6 +295,7 @@ fn a_closed_console_ends_the_conversation() {
         &mut Conversation::new(Instant::now()),
         &mut runner,
         &mut instant(),
+        &mut (),
         &typed(&["First.", "Second."]),
         &mut Closed,
         Instant::now,
@@ -314,4 +341,160 @@ fn heard_speech_during_reply_text_starts_a_new_line() {
     let (result, out) = listen(&mut runner, &mut instant());
     assert_eq!(result.unwrap_err().to_string(), "end");
     assert_eq!(out, "Hi\nYou: Stop.\n");
+}
+
+use super::held::{Edge, Held, Scripted};
+use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfig};
+
+const SOURCE: u64 = 7;
+
+/// Adds runner events after a cancel and after a delivered take, and notes
+/// how many events had been sent when the take was delivered.
+#[derive(Default)]
+struct Takes {
+    script: Script,
+    after_cancel: Vec<Result<Value, &'static str>>,
+    after_take: Vec<Result<Value, &'static str>>,
+    sent_before_take: Option<usize>,
+}
+
+impl Runner for Takes {
+    fn read(&mut self) -> Result<Option<Value>> {
+        self.script.read()
+    }
+
+    fn send_event(&mut self, event: Value) -> Result<()> {
+        if event["type"] == "response.cancel" {
+            self.script.events.extend(self.after_cancel.drain(..));
+        }
+        self.script.send_event(event)
+    }
+}
+
+impl Holds for Takes {
+    fn begin_hold(
+        &mut self,
+        hold: &mut Hold,
+        source: u64,
+        started_at: Instant,
+        start: StreamInstant,
+        ceiling: StreamInstant,
+    ) -> Result<Option<PressPermit>> {
+        self.script
+            .begin_hold(hold, source, started_at, start, ceiling)
+    }
+
+    fn send_recording(
+        &mut self,
+        recording: Recording<'_>,
+        current: impl Fn() -> Option<Press>,
+    ) -> Result<Delivery> {
+        let delivery = self.script.send_recording(recording, current)?;
+        if delivery == Delivery::Written {
+            self.sent_before_take = Some(self.script.sent.len());
+            self.script.events.extend(self.after_take.drain(..));
+        }
+        Ok(delivery)
+    }
+}
+
+fn ms(value: u64) -> Duration {
+    Duration::from_millis(value)
+}
+
+/// 20-millisecond packets of nonzero 16 kHz samples.
+fn spoken(from: u64, to: u64) -> Vec<i16> {
+    let n = ((to - from) * 16) as usize;
+    (0..n).map(|i| (i % 200) as i16 + 1).collect()
+}
+
+/// The key is pressed and released at these milliseconds, with speech captured
+/// in between.
+fn hands(base: Instant, takes: &[(u64, u64)]) -> Held<Scripted> {
+    let mut hands = Scripted::new(base);
+    for &(press, release) in takes {
+        hands.edges.push_back(Edge::Press(base + ms(press)));
+        hands.edges.push_back(Edge::Release(base + ms(release)));
+        hands.capture(ms(press), &spoken(press, release), 320);
+    }
+    let config =
+        SupportedStreamConfig::new(1, 16_000, SupportedBufferSize::Unknown, SampleFormat::I16);
+    Held::new(hands, Hold::new(SOURCE, &config).unwrap(), SOURCE)
+}
+
+/// Converses with a clock that advances 10 milliseconds on every reading.
+fn hold_talk(
+    runner: &mut Takes,
+    voice: &mut Held<Scripted>,
+    base: Instant,
+    input: &Receiver<io::Result<String>>,
+) -> (Result<()>, String) {
+    let mut out = Vec::new();
+    let mut ticks = 0;
+    let clock = || {
+        ticks += 1;
+        base + ms(10 * ticks)
+    };
+    let result = converse(
+        &mut Conversation::new(base),
+        runner,
+        &mut instant(),
+        voice,
+        input,
+        &mut out,
+        clock,
+    );
+    (result, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn a_press_during_a_reply_interrupts_it_and_the_take_is_answered() {
+    let base = Instant::now();
+    let mut runner = Takes::default();
+    let mut first = reply("a", &["One"], &[1; 10]);
+    first.pop();
+    runner.script.events.extend(first);
+    runner.after_cancel = vec![
+        Ok(json!({"type":"response.output_audio_transcript.delta",
+            "response_id":"a","delta":", two."})),
+        Ok(json!({"type":"response.done","response":{"id":"a","status":"cancelled"}})),
+    ];
+    runner.after_take = [heard(" Count to two. ")]
+        .into_iter()
+        .chain(reply("b", &["One", ", two."], &[2; 10]))
+        .chain([Err("end")])
+        .collect();
+    let mut voice = hands(base, &[(100, 300)]);
+    let (_open, input) = mpsc::channel();
+    let (result, out) = hold_talk(&mut runner, &mut voice, base, &input);
+    assert_eq!(result.unwrap_err().to_string(), "end");
+    assert_eq!(out, "One [interrupted]\nYou: Count to two.\nOne, two.\n");
+    assert_eq!(runner.script.sent, [json!({"type":"response.cancel"})]);
+    assert_eq!(runner.script.recordings, [spoken(100, 300)]);
+}
+
+#[test]
+fn a_line_typed_during_a_hold_waits_until_the_take_is_sent() {
+    let base = Instant::now();
+    let mut runner = Takes {
+        after_take: reply("a", &["Yes."], &[]),
+        ..Takes::default()
+    };
+    let mut voice = hands(base, &[(0, 200)]);
+    let (result, out) = hold_talk(&mut runner, &mut voice, base, &typed(&["Later."]));
+    result.unwrap();
+    assert_eq!(runner.sent_before_take, Some(0));
+    assert_eq!(runner.script.sent, request("Later."));
+    assert_eq!(out, "Yes.\n");
+}
+
+#[test]
+fn the_end_of_input_waits_for_an_open_hold() {
+    let base = Instant::now();
+    let mut runner = Takes::default();
+    let mut voice = hands(base, &[(0, 200)]);
+    let (result, out) = hold_talk(&mut runner, &mut voice, base, &typed(&[]));
+    result.unwrap();
+    assert_eq!(runner.script.recordings, [spoken(0, 200)]);
+    assert_eq!(out, "");
 }

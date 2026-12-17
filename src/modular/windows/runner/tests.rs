@@ -654,6 +654,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
             &mut talk,
             owner,
             &mut speaker,
+            &mut (),
             &input,
             &mut out,
             Instant::now,
