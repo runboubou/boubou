@@ -42,8 +42,7 @@ pub(in crate::windows) fn converse(
             }
         }
         // The runner waits briefly for an event, so this loop does not spin.
-        let event = runner.read()?;
-        match talk.step(event.as_ref(), sink, now())? {
+        match talk.poll(runner, sink, now())? {
             Some(Output::Text(text)) => {
                 write!(out, "{text}")?;
                 out.flush()?;

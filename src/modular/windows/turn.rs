@@ -122,6 +122,10 @@ pub(in crate::windows) struct Conversation {
     offset: usize,
     scheduled: usize,
     last_progress: Instant,
+    /// The key was pressed while a typed request waited. Its reply is cancelled.
+    superseded: bool,
+    /// A reply must be cancelled once the current event has been applied.
+    cancel_due: bool,
 }
 
 impl Conversation {
@@ -134,6 +138,8 @@ impl Conversation {
             offset: 0,
             scheduled: 0,
             last_progress: now,
+            superseded: false,
+            cancel_due: false,
         }
     }
 
@@ -145,7 +151,7 @@ impl Conversation {
             && sink.pending_samples().map_err(playback)? == 0)
     }
 
-    /// Sends one typed turn. Interrupting a reply by key comes with the key handling.
+    /// Sends one typed turn.
     pub(in crate::windows) fn say(
         &mut self,
         runner: &mut impl Runner,
@@ -162,7 +168,51 @@ impl Conversation {
         Ok(())
     }
 
-    /// Applies one polled event, or none, then refills the speaker.
+    /// The player pressed the talk key. Stops the current reply: a reply still
+    /// being generated is cancelled once, and queued speech is dropped. Returns
+    /// whether anything was cut off, as `begin_turn` in `src/live.rs` does.
+    pub(in crate::windows) fn press(
+        &mut self,
+        runner: &mut impl Runner,
+        sink: &mut impl Sink,
+    ) -> Result<bool> {
+        // A stray cancel is a runner error, so cancel only a reply known to run.
+        let cancel = self.reply.interrupt();
+        if cancel {
+            runner.send_event(Reply::cancel_event())?;
+        }
+        let cut =
+            cancel || !self.chunks.is_empty() || sink.pending_samples().map_err(playback)? > 0;
+        self.chunks.clear();
+        self.offset = 0;
+        sink.clear().map_err(playback)?;
+        self.reply.set_held(true);
+        self.superseded |= self.awaiting;
+        Ok(cut)
+    }
+
+    /// The player released the talk key. Replies created from now on play.
+    pub(in crate::windows) fn release(&mut self) {
+        self.reply.set_held(false);
+    }
+
+    /// Reads at most one runner event, applies it, and sends any cancel it made due.
+    pub(in crate::windows) fn poll(
+        &mut self,
+        runner: &mut impl Runner,
+        sink: &mut impl Sink,
+        now: Instant,
+    ) -> Result<Option<Output>> {
+        let event = runner.read()?;
+        let output = self.step(event.as_ref(), sink, now)?;
+        if std::mem::take(&mut self.cancel_due) {
+            runner.send_event(Reply::cancel_event())?;
+        }
+        Ok(output)
+    }
+
+    /// Applies one polled event, or none, then refills the speaker. A cancel it
+    /// makes due is sent by `poll`.
     pub(in crate::windows) fn step(
         &mut self,
         event: Option<&Value>,
@@ -207,7 +257,8 @@ impl Conversation {
 
     fn apply(&mut self, event: &Value, sink: &mut impl Sink) -> Result<Option<Output>> {
         let id = event["response"]["id"].as_str();
-        match (event["type"].as_str().unwrap_or_default(), id) {
+        let kind = event["type"].as_str().unwrap_or_default();
+        match (kind, id) {
             ("response.created", Some(id)) => {
                 self.awaiting = false;
                 self.open.push(id.to_owned());
@@ -215,7 +266,13 @@ impl Conversation {
             ("response.done", Some(id)) => self.open.retain(|open| open != id),
             _ => {}
         }
-        Ok(match self.reply.process(event)? {
+        let processed = self.reply.process(event)?;
+        // A press while a typed request waited supersedes its late reply. A reply
+        // the held key already cancelled is not cancelled twice.
+        if kind == "response.created" && std::mem::take(&mut self.superseded) {
+            self.cancel_due |= self.reply.interrupt();
+        }
+        Ok(match processed {
             Some(ReplyEvent::Text(text)) => Some(Output::Text(text)),
             Some(ReplyEvent::Audio(pcm)) => {
                 self.chunks.push_back(pcm);
@@ -231,9 +288,13 @@ impl Conversation {
                 cut.then_some(Output::Interrupted)
             }
             Some(ReplyEvent::Heard(text)) => Some(Output::Heard(text)),
-            // Ends are tracked from the raw ids above. Cancelling a reply created
-            // while the key is held comes with the key handling.
-            Some(ReplyEvent::Done | ReplyEvent::Cancel) | None => None,
+            // A reply was created while the key is held. The reader has muted it.
+            Some(ReplyEvent::Cancel) => {
+                self.cancel_due = true;
+                None
+            }
+            // Ends are tracked from the raw ids above.
+            Some(ReplyEvent::Done) | None => None,
         })
     }
 
@@ -247,8 +308,7 @@ impl Conversation {
         self.say(runner, sink, text, Instant::now())?;
         let mut spoken = Spoken::default();
         loop {
-            let event = runner.read()?;
-            match self.step(event.as_ref(), sink, Instant::now())? {
+            match self.poll(runner, sink, Instant::now())? {
                 Some(Output::Text(text)) => spoken.text.push_str(&text),
                 Some(Output::Interrupted) => spoken.interrupted = true,
                 Some(Output::Heard(_)) | None => {}

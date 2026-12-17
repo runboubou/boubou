@@ -661,6 +661,20 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         assert_eq!(out, b"One, two.\nOne, two.\n");
         turn();
         turn();
+    } else if name == "session-interrupt" {
+        // The key is pressed once the reply has started to speak.
+        talk.say(owner, &speaker, "Count to two.", Instant::now())?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while talk.poll(owner, &mut speaker, Instant::now())? != Some(Output::Text("One".into())) {
+            ensure!(Instant::now() < deadline, "Missing fixture reply.");
+        }
+        assert!(talk.press(owner, &mut speaker)?);
+        talk.release();
+        while !talk.idle(&speaker)? {
+            ensure!(Instant::now() < deadline, "Missing fixture end.");
+            assert_eq!(talk.poll(owner, &mut speaker, Instant::now())?, None);
+        }
+        pcm.extend([5; 100]);
     } else {
         let spoken = talk.speak(owner, &mut speaker, "Count to two.");
         if name == "session-crash" {
