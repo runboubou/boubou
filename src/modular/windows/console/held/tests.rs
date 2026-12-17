@@ -1,4 +1,4 @@
-use super::super::super::turn::{FakeSink, Script};
+use super::super::super::turn::{Conversation, FakeSink, Runner, Script};
 use super::*;
 use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfig};
 use serde_json::{Value, json};
@@ -444,4 +444,92 @@ fn discarding_after_the_limit_re_arms_the_key() {
     rig.press(31_100);
     rig.tick(31_100);
     assert!(rig.held.busy() && rig.runner.expected.is_some());
+}
+
+/// Records what the talk key tells its owner.
+#[derive(Default)]
+struct Log(Vec<&'static str>);
+
+impl Talk for Log {
+    fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
+        self.0.push("press");
+        Ok(false)
+    }
+
+    fn take_sent(&mut self, _: Instant) {
+        self.0.push("sent");
+    }
+
+    fn release(&mut self) {
+        self.0.push("end");
+    }
+}
+
+#[test]
+fn every_press_ends_whether_or_not_its_recording_is_sent() {
+    let run = |script: fn(&mut Rig), until: u64| {
+        let mut rig = rig();
+        script(&mut rig);
+        let mut log = Log::default();
+        for at in (0..=until).step_by(20) {
+            let now = rig.base + ms(at);
+            rig.held
+                .tick(&mut log, &mut rig.runner, &mut rig.sink, now)
+                .unwrap();
+        }
+        assert!(!rig.held.busy());
+        log.0
+    };
+    let take = |rig: &mut Rig| {
+        rig.press(0);
+        rig.capture(0, &speech(samples(ms(200))));
+        rig.release(200);
+    };
+    assert_eq!(run(take, 200), ["press", "sent", "end"]);
+    let tap = |rig: &mut Rig| {
+        rig.press(0);
+        rig.release(20);
+    };
+    assert_eq!(run(tap, 200), ["press", "end"]);
+    // The microphone hears the room during a tap.
+    let noisy = |rig: &mut Rig| {
+        rig.press(0);
+        rig.capture(0, &speech(samples(ms(300))));
+        rig.release(120);
+    };
+    assert_eq!(run(noisy, 300), ["press", "end"]);
+    let silence = |rig: &mut Rig| {
+        rig.press(0);
+        rig.capture(0, &vec![0; samples(ms(300))]);
+        rig.release(300);
+    };
+    assert_eq!(run(silence, 300), ["press", "end"]);
+    // The key goes up after the loss, which ends the press again.
+    let lost = |rig: &mut Rig| {
+        rig.press(0);
+        rig.lose();
+        rig.release(300);
+    };
+    assert_eq!(run(lost, 300), ["press", "end", "end"]);
+    let unmapped = |rig: &mut Rig| {
+        rig.held.hands.unmapped = true;
+        rig.press(0);
+        rig.release(20);
+    };
+    assert_eq!(run(unmapped, 20), ["press", "end"]);
+    // A second press before the first has drained.
+    let again = |rig: &mut Rig| {
+        rig.press(0);
+        rig.release(20);
+        rig.press(40);
+        rig.capture(40, &speech(samples(ms(200))));
+        rig.release(240);
+    };
+    assert_eq!(run(again, 240), ["press", "press", "sent", "end"]);
+    let limit = |rig: &mut Rig| {
+        rig.press(0);
+        rig.capture(0, &speech(samples(ms(30_000))));
+        rig.release(30_100);
+    };
+    assert_eq!(run(limit, 30_200), ["press", "sent", "end", "end"]);
 }

@@ -1,9 +1,9 @@
-//! The game link in `boubou run`. A linked game takes the runner for typed and tool
-//! turns, and its replies play on the console's speaker.
+//! The game link in `boubou run`. A linked game takes the runner for typed, spoken and
+//! tool turns, and its replies play on the console's speaker.
 
 use super::super::runner::{Cancelled, Owner};
-use super::super::turn::{Sink, queue::Queue};
-use super::{Console, Floor, Guest, Output, plain};
+use super::super::turn::{Runner, Sink, Talk, queue::Queue};
+use super::{Console, Floor, Guest, Output, Voice, plain};
 use crate::shared::link::{Game, Host, Ready, Shown};
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -22,14 +22,18 @@ pub(in crate::windows) fn wait(game: &mut Game, out: &mut impl Write) -> Result<
 }
 
 /// The runner has loaded. The next pass links a game that has been waiting, with the link
-/// key of this launch.
-pub(in crate::windows) fn hand_over(game: &mut Game, runner: &mut Owner) -> Result<()> {
+/// key of this launch. `voice` is whether the talk key and a microphone work.
+pub(in crate::windows) fn hand_over(
+    game: &mut Game,
+    runner: &mut Owner,
+    voice: bool,
+) -> Result<()> {
     game.runner_key = runner
         .check()?
         .link_key
         .clone()
         .context("The T1 runner was started without a game link.")?;
-    game.activate(Ready::t1());
+    game.activate(Ready::t1(voice));
     Ok(())
 }
 
@@ -116,12 +120,31 @@ impl<S: Sink> Host for Desk<'_, S> {
     }
 }
 
+impl Talk for Game {
+    fn press(&mut self, runner: &mut impl Runner, _sink: &mut impl Sink) -> Result<bool> {
+        // Marks the hold on the runner before any of its audio. The next pass follows at
+        // once and silences the reply.
+        self.speech_with(Instant::now(), |event| runner.send_event(event))?;
+        Ok(false)
+    }
+
+    fn take_sent(&mut self, _now: Instant) {
+        // The write can take seconds. The wait for speech starts after it.
+        self.spoken(Instant::now());
+    }
+
+    fn release(&mut self) {
+        self.unspoken();
+    }
+}
+
 impl<S: Sink> Guest<Owner, S> for Game {
     fn tick(
         &mut self,
         runner: &mut Owner,
         sink: &mut S,
         queue: &mut Queue,
+        voice: &mut impl Voice,
         console: &mut Console<'_, impl Write>,
     ) -> Result<Floor> {
         let mut desk = Desk {
@@ -130,10 +153,17 @@ impl<S: Sink> Guest<Owner, S> for Game {
             queue,
             shown: Vec::new(),
         };
-        // The talk key does not reach a game yet, so no turn is ever held.
         let at = Instant::now();
-        let changed = match self.tick_with(&mut desk, false) {
-            Ok(changed) => changed,
+        let pass = self.tick_with(&mut desk, voice.busy()).and_then(|changed| {
+            // A press from before the link or during its setup must not reach the game.
+            let speech = self.linked() && !changed && !self.configuring();
+            if speech {
+                voice.tick(self, desk.runner, desk.sink, Instant::now())?;
+            }
+            Ok((changed, speech))
+        });
+        let (changed, speech) = match pass {
+            Ok(pass) => pass,
             Err(error) => {
                 // The runner has stopped by now, which can take ten seconds. Judge the
                 // game's last status by when the pass began, or its messages are held back.
@@ -159,12 +189,12 @@ impl<S: Sink> Guest<Owner, S> for Game {
             }
         }
         Ok(match (self.linked(), changed) {
-            (true, changed) => {
-                if changed {
-                    console.line("Type in the game. Lines typed here wait until it unlinks. Press Ctrl+C to quit.")?;
-                }
+            (true, true) => {
+                console.line("Type in the game. Lines typed here wait until it unlinks. Press Ctrl+C to quit.")?;
                 Floor::Game
             }
+            (true, false) if speech => Floor::Speech,
+            (true, false) => Floor::Game,
             (false, true) => Floor::Back,
             (false, false) => Floor::Free,
         })

@@ -1,7 +1,7 @@
 use super::*;
 use crate::windows::capture::hold::{Delivery, Hold, Press, PressPermit, Recording};
 use crate::windows::playback::PlaybackError;
-use crate::windows::turn::{FakeSink, Runner, Script, queue::Queue, request};
+use crate::windows::turn::{FakeSink, Runner, Script, Talk, queue::Queue, request};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cpal::StreamInstant;
 use serde_json::{Value, json};
@@ -64,6 +64,7 @@ impl<R, S: Sink> Guest<R, S> for Visit {
         _: &mut R,
         sink: &mut S,
         queue: &mut Queue,
+        _: &mut impl Voice,
         _: &mut Console<'_, impl Write>,
     ) -> Result<Floor> {
         let floor = self
@@ -632,7 +633,7 @@ impl Voice for Late {
 
     fn tick(
         &mut self,
-        talk: &mut Conversation,
+        talk: &mut impl Talk,
         runner: &mut impl Holds,
         sink: &mut impl Sink,
         now: Instant,
@@ -709,7 +710,7 @@ fn a_reply_cut_by_a_game_does_not_resume() {
 }
 
 #[test]
-fn the_talk_key_does_nothing_while_a_game_is_linked() {
+fn the_talk_key_does_nothing_while_a_game_sets_up() {
     let base = Instant::now();
     let mut hands = Scripted::new(base);
     for (press, release) in [(0, 100), (150, 300), (400, 600)] {
@@ -884,4 +885,52 @@ fn games_are_answered_while_the_runner_loads_and_a_failed_answer_stops_it() {
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "closed");
+}
+
+/// Counts discards, and has one notice.
+struct Spy(usize, Option<&'static str>);
+
+impl Voice for Spy {
+    fn busy(&self) -> bool {
+        false
+    }
+
+    fn tick(
+        &mut self,
+        _: &mut impl Talk,
+        _: &mut impl Holds,
+        _: &mut impl Sink,
+        _: Instant,
+    ) -> Result<Option<Output>> {
+        Ok(None)
+    }
+
+    fn notice(&mut self) -> Option<&'static str> {
+        self.1.take()
+    }
+
+    fn discard(&mut self, _: Instant) {
+        self.0 += 1;
+    }
+}
+
+#[test]
+fn a_game_that_takes_speech_keeps_the_hold_and_a_notice_still_prints() {
+    let mut guest = Visit::new([Floor::Speech, Floor::Speech], &[]);
+    guest.steps.push_back(Err("end"));
+    let mut voice = Spy(0, Some("The microphone stopped."));
+    let mut out = Vec::new();
+    let error = converse(
+        &mut guest,
+        &mut Script::default(),
+        &mut instant(),
+        &mut voice,
+        &typed(&[]),
+        &mut out,
+        Instant::now,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "end");
+    assert_eq!(voice.0, 0);
+    assert_eq!(out, b"The microphone stopped.\n");
 }

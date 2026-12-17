@@ -4,7 +4,7 @@
 //! recording is sent once. The key and the microphone sit behind `Hands`.
 
 use super::super::capture::hold::{Delivery, Hold, Outcome, Press, PressPermit};
-use super::super::turn::{Conversation, Holds, Output, Sink};
+use super::super::turn::{Holds, Output, Sink, Talk};
 use anyhow::Result;
 use cpal::StreamInstant;
 use std::mem;
@@ -35,6 +35,10 @@ pub(in crate::windows) trait Hands {
     fn notice(&mut self) -> Option<&'static str>;
 }
 
+/// A shorter recording, 150 ms at 16 kHz, is a tap. The runner hears no speech in it and
+/// would say nothing about it.
+const TAP: usize = 2_400;
+
 enum State {
     Idle,
     /// The key is down and the hold is open.
@@ -53,7 +57,7 @@ pub(in crate::windows) trait Voice {
     /// cut a reply off.
     fn tick(
         &mut self,
-        talk: &mut Conversation,
+        talk: &mut impl Talk,
         runner: &mut impl Holds,
         sink: &mut impl Sink,
         now: Instant,
@@ -73,7 +77,7 @@ impl<V: Voice> Voice for Option<V> {
 
     fn tick(
         &mut self,
-        talk: &mut Conversation,
+        talk: &mut impl Talk,
         runner: &mut impl Holds,
         sink: &mut impl Sink,
         now: Instant,
@@ -102,7 +106,7 @@ impl<H: Hands> Voice for Held<H> {
 
     fn tick(
         &mut self,
-        talk: &mut Conversation,
+        talk: &mut impl Talk,
         runner: &mut impl Holds,
         sink: &mut impl Sink,
         now: Instant,
@@ -156,7 +160,7 @@ impl<H: Hands> Held<H> {
     /// `Interrupted` when a press cut a reply off.
     pub(in crate::windows) fn tick(
         &mut self,
-        talk: &mut Conversation,
+        talk: &mut impl Talk,
         runner: &mut impl Holds,
         sink: &mut impl Sink,
         now: Instant,
@@ -178,7 +182,7 @@ impl<H: Hands> Held<H> {
 
     fn press(
         &mut self,
-        talk: &mut Conversation,
+        talk: &mut impl Talk,
         runner: &mut impl Holds,
         sink: &mut impl Sink,
         at: Instant,
@@ -198,7 +202,7 @@ impl<H: Hands> Held<H> {
         Ok(cut)
     }
 
-    fn release(&mut self, talk: &mut Conversation, at: Instant) {
+    fn release(&mut self, talk: &mut impl Talk, at: Instant) {
         self.state = match mem::replace(&mut self.state, State::Idle) {
             State::Holding(permit) => {
                 match self.hands.bound(at) {
@@ -222,7 +226,7 @@ impl<H: Hands> Held<H> {
     }
 
     /// The hold reports the loss on the next poll, and `settle` drops it there.
-    fn lost(&mut self, talk: &mut Conversation, now: Instant) {
+    fn lost(&mut self, talk: &mut impl Talk, now: Instant) {
         match &self.state {
             State::Holding(permit) | State::Released(permit) => {
                 self.hold.input_lost(permit.press());
@@ -237,7 +241,7 @@ impl<H: Hands> Held<H> {
         }
     }
 
-    fn unmute(&mut self, talk: &mut Conversation) {
+    fn unmute(&mut self, talk: &mut impl Talk) {
         self.muted = false;
         talk.release();
     }
@@ -258,7 +262,7 @@ impl<H: Hands> Held<H> {
 
     fn settle(
         &mut self,
-        talk: &mut Conversation,
+        talk: &mut impl Talk,
         runner: &mut impl Holds,
         now: Instant,
     ) -> Result<()> {
@@ -276,7 +280,9 @@ impl<H: Hands> Held<H> {
         // then go up before the next press.
         let limited =
             matches!(self.state, State::Holding(_)) && !matches!(outcome, Outcome::Discarded(..));
-        if let Outcome::Recording(recording) = outcome {
+        if let Outcome::Recording(recording) = outcome
+            && recording.samples() >= TAP
+        {
             // Nothing else runs during the send, so the press stays current. The
             // runner checks the permit's revocation itself.
             if runner.send_recording(recording, || Some(press))? == Delivery::Written {
