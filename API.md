@@ -146,7 +146,7 @@ Prefer WSS. With plaintext WS, others on the network may hear the conversation. 
 | Y | Allow until this process exits |
 | R | Remember until revoked, including across restarts |
 
-Each decision covers only Realtime. WS and WSS need separate approval. Overlapping retries share the question, but each request has its own 60-second deadline. If everyone leaves or times out, Boubou discards the question.
+Each decision covers only Realtime. WS and WSS need separate approval. Overlapping retries share the question, but each request has its own 60-second deadline. If everyone leaves or times out, Boubou discards the question. At most 4 connections from one address, over WS and WSS together, and 16 in all wait for an answer. A further connection gets `403 device_denied` at once, without a question, so wait for the current question before retrying.
 
 Boubou ignores old `serve/allowed` entries because they recorded only an address. Approve the robot again. At startup Boubou shows remembered approvals and marks them inactive when they cannot be used, including with `--require-key`.
 
