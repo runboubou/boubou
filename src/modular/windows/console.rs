@@ -15,10 +15,10 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
 /// Sends each typed line once the conversation is idle and no hold is open,
-/// unsent or unanswered, so lines typed during a reply or a hold wait in order. Prints reply
-/// text as it arrives. What the runner heard from a held recording prints on
-/// its own line. Ends once the input has closed, no hold is pending and the
-/// conversation is idle.
+/// unsent or unanswered, so lines typed during a reply or a hold wait in order.
+/// Prints reply text as it arrives. What the runner heard from a held recording
+/// prints on its own line, as does a notice from the voice. Ends once the input
+/// has closed, no hold is pending and the conversation is idle.
 pub(in crate::windows) fn converse(
     talk: &mut Conversation,
     runner: &mut impl Holds,
@@ -104,7 +104,9 @@ impl<W: Write> Console<'_, W> {
 }
 
 /// Opens the microphone and starts reading the talk key. Capture runs until the
-/// stream is dropped. An error is one line for the player.
+/// stream is dropped. An error is one line for the player. This developer
+/// command opens the microphone at once. The player app must wait for deliberate
+/// voice use (#181 §3.6).
 #[cfg(windows)]
 fn talk_key() -> Result<(cpal::Stream, held::Held<live::Live>), &'static str> {
     use super::capture::hold::Hold;
@@ -146,7 +148,7 @@ pub(crate) fn run(root: &std::path::Path, index: &std::path::Path, pin: &str) ->
             let _ = writeln!(
                 status,
                 "Ready. Hold Right Ctrl to talk, or type a message and press Enter. \
-                 The microphone stays open until you quit. Press Ctrl+Z, then Enter, to quit."
+                 The microphone stays open until you quit. Press left Ctrl+Z, then Enter, to quit."
             );
             (Some(stream), Some(voice))
         }

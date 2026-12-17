@@ -285,7 +285,8 @@ fn a_failed_microphone_discards_the_hold_and_opens_no_more() {
     let first = bench.runner.expected.as_ref().map(|permit| permit.press());
     let hand = Hand::hold(ms(800), ms(1_200));
     bench.run(&hand, ms(1_000));
-    assert!(!bench.held.busy());
+    // Typed input waits, because a reply asked for now would be cut off.
+    assert!(bench.held.busy());
     assert_eq!(
         bench.runner.expected.as_ref().map(|permit| permit.press()),
         first
@@ -295,6 +296,7 @@ fn a_failed_microphone_discards_the_hold_and_opens_no_more() {
     assert_eq!(bench.cancels(), 1);
     // After the release, replies play again.
     bench.run(&hand, ms(1_400));
+    assert!(!bench.held.busy());
     bench.events(&[created("b")]);
     assert_eq!(bench.cancels(), 1);
     assert!(bench.runner.recordings.is_empty());

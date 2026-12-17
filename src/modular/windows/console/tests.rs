@@ -565,7 +565,11 @@ fn a_notice_prints_once_on_its_own_line_during_a_reply() {
 fn an_optional_voice_still_holds_typed_lines_back() {
     let base = Instant::now();
     let mut runner = Takes {
-        after_take: reply("a", &["Yes."], &[]),
+        after_take: [speech_started(), heard("Really?")]
+            .into_iter()
+            .chain(reply("a", &["Yes."], &[]))
+            .chain(reply("b", &["Sure."], &[]))
+            .collect(),
         ..Takes::default()
     };
     let mut voice = Some(hands(base, &[(0, 200)]));

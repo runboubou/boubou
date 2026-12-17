@@ -198,12 +198,14 @@ fn the_limit_sends_the_hold_and_the_next_press_needs_its_release() {
     assert_eq!(cancels(&rig.runner.sent), 0);
 
     // A press before the release is refused, and the release re-arms the key.
+    // Until then it still cancels replies, so typed input waits.
     rig.press(30_100);
     rig.tick(30_100);
-    assert!(!rig.held.busy());
+    assert!(rig.held.busy());
     assert!(rig.runner.expected.is_none());
     rig.release(30_200);
     rig.tick(30_200);
+    assert!(!rig.held.busy());
     rig.press(30_300);
     rig.tick(30_300);
     assert!(rig.held.busy());
@@ -260,11 +262,13 @@ fn a_press_without_a_clock_mapping_interrupts_but_holds_nothing() {
     rig.press(10);
     assert_eq!(rig.tick(10), Some(Output::Interrupted));
     assert_eq!(cancels(&rig.runner.sent), 1);
-    assert!(!rig.held.busy());
+    // Typed input waits, because its reply would be cancelled too.
+    assert!(rig.held.busy());
     assert!(rig.runner.expected.is_none());
     // Its release lets the next reply play.
     rig.release(20);
     rig.tick(20);
+    assert!(!rig.held.busy());
     rig.events(&[done("a", "cancelled"), created("b")], 30);
     assert_eq!(cancels(&rig.runner.sent), 1);
 }
@@ -346,11 +350,13 @@ fn a_press_without_a_clock_mapping_still_ends_the_open_hold() {
     rig.held.hands.unmapped = true;
     rig.press(200);
     rig.tick(200);
-    assert!(!rig.held.busy());
     assert!(open.revoked());
+    // Typed input waits for the release, because its reply would be cut off.
+    assert!(rig.held.busy());
     rig.held.hands.unmapped = false;
     rig.release(400);
     rig.tick(400);
+    assert!(!rig.held.busy());
     assert!(rig.runner.recordings.is_empty());
 }
 

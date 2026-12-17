@@ -68,9 +68,10 @@ after 30 seconds. The default microphone must run at 16000, 44100, 48000 or
 96000 Hz. It opens once the runner is ready and stays open until the command
 ends. Audio is sent only for a held key. If the microphone cannot open, the
 command says so and takes typed lines only. In Windows Terminal, the key also
-works while another tab of the same window is selected.
+works while another tab of the same window is selected. Shortcuts with Right
+Ctrl count as talking, so use the left one for those.
 
-Press Ctrl+Z, then Enter, to finish the current reply and stop the runner.
+Press left Ctrl+Z, then Enter, to finish the current reply and stop the runner.
 Ctrl+C also ends the runner and its processes, but may leave a
 `%TEMP%\boubou-*` work directory behind.
 
