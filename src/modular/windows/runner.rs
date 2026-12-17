@@ -6,7 +6,7 @@ mod socket;
 
 use super::{
     adapter,
-    capture::hold::{Hold, Press, Recording, next_identity},
+    capture::hold::{Delivery, Hold, Press, PressPermit, Recording, next_identity},
     connection::Connection,
     verify,
 };
@@ -91,30 +91,6 @@ fn check_startup(cancelled: &AtomicBool) -> Result<()> {
 pub(crate) struct Owner {
     running: Option<Running>,
     decision_model: Option<PathBuf>,
-}
-
-/// Keep this handle with the accepted press. An input watcher can revoke it
-/// even while the owner is writing or after the hold finalized.
-#[derive(Clone)]
-pub(in crate::windows) struct PressPermit {
-    press: Press,
-    revoked: Arc<AtomicBool>,
-}
-
-impl PressPermit {
-    pub(in crate::windows) fn press(&self) -> Press {
-        self.press
-    }
-
-    pub(in crate::windows) fn revoke(&self) {
-        self.revoked.store(true, Ordering::Release);
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(in crate::windows) enum Delivery {
-    Written,
-    Discarded,
 }
 
 impl Owner {
@@ -322,10 +298,7 @@ impl Configured {
             previous.revoke();
         }
         accepted.map_err(|error| anyhow::anyhow!("Cannot begin the T1 audio hold ({error:?})."))?;
-        let permit = PressPermit {
-            press,
-            revoked: Arc::default(),
-        };
+        let permit = PressPermit::new(press);
         self.expected = Some(permit.clone());
         Ok(Some(permit))
     }
@@ -337,12 +310,12 @@ impl Configured {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Delivery> {
         let (press, samples) = recording.into_audio();
-        let Some(permit) = self.expected.take_if(|expected| expected.press == press) else {
+        let Some(permit) = self.expected.take_if(|expected| expected.press() == press) else {
             return Ok(Delivery::Discarded);
         };
         let written = self.connection.send_recorded_audio(samples, || {
             check()?;
-            Ok(current() == Some(press) && !permit.revoked.load(Ordering::Acquire))
+            Ok(current() == Some(press) && !permit.revoked())
         })?;
         Ok(if written {
             Delivery::Written

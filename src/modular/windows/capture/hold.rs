@@ -1,4 +1,8 @@
 use std::collections::TryReserveError;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -17,7 +21,7 @@ pub(in crate::windows) struct Press {
     sequence: u64,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(in crate::windows) fn next_identity() -> anyhow::Result<u64> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,7 +38,7 @@ pub(in crate::windows) fn next_identity() -> anyhow::Result<u64> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl Press {
     pub(in crate::windows) fn issue(owner: u64, source: u64) -> anyhow::Result<Self> {
         Ok(Self {
@@ -43,6 +47,43 @@ impl Press {
             sequence: next_identity()?,
         })
     }
+}
+
+/// Keep this handle with the accepted press. An input watcher can revoke it
+/// even while the owner is writing or after the hold finalized.
+#[derive(Clone)]
+pub(in crate::windows) struct PressPermit {
+    press: Press,
+    revoked: Arc<AtomicBool>,
+}
+
+impl PressPermit {
+    /// Only the owner of the session issues a permit, for a press its hold accepted.
+    pub(in crate::windows) fn new(press: Press) -> Self {
+        Self {
+            press,
+            revoked: Arc::default(),
+        }
+    }
+
+    pub(in crate::windows) fn press(&self) -> Press {
+        self.press
+    }
+
+    pub(in crate::windows) fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    pub(in crate::windows) fn revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+}
+
+/// Whether a recording reached the runner.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::windows) enum Delivery {
+    Written,
+    Discarded,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -63,7 +104,7 @@ pub(in crate::windows) struct Recording<'a> {
     capacity_limited: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl<'a> Recording<'a> {
     pub(in crate::windows) fn into_audio(self) -> (Press, &'a [i16]) {
         (self.press, self.samples)
