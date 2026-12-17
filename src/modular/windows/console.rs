@@ -14,8 +14,8 @@ use std::io::{self, Write};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
-/// Sends each typed line once the conversation is idle and no hold is open or
-/// unsent, so lines typed during a reply or a hold wait in order. Prints reply
+/// Sends each typed line once the conversation is idle and no hold is open,
+/// unsent or unanswered, so lines typed during a reply or a hold wait in order. Prints reply
 /// text as it arrives. What the runner heard from a held recording prints on
 /// its own line. Ends once the input has closed, no hold is pending and the
 /// conversation is idle.

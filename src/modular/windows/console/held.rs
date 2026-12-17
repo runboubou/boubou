@@ -3,7 +3,7 @@
 //! hold on the runner session. A release or the 30-second limit ends it, and the
 //! recording is sent once. The key and the microphone sit behind `Hands`.
 
-use super::super::capture::hold::{Hold, Outcome, Press, PressPermit};
+use super::super::capture::hold::{Delivery, Hold, Outcome, Press, PressPermit};
 use super::super::turn::{Conversation, Holds, Output, Sink};
 use anyhow::Result;
 use cpal::StreamInstant;
@@ -240,7 +240,9 @@ impl<H: Hands> Held<H> {
         if let Outcome::Recording(recording) = outcome {
             // Nothing else runs during the send, so the press stays current. The
             // runner checks the permit's revocation itself.
-            runner.send_recording(recording, || Some(press))?;
+            if runner.send_recording(recording, || Some(press))? == Delivery::Written {
+                talk.take_sent(now);
+            }
         } else {
             // A tap, digital silence, lost input or invalid timing sends nothing.
             permit.revoke();

@@ -210,6 +210,8 @@ def websocket_fixture(sock, stop, case, key, link):
                     await append([i % 200 + 1 for i in range(8000)])
                     assert await receive() == {"type": "boubou.input_audio_boundary"}
                     count("recordings")
+                    await send("input_audio_buffer.speech_started", audio_start_ms=0,
+                               item_id="fixture-heard")
                     await send("conversation.item.input_audio_transcription.completed",
                                item_id="fixture-heard", content_index=0,
                                transcript=" Count to two. ")
