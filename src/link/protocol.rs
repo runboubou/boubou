@@ -66,6 +66,36 @@ pub struct Hello {
     pub tool_choice: Option<bool>,
 }
 
+impl Hello {
+    /// A hello from a version this host cannot read, kept only to refuse it.
+    fn newer(object: &Map<String, Value>) -> Self {
+        let text = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Self {
+            game: text("game"),
+            game_version: text("game_version"),
+            mod_version: text("mod_version"),
+            save: text("save"),
+            name: text("name"),
+            instructions: String::new(),
+            tools: Vec::new(),
+            voices: BTreeMap::new(),
+            fallback: Fallback {
+                no_answer: Vec::new(),
+                refused: Vec::new(),
+            },
+            decision_model: None,
+            app_reply: None,
+            tool_choice: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionRequest {
@@ -363,6 +393,18 @@ impl Message {
         let kind = object.get("t").and_then(Value::as_str);
         let isolated = matches!(kind, Some("ask" | "answer"));
         let hello = kind == Some("hello");
+        // A later version may reshape any field, so read only the envelope and the names
+        // the refusal note shows. The welcome still echoes e, and a hello is always s 1.
+        if hello && v > reader + 1 {
+            if !token(&e) {
+                return Err("e is 8 to 16 characters from 0-9a-z".into());
+            }
+            if s != 1 {
+                return Err("hello is always s 1".into());
+            }
+            let body = Body::Hello(Box::new(Hello::newer(&object)));
+            return Ok(Self { v, e, s, body });
+        }
         let welcome = kind == Some("welcome");
         let reviewed = object.contains_key("review")
             || object.contains_key("reply")
@@ -376,8 +418,8 @@ impl Message {
         {
             return Err("review must be an object without null fields".into());
         }
-        // Legacy greetings treat this as an extension. Too-new greetings still reach refusal.
-        if hello && (reader == 1 || v == 1 || v > reader + 1) {
+        // Legacy greetings treat this as an extension.
+        if hello && (reader == 1 || v == 1) {
             object.remove("decision_model");
         }
         if hello && (reader == 1 || v != 2) {

@@ -202,11 +202,18 @@ fn greeting_extensions_depend_on_the_reader_and_wire_versions() {
     hello["mood"] = json!("calm");
     assert_eq!(decode(&hello, 2), base);
 
+    // A greeting too new to read keeps only its envelope and names, so any extension passes.
     hello["v"] = json!(4);
     hello["decision_model"] = json!({"future": true});
-    base["v"] = json!(4);
-    base.as_object_mut().unwrap().remove("decision_model");
-    assert_eq!(decode(&hello, 2), base);
+    let message = Message::parse_for(&hello.to_string(), 2).unwrap();
+    let Body::Hello(read) = message.body else {
+        panic!("expected a hello");
+    };
+    assert_eq!((message.v, message.s, read.name.as_str()), (4, 1, "Mara"));
+    assert_eq!(
+        (read.decision_model, read.instructions.as_str()),
+        (None, "")
+    );
 }
 
 #[test]
