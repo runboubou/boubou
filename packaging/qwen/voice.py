@@ -1202,13 +1202,14 @@ def read_aloud():
 
         # Both pins catch Qwen generation errors, even after yielding audio.
         # The serial voice worker must see the selected generator finish, not
-        # just the independent end marker queued by the HTTP request.
+        # just the independent end marker queued by the reading or reply.
         process, qwen = voice.process, isinstance(voice, Qwen3TTSHandler)
-        finished = False
+        started = finished = False
 
         def confirm(generate):
             def blocks(*args, **kwargs):
-                nonlocal finished
+                nonlocal started, finished
+                started = True
                 yield from generate(*args, **kwargs)
                 finished = True
             return blocks
@@ -1219,9 +1220,19 @@ def read_aloud():
             voice._process_voice_clone = confirm(voice._process_voice_clone)
 
         def read(item):
-            nonlocal finished
+            nonlocal started, finished
             if not isinstance(item, Sentence):
+                if not (qwen and isinstance(item, TTSInput) and item.response_key is not None):
+                    yield from process(item)
+                    return
+                # A Realtime reply would otherwise complete without the audio.
+                # Raising lets order_replies fail it and skip its other sentences.
+                # A dropped sentence starts no generation; an interrupted one ends it.
+                started = finished = False
                 yield from process(item)
+                scope = voice.cancel_scope
+                if started and not finished and not (scope and scope.is_stale(scope.generation)):
+                    raise RuntimeError("The voice did not finish.")
                 return
             if item.response_key == mouth.failed:
                 return

@@ -452,6 +452,29 @@ async def check(handler, names, folder, language):
     scope.cancel()
     scope.reset()
     assert not list(voice.process(TTSInput(text="Old.", cancel_generation=0)))
+    if handler is Qwen:
+        # Qwen logs a failed generation and stops. A Realtime reply reports it after any audio already read,
+        # skips its other sentences and still ends. The next reply is read as usual.
+        original = voice.model.generate_custom_voice
+
+        def broken(*args, **kwargs):
+            if partial:
+                yield from original(*args, **kwargs)
+            raise RuntimeError("PRIVATE model error")
+
+        for partial in (False, True):
+            key = f"failed-{partial}"
+            voice.model.generate_custom_voice = broken
+            try:
+                said = list(voice.process(TTSInput(text="Failed.", response_key=key)))
+                assert not list(voice.process(TTSInput(text="Skipped.", response_key=key)))
+            finally:
+                voice.model.generate_custom_voice = original
+            assert said[:-1] == ([startup] if partial else []), said
+            assert isinstance(said[-1], ResponseFailedEvent) and said[-1].response_key == key, said
+            assert "PRIVATE" not in said[-1].message
+            assert list(voice.process(EndOfResponse(response_key=key))) == [AUDIO_RESPONSE_DONE]
+            assert list(voice.process(TTSInput(text="Hello.", response_key="next"))) == [startup]
 
     def post(raw=None, media=b"application/json", **fields):
         incoming, outgoing = asyncio.Queue(), asyncio.Queue()
