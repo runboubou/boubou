@@ -1,0 +1,274 @@
+//! Hand microphone packets from cpal's audio thread to the console's hold
+//! (#181 §3.6). The stream stays warm while `boubou run` is open. A hold takes
+//! only the packets between its edges, in order, and never audio past a key
+//! time not yet applied.
+
+use super::super::capture::{
+    hold::{Hold, Press},
+    mono,
+};
+use cpal::{FromSample, InputCallbackInfo, InputStreamTimestamp, SizedSample, StreamInstant};
+use std::collections::{TryReserveError, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Seconds of audio the ring keeps, far more than the key takes to arrive.
+const RING_SECONDS: usize = 2;
+/// Packets the ring keeps. WASAPI delivers about 100 a second.
+const SLOTS: usize = 512;
+
+/// The packets shared between the audio thread and the console.
+pub(in crate::windows) struct Capture {
+    ring: Mutex<Ring>,
+    /// Taken by every packet and every reported xrun, so audio the ring did not
+    /// get leaves a hole in the sequence.
+    next: AtomicU64,
+    dead: AtomicBool,
+}
+
+impl Capture {
+    pub(in crate::windows) fn new(rate: u32, channels: u16) -> Result<Self, TryReserveError> {
+        Ok(Self {
+            ring: Mutex::new(Ring::new(rate, channels)?),
+            next: AtomicU64::new(0),
+            dead: AtomicBool::new(false),
+        })
+    }
+
+    /// The audio thread's callback. Never allocates. It waits for the lock only
+    /// while the console copies one packet out, as the speaker's callback does.
+    pub(in crate::windows) fn write<T: SizedSample>(&self, pcm: &[T], stamp: InputStreamTimestamp)
+    where
+        f64: FromSample<T>,
+    {
+        let mut ring = self.ring();
+        let seq = self.next.fetch_add(1, Ordering::Relaxed);
+        ring.write(seq, pcm, stamp);
+    }
+
+    /// cpal reported an xrun: audio is missing here.
+    pub(in crate::windows) fn gap(&self) {
+        self.next.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The stream failed and delivers no more audio.
+    pub(in crate::windows) fn fail(&self) {
+        self.gap();
+        self.dead.store(true, Ordering::Release);
+    }
+
+    pub(in crate::windows) fn dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
+    fn ring(&self) -> MutexGuard<'_, Ring> {
+        // The audio thread never panics while holding the lock.
+        self.ring.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    seq: u64,
+    stamp: InputStreamTimestamp,
+    at: usize,
+    frames: usize,
+}
+
+/// Mono `f32` packets in a fixed circular buffer.
+struct Ring {
+    samples: Box<[f32]>,
+    slots: VecDeque<Slot>,
+    used: usize,
+    head: usize,
+    rate: u32,
+    channels: usize,
+}
+
+impl Ring {
+    fn new(rate: u32, channels: u16) -> Result<Self, TryReserveError> {
+        let length = rate as usize * RING_SECONDS;
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(length)?;
+        samples.resize(length, 0.0);
+        let mut slots = VecDeque::new();
+        slots.try_reserve_exact(SLOTS)?;
+        Ok(Self {
+            samples: samples.into_boxed_slice(),
+            slots,
+            used: 0,
+            head: 0,
+            rate,
+            channels: usize::from(channels),
+        })
+    }
+
+    /// Downmixes `pcm` into the ring as the converter does, dropping the oldest
+    /// packets to make room. A malformed packet, or one longer than a second, is
+    /// not kept.
+    fn write<T: SizedSample>(&mut self, seq: u64, pcm: &[T], stamp: InputStreamTimestamp)
+    where
+        f64: FromSample<T>,
+    {
+        let frames = pcm.len() / self.channels.max(1);
+        if self.channels == 0
+            || frames == 0
+            || !pcm.len().is_multiple_of(self.channels)
+            || frames > self.rate as usize
+            || pcm
+                .chunks_exact(self.channels)
+                .any(|frame| mono(frame).is_err())
+        {
+            return;
+        }
+        while self.used + frames > self.samples.len() || self.slots.len() == SLOTS {
+            let oldest = self.slots.pop_front().expect("a full ring holds packets");
+            self.used -= oldest.frames;
+        }
+        let length = self.samples.len();
+        for (offset, frame) in pcm.chunks_exact(self.channels).enumerate() {
+            self.samples[(self.head + offset) % length] = mono(frame).unwrap_or_default();
+        }
+        self.slots.push_back(Slot {
+            seq,
+            stamp,
+            at: self.head,
+            frames,
+        });
+        self.head = (self.head + frames) % length;
+        self.used += frames;
+    }
+
+    /// The oldest packet and where its last frame ends.
+    /// The packet at `index`, oldest first, and the end of its last frame.
+    fn get(&self, index: usize) -> Option<(Slot, StreamInstant)> {
+        let slot = *self.slots.get(index)?;
+        let nanos = (slot.frames as u64 * 1_000_000_000).div_ceil(u64::from(self.rate));
+        Some((
+            slot,
+            slot.stamp
+                .capture
+                .checked_add(Duration::from_nanos(nanos))?,
+        ))
+    }
+
+    /// Copies the samples of the packet at `index` into `into`.
+    fn copy(&self, index: usize, into: &mut Vec<f32>) -> Option<Slot> {
+        let slot = *self.slots.get(index)?;
+        into.clear();
+        let length = self.samples.len();
+        let first = (length - slot.at).min(slot.frames);
+        into.extend_from_slice(&self.samples[slot.at..slot.at + first]);
+        into.extend_from_slice(&self.samples[..slot.frames - first]);
+        Some(slot)
+    }
+
+    fn pop(&mut self) {
+        if let Some(slot) = self.slots.pop_front() {
+            self.used -= slot.frames;
+        }
+    }
+}
+
+/// How far audio may go into the hold.
+#[derive(Clone, Copy)]
+pub(in crate::windows) enum Upto {
+    /// Key times up to this point have been applied. See `Anchor::gate`.
+    Gate(StreamInstant),
+    /// The release has been applied, so no later key time can end the hold.
+    Any,
+}
+
+/// Moves packets from the ring into the hold on the console's thread.
+pub(in crate::windows) struct Feeder {
+    scratch: Vec<f32>,
+    press: Option<Press>,
+    /// The last packet taken for this press.
+    last: Option<u64>,
+}
+
+impl Feeder {
+    pub(in crate::windows) fn new(rate: u32) -> Result<Self, TryReserveError> {
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(rate as usize)?;
+        Ok(Self {
+            scratch,
+            press: None,
+            last: None,
+        })
+    }
+
+    /// Pushes the ready packets of `capture` into the open hold of `press`,
+    /// oldest first. Packets that end by the hold's start are dropped. A packet
+    /// that ends past `upto` waits. Audio missing inside the hold discards it
+    /// as lost input. A packet that reaches past the hold's end stays for the
+    /// next press, which may begin inside it.
+    pub(in crate::windows) fn feed(
+        &mut self,
+        capture: &Capture,
+        hold: &mut Hold,
+        press: Press,
+        upto: Upto,
+        now: Instant,
+    ) {
+        if self.press != Some(press) {
+            self.press = Some(press);
+            self.last = None;
+        }
+        // The hold can end inside the loop, by its release or a discard.
+        while let Some((start, end)) = hold.span(press) {
+            // Audio past the hold's end can only spoil it. The converter may
+            // place the packet before the end a little early, short of the end.
+            // Then the next packet carries the hold to it.
+            if hold.reached(press) {
+                return;
+            }
+            let mut ring = capture.ring();
+            // Packets this press took stay in front while they reach past its end.
+            let index = self.last.map_or(0, |last| {
+                ring.slots
+                    .iter()
+                    .take_while(|slot| slot.seq <= last)
+                    .count()
+            });
+            let Some((slot, finish)) = ring.get(index) else {
+                return;
+            };
+            if finish <= start {
+                if index == 0 {
+                    ring.pop();
+                }
+                self.last = Some(slot.seq);
+                continue;
+            }
+            // Audio before this packet reaches the hold only if it starts after
+            // the hold does. Then the packet before it must be the last one taken.
+            let follows = self.last.and_then(|last| last.checked_add(1)) == Some(slot.seq);
+            if let Upto::Gate(gate) = upto
+                && finish > gate
+            {
+                return;
+            }
+            ring.copy(index, &mut self.scratch);
+            if index == 0 && finish <= end {
+                ring.pop();
+            }
+            drop(ring);
+            self.last = Some(slot.seq);
+            if !follows && slot.stamp.capture > start {
+                hold.input_lost(press);
+                return;
+            }
+            hold.push(
+                press,
+                &self.scratch,
+                &InputCallbackInfo::new(slot.stamp),
+                now,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -472,7 +472,7 @@ impl SincResamplerCallback for PullInput<'_> {
     }
 }
 
-fn mono<T: SizedSample>(frame: &[T]) -> Result<f32, CaptureError>
+pub(super) fn mono<T: SizedSample>(frame: &[T]) -> Result<f32, CaptureError>
 where
     f64: FromSample<T>,
 {
