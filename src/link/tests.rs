@@ -243,6 +243,10 @@ fn a_greeting_too_new_to_read_is_refused_whatever_its_shape() {
         );
         assert!(game.runner.sessions.is_empty(), "{why}");
         assert!(game.link.session().is_none(), "{why}");
+        assert!(
+            matches!(&game.link.out.shown[..], [Shown::Note(note)] if note.starts_with("Cannot link with example 42.22.2")),
+            "{why}"
+        );
         // A turn in the refused epoch reaches nobody.
         game.turn("g1", 1, "Hi");
         assert!(game.runner.inputs.is_empty(), "{why}");
@@ -260,6 +264,15 @@ fn a_greeting_too_new_to_read_is_refused_whatever_its_shape() {
         assert_eq!(welcome["e"], "n4w8q2zz", "{why}");
         assert_eq!(welcome["error"]["code"], "update_boubou", "{why}");
         assert!(game.link.session().is_none(), "{why}");
+
+        // At startup the newest greeting in the file counts, even one too new to read.
+        let mut game = Game::new(talk(), vec![]);
+        game.file += &format!("{newer}\n");
+        let mut link = Link::new("q5n1c8vy".into(), talk());
+        assert_eq!(link.read(&game.file, game.now), [1]);
+        let mail: Vec<Value> = serde_json::from_str(&link.file(game.now)).unwrap();
+        assert_eq!(mail[0]["e"], "n4w8q2zz", "{why}");
+        assert_eq!(mail[0]["error"]["code"], "update_boubou", "{why}");
     }
 
     // The envelope still holds, and a version this side reads keeps every check.
@@ -275,6 +288,7 @@ fn a_greeting_too_new_to_read_is_refused_whatever_its_shape() {
     }
     for case in examples {
         let mut hello = case["message"].clone();
+        // An extra top-level field is the one change an older reader ignores.
         if hello.get("mood").is_some() {
             continue;
         }
