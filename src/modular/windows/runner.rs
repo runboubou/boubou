@@ -198,21 +198,24 @@ impl Owner {
         self.exchange(|session, _| session.connection.read())
     }
 
-    /// Run on the setup worker after the selected files arrive. Completion
+    /// Run on the setup worker for a live request. Completion
     /// never sends an event. Link still owns the live request and idle check.
-    pub(crate) fn decision_check(&mut self) -> Result<impl FnOnce() -> Result<()> + use<>> {
+    pub(crate) fn prepare_decision(
+        &mut self,
+        offline: bool,
+    ) -> Result<impl FnOnce(&dyn Fn(u64, u64)) -> Result<()> + use<>> {
         self.check()?;
         let run = self.running.as_mut().unwrap();
         ensure!(
             run.endpoint.link_key.is_some() && run.session.is_some(),
             "No linked T1 session."
         );
-        let check = run
+        let prepare = run
             .decision
             .as_mut()
             .context("No decision folder.")?
-            .check();
-        Ok(move || check(&super::decision::package()))
+            .prepare(offline);
+        Ok(move |progress| prepare(&super::decision::package(), progress))
     }
 
     pub(crate) fn cancel_decision_check(&mut self) {

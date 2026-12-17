@@ -93,11 +93,16 @@ Standalone launches verify it before starting. A Link launch can reserve an
 empty local directory and start chatting while the desktop prepares the files.
 Only the host chooses that path. It never comes from a Link message.
 
-After a live request, run the job returned by `Owner::decision_check` on the
-setup worker. On success, send the [enable update](../../../docs/link.md#optional-decision-model)
-at idle and wait for confirmation before offering actions. The check permits
-one update on this connection. Call `cancel_decision_check` on withdrawal
-or client replacement. A failed check leaves the conversation running.
+After a live request, run the job returned by `Owner::prepare_decision` on
+the setup worker. Offline mode only verifies. Online, the job fetches missing
+or damaged files from the pinned revision. Progress counts verified bytes
+among the files needing repair. The sibling `.download` directory holds
+resumable parts and quarantined copies outside the installed package.
+
+After success, send the [enable update](../../../docs/link.md#optional-decision-model)
+at idle. The check permits one update on this connection. Wait for confirmation
+before offering actions. Call `cancel_decision_check` on withdrawal or client
+replacement. A failed check leaves the conversation running.
 
 ### Test runner ownership and Realtime without models
 

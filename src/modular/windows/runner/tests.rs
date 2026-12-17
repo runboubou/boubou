@@ -632,7 +632,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         }})
     };
     if name == "session-assistance" {
-        assert!(owner.decision_check()?().is_err());
+        assert!(owner.prepare_decision(true)?(&|_, _| {}).is_err());
         assert!(owner.send_event(enable()).is_err());
     }
     assert!(owner.connect(budget).is_err());
@@ -817,8 +817,10 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         // package through the same verifier, on a separate setup worker.
         let target = owner.running.as_mut().unwrap().decision.as_mut().unwrap();
         let package = verify::tests::install_fixture(target.root());
-        let check = target.check();
-        thread::spawn(move || check(&package)).join().unwrap()?;
+        let check = target.prepare(false);
+        thread::spawn(move || check(&package, &|_, _| {}))
+            .join()
+            .unwrap()?;
         owner.send_event(enable())?;
         assert_eq!(next(owner)?["decision_model_confirmed"], true);
         assert!(owner.send_event(enable()).is_err());

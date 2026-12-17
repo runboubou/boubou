@@ -928,10 +928,7 @@ fn decision_files() -> (PathBuf, Vec<ModelFile>) {
         .into_iter()
         .map(|file| ModelFile {
             path: snapshot.join(&file.path),
-            url: format!(
-                "https://huggingface.co/runboubou/action-decider-149m/resolve/{revision}/{}",
-                file.path
-            ),
+            url: decision::url(&revision, &file.path),
             size: file.size,
             sha256: file.sha256,
             profile: None,
