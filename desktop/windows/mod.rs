@@ -17,15 +17,16 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 pub fn main() -> ExitCode {
     // No console: standard handles may be closed, so failures only set the exit code.
-    let Ok(developer) = Developer::try_parse() else {
-        return ExitCode::from(2);
-    };
+    // Options that don't parse are ignored, so the app still starts as before.
+    let runner = Developer::try_parse().ok().and_then(Developer::into_runner);
     let _owner = match data_folder().and_then(|folder| Owner::claim(&folder)) {
         Ok(Some(owner)) => owner,
         // Another BouBou already runs for this user: show it instead.
@@ -40,7 +41,7 @@ pub fn main() -> ExitCode {
         let _ = startup::launch(&startup::Keys::user(), &command);
     }
     // Started after the claim, so a second launch never starts a runner.
-    let link = match developer.into_runner().map(GameLink::start).transpose() {
+    let link = match runner.map(GameLink::start).transpose() {
         Ok(link) => link,
         Err(_) => return ExitCode::FAILURE,
     };
@@ -92,9 +93,15 @@ impl Developer {
     }
 }
 
+/// How long Quit waits for the runner to stop. The process then exits anyway, and Windows ends
+/// the runner tree with it.
+const QUIT_WAIT: Duration = Duration::from_secs(20);
+
 /// Answers games on its own thread, so the menu stays responsive while the runner loads.
 struct GameLink {
     stop: Arc<AtomicBool>,
+    /// Sends no lines. Dropping it ends a conversation that has no reply to cancel.
+    typing: Sender<io::Result<String>>,
     thread: JoinHandle<()>,
 }
 
@@ -102,6 +109,7 @@ impl GameLink {
     fn start(runner: Runner) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let (typing, typed) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("game link".into())
             .spawn(move || {
@@ -112,15 +120,27 @@ impl GameLink {
                     &runner.pin,
                     runner.game_folders,
                     flag,
+                    typed,
                 );
             })?;
-        Ok(Self { stop, thread })
+        Ok(Self {
+            stop,
+            typing,
+            thread,
+        })
     }
 
-    /// Stops the runner, after the game's last messages are out.
+    /// Stops the runner, after the game's last messages are out, waiting at most `QUIT_WAIT`.
     fn stop(self) {
         self.stop.store(true, Ordering::Release);
-        let _ = self.thread.join();
+        drop(self.typing);
+        let deadline = Instant::now() + QUIT_WAIT;
+        while !self.thread.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if self.thread.is_finished() {
+            let _ = self.thread.join();
+        }
     }
 }
 
@@ -168,11 +188,21 @@ mod tests {
         assert_eq!(developer.into_runner(), None);
     }
 
+    fn refused(args: &[&str]) -> bool {
+        matches!(
+            Developer::try_parse_from(std::iter::once("boubou-desktop").chain(args.iter().copied())),
+            Err(error) if error.kind() == clap::error::ErrorKind::MissingRequiredArgument
+        )
+    }
+
     #[test]
     fn a_runner_needs_its_index_and_digest() {
-        assert!(Developer::try_parse_from(["boubou-desktop", "--runner", "r"]).is_err());
-        assert!(Developer::try_parse_from(["boubou-desktop", "--index", "i"]).is_err());
-        assert!(Developer::try_parse_from(["boubou-desktop", "--game-folder", "g"]).is_err());
+        assert!(refused(&["--runner", "r"]));
+        assert!(refused(&["--runner", "r", "--index", "i"]));
+        assert!(refused(&["--runner", "r", "--index-sha256", "d"]));
+        assert!(refused(&["--index", "i"]));
+        assert!(refused(&["--index-sha256", "d"]));
+        assert!(refused(&["--game-folder", "g"]));
     }
 
     #[test]

@@ -104,12 +104,18 @@ It starts the runner at once, out of sight, and stays in the notification
 area. A game that says hello while the runner loads is told to wait, then
 links. The app has no microphone or talk key yet, so the game's typed and tool
 turns are the whole conversation, and replies play on the default output.
-`--game-folder <FOLDER>` works as for `boubou run`. Only one BouBou per user
-answers games: a second launch of the app only opens the menu of the first,
-and if `boubou run` already answers games, the app does not. The app shows no
-errors yet, so if a game gets no answer, quit it and run `boubou run` with the
-same arguments to see why. Quit stops the runner, which can take a few
-seconds. Start with Windows starts the app without a runner.
+`--game-folder <FOLDER>` works as for `boubou run`.
+
+Only one BouBou per user answers games. A second launch of the app shows the
+first. If `boubou run` already answers games when the app starts, the app
+starts no runner and does not take over later. A `boubou run` started after
+the app loads a second runner that answers no game.
+
+The app shows no errors yet. With options that are incomplete or wrong, it
+starts without a runner. If a game gets no answer, quit the app and run
+`boubou run` with the same arguments to see why. Quit stops the runner, which
+can take a few seconds after the icon goes. Start with Windows starts the app
+without a runner.
 
 ### Optional action decisions
 

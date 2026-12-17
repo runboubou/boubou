@@ -322,11 +322,12 @@ pub(crate) fn run(
     )
 }
 
-/// Answers games for this user from the desktop app, with no console, until `stop` is set.
-/// Returns at once when another BouBou already answers them. The runner starts at once, and
-/// a game that says hello while it loads is told to wait. There is no microphone or talk key
-/// (#181 §3.6), so the game's typed and tool turns are the whole conversation, and replies
-/// play on the output device when there is one.
+/// Answers games for this user from the desktop app, with no console. Returns at once when
+/// another BouBou already answers them. The runner starts at once, and a game that says hello
+/// while it loads is told to wait. There is no microphone or talk key (#181 §3.6), so the game's
+/// typed and tool turns are the whole conversation, and replies play on the output device when
+/// there is one. Ends when `stop` is set or the sender of `typed`, which sends no lines, is
+/// dropped.
 #[cfg(windows)]
 #[allow(dead_code)] // Called only by the desktop app.
 pub(crate) fn serve(
@@ -335,16 +336,14 @@ pub(crate) fn serve(
     pin: &str,
     game_folders: Vec<std::path::PathBuf>,
     stop: std::sync::Arc<AtomicBool>,
+    typed: Receiver<io::Result<String>>,
 ) -> Result<()> {
     use crate::shared::owner::MailboxWriter;
-    use std::sync::mpsc;
 
     // Held until the game's last message is out.
     let Some(_writer) = MailboxWriter::claim()? else {
         return Ok(());
     };
-    // Kept open, so only `stop` ends the conversation.
-    let (_typing, typed) = mpsc::channel();
     host(
         root,
         index,
