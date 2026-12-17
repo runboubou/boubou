@@ -259,11 +259,7 @@ pub(crate) fn run(
     pin: &str,
     game_folders: Vec<std::path::PathBuf>,
 ) -> Result<()> {
-    use super::{
-        playback::{PlaybackError, Speaker},
-        runner::{Cancelled, Owner},
-    };
-    use crate::shared::{link, owner::MailboxWriter};
+    use crate::shared::owner::MailboxWriter;
     use std::sync::mpsc;
 
     let stop = interrupt::watch()?;
@@ -276,8 +272,130 @@ pub(crate) fn run(
             "Another BouBou is already answering games for this user. This one won't link a game."
         );
     }
-    let _ = writeln!(status, "Starting the T1 runner.");
     let linked = writer.is_some();
+    host(
+        root,
+        index,
+        pin,
+        game_folders,
+        linked,
+        stop,
+        &mut status,
+        &mut io::stdout(),
+        |status| {
+            // Opened last, so nothing is captured while the models load.
+            let (stream, voice) = match talk_key() {
+                Ok((stream, voice)) => {
+                    let _ = writeln!(
+                        status,
+                        "Ready. Hold Right Ctrl to talk, or type a message and press Enter. \
+                         The microphone stays open until you quit. Press left Ctrl+Z, then Enter, to quit."
+                    );
+                    (Some(stream), Some(voice))
+                }
+                Err(line) => {
+                    let _ = writeln!(
+                        status,
+                        "{line}\nReady. Type a message and press Enter. Press Ctrl+Z, then Enter, to quit."
+                    );
+                    (None, None)
+                }
+            };
+            let (lines, typed) = mpsc::channel();
+            // Never joined: a pending console read ends with the process.
+            thread::Builder::new()
+                .name("typed input".into())
+                .spawn(move || {
+                    for line in io::stdin().lines() {
+                        let failed = line.is_err();
+                        if lines.send(line).is_err() || failed {
+                            break;
+                        }
+                    }
+                })?;
+            Ok(Inputs {
+                _stream: stream,
+                voice,
+                typed,
+            })
+        },
+    )
+}
+
+/// Answers games for this user from the desktop app, with no console, until `stop` is set.
+/// Returns at once when another BouBou already answers them. The runner starts at once, and
+/// a game that says hello while it loads is told to wait. There is no microphone or talk key
+/// (#181 §3.6), so the game's typed and tool turns are the whole conversation, and replies
+/// play on the output device when there is one.
+#[cfg(windows)]
+#[allow(dead_code)] // Called only by the desktop app.
+pub(crate) fn serve(
+    root: &std::path::Path,
+    index: &std::path::Path,
+    pin: &str,
+    game_folders: Vec<std::path::PathBuf>,
+    stop: std::sync::Arc<AtomicBool>,
+) -> Result<()> {
+    use crate::shared::owner::MailboxWriter;
+    use std::sync::mpsc;
+
+    // Held until the game's last message is out.
+    let Some(_writer) = MailboxWriter::claim()? else {
+        return Ok(());
+    };
+    // Kept open, so only `stop` ends the conversation.
+    let (_typing, typed) = mpsc::channel();
+    host(
+        root,
+        index,
+        pin,
+        game_folders,
+        true,
+        stop,
+        &mut io::sink(),
+        &mut io::sink(),
+        |_| {
+            Ok(Inputs {
+                _stream: None,
+                voice: None,
+                typed,
+            })
+        },
+    )
+}
+
+/// The talk key, microphone and typed lines of a conversation.
+#[cfg(windows)]
+struct Inputs {
+    /// Captures until dropped.
+    _stream: Option<cpal::Stream>,
+    voice: Option<held::Held<live::Live>>,
+    typed: Receiver<io::Result<String>>,
+}
+
+/// Starts the runner and tells a game that says hello to wait while it loads, then talks
+/// until the typed lines end or `stop` is set. `linked` is whether this process holds the
+/// mailbox writer. `inputs` opens the talk key and the typed lines once the runner is up.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn host<W: Write>(
+    root: &std::path::Path,
+    index: &std::path::Path,
+    pin: &str,
+    game_folders: Vec<std::path::PathBuf>,
+    linked: bool,
+    stop: std::sync::Arc<AtomicBool>,
+    status: &mut W,
+    out: &mut impl Write,
+    inputs: impl FnOnce(&mut W) -> Result<Inputs>,
+) -> Result<()> {
+    use super::{
+        playback::{PlaybackError, Speaker},
+        runner::{Cancelled, Owner},
+    };
+    use crate::shared::link;
+
+    let _ = writeln!(status, "Starting the T1 runner.");
     let mut owner = Owner::default();
     // Declared after the owner, so on an early return the game's last messages go out
     // before the runner stops.
@@ -285,7 +403,7 @@ pub(crate) fn run(
         .then(|| link::Game::new(link::folders(game_folders), link::Ready::waiting()))
         .transpose()?;
     let mut answer = || match &mut game {
-        Some(game) => game::wait(game, &mut io::stdout()),
+        Some(game) => game::wait(game, &mut *out),
         None => Ok(()),
     };
     beside(&stop, &mut answer, || {
@@ -306,36 +424,11 @@ pub(crate) fn run(
     beside(&stop, &mut answer, || {
         owner.connect(Duration::from_secs(300))
     })?;
-    // Opened last, so nothing is captured while the models load.
-    let (_stream, mut voice) = match talk_key() {
-        Ok((stream, voice)) => {
-            let _ = writeln!(
-                status,
-                "Ready. Hold Right Ctrl to talk, or type a message and press Enter. \
-                 The microphone stays open until you quit. Press left Ctrl+Z, then Enter, to quit."
-            );
-            (Some(stream), Some(voice))
-        }
-        Err(line) => {
-            let _ = writeln!(
-                status,
-                "{line}\nReady. Type a message and press Enter. Press Ctrl+Z, then Enter, to quit."
-            );
-            (None, None)
-        }
-    };
-    let (lines, input) = mpsc::channel();
-    // Never joined: a pending console read ends with the process.
-    thread::Builder::new()
-        .name("typed input".into())
-        .spawn(move || {
-            for line in io::stdin().lines() {
-                let failed = line.is_err();
-                if lines.send(line).is_err() || failed {
-                    break;
-                }
-            }
-        })?;
+    let Inputs {
+        _stream,
+        mut voice,
+        typed,
+    } = inputs(status)?;
     // Last, so the first pass below answers a game that has been waiting.
     if let Some(game) = &mut game {
         game::hand_over(game, &mut owner, voice.is_some())?;
@@ -345,8 +438,8 @@ pub(crate) fn run(
         &mut owner,
         &mut speaker,
         &mut voice,
-        &input,
-        &mut io::stdout().lock(),
+        &typed,
+        out,
         Instant::now,
     );
     if let (Some(game), Err(error)) = (&mut game, &result)
