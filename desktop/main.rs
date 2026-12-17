@@ -2,12 +2,34 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+/// The tray app.
 #[cfg(windows)]
+#[path = "windows/mod.rs"]
+mod app;
+
+/// The Windows host that `boubou run` drives. The tray app will run the same conversation and
+/// game link (#466); it uses none of this yet.
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/modular/windows/mod.rs"]
 mod windows;
+
+/// Library modules the Windows host depends on, included as in the `boubou` bin.
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src"]
+mod shared {
+    pub(crate) mod link;
+    pub(crate) mod owner;
+    pub(crate) mod trace;
+    pub(crate) mod voice;
+}
+#[cfg(windows)]
+use shared::{trace::trace, voice};
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    windows::main()
+    app::main()
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
