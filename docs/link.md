@@ -30,7 +30,9 @@ You can interrupt the reading like any other reply. If the link closes before pl
 
 ### Optional decision model
 
-Native tool choice works without any additional model. For assistance, the host must provision the component with `boubou run <modular-model> --decision-model`. The app independently changes the example hello to `"v":2` and adds `"decision_model":"enabled"`. Omitting this field or requesting `"disabled"` keeps native choice. An empty `offered` array disables all actions for that turn under either strategy.
+To request assistance, change the example hello to `"v":2` and add `"decision_model":"enabled"`. Omitting the field or requesting `"disabled"` keeps native choice without the extra model. An empty `offered` array disables all actions for that turn under either strategy.
+
+The Apple silicon desktop prepares the [verified component](../packaging/qwen/README.md#optional-action-decisions) automatically for a live app that requests it. Keep sending status while the desktop is getting ready. Once chat is available, acknowledge its welcome with fresh, unpaused state and empty offers. The desktop can now download about 600 MB once and reuse the files offline. Turn **Action assistance** off in the BouBou menu to stop preparation and disable assisted actions. Turn it back on to resume. The CLI requires `boubou run <modular-model> --decision-model`. Public API requests cannot start a download.
 
 | Hello | Host | Wire version and ready welcome |
 | --- | --- | --- |
@@ -40,7 +42,7 @@ Native tool choice works without any additional model. For assistance, the host 
 
 An error welcome never includes the strategy. During `not_ready`, send status with `offered:[]`. Wait for a successful welcome on this boot and epoch. An app requesting assistance must see `enabled` before offering or executing any action. Send fresh state and offers before the first hold. A typed turn carries its own offers.
 
-If confirmation fails or assistance is lost, BouBou sends `unavailable`, withdraws pending proposals and keeps conversation available. A newer welcome supersedes the previous one. Clear both typed and speech offers and return `cancelled` for stale proposals without executing them. Start a fresh epoch to request assistance again or deliberately choose native mode. A scoring error fails just that reply. Never retry an action under a different strategy.
+While the component is preparing, unavailable or turned off, expect `unavailable`. Keep chatting. A newer welcome on the same boot and epoch can confirm `enabled` between turns. Acknowledge it and send fresh offers. Never replay earlier requests. If assistance is lost, BouBou withdraws pending proposals. Clear both typed and speech offers and return `cancelled` for stale proposals without executing them. Choosing native mode requires a fresh epoch. A scoring error fails just that reply. Never retry an action under a different strategy.
 
 ## Delivery and epochs
 

@@ -149,6 +149,15 @@ struct Record {
     done: Option<Duration>,
 }
 
+/// A desktop upgrade has two boundaries. The host must verify the files
+/// before loading, and the app must acknowledge the upgrade before acting.
+#[derive(PartialEq)]
+enum DecisionGate {
+    WaitingForFiles,
+    WaitingForApp,
+    Open,
+}
+
 struct Epoch {
     e: String,
     version: u64,
@@ -158,6 +167,7 @@ struct Epoch {
     talking: bool,
     /// A waiting desktop host must see a new welcome after the initial session update.
     promoting: bool,
+    decision_gate: DecisionGate,
     /// The highest `s` handled from the game.
     handled: u64,
     next_s: u64,
@@ -511,6 +521,7 @@ impl Link {
             version,
             talking: session.is_some(),
             promoting: false,
+            decision_gate: DecisionGate::Open,
             hello: *hello,
             welcome,
             runner_session: None,
@@ -585,14 +596,23 @@ impl Link {
                 let r#gen = status.r#gen.unwrap_or_default();
                 epoch.see(r#gen, out, now);
                 epoch.heard = now;
+                let ack = if status.ack < epoch.next_s {
+                    status.ack
+                } else {
+                    0
+                };
+                let paused = status.paused == Some(true);
+                if epoch.decision_gate == DecisionGate::WaitingForApp
+                    && !paused
+                    && epoch.welcome.decision_model == Some(DecisionStatus::Enabled)
+                    && epoch.awaiting_state.is_some_and(|s| ack >= s)
+                {
+                    epoch.decision_gate = DecisionGate::Open;
+                }
                 let game = GameStatus {
                     at: now,
-                    ack: if status.ack < epoch.next_s {
-                        status.ack
-                    } else {
-                        0
-                    },
-                    paused: status.paused == Some(true),
+                    ack,
+                    paused,
                     state: status.state.unwrap_or_default(),
                     offered: epoch.offered(&status.offered.unwrap_or_default()),
                 };
@@ -755,7 +775,7 @@ impl Link {
             };
             // Some runners roll back unfinished calls, others still need an output.
             // Only a cleanup for such a call may find the call already gone.
-            let kind = epoch.receipts.remove(index).kind;
+            let kind = epoch.acknowledge(index, now).kind;
             if kind == Write::Decision {
                 epoch.confirm(DecisionStatus::Unavailable);
             } else if kind != Write::DiscardedCall
@@ -912,6 +932,18 @@ impl Epoch {
         self.queue(Body::Welcome(self.welcome.clone()));
     }
 
+    fn acknowledge(&mut self, index: usize, now: Instant) -> Receipt {
+        let receipt = self.receipts.remove(index);
+        if receipt.kind == Write::Decision {
+            // The runner processes updates in order. Give chat queued behind a
+            // slow load its normal receipt window, even if the load timed out.
+            for queued in &mut self.receipts[index..] {
+                queued.deadline = now + ACK_LIMIT;
+            }
+        }
+        receipt
+    }
+
     fn updated(&mut self, event: &Value, out: &mut Out, now: Instant) {
         let session = &event["session"];
         let actual = &session["decision_model"];
@@ -919,12 +951,12 @@ impl Epoch {
             .receipts
             .iter()
             .position(|r| matches!(r.kind, Write::Session | Write::Decision))
-            .map(|index| self.receipts.remove(index));
+            .map(|index| self.acknowledge(index, now));
         if self.version == 1 && self.promoting && receipt.is_some() {
             self.queue(Body::Welcome(self.welcome.clone()));
             return;
         }
-        if !self.configuring() {
+        if !self.configuring() && !receipt.as_ref().is_some_and(|r| r.kind == Write::Decision) {
             // A live session can withdraw a capability, never grant it unsolicited.
             if self.welcome.decision_model == Some(DecisionStatus::Enabled)
                 && (receipt.is_some() || self.runner_session.is_some())
@@ -940,7 +972,12 @@ impl Epoch {
             Some(DecisionRequest::Enabled) => DecisionStatus::Enabled,
             Some(DecisionRequest::Disabled) | None => DecisionStatus::Disabled,
         };
-        if receipt.kind == Write::Decision {
+        if self.decision_gate == DecisionGate::WaitingForFiles {
+            // A local opt-out also wins over a load that just finished.
+            if self.welcome.decision_model != Some(DecisionStatus::Unavailable) {
+                self.confirm(DecisionStatus::Unavailable);
+            }
+        } else if receipt.kind == Write::Decision {
             // Both older runners echo unknown session fields. Only an explicit
             // update on this socket can return the separate server receipt.
             let confirmed =
@@ -956,13 +993,17 @@ impl Epoch {
             // A fresh native session also works with a runner predating the extension.
             self.confirm(DecisionStatus::Disabled);
         } else {
-            self.write(
-                Write::Decision,
-                json!({"type":"realtime","decision_model":requested,"tools":[],"tool_choice":"auto"}),
-                out,
-                now,
-            );
+            self.request_decision(requested, out, now);
         }
+    }
+
+    fn request_decision(&mut self, strategy: DecisionStatus, out: &mut Out, now: Instant) {
+        self.write(
+            Write::Decision,
+            json!({"type":"realtime","decision_model":strategy,"tools":[],"tool_choice":"auto"}),
+            out,
+            now,
+        );
     }
 
     fn lost_assistance(&mut self, out: &mut Out, now: Instant) {
@@ -1051,7 +1092,10 @@ impl Epoch {
         let mut line = ascii(&self.sent);
         let mut kept = VecDeque::new();
         while let Some(body) = self.waiting.pop_front() {
-            if held && self.promoting && matches!(&body, Body::Welcome(w) if w.error.is_none()) {
+            if held
+                && (self.promoting || self.decision_gate == DecisionGate::WaitingForApp)
+                && matches!(&body, Body::Welcome(w) if w.error.is_none())
+            {
                 kept.push_back(body);
                 continue;
             }
@@ -1159,7 +1203,10 @@ impl Epoch {
     }
 
     fn offered(&self, names: &[String]) -> Vec<String> {
-        if self.configuring() || self.welcome.decision_model == Some(DecisionStatus::Unavailable) {
+        if self.configuring()
+            || self.welcome.decision_model == Some(DecisionStatus::Unavailable)
+            || self.decision_gate != DecisionGate::Open
+        {
             return Vec::new();
         }
         let table = &self.hello.tools;
