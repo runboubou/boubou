@@ -199,6 +199,32 @@ fn archive(runner: &Runner, dir: &Path, engine: &Path, offline: bool) -> Result<
     Ok(archive)
 }
 
+/// Checks, and online completes, the model files `id` and its voices need.
+fn verified_models(
+    id: &str,
+    voices: &Voices,
+    root: &Path,
+    dir: &Path,
+    offline: bool,
+) -> Result<()> {
+    for owner in owners(id, voices) {
+        model_assets(&owner, root, dir, Some(offline))?;
+    }
+    Ok(())
+}
+
+/// Offline, a missing or damaged file needs one start that may download. `pull` is not enough:
+/// it fetches no voice other than the model's own.
+fn missing(id: &str, offline: bool, error: anyhow::Error) -> anyhow::Error {
+    if offline {
+        error.context(format!(
+            "Cannot prepare {id} offline. Run it once without --offline"
+        ))
+    } else {
+        error
+    }
+}
+
 fn tree_matches(installed: &Path, tree: &str) -> Result<bool> {
     Ok(integrity::tree_digest(installed)?.as_deref() == Some(tree))
 }
@@ -232,14 +258,15 @@ pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result
         )?;
     }
     progress::step(Step::Verify);
+    // A bundled archive comes with the package, so only a download can repair it.
     let archive = if current {
         None
+    } else if runner.url.is_some() {
+        Some(archive(&runner, &dir, &engine, offline).map_err(|e| missing(id, offline, e))?)
     } else {
         Some(archive(&runner, &dir, &engine, offline)?)
     };
-    for id in owners(id, voices) {
-        model_assets(&id, &root, &dir, Some(offline))?;
-    }
+    verified_models(id, voices, &root, &dir, offline)?;
     progress::step(Step::Start);
     let Some(archive) = archive else {
         return Ok(installed);
@@ -874,7 +901,8 @@ fn verify_files(id: &str, root: &Path, files: &[ModelFile], prepare: Option<bool
         specs.push((root.join(&f.path), f.download()?));
     }
     if let Some(offline) = prepare {
-        assets::fetch_all(&specs, offline)?;
+        // Only a file that a download replaces; other damage keeps its own step.
+        assets::fetch_all(&specs, offline).map_err(|e| missing(id, offline, e))?;
     } else {
         for ((path, _), valid) in specs.iter().zip(assets::verified_all(&specs)?) {
             if !valid {
@@ -939,6 +967,30 @@ fn prepare_decision(cache: &Path, offline: bool) -> Result<PathBuf> {
     Ok(root.join(snapshot))
 }
 
+/// Someone at a terminal reads the warning and talks without action decisions. A service asked
+/// for them has nobody to read it, so it does not start.
+fn decision_package(package: Result<PathBuf>, required: bool) -> Result<Option<PathBuf>> {
+    match package {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if required => Err(error),
+        Err(error) => {
+            eprintln!("Action decisions unavailable: {error:#}");
+            Ok(None)
+        }
+    }
+}
+
+/// A service's log shows one step to take before the runner's own last words.
+fn startup_failed(id: &str, error: anyhow::Error) -> anyhow::Error {
+    if error.is::<crate::Cancelled>() {
+        return error;
+    }
+    error.context(format!(
+        "The voice engine for {id} did not start. Fix the cause shown after this, then start the \
+         service again"
+    ))
+}
+
 fn uses_packaged_llm(pipeline: &[String]) -> bool {
     [
         "llm_backend",
@@ -997,18 +1049,16 @@ pub fn run(
         .args(pipeline)
         .env("HF_HUB_OFFLINE", if hub { "0" } else { "1" });
     command.env_remove("BOUBOU_DECISION_MODEL");
+    let headless = door.is_some_and(crate::serve::Options::headless);
     let decision = if decision_model {
         let package = prepare_decision(cache, offline);
         progress::step(Step::Start);
-        match package {
-            Ok(dir) => {
+        match decision_package(package, headless)? {
+            Some(dir) => {
                 command.env("BOUBOU_DECISION_MODEL", dir);
                 true
             }
-            Err(error) => {
-                eprintln!("Action decisions unavailable: {error:#}");
-                false
-            }
+            None => false,
         }
     } else {
         false
@@ -1027,7 +1077,14 @@ pub fn run(
             Duration::from_secs(if hub { 3600 } else { 300 }),
             manual,
             stopped,
-        )?
+        )
+        .map_err(|error| {
+            if headless {
+                startup_failed(id, error)
+            } else {
+                error
+            }
+        })?
     };
     let result = match door {
         Some(door) => {
@@ -1205,6 +1262,106 @@ pub fn clone(cache: &Path, voices: &Path, setup: &Voices) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_missing_offline_names_one_step() -> Result<()> {
+        let dir = env::temp_dir().join(format!("boubou-offline-{}", std::process::id()));
+        let root = dir.join("qwen");
+        fs::create_dir_all(&root)?;
+        let file = serde_json::json!([{
+            "profile": "test:1b",
+            "path": "hub/models--x/snapshots/a/w.bin",
+            "size": 1,
+            "sha256": assets::sha256(&b"a"[..], None)?,
+            "url": "https://example.invalid/w.bin",
+        }]);
+        fs::write(dir.join("models.json"), file.to_string())?;
+        let voices = Voices::default();
+        let prepare = |offline| verified_models("test:1b", &voices, &root, &dir, offline);
+        let step = "Cannot prepare test:1b offline. Run it once without --offline: ";
+        let message = format!("{:#}", prepare(true).unwrap_err());
+        assert!(message.starts_with(step), "{message}");
+        assert!(message.contains("offline mode"), "{message}");
+        assert_eq!(message.matches("Run ").count(), 1, "{message}");
+        let weights = root.join("hub/models--x/snapshots/a/w.bin");
+        fs::create_dir_all(weights.parent().unwrap())?;
+        fs::write(&weights, b"b")?;
+        assert!(format!("{:#}", prepare(true).unwrap_err()).starts_with(step));
+        fs::write(&weights, b"a")?;
+        prepare(true)?;
+        // A file no download removes keeps its own step.
+        let stray = weights.with_file_name("stray");
+        fs::write(&stray, b"a")?;
+        let kept = format!("{:#}", prepare(true).unwrap_err());
+        assert!(
+            kept.contains("Remove") && !kept.contains("without --offline"),
+            "{kept}"
+        );
+        fs::remove_file(&stray)?;
+        // Checking the cache in place keeps its own step.
+        fs::remove_file(&weights)?;
+        let checked = format!(
+            "{:#}",
+            model_assets("test:1b", &root, &dir, None).unwrap_err()
+        );
+        assert!(
+            checked.starts_with("Run `") && checked.contains("pull test:1b"),
+            "{checked}"
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn online_preparation_errors_and_a_bundled_runner_keep_their_own_step() {
+        let error = missing("test:1b", false, anyhow::anyhow!("network down"));
+        assert_eq!(format!("{error:#}"), "network down");
+        let runner: Runner = serde_json::from_value(serde_json::json!({
+            "sha256": "0".repeat(64),
+            "tree_sha256": "0".repeat(64),
+            "size": 1,
+            "min_nvidia_driver": "1",
+            "min_glibc": "1",
+        }))
+        .unwrap();
+        let dir = env::temp_dir().join(format!("boubou-bundled-{}", std::process::id()));
+        let error = archive(&runner, &dir, &dir.join("engine"), true).unwrap_err();
+        assert!(format!("{error:#}").ends_with("Reinstall the package."));
+    }
+
+    #[test]
+    fn a_service_asked_for_action_decisions_does_not_start_without_them() {
+        let cache = env::temp_dir().join(format!("boubou-decide-{}", std::process::id()));
+        let package = || prepare_decision(&cache, true);
+        let message = format!("{:#}", decision_package(package(), true).unwrap_err());
+        let step = "Cannot prepare action-decider offline. Run it once without --offline: ";
+        assert!(message.starts_with(step), "{message}");
+        assert!(decision_package(package(), false).unwrap().is_none());
+        let dir = PathBuf::from("/decisions");
+        assert_eq!(decision_package(Ok(dir.clone()), true).unwrap(), Some(dir));
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn a_service_whose_engine_stops_names_one_step_before_its_output() {
+        let mut command = chat::Server::command("python3");
+        command.args([
+            "-I",
+            "-B",
+            "-c",
+            "import sys; print('no weights'); sys.exit(3)",
+        ]);
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let error = chat::Server::start(command, Duration::from_secs(30), false, &stopped)
+            .err()
+            .expect("startup must fail");
+        let message = format!("{:#}", startup_failed("test:1b", error));
+        let step = "The voice engine for test:1b did not start. Fix the cause shown after this, then start the service again: ";
+        assert!(message.starts_with(step), "{message}");
+        assert!(message.contains("exit status: 3") && message.contains("no weights"));
+        let cancelled = startup_failed("test:1b", crate::Cancelled.into());
+        assert!(cancelled.is::<crate::Cancelled>() && cancelled.chain().count() == 1);
+    }
 
     #[test]
     fn decision_prompts_stay_on_the_packaged_language_model() {
