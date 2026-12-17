@@ -368,6 +368,15 @@ async def check_transcriptions(app, unit):
     heard.clear()
     assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
 
+    # A voice still in use after the wait is reported before recognition, and the next request works.
+    heard.clear()
+    unit.session = object()
+    with patch.object(VOICE, "IDLE_PATIENCE", 0.2):
+        await refused(None, "runner_unavailable", 503, recording)
+    unit.session = None
+    assert not heard
+    assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
+
 
 async def check(handler, names, folder, language):
     stop, scope = Event(), CancelScope()
@@ -642,6 +651,52 @@ async def check(handler, names, folder, language):
     await take()
     emit(await take(), AUDIO_RESPONSE_DONE)
     await task
+    failed(received)
+
+    # A voice still in use after the wait is reported before any text reaches it.
+    with patch.object(VOICE, "IDLE_PATIENCE", 0.2):
+        unit.session = object()
+        for stream in (False, True):
+            task, _, received = post(input="Waiting.", stream=stream)
+            await task
+            failed(received, 503, "runner_unavailable")
+            assert voice.queue_in.empty()
+        unit.session = None
+        # So is one still reading for another request, which goes on undisturbed.
+        task, _, received = post(input="First.", response_format="pcm")
+        sentence, end = await take(), await take()
+        waiting, _, refusal = post(input="Waiting.", stream=True)
+        await waiting
+        failed(refusal, 503, "runner_unavailable")
+        assert voice.queue_in.empty()
+        emit(sentence, first)
+        emit(end, AUDIO_RESPONSE_DONE)
+        await task
+        assert (await received.get())["status"] == 200
+    # A conversation that ends during the wait leaves the voice to the reading.
+    with patch.object(VOICE, "IDLE_PATIENCE", 3):
+        unit.session = object()
+        task, _, received = post(input="Patient.", response_format="pcm")
+        await asyncio.sleep(0.3)
+        assert voice.queue_in.empty()
+        unit.session = None
+        sentence, end = await take(), await take()
+        emit(sentence, first)
+        emit(end, AUDIO_RESPONSE_DONE)
+        await task
+        assert (await received.get())["status"] == 200
+
+    # An error no route answers itself still gets the error shape, without its details.
+    async def broken():
+        raise RuntimeError("PRIVATE")
+    app.add_api_route("/v1/broken", broken, methods=["POST"])
+    received = asyncio.Queue()
+    request = {"type": "http", "method": "POST", "path": "/v1/broken", "query_string": b"",
+               "headers": [(b"boubou-runner-key", RUNNER_KEY)], "asgi": {"spec_version": "2.3"}}
+    try:
+        await app(request, asyncio.Queue().get, received.put)
+    except RuntimeError:
+        pass  # Starlette re-raises after replying so the server can log it.
     failed(received)
 
     # A voice that makes no progress times out. Once audio has gone out, the stream is cut short instead.
