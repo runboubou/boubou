@@ -51,8 +51,7 @@ trust, setup and repair are separate from this lab check.
 
 ### Talk to the installed runner
 
-With an NVIDIA GPU and a default audio output, start a conversation from
-the same arguments:
+With an NVIDIA GPU, start a conversation from the same arguments:
 
 ```powershell
 .\target\x86_64-pc-windows-msvc\debug\boubou.exe run .\runner .\t1\index.json --index-sha256 $pin
@@ -60,7 +59,9 @@ the same arguments:
 
 The command verifies the installation again, starts the runner and waits up
 to five minutes for its models. Type a line and press Enter. The reply text
-appears as it is spoken, and lines typed during a reply wait their turn.
+appears as it is spoken, and lines typed during a reply wait their turn. If
+the audio output cannot open, the command says so and shows replies as text
+only.
 
 To speak, hold Right Ctrl while the console window has focus and release it
 when done. Pressing it stops the current reply. Recording ends by itself

@@ -53,6 +53,25 @@ impl Sink for super::playback::Speaker {
     }
 }
 
+/// No output device: reply audio is dropped as it arrives, and only its text shows.
+impl<S: Sink> Sink for Option<S> {
+    fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
+        self.as_mut().map_or(Ok(()), |sink| sink.enqueue(pcm))
+    }
+
+    fn clear(&mut self) -> Result<(), PlaybackError> {
+        self.as_mut().map_or(Ok(()), |sink| sink.clear())
+    }
+
+    fn pending_samples(&self) -> Result<usize, PlaybackError> {
+        self.as_ref().map_or(Ok(0), |sink| sink.pending_samples())
+    }
+
+    fn check(&self) -> Result<(), PlaybackError> {
+        self.as_ref().map_or(Ok(()), |sink| sink.check())
+    }
+}
+
 /// The private runner session as the turn sees it.
 pub(in crate::windows) trait Runner {
     /// The next event, or `None` after a short wait without one.

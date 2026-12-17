@@ -239,6 +239,27 @@ fn the_end_of_input_lets_the_last_reply_finish_playing() {
 }
 
 #[test]
+fn replies_show_as_text_without_a_speaker() {
+    let mut runner = Script::default();
+    runner
+        .events
+        .extend(reply("a", &["One", ", two."], &[1; 3_000]));
+    runner.events.extend(reply("b", &["Yes."], &[-1; 10]));
+    let (result, out) = talk(
+        &mut runner,
+        &mut None::<FakeSink>,
+        &typed(&["Count to two.", "Again."]),
+    );
+    result.unwrap();
+    assert_eq!(out, "One, two.\nYes.\n");
+    assert_eq!(
+        runner.sent,
+        [request("Count to two."), request("Again.")].concat()
+    );
+    assert!(runner.events.is_empty());
+}
+
+#[test]
 fn blank_lines_send_nothing_and_lines_are_trimmed() {
     let mut runner = Script::default();
     runner.events.extend(reply("a", &["Hi."], &[]));
@@ -752,7 +773,7 @@ fn the_talk_key_does_nothing_while_a_game_sets_up() {
 /// on every reading.
 fn visited(
     mut guest: Visit,
-    sink: &mut FakeSink,
+    sink: &mut impl Sink,
     voice: &mut impl Voice,
     runner: &mut Takes,
     base: Instant,
@@ -828,6 +849,28 @@ fn a_games_speech_is_bounded_and_a_dead_speaker_ends_the_run() {
         run(&mut lost, None),
         "The Windows audio output was lost. Check the output device and restart."
     );
+}
+
+#[test]
+fn a_games_speech_without_a_speaker_neither_stalls_nor_ends_the_run() {
+    // 200 passes a second apart outlast the stall bound.
+    let mut guest = Visit {
+        steps: (0..200).map(|_| Ok(Floor::Game)).collect(),
+        pcm: Some(vec![1; 5_000]),
+    };
+    guest.steps.push_back(Err("end"));
+    let none = &mut None::<Held<Scripted>>;
+    let runner = &mut Takes::default();
+    let error = visited(
+        guest,
+        &mut None::<FakeSink>,
+        none,
+        runner,
+        Instant::now(),
+        ms(1_000),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "end");
 }
 
 #[test]
