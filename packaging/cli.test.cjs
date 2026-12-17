@@ -155,6 +155,8 @@ test("offline and disabled checks reuse the newest completed version without npm
   await packageAt(path.join(f.cache, "npm", "versions", "0.1.0-beta.11", "node_modules", "boubou"), "0.1.0-beta.11");
   for (const [args, env] of [
     [["run", "model", "--offline"], {}],
+    [["serve", "model", "--headless"], {}],
+    [["--cache-dir", f.cache, "serve", "model", "--headless"], {}],
     [["doctor"], {}],
     [["list"], { BOUBOU_NO_UPDATE_CHECK: "1" }],
     [["list"], { npm_config_offline: "true" }],
