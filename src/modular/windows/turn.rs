@@ -1,7 +1,5 @@
 //! Keep one spoken conversation on the private runner session.
-//! The typed request matches the Unix typed turn in `src/realtime.rs`. Playback keeps
-//! the bounded look-ahead of `Speaker::refill` in `src/live.rs`, which the
-//! Windows binary cannot include.
+//! The typed request matches the Unix typed turn in `src/realtime.rs`.
 
 use super::capture::hold::{Delivery, Hold, Press, PressPermit, Recording};
 use super::playback::PlaybackError;
@@ -9,14 +7,14 @@ use super::reply::{Reply, ReplyEvent};
 use anyhow::{Result, anyhow, ensure};
 use cpal::StreamInstant;
 use serde_json::{Value, json};
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// At most five seconds wait in the speaker queue. The rest stays in the chunks
-/// the runner delivered, as in `src/live.rs`.
-const AHEAD: usize = 5 * 24_000;
-/// Refill in 0.1-second pieces so the speaker never runs dry between writes.
-const CHUNK: usize = 2_400;
+pub(in crate::windows) mod queue;
+
+use queue::Queue;
+
 /// Neither a runner event nor drained playback for this long ends the turn.
 /// The Unix session uses the same bound for requests and playback.
 const STALL: Duration = Duration::from_secs(120);
@@ -235,9 +233,7 @@ pub(in crate::windows) struct Conversation {
     /// Replies created and not yet ended, muted or not. The reader reports no
     /// end for a muted reply, so ends are tracked here from the raw ids.
     open: Vec<String>,
-    chunks: VecDeque<Vec<i16>>,
-    offset: usize,
-    scheduled: usize,
+    queue: Queue,
     last_progress: Instant,
     /// The key was pressed while a typed request waited. Its reply is cancelled.
     superseded: bool,
@@ -252,9 +248,7 @@ impl Conversation {
             awaiting: false,
             takes: Takes::default(),
             open: Vec::new(),
-            chunks: VecDeque::new(),
-            offset: 0,
-            scheduled: 0,
+            queue: Queue::default(),
             last_progress: now,
             superseded: false,
             cancel_due: false,
@@ -266,8 +260,7 @@ impl Conversation {
         Ok(!self.awaiting
             && !self.takes.waiting()
             && self.open.is_empty()
-            && self.chunks.is_empty()
-            && sink.pending_samples().map_err(playback)? == 0)
+            && self.queue.idle(sink)?)
     }
 
     /// Sends one typed turn.
@@ -300,11 +293,7 @@ impl Conversation {
         if cancel {
             runner.send_event(Reply::cancel_event())?;
         }
-        let cut =
-            cancel || !self.chunks.is_empty() || sink.pending_samples().map_err(playback)? > 0;
-        self.chunks.clear();
-        self.offset = 0;
-        sink.clear().map_err(playback)?;
+        let cut = self.queue.clear(sink)? || cancel;
         self.reply.set_held(true);
         self.superseded |= self.awaiting;
         Ok(cut)
@@ -352,24 +341,8 @@ impl Conversation {
             output = self.apply(event, sink, now)?;
         }
         self.takes.expire(now);
-        let pending = sink.pending_samples().map_err(playback)?;
-        if pending < self.scheduled {
+        if self.queue.refill(sink)? {
             self.last_progress = now;
-        }
-        self.scheduled = pending;
-        while self.scheduled < AHEAD
-            && let Some(chunk) = self.chunks.front()
-        {
-            let room = (AHEAD - self.scheduled).min(CHUNK);
-            let end = (self.offset + room).min(chunk.len());
-            sink.enqueue(&chunk[self.offset..end]).map_err(playback)?;
-            self.scheduled += end - self.offset;
-            if end == chunk.len() {
-                self.chunks.pop_front();
-                self.offset = 0;
-            } else {
-                self.offset = end;
-            }
         }
         // An idle session may wait for the player as long as it likes.
         if self.idle(sink)? {
@@ -408,16 +381,11 @@ impl Conversation {
         Ok(match processed {
             Some(ReplyEvent::Text(text)) => Some(Output::Text(text)),
             Some(ReplyEvent::Audio(pcm)) => {
-                self.chunks.push_back(pcm);
+                self.queue.push(pcm);
                 None
             }
             Some(ReplyEvent::SpeechStarted) => {
-                let cut = !self.open.is_empty()
-                    || !self.chunks.is_empty()
-                    || sink.pending_samples().map_err(playback)? > 0;
-                self.chunks.clear();
-                self.offset = 0;
-                sink.clear().map_err(playback)?;
+                let cut = self.queue.clear(sink)? || !self.open.is_empty();
                 cut.then_some(Output::Interrupted)
             }
             Some(ReplyEvent::Heard(text)) => Some(Output::Heard(text)),
