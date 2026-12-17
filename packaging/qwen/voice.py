@@ -1016,16 +1016,14 @@ def end_input_on_request():
     speech_started or speech_stopped is sent.
     """
     import numpy as np
-    from openai.types.realtime import InputAudioBufferClearedEvent
-    from speech_to_speech.api.openai_realtime import websocket_router as router
+    from speech_to_speech.api.openai_realtime import runtime_config, service, websocket_router as router
     from speech_to_speech.api.openai_realtime.handlers.audio import CHUNK_SIZE_BYTES, PIPELINE_SAMPLE_RATE
-    from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
-    from speech_to_speech.api.openai_realtime.service import RealtimeService
     from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
     from speech_to_speech.pipeline.messages import VADAudio
     from speech_to_speech.pipeline.speculative_turns import TurnPhase
     from speech_to_speech.VAD.vad_handler import VADHandler
 
+    RuntimeConfig, RealtimeService = runtime_config.RuntimeConfig, service.RealtimeService
     boundary, release, clear = object(), object(), object()
     dispatch, process, session_end = router._dispatch_client_event, VADHandler.process, VADHandler.on_session_end
     create, pipeline = RuntimeConfig.create_response_enabled, RealtimeService.dispatch_pipeline_event
@@ -1067,6 +1065,9 @@ def end_input_on_request():
         state = unit.service._state(session_id)
         config = state.runtime_config
         if raw.get("type") == "input_audio_buffer.clear" and manual(config):
+            # Only a manual session needs the OpenAI types.
+            from openai.types.realtime import InputAudioBufferClearedEvent
+
             state.input_audio_resampler = state.input_audio_resampler_rate = None
             state.audio_remainder, state.audio_buffer_has_data = b"", False
             unit.input_queue.put((clear, config))
