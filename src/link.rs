@@ -1403,6 +1403,19 @@ impl Epoch {
         Some(speech)
     }
 
+    // A transcript with no in-conversation answer must not become a
+    // pending request in the next model turn.
+    fn discard_transcript(&mut self, id: String, out: &mut Out, now: Instant) {
+        out.runner.push(json!({
+            "type":"conversation.item.delete", "event_id":id, "item_id":id
+        }));
+        self.receipts.push(Receipt {
+            id,
+            kind: Write::Delete,
+            deadline: now + ACK_LIMIT,
+        });
+    }
+
     fn review(&mut self, review: Review, r#gen: u64, ack: u64, out: &mut Out, now: Instant) {
         if let Some(speech) = &self.speaking
             && speech.turn == review.turn
@@ -1420,17 +1433,7 @@ impl Epoch {
                 review.tool_choice,
             );
             if !matches!(next, Some(Next::Reply(_))) {
-                // The runner has already recorded the question. Remove just this
-                // hold's item if it won't receive an in-conversation response.
-                let id = speech.item.expect("transcribed speech");
-                out.runner.push(json!({
-                    "type":"conversation.item.delete", "event_id":id, "item_id":id
-                }));
-                self.receipts.push(Receipt {
-                    id,
-                    kind: Write::Delete,
-                    deadline: now + ACK_LIMIT,
-                });
+                self.discard_transcript(speech.item.expect("transcribed speech"), out, now);
             }
             // No event may insert a new user item ahead of the reviewed transcript.
             if let Some(next) = next {
@@ -1720,24 +1723,33 @@ impl Epoch {
     /// A reply that does not come, or stops coming, fails its turn. A held turn in which the
     /// runner heard nothing gets no answer.
     fn expire(&mut self, out: &mut Out, now: Instant) {
-        if let Some((_, until)) = self.speaking.as_ref().and_then(|s| s.review) {
-            if now >= until {
-                self.take_speech();
-                let note = "The game did not review this turn in time. Try again.".to_owned();
+        if let Some(speech) = &self.speaking
+            && let Some(released) = speech.released
+            && match speech.review {
+                Some((_, until)) => now >= until,
+                None if speech.item.is_some() => now.duration_since(released) > REPLY_LIMIT,
+                None => now.duration_since(released) > NO_SPEECH,
+            }
+        {
+            let speech = self.take_speech().expect("expired speech");
+            if self.welcome.app_reply.is_some()
+                && self
+                    .understood
+                    .get(&speech.turn)
+                    .is_some_and(|words| !words.is_empty())
+            {
+                self.discard_transcript(speech.item.expect("transcribed speech"), out, now);
+                let note = if self.game.as_ref().is_some_and(|game| game.paused) {
+                    "The game was paused. Resume and say that again."
+                } else {
+                    "The game did not review this turn in time. Try again."
+                }
+                .to_owned();
                 out.note(note.clone());
                 out.shown.push(Shown::Note(note));
+            } else {
+                out.note(format!("Heard nothing in {}", speech.turn));
             }
-        } else if let Some(speech) = &self.speaking
-            && let Some(released) = speech.released
-            && now.duration_since(released)
-                > if speech.item.is_some() {
-                    REPLY_LIMIT
-                } else {
-                    NO_SPEECH
-                }
-        {
-            out.note(format!("Heard nothing in {}", speech.turn));
-            self.take_speech();
         }
         self.expire_response(out, now);
     }
