@@ -1450,6 +1450,7 @@ enum Refusal {
     QueueTimeout,
     BodyTooLarge,
     UploadTimeout,
+    RunnerUnavailable,
 }
 
 impl Refusal {
@@ -1539,13 +1540,18 @@ impl Refusal {
                 "upload_timeout",
                 "The upload stopped for 30 seconds before it was complete. Send it again.",
             ),
+            Self::RunnerUnavailable => (
+                "503 Service Unavailable",
+                "runner_unavailable",
+                "The voice runner is not answering. Try again later, or ask the owner to restart boubou serve.",
+            ),
         };
         let kind = match self {
             Self::TlsRequired | Self::DeviceDenied | Self::VoiceAccessDenied => "permission_error",
             Self::InvalidKey => "authentication_error",
             Self::Busy => "conflict_error",
             Self::QueueFull => "rate_limit_error",
-            Self::QueueTimeout => "server_error",
+            Self::QueueTimeout | Self::RunnerUnavailable => "server_error",
             _ => "invalid_request_error",
         };
         let headers = match self {
@@ -1737,6 +1743,7 @@ fn answer(
                     upload::End::TooLarge => refuse(Refusal::BodyTooLarge, &mut stream),
                     upload::End::UploadTimeout => refuse(Refusal::UploadTimeout, &mut stream),
                     upload::End::Stalled => Ok(None),
+                    upload::End::Unavailable => refuse(Refusal::RunnerUnavailable, &mut stream),
                     upload::End::EarlyReply => {
                         let _ = finish_refused_upload(socket);
                         Ok(None)
@@ -1767,9 +1774,12 @@ fn answer(
         let Some(_seat) = desk.seat(true) else {
             return refuse(Refusal::Busy, &mut stream);
         };
+        let Ok(runner) = api.connect() else {
+            return refuse(Refusal::RunnerUnavailable, &mut stream);
+        };
         let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), Some(realtime));
         let robot = approval.as_deref().map(|a| (a, desk.approvals.as_ref()));
-        return relay(visitor, socket, api.connect()?, request, robot).map(|()| None);
+        return relay(visitor, socket, runner, request, robot).map(|()| None);
     }
 
     let text = |name| header(name).and_then(|h| std::str::from_utf8(h.value).ok());
@@ -2175,7 +2185,7 @@ mod tests {
                 link,
                 &format!("{head}Authorization: Bearer {}\r\n\r\n", key(link)),
             );
-            assert!(reply.is_empty());
+            api_refusal(&reply, 503, "runner_unavailable");
             assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         }
     }
