@@ -7,7 +7,11 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Deserialize)]
@@ -303,6 +307,48 @@ pub(crate) fn decision(root: &Path) -> Result<usize> {
     decision_until(root, &super::decision::package(), || Ok(()))
 }
 
+/// A Link launch may name its own empty local folder before the download.
+/// Only a completed check of that folder permits one enable on this launch.
+pub(super) struct DecisionTarget {
+    root: PathBuf,
+    ready: Option<Arc<AtomicBool>>,
+}
+
+impl DecisionTarget {
+    pub(super) fn new(root: PathBuf) -> Result<Self> {
+        #[cfg(windows)]
+        local(&root)?;
+        ensure!(root.is_dir(), "Expected a local decision folder.");
+        Ok(Self { root, ready: None })
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(super) fn check(&mut self) -> impl FnOnce(&super::decision::Package) -> Result<()> + use<> {
+        let root = self.root.clone();
+        // Replacement, opt-out and dropping the runner all revoke the worker.
+        let ready = Arc::downgrade(self.ready.insert(Arc::default()));
+        move |package| {
+            let active = || ready.upgrade().context("Decision check cancelled.");
+            decision_until(&root, package, || active().map(drop))?;
+            active()?.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.ready = None;
+    }
+
+    pub(super) fn take_ready(&mut self) -> bool {
+        self.ready
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+    }
+}
+
 pub(super) fn decision_until(
     root: &Path,
     package: &super::decision::Package,
@@ -373,4 +419,4 @@ pub(super) fn runner_until(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

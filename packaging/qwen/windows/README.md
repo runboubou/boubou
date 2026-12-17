@@ -88,11 +88,16 @@ To verify both installations offline, add the directory to the check.
 .\target\x86_64-pc-windows-msvc\debug\boubou.exe verify .\runner .\t1\index.json --index-sha256 $pin --decision-model .\decision
 ```
 
-The private host selects this directory with `Owner::with_decision_model`.
-It verifies the package at each launch and passes only its verified path
-to the interpreter. A missing or invalid package leaves native tools and
-conversation available. Loading the CPU model requires a separate, explicit
-session opt-in. Wait for confirmation before offering assisted actions.
+The private host selects the directory with `Owner::with_decision_model`.
+Standalone launches verify it before starting. A Link launch can reserve an
+empty local directory and start chatting while the desktop prepares the files.
+Only the host chooses that path. It never comes from a Link message.
+
+After a live request, run the job returned by `Owner::decision_check` on the
+setup worker. On success, send the [enable update](../../../docs/link.md#optional-decision-model)
+at idle and wait for confirmation before offering actions. The check permits
+one update on this connection. Call `cancel_decision_check` on withdrawal
+or client replacement. A failed check leaves the conversation running.
 
 ### Test runner ownership and Realtime without models
 

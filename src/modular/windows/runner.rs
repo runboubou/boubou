@@ -129,12 +129,16 @@ impl Owner {
         let root = absolute(root)?;
         let check = || check_startup(&cancelled);
         verify::runner_until(&root, &absolute(index)?, pin, check)?;
-        // An unavailable optional package must not disable native tools or speech.
+        // Link can start chatting before its selected folder has any weights.
+        // Other launches retain the check before spawning the interpreter.
         let decision = self
             .decision_model
             .as_deref()
             .and_then(|dir| absolute(dir).ok())
-            .filter(|dir| verify::decision_until(dir, &super::decision::package(), check).is_ok());
+            .filter(|dir| {
+                link || verify::decision_until(dir, &super::decision::package(), check).is_ok()
+            })
+            .and_then(|dir| verify::DecisionTarget::new(dir).ok());
         check()?;
         let socket = Reservation::new()?;
         let endpoint = Endpoint::new(socket.address()?, link)?;
@@ -143,21 +147,14 @@ impl Owner {
             !OCCUPIED.swap(true, Ordering::AcqRel),
             "A previous T1 job has not retired."
         );
-        self.running = match Running::launch(
-            &job,
-            &root,
-            decision.as_deref(),
-            socket,
-            endpoint,
-            cancelled,
-            select,
-        ) {
-            Ok(running) => Some(running),
-            Err(error) => {
-                retire(&job)?;
-                return Err(error);
-            }
-        };
+        self.running =
+            match Running::launch(&job, &root, decision, socket, endpoint, cancelled, select) {
+                Ok(running) => Some(running),
+                Err(error) => {
+                    retire(&job)?;
+                    return Err(error);
+                }
+            };
         self.check().map(|_| ())
     }
 
@@ -201,7 +198,46 @@ impl Owner {
         self.exchange(|session, _| session.connection.read())
     }
 
+    /// Run on the setup worker after the selected files arrive. Completion
+    /// never sends an event. Link still owns the live request and idle check.
+    pub(crate) fn decision_check(&mut self) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        self.check()?;
+        let run = self.running.as_mut().unwrap();
+        ensure!(
+            run.endpoint.link_key.is_some() && run.session.is_some(),
+            "No linked T1 session."
+        );
+        let check = run
+            .decision
+            .as_mut()
+            .context("No decision folder.")?
+            .check();
+        Ok(move || check(&super::decision::package()))
+    }
+
+    pub(crate) fn cancel_decision_check(&mut self) {
+        if let Some(target) = self.running.as_mut().and_then(|run| run.decision.as_mut()) {
+            target.cancel();
+        }
+    }
+
     pub(crate) fn send_event(&mut self, event: Value) -> Result<()> {
+        // Reject before exchange: a missing check must leave chat connected.
+        if event["type"] == "session.update"
+            && let Some(run) = self.running.as_mut()
+            && run.endpoint.link_key.is_some()
+        {
+            match event["session"]["decision_model"].as_str() {
+                Some("enabled") => ensure!(
+                    run.decision
+                        .as_mut()
+                        .is_some_and(verify::DecisionTarget::take_ready),
+                    "The decision package has not been verified."
+                ),
+                Some("disabled") => self.cancel_decision_check(),
+                _ => {}
+            }
+        }
         self.exchange(|session, _| session.connection.send_event(event))
     }
 
@@ -329,6 +365,7 @@ struct Running {
     child: Arc<Child>,
     watcher: JoinHandle<Result<()>>,
     endpoint: Endpoint,
+    decision: Option<verify::DecisionTarget>,
     session: Option<Configured>,
 }
 
@@ -336,7 +373,7 @@ impl Running {
     fn launch(
         job: &Arc<Job>,
         root: &Path,
-        decision: Option<&Path>,
+        decision: Option<verify::DecisionTarget>,
         socket: Reservation,
         endpoint: Endpoint,
         cancelled: Arc<AtomicBool>,
@@ -345,7 +382,8 @@ impl Running {
         check_startup(&cancelled)?;
         let adapter = select()?;
         check_startup(&cancelled)?;
-        let (process, pid, mut control) = job.spawn(root, decision)?;
+        let (process, pid, mut control) =
+            job.spawn(root, decision.as_ref().map(verify::DecisionTarget::root))?;
         let record = endpoint.handoff(adapter, socket.duplicate(pid)?);
         check_startup(&cancelled)?;
         ensure!(
@@ -370,6 +408,7 @@ impl Running {
             child,
             watcher,
             endpoint,
+            decision,
             session: None,
         })
     }

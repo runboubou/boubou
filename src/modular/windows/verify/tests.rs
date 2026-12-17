@@ -198,12 +198,7 @@ impl Drop for Fixture {
     }
 }
 
-#[test]
-fn decision_package_is_pinned_and_separate_from_the_base_installation() {
-    let f = Fixture::new();
-    let root = f.home.join("Action 语音");
-    assert!(decision(&root).is_err());
-    fs::create_dir(&root).unwrap();
+pub(in crate::windows) fn install_fixture(root: &Path) -> super::super::decision::Package {
     let mut package = super::super::decision::package();
     // Exercise the real file list without downloading any weights.
     for file in &mut package.files {
@@ -212,12 +207,38 @@ fn decision_package_is_pinned_and_separate_from_the_base_installation() {
         file.size = data.len() as u64;
         file.sha256 = hex(&Sha256::digest(data));
     }
+    package
+}
+
+#[test]
+fn decision_package_is_pinned_and_separate_from_the_base_installation() {
+    let f = Fixture::new();
+    let root = f.home.join("Action 语音");
+    assert!(decision(&root).is_err());
+    fs::create_dir(&root).unwrap();
+    let mut link = DecisionTarget::new(root.clone()).unwrap();
+    assert!(!link.take_ready());
+    assert!(link.check()(&super::super::decision::package()).is_err());
+    let package = install_fixture(&root);
     assert!(decision(&root).is_err());
     let verify = || decision_until(&root, &package, || Ok(()));
     assert_eq!(verify().unwrap(), package.files.len());
+    assert_eq!(link.root(), root);
+    let cancelled = link.check();
+    link.cancel();
+    assert!(cancelled(&package).is_err());
+    let stale = link.check();
+    let current = link.check();
+    assert!(stale(&package).is_err());
+    assert!(!link.take_ready());
+    current(&package).unwrap();
+    assert!(link.take_ready());
+    assert!(!link.take_ready());
     let weights = root.join("model.safetensors");
     fs::write(&weights, b"Model.safetensors").unwrap();
     assert!(verify().is_err());
+    assert!(link.check()(&package).is_err());
+    assert!(!link.take_ready());
     fs::write(&weights, b"model.safetensors").unwrap();
     fs::remove_file(root.join("NOTICE")).unwrap();
     assert!(verify().is_err());
