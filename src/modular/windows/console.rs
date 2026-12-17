@@ -245,7 +245,8 @@ pub(in crate::windows) fn beside(
 }
 
 /// Verifies and starts the installed runner, then talks with it until the
-/// typed input ends. Without a microphone the conversation is typed only. The
+/// typed input ends. Without a microphone the conversation is typed only, and
+/// without an output device replies show as text only. The
 /// job ends the runner tree if this process is killed. Ctrl+C stops the runner
 /// and returns `Cancelled`. A game that writes to a mailbox in its usual folder or
 /// in one of `game_folders` takes the conversation over until it stops. It can say
@@ -259,7 +260,7 @@ pub(crate) fn run(
     game_folders: Vec<std::path::PathBuf>,
 ) -> Result<()> {
     use super::{
-        playback::Speaker,
+        playback::{PlaybackError, Speaker},
         runner::{Cancelled, Owner},
     };
     use crate::shared::{link, owner::MailboxWriter};
@@ -290,8 +291,18 @@ pub(crate) fn run(
     beside(&stop, &mut answer, || {
         owner.start(root, index, pin, linked, stop.clone())
     })?;
-    // Find a missing output device before the long model load.
-    let mut speaker = Speaker::open().map_err(playback)?;
+    // Look for the output device before the long model load.
+    let mut speaker = match Speaker::open() {
+        Ok(speaker) => Some(speaker),
+        Err(PlaybackError::OutputUnavailable) => {
+            let _ = writeln!(
+                status,
+                "Cannot open the Windows audio output. Replies will show as text only."
+            );
+            None
+        }
+        Err(error) => return Err(playback(error)),
+    };
     beside(&stop, &mut answer, || {
         owner.connect(Duration::from_secs(300))
     })?;
