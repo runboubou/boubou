@@ -223,6 +223,8 @@ fn a_game_that_waited_for_the_runner_talks_on_the_same_epoch() {
         app(first);
         let wait = until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
         assert_eq!(wait["error"]["code"], "not_ready");
+        let notes = host.shown.concat();
+        assert!(notes.contains("is waiting.") && !notes.contains("Cannot link"));
         app(turn(2, "g1", "Too early."));
         let mut paused = status("k3h9x0qa", 3, 1);
         paused["paused"] = json!(true);
