@@ -1138,7 +1138,7 @@ def read_aloud():
             raise Unsettled("The voice is still in use.")
 
     def unsettled():
-        return invalid(None, f"The voice was still finishing earlier work after {IDLE_PATIENCE} seconds. "
+        return invalid(None, f"The voice was still finishing earlier work after a {IDLE_PATIENCE}-second wait. "
                        "Try again later.", "runner_unavailable", 503)
 
     def failure(request, error):
