@@ -43,7 +43,8 @@ const ACK_LIMIT: Duration = Duration::from_secs(10);
 /// The runner can take up to thirty seconds to load the optional local component.
 const DECISION_LIMIT: Duration = Duration::from_secs(40);
 /// How long after the release the runner may take to report speech it heard in a held turn.
-const NO_SPEECH: Duration = Duration::from_secs(2);
+/// Windows sends the whole recording at the release, so the runner starts on it later.
+const NO_SPEECH: Duration = Duration::from_secs(if cfg!(windows) { 5 } else { 2 });
 /// A missing review is not permission to answer.
 const REVIEW_LIMIT: Duration = Duration::from_secs(5);
 const TURNS_KEPT: usize = 20;
@@ -95,14 +96,14 @@ impl Ready {
         }
     }
 
-    /// The Windows T1 runner. The talk key there does not reach a game yet.
+    /// The Windows T1 runner. `voice` is whether the talk key and a microphone work.
     #[cfg(any(windows, test))]
-    pub fn t1() -> Self {
+    pub fn t1(voice: bool) -> Self {
         Self::Talk {
             model: "Qwen3.5-4B".into(),
             tier: Tier::T1,
             engine: "pocket-tts".into(),
-            voice: false,
+            voice,
         }
     }
 
@@ -716,6 +717,17 @@ impl Link {
             speech.released = Some(now);
             let words = epoch.understood.entry(speech.turn.clone()).or_default();
             out.record(&speech.turn, words.clone(), now);
+        }
+    }
+
+    /// The hold ended and none of its audio was sent, so no transcript will come.
+    #[cfg(any(windows, test))]
+    fn unspoken(&mut self) {
+        if let Some(epoch) = &mut self.epoch
+            && let Some(speech) = epoch.speaking.take_if(|speech| speech.released.is_none())
+        {
+            self.out
+                .note(format!("Nothing was sent in {}", speech.turn));
         }
     }
 
@@ -1346,6 +1358,8 @@ impl Epoch {
     /// The game's state and tools belong to the press that captured the audio.
     fn speech(&mut self, out: &mut Out, now: Instant) {
         out.silence = true;
+        // A cancelled reply reports no end of its own.
+        out.shown.push(Shown::ReplyDone);
         self.cancel(out, now);
         // Interrupt app replies even when their events are still queued.
         // Keep ordinary events whose input has not reached the runner.
@@ -2327,7 +2341,11 @@ impl Game {
     }
 
     /// Push to talk began.
-    fn speech_with(&mut self, now: Instant, send: impl FnMut(Value) -> Result<()>) -> Result<()> {
+    pub(crate) fn speech_with(
+        &mut self,
+        now: Instant,
+        send: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
         self.link.speech(now);
         // Capture can send PCM before the next mailbox tick.
         if self.linked.is_some() {
@@ -2339,6 +2357,12 @@ impl Game {
     /// The held audio went to the runner.
     pub fn spoken(&mut self, now: Instant) {
         self.link.spoken(now);
+    }
+
+    /// The hold is over. Unless its audio went to the runner, nothing waits for it.
+    #[cfg(any(windows, test))]
+    pub(crate) fn unspoken(&mut self) {
+        self.link.unspoken();
     }
 
     /// Reads and writes the mailbox, and hands the runner's conversation to the epoch that talks
@@ -2463,9 +2487,12 @@ impl Game {
             .is_some_and(|epoch| epoch.talking && epoch.welcome.voice == Some(true));
         if (changed || was_configuring) && speech {
             if !self.configuring() {
-                host.show(Shown::Note(
-                    "Press Enter to talk to the game, and Enter again to send.".into(),
-                ));
+                let hint = if cfg!(windows) {
+                    "Hold Right Ctrl in this window to talk to the game, and release it to send."
+                } else {
+                    "Press Enter to talk to the game, and Enter again to send."
+                };
+                host.show(Shown::Note(hint.into()));
             } else if changed {
                 host.show(Shown::Note(
                     "Setting up game speech. Wait for the prompt before talking.".into(),
