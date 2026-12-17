@@ -474,6 +474,7 @@ impl Link {
             error: refusal.clone(),
             decision_model: None,
             app_reply: None,
+            event_reply: None,
             tool_choice: None,
         };
         let session = if let (
@@ -626,7 +627,9 @@ impl Link {
             }
             Body::Cancel(cancel) => epoch.see(cancel.r#gen, out, now),
             Body::Turn(turn) if talking => epoch.turn(turn, out, now),
-            Body::Event(event) if talking => {
+            Body::Event(event)
+                if talking && (event.reply.is_none() || epoch.welcome.event_reply.is_some()) =>
+            {
                 epoch.see(event.r#gen, out, now);
                 let facts = serde_json::to_string(&event.facts).expect("facts serialize");
                 let input = format!("[{}] {facts}", event.kind);
@@ -925,6 +928,7 @@ impl Epoch {
     fn confirm(&mut self, strategy: DecisionStatus) {
         self.welcome.decision_model = Some(strategy);
         self.welcome.app_reply = self.hello.app_reply;
+        self.welcome.event_reply = self.hello.event_reply;
         self.welcome.tool_choice = self
             .hello
             .tool_choice
@@ -1290,9 +1294,10 @@ impl Epoch {
     fn speech(&mut self, out: &mut Out, now: Instant) {
         out.silence = true;
         self.cancel(out, now);
-        // A turn waiting on a receipt is just as interruptible as a running
-        // reply. Keep only events whose input has not reached the runner.
-        self.next.retain(|next| matches!(next, Next::Event(_)));
+        // Interrupt app replies even when their events are still queued.
+        // Keep ordinary events whose input has not reached the runner.
+        self.next
+            .retain(|next| matches!(next, Next::Event(event) if event.reply.is_none()));
         self.speeches += 1;
         let turn = format!("b{}", self.speeches);
         let (state, offered) = self
@@ -1571,6 +1576,14 @@ impl Epoch {
                         item += &format!(" (call {call})");
                     }
                     self.write(Write::Item, user_message(&item), out, now);
+                    if let Some(text) = event.reply {
+                        self.next.push_front(Next::Reading {
+                            subtitle_for: Some(event.id),
+                            r#gen: event.r#gen,
+                            text,
+                        });
+                        return;
+                    }
                     self.next.push_front(Next::Reply(ReplyTo {
                         turn: event.id,
                         r#gen: event.r#gen,
