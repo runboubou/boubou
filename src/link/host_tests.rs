@@ -392,3 +392,68 @@ fn a_report_hides_the_short_name_of_the_home_folder() {
         r"~\Zomboid c:\\users\\<user>\\mods JOHNSM~10"
     );
 }
+
+#[test]
+fn a_lost_microphone_is_withdrawn_on_the_same_epoch_and_from_later_ones() {
+    let mailbox = Mailbox::new();
+    let mut host = Scripted::default();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(true)).unwrap();
+    mailbox.app(&[hello("k3h9x0qa")]);
+    let first = until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "welcome" && m["voice"] == true
+    });
+    mailbox.app(&[status("k3h9x0qa", 2, 1)]);
+    game.voice_lost();
+    let later = until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "welcome" && m["voice"] == false
+    });
+    assert_eq!((&later["e"], &later["b"]), (&first["e"], &first["b"]));
+    assert!(later["s"].as_u64() > first["s"].as_u64());
+    assert_eq!(
+        (&later["text"], &later["model"]),
+        (&json!(true), &first["model"])
+    );
+    // The session carries on.
+    assert_eq!(host.restarts, [true]);
+    assert!(game.linked());
+
+    mailbox.app(&[hello("m4j0y1rb")]);
+    let next = until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "welcome" && m["e"] == "m4j0y1rb" && m["text"] == true
+    });
+    assert_eq!(next["voice"], false);
+}
+
+#[test]
+fn a_lost_microphone_is_withdrawn_from_a_welcome_that_waits_for_a_paused_game() {
+    for version in [1, 2] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host) = waiting(&mailbox);
+        let app = |mut line: Value| {
+            line["v"] = json!(version);
+            mailbox.app(&[line]);
+        };
+        app(hello("k3h9x0qa"));
+        until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
+        let mut paused = status("k3h9x0qa", 2, 1);
+        paused["paused"] = json!(true);
+        app(paused);
+        until(&mut game, &mut host, &mailbox, |m| {
+            m["t"] == "status" && m["ack"] == 2
+        });
+        host.loading = false;
+        game.activate(Ready::t1(true));
+        // The session opens, and the welcome waits for the game to resume.
+        for _ in 0..5 {
+            game.tick_with(&mut host, false).unwrap();
+        }
+        assert!(game.linked() && game.configuring());
+        game.voice_lost();
+        app(status("k3h9x0qa", 3, 1));
+        let ready = until(&mut game, &mut host, &mailbox, |m| {
+            m["t"] == "welcome" && m["text"] == true
+        });
+        assert_eq!(ready["voice"], false, "version {version}");
+        assert!(!host.shown.concat().contains("to talk to the game"));
+    }
+}
