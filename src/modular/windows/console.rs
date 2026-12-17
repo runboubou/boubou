@@ -1,5 +1,6 @@
 //! Conversation with the private T1 runner from a console (`boubou run`).
 
+mod clock;
 pub(in crate::windows) mod held;
 
 use super::turn::{Conversation, Holds, Output, Sink};
