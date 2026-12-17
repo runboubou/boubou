@@ -1009,21 +1009,46 @@ def end_input_on_request():
     """End the input when Boubou sends `boubou.input_audio_boundary`: at a microphone change, and when
     push to talk is released. The speech heard so far becomes one turn at once, never stitched to
     what follows.
+
+    A session that sets `turn_detection` to null ends its turns itself. The runner then holds the
+    input instead of detecting speech, and `input_audio_buffer.commit` submits it as one turn without
+    requesting a reply, and `input_audio_buffer.clear` discards it. As in OpenAI's manual mode, no
+    speech_started or speech_stopped is sent.
     """
-    from speech_to_speech.api.openai_realtime import websocket_router as router
+    import numpy as np
+    from speech_to_speech.api.openai_realtime import runtime_config, service, websocket_router as router
     from speech_to_speech.api.openai_realtime.handlers.audio import CHUNK_SIZE_BYTES, PIPELINE_SAMPLE_RATE
+    from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
+    from speech_to_speech.pipeline.messages import VADAudio
     from speech_to_speech.pipeline.speculative_turns import TurnPhase
     from speech_to_speech.VAD.vad_handler import VADHandler
 
-    boundary = object()
-    dispatch, process = router._dispatch_client_event, VADHandler.process
+    RuntimeConfig, RealtimeService = runtime_config.RuntimeConfig, service.RealtimeService
+    boundary, release, clear = object(), object(), object()
+    dispatch, process, session_end = router._dispatch_client_event, VADHandler.process, VADHandler.on_session_end
+    create, pipeline = RuntimeConfig.create_response_enabled, RealtimeService.dispatch_pipeline_event
 
-    async def dispatch_route(unit, session_id, raw, transport, *, transport_kind="websocket"):
-        if raw.get("type") != "boubou.input_audio_boundary" or transport_kind != "websocket":
-            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+    def manual(config):
+        # Only an explicit null. A session that never chose a mode keeps the server's VAD.
+        if config is None or config.session.audio is None or config.session.audio.input is None:
+            return False
+        audio_input = config.session.audio.input
+        return audio_input.turn_detection is None and "turn_detection" in audio_input.model_fields_set
+
+    # In manual mode only the client asks for a reply.
+    RuntimeConfig.create_response_enabled = property(lambda config: not manual(config) and create.fget(config))
+
+    def pipeline_route(service, session_id, event, *args, **kwargs):
+        sent = pipeline(service, session_id, event, *args, **kwargs)
+        if not sent or not manual(service._state(session_id).runtime_config):
+            return sent
+        # The client marks its own speech. Its item still opens and commits as usual.
+        speech = ("input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped")
+        return [item for item in sent if item.type not in speech]
+
+    def flush(unit, session_id, config):
         service = unit.service
         state = service._state(session_id)
-        config = state.runtime_config
         # Upstream commit only flushes the resampler. Finish even a sub-chunk of the input, then
         # put the boundary in the same FIFO as PCM, not on the socket thread's clock.
         if state.input_audio_resampler is not None:
@@ -1035,6 +1060,34 @@ def end_input_on_request():
             unit.input_queue.put((state.audio_remainder.ljust(CHUNK_SIZE_BYTES, b"\0"), config))
             state.audio_remainder = b""
         state.audio_buffer_has_data = False
+
+    async def dispatch_route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        state = unit.service._state(session_id)
+        config = state.runtime_config
+        if raw.get("type") == "input_audio_buffer.clear" and manual(config):
+            # Only a manual session needs the OpenAI types.
+            from openai.types.realtime import InputAudioBufferClearedEvent
+
+            state.input_audio_resampler = state.input_audio_resampler_rate = None
+            state.audio_remainder, state.audio_buffer_has_data = b"", False
+            unit.input_queue.put((clear, config))
+            return await transport.send_events([InputAudioBufferClearedEvent(
+                type="input_audio_buffer.cleared", event_id=unit.service._next_event_id())])
+        if raw.get("type") == "input_audio_buffer.commit" and manual(config):
+            # Less than one 32 ms VAD chunk is empty, as upstream counts it.
+            chunks, error = unit.service.handle_audio_commit(session_id)
+            for chunk in chunks:
+                unit.input_queue.put((chunk, config))
+            if error is not None:
+                if isinstance(raw.get("event_id"), str):
+                    error.error.event_id = raw["event_id"]
+                return await transport.send_events([error])
+            flush(unit, session_id, config)
+            unit.input_queue.put((release, config))
+            return
+        if raw.get("type") != "boubou.input_audio_boundary" or transport_kind != "websocket":
+            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        flush(unit, session_id, config)
         unit.input_queue.put((boundary, config))
 
     def finish(vad, config):
@@ -1065,12 +1118,69 @@ def end_input_on_request():
         # Reset detector history and preroll, not the session's timestamp origin.
         iterator.current_sample = vad._total_samples
 
+    def hold(vad, chunk, config):
+        if getattr(vad, "_boubou_input", None) is None:
+            # Speech the detector was still hearing ends as its own turn.
+            yield from finish(vad, config)
+            vad._boubou_input = bytearray()
+        if vad.should_listen.is_set():
+            vad._total_samples += len(chunk) // 2
+            vad._boubou_input += chunk
+
+    def submit(vad, config):
+        pcm = bytes(getattr(vad, "_boubou_input", None) or b"")
+        if not pcm:
+            return
+        vad._boubou_input = bytearray()
+        audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
+        turns, end_ms = vad.speculative_turns, vad._audio_ms
+        start_ms = max(0, end_ms - len(audio) * 1000 // vad.sample_rate)
+        # Always a new turn: input the client ends is never stitched to the one before.
+        turn_id, revision = turns.start_turn()
+        vad._notify_streaming_turn(turn_id, revision)
+        vad._stream_audio_chunk(pcm, speech_active=True)
+        if vad.text_output_queue:
+            vad.text_output_queue.put(SpeechStartedEvent(
+                audio_start_ms=start_ms, turn_id=turn_id, turn_revision=revision, interrupt_response=False))
+            vad.text_output_queue.put(SpeechStoppedEvent(
+                duration_s=len(audio) / vad.sample_rate, audio_end_ms=end_ms, turn_id=turn_id,
+                turn_revision=revision))
+        # Final at once: no reopen grace, and no later speech can reopen it.
+        with turns._condition:
+            turns.segment_finalized(end_ms)
+            turns.gate(turn_id, revision, hold_for_grace=False, commit=True)
+        vad._commit_streaming_turn(turn_id, revision)
+        yield VADAudio(audio=audio, runtime_config=config, mode="final", turn_id=turn_id, turn_revision=revision)
+
+    def drop(vad):
+        if getattr(vad, "_boubou_input", None) is not None:
+            vad._boubou_input = bytearray()
+        yield from ()
+
     def process_route(vad, item):
-        if isinstance(item, tuple) and item[0] is boundary:
-            return finish(vad, item[1])
+        if isinstance(item, tuple):
+            chunk, config = item
+            if chunk is clear:
+                return drop(vad)
+            if chunk is release or (chunk is boundary and manual(config)):
+                return submit(vad, config)
+            if chunk is boundary:
+                return finish(vad, config)
+            if manual(config):
+                return hold(vad, chunk, config)
+            if getattr(vad, "_boubou_input", None) is not None:
+                # Back to automatic: input never committed is dropped, and detection resumes on the
+                # session's clock.
+                vad._boubou_input = None
+                vad.iterator.current_sample = vad._total_samples
         return process(vad, item)
 
+    def end_session(vad):
+        vad._boubou_input = None
+        return session_end(vad)
+
     router._dispatch_client_event, VADHandler.process = dispatch_route, process_route
+    VADHandler.on_session_end, RealtimeService.dispatch_pipeline_event = end_session, pipeline_route
 
 
 # Seconds a reading may go without new audio before the runner gives up. The gateway cannot see
