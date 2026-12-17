@@ -73,7 +73,8 @@ const MODEL: &str = "boubou";
 const ANY_SITE: &str = "Access-Control-Allow-Origin: *\r\n";
 const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
                         Access-Control-Expose-Headers: Allow, Retry-After, Boubou-Voice, WWW-Authenticate\r\n";
-/// Far above a 20 ms frame or a playback report.
+/// The largest incoming WebSocket message on /talk and /v1/realtime. Far above a 20 ms
+/// frame or a playback report.
 const MAX_MESSAGE: usize = 1 << 16;
 /// Bound the initial request and the parts of a runner response kept for parsing.
 const MAX_HTTP_HEAD: usize = 8192;
@@ -2128,8 +2129,8 @@ fn answer(
             }
         };
         let realtime = protocols(parsed.headers).any(|name| name == "realtime");
-        request = realtime_request(api, query, parsed.headers, &request[head..]);
-        request.extend(early);
+        let frames = [&request[head..], &early[..]].concat();
+        request = realtime_request(api, query, parsed.headers);
         if approval.as_ref().is_some_and(|a| !a.allows()) {
             return refuse(Refusal::DeviceDenied, &mut stream);
         }
@@ -2145,7 +2146,7 @@ fn answer(
         };
         let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), Some(realtime));
         let robot = approval.as_deref().map(|a| (a, desk.approvals.as_ref()));
-        return relay(visitor, socket, runner, request, robot).map(|()| None);
+        return relay(visitor, socket, runner, request, frames, robot).map(|()| None);
     }
 
     let text = |name| header(name).and_then(|h| std::str::from_utf8(h.value).ok());
@@ -2238,15 +2239,10 @@ fn finish_refused_upload(mut socket: &TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-/// The gateway owns authentication and subprotocols. Pass only the WebSocket handshake
-/// to the runner, followed by any frames already read. Without an extension such as
-/// permessage-deflate, each frame carries its message bytes as sent.
-fn realtime_request(
-    api: &Api,
-    query: &str,
-    headers: &[httparse::Header<'_>],
-    frames: &[u8],
-) -> Vec<u8> {
+/// The gateway owns authentication, subprotocols and the message limit. Pass only the
+/// WebSocket handshake to the runner. Without an extension such as permessage-deflate,
+/// each frame carries its message bytes as sent.
+fn realtime_request(api: &Api, query: &str, headers: &[httparse::Header<'_>]) -> Vec<u8> {
     let mut request = b"GET /v1/realtime".to_vec();
     let mut separator = b'?';
     for pair in query.split('&') {
@@ -2267,7 +2263,6 @@ fn realtime_request(
         }
     }
     request.extend_from_slice(b"\r\n");
-    request.extend_from_slice(frames);
     request
 }
 
@@ -2284,11 +2279,12 @@ fn relay(
     socket: &TcpStream,
     server: TcpStream,
     request: Vec<u8>,
+    frames: Vec<u8>,
     robot: Option<(&Approval, &Approvals)>,
 ) -> Result<()> {
     let run = || {
         let _session = robot.map(|(a, _)| a.attach(socket, &server)).transpose()?;
-        forward(visitor, socket, server, &request)
+        forward(visitor, socket, server, &request, &frames)
     };
     let Some((_, approvals)) = robot.filter(|(a, _)| a.decision == Decision::Remember) else {
         return run();
@@ -2310,22 +2306,48 @@ fn relay(
     })
 }
 
+/// What the gateway sends the runner in place of a message over [`MAX_MESSAGE`]: a masked
+/// close frame with code 1009. The runner echoes it to the visitor and closes.
+const TOO_BIG: &[u8] = b"\x88\x82\0\0\0\0\x03\xf1";
+
+/// Send the handshake and then the visitor's frames, which [`Inbound`] checks first.
 fn forward(
     mut visitor: impl Stream,
     socket: &TcpStream,
     mut server: TcpStream,
     request: &[u8],
+    frames: &[u8],
 ) -> Result<()> {
-    server.write_all(request)?;
+    let mut inbound = Inbound::default();
+    let mut allowed = request.to_vec();
+    let mut open = inbound.pass(frames, &mut allowed);
+    if !open {
+        allowed.extend_from_slice(TOO_BIG);
+    }
+    server.write_all(&allowed)?;
     relay_timeouts(socket, &server)?;
     let connected = "A robot or program connected.";
     eprintln!("{}\r", Ink::detect().event('●', connected));
     let mut buffer = [0; 16 * 1024];
     let mut carry = || -> io::Result<()> {
-        while pass(&mut visitor, &mut server, &mut buffer)?
-            && pass(&mut server, &mut visitor, &mut buffer)?
-        {}
-        Ok(())
+        loop {
+            let Some(bytes) = receive(&mut visitor, &mut buffer)? else {
+                return Ok(());
+            };
+            // After an oversized message, drop what follows and wait for the runner's close.
+            if open && !bytes.is_empty() {
+                allowed.clear();
+                open = inbound.pass(bytes, &mut allowed);
+                if !open {
+                    allowed.extend_from_slice(TOO_BIG);
+                }
+                server.write_all(&allowed)?;
+                server.flush()?;
+            }
+            if !pass(&mut server, &mut visitor, &mut buffer)? {
+                return Ok(());
+            }
+        }
     };
     let ended = carry();
     let gone = "The robot or program disconnected.";
@@ -2365,6 +2387,76 @@ fn receive<'a>(from: &mut impl Read, buffer: &'a mut [u8]) -> io::Result<Option<
         }
         Err(error) => Err(error),
     }
+}
+
+/// Counts each incoming message's payload across its frames, so a message over
+/// [`MAX_MESSAGE`] stops before its oversized frame reaches the runner.
+#[derive(Default)]
+struct Inbound {
+    /// The header of the frame being read, until it is whole.
+    head: Vec<u8>,
+    /// Payload bytes of the current frame still to pass.
+    left: u64,
+    /// Payload bytes of the current data message so far.
+    message: u64,
+}
+
+impl Inbound {
+    /// Appends to `out` what may reach the runner. False once a message would exceed
+    /// [`MAX_MESSAGE`]; `out` then ends at the last whole frame before it.
+    fn pass(&mut self, mut bytes: &[u8], out: &mut Vec<u8>) -> bool {
+        while !bytes.is_empty() {
+            if self.left > 0 {
+                let take = bytes
+                    .len()
+                    .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+                out.extend_from_slice(&bytes[..take]);
+                self.left -= take as u64;
+                bytes = &bytes[take..];
+                continue;
+            }
+            self.head.push(bytes[0]);
+            bytes = &bytes[1..];
+            let Some(length) = frame_length(&self.head) else {
+                continue;
+            };
+            // Control frames, opcode 8 and up, may come between the fragments of a message.
+            if (self.head[0] & 0x0F) < 8 {
+                self.message = self.message.saturating_add(length);
+                if self.message > MAX_MESSAGE as u64 {
+                    return false;
+                }
+                if self.head[0] & 0x80 != 0 {
+                    self.message = 0;
+                }
+            }
+            out.append(&mut self.head);
+            self.left = length;
+        }
+        true
+    }
+}
+
+/// The payload length, once `head` holds a whole frame header.
+fn frame_length(head: &[u8]) -> Option<u64> {
+    let [_, second, rest @ ..] = head else {
+        return None;
+    };
+    let extended = match second & 0x7F {
+        126 => 2,
+        127 => 8,
+        _ => 0,
+    };
+    let mask = if second & 0x80 == 0 { 0 } else { 4 };
+    if rest.len() < extended + mask {
+        return None;
+    }
+    Some(match extended {
+        0 => u64::from(second & 0x7F),
+        _ => rest[..extended]
+            .iter()
+            .fold(0, |n, &b| (n << 8) | u64::from(b)),
+    })
 }
 
 /// Add CORS after the status line and negotiate the public WebSocket subprotocol once.
@@ -3767,6 +3859,132 @@ mod tests {
             assert!(door.asks.is_empty());
         }
         fs::remove_dir_all(cache).unwrap();
+    }
+
+    /// A masked WebSocket frame with `first` as its first byte and `size` payload bytes.
+    fn masked_frame(first: u8, size: usize) -> Vec<u8> {
+        let mut frame = vec![first];
+        if size < 126 {
+            frame.push(0x80 | size as u8);
+        } else if let Ok(size) = u16::try_from(size) {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&size.to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(size as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&[1, 2, 3, 4]);
+        frame.resize(frame.len() + size, b'a');
+        frame
+    }
+
+    /// What reaches the runner when `stream` arrives `step` bytes at a time, and whether
+    /// the connection stays open.
+    fn feed_inbound(stream: &[u8], step: usize) -> (Vec<u8>, bool) {
+        let mut inbound = Inbound::default();
+        let mut out = Vec::new();
+        let open = stream
+            .chunks(step)
+            .all(|chunk| inbound.pass(chunk, &mut out));
+        (out, open)
+    }
+
+    #[test]
+    fn realtime_messages_up_to_the_limit_pass_whole() {
+        let close = masked_frame(0x88, 2);
+        for stream in [
+            masked_frame(0x81, 5),
+            masked_frame(0x81, 200),
+            masked_frame(0x82, MAX_MESSAGE),
+            // A control frame between fragments counts toward no message.
+            [
+                masked_frame(0x01, MAX_MESSAGE - 1),
+                close,
+                masked_frame(0x80, 1),
+            ]
+            .concat(),
+            // Each final frame ends a message, and the next one counts from zero.
+            [
+                masked_frame(0x81, MAX_MESSAGE),
+                masked_frame(0x81, MAX_MESSAGE),
+            ]
+            .concat(),
+        ] {
+            for step in [1, 7, 4096, stream.len()] {
+                assert_eq!(feed_inbound(&stream, step), (stream.clone(), true));
+            }
+        }
+    }
+
+    #[test]
+    fn realtime_message_over_the_limit_stops_before_its_frame() {
+        let first = masked_frame(0x01, MAX_MESSAGE);
+        let ping = masked_frame(0x89, 3);
+        let stream = [first.clone(), ping.clone(), masked_frame(0x80, 1)].concat();
+        let kept = [first, ping].concat();
+        for step in [1, 7, 4096, stream.len()] {
+            assert_eq!(feed_inbound(&stream, step), (kept.clone(), false));
+        }
+        let whole = masked_frame(0x81, MAX_MESSAGE + 1);
+        for step in [1, whole.len()] {
+            assert_eq!(feed_inbound(&whole, step), (Vec::new(), false));
+        }
+    }
+
+    #[test]
+    fn realtime_closes_an_oversized_message_before_it_reaches_the_runner() {
+        use std::io::BufRead;
+        let first = masked_frame(0x01, MAX_MESSAGE);
+        let last = masked_frame(0x80, 1);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        let (_door, links) = loopback(&cache, offers(listener.local_addr().unwrap()), true);
+        fs::remove_dir_all(cache).unwrap();
+        let link = &links.here;
+        let key = key(link);
+        let wait = Some(Duration::from_secs(5));
+        let expected = [first.as_slice(), TOO_BIG].concat();
+        let runner = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(wait).unwrap();
+            let mut reader = io::BufReader::new(&stream);
+            let mut sent = String::new();
+            while !sent.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut sent).unwrap(), 0);
+            }
+            let mut frames = vec![0; expected.len()];
+            reader.read_exact(&mut frames).unwrap();
+            assert!(frames == expected && reader.buffer().is_empty());
+            stream
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                      Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x88\x02\x03\xf1",
+                )
+                .unwrap();
+            // The frame that broke the limit, and all after it, stays with the gateway.
+            stream
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            assert!(matches!(
+                stream.read(&mut [0; 1]),
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+            ));
+            sent
+        });
+        let mut client = TcpStream::connect(address(link)).unwrap();
+        client.set_read_timeout(wait).unwrap();
+        let head = format!(
+            "GET /v1/realtime?model=boubou HTTP/1.1\r\n{UPGRADE}Authorization: Bearer {key}\r\n\r\n"
+        );
+        client
+            .write_all(&[head.as_bytes(), &first, &last].concat())
+            .unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 101 "));
+        assert!(reply.ends_with(b"\r\n\r\n\x88\x02\x03\xf1"));
+        let sent = runner.join().unwrap();
+        assert!(sent.starts_with("GET /v1/realtime?model=boubou HTTP/1.1\r\n"));
     }
 
     #[test]
