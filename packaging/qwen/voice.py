@@ -1059,6 +1059,14 @@ class Stalled(RuntimeError):
     """The voice made no progress for INFERENCE_IDLE seconds."""
 
 
+# Seconds an admitted request waits for an earlier conversation or reading to release the voice.
+IDLE_PATIENCE = 10
+
+
+class Unsettled(RuntimeError):
+    """The voice was still in use after IDLE_PATIENCE seconds."""
+
+
 def read_aloud():
     """Add OpenAI's requests for speech from text, POST /v1/audio/speech, and for text from
     speech, POST /v1/audio/transcriptions, to the pipeline's server.
@@ -1080,7 +1088,7 @@ def read_aloud():
     import numpy as np
     import soundfile
     import soxr
-    from fastapi import HTTPException, Request
+    from fastapi import Request
     from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
     from nltk import sent_tokenize
     from starlette.datastructures import UploadFile
@@ -1120,13 +1128,23 @@ def read_aloud():
 
     def wait_for_idle(unit):
         # A conversation or reading that just disconnected can still be releasing the pipeline.
-        patience = time.monotonic() + 10
+        patience = time.monotonic() + IDLE_PATIENCE
         while (unit.session is not None or turn.locked()) and time.monotonic() < patience:
             time.sleep(0.05)
 
     def take_turn(unit):
+        # The gateway admits one owner at a time, so a voice still in use did not settle.
         if unit.session is not None or not turn.acquire(blocking=False):
-            raise HTTPException(409, "The voice is busy with a conversation or another request.")
+            raise Unsettled("The voice is still in use.")
+
+    def unsettled():
+        return invalid(None, f"The voice was still finishing earlier work after {IDLE_PATIENCE} seconds. "
+                       "Try again later.", "runner_unavailable", 503)
+
+    def failure(request, error):
+        # Anything a route did not answer itself. Starlette logs the exception after this reply.
+        return invalid(None, "The voice runner failed. Ask the owner to check the voice model before trying again.",
+                       "inference_failed", 500)
 
     def wav_header(size):
         # A live WAV has no final length yet. Readers play it through the end of the HTTP body.
@@ -1191,6 +1209,7 @@ def read_aloud():
         # sentences for this reading before the HTTP task sees the error.
         voice.process = read
         app = create_app(pool=pool, **options)
+        app.add_exception_handler(Exception, failure)
 
         class Mouth:
             """The pipeline tags both audio and the end marker with the input's response key."""
@@ -1270,24 +1289,22 @@ def read_aloud():
             # Wait for audio before committing a 200, and close the generator on a failed send.
             async def stream_response(self, send):
                 async with aclosing(self.body_iterator) as chunks:
+                    error, first = None, b""
                     try:
                         if self.streaming:
                             first = await anext(chunks, b"")
                         else:
                             first = b"".join([part async for part in chunks])
-                    except HTTPException:
-                        raise  # The pipeline is busy.
+                    except Unsettled:
+                        error = unsettled()
                     except Stalled:
                         error = invalid(None, f"The voice made no progress for {INFERENCE_IDLE} seconds. "
                                         "Ask the owner to check the voice model.", "runner_timeout", 504)
-                        await send({"type": "http.response.start", "status": error.status_code,
-                                    "headers": error.raw_headers})
-                        return await send({"type": "http.response.body", "body": error.body})
                     except Exception:
-                        first = b""
+                        pass
                     if not first:
-                        error = invalid(None, "The reading failed. Check the voice model before trying again.",
-                                        "inference_failed", 500)
+                        error = error or invalid(None, "The reading failed. Check the voice model before trying "
+                                                 "again.", "inference_failed", 500)
                         await send({"type": "http.response.start", "status": error.status_code,
                                     "headers": error.raw_headers})
                         return await send({"type": "http.response.body", "body": error.body})
@@ -1507,7 +1524,10 @@ def read_aloud():
             listener.emit = lambda record: record.thread == caller and errors.append(record)
             log = logging.getLogger(type(ears).__module__)
             wait_for_idle(unit)
-            take_turn(unit)
+            try:
+                take_turn(unit)
+            except Unsettled:
+                return unsettled()
             log.addHandler(listener)
             try:
                 heard = list(ears.process(VADAudio(audio=samples, mode="final")))
