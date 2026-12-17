@@ -275,11 +275,11 @@ If cleanup takes more than 10 seconds, the runner stops and the connection close
 
 ## Request errors
 
-Boubou checks the route, method and upgrade, then the transport, credentials and voice access, before asking for approval or reserving the model. When the gateway refuses a request, read `error.code` in the JSON response. A `HEAD` response has no body. Errors from the model server can have a different format.
+Boubou checks the route, method and upgrade, then the transport, credentials and voice access, before asking for approval or reserving the model. Refusals that a restart would not change, a Liquid profile's `unsupported_profile` and a private voice's `voice_access_denied`, come before `shutting_down`. When the gateway refuses a request, read `error.code` in the JSON response. This includes paths outside `/v1` and a refused phone connection. A `HEAD` response has no body. Errors from the model server can have a different format.
 
 | Status and code | What to do |
 |---|---|
-| 404 `not_found` | Check the path. For a robot without a key, check that the model offers Realtime. |
+| 404 `not_found` | Check the path. API paths start with `/v1`. For a robot without a key, check that the model offers Realtime. |
 | 405 `method_not_allowed` | Use the method in `Allow`. |
 | 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check body framing. For speech, send a UTF-8 JSON object with finite numbers and each field at most once. For transcription, send valid multipart with one `file` part and each setting at most once. Correct the type of the field in `error.param`, such as `voice` as a string and `strict_voice` as a boolean. |
 | 400 `invalid_input` | Put nonblank text in `input`. |
