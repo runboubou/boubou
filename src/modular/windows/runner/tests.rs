@@ -1,5 +1,5 @@
 use super::*;
-use crate::shared::link::Game;
+use crate::shared::link::{Game, Ready};
 use crate::windows::capture::hold::Outcome;
 use crate::windows::console::{
     self,
@@ -597,6 +597,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
     let started = Instant::now();
     fs::write(case.join("connecting"), [])?;
     let budget = Duration::from_secs(5);
+    let mut waited = None;
     let result = if name == "session-cancelled" {
         thread::scope(|scope| {
             let driver = scope.spawn(|| {
@@ -608,6 +609,30 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
             driver.join().unwrap()?;
             Ok::<_, anyhow::Error>(result)
         })?
+    } else if name == "session-link" {
+        // The game says hello first. The session opens only once it was told to wait.
+        let folder = case.join("mailbox");
+        fs::create_dir(&folder)?;
+        let mut game = Game::new(vec![folder.clone()], Ready::waiting())?;
+        let mut player = FixtureGame {
+            folder: folder.clone(),
+            v: 1,
+            e: "",
+            s: 0,
+        };
+        player.hello(1, "k3h9x0qa")?;
+        let player = thread::spawn(move || player.play());
+        let mut out = Vec::new();
+        let loaded = console::beside(
+            &cancelled,
+            || console::game::wait(&mut game, &mut out),
+            || {
+                wait(&folder.join("told"))?;
+                owner.connect(budget)
+            },
+        );
+        waited = Some((game, player, out));
+        loaded
     } else {
         owner.connect(budget)
     };
@@ -810,35 +835,24 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         pcm.splice(0..0, [5; 100]);
     } else if name == "session-link" {
         // The typed line and the end of input wait until the game has gone.
-        let folder = case.join("mailbox");
-        fs::create_dir(&folder)?;
-        let mut game = console::game::watch(owner, vec![folder.clone()])?;
-        let mut player = FixtureGame {
-            folder,
-            v: 1,
-            e: "",
-            s: 0,
-        };
-        player.hello(1, "k3h9x0qa")?;
+        let (mut game, player, mut out) = waited.take().unwrap();
+        console::game::hand_over(&mut game, owner)?;
         let (lines, input) = std::sync::mpsc::channel();
         lines.send(Ok("Count to two.".to_owned()))?;
         drop(lines);
-        let mut out = Vec::new();
-        thread::scope(|scope| {
-            let player = scope.spawn(move || player.play());
-            let talked = console::converse(
-                &mut game,
-                owner,
-                &mut speaker,
-                &mut None::<Held<Gated>>,
-                &input,
-                &mut out,
-                Instant::now,
-            );
-            player.join().unwrap()?;
-            talked
-        })?;
+        let talked = console::converse(
+            &mut game,
+            owner,
+            &mut speaker,
+            &mut None::<Held<Gated>>,
+            &input,
+            &mut out,
+            Instant::now,
+        );
+        player.join().unwrap()?;
+        talked?;
         let out = String::from_utf8(out)?;
+        assert!(out.contains("Game link: example 1 is waiting."), "{out}");
         assert!(out.contains("Game link: Linked with example 1"), "{out}");
         assert!(out.contains("\nMara: One, two.\n"), "{out}");
         assert!(!out.contains("Press Enter"), "{out}");
@@ -929,6 +943,13 @@ impl FixtureGame {
         )
     }
 
+    fn status(&mut self) -> Result<()> {
+        self.send(
+            serde_json::json!({"t":"status","ack":0,"gen":0,"paused":false,
+            "state":{},"offered":[]}),
+        )
+    }
+
     fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Result<Value> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -940,10 +961,7 @@ impl FixtureGame {
             ensure!(Instant::now() < deadline, "Missing mailbox message.");
             // Nothing may follow a hello before its welcome.
             if self.s > 1 {
-                self.send(
-                    serde_json::json!({"t":"status","ack":0,"gen":0,"paused":false,
-                    "state":{},"offered":[]}),
-                )?;
+                self.status()?;
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -954,8 +972,16 @@ impl FixtureGame {
     fn play(mut self) -> Result<()> {
         use serde_json::json;
 
-        let welcome = self.until(|m| m["t"] == "welcome")?;
-        assert!(welcome["voice"] == false && welcome["text"] == true);
+        let waiting = self.until(|m| m["t"] == "welcome")?;
+        assert!(waiting["s"] == 1 && waiting["error"]["code"] == "not_ready");
+        // Heartbeats go on while the game waits.
+        self.status()?;
+        self.until(|m| m["t"] == "status" && m["ack"].as_u64() >= Some(2))?;
+        std::fs::write(self.folder.join("told"), [])?;
+        // The same epoch, without another hello.
+        let welcome = self.until(|m| m["t"] == "welcome" && m["text"] == true)?;
+        assert!(welcome["voice"] == false && welcome["b"] == waiting["b"]);
+        assert!(welcome["s"].as_u64() > waiting["s"].as_u64());
         self.send(json!({"t":"turn","id":"g1","gen":1,"input":"Count to two.",
             "state":{"near":true},"offered":["wait"]}))?;
         let act = self.until(|m| m["t"] == "act")?;

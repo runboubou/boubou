@@ -28,6 +28,8 @@ You can interrupt the reading like any other reply. If the link closes before pl
 
 `welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum` or `too_long`. Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful. With `voice` false, BouBou takes no held speech for the game, so show no talk hint. Everything else works.
 
+`not_ready` can clear by itself. Keep sending `status`, not another `hello`. Once the models have loaded, a successful `welcome` with a higher `s` follows on the same boot and epoch. A paused game gets it when it resumes.
+
 ### Optional decision model
 
 To request assistance, change the example hello to `"v":2` and add `"decision_model":"enabled"`. Omitting the field or requesting `"disabled"` keeps native choice without the extra model. An empty `offered` array disables all actions for that turn under either strategy.

@@ -14,8 +14,10 @@ use super::turn::{Conversation, Holds, Output, STALL, Sink, playback, queue::Que
 use anyhow::{Result, bail, ensure};
 use held::Voice;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Who has the runner after a pass of the game link.
 #[derive(Clone, Copy)]
@@ -206,11 +208,39 @@ fn talk_key() -> Result<(cpal::Stream, held::Held<live::Live>), &'static str> {
     Ok((stream, held::Held::new(live, hold, source)))
 }
 
+/// Runs `work` on another thread and calls `tick` on this one until it ends. `work` must
+/// watch `stop`, which a failed `tick` sets. That error then wins over the cancellation.
+pub(in crate::windows) fn beside(
+    stop: &AtomicBool,
+    mut tick: impl FnMut() -> Result<()>,
+    work: impl FnOnce() -> Result<()> + Send,
+) -> Result<()> {
+    thread::scope(|scope| {
+        let work = scope.spawn(work);
+        let mut ticked = Ok(());
+        while !work.is_finished() {
+            if ticked.is_ok() {
+                ticked = tick();
+                if ticked.is_err() {
+                    stop.store(true, Ordering::Release);
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let worked = work
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        ticked.and(worked)
+    })
+}
+
 /// Verifies and starts the installed runner, then talks with it until the
 /// typed input ends. Without a microphone the conversation is typed only. The
 /// job ends the runner tree if this process is killed. Ctrl+C stops the runner
 /// and returns `Cancelled`. A game that writes to a mailbox in its usual folder or
-/// in one of `game_folders` takes the conversation over until it stops.
+/// in one of `game_folders` takes the conversation over until it stops. It can say
+/// hello at any time. Until the runner has loaded it is told to wait, and then it
+/// gets the conversation on the same epoch.
 #[cfg(windows)]
 pub(crate) fn run(
     root: &std::path::Path,
@@ -223,7 +253,7 @@ pub(crate) fn run(
         runner::{Cancelled, Owner},
     };
     use crate::shared::{link, owner::MailboxWriter};
-    use std::{sync::mpsc, thread, time::Duration};
+    use std::sync::mpsc;
 
     let stop = interrupt::watch()?;
     let mut status = io::stderr();
@@ -236,12 +266,25 @@ pub(crate) fn run(
         );
     }
     let _ = writeln!(status, "Starting the T1 runner.");
+    let linked = writer.is_some();
     let mut owner = Owner::default();
-    owner.start(root, index, pin, writer.is_some(), stop)?;
+    // Declared after the owner, so on an early return the game's last messages go out
+    // before the runner stops.
+    let mut game = linked
+        .then(|| link::Game::new(link::folders(game_folders), link::Ready::waiting()))
+        .transpose()?;
+    let mut answer = || match &mut game {
+        Some(game) => game::wait(game, &mut io::stdout()),
+        None => Ok(()),
+    };
+    beside(&stop, &mut answer, || {
+        owner.start(root, index, pin, linked, stop.clone())
+    })?;
     // Find a missing output device before the long model load.
     let mut speaker = Speaker::open().map_err(playback)?;
-    owner.connect(Duration::from_secs(300))?;
-    let mut game = game::watch(&mut owner, link::folders(game_folders))?;
+    beside(&stop, &mut answer, || {
+        owner.connect(Duration::from_secs(300))
+    })?;
     // Opened last, so nothing is captured while the models load.
     let (_stream, mut voice) = match talk_key() {
         Ok((stream, voice)) => {
@@ -272,6 +315,10 @@ pub(crate) fn run(
                 }
             }
         })?;
+    // Last, so the first pass below answers a game that has been waiting.
+    if let Some(game) = &mut game {
+        game::hand_over(game, &mut owner)?;
+    }
     let result = converse(
         &mut game,
         &mut owner,

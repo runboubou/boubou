@@ -5,24 +5,71 @@ use super::super::runner::{Cancelled, Owner};
 use super::super::turn::{Sink, queue::Queue};
 use super::{Console, Floor, Guest, Output, plain};
 use crate::shared::link::{Game, Host, Ready, Shown};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
 use std::io::Write;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// Watches `mailboxes` with the link key of the runner's launch. `None` when it was
-/// started without one.
-pub(in crate::windows) fn watch(
-    runner: &mut Owner,
-    mailboxes: Vec<PathBuf>,
-) -> Result<Option<Game>> {
-    let Some(key) = runner.check()?.link_key.clone() else {
-        return Ok(None);
-    };
-    let mut game = Game::new(mailboxes, Ready::t1())?;
-    game.runner_key = key;
-    Ok(Some(game))
+/// One pass while the runner loads. A game that says hello is told to wait.
+pub(in crate::windows) fn wait(game: &mut Game, out: &mut impl Write) -> Result<()> {
+    let mut loading = Loading::default();
+    game.tick_with(&mut loading, false)?;
+    let mut console = Console { out, open: false };
+    for note in loading.0 {
+        console.line(&format!("Game link: {note}"))?;
+    }
+    Ok(())
+}
+
+/// The runner has loaded. The next pass links a game that has been waiting, with the link
+/// key of this launch.
+pub(in crate::windows) fn hand_over(game: &mut Game, runner: &mut Owner) -> Result<()> {
+    game.runner_key = runner
+        .check()?
+        .link_key
+        .clone()
+        .context("The T1 runner was started without a game link.")?;
+    game.activate(Ready::t1());
+    Ok(())
+}
+
+/// There is no conversation to hand over yet. Keeps the notes to print.
+#[derive(Default)]
+struct Loading(Vec<String>);
+
+impl Host for Loading {
+    fn talking(&self) -> bool {
+        false
+    }
+
+    fn restart(&mut self, _linked: bool) -> Result<()> {
+        Ok(())
+    }
+
+    fn send_event(&mut self, _event: Value) -> Result<()> {
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<Option<Value>> {
+        Ok(None)
+    }
+
+    fn playing(&self) -> bool {
+        false
+    }
+
+    fn play(&mut self, _pcm: Vec<i16>) {}
+
+    fn silence(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn show(&mut self, shown: Shown) {
+        // A game that waits has no turns.
+        if let Shown::Note(text) = shown {
+            self.0.push(text);
+        }
+    }
 }
 
 struct Desk<'a, S> {

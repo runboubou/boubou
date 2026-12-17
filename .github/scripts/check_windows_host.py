@@ -73,7 +73,8 @@ def check(exe, work):
         if last not in [b"boubou: " + reason.encode() for reason in reasons]:
             raise AssertionError("run must refuse the installation before it starts")
 
-    folders = ["--game-folder", private, "--game-folder", private]
+    # `run` prints the folders it watches, so these must not carry the private name.
+    folders = ["--game-folder", work / "games", "--game-folder", work / "more games"]
     refused([*command(digest="0" * 64, verb="run"), *folders],
             "The T1 index does not match the trusted digest.")
     python.write_bytes(b"PYTHON")

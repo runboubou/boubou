@@ -849,3 +849,39 @@ fn text_from_a_game_or_the_model_cannot_command_the_terminal() {
         "Game link: Linked with a [2J  You: b 31m\nOne ]0;title ,\ntwo .\nYou: c [A d\n"
     );
 }
+
+#[test]
+fn games_are_answered_while_the_runner_loads_and_a_failed_answer_stops_it() {
+    use std::sync::atomic::AtomicUsize;
+
+    let (stop, ticks) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let error = beside(
+        &stop,
+        || {
+            ticks.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
+        || {
+            while ticks.load(Ordering::Relaxed) < 2 {
+                thread::sleep(ms(1));
+            }
+            bail!("load failed")
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "load failed");
+    assert!(!stop.load(Ordering::Acquire));
+
+    let error = beside(
+        &stop,
+        || bail!("closed"),
+        || {
+            while !stop.load(Ordering::Acquire) {
+                thread::sleep(ms(1));
+            }
+            bail!("cancelled")
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "closed");
+}

@@ -73,6 +73,8 @@ Ctrl count as talking, so use the left one for those.
 
 A game can take the conversation over through its [mailbox](../../../docs/link.md).
 The command watches the usual game folders and every `--game-folder <FOLDER>`.
+Start the game before or after the command. A game that says hello while the
+runner loads is told to wait, then links without loading its save again.
 When a game links, the current reply or recording stops. Until the game leaves,
 only the game talks, without held speech: Right Ctrl does nothing, and lines
 typed in the console wait, as does Ctrl+Z. If the game goes silent for five
@@ -137,8 +139,8 @@ descendant holding a second port. It checks ordinary shutdown, startup
 failure and cancellation, forced cleanup, and runner and host crashes.
 The Realtime cases check 24 kHz session setup, delayed listening, a typed
 reply, and retirement after a refusal, missing or incorrect acknowledgement,
-cancellation or runner exit. One case links a game through a real mailbox
-folder. One case replaces the session on a loaded runner that is briefly busy. In another, the runner stays busy until the host gives up.
+cancellation or runner exit. One case links a game that says hello
+through a real mailbox folder before the session opens. One case replaces the session on a loaded runner that is briefly busy. In another, the runner stays busy until the host gives up.
 The same host starts a fresh session after each failure. The unrelated control process must survive every case.
 
 The verified owner creates a fresh DXGI inventory before each runner launch.
