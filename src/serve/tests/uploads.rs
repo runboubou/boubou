@@ -8,7 +8,7 @@ fn expect(stream: &mut impl Read, bytes: &[u8]) {
 }
 
 #[test]
-fn a_runner_that_stops_before_accepting_an_upload_releases_the_connection() {
+fn a_runner_that_stops_before_accepting_an_upload_is_reported_unavailable() {
     let cache = cache();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut api = offers(listener.local_addr().unwrap()).unwrap();
@@ -27,7 +27,118 @@ fn a_runner_that_stops_before_accepting_an_upload_releases_the_connection() {
     // The gateway connected, but the runner never accepted the queued socket.
     expect(&mut client, b"HTTP/1.1 100 Continue\r\n\r\n");
     drop(reservation);
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).unwrap();
+    api_refusal(
+        &String::from_utf8(reply).unwrap(),
+        503,
+        "runner_unavailable",
+    );
+}
+
+#[test]
+fn a_runner_that_is_gone_or_closes_without_a_status_gets_runner_unavailable() {
+    let cache = cache();
+    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_door, links) = loopback(&cache, offers(runner.local_addr().unwrap()), false);
+    let link = &links.here;
+    let body = r#"{"input":"Hi."}"#;
+    let post = || {
+        let mut client = TcpStream::connect(address(link)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let framing = format!("Content-Length: {}", body.len());
+        write!(client, "{}{body}", speech_head(link, &framing)).unwrap();
+        client
+    };
+    // Closing without a reply or partway through the status line. Never pass the fragment on.
+    for reply in ["", "HTTP/1.1 20"] {
+        let mut client = post();
+        let held = runner_connection(&runner);
+        assert!(fixed_post(&held).ends_with(body.as_bytes()));
+        (&held).write_all(reply.as_bytes()).unwrap();
+        drop(held);
+        let refused = read_all(&mut client);
+        api_error(&refused, 503, "runner_unavailable");
+        assert!(!refused.contains("HTTP/1.1 20\r\n"), "{refused}");
+    }
+    // gateway_workers_never_send_a_key_after_the_runner_releases_its_port covers a runner that is gone.
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn a_runner_reply_sent_before_it_stopped_reading_still_reaches_the_client() {
+    use socket2::{Domain, Socket, Type};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Small buffers make the gateway block while writing the body to the runner.
+    let small = |send: bool| {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        if send {
+            socket.set_send_buffer_size(16 * 1024).unwrap();
+        } else {
+            socket.set_recv_buffer_size(16 * 1024).unwrap();
+        }
+        socket
+    };
+    let listener = small(false);
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    listener.bind(&any.into()).unwrap();
+    listener.listen(8).unwrap();
+    let runner: TcpListener = listener.into();
+    let cache = cache();
+    let (_door, links) = loopback(&cache, offers(runner.local_addr().unwrap()), false);
+    let link = &links.here;
+    let size = 24 << 20;
+    let gateway: SocketAddr = address(link).parse().unwrap();
+    let client = small(true);
+    client.connect(&gateway.into()).unwrap();
+    let mut client: TcpStream = client.into();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let head = format!(
+        "POST /v1/audio/transcriptions HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
+         Content-Type: text/plain\r\nContent-Length: {size}\r\n\r\n",
+        key(link)
+    );
+    client.write_all(head.as_bytes()).unwrap();
+    let written = Arc::new(AtomicUsize::new(0));
+    let mut writer = client.try_clone().unwrap();
+    let progress = Arc::clone(&written);
+    let upload = thread::spawn(move || {
+        let block = [0; 4 * 1024];
+        for _ in 0..size / block.len() {
+            if writer.write_all(&block).is_err() {
+                break;
+            }
+            progress.fetch_add(block.len(), Ordering::Relaxed);
+        }
+    });
+    // Read only the head, the way the voice runner answers 415, then wait until the upload
+    // stops moving because the gateway is blocked writing to the runner.
+    let mut held = runner_connection(&runner);
+    let mut sent = Vec::new();
+    while !sent.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        held.read_exact(&mut byte).unwrap();
+        sent.push(byte[0]);
+    }
+    let mut last = usize::MAX;
+    while written.load(Ordering::Relaxed) != last {
+        last = written.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(300));
+    }
+    assert!(last < size, "The upload never filled the buffers");
+    // Closing with unread input resets the connection under the gateway's blocked write.
+    let refusal = "HTTP/1.1 415 Unsupported Media Type\r\nContent-Length: 4\r\n\r\nstop";
+    held.write_all(refusal.as_bytes()).unwrap();
+    drop(held);
+    let reply =
+        format!("HTTP/1.1 415 Unsupported Media Type\r\n{API_CORS}Content-Length: 4\r\n\r\nstop");
+    expect(&mut client, reply.as_bytes());
+    upload.join().unwrap();
+    fs::remove_dir_all(cache).unwrap();
 }
 
 #[test]

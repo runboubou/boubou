@@ -270,7 +270,7 @@ Boubou checks the route, method and upgrade, then the transport, credentials and
 | 413 `audio_too_long` | Split the recording into parts of at most 600 seconds. |
 | 429 `queue_full` | Eight audio POSTs are already waiting. Retry after the seconds in `Retry-After`. |
 | 503 `queue_timeout` | The POST waited 30 seconds without its turn and was not started. Try again later. |
-| 503 `runner_unavailable` | After receiving the whole POST, the voice runner waited 10 seconds for earlier work to finish, so the POST was not started. Try again later. If it keeps happening, ask the owner to restart `boubou serve`. |
+| 503 `runner_unavailable` | The voice runner could not take the request. Either Boubou could not reach it, it closed the connection before replying, or it waited 10 seconds after receiving the whole POST for earlier work to finish. No audio or text was returned. Try again later. If it keeps happening, ask the owner to restart `boubou serve`. A Realtime connection gets this answer instead of the upgrade when Boubou cannot reach the runner. |
 | 408 `upload_timeout` | Keep sending the body without a 30-second pause. The voice runner did not get the whole request, so you can send it again. |
 | 504 `runner_timeout` | The voice produced no audio for 300 seconds and the reading was stopped. Ask the owner to check the voice model before trying again. |
 | 500 `inference_failed` | Speech synthesis failed before audio was sent, or recognition failed. Ask the owner to check the voice or recognition model before trying again. |

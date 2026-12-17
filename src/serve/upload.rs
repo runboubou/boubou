@@ -16,6 +16,9 @@ pub(super) const UPLOAD_IDLE: Duration = Duration::from_secs(if cfg!(test) { 1 }
 /// How long a response the runner has started may go without a byte. Before it starts, a reply
 /// that is not streamed sends nothing until the work is done, so only the runner can see progress.
 pub(super) const RUNNER_IDLE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
+/// How long a runner that stopped taking the request has to answer it. It may already have
+/// refused the request without reading it all.
+const RUNNER_GRACE: Duration = Duration::from_secs(1);
 
 pub(super) struct Post<'a> {
     api: &'a Api,
@@ -38,6 +41,8 @@ pub(super) enum End {
     UploadTimeout,
     /// The runner stayed silent partway through its response. Closing shows the reply is cut short.
     Stalled,
+    /// The runner could not be reached, or failed before a final status reached the client.
+    Unavailable,
 }
 
 /// What follows the remaining payload bytes. Never pass chunk metadata through.
@@ -144,7 +149,9 @@ impl<'a> Post<'a> {
         if self.append(early).is_none() {
             return Ok(self.failure());
         }
-        let mut runner = self.api.connect()?;
+        let Ok(mut runner) = self.api.connect() else {
+            return Ok(End::Unavailable);
+        };
         relay_timeouts(socket, &runner)?;
         if self.expect_continue && !self.complete() {
             stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
@@ -158,14 +165,18 @@ impl<'a> Post<'a> {
         // and when the runner last sent part of a response it has started.
         let mut uploaded = Instant::now();
         let mut replied = None;
+        // The first failed write to the runner and when it happened. Nothing more is sent.
+        let mut refused: Option<(io::Error, Instant)> = None;
         loop {
-            if self.complete() && !self.output.is_empty() {
+            if refused.is_none() && self.complete() && !self.output.is_empty() {
                 // A program can send its whole body and leave while waiting for its turn.
                 // The bytes it left behind are still readable, so its end shows only after
                 // them. Keep the runner one byte short of a request until the client is
                 // known to be there.
                 let last = self.output.split_off(self.output.len() - 1);
-                runner.write_all(&self.output)?;
+                if let Err(error) = runner.write_all(&self.output) {
+                    refused = Some((error, Instant::now()));
+                }
                 self.output = last;
                 // Bytes beyond the body are dropped anyway. Read past a bounded amount
                 // of them, so they cannot hide the end.
@@ -178,15 +189,20 @@ impl<'a> Post<'a> {
                     }
                 }
             }
-            runner.write_all(&self.output)?;
+            if refused.is_none()
+                && let Err(error) = runner.write_all(&self.output)
+            {
+                refused = Some((error, Instant::now()));
+            }
             self.output.clear();
             let reply = match receive(&mut runner, &mut buffer) {
                 Ok(Some(reply)) => reply,
                 // Closing with unread request bytes can reset the runner connection.
                 // Still drain the client after relaying an early final status.
                 Ok(None) | Err(_) if early_reply => return Ok(End::EarlyReply),
-                Ok(None) => return Ok(End::Done),
-                Err(error) => return Err(error),
+                Ok(None) if client.final_started() => return Ok(End::Done),
+                Ok(None) => return lost(&mut client, io::ErrorKind::UnexpectedEof.into()),
+                Err(error) => return lost(&mut client, error),
             };
             if !reply.is_empty() {
                 client.write_all(reply)?;
@@ -194,12 +210,20 @@ impl<'a> Post<'a> {
                 if client.final_started() {
                     replied = Some(Instant::now());
                 }
-                if client.final_started() && !self.complete() && !early_reply {
+                if client.final_started() && (!self.complete() || refused.is_some()) && !early_reply
+                {
                     // No more request bytes will follow. The runner may wait for EOF
                     // before closing its side of the response.
                     let _ = runner.shutdown(Shutdown::Write);
                     early_reply = true;
                 }
+            }
+            if let Some((_, since)) = &refused
+                && !client.final_started()
+                && since.elapsed() > RUNNER_GRACE
+            {
+                let (error, _) = refused.take().unwrap();
+                return lost(&mut client, error);
             }
             let bytes = receive(&mut client, &mut buffer)?;
             if early_reply || self.complete() {
@@ -301,6 +325,17 @@ impl<'a> Post<'a> {
         }
         Some(())
     }
+}
+
+/// A runner failure before the final status leaves room to tell the client. After it, closing
+/// shows the reply is incomplete.
+fn lost<S: Write>(client: &mut Stamped<S>, error: io::Error) -> io::Result<End> {
+    if client.final_started() {
+        return Err(error);
+    }
+    // Never prepend an unfinished runner status line to our error.
+    client.head.clear();
+    Ok(End::Unavailable)
 }
 
 #[cfg(test)]
