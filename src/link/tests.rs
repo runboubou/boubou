@@ -24,6 +24,7 @@ fn talk() -> Ready {
         model: "qwen3.5-9b".into(),
         tier: Tier::T3,
         engine: "kokoro".into(),
+        voice: true,
     }
 }
 

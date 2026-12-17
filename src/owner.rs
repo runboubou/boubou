@@ -18,7 +18,7 @@ pub(crate) struct MailboxWriter {
 impl MailboxWriter {
     /// Claims the right to answer games for this OS user. `None` when another BouBou holds it.
     pub(crate) fn claim() -> Result<Option<Self>> {
-        let folder = dirs::data_dir()
+        let folder = dirs::data_local_dir()
             .context("Cannot find a folder for BouBou's data")?
             .join("boubou");
         Self::claim_in(&folder)
