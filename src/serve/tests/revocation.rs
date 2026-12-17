@@ -91,6 +91,7 @@ fn a_queued_answer_cannot_attach_after_local_or_shared_withdrawal() {
                 &socket,
                 TcpStream::connect(address).unwrap(),
                 UPGRADE.as_bytes().to_vec(),
+                Vec::new(),
                 Some((&old, &door.approvals))
             )
             .is_err()
@@ -197,6 +198,7 @@ fn shared_cache_revocation_interrupts_a_blocked_relay() {
                 &socket,
                 TcpStream::connect(address).unwrap(),
                 vec![1],
+                Vec::new(),
                 Some((&grant, &approvals)),
             );
         });
@@ -213,9 +215,13 @@ fn shared_cache_revocation_interrupts_a_blocked_relay() {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        client.write_all(&[2]).unwrap();
-        runner.read_exact(&mut byte).unwrap();
-        assert_eq!(byte, [2]);
+        // The gateway passes the visitor's frames on once each header is whole,
+        // so send a whole masked frame with one byte of payload.
+        let frame = b"\x82\x81\0\0\0\0\x02";
+        client.write_all(frame).unwrap();
+        let mut sent = [0; 7];
+        runner.read_exact(&mut sent).unwrap();
+        assert_eq!(&sent, frame);
         other.revoke(WSS, Remember).unwrap();
         assert_eq!(runner.read(&mut byte).unwrap(), 0);
         assert_eq!(client.read(&mut byte).unwrap(), 0);
