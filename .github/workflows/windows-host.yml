@@ -10,7 +10,6 @@ on:
       - 'src/bin/boubou/**'
       - 'desktop/**'
       - 'src/modular/windows/**'
-      - 'src/link/writer.rs'
       - 'src/modular/decision.rs'
       - 'src/assets/stream.rs'
       - 'packaging/qwen/decision-model.json'
