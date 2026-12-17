@@ -1102,3 +1102,67 @@ fn a_started_reply_that_stalls_is_cut_short_but_a_slow_runner_is_waited_for() {
     ok(&read_all(&mut client));
     fs::remove_dir_all(cache).unwrap();
 }
+
+#[test]
+fn stopping_admits_no_one_new_and_tells_waiting_requests_but_lets_the_runner_finish() {
+    let cache = cache();
+    let runner = QueuedRunner::new();
+    let (door, links) = loopback(&cache, offers(runner.address), false);
+    fs::remove_dir_all(cache).unwrap();
+    let link = links.here.clone();
+    let post = |n: usize| {
+        let body = format!(r#"{{"input":"Reading {n}."}}"#);
+        let text = format!(
+            "POST /v1/audio/speech HTTP/1.1\r\nAuthorization: Bearer {}\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            key(&link),
+            body.len()
+        );
+        let mut client = TcpStream::connect(address(&link)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(text.as_bytes()).unwrap();
+        client
+    };
+    let active = post(0);
+    assert!(runner.received().ends_with(r#""Reading 0."}"#));
+    line_holds(&door, 1);
+    let waiting = post(1);
+    line_holds(&door, 2);
+    // Admitted before the stop, but not yet asking for anything.
+    let holders = Arc::strong_count(&door.desk.upgrade().unwrap());
+    let early = TcpStream::connect(address(&link)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Arc::strong_count(&door.desk.upgrade().unwrap()) <= holders {
+        assert!(
+            Instant::now() < deadline,
+            "The connection was never admitted"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let began = Instant::now();
+    drop(door);
+    // The request at the runner holds the desk, so stopping waits for it, but not forever.
+    assert!(began.elapsed() >= LEAVING && began.elapsed() < LEAVING + Duration::from_millis(500));
+    api_refusal(&read_reply(&waiting), 503, "shutting_down");
+    let refused = TcpStream::connect(address(&link)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+    // The port is free for the next start.
+    drop(TcpListener::bind(address(&link)).unwrap());
+    let models = format!(
+        "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+        key(&link)
+    );
+    api_refusal(&exchange(early, &models), 503, "shutting_down");
+    // What already reached the runner still gets its answer, and nothing else reaches it.
+    runner.answer();
+    assert!(read_reply(&active).ends_with("OK"));
+    assert!(
+        runner
+            .arrived
+            .recv_timeout(Duration::from_millis(200))
+            .is_err()
+    );
+}

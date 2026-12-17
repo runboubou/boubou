@@ -88,6 +88,11 @@ const CERTIFICATE_DAYS: u32 = 397;
 const ASKING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How often to recheck a connection waiting for approval or for its turn to read aloud.
 const WAITING: Duration = Duration::from_millis(20);
+/// How often the listener looks for a new connection, and so the most it delays one.
+const ADMITTING: Duration = Duration::from_millis(5);
+/// How long stopping gives admitted requests to answer before the runner stops and Boubou
+/// exits. Each notices the stop within `WAITING`.
+const LEAVING: Duration = Duration::from_secs(1);
 /// Audio POSTs that can wait behind the active one.
 const MAX_WAITING: usize = 8;
 /// How long an audio POST can wait for its turn. Tests wait out the limit.
@@ -118,9 +123,15 @@ struct Desk {
     asks: Weak<Prompts>,
     /// An unattended service offers the API only. The phone page needs someone at the terminal.
     headless: bool,
+    /// Set once Boubou is stopping: nothing new reaches the model.
+    closing: Arc<AtomicBool>,
 }
 
 impl Desk {
+    fn closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
     fn seat(self: &Arc<Self>, visit: bool) -> Option<Seat> {
         let seat = (!self.seated.swap(true, Ordering::SeqCst)).then(|| Seat(Arc::clone(self)))?;
         self.visiting.store(visit, Ordering::SeqCst);
@@ -156,10 +167,15 @@ impl Desk {
                 connected: Box::new(live.clone()),
                 answer,
             };
-            self.asks
-                .upgrade()
-                .context("Server stopped")?
-                .join(robot, waiter);
+            // Once Boubou stops, nobody asks: the caller says that it is stopping.
+            match self.asks.upgrade() {
+                Some(asks) if !self.closing() => asks.join(robot, waiter),
+                _ => {
+                    let (stream, _) = client.lock().unwrap().take().context("The robot left")?;
+                    socket.set_nonblocking(false)?;
+                    return Ok((stream, None));
+                }
+            }
             let allowed = loop {
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() || !live() {
@@ -205,6 +221,9 @@ impl Desk {
         let until = Instant::now() + QUEUE_WAIT;
         let mut buffer = [0; 1024];
         while self.line.lock().unwrap().front() != Some(&me) {
+            if self.closing() {
+                return Ok(Err(Refusal::ShuttingDown));
+            }
             if Instant::now() >= until {
                 return Ok(Err(Refusal::QueueTimeout));
             }
@@ -214,6 +233,9 @@ impl Desk {
             } else {
                 ensure!(pass(program, request, &mut buffer)?, "The program left");
             }
+        }
+        if self.closing() {
+            return Ok(Err(Refusal::ShuttingDown));
         }
         Ok(Ok(turn))
     }
@@ -781,9 +803,24 @@ pub struct Door {
     input: RefCell<approval::Input>,
     menu: RefCell<approval::Menu>,
     headless: bool,
-    /// Lets tests see the line without holding a request's place.
-    #[cfg(test)]
+    /// Tells the desk, and the thread that admits connections, that Boubou is stopping.
+    closing: Arc<AtomicBool>,
+    admitting: RefCell<Option<thread::JoinHandle<()>>>,
+    /// Every admitted request holds the desk, so stopping can wait for them. Also lets tests see
+    /// the line without holding a request's place.
     desk: Weak<Desk>,
+}
+
+impl Drop for Door {
+    fn drop(&mut self) {
+        self.stop_admission();
+        // Give admitted requests the moment they need to say so, before the runner stops and
+        // the process exits. A request already at the runner may take all of it.
+        let until = Instant::now() + LEAVING;
+        while self.desk.strong_count() > 0 && Instant::now() < until {
+            thread::sleep(ADMITTING);
+        }
+    }
 }
 
 impl Door {
@@ -959,14 +996,26 @@ impl Door {
             approvals: approvals.clone(),
             asks: Arc::downgrade(&asks),
             headless,
+            closing: Arc::default(),
         });
-        #[cfg(test)]
+        let closing = desk.closing.clone();
         let weak = Arc::downgrade(&desk);
         let (admitted, arrivals) = mpsc::channel();
-        thread::Builder::new()
+        // Waiting without blocking lets the thread see Boubou stop, then close the listener.
+        listener.set_nonblocking(true)?;
+        let admitting = thread::Builder::new()
             .name("boubou-serve".into())
             .spawn(move || {
-                for stream in listener.incoming().flatten() {
+                while !desk.closing() {
+                    let Ok((stream, _)) = listener.accept() else {
+                        // Also out of file descriptors: try again shortly.
+                        thread::sleep(ADMITTING);
+                        continue;
+                    };
+                    // macOS gives an accepted socket the listener's nonblocking mode.
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
                     // Every request in progress holds the desk.
                     if Arc::strong_count(&desk) > MAX_REQUESTS {
                         continue;
@@ -990,9 +1039,21 @@ impl Door {
             input: RefCell::default(),
             menu: RefCell::default(),
             headless,
-            #[cfg(test)]
+            closing,
+            admitting: RefCell::new(Some(admitting)),
             desk: weak,
         })
+    }
+
+    /// Admits no one new and releases the port. Requests already admitted, and robots still
+    /// waiting for an answer, are told that Boubou is stopping.
+    fn stop_admission(&self) {
+        // Before the questions go, so that a waiting robot is not told it was denied.
+        self.closing.store(true, Ordering::SeqCst);
+        self.asks.0.lock().unwrap().clear();
+        if let Some(admitting) = self.admitting.take() {
+            let _ = admitting.join();
+        }
     }
 
     /// Waits for the next browser, calling `idle` meanwhile so the model's session stays alive.
@@ -1119,7 +1180,7 @@ impl Door {
             }
             idle()?;
         }
-        self.asks.0.lock().unwrap().clear();
+        self.stop_admission();
         Ok(None)
     }
 
@@ -1573,6 +1634,7 @@ enum Refusal {
     BodyTooLarge,
     UploadTimeout,
     RunnerUnavailable,
+    ShuttingDown,
 }
 
 impl Refusal {
@@ -1667,13 +1729,18 @@ impl Refusal {
                 "runner_unavailable",
                 "The voice runner is not answering. Try again later, or ask the owner to restart boubou serve.",
             ),
+            Self::ShuttingDown => (
+                "503 Service Unavailable",
+                "shutting_down",
+                "boubou serve is stopping. Try again after it restarts.",
+            ),
         };
         let kind = match self {
             Self::TlsRequired | Self::DeviceDenied | Self::VoiceAccessDenied => "permission_error",
             Self::InvalidKey => "authentication_error",
             Self::Busy => "conflict_error",
             Self::QueueFull => "rate_limit_error",
-            Self::QueueTimeout | Self::RunnerUnavailable => "server_error",
+            Self::QueueTimeout | Self::RunnerUnavailable | Self::ShuttingDown => "server_error",
             _ => "invalid_request_error",
         };
         let headers = match self {
@@ -1791,6 +1858,9 @@ fn answer(
             Err(reason) => return refuse(reason, &mut stream),
             Ok(access) => access,
         };
+        if desk.closing() {
+            return refuse(Refusal::ShuttingDown, &mut stream);
+        }
         // Reads need no seat. A text waits for the texts before it. A visitor never waits.
         let mut json =
             |body: &str| respond(&mut stream, "200 OK", "application/json", cors, Some(body));
@@ -1882,6 +1952,10 @@ fn answer(
             Access::DeviceApproval(robot) => {
                 let allowed;
                 (stream, allowed) = desk.lets_in(robot, stream, socket, &mut early)?;
+                // Stopping discards the question, which is not a denial.
+                if desk.closing() {
+                    return refuse(Refusal::ShuttingDown, &mut stream);
+                }
                 if allowed.is_none() {
                     return refuse(Refusal::DeviceDenied, &mut stream);
                 }
@@ -1893,6 +1967,10 @@ fn answer(
         request.extend(early);
         if approval.as_ref().is_some_and(|a| !a.allows()) {
             return refuse(Refusal::DeviceDenied, &mut stream);
+        }
+        // Boubou may have stopped while the robot waited for an answer.
+        if desk.closing() {
+            return refuse(Refusal::ShuttingDown, &mut stream);
         }
         let Some(_seat) = desk.seat(true) else {
             return refuse(Refusal::Busy, &mut stream);
@@ -1945,9 +2023,18 @@ fn answer(
         }
         _ => return respond(&mut stream, "404 Not Found", "text/html", cors, Some("")),
     };
+    if desk.closing() {
+        let status = "503 Service Unavailable";
+        return respond(&mut stream, status, "text/html", cors, Some(""));
+    }
     let Some(seat) = desk.seat(true) else {
         return respond(&mut stream, "409 Conflict", "text/html", cors, Some(""));
     };
+    // Boubou may have stopped waiting for phones since the check above.
+    if desk.closing() {
+        let status = "503 Service Unavailable";
+        return respond(&mut stream, status, "text/html", cors, Some(""));
+    }
     write!(
         stream,
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
@@ -4160,7 +4247,7 @@ mod tests {
         ] {
             let modular = api.is_some();
             let service = api.map_or(LIQUID, Service::Modular);
-            let (_, links) =
+            let (_door, links) =
                 Door::bind(0, &cache, network, service, None, require_key, false).unwrap();
             let guide = links.guide(&Ink::default(), 80, &[]).join("\n");
             let key = key(&links.here);
@@ -4770,6 +4857,26 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_that_arrives_as_boubou_stops_is_told_to_come_back() {
+        let (door, link) = local();
+        let early = TcpStream::connect(address(&link)).unwrap();
+        // Wait until it holds the desk, so that stopping finds it admitted.
+        let desk = door.desk.upgrade().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&desk) < 3 {
+            assert!(Instant::now() < deadline, "The phone was never admitted");
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(desk);
+        let stopped = AtomicBool::new(true);
+        assert!(door.next_guest(&stopped, || Ok(())).unwrap().is_none());
+        let talk = format!("GET /talk?key={} HTTP/1.1\r\n{UPGRADE}\r\n", key(&link));
+        let answer = exchange(early, &talk);
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        assert!(door.arrivals.try_recv().is_err());
+    }
+
+    #[test]
     fn stopping_boubou_discards_pending_approvals_without_waiting_for_a_key() {
         let cache = cache();
         let (door, link) = lan(&cache, offers(model_server()), false);
@@ -4785,8 +4892,11 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        api_refusal(&exchange(robot, ""), 403, "device_denied");
+        // Stopping is not a denial, and admits no one new.
+        api_refusal(&exchange(robot, ""), 503, "shutting_down");
         assert_eq!(door.approvals.get(WS), None);
+        let refused = TcpStream::connect(address(&link)).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
         fs::remove_dir_all(cache).unwrap();
     }
 
