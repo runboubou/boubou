@@ -155,6 +155,15 @@ async def check_failures(voice, post, unit, name):
                 speaker = "Ryan" if name == "Default" else name
                 assert calls == [(text, speaker) for text in parts] + [("Next.", "Ryan")], calls
                 assert unit.output_queue.empty()
+        # Text that looks like Rich markup is read as written, once.
+        for stream in (False, True):
+            calls.clear()
+            text = "Keep [/red] and [bold] as written."
+            task, _, received = post(input=text, response_format="pcm", stream=stream)
+            await task
+            head = received.get_nowait()
+            audio = b"".join(received.get_nowait()["body"] for _ in range(received.qsize()))
+            assert head["status"] == 200 and audio == complete and calls == [(text, "Ryan")], calls
     finally:
         voice.stop_event.set()
         await asyncio.to_thread(worker.join, 3)
@@ -438,6 +447,8 @@ async def check(handler, names, folder, language):
     for fields in ({}, {"response_key": "direct"}, {"cancel_generation": scope.generation}):
         assert list(voice.process(TTSInput(text="Hello.", **fields))) == [startup]
         assert voice.cancel_scope is scope
+    # A reply is plain text. The pinned voices print it as Rich markup, which must not fail it.
+    assert list(voice.process(TTSInput(text="Hello [/red] [bold.", response_key="direct"))) == [startup]
     scope.cancel()
     scope.reset()
     assert not list(voice.process(TTSInput(text="Old.", cancel_generation=0)))
