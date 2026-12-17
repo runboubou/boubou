@@ -1,3 +1,4 @@
+use super::queue::{AHEAD, CHUNK};
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -163,7 +164,7 @@ fn the_end_waits_for_queued_and_unqueued_audio() {
     let mut talk = Conversation::new(now);
     let mut sink = FakeSink::default();
     run(&mut talk, &mut sink, &[created("a")], now);
-    talk.chunks.push_back(vec![3; 6 * 24_000]);
+    talk.queue.push(vec![3; 6 * 24_000]);
     // The end arrives while the speaker is empty and audio still waits here.
     run(&mut talk, &mut sink, &[done("a", "completed")], now);
     assert!(!talk.idle(&sink).unwrap());
