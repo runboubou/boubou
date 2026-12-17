@@ -165,7 +165,9 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     _progress.indeterminate = !total;
     if (total) {
         _progress.doubleValue = (double)done / total;
-        _amount.stringValue = [NSString stringWithFormat:@"%.2f of %.2f GB", done / 1e9, total / 1e9];
+        _amount.stringValue = [NSString stringWithFormat:@"%@ of %@",
+            [NSByteCountFormatter stringFromByteCount:done countStyle:NSByteCountFormatterCountStyleFile],
+            [NSByteCountFormatter stringFromByteCount:total countStyle:NSByteCountFormatterCountStyleFile]];
         _percent.stringValue = [NSString stringWithFormat:@"%.0f%%", 100. * done / total];
     } else {
         _amount.stringValue = _percent.stringValue = @"";
