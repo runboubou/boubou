@@ -602,6 +602,7 @@ fn script(name: &str) -> Script {
         | "new_epoch_after_boubou_restart.json"
         | "new_epoch_after_load.json" => (vec![], &[], &[]),
         "ask_and_answer.json" => (vec![reply(&[], "41", &[])], &[], &[]),
+        "empty_reply_falls_back.json" => (vec![reply(ALL, "", &[])], &[], &["Are you there?"]),
         "non_ascii_round_trip.json" => (
             vec![reply(ALL, "Ça va. Café? 你好 😀", &[])],
             &[],
@@ -666,7 +667,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 9);
+    assert_eq!(names.len(), 10);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
