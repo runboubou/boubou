@@ -1018,6 +1018,7 @@ def end_input_on_request():
     ignores audio until the client clears or commits.
     """
     import base64
+    from fractions import Fraction
 
     import numpy as np
     from speech_to_speech.api.openai_realtime import runtime_config, service, websocket_router as router
@@ -1031,7 +1032,7 @@ def end_input_on_request():
     boundary, release, clear = object(), object(), object()
     dispatch, process, session_end = router._dispatch_client_event, VADHandler.process, VADHandler.on_session_end
     create, pipeline = RuntimeConfig.create_response_enabled, RealtimeService.dispatch_pipeline_event
-    unregister, held = RealtimeService.unregister, {}  # Bytes of manual input per session, None past the limit.
+    unregister, held = RealtimeService.unregister, {}  # Seconds of manual input per session, None past the limit.
     limit = 60  # Seconds of input one manual turn may hold.
 
     def manual(config):
@@ -1076,19 +1077,19 @@ def end_input_on_request():
         state = unit.service._state(session_id)
         config = state.runtime_config
         kind = raw.get("type")
-        if not manual(config) or kind in ("input_audio_buffer.clear", "input_audio_buffer.commit") or (
+        if not manual(config) or kind == "input_audio_buffer.clear" or (
                 kind == "boubou.input_audio_boundary" and transport_kind == "websocket"):
-            held.pop(session_id, None)  # Collection starts over.
+            held.pop(session_id, None)  # Collection starts over. A boundary submits like a commit.
         elif kind == "input_audio_buffer.append":
             size = held.get(session_id, 0)
             if size is None:
                 return  # Past the limit: ignore the rest until the client clears or commits.
-            try:
-                size += len(base64.b64decode(raw.get("audio")))
+            rate = getattr(config.session.audio.input.format, "rate", None) or PIPELINE_SAMPLE_RATE
+            try:  # 16-bit samples, timed at the rate they arrive at.
+                size += Fraction(len(base64.b64decode(raw.get("audio"))), 2 * rate)
             except (TypeError, ValueError):
                 pass  # Upstream reports audio it cannot decode.
-            rate = getattr(config.session.audio.input.format, "rate", None) or PIPELINE_SAMPLE_RATE
-            if size > 2 * limit * rate:  # 16-bit samples at the client's rate.
+            if size > limit:
                 # One sample over discards the whole turn. No prefix or tail reaches the model.
                 held[session_id] = None
                 discard(unit, state, config)
@@ -1109,6 +1110,9 @@ def end_input_on_request():
         if kind == "input_audio_buffer.commit" and manual(config):
             # Less than one 32 ms VAD chunk is empty, as upstream counts it.
             chunks, error = unit.service.handle_audio_commit(session_id)
+            if error is None or held.get(session_id) is None:
+                # Collection starts over, except after a short commit, which keeps its samples.
+                held.pop(session_id, None)
             for chunk in chunks:
                 unit.input_queue.put((chunk, config))
             if error is not None:

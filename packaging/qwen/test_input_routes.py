@@ -260,7 +260,9 @@ async def manual_limit():
     await runner.dispatch({"type": "session.update", "session": manual})
     audio_format = runner.service._state(runner.session).runtime_config.session.audio.input.format
     limit = 60 * (getattr(audio_format, "rate", None) or 16000)
-    await runner.append(1000, limit)
+    await runner.append(1000, 511)
+    await runner.dispatch({"type": "input_audio_buffer.commit", "event_id": "short"})  # Too short, but kept.
+    await runner.append(1000, limit - 511)
     await runner.dispatch({"type": "input_audio_buffer.commit"})
     await runner.append(2000, limit - 512)
     await runner.append(2000, 513)  # One sample over.
@@ -269,10 +271,11 @@ async def manual_limit():
     await runner.append(-1000, 4 * 512)
     await runner.dispatch({"type": "input_audio_buffer.commit"})
     sent = [event for call in runner.transport.send_events.await_args_list for event in call.args[0]]
-    assert [event.type for event in sent] == ["session.updated", "error", "error"], sent
-    assert sent[1].error.code == "input_audio_buffer_too_long", sent[1]
-    assert "input_audio_buffer_commit_empty" in (sent[2].error.type, sent[2].error.code), sent[2]
-    assert sent[2].error.event_id == "over", sent[2]
+    assert [event.type for event in sent] == ["session.updated", "error", "error", "error"], sent
+    assert [event.error.event_id for event in sent[1:]] == ["short", None, "over"], sent
+    assert sent[2].error.code == "input_audio_buffer_too_long", sent[2]
+    for error in sent[1], sent[3]:
+        assert "input_audio_buffer_commit_empty" in (error.error.type, error.error.code), error
     (first, second), _ = runner.run()
     assert abs(len(first.audio) - 60 * 16000) <= 512, len(first.audio)  # The whole minute, at the VAD's rate.
     heard = first.audio[first.audio != 0]
