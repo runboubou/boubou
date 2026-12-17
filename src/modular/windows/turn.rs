@@ -23,9 +23,9 @@ const STALL: Duration = Duration::from_secs(120);
 /// How long the runner may take to report speech in a delivered take. It says
 /// nothing about a take in which it hears none.
 const SPEECH_WAIT: Duration = Duration::from_secs(5);
-/// How long a take with speech may wait for its reply, which the runner
-/// announces with its first audio. Shorter than `STALL`, so a take that never
-/// gets a reply does not end the session.
+/// How long the runner may be silent while it owes a reply to a take. It
+/// announces the reply with its first audio. Shorter than `STALL`, so a take
+/// that never gets a reply does not end the session.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
 /// Where reply audio goes: the Windows speaker, or a recorder in tests.
@@ -160,12 +160,67 @@ pub(in crate::windows) enum Output {
     Interrupted,
 }
 
-/// A delivered take without its reply yet. The runner refuses another request
-/// while it prepares that reply.
-struct Take {
-    /// The item the runner opened for the take's speech.
-    item: Option<String>,
-    until: Instant,
+/// Delivered takes that the runner may still answer. It refuses another request
+/// while it prepares a reply, and can owe several.
+#[derive(Default)]
+struct Takes {
+    /// The wait for speech in the last take ends here.
+    unheard: Option<Instant>,
+    /// Items with speech and no final transcription yet.
+    items: Vec<String>,
+    /// Transcriptions with words whose reply has not been created.
+    owed: usize,
+    /// The wait for `items` and `owed` ends here.
+    until: Option<Instant>,
+}
+
+impl Takes {
+    fn waiting(&self) -> bool {
+        self.unheard.is_some() || !self.items.is_empty() || self.owed > 0
+    }
+
+    /// `asked` means that a typed request still waits for its own reply.
+    fn follow(&mut self, event: &Value, asked: bool, now: Instant) {
+        let item = event["item_id"].as_str();
+        match (event["type"].as_str().unwrap_or_default(), item) {
+            ("input_audio_buffer.speech_started", Some(item)) => {
+                self.unheard = None;
+                self.items.push(item.to_owned());
+                // New speech cancels every reply the runner was preparing. An
+                // item still being transcribed keeps its turn.
+                self.owed = 0;
+            }
+            ("conversation.item.input_audio_transcription.completed", Some(item)) => {
+                let words = event["transcript"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty());
+                if self.end(item) && words {
+                    self.owed += 1;
+                }
+            }
+            ("conversation.item.input_audio_transcription.failed", Some(item)) => {
+                self.end(item);
+            }
+            ("response.created", _) if !asked => self.owed = self.owed.saturating_sub(1),
+            _ => {}
+        }
+        self.until = Some(now + ANSWER_WAIT);
+    }
+
+    /// Whether the item was still being transcribed.
+    fn end(&mut self, item: &str) -> bool {
+        let before = self.items.len();
+        self.items.retain(|open| open != item);
+        self.items.len() < before
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.unheard.take_if(|until| *until <= now);
+        if self.until.take_if(|until| *until <= now).is_some() {
+            self.items.clear();
+            self.owed = 0;
+        }
+    }
 }
 
 /// One private runner session, and the only reader of its events. Replies play
@@ -174,7 +229,7 @@ pub(in crate::windows) struct Conversation {
     reply: Reply,
     /// A typed request was sent and no reply has been created since.
     awaiting: bool,
-    take: Option<Take>,
+    takes: Takes,
     /// Replies created and not yet ended, muted or not. The reader reports no
     /// end for a muted reply, so ends are tracked here from the raw ids.
     open: Vec<String>,
@@ -193,7 +248,7 @@ impl Conversation {
         Self {
             reply: Reply::default(),
             awaiting: false,
-            take: None,
+            takes: Takes::default(),
             open: Vec::new(),
             chunks: VecDeque::new(),
             offset: 0,
@@ -207,7 +262,7 @@ impl Conversation {
     /// No reply is awaited, open or queued, and the speaker has drained.
     pub(in crate::windows) fn idle(&self, sink: &impl Sink) -> Result<bool> {
         Ok(!self.awaiting
-            && self.take.is_none()
+            && !self.takes.waiting()
             && self.open.is_empty()
             && self.chunks.is_empty()
             && sink.pending_samples().map_err(playback)? == 0)
@@ -256,10 +311,8 @@ impl Conversation {
     /// A recording was delivered. The runner answers it unasked, unless it hears
     /// no words.
     pub(in crate::windows) fn take_sent(&mut self, now: Instant) {
-        self.take = Some(Take {
-            item: None,
-            until: now + SPEECH_WAIT,
-        });
+        self.takes.unheard = Some(now + SPEECH_WAIT);
+        self.last_progress = now;
     }
 
     /// The player released the talk key. Replies created from now on play.
@@ -296,7 +349,7 @@ impl Conversation {
             self.last_progress = now;
             output = self.apply(event, sink, now)?;
         }
-        self.take.take_if(|take| take.until <= now);
+        self.takes.expire(now);
         let pending = sink.pending_samples().map_err(playback)?;
         if pending < self.scheduled {
             self.last_progress = now;
@@ -333,7 +386,7 @@ impl Conversation {
         sink: &mut impl Sink,
         now: Instant,
     ) -> Result<Option<Output>> {
-        self.follow_take(event, now);
+        self.takes.follow(event, self.awaiting, now);
         let id = event["response"]["id"].as_str();
         let kind = event["type"].as_str().unwrap_or_default();
         match (kind, id) {
@@ -374,35 +427,6 @@ impl Conversation {
             // Ends are tracked from the raw ids above.
             Some(ReplyEvent::Done) | None => None,
         })
-    }
-
-    /// Ends the wait for a take once its reply exists or none will come. Events
-    /// of an earlier take do not count, so its own speech must come first.
-    fn follow_take(&mut self, event: &Value, now: Instant) {
-        let Some(take) = &mut self.take else {
-            return;
-        };
-        let item = event["item_id"].as_str();
-        let own = take.item.is_some() && take.item.as_deref() == item;
-        let over = match event["type"].as_str().unwrap_or_default() {
-            "input_audio_buffer.speech_started" => {
-                take.item = item.map(str::to_owned);
-                take.until = now + ANSWER_WAIT;
-                false
-            }
-            // The reply to a typed request can still come first.
-            "response.created" => take.item.is_some() && !self.awaiting,
-            "conversation.item.input_audio_transcription.failed" => own,
-            "conversation.item.input_audio_transcription.completed" => {
-                own && event["transcript"]
-                    .as_str()
-                    .is_none_or(|text| text.trim().is_empty())
-            }
-            _ => false,
-        };
-        if over {
-            self.take = None;
-        }
     }
 
     /// Sends one typed turn on an idle session and plays until the session is idle again.
