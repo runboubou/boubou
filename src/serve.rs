@@ -77,6 +77,8 @@ const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
 const MAX_MESSAGE: usize = 1 << 16;
 /// Bound the initial request and the parts of a runner response kept for parsing.
 const MAX_HTTP_HEAD: usize = 8192;
+/// Header fields in one request head.
+const MAX_HEADERS: usize = 64;
 /// Connections answered at once. Beyond this, a new connection is closed unread.
 const MAX_REQUESTS: usize = 32;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1728,6 +1730,8 @@ enum Refusal {
     Method(&'static str),
     Upgrade,
     Framing,
+    /// The request head is over [`MAX_HTTP_HEAD`] bytes or [`MAX_HEADERS`] fields.
+    LongHead,
     TlsRequired,
     DeviceDenied,
     VoiceAccessDenied,
@@ -1768,6 +1772,11 @@ impl Refusal {
                 "400 Bad Request",
                 "invalid_request",
                 "Use a WebSocket client for /v1/realtime and HTTP for other routes.",
+            ),
+            Self::LongHead => (
+                "400 Bad Request",
+                "invalid_request",
+                "Send a request head of at most 8 KiB with at most 64 header fields.",
             ),
             Self::Framing => (
                 "400 Bad Request",
@@ -1912,18 +1921,27 @@ fn answer(
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut request = Vec::new();
     let mut headers;
+    // A body can arrive in the same read as the head, so only the head counts.
+    // Without a parsed head, answer any page and any HEAD request as the API would.
+    let long = |mut stream, head_only| {
+        Refusal::LongHead.send(&mut stream, API_CORS, head_only)?;
+        let _ = finish_refused_upload(socket);
+        Ok(None)
+    };
     let (parsed, head) = loop {
         let mut chunk = [0; 1024];
         let read = stream.read(&mut chunk)?;
-        ensure!(
-            read > 0 && request.len() + read <= MAX_HTTP_HEAD && Instant::now() < deadline,
-            "Not an HTTP request"
-        );
+        ensure!(read > 0 && Instant::now() < deadline, "Not an HTTP request");
         request.extend_from_slice(&chunk[..read]);
-        headers = [httparse::EMPTY_HEADER; 64];
+        headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut parsed = httparse::Request::new(&mut headers);
-        if let httparse::Status::Complete(head) = parsed.parse(&request)? {
-            break (parsed, head);
+        match parsed.parse(&request) {
+            Ok(httparse::Status::Complete(head)) if head <= MAX_HTTP_HEAD => break (parsed, head),
+            Ok(httparse::Status::Partial) if request.len() < MAX_HTTP_HEAD => {}
+            Ok(_) | Err(httparse::Error::TooManyHeaders) => {
+                return long(stream, request.starts_with(b"HEAD "));
+            }
+            Err(error) => return Err(error.into()),
         }
     };
     let method = parsed.method.unwrap_or_default();
@@ -2995,7 +3013,7 @@ mod tests {
             );
         }
         let unfinished = format!("GET / HTTP/1.1\r\nCookie: {}", "x".repeat(9000));
-        assert_eq!(request(&link, &unfinished), "");
+        api_refusal(&request(&link, &unfinished), 400, "invalid_request");
     }
 
     #[test]
@@ -5752,6 +5770,61 @@ mod tests {
         let wrong = models.replace(key, "wrong");
         api_error(&request(link, &wrong), 401, "invalid_api_key");
         assert!(door.asks.is_empty());
+    }
+
+    #[test]
+    fn a_request_head_up_to_the_limits_is_answered_and_a_longer_one_refused() {
+        let (_door, link) = local();
+        let key = key(&link);
+        // A head of exactly `len` bytes, padded in its last field, then `body`.
+        let head = |len: usize, fields: usize, body: &str| {
+            let mut text = format!("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer {key}\r\n");
+            for n in 2..fields {
+                text.push_str(&format!("X-{n}: 1\r\n"));
+            }
+            let pad = len - text.len() - "X-Pad: \r\n\r\n".len();
+            format!("{text}X-Pad: {}\r\n\r\n{body}", "x".repeat(pad))
+        };
+        // Sent in two parts, so that a read ends past 8 KiB inside a head that fits.
+        let split = |text: &str| {
+            let mut stream = TcpStream::connect(address(&link)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(&text.as_bytes()[..100]).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            exchange(stream, &text[100..])
+        };
+        let ok = |text: &str| {
+            request(&link, text).starts_with("HTTP/1.1 200 ")
+                && split(text).starts_with("HTTP/1.1 200 ")
+        };
+        assert!(ok(&head(MAX_HTTP_HEAD - 1, 2, "")));
+        assert!(ok(&head(MAX_HTTP_HEAD, 2, "")));
+        // Body bytes read with the head do not count toward it.
+        assert!(ok(&head(MAX_HTTP_HEAD - 10, 2, &"b".repeat(3000))));
+        assert!(ok(&head(1024, MAX_HEADERS, "")));
+        for text in [
+            head(MAX_HTTP_HEAD + 1, 2, ""),
+            head(1024, MAX_HEADERS + 1, ""),
+        ] {
+            for refused in [request(&link, &text), split(&text)] {
+                api_error(&refused, 400, "invalid_request");
+                assert!(refused.contains("at most 8 KiB"), "{refused}");
+            }
+        }
+        let quiet = head(1024, MAX_HEADERS + 1, "").replacen("GET", "HEAD", 1);
+        let (_, body) = request(&link, &quiet)
+            .split_once("\r\n\r\n")
+            .map(|(h, b)| (h.to_string(), b.to_string()))
+            .unwrap();
+        assert!(body.is_empty(), "{body}");
+        // A head that never ends is refused once it is too long to be one.
+        let endless = format!(
+            "GET /v1/models HTTP/1.1\r\nX-Pad: {}",
+            "x".repeat(MAX_HTTP_HEAD)
+        );
+        api_refusal(&request(&link, &endless), 400, "invalid_request");
     }
 
     #[test]

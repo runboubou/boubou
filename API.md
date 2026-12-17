@@ -186,7 +186,7 @@ With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets it
 
 Audio POSTs take turns in arrival order. Up to eight can wait behind the active one. A ninth gets `429 queue_full` with `Retry-After: 1`, and a POST still waiting after 30 seconds gets `503 queue_timeout`. Neither reaches the voice runner, so you can send the request again. While a Realtime visit or phone call is live, an audio POST gets `409 busy` instead of waiting.
 
-Boubou answers up to 32 connections at once, including requests waiting their turn, uploads, Realtime sessions, a phone call and robots waiting for approval. It closes a further connection without reading it or answering, so open fewer connections and retry after one ends. Each request head must arrive within 5 seconds, without a pause of 2 seconds, and fit in 8 KiB. Otherwise Boubou closes the connection.
+Boubou answers up to 32 connections at once, including requests waiting their turn, uploads, Realtime sessions, a phone call and robots waiting for approval. It closes a further connection without reading it or answering, so open fewer connections and retry after one ends. Each request head must arrive within 5 seconds, without a pause of 2 seconds, or Boubou closes the connection. A head over 8 KiB or with more than 64 header fields gets `400 invalid_request`. Body bytes sent with the head do not count toward its size.
 
 Once a POST has its turn, its body must keep moving. If the body stops for 30 seconds before it is complete, Boubou answers `408 upload_timeout` and the voice runner never gets the whole request. Time spent waiting in line does not count. A reply that is not streamed, and every transcription, arrives only when the work is done, so Boubou waits for it. The voice runner answers `504 runner_timeout` instead if a reading produces no new audio for 300 seconds before any audio is sent. A recognition has no time limit, because the runner cannot stop it safely partway. If the client leaves before recognition starts, the runner stops decoding or waiting and does not recognize the recording. Once a reply has started, if it stops for 300 seconds, Boubou closes the connection, so a streamed reply ends without its last chunk.
 
@@ -277,13 +277,13 @@ If cleanup takes more than 10 seconds, the runner stops and the connection close
 
 ## Request errors
 
-Boubou checks the route, method and upgrade, then the transport, credentials and voice access, before asking for approval or reserving the model. Refusals that a restart would not change, a Liquid profile's `unsupported_profile` and a private voice's `voice_access_denied`, come before `shutting_down`. When the gateway refuses a request, read `error.code` in the JSON response. This includes paths outside `/v1` and a refused phone connection. A `HEAD` response has no body. Errors from the model server can have a different format.
+Boubou checks the size of the request head, then the route, method and upgrade, then the transport, credentials and voice access, before asking for approval or reserving the model. Refusals that a restart would not change, a Liquid profile's `unsupported_profile` and a private voice's `voice_access_denied`, come before `shutting_down`. When the gateway refuses a request, read `error.code` in the JSON response. This includes paths outside `/v1` and a refused phone connection. A `HEAD` response has no body. Errors from the model server can have a different format.
 
 | Status and code | What to do |
 |---|---|
 | 404 `not_found` | Check the path. API paths start with `/v1`. For a robot without a key, check that the model offers Realtime. |
 | 405 `method_not_allowed` | Use the method in `Allow`. |
-| 400 `invalid_request` | Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check body framing. For speech, send a UTF-8 JSON object with finite numbers and each field at most once. For transcription, send valid multipart with one `file` part and each setting at most once. Correct the type of the field in `error.param`, such as `voice` as a string and `strict_voice` as a boolean. |
+| 400 `invalid_request` | Keep the request head within 8 KiB and 64 header fields. Use a WebSocket upgrade for Realtime only. For an [audio POST](#audio-posts), check body framing. For speech, send a UTF-8 JSON object with finite numbers and each field at most once. For transcription, send valid multipart with one `file` part and each setting at most once. Correct the type of the field in `error.param`, such as `voice` as a string and `strict_voice` as a boolean. |
 | 400 `invalid_input` | Put nonblank text in `input`. |
 | 400 `invalid_format` | Set `response_format` to `wav` or `pcm` for speech, or `json`, `text` or `verbose_json` for transcription. |
 | 400 `invalid_audio` | Send the recording as WAV, FLAC, Ogg or MP3 in the `file` part, sampled at up to 192 kHz with up to 8 channels. |
