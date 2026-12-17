@@ -641,7 +641,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
     assert!(owner.connect(budget).is_err());
     if name == "session-busy" {
         // The runner never lets go. The last attempt may also time out.
-        failure(owner.reconnect(Duration::from_secs(1)), "", secrets);
+        failure(owner.reconnect(Duration::from_secs(3)), "", secrets);
         return Ok(());
     }
     if name == "session-replaced" {
