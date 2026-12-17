@@ -2019,11 +2019,37 @@ fn tail(path: &Path) -> std::io::Result<String> {
     Ok(text.chars().skip(skip).collect())
 }
 
-/// Replaces the home folder and the user name in `text`.
+/// Replaces the home folder and the user name in `text`. On Windows both can also appear
+/// under the short name the file system keeps for older programs, such as `JOHNSM~1`.
 fn anonymous(text: &str) -> String {
     let Some(home) = dirs::home_dir() else {
         return text.into();
     };
+    let text = without(text, &home);
+    #[cfg(windows)]
+    let text = match short(&home) {
+        Some(short) if short != home => without(&text, &short),
+        _ => text,
+    };
+    text
+}
+
+/// The short 8.3 form of an existing path. It equals `path` where Windows keeps none.
+#[cfg(windows)]
+fn short(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut short = vec![0; 32_768];
+    // SAFETY: path is terminated, and the buffer's capacity is in UTF-16 code units.
+    let length =
+        unsafe { GetShortPathNameW(path.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
+    let short = short.get(..length as usize).filter(|s| !s.is_empty())?;
+    Some(std::ffi::OsString::from_wide(short).into())
+}
+
+fn without(text: &str, home: &Path) -> String {
     let text = text.replace(&*home.to_string_lossy(), "~");
     let Some(user) = home
         .file_name()
