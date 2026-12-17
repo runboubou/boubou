@@ -240,7 +240,7 @@ impl Owner {
             .as_mut()
             .context("No decision folder.")?
             .prepare(offline);
-        Ok(move |progress| prepare(&super::decision::package(), progress))
+        Ok(move |progress: &dyn Fn(u64, u64)| prepare(&super::decision::package(), progress))
     }
 
     pub(crate) fn cancel_decision_check(&mut self) {
