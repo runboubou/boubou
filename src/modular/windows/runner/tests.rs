@@ -494,16 +494,16 @@ fn held_take() -> Vec<i16> {
     (0..8_000).map(|i| (i % 200) as i16 + 1).collect()
 }
 
-/// Real-time key edges that begin once the console shows the first reply text:
-/// a tap at once, then a take held from 300 to 800 milliseconds.
+/// Real-time key edges that begin once `start` says so: a tap at once, then a take
+/// held from 300 to 800 milliseconds.
 struct Gated {
-    out: Shared,
+    start: Box<dyn Fn() -> bool>,
     hands: Option<Scripted>,
 }
 
 impl Hands for Gated {
     fn edge(&mut self, now: Instant) -> Option<Edge> {
-        if self.hands.is_none() && self.out.text().contains("One") {
+        if self.hands.is_none() && (self.start)() {
             let ms = Duration::from_millis;
             let mut hands = Scripted::new(now);
             hands.edges.extend([
@@ -799,9 +799,11 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         // A tap interrupts the typed reply and sends nothing. A held take is
         // heard and answered. Typed input closes once the answer has printed.
         let out = Shared::default();
+        // The key goes down once the console shows the first reply text.
+        let shown = out.clone();
         let mut voice = Held::new(
             Gated {
-                out: out.clone(),
+                start: Box::new(move || shown.text().contains("One")),
                 hands: None,
             },
             capture(),
@@ -836,7 +838,16 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
     } else if name == "session-link" {
         // The typed line and the end of input wait until the game has gone.
         let (mut game, player, mut out) = waited.take().unwrap();
-        console::game::hand_over(&mut game, owner)?;
+        console::game::hand_over(&mut game, owner, true)?;
+        let speak = case.join("mailbox/speak");
+        let mut voice = Held::new(
+            Gated {
+                start: Box::new(move || speak.exists()),
+                hands: None,
+            },
+            capture(),
+            SOURCE,
+        );
         let (lines, input) = std::sync::mpsc::channel();
         lines.send(Ok("Count to two.".to_owned()))?;
         drop(lines);
@@ -844,7 +855,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
             &mut game,
             owner,
             &mut speaker,
-            &mut None::<Held<Gated>>,
+            &mut voice,
             &input,
             &mut out,
             Instant::now,
@@ -855,11 +866,17 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         assert!(out.contains("Game link: example 1 is waiting."), "{out}");
         assert!(out.contains("Game link: Linked with example 1"), "{out}");
         assert!(out.contains("\nMara: One, two.\n"), "{out}");
+        assert!(out.contains("Game link: Hold Right Ctrl"), "{out}");
+        assert!(
+            out.contains("\nYou: Come with me.\nMara: One, two.\n"),
+            "{out}"
+        );
         assert!(!out.contains("Press Enter"), "{out}");
         assert!(out.ends_with("\nOne, two.\n"), "{out}");
         turn();
         turn();
-        // The game's own line comes between the two replies.
+        turn();
+        // The game's own line comes between its two replies.
         pcm.splice(7_206..7_206, [3; 10]);
     } else if name == "session-interrupt" {
         // The key is pressed once the reply has started to speak.
@@ -946,7 +963,7 @@ impl FixtureGame {
     fn status(&mut self) -> Result<()> {
         self.send(
             serde_json::json!({"t":"status","ack":0,"gen":0,"paused":false,
-            "state":{},"offered":[]}),
+            "state":{},"offered":["wait"]}),
         )
     }
 
@@ -967,8 +984,8 @@ impl FixtureGame {
         }
     }
 
-    /// An action that is refused, then a new epoch. It then stops writing, as a game
-    /// that quits does.
+    /// An action that is refused, a tap, a spoken command, then a new epoch. It then stops
+    /// writing, as a game that quits does.
     fn play(mut self) -> Result<()> {
         use serde_json::json;
 
@@ -980,7 +997,7 @@ impl FixtureGame {
         std::fs::write(self.folder.join("told"), [])?;
         // The same epoch, without another hello.
         let welcome = self.until(|m| m["t"] == "welcome" && m["text"] == true)?;
-        assert!(welcome["voice"] == false && welcome["b"] == waiting["b"]);
+        assert!(welcome["voice"] == true && welcome["b"] == waiting["b"]);
         assert!(welcome["s"].as_u64() > waiting["s"].as_u64());
         self.send(json!({"t":"turn","id":"g1","gen":1,"input":"Count to two.",
             "state":{"near":true},"offered":["wait"]}))?;
@@ -992,10 +1009,17 @@ impl FixtureGame {
         self.until(|m| {
             m["t"] == "status" && m["mode"] == "idle" && m["s"].as_u64() > line["s"].as_u64()
         })?;
+        // The key is tapped, which is turn b1, and then held for a command.
+        std::fs::write(self.folder.join("speak"), [])?;
+        let act = self.until(|m| m["t"] == "act" && m["turn"] == "b2")?;
+        assert_eq!(act["name"], "wait");
+        let say = self.until(|m| m["t"] == "say" && m["turn"] == "b2")?;
+        assert_eq!(say["heard"], "Come with me.");
+        // The new epoch drops the open call.
         self.hello(2, "m4j0y1rb")?;
         let welcome =
             self.until(|m| m["t"] == "welcome" && m["decision_model"] == "unavailable")?;
-        assert_eq!(welcome["voice"], false);
+        assert_eq!(welcome["voice"], true);
         Ok(())
     }
 }

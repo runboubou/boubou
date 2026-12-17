@@ -106,6 +106,10 @@ pub(in crate::windows) struct Recording<'a> {
 
 #[cfg(any(windows, test))]
 impl<'a> Recording<'a> {
+    pub(in crate::windows) fn samples(&self) -> usize {
+        self.samples.len()
+    }
+
     pub(in crate::windows) fn into_audio(self) -> (Press, &'a [i16]) {
         (self.press, self.samples)
     }

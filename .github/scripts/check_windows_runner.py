@@ -220,6 +220,25 @@ def websocket_fixture(sock, stop, case, key, link):
                 assert speak == {"type": "boubou.link.speak", "event_id": speak["event_id"],
                                  "text": "What?", "key": link}
                 await line({"boubou_request": speak["event_id"]}, [3] * 10)
+                # Each press sends the game's state and marks its hold. The tap sends no
+                # audio, and the audio of the take follows its mark.
+                for _ in range(2):
+                    item = await settle("conversation.item.create")
+                    assert item["content"] == [{
+                        "type": "input_text", "text": "[context, not said by the user] {}"}]
+                    hold = await receive()
+                    assert hold == {"type": "boubou.link.hold",
+                                    "event_id": hold["event_id"], "key": link}
+                await append([i % 200 + 1 for i in range(8000)])
+                assert await receive() == {"type": "boubou.input_audio_boundary"}
+                await send("input_audio_buffer.speech_started", audio_start_ms=0,
+                           item_id="fixture-heard", boubou_hold=hold["event_id"])
+                await send("conversation.item.input_audio_transcription.completed",
+                           item_id="fixture-heard", content_index=0,
+                           transcript=" Come with me. ")
+                request = await receive()
+                assert request["type"] == "response.create"
+                await answer(request["response"]["metadata"], call="wait")
                 await expect_disconnect()
                 return
 

@@ -76,7 +76,8 @@ impl Host for Scripted {
         match shown {
             Shown::Reply(who, text) => self.shown.push(format!("{who}: {text}")),
             Shown::Note(text) => self.shown.push(text),
-            _ => {}
+            Shown::ReplyDone => self.shown.push("[done]".into()),
+            Shown::Input(_) => {}
         }
     }
 }
@@ -149,7 +150,7 @@ fn until(
 fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
     let mailbox = Mailbox::new();
     let mut host = Scripted::default();
-    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1()).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
     let welcomed = |epoch: &'static str| {
         move |m: &Value| m["t"] == "welcome" && m["e"] == epoch && m["text"] == true
     };
@@ -177,7 +178,7 @@ fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
     assert_eq!(host.played, [1, -2]);
     assert_eq!(host.shown.concat().matches("Hello.").count(), 1);
     // Without voice there is no key to press.
-    assert!(!host.shown.concat().contains("Press Enter"));
+    assert!(!host.shown.concat().contains("to talk to the game"));
 
     let silenced = host.silenced;
     mailbox.app(&[hello("m4j0y1rb")]);
@@ -236,7 +237,7 @@ fn a_game_that_waited_for_the_runner_talks_on_the_same_epoch() {
         assert!(host.restarts.is_empty() && host.sent.is_empty() && !game.linked());
 
         host.loading = false;
-        game.activate(Ready::t1());
+        game.activate(Ready::t1(false));
         // The session opens, but a paused game is welcomed only once it resumes.
         for _ in 0..5 {
             game.tick_with(&mut host, false).unwrap();
@@ -277,7 +278,7 @@ fn only_the_latest_epoch_of_this_boot_stops_waiting() {
         });
     }
     host.loading = false;
-    game.activate(Ready::t1());
+    game.activate(Ready::t1(false));
     until(&mut game, &mut host, &mailbox, welcomed("m4j0y1rb"));
     assert_eq!(host.restarts, [true]);
 
@@ -293,13 +294,75 @@ fn only_the_latest_epoch_of_this_boot_stops_waiting() {
         mailbox.app(&lines);
         until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
         host.loading = false;
-        game.activate(Ready::t1());
+        game.activate(Ready::t1(false));
         game.tick_with(&mut host, false).unwrap();
         assert!(!game.linked() && host.restarts.is_empty());
         // Its next epoch needs no wait.
         mailbox.app(&[hello("m4j0y1rb")]);
         until(&mut game, &mut host, &mailbox, welcomed("m4j0y1rb"));
     }
+}
+
+#[test]
+fn held_speech_is_answered_after_its_release_and_a_tap_leaves_nothing_to_wait_for() {
+    let mailbox = Mailbox::new();
+    let mut host = Scripted::default();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(true)).unwrap();
+    mailbox.app(&[hello("k3h9x0qa")]);
+    let welcome = until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "welcome" && m["text"] == true
+    });
+    assert_eq!(welcome["voice"], true);
+    let key = if cfg!(windows) {
+        "Hold Right Ctrl"
+    } else {
+        "Press Enter"
+    };
+    assert!(host.shown.concat().contains(key));
+    mailbox.app(&[status("k3h9x0qa", 2, 1)]);
+
+    // Each press marks its hold with the launcher secret.
+    let press = |game: &mut Game, host: &mut Scripted| {
+        game.speech_with(Instant::now(), |event| host.send_event(event))
+            .unwrap();
+        let hold = host.sent.last().unwrap().clone();
+        let id = hold["event_id"].clone();
+        assert!(id.is_string());
+        assert_eq!(
+            hold,
+            json!({"type": HOLD, "event_id": id, "key": game.runner_key})
+        );
+        id
+    };
+    press(&mut game, &mut host);
+    game.unspoken();
+    assert!(game.link.epoch.as_ref().unwrap().speaking.is_none());
+
+    let hold = press(&mut game, &mut host);
+    host.events.extend([
+        json!({"type": "input_audio_buffer.speech_started", "item_id": "take",
+            "boubou_hold": hold}),
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "take", "transcript": "Hi."}),
+    ]);
+    // The first pass reads the transcript. The later ones could ask for the reply.
+    for _ in 0..3 {
+        game.tick_with(&mut host, true).unwrap();
+    }
+    assert!(
+        host.sent
+            .iter()
+            .all(|event| event["type"] != "response.create")
+    );
+    // A press closes the line of the reply it cuts off, which reports no end.
+    assert!(host.shown.iter().any(|line| line == "[done]"));
+    game.spoken(Instant::now());
+    // The end of the press does not take back a delivered recording.
+    game.unspoken();
+    let say = until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "say" && m["final"] == true
+    });
+    assert_eq!((&say["turn"], &say["heard"]), (&json!("b2"), &json!("Hi.")));
 }
 
 #[cfg(windows)]

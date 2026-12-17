@@ -24,8 +24,10 @@ use std::time::{Duration, Instant};
 pub(in crate::windows) enum Floor {
     /// The console. No game is linked.
     Free,
-    /// A game. Nothing else may read the runner.
+    /// A game that cannot take held speech yet. Nothing else may read the runner.
     Game,
+    /// A game that has just run the talk key. Nothing else may read the runner.
+    Speech,
     /// The console again, on a session that has just replaced the game's.
     Back,
 }
@@ -33,11 +35,13 @@ pub(in crate::windows) enum Floor {
 /// A game that can take the runner over, as the console loop drives it.
 pub(in crate::windows) trait Guest<R, S> {
     /// Watches for a game, and talks for the linked one. Its speech goes to `queue`.
+    /// Runs `voice` for a game that can take held speech, and returns `Speech`.
     fn tick(
         &mut self,
         runner: &mut R,
         sink: &mut S,
         queue: &mut Queue,
+        voice: &mut impl Voice,
         console: &mut Console<'_, impl Write>,
     ) -> Result<Floor>;
 }
@@ -49,10 +53,11 @@ impl<R, S, G: Guest<R, S>> Guest<R, S> for Option<G> {
         runner: &mut R,
         sink: &mut S,
         queue: &mut Queue,
+        voice: &mut impl Voice,
         console: &mut Console<'_, impl Write>,
     ) -> Result<Floor> {
         match self {
-            Some(guest) => guest.tick(runner, sink, queue, console),
+            Some(guest) => guest.tick(runner, sink, queue, voice, console),
             None => Ok(Floor::Free),
         }
     }
@@ -64,7 +69,7 @@ impl<R, S, G: Guest<R, S>> Guest<R, S> for Option<G> {
 /// prints on its own line, as does a notice from the voice. Ends once the input
 /// has closed, no hold is pending and the conversation is idle. While a game is
 /// linked, only the game talks: typed lines and the end of the input wait, and the
-/// talk key does nothing.
+/// talk key goes to the game.
 pub(in crate::windows) fn converse<R: Holds, S: Sink>(
     guest: &mut impl Guest<R, S>,
     runner: &mut R,
@@ -81,11 +86,16 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
     let mut stuck = None;
     loop {
         // First, so nothing below uses a session that has just been replaced.
-        match guest.tick(runner, sink, &mut queue, &mut console)? {
+        match guest.tick(runner, sink, &mut queue, voice, &mut console)? {
             Floor::Free => {}
-            Floor::Game => {
+            floor @ (Floor::Game | Floor::Speech) => {
                 let at = now();
-                voice.discard(at);
+                if matches!(floor, Floor::Game) {
+                    voice.discard(at);
+                }
+                if let Some(line) = voice.notice() {
+                    console.line(line)?;
+                }
                 sink.check().map_err(playback)?;
                 if queue.refill(sink)? || queue.idle(sink)? {
                     stuck = None;
@@ -317,7 +327,7 @@ pub(crate) fn run(
         })?;
     // Last, so the first pass below answers a game that has been waiting.
     if let Some(game) = &mut game {
-        game::hand_over(game, &mut owner)?;
+        game::hand_over(game, &mut owner, voice.is_some())?;
     }
     let result = converse(
         &mut game,

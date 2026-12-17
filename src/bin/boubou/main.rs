@@ -14,8 +14,7 @@ fn main() {
 #[path = "../../modular/windows/mod.rs"]
 mod windows;
 
-/// The parts of the library that the Windows host shares. The talk key does not reach a
-/// game yet, so some of the link is unused.
+/// The parts of the library that the Windows host shares. It does not use all of them.
 #[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../.."]

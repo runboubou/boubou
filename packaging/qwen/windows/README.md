@@ -76,8 +76,10 @@ The command watches the usual game folders and every `--game-folder <FOLDER>`.
 Start the game before or after the command. A game that says hello while the
 runner loads is told to wait, then links without loading its save again.
 When a game links, the current reply or recording stops. Until the game leaves,
-only the game talks, without held speech: Right Ctrl does nothing, and lines
-typed in the console wait, as does Ctrl+Z. If the game goes silent for five
+only the game talks. Hold Right Ctrl in the console window to speak to it. The
+key does nothing while the game's window has focus. Lines typed in the console
+wait, as does Ctrl+Z. If the microphone stops, the command says so, and the game
+still takes typed turns. Restart the command to speak again. If the game goes silent for five
 seconds, for example while it loads a save, the waiting lines go to the private
 conversation, and an earlier Ctrl+Z then ends the run. A second BouBou for the
 same user runs without a game link.

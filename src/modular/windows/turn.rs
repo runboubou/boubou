@@ -114,6 +114,31 @@ impl Holds for super::runner::Owner {
     }
 }
 
+/// Who a held key talks to.
+pub(in crate::windows) trait Talk {
+    /// The key went down. Stops the current reply. Returns whether to report that a
+    /// reply was cut off. Comes before any audio of the hold.
+    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool>;
+    /// The recording was delivered. `now` is from before the write. `release` follows.
+    fn take_sent(&mut self, now: Instant);
+    /// The press is over, with or without a recording. Can come twice for one press.
+    fn release(&mut self);
+}
+
+impl Talk for Conversation {
+    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
+        Self::press(self, runner, sink)
+    }
+
+    fn take_sent(&mut self, now: Instant) {
+        Self::take_sent(self, now);
+    }
+
+    fn release(&mut self) {
+        Self::release(self);
+    }
+}
+
 /// One typed user message and a spoken reply without tools.
 pub(in crate::windows) fn request(text: &str) -> [Value; 2] {
     [
