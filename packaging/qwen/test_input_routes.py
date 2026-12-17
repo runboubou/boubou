@@ -242,6 +242,9 @@ async def manual_turns():
     runner = Runner()
     await runner.dispatch(manual)
     await runner.append(1000, 16 * 512)
+    # A running VAD reads each chunk before the next client event, while its config still says manual.
+    while not runner.unit.input_queue.empty():
+        list(runner.vad.process(runner.unit.input_queue.get_nowait()))
     automatic = {"type": "realtime", "audio": {"input": {"turn_detection": {"type": "server_vad"}}}}
     await runner.dispatch({"type": "session.update", "session": automatic})
     await runner.append(-1000, 16 * 512)
