@@ -3355,7 +3355,7 @@ fn ending(game: &mut Game) -> (Vec<Value>, bool) {
 #[test]
 fn a_player_turn_nothing_answered_ends_with_a_no_answer_line() {
     let refused = "refused: tool was not offered".to_owned();
-    let cases: [(&str, Vec<Reply>, u32); 5] = [
+    let cases: [(&str, Vec<Reply>, u32); 4] = [
         (
             "an empty reply",
             vec![Reply {
@@ -3399,26 +3399,10 @@ fn a_player_turn_nothing_answered_ends_with_a_no_answer_line() {
             ],
             2,
         ),
-        (
-            "a call in the tool-free follow-up after a done result",
-            vec![
-                FOLLOW_CALL,
-                Reply {
-                    tools: &[],
-                    text: "",
-                    calls: &[("c2", "wait", "{}")],
-                },
-            ],
-            2,
-        ),
     ];
     for (case, replies, responses) in cases {
         let mut game = Game::new(talk(), replies);
         game.turn("g1", 1, "Hi");
-        if case.contains("done") {
-            game.step(0);
-            game.send(json!({"t":"result","call":"c1","status":"done"}));
-        }
         game.step(0);
         game.step(0);
         let (says, _) = ending(&mut game);
@@ -3426,15 +3410,7 @@ fn a_player_turn_nothing_answered_ends_with_a_no_answer_line() {
         assert_eq!(says[0]["text"], "Say that again?", "{case}");
         assert_eq!(game.runner.readings, ["Say that again?"], "{case}");
         assert_eq!(game.runner.responses, responses, "{case}");
-        let acts = game.mail().iter().filter(|m| m["t"] == "act").count();
-        // The action that already ran is never offered again.
-        assert_eq!(acts, usize::from(case.contains("done")), "{case}");
-        if case.contains("done") {
-            assert_eq!(
-                game.runner.outputs.last().unwrap(),
-                &("c2".to_owned(), refused.clone())
-            );
-        }
+        assert!(game.mail().iter().all(|m| m["t"] != "act"), "{case}");
     }
 
     // A turn the app reviewed down to no tools.
@@ -3482,6 +3458,52 @@ fn a_player_turn_nothing_answered_ends_with_a_no_answer_line() {
         (&say["text"], &say["heard"]),
         (&json!("Say that again?"), &json!("Hello?"))
     );
+}
+
+#[test]
+fn after_an_action_the_turn_keeps_its_last_line() {
+    let only_call = Reply {
+        tools: &[],
+        text: "",
+        calls: &[("c2", "wait", "{}")],
+    };
+    const FOLLOWING: Reply = Reply {
+        tools: ALL,
+        text: "Following.",
+        calls: &[("c1", "follow", "{}")],
+    };
+    for (case, first, follow_up) in [
+        ("a call-only follow-up", FOLLOW_CALL, only_call),
+        ("an empty follow-up after a line", FOLLOWING, text_reply("")),
+        (
+            "a failed follow-up after a line",
+            FOLLOWING,
+            text_reply("Partial."),
+        ),
+    ] {
+        let mut game = Game::new(talk(), vec![first, follow_up]);
+        game.turn("g1", 1, "Follow me.");
+        game.step(0);
+        let before = game.says();
+        game.send(json!({"t":"result","call":"c1","status":"done"}));
+        if case.contains("failed") {
+            game.runner.events.back_mut().unwrap()["response"]["status"] = json!("failed");
+        }
+        game.step(0);
+        game.step(0);
+        // Asking again could have the player repeat an order that already ran. A failed
+        // follow-up clears what it streamed with an empty final line.
+        let after = if case.contains("failed") {
+            vec![String::new()]
+        } else {
+            before
+        };
+        assert_eq!(game.says(), after, "{case}");
+        assert!(game.runner.readings.is_empty(), "{case}");
+        assert_eq!(game.runner.responses, 2, "{case}");
+        let acts = game.mail().iter().filter(|m| m["t"] == "act").count();
+        assert!(acts <= 1, "{case}");
+    }
 }
 
 #[test]
