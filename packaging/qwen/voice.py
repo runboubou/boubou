@@ -894,7 +894,8 @@ def print_literally():
 
     The pinned handlers print each heard and spoken text inside a Rich markup string, so a reply
     or reading with an unmatched closing tag such as "[/red]" would fail before or after it reaches
-    the voice. Print such a line as written instead. Other lines keep their colors.
+    the voice. Print a line that is not valid markup without any formatting instead, tags included.
+    This changes only the runner's log. The voice still reads the text as sent.
     """
     from rich.errors import MarkupError
     from speech_to_speech.pipeline.console import console
@@ -905,7 +906,7 @@ def print_literally():
         try:
             return show(*objects, **options)
         except MarkupError:
-            return show(*objects, **{**options, "markup": False})
+            return show(*objects, **{**options, "markup": False, "emoji": False, "highlight": False})
 
     console.print = show_literally
 
