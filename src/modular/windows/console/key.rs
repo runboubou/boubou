@@ -1,0 +1,233 @@
+//! The talk key (#181 §3.6): level samples of Right Ctrl become press, release
+//! and lost edges with conservative times, handed to the console in order. The
+//! Windows thread that reads the key supplies the samples.
+
+use super::held::Edge;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+
+/// How often the key is read while a press can count.
+pub(in crate::windows) const POLL: Duration = Duration::from_millis(4);
+/// How often the key is read while no press can count, such as while another
+/// window has focus.
+pub(in crate::windows) const BLOCKED_POLL: Duration = Duration::from_millis(50);
+/// A longer span between the ends of two reads while the key is down, such as a
+/// suspend or a starved thread, may hide a release, so the hold is lost.
+pub(in crate::windows) const MAX_GAP: Duration = Duration::from_millis(100);
+
+/// One read of the key.
+#[derive(Clone, Copy)]
+pub(in crate::windows) struct Sample {
+    /// The console has focus, so the key is meant for it.
+    pub eligible: bool,
+    pub down: bool,
+    /// Just before the read.
+    pub before: Instant,
+    /// Just after the read.
+    pub after: Instant,
+}
+
+/// What the key thread tells the console.
+#[cfg_attr(test, derive(Clone, Copy, Debug))]
+pub(in crate::windows) enum Key {
+    Edge(Edge),
+    /// The key stayed down at least until this time.
+    Through(Instant),
+}
+
+/// Turns samples into edges. A press counts only once the key has been seen up
+/// while eligible, so a key already held at start, or held across a loss of
+/// focus, needs a fresh press.
+pub(in crate::windows) enum Gate {
+    Blocked,
+    Armed,
+    Down {
+        press: Instant,
+        last_before: Instant,
+    },
+}
+
+impl Gate {
+    pub(in crate::windows) fn new() -> Self {
+        Self::Blocked
+    }
+
+    /// How long to wait before the next read.
+    pub(in crate::windows) fn period(&self) -> Duration {
+        match self {
+            Self::Blocked => BLOCKED_POLL,
+            Self::Armed | Self::Down { .. } => POLL,
+        }
+    }
+
+    /// Applies one sample. `previous` is the `after` of the sample before.
+    /// Returns false once `send` reports the console gone.
+    ///
+    /// The key was read somewhere between `before` and `after`. So a press is
+    /// stamped at `after` of its first down sample, and a release at `before` of
+    /// its last one, but never before the press. The span between them never
+    /// covers time the key was up. A tap seen by one read alone is empty.
+    pub(in crate::windows) fn step(
+        &mut self,
+        sample: Sample,
+        previous: Option<Instant>,
+        send: &mut impl FnMut(Key) -> bool,
+    ) -> bool {
+        let gap = previous
+            .is_some_and(|previous| sample.after.saturating_duration_since(previous) > MAX_GAP);
+        match *self {
+            Self::Down { press, last_before } => {
+                if !sample.eligible || gap {
+                    *self = Self::Blocked;
+                    send(Key::Edge(Edge::Lost))
+                } else if sample.down {
+                    *self = Self::Down {
+                        press,
+                        last_before: sample.before,
+                    };
+                    send(Key::Through(sample.before))
+                } else {
+                    *self = Self::Armed;
+                    send(Key::Edge(Edge::Release(last_before.max(press))))
+                }
+            }
+            _ if !sample.eligible => {
+                *self = Self::Blocked;
+                true
+            }
+            Self::Blocked => {
+                if !sample.down {
+                    *self = Self::Armed;
+                }
+                true
+            }
+            Self::Armed => {
+                if sample.down {
+                    *self = Self::Down {
+                        press: sample.after,
+                        last_before: sample.before,
+                    };
+                    send(Key::Edge(Edge::Press(sample.after)))
+                } else {
+                    true
+                }
+            }
+        }
+    }
+}
+
+/// The key thread's end of the link to the console.
+pub(in crate::windows) struct Link {
+    keys: Sender<Key>,
+    gone: Arc<AtomicBool>,
+}
+
+/// Connects a key thread to the console.
+pub(in crate::windows) fn link() -> (Link, Keys) {
+    let (tx, rx) = mpsc::channel();
+    let gone = Arc::new(AtomicBool::new(false));
+    let keys = Keys {
+        keys: rx,
+        gone: Arc::clone(&gone),
+        pending: None,
+        through: Through::Open,
+    };
+    (Link { keys: tx, gone }, keys)
+}
+
+/// The key thread's loop: reads, steps the gate and sleeps for its period, until
+/// the console is gone.
+pub(in crate::windows) fn watch(
+    mut read: impl FnMut() -> Sample,
+    mut sleep: impl FnMut(Duration),
+    link: &Link,
+) {
+    let mut gate = Gate::new();
+    let mut previous = None;
+    while !link.gone.load(Ordering::Relaxed) {
+        let sample = read();
+        if !gate.step(sample, previous, &mut |key| link.keys.send(key).is_ok()) {
+            return;
+        }
+        previous = Some(sample.after);
+        sleep(gate.period());
+    }
+}
+
+/// How far key times are known while a hold may be open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::windows) enum Through {
+    /// No release can be stamped before this time.
+    Until(Instant),
+    /// The key is up, so no later edge can end a hold earlier.
+    Open,
+}
+
+/// The console's side of the key thread.
+pub(in crate::windows) struct Keys {
+    keys: Receiver<Key>,
+    /// Tells the key thread to stop once the console is done with it.
+    gone: Arc<AtomicBool>,
+    /// An edge read from the thread but stamped after the last `now`.
+    pending: Option<Edge>,
+    through: Through,
+}
+
+impl Keys {
+    /// The next edge that happened by `now`, oldest first. Never blocks.
+    /// Watermarks behind an undelivered edge stay unread, so `through` never
+    /// passes an edge the console has not applied.
+    pub(in crate::windows) fn edge(&mut self, now: Instant) -> Option<Edge> {
+        loop {
+            if let Some(edge) = self.pending.take() {
+                let at = match edge {
+                    Edge::Press(at) | Edge::Release(at) => Some(at),
+                    Edge::Lost => None,
+                };
+                if at.is_some_and(|at| at > now) {
+                    self.pending = Some(edge);
+                    return None;
+                }
+                self.through = match edge {
+                    // A release is never stamped before its press.
+                    Edge::Press(at) => Through::Until(at),
+                    Edge::Release(_) | Edge::Lost => Through::Open,
+                };
+                return Some(edge);
+            }
+            match self.keys.try_recv() {
+                Ok(Key::Edge(edge)) => self.pending = Some(edge),
+                Ok(Key::Through(at)) => {
+                    if let Through::Until(known) = self.through {
+                        self.through = Through::Until(known.max(at));
+                    }
+                }
+                Err(TryRecvError::Empty) => return None,
+                // A key thread gone while the key is down loses the hold. The
+                // loss opens the watermark, so it is reported once.
+                Err(TryRecvError::Disconnected) => {
+                    if self.through == Through::Open {
+                        return None;
+                    }
+                    self.pending = Some(Edge::Lost);
+                }
+            }
+        }
+    }
+
+    /// How far key times are known, as of the edges returned so far.
+    pub(in crate::windows) fn through(&self) -> Through {
+        self.through
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests;

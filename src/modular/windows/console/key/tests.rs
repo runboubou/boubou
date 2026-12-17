@@ -1,0 +1,433 @@
+use super::*;
+
+fn us(value: u64) -> Duration {
+    Duration::from_micros(value)
+}
+
+/// A sample read at `at`, taking 10 microseconds either side.
+fn sample(base: Instant, at: Duration, eligible: bool, down: bool) -> Sample {
+    Sample {
+        eligible,
+        down,
+        before: base + at - us(10),
+        after: base + at + us(10),
+    }
+}
+
+/// Steps a gate through samples and collects what it sends.
+struct Run {
+    gate: Gate,
+    previous: Option<Instant>,
+    sent: Vec<Key>,
+}
+
+impl Run {
+    fn new() -> Self {
+        Self {
+            gate: Gate::new(),
+            previous: None,
+            sent: Vec::new(),
+        }
+    }
+
+    fn step(&mut self, sample: Sample) {
+        let sent = &mut self.sent;
+        assert!(self.gate.step(sample, self.previous, &mut |key| {
+            sent.push(key);
+            true
+        }));
+        self.previous = Some(sample.after);
+    }
+
+    /// Reads every `period` from `from` to `to`, with the key down from `down`
+    /// until `up`.
+    fn scan(&mut self, base: Instant, from: Duration, to: Duration, down: Duration, up: Duration) {
+        let mut at = from;
+        while at < to {
+            self.step(sample(base, at, true, at >= down && at < up));
+            at += POLL;
+        }
+    }
+
+    fn edges(&self) -> Vec<Edge> {
+        self.sent
+            .iter()
+            .filter_map(|key| match key {
+                Key::Edge(edge) => Some(*edge),
+                Key::Through(_) => None,
+            })
+            .collect()
+    }
+}
+
+fn press_release(edges: &[Edge]) -> (Instant, Instant) {
+    match edges {
+        [Edge::Press(press), Edge::Release(release)] => (*press, *release),
+        other => panic!("expected a press and a release, got {other:?}"),
+    }
+}
+
+#[test]
+fn press_and_release_stamps_are_inside_the_true_hold() {
+    let base = Instant::now();
+    // Every phase of the key against the reads, one microsecond apart.
+    for shift in 0..4_000 {
+        let down = Duration::from_millis(100) + us(shift);
+        let up = down + Duration::from_millis(250);
+        let mut run = Run::new();
+        run.scan(base, us(1_000), Duration::from_millis(500), down, up);
+        let (press, release) = press_release(&run.edges());
+        assert!(press >= base + down, "shift {shift}");
+        assert!(release <= base + up, "shift {shift}");
+        // At most one period and the read time are trimmed at each end.
+        assert!(press <= base + down + POLL + us(10), "shift {shift}");
+        assert!(release + POLL + us(10) >= base + up, "shift {shift}");
+    }
+}
+
+#[test]
+fn autorepeat_never_makes_edges() {
+    let base = Instant::now();
+    let mut run = Run::new();
+    run.step(sample(base, us(0), true, false));
+    for k in 1..=100 {
+        run.step(sample(base, POLL * k, true, true));
+    }
+    assert_eq!(run.edges().len(), 1);
+    assert!(matches!(run.edges()[0], Edge::Press(_)));
+    // Every down sample after the first reports how far the key stayed down.
+    let through: Vec<Instant> = run
+        .sent
+        .iter()
+        .filter_map(|key| match key {
+            Key::Through(at) => Some(*at),
+            Key::Edge(_) => None,
+        })
+        .collect();
+    assert_eq!(through.len(), 99);
+    assert_eq!(through[98], base + POLL * 100 - us(10));
+}
+
+#[test]
+fn a_key_held_at_start_needs_a_fresh_press() {
+    let base = Instant::now();
+    let mut run = Run::new();
+    for k in 0..10 {
+        run.step(sample(base, POLL * k, true, true));
+    }
+    assert!(run.sent.is_empty());
+    assert_eq!(run.gate.period(), BLOCKED_POLL);
+    run.step(sample(base, POLL * 10, true, false));
+    assert_eq!(run.gate.period(), POLL);
+    run.step(sample(base, POLL * 11, true, true));
+    assert!(matches!(run.edges()[..], [Edge::Press(_)]));
+}
+
+#[test]
+fn focus_loss_mid_hold_is_lost_and_needs_a_fresh_press() {
+    let base = Instant::now();
+    let mut run = Run::new();
+    run.step(sample(base, POLL, true, false));
+    run.step(sample(base, POLL * 2, true, true));
+    run.step(sample(base, POLL * 3, false, true));
+    assert!(matches!(run.edges()[..], [Edge::Press(_), Edge::Lost]));
+    // Focus comes back with the key still down: nothing until it is let go.
+    run.step(sample(base, POLL * 4, true, true));
+    run.step(sample(base, POLL * 5, true, true));
+    assert_eq!(run.edges().len(), 2);
+    run.step(sample(base, POLL * 6, true, false));
+    run.step(sample(base, POLL * 7, true, true));
+    assert!(matches!(run.edges()[2..], [Edge::Press(_)]));
+}
+
+#[test]
+fn a_press_without_focus_does_not_count() {
+    let base = Instant::now();
+    let mut run = Run::new();
+    run.step(sample(base, POLL, true, false));
+    run.step(sample(base, POLL * 2, false, true));
+    run.step(sample(base, POLL * 3, true, true));
+    run.step(sample(base, POLL * 4, true, false));
+    assert!(run.sent.is_empty());
+    // Losing focus while up also needs the key to be seen up again.
+    run.step(sample(base, POLL * 5, false, false));
+    run.step(sample(base, POLL * 6, true, true));
+    assert!(run.sent.is_empty());
+}
+
+#[test]
+fn a_long_gap_while_down_is_lost() {
+    let base = Instant::now();
+    let mut run = Run::new();
+    run.step(sample(base, POLL, true, false));
+    run.step(sample(base, POLL * 2, true, true));
+    // Exactly the limit between the ends of two reads is still fine.
+    let at = POLL * 2 + MAX_GAP;
+    run.step(sample(base, at, true, true));
+    assert_eq!(run.edges().len(), 1);
+    run.step(sample(base, at + MAX_GAP + us(1), true, true));
+    assert!(matches!(run.edges()[..], [Edge::Press(_), Edge::Lost]));
+    assert_eq!(run.gate.period(), BLOCKED_POLL);
+}
+
+#[test]
+fn a_stall_inside_a_read_while_down_is_lost() {
+    let base = Instant::now();
+    let mut run = Run::new();
+    run.step(sample(base, POLL, true, false));
+    run.step(sample(base, POLL * 2, true, true));
+    let previous = run.previous.unwrap();
+    // The thread stalled between the start of the read and the read itself.
+    run.step(Sample {
+        eligible: true,
+        down: true,
+        before: previous + POLL,
+        after: previous + POLL + MAX_GAP,
+    });
+    assert!(matches!(run.edges()[..], [Edge::Press(_), Edge::Lost]));
+}
+
+#[test]
+fn a_long_gap_while_up_is_harmless() {
+    let base = Instant::now();
+    let mut run = Run::new();
+    run.step(sample(base, POLL, true, false));
+    run.step(sample(base, POLL + MAX_GAP * 3, true, true));
+    assert!(matches!(run.edges()[..], [Edge::Press(_)]));
+}
+
+#[test]
+fn a_one_sample_tap_ends_where_it_begins() {
+    let base = Instant::now();
+    let mut run = Run::new();
+    run.step(sample(base, POLL, true, false));
+    run.step(sample(base, POLL * 2, true, true));
+    run.step(sample(base, POLL * 3, true, false));
+    let (press, release) = press_release(&run.edges());
+    assert_eq!(press, base + POLL * 2 + us(10));
+    assert_eq!(release, press);
+}
+
+#[test]
+fn watch_polls_at_the_gate_period_and_stops_with_the_console() {
+    let base = Instant::now();
+    let (link, keys) = link();
+    let script = [true, false, true, true, true, false, true, false];
+    let mut reads = 0;
+    let mut sleeps = Vec::new();
+    let mut keys = Some(keys);
+    let mut seen = Vec::new();
+    watch(
+        || {
+            assert!(reads <= script.len(), "watch kept reading");
+            // The console goes away with the key up, once the script runs out.
+            if reads == script.len()
+                && let Some(mut keys) = keys.take()
+            {
+                while let Some(edge) = keys.edge(base + Duration::from_secs(1)) {
+                    seen.push(edge);
+                    assert!(seen.len() <= 8, "{seen:?}");
+                }
+            }
+            let down = script.get(reads).copied().unwrap_or(false);
+            reads += 1;
+            sample(base, POLL * reads as u32, true, down)
+        },
+        |period| sleeps.push(period),
+        &link,
+    );
+    // Blocked until the key is seen up, then fast while it can count.
+    assert_eq!(sleeps[..2], [BLOCKED_POLL, POLL]);
+    assert!(sleeps[2..].iter().all(|period| *period == POLL));
+    assert_eq!(reads, script.len() + 1);
+    assert!(matches!(
+        seen[..],
+        [
+            Edge::Press(_),
+            Edge::Release(_),
+            Edge::Press(_),
+            Edge::Release(_),
+        ]
+    ));
+}
+
+#[test]
+fn watch_measures_the_gap_from_the_read_before() {
+    let base = Instant::now();
+    let (link, keys) = link();
+    // Each read takes 10 ms. The ends of the reads at 12 and 112 ms are 100 ms
+    // apart, which is fine; those at 140 and 241 ms are 101 ms apart.
+    let script = [
+        (4, false),
+        (8, false),
+        (12, true),
+        (112, true),
+        (130, false),
+        (140, true),
+        (241, true),
+    ];
+    let mut reads = 0;
+    let mut keys = Some(keys);
+    let mut seen = Vec::new();
+    watch(
+        || {
+            assert!(reads <= script.len(), "watch kept reading");
+            if reads == script.len()
+                && let Some(mut keys) = keys.take()
+            {
+                while let Some(edge) = keys.edge(base + Duration::from_secs(1)) {
+                    seen.push(edge);
+                    assert!(seen.len() <= 8, "{seen:?}");
+                }
+            }
+            let (at, down) = script.get(reads).copied().unwrap_or((300, false));
+            reads += 1;
+            Sample {
+                eligible: true,
+                down,
+                before: base + Duration::from_millis(at),
+                after: base + Duration::from_millis(at + 10),
+            }
+        },
+        |_| {},
+        &link,
+    );
+    assert!(matches!(
+        seen[..],
+        [Edge::Press(_), Edge::Release(_), Edge::Press(_), Edge::Lost]
+    ));
+}
+
+#[test]
+fn watch_stops_when_a_send_fails() {
+    let base = Instant::now();
+    let (link, keys) = link();
+    let mut reads = 0;
+    // The receiver is gone but the flag is not set: only a send can tell.
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(rx);
+    let broken = Link {
+        keys: tx,
+        gone: Arc::clone(&link.gone),
+    };
+    watch(
+        || {
+            reads += 1;
+            assert!(reads < 10, "watch kept reading");
+            sample(base, POLL * reads, true, reads > 1)
+        },
+        |_| {},
+        &broken,
+    );
+    assert_eq!(reads, 2);
+    drop(keys);
+}
+
+#[test]
+fn keys_hand_over_edges_in_order_and_hold_back_later_ones() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    assert_eq!(keys.through(), Through::Open);
+    link.keys
+        .send(Key::Edge(Edge::Press(base + us(100))))
+        .unwrap();
+    link.keys.send(Key::Through(base + us(200))).unwrap();
+    link.keys
+        .send(Key::Edge(Edge::Release(base + us(300))))
+        .unwrap();
+    assert!(keys.edge(base + us(99)).is_none());
+    assert_eq!(keys.through(), Through::Open);
+    assert!(matches!(keys.edge(base + us(100)), Some(Edge::Press(at)) if at == base + us(100)));
+    assert_eq!(keys.through(), Through::Until(base + us(100)));
+    // The release is read but stamped after `now`: it waits, and the
+    // watermark stops at the last time before it.
+    assert!(keys.edge(base + us(250)).is_none());
+    assert_eq!(keys.through(), Through::Until(base + us(200)));
+    assert!(keys.edge(base + us(299)).is_none());
+    assert!(matches!(keys.edge(base + us(300)), Some(Edge::Release(at)) if at == base + us(300)));
+    assert_eq!(keys.through(), Through::Open);
+    assert!(keys.edge(base + us(400)).is_none());
+}
+
+#[test]
+fn watermarks_behind_an_undelivered_edge_stay_unread() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    link.keys.send(Key::Edge(Edge::Press(base))).unwrap();
+    assert!(keys.edge(base).is_some());
+    link.keys
+        .send(Key::Edge(Edge::Release(base + us(500))))
+        .unwrap();
+    link.keys
+        .send(Key::Edge(Edge::Press(base + us(600))))
+        .unwrap();
+    link.keys.send(Key::Through(base + us(900))).unwrap();
+    assert!(keys.edge(base + us(100)).is_none());
+    assert_eq!(keys.through(), Through::Until(base));
+    assert!(matches!(
+        keys.edge(base + us(1_000)),
+        Some(Edge::Release(_))
+    ));
+    assert!(matches!(keys.edge(base + us(1_000)), Some(Edge::Press(_))));
+    assert_eq!(keys.through(), Through::Until(base + us(600)));
+    assert!(keys.edge(base + us(1_000)).is_none());
+    assert_eq!(keys.through(), Through::Until(base + us(900)));
+    // A stale watermark never moves it back.
+    link.keys.send(Key::Through(base + us(700))).unwrap();
+    assert!(keys.edge(base + us(1_000)).is_none());
+    assert_eq!(keys.through(), Through::Until(base + us(900)));
+}
+
+#[test]
+fn the_watermark_never_passes_a_later_release() {
+    let base = Instant::now();
+    for shift in 0..400 {
+        let down = Duration::from_millis(10) + us(shift * 7);
+        let up = down + Duration::from_millis(40) + us(shift * 3);
+        let mut run = Run::new();
+        run.scan(base, us(500), Duration::from_millis(120), down, up);
+        let (link, mut keys) = link();
+        for key in &run.sent {
+            link.keys.send(*key).unwrap();
+        }
+        drop(link);
+        let (_, release) = press_release(&run.edges());
+        // The console ticks at coarse times that may fall before the edges.
+        let mut now = base;
+        let mut edges = Vec::new();
+        while edges.len() < 2 {
+            while let Some(edge) = keys.edge(now) {
+                edges.push(edge);
+                assert!(edges.len() <= 2, "shift {shift}: {edges:?}");
+            }
+            if edges.len() < 2
+                && let Through::Until(known) = keys.through()
+            {
+                assert!(known <= release, "shift {shift}");
+            }
+            now += Duration::from_millis(3);
+        }
+        assert_eq!(keys.through(), Through::Open);
+        assert!(keys.edge(now).is_none(), "no loss after a release");
+    }
+}
+
+#[test]
+fn a_key_thread_gone_while_down_is_lost_once() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    link.keys.send(Key::Edge(Edge::Press(base))).unwrap();
+    link.keys.send(Key::Through(base + us(10))).unwrap();
+    drop(link);
+    assert!(matches!(keys.edge(base + us(20)), Some(Edge::Press(_))));
+    assert!(matches!(keys.edge(base + us(20)), Some(Edge::Lost)));
+    assert_eq!(keys.through(), Through::Open);
+    assert!(keys.edge(base + us(30)).is_none());
+    assert!(keys.edge(base + us(40)).is_none());
+
+    // Gone while up: nothing to report.
+    let (link, mut keys) = super::link();
+    drop(link);
+    assert!(keys.edge(base).is_none());
+    assert!(keys.edge(base).is_none());
+}
