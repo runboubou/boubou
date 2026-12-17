@@ -1012,9 +1012,11 @@ def end_input_on_request():
 
     A session that sets `turn_detection` to null ends its turns itself. The runner then holds the
     input instead of detecting speech, and `input_audio_buffer.commit` submits it as one turn without
-    requesting a reply. As in OpenAI's manual mode, no speech_started or speech_stopped is sent.
+    requesting a reply, and `input_audio_buffer.clear` discards it. As in OpenAI's manual mode, no
+    speech_started or speech_stopped is sent.
     """
     import numpy as np
+    from openai.types.realtime import InputAudioBufferClearedEvent
     from speech_to_speech.api.openai_realtime import websocket_router as router
     from speech_to_speech.api.openai_realtime.handlers.audio import CHUNK_SIZE_BYTES, PIPELINE_SAMPLE_RATE
     from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
@@ -1024,7 +1026,7 @@ def end_input_on_request():
     from speech_to_speech.pipeline.speculative_turns import TurnPhase
     from speech_to_speech.VAD.vad_handler import VADHandler
 
-    boundary, release = object(), object()
+    boundary, release, clear = object(), object(), object()
     dispatch, process, session_end = router._dispatch_client_event, VADHandler.process, VADHandler.on_session_end
     create, pipeline = RuntimeConfig.create_response_enabled, RealtimeService.dispatch_pipeline_event
 
@@ -1062,7 +1064,14 @@ def end_input_on_request():
         state.audio_buffer_has_data = False
 
     async def dispatch_route(unit, session_id, raw, transport, *, transport_kind="websocket"):
-        config = unit.service._state(session_id).runtime_config
+        state = unit.service._state(session_id)
+        config = state.runtime_config
+        if raw.get("type") == "input_audio_buffer.clear" and manual(config):
+            state.input_audio_resampler = state.input_audio_resampler_rate = None
+            state.audio_remainder, state.audio_buffer_has_data = b"", False
+            unit.input_queue.put((clear, config))
+            return await transport.send_events([InputAudioBufferClearedEvent(
+                type="input_audio_buffer.cleared", event_id=unit.service._next_event_id())])
         if raw.get("type") == "input_audio_buffer.commit" and manual(config):
             # Less than one 32 ms VAD chunk is empty, as upstream counts it.
             chunks, error = unit.service.handle_audio_commit(session_id)
@@ -1142,9 +1151,16 @@ def end_input_on_request():
         vad._commit_streaming_turn(turn_id, revision)
         yield VADAudio(audio=audio, runtime_config=config, mode="final", turn_id=turn_id, turn_revision=revision)
 
+    def drop(vad):
+        if getattr(vad, "_boubou_input", None) is not None:
+            vad._boubou_input = bytearray()
+        yield from ()
+
     def process_route(vad, item):
         if isinstance(item, tuple):
             chunk, config = item
+            if chunk is clear:
+                return drop(vad)
             if chunk is release or (chunk is boundary and manual(config)):
                 return submit(vad, config)
             if chunk is boundary:

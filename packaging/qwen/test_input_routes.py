@@ -211,13 +211,17 @@ async def manual_turns():
     await runner.dispatch({"type": "input_audio_buffer.commit", "event_id": "empty"})
     await runner.append(1000, 511)  # Less than one VAD chunk.
     await runner.dispatch({"type": "input_audio_buffer.commit", "event_id": "short"})
-    await runner.append(1000, 4 * 512 - 511)  # 128 ms is enough when the client ends the turn.
+    await runner.dispatch({"type": "input_audio_buffer.clear"})
+    await runner.append(2000, 4 * 512)
+    await runner.dispatch({"type": "input_audio_buffer.clear"})
+    await runner.append(1000, 4 * 512)  # 128 ms is enough when the client ends the turn.
     await runner.append(0, 2 * 16000)  # A pause does not end it.
     await runner.append(-1000, 4 * 512 + 37)
     await runner.dispatch({"type": "input_audio_buffer.commit"})
     sent = [event for call in runner.transport.send_events.await_args_list for event in call.args[0]]
-    assert [event.type for event in sent] == ["session.updated", "error", "error"], sent
-    for error, event_id in zip(sent[1:], ["empty", "short"]):
+    assert [event.type for event in sent] == [
+        "session.updated", "error", "error", "input_audio_buffer.cleared", "input_audio_buffer.cleared"], sent
+    for error, event_id in zip(sent[1:3], ["empty", "short"]):
         assert "input_audio_buffer_commit_empty" in (error.error.type, error.error.code), error
         assert error.error.event_id == event_id, error
     (turn,), wire = runner.run()
