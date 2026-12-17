@@ -828,3 +828,24 @@ fn a_games_speech_is_bounded_and_a_dead_speaker_ends_the_run() {
         "The Windows audio output was lost. Check the output device and restart."
     );
 }
+
+#[test]
+fn text_from_a_game_or_the_model_cannot_command_the_terminal() {
+    let mut out = Vec::new();
+    let mut console = Console {
+        out: &mut out,
+        open: false,
+    };
+    let text = |text: &str| Some(Output::Text(text.into()));
+    console
+        .line("Game link: Linked with a\x1b[2J\r\nYou: b\u{9b}31m")
+        .unwrap();
+    console.show(text("One\x1b]0;title\x07,\ntwo\r.")).unwrap();
+    console
+        .show(Some(Output::Heard("c\x1b[A\nd".into())))
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "Game link: Linked with a [2J  You: b 31m\nOne ]0;title ,\ntwo .\nYou: c [A d\n"
+    );
+}

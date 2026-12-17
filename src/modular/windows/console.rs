@@ -129,6 +129,12 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
     }
 }
 
+/// `text` on one line without control characters. Names and text from a game or the
+/// model could otherwise carry terminal commands, or fake a line of their own.
+fn plain(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
 pub(in crate::windows) struct Console<'a, W> {
     out: &'a mut W,
     /// Reply text has been printed without its closing newline.
@@ -139,7 +145,9 @@ impl<W: Write> Console<'_, W> {
     fn show(&mut self, output: Option<Output>) -> Result<()> {
         match output {
             Some(Output::Text(text)) => {
-                write!(self.out, "{text}")?;
+                // A model may break its reply into lines.
+                let lines: Vec<_> = text.split('\n').map(plain).collect();
+                write!(self.out, "{}", lines.join("\n"))?;
                 self.open = true;
             }
             Some(Output::Heard(text)) => {
@@ -159,7 +167,7 @@ impl<W: Write> Console<'_, W> {
     /// Prints on its own line, even in the middle of reply text.
     fn line(&mut self, text: &str) -> Result<()> {
         self.close()?;
-        writeln!(self.out, "{text}")?;
+        writeln!(self.out, "{}", plain(text))?;
         self.out.flush()?;
         Ok(())
     }

@@ -3,7 +3,7 @@
 
 use super::super::runner::{Cancelled, Owner};
 use super::super::turn::{Sink, queue::Queue};
-use super::{Console, Floor, Guest, Output};
+use super::{Console, Floor, Guest, Output, plain};
 use crate::shared::link::{Game, Host, Ready, Shown};
 use anyhow::Result;
 use serde_json::Value;
@@ -104,7 +104,7 @@ impl<S: Sink> Guest<Owner, S> for Game {
                     let name = if console.open {
                         String::new()
                     } else {
-                        format!("{who}: ")
+                        format!("{}: ", plain(&who))
                     };
                     console.show(Some(Output::Text(name + &text)))?;
                 }
