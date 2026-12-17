@@ -530,6 +530,10 @@ impl Hands for Gated {
             hands.feed(hold, press, now);
         }
     }
+
+    fn notice(&mut self) -> Option<&'static str> {
+        None
+    }
 }
 
 fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -> Result<()> {
@@ -722,7 +726,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
             &mut talk,
             owner,
             &mut speaker,
-            &mut (),
+            &mut None::<Held<Gated>>,
             &input,
             &mut out,
             Instant::now,

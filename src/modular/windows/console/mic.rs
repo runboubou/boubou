@@ -17,7 +17,6 @@ use {
 
 /// Paired clock reads tried when anchoring the stream to `Instant`.
 #[cfg(windows)]
-#[cfg_attr(test, allow(dead_code))]
 const ANCHOR_TRIES: usize = 32;
 
 /// Why the microphone did not open.
@@ -36,6 +35,23 @@ pub(in crate::windows) enum MicError {
     /// WASAPI refused the device or the stream. Microphone privacy settings
     /// usually do not show up here: a denied app gets a stream of silence.
     Failed,
+}
+
+/// One line for the player. Typing works without a microphone.
+pub(in crate::windows) fn message(error: MicError) -> &'static str {
+    match error {
+        MicError::NoDevice => "No microphone found. Typing still works.",
+        MicError::Unsupported => {
+            "The microphone's format is not supported. Set it to 48000 Hz in \
+             Windows sound settings to talk. Typing still works."
+        }
+        MicError::Storage => "Cannot reserve memory for the microphone. Typing still works.",
+        MicError::Clock => "The microphone's clock cannot be read. Typing still works.",
+        MicError::Failed => {
+            "The microphone did not open. Check that it is connected and that no \
+             other app has exclusive use of it. Typing still works."
+        }
+    }
 }
 
 /// Whether the converter takes the device's audio. The ring downmixes any
@@ -81,11 +97,11 @@ fn reaction(kind: cpal::ErrorKind) -> Reaction {
     }
 }
 
-/// An open microphone. Dropping it closes the stream.
+/// An open microphone.
 #[cfg(windows)]
-#[cfg_attr(test, allow(dead_code))]
 pub(in crate::windows) struct Microphone {
-    _stream: cpal::Stream,
+    /// Captures until dropped.
+    pub(in crate::windows) stream: cpal::Stream,
     pub(in crate::windows) capture: Arc<Capture>,
     pub(in crate::windows) anchor: Anchor,
     pub(in crate::windows) rate: u32,
@@ -94,7 +110,6 @@ pub(in crate::windows) struct Microphone {
 }
 
 #[cfg(windows)]
-#[cfg_attr(test, allow(dead_code))]
 impl Microphone {
     pub(in crate::windows) fn open() -> Result<Self, MicError> {
         let device = cpal::default_host()
@@ -128,7 +143,7 @@ impl Microphone {
         )
         .ok_or(MicError::Clock)?;
         Ok(Self {
-            _stream: stream,
+            stream,
             capture,
             anchor,
             rate,
@@ -138,7 +153,6 @@ impl Microphone {
 }
 
 #[cfg(windows)]
-#[cfg_attr(test, allow(dead_code))]
 fn build<T>(
     device: &cpal::Device,
     config: &SupportedStreamConfig,

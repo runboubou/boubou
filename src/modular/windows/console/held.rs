@@ -31,6 +31,8 @@ pub(in crate::windows) trait Hands {
     fn bound(&self, at: Instant) -> Option<StreamInstant>;
     /// Pushes the captured packets that are ready into the hold. Never blocks.
     fn feed(&mut self, hold: &mut Hold, press: Press, now: Instant);
+    /// A line for the player, reported once.
+    fn notice(&mut self) -> Option<&'static str>;
 }
 
 enum State {
@@ -56,22 +58,31 @@ pub(in crate::windows) trait Voice {
         sink: &mut impl Sink,
         now: Instant,
     ) -> Result<Option<Output>>;
+    /// A line for the player, reported once.
+    fn notice(&mut self) -> Option<&'static str>;
 }
 
-/// No talk key: typed input only.
-impl Voice for () {
+/// `None` is no talk key: typed input only.
+impl<V: Voice> Voice for Option<V> {
     fn busy(&self) -> bool {
-        false
+        self.as_ref().is_some_and(V::busy)
     }
 
     fn tick(
         &mut self,
-        _: &mut Conversation,
-        _: &mut impl Holds,
-        _: &mut impl Sink,
-        _: Instant,
+        talk: &mut Conversation,
+        runner: &mut impl Holds,
+        sink: &mut impl Sink,
+        now: Instant,
     ) -> Result<Option<Output>> {
-        Ok(None)
+        match self {
+            Some(voice) => voice.tick(talk, runner, sink, now),
+            None => Ok(None),
+        }
+    }
+
+    fn notice(&mut self) -> Option<&'static str> {
+        self.as_mut().and_then(V::notice)
     }
 }
 
@@ -89,6 +100,10 @@ impl<H: Hands> Voice for Held<H> {
     ) -> Result<Option<Output>> {
         Self::tick(self, talk, runner, sink, now)
     }
+
+    fn notice(&mut self) -> Option<&'static str> {
+        self.hands.notice()
+    }
 }
 
 pub(in crate::windows) struct Held<H> {
@@ -96,6 +111,9 @@ pub(in crate::windows) struct Held<H> {
     hold: Hold,
     source: u64,
     state: State,
+    /// A press cancels replies, with or without a hold, until its recording is
+    /// sent or it ends without one.
+    muted: bool,
 }
 
 impl<H: Hands> Held<H> {
@@ -105,16 +123,13 @@ impl<H: Hands> Held<H> {
             hold,
             source,
             state: State::Idle,
+            muted: false,
         }
     }
 
-    pub(in crate::windows) fn hands(&self) -> &H {
-        &self.hands
-    }
-
-    /// A hold is open or its recording is unsent. Typed input waits meanwhile.
+    /// The last press still cancels replies. Typed input waits meanwhile.
     pub(in crate::windows) fn busy(&self) -> bool {
-        matches!(self.state, State::Holding(_) | State::Released(_))
+        self.muted
     }
 
     /// Applies every queued edge before any captured audio, so a release that
@@ -151,6 +166,7 @@ impl<H: Hands> Held<H> {
         at: Instant,
     ) -> Result<bool> {
         let cut = talk.press(runner, sink)?;
+        self.muted = true;
         let Some((start, ceiling)) = self.hands.interval(at) else {
             // A new press ends any earlier hold, as an accepted press would.
             self.drop_hold();
@@ -177,11 +193,11 @@ impl<H: Hands> Held<H> {
             State::Released(permit) => State::Released(permit),
             State::Limited(press) => {
                 self.rearm(press, at);
-                talk.release();
+                self.unmute(talk);
                 State::Idle
             }
             State::Idle => {
-                talk.release();
+                self.unmute(talk);
                 State::Idle
             }
         };
@@ -196,11 +212,16 @@ impl<H: Hands> Held<H> {
             State::Limited(press) => {
                 self.rearm(*press, now);
                 self.state = State::Idle;
-                talk.release();
+                self.unmute(talk);
             }
             // No release may follow a loss, so a press without a hold lets go too.
-            State::Idle => talk.release(),
+            State::Idle => self.unmute(talk),
         }
+    }
+
+    fn unmute(&mut self, talk: &mut Conversation) {
+        self.muted = false;
+        talk.release();
     }
 
     /// The release of a press the limit already sent. Its times do not matter.
@@ -252,7 +273,7 @@ impl<H: Hands> Held<H> {
         } else {
             State::Idle
         };
-        talk.release();
+        self.unmute(talk);
         Ok(())
     }
 }
@@ -267,6 +288,7 @@ pub(in crate::windows) struct Scripted {
     pub(in crate::windows) packets: std::collections::VecDeque<(std::time::Duration, Vec<i16>)>,
     /// The clocks cannot be mapped.
     pub(in crate::windows) unmapped: bool,
+    pub(in crate::windows) notice: Option<&'static str>,
 }
 
 #[cfg(test)]
@@ -280,6 +302,7 @@ impl Scripted {
             edges: Default::default(),
             packets: Default::default(),
             unmapped: false,
+            notice: None,
         }
     }
 
@@ -339,6 +362,10 @@ impl Hands for Scripted {
             hold.push(press, pcm, &info, now);
             self.packets.pop_front();
         }
+    }
+
+    fn notice(&mut self) -> Option<&'static str> {
+        self.notice.take()
     }
 }
 

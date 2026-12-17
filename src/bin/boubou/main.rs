@@ -33,7 +33,8 @@ fn main() -> std::process::ExitCode {
             #[arg(long, value_name = "DIR")]
             decision_model: Option<PathBuf>,
         },
-        /// Talk with a verified Windows T1 runner by typing. Replies are spoken.
+        /// Talk with a verified Windows T1 runner by holding Right Ctrl or typing.
+        /// Keeps the microphone open. Replies are spoken.
         Run {
             runner: PathBuf,
             index: PathBuf,

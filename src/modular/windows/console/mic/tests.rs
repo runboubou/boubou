@@ -59,6 +59,21 @@ fn the_hold_takes_mono_f32_at_the_device_rate() {
 }
 
 #[test]
+fn every_failure_says_that_typing_still_works() {
+    for error in [
+        MicError::NoDevice,
+        MicError::Unsupported,
+        MicError::Storage,
+        MicError::Clock,
+        MicError::Failed,
+    ] {
+        let line = message(error);
+        assert!(line.ends_with(". Typing still works."), "{line}");
+        assert!(!line.contains("  ") && !line.contains('\n'), "{line}");
+    }
+}
+
+#[test]
 fn only_dropped_audio_and_refused_priority_keep_the_stream() {
     use cpal::ErrorKind::*;
     assert_eq!(reaction(Xrun), Reaction::Gap);
