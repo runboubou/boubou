@@ -55,6 +55,7 @@ impl Game {
             model,
             tier,
             engine,
+            ..
         } = Ready::modular(profile)
         else {
             unreachable!()

@@ -71,8 +71,10 @@ impl Host for Scripted {
     }
 
     fn show(&mut self, shown: Shown) {
-        if let Shown::Reply(who, text) = shown {
-            self.shown.push(format!("{who}: {text}"));
+        match shown {
+            Shown::Reply(who, text) => self.shown.push(format!("{who}: {text}")),
+            Shown::Note(text) => self.shown.push(text),
+            _ => {}
         }
     }
 }
@@ -145,12 +147,7 @@ fn until(
 fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
     let mailbox = Mailbox::new();
     let mut host = Scripted::default();
-    let ready = Ready::Talk {
-        model: "Qwen3.5-4B".into(),
-        tier: Tier::T1,
-        engine: "pocket-tts".into(),
-    };
-    let mut game = Game::new(vec![mailbox.0.clone()], ready).unwrap();
+    let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1()).unwrap();
     let welcomed = |epoch: &'static str| {
         move |m: &Value| m["t"] == "welcome" && m["e"] == epoch && m["text"] == true
     };
@@ -159,6 +156,7 @@ fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
     let welcome = until(&mut game, &mut host, &mailbox, welcomed("k3h9x0qa"));
     assert_eq!(welcome["model"], "Qwen3.5-4B");
     assert_eq!(welcome["tier"], "T1");
+    assert_eq!(welcome["voice"], false);
     assert_eq!(host.restarts, [true]);
     assert!(game.linked());
 
@@ -176,6 +174,8 @@ fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
     );
     assert_eq!(host.played, [1, -2]);
     assert_eq!(host.shown.concat().matches("Hello.").count(), 1);
+    // Without voice there is no key to press.
+    assert!(!host.shown.concat().contains("Press Enter"));
 
     let silenced = host.silenced;
     mailbox.app(&[hello("m4j0y1rb")]);

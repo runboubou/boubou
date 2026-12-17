@@ -22,6 +22,7 @@ SESSION_CASES = (
     "session-interrupt",
     "session-held",
     "session-busy", "session-replaced",
+    "session-link",
     "session-assistance",
     "session-delayed",
     "session-refused", "session-after-refused",
@@ -144,7 +145,7 @@ def websocket_fixture(sock, stop, case, key, link):
             if name == "session-wrong-audio":
                 await expect_disconnect()
                 return
-            if name in ("session-busy", "session-replaced") and number == 1:
+            if name in ("session-busy", "session-replaced", "session-link") and number == 1:
                 await expect_disconnect()
                 return
             if name == "session-recording-revoked":
@@ -153,8 +154,9 @@ def websocket_fixture(sock, stop, case, key, link):
                 (case / "audio-prefix").touch()
                 await expect_disconnect()
                 return
-            async def answer():
-                await send("response.created", response={"id": "fixture-answer", "status": "in_progress"})
+            async def answer(metadata=None, call=None):
+                reply = {"id": "fixture-answer", **({"metadata": metadata} if metadata else {})}
+                await send("response.created", response=dict(reply, status="in_progress"))
                 part = dict(response_id="fixture-answer", item_id="fixture-message",
                             output_index=0, content_index=0)
                 await send("response.output_audio_transcript.delta", delta="One", **part)
@@ -163,7 +165,63 @@ def websocket_fixture(sock, stop, case, key, link):
                     audio = base64.b64encode(struct.pack(f"<{len(pcm)}h", *pcm)).decode()
                     await send("response.output_audio.delta", delta=audio, **part)
                 await send("response.output_audio_transcript.delta", delta=", two.", **part)
-                await send("response.done", response={"id": "fixture-answer", "status": "completed"})
+                if call:
+                    await send("response.function_call_arguments.done", response_id="fixture-answer",
+                               call_id="fixture-call", name=call, arguments="{}")
+                await send("response.done", response=dict(reply, status="completed"))
+
+            async def settle(kind):
+                """Confirm one write of the game link."""
+                event = await receive()
+                assert event["type"] == kind
+                if kind == "session.update":
+                    await send("session.updated", session=dict(event["session"], id=session_id))
+                    return event["session"]
+                await send("conversation.item.created", item=event["item"])
+                return event["item"]
+
+            async def line(metadata, pcm=()):
+                """A reply without text."""
+                reply = {"id": "fixture-line", "metadata": metadata}
+                await send("response.created", response=dict(reply, status="in_progress"))
+                if pcm:
+                    await send("response.output_audio.delta", response_id="fixture-line",
+                               item_id="fixture-message", output_index=0, content_index=0,
+                               delta=base64.b64encode(struct.pack(f"<{len(pcm)}h", *pcm)).decode())
+                await send("response.done", response=dict(reply, status="completed"))
+
+            if name == "session-link" and number < 4:
+                settings = await settle("session.update")
+                assert settings["instructions"] == "Speak briefly." and settings["tools"] == []
+                if number == 3:
+                    # This launch has no decision package, so the runner refuses to enable one.
+                    event = await receive()
+                    assert event["session"]["decision_model"] == "enabled"
+                    await send("error", error={"type": "invalid_request_error",
+                                               "event_id": event["event_id"], "message": PRIVATE})
+                    await expect_disconnect()
+                    return
+                for text in ('[context, not said by the user] {"near":true}', "Count to two."):
+                    item = await settle("conversation.item.create")
+                    assert item["content"] == [{"type": "input_text", "text": text}]
+                tools = (await settle("session.update"))["tools"]
+                assert [tool["name"] for tool in tools] == ["wait"]
+                request = await receive()
+                assert request["type"] == "response.create"
+                await answer(request["response"]["metadata"], call="wait")
+                output = await settle("conversation.item.create")
+                assert (output["call_id"], output["output"]) == ("fixture-call", "refused: Too far.")
+                # The correction comes back empty. The host then has the game's own line
+                # read, which needs the link key of this launch.
+                request = await receive()
+                assert request["response"]["metadata"]["boubou_correction"] == "1"
+                await line(request["response"]["metadata"])
+                speak = await receive()
+                assert speak == {"type": "boubou.link.speak", "event_id": speak["event_id"],
+                                 "text": "What?", "key": link}
+                await line({"boubou_request": speak["event_id"]}, [3] * 10)
+                await expect_disconnect()
+                return
 
             if name in ("session-recording", "session-after-recording-revoked"):
                 await send("fixture.queued")
@@ -438,7 +496,8 @@ def exercise(case, host):
         if name == "session-busy":
             assert len(accepts) > 2
         else:
-            assert accepts == (b"xxx" if name == "session-replaced" else b"x")
+            expected = {"session-replaced": b"xxx", "session-link": b"xxxx"}.get(name, b"x")
+            assert accepts == expected
         turns = case / "turns"
         if name in ("session-refused", "session-withheld", "session-wrong-audio",
                     "session-cancelled", "session-recording-revoked", "session-busy"):

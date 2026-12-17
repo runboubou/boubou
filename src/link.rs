@@ -64,6 +64,8 @@ pub(crate) enum Ready {
         model: String,
         tier: Tier,
         engine: String,
+        /// Whether held speech reaches the game. Without it, only the app's own turns do.
+        voice: bool,
     },
     Refuse(Refusal),
 }
@@ -89,6 +91,18 @@ impl Ready {
             model,
             tier,
             engine,
+            voice: true,
+        }
+    }
+
+    /// The Windows T1 runner. The talk key there does not reach a game yet.
+    #[cfg(any(windows, test))]
+    pub fn t1() -> Self {
+        Self::Talk {
+            model: "Qwen3.5-4B".into(),
+            tier: Tier::T1,
+            engine: "pocket-tts".into(),
+            voice: false,
         }
     }
 
@@ -482,11 +496,12 @@ impl Link {
                 model,
                 tier,
                 engine,
+                voice,
             },
             None,
         ) = (&self.ready, &refusal)
         {
-            (welcome.voice, welcome.text) = (Some(true), Some(true));
+            (welcome.voice, welcome.text) = (Some(*voice), Some(true));
             (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
             (!inherited).then(|| session_settings(&hello, engine))
         } else {
@@ -2382,7 +2397,13 @@ impl Game {
             let contents = link.file(Instant::now());
             publish(&self.writer, link, contents);
         }
-        if (changed || was_configuring) && self.link.session().is_some() {
+        // Both notes are about the microphone.
+        let speech = self
+            .link
+            .epoch
+            .as_ref()
+            .is_some_and(|epoch| epoch.talking && epoch.welcome.voice == Some(true));
+        if (changed || was_configuring) && speech {
             if !self.configuring() {
                 host.show(Shown::Note(
                     "Press Enter to talk to the game, and Enter again to send.".into(),

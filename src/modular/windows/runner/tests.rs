@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::link::Game;
 use crate::windows::capture::hold::Outcome;
 use crate::windows::console::{
     self,
@@ -758,7 +759,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         drop(lines);
         let mut out = Vec::new();
         console::converse(
-            &mut talk,
+            &mut None::<Game>,
             owner,
             &mut speaker,
             &mut None::<Held<Gated>>,
@@ -794,7 +795,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
                 drop(lines);
             });
             console::converse(
-                &mut talk,
+                &mut None::<Game>,
                 owner,
                 &mut speaker,
                 &mut voice,
@@ -807,6 +808,45 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         assert_eq!(out.text(), expected);
         turn();
         pcm.splice(0..0, [5; 100]);
+    } else if name == "session-link" {
+        // The typed line and the end of input wait until the game has gone.
+        let folder = case.join("mailbox");
+        fs::create_dir(&folder)?;
+        let mut game = console::game::watch(owner, vec![folder.clone()])?;
+        let mut player = FixtureGame {
+            folder,
+            v: 1,
+            e: "",
+            s: 0,
+        };
+        player.hello(1, "k3h9x0qa")?;
+        let (lines, input) = std::sync::mpsc::channel();
+        lines.send(Ok("Count to two.".to_owned()))?;
+        drop(lines);
+        let mut out = Vec::new();
+        thread::scope(|scope| {
+            let player = scope.spawn(move || player.play());
+            let talked = console::converse(
+                &mut game,
+                owner,
+                &mut speaker,
+                &mut None::<Held<Gated>>,
+                &input,
+                &mut out,
+                Instant::now,
+            );
+            player.join().unwrap()?;
+            talked
+        })?;
+        let out = String::from_utf8(out)?;
+        assert!(out.contains("Game link: Linked with example 1"), "{out}");
+        assert!(out.contains("\nMara: One, two.\n"), "{out}");
+        assert!(!out.contains("Press Enter"), "{out}");
+        assert!(out.ends_with("\nOne, two.\n"), "{out}");
+        turn();
+        turn();
+        // The game's own line comes between the two replies.
+        pcm.splice(7_206..7_206, [3; 10]);
     } else if name == "session-interrupt" {
         // The key is pressed once the reply has started to speak.
         talk.say(owner, &speaker, "Count to two.", Instant::now())?;
@@ -853,6 +893,85 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
     }
     assert!(owner.read()?.is_none());
     owner.stop()
+}
+
+/// The game's side of the mailbox.
+struct FixtureGame {
+    folder: PathBuf,
+    v: u64,
+    e: &'static str,
+    s: u64,
+}
+
+impl FixtureGame {
+    fn send(&mut self, mut line: Value) -> Result<()> {
+        self.s += 1;
+        line["v"] = self.v.into();
+        line["e"] = self.e.into();
+        line["s"] = self.s.into();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.folder.join("to_boubou.txt"))?;
+        Ok(file.write_all(format!("{line}\n").as_bytes())?)
+    }
+
+    fn hello(&mut self, v: u64, e: &'static str) -> Result<()> {
+        (self.v, self.e, self.s) = (v, e, 0);
+        // Version 1 ignores the decision request.
+        self.send(
+            serde_json::json!({"t":"hello","game":"example","game_version":"1",
+            "mod_version":"1","save":"save-1","name":"Mara","instructions":"Speak briefly.",
+            "tools":[{"name":"wait","description":"Wait here.",
+                "parameters":{"type":"object","properties":{}}}],
+            "voices":{},"fallback":{"no_answer":["What?"],"refused":["No."]},
+            "decision_model":"enabled"}),
+        )
+    }
+
+    fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let file = std::fs::read(self.folder.join("to_game.json")).unwrap_or_default();
+            let sent: Vec<Value> = serde_json::from_slice(&file).unwrap_or_default();
+            if let Some(found) = sent.into_iter().find(|m| m["e"] == self.e && wanted(m)) {
+                return Ok(found);
+            }
+            ensure!(Instant::now() < deadline, "Missing mailbox message.");
+            // Nothing may follow a hello before its welcome.
+            if self.s > 1 {
+                self.send(
+                    serde_json::json!({"t":"status","ack":0,"gen":0,"paused":false,
+                    "state":{},"offered":[]}),
+                )?;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// An action that is refused, then a new epoch. It then stops writing, as a game
+    /// that quits does.
+    fn play(mut self) -> Result<()> {
+        use serde_json::json;
+
+        let welcome = self.until(|m| m["t"] == "welcome")?;
+        assert!(welcome["voice"] == false && welcome["text"] == true);
+        self.send(json!({"t":"turn","id":"g1","gen":1,"input":"Count to two.",
+            "state":{"near":true},"offered":["wait"]}))?;
+        let act = self.until(|m| m["t"] == "act")?;
+        assert!(act["name"] == "wait" && act["turn"] == "g1");
+        self.send(json!({"t":"result","call":act["call"],"status":"refused","reason":"Too far."}))?;
+        let line = self.until(|m| m["t"] == "say" && m["text"] == "What?")?;
+        // Idle again only once that line has been read aloud.
+        self.until(|m| {
+            m["t"] == "status" && m["mode"] == "idle" && m["s"].as_u64() > line["s"].as_u64()
+        })?;
+        self.hello(2, "m4j0y1rb")?;
+        let welcome =
+            self.until(|m| m["t"] == "welcome" && m["decision_model"] == "unavailable")?;
+        assert_eq!(welcome["voice"], false);
+        Ok(())
+    }
 }
 
 fn fixture_adapter(name: &str, current: bool) -> Result<Adapter> {

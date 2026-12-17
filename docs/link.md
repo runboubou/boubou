@@ -1,6 +1,6 @@
 # Mailbox v1 and v2
 
-A local app can use the live conversation in `boubou run <modular-model>` through two files. The app supplies instructions, context and functions. BouBou runs the model and plays speech. The app decides which actions to carry out and what to remember. For sockets, see [Realtime](../API.md#browser-realtime) and the [mapping below](#realtime-mapping).
+A local app can use the live conversation in `boubou run <modular-model>` through two files. The app supplies instructions, context and functions. BouBou runs the model and plays speech. The app decides which actions to carry out and what to remember. For sockets, see [Realtime](../API.md#browser-realtime) and the [mapping below](#realtime-mapping). The Windows [developer command](../packaging/qwen/windows/README.md#talk-to-the-installed-runner) links a game the same way, but without held speech.
 
 Use one of the relative mailbox paths under a data folder in [mailboxes.json](../src/link/mailboxes.json). Repeat `--game-folder <folder>` to add data folders. BouBou uses the mailbox whose `to_boubou.txt` changed most recently. Give only trusted apps access to the folder. Both files can contain private text.
 
@@ -26,13 +26,13 @@ BouBou sends the selected line as the turn's final `say`. The reading waits for 
 
 You can interrupt the reading like any other reply. If the link closes before playback, BouBou drops the reading. If local synthesis fails or is unavailable, the subtitle stays and BouBou makes no second attempt. Holds with no recognized words, cancelled replies, event replies, follow-ups after an action's result and failed `ask` requests get no fallback.
 
-`welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum` or `too_long`. Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful.
+`welcome` contains `b`, the BouBou version `boubou` and either the capabilities `voice` and `text` (booleans), `tier` (`T1`, `T2` or `T3`) and `model`, or an `error` object. Display its one-line `fix`. The `code` is `update_mod`, `update_boubou`, `not_ready`, `unsupported_model`, `below_minimum` or `too_long`. Keep exchanging heartbeats after an error. Send work only while the latest welcome is successful. With `voice` false, BouBou takes no held speech for the game, so show no talk hint. Everything else works.
 
 ### Optional decision model
 
 To request assistance, change the example hello to `"v":2` and add `"decision_model":"enabled"`. Omitting the field or requesting `"disabled"` keeps native choice without the extra model. An empty `offered` array disables all actions for that turn under either strategy.
 
-The Apple silicon desktop prepares the [verified component](../packaging/qwen/README.md#optional-action-decisions) automatically for a live app that requests it. Keep sending status while the desktop is getting ready. Once chat is available, acknowledge its welcome with fresh, unpaused state and empty offers. The desktop can now download about 600 MB once and reuse the files offline. Turn **Action assistance** off in the BouBou menu to stop preparation and disable assisted actions. Turn it back on to resume. The CLI requires `boubou run <modular-model> --decision-model`. Public API requests cannot start a download.
+The Apple silicon desktop prepares the [verified component](../packaging/qwen/README.md#optional-action-decisions) automatically for a live app that requests it. Keep sending status while the desktop is getting ready. Once chat is available, acknowledge its welcome with fresh, unpaused state and empty offers. The desktop can now download about 600 MB once and reuse the files offline. Turn **Action assistance** off in the BouBou menu to stop preparation and disable assisted actions. Turn it back on to resume. The CLI requires `boubou run <modular-model> --decision-model`. Public API requests cannot start a download. The Windows developer command has no decision model and answers `unavailable`.
 
 | Hello | Host | Wire version and ready welcome |
 | --- | --- | --- |
