@@ -223,12 +223,13 @@ impl Owner {
         self.exchange(|session, _| session.connection.read())
     }
 
-    /// Run on the setup worker for a live request. Completion
-    /// never sends an event. Link still owns the live request and idle check.
-    pub(crate) fn prepare_decision(
+    /// Run the returned job on the setup worker. Progress reports verified
+    /// bytes and the repair total. Link still owns the request and idle check.
+    pub(crate) fn prepare_decision<P: Fn(u64, u64) + Send>(
         &mut self,
         offline: bool,
-    ) -> Result<impl FnOnce(&dyn Fn(u64, u64)) -> Result<()> + use<>> {
+        progress: P,
+    ) -> Result<impl FnOnce() -> Result<()> + use<P>> {
         self.check()?;
         let run = self.running.as_mut().unwrap();
         ensure!(
@@ -240,7 +241,7 @@ impl Owner {
             .as_mut()
             .context("No decision folder.")?
             .prepare(offline);
-        Ok(move |progress: &dyn Fn(u64, u64)| prepare(&super::decision::package(), progress))
+        Ok(move || prepare(&super::decision::package(), &progress))
     }
 
     pub(crate) fn cancel_decision_check(&mut self) {

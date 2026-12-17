@@ -634,7 +634,8 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         }})
     };
     if name == "session-assistance" {
-        assert!(owner.prepare_decision(true)?(&|_, _| {}).is_err());
+        let offline = owner.prepare_decision(true, |_, _| {})?;
+        assert!(offline().is_err());
         assert!(owner.send_event(enable()).is_err());
     }
     assert!(owner.connect(budget).is_err());
