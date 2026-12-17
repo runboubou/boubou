@@ -1167,11 +1167,11 @@ def end_input_on_request():
                 return finish(vad, config)
             if manual(config):
                 return hold(vad, chunk, config)
-        if getattr(vad, "_boubou_input", None) is not None:
-            # Back to automatic: input never committed is dropped, and detection resumes on the
-            # session's clock.
-            vad._boubou_input = None
-            vad.iterator.current_sample = vad._total_samples
+            if getattr(vad, "_boubou_input", None) is not None:
+                # Back to automatic: input never committed is dropped, and detection resumes on the
+                # session's clock.
+                vad._boubou_input = None
+                vad.iterator.current_sample = vad._total_samples
         return process(vad, item)
 
     def end_session(vad):
