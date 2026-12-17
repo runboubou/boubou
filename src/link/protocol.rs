@@ -63,6 +63,8 @@ pub struct Hello {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_reply: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
 }
 
@@ -91,6 +93,7 @@ impl Hello {
             },
             decision_model: None,
             app_reply: None,
+            event_reply: None,
             tool_choice: None,
         }
     }
@@ -141,6 +144,8 @@ pub struct Welcome {
     /// Only after the runner has confirmed manual response creation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_reply: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
 }
@@ -298,6 +303,8 @@ pub struct Event {
     pub facts: Flat,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -424,10 +431,15 @@ impl Message {
         }
         if hello && (reader == 1 || v != 2) {
             object.remove("app_reply");
+            object.remove("event_reply");
             object.remove("tool_choice");
         }
-        if object.get("app_reply").is_some_and(|flag| flag != true) {
-            return Err("request or confirm app_reply with true, otherwise omit it".into());
+        for key in ["app_reply", "event_reply"] {
+            if object.get(key).is_some_and(|flag| flag != true) {
+                return Err(format!(
+                    "request or confirm {key} with true, otherwise omit it"
+                ));
+            }
         }
         if (hello || welcome)
             && let Some(flag) = object.get("tool_choice")
@@ -551,8 +563,9 @@ impl Message {
                     "only a successful v2 welcome carries decision_model",
                 )?;
                 rule(
-                    welcome.app_reply.is_none() || self.v == 2 && welcome.error.is_none(),
-                    "only a successful v2 welcome can confirm app_reply",
+                    (welcome.app_reply.is_none() && welcome.event_reply.is_none())
+                        || self.v == 2 && welcome.error.is_none(),
+                    "only a successful v2 welcome can confirm app_reply or event_reply",
                 )?;
                 let ready = [
                     welcome.voice.is_some(),
@@ -642,6 +655,10 @@ impl Message {
                     event.call.as_ref().is_none_or(|call| !call.is_empty()),
                     "an event call is not empty",
                 )?;
+                if let Some(reply) = &event.reply {
+                    rule(self.v == 2, "only v2 events can supply a reply")?;
+                    reply_line(reply)?;
+                }
                 flat(&event.facts)
             }
             Body::Ask(ask) => rule(

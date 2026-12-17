@@ -312,6 +312,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     let mut hello = vectors("valid.json")[1].clone();
     hello["decision_model"] = json!("enabled");
     hello["app_reply"] = json!(true);
+    hello["event_reply"] = json!(true);
     hello["tool_choice"] = json!(true);
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     game.link.heartbeat(false, false);
@@ -322,6 +323,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(welcome.get("error").is_none());
     assert!(welcome.get("decision_model").is_none());
     assert!(welcome.get("app_reply").is_none());
+    assert!(welcome.get("event_reply").is_none());
     assert!(welcome.get("tool_choice").is_none());
     let status = mail.iter().find(|value| value["t"] == "status").unwrap();
     assert_eq!(status["v"], 1);
@@ -3557,6 +3559,70 @@ fn after_an_action_the_turn_keeps_its_last_line() {
         assert_eq!(game.runner.responses, 2, "{case}");
         let acts = game.mail().iter().filter(|m| m["t"] == "act").count();
         assert!(acts <= 1, "{case}");
+    }
+}
+
+#[test]
+fn event_replies_need_their_own_confirmation_and_wait_for_the_event_receipt() {
+    let line = "The ferry is at the east dock.";
+    let event = json!({"t":"event","id":"g1","gen":0,"kind":"ferry_arrived",
+                       "facts":{"dock":"east"},"call":"c1","reply":line});
+    for mut plain in [Game::new(talk(), vec![]), reviewed_game(vec![])] {
+        assert!(plain.mail().iter().all(|m| m.get("event_reply").is_none()));
+        plain.send(event.clone());
+        assert!(plain.runner.inputs.is_empty() && plain.runner.readings.is_empty());
+    }
+
+    let mut hello = vectors("v2/valid.json")[0].clone();
+    hello["event_reply"] = json!(true);
+    let mut game = Game::with_hello(talk(), vec![text_reply("All aboard.")], hello);
+    let welcome = &game.mail()[0];
+    assert_eq!(welcome["decision_model"], "disabled");
+    assert_eq!(welcome["event_reply"], true);
+    assert!(welcome.get("app_reply").is_none());
+    game.append(event);
+    game.link.read(&game.file, game.now);
+    game.link.tick(game.now);
+    game.runner.take(&mut game.link);
+    assert_eq!(
+        game.runner.inputs,
+        [r#"[event, not said by the user] ferry_arrived {"dock":"east"} (call c1)"#]
+    );
+    assert!(game.runner.readings.is_empty() && game.says().is_empty());
+    game.step(0);
+    game.step(0);
+    assert_eq!(game.says(), [line]);
+    assert_eq!(game.runner.readings, [line]);
+    assert_eq!(game.runner.played, [vec![1, -2]]);
+    assert_eq!(game.runner.responses, 0);
+    game.send(json!({"t":"event","id":"g2","gen":0,"kind":"boarding","facts":{}}));
+    game.step(0);
+    assert_eq!(game.says(), [line, "All aboard."]);
+}
+
+#[test]
+fn an_interrupted_event_receipt_cannot_start_a_reading() {
+    let mut hello = vectors("v2.json")["hello"].clone();
+    hello["event_reply"] = json!(true);
+    for hold in [false, true] {
+        let mut game = Game::with_hello(talk(), vec![text_reply("Hi.")], hello.clone());
+        // One event awaits its receipt and another waits behind it.
+        for id in ["g1", "g2"] {
+            game.append(json!({"t":"event","id":id,"gen":0,"kind":"bell","facts":{},
+                               "reply":"Boarding now."}));
+        }
+        game.link.read(&game.file, game.now);
+        game.link.tick(game.now);
+        game.runner.take(&mut game.link);
+        assert_eq!(game.runner.inputs.len(), 1);
+        if hold {
+            game.speak(Some("Hello."));
+        } else {
+            game.before_events(json!({"t":"cancel","gen":1}));
+        }
+        game.step(0);
+        assert_eq!(game.says().len(), usize::from(hold));
+        assert!(game.runner.readings.is_empty());
     }
 }
 
