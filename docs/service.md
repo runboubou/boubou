@@ -1,0 +1,55 @@
+# Running Boubou as a service
+
+`boubou serve <preset> --headless` keeps Boubou's voice API running without a terminal. [Running as a service](../API.md#running-as-a-service) covers what a service offers and how it starts and stops. This page shows how to hand it to systemd on Linux or launchd on macOS, and how to check that it behaves.
+
+## Before you install it
+
+1. Choose the service's command, for example `boubou serve kokoro:82m --headless --offline`. Add `--lan` to serve other computers on the network over HTTPS. Add `--port <port>` if 2682 is taken. Keep `--headless`: without it `serve` needs a terminal and refuses to start. Keep `--offline`, so the service never downloads or checks for updates.
+2. In a terminal, run that command once without `--offline`. It downloads everything the command needs, including voices, other languages and pipeline options, which `boubou pull` does not fetch. Wait for its `Ready.` line, then stop it with Ctrl+C.
+3. Find the paths the service needs. `command -v boubou` gives the npm launcher. The launcher is a node script, so the service also needs the directory of `command -v node` on its `PATH`.
+
+The service keeps models and its key in Boubou's cache. That is `$XDG_CACHE_HOME/boubou` or `~/.cache/boubou` on Linux, and `~/Library/Caches/boubou` on macOS. A service manager may not pass on your shell's `XDG_CACHE_HOME`. If you set it, also set `BOUBOU_HOME` to the same `boubou` folder in the service file, so that the service and step 2 use one cache. The key file is `serve/key` in that folder. Keep it readable only by its owner.
+
+## systemd (Linux)
+
+Copy [boubou.service](service/boubou.service) to `~/.config/systemd/user/boubou.service`. Replace the `PATH` and `ExecStart` values with yours, then run:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now boubou
+journalctl --user -u boubou -f
+```
+
+To keep it running after you log out, run `loginctl enable-linger` once. Stop it with `systemctl --user stop boubou`.
+
+- **`KillMode=mixed`.** systemd's default sends SIGTERM to every process in the unit at once, including the voice runner, so the runner stops before Boubou can finish requests. `mixed` sends SIGTERM only to Boubou. Boubou then stops the runner itself, and anything left at the timeout is killed.
+- **`TimeoutStopSec=20`.** A stop can take up to about 16 seconds: 5 for an audio request at the runner, about 1 for requests waiting their turn, and up to 10 for the runner to exit.
+- **`Restart=on-failure`.** A stopped Boubou exits with status 0, or by SIGTERM through the npm launcher, and systemd counts both as clean. A start that fails exits with status 1, so only failures restart it. A failure that repeats, such as a missing download, restarts 10 seconds after each exit. The last lines in the journal give the error and the step that fixes it.
+
+## launchd (macOS)
+
+Copy [com.runboubou.boubou.plist](service/com.runboubou.boubou.plist) to `~/Library/LaunchAgents/`. Replace the paths and `USER` with yours, then run:
+
+```sh
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.runboubou.boubou.plist
+tail -f ~/Library/Logs/boubou.log
+```
+
+Stop it with `launchctl bootout gui/$(id -u)/com.runboubou.boubou`. `bootout` unloads the job, and Boubou stops as described above.
+
+- **`KeepAlive` with `SuccessfulExit` false.** launchd starts Boubou again whenever it exits with anything but status 0. Through the npm launcher even a requested stop ends by SIGTERM, so `launchctl stop` or `launchctl kill` leads to a restart. Use `bootout` to stop it.
+- **`ThrottleInterval` 10.** launchd starts the job at most once every 10 seconds, counted from the previous start. A service that ran longer than that before failing starts again at once.
+- **`ExitTimeOut` 20.** Same budget as on systemd. launchd signals only the launcher, which passes the stop to Boubou, and Boubou stops its voice runner itself.
+- **`StandardErrorPath`.** Boubou writes its ready line and errors to stderr. launchd needs an absolute path here.
+
+## Checking a service
+
+Run these checks after installing it, and again after you change its options. Replace 2682 and `kokoro:82m` with your port and preset, and `<cache>` with Boubou's cache folder.
+
+1. **Ready.** The log shows `Ready. Serving <preset> at http://127.0.0.1:<port>/v1` and the key file path, but never the key itself. With `--lan` it also gives the network address.
+2. **Answers with the key.** `curl -s -H "Authorization: Bearer $(cat <cache>/serve/key)" http://127.0.0.1:2682/v1/capabilities` returns JSON whose `state` is `idle`.
+3. **LAN takes only the key over HTTPS.** With `--lan`, a plaintext request from another computer gets `403 tls_required`, and an HTTPS request without the key gets `401 invalid_api_key`.
+4. **Ignores saved robot approvals.** Stop the service. Run the same command in a terminal without `--headless`, approve a robot with **R** so the approval is remembered, then stop it and start the service again. That robot, connecting without the key, gets the same answers as in check 3, and the service asks nothing.
+5. **A failed start says what to do.** Stop the service and rename one downloaded file. Start it again: it exits with status 1, and its error begins with `Cannot prepare <preset> offline. Run it once without --offline`. Restore the file.
+6. **Stops cleanly.** Stop the service while it reads a long text aloud. Within 5 seconds the reading either finishes, or its program gets `503 shutting_down` or a reply cut short. Afterwards, no listener remains on the port (`ss -ltn` on Linux, `lsof -nP -iTCP:2682 -sTCP:LISTEN` on macOS), and no process names the preset (`pgrep -fl kokoro:82m`).
+7. **Restarts after a crash.** Kill the service's main process with `systemctl --user kill -s KILL --kill-who=main boubou` or `launchctl kill SIGKILL gui/$(id -u)/com.runboubou.boubou`. The service manager starts Boubou again. Once it is ready, `pgrep -fl kokoro:82m` shows the processes of only one Boubou and its runner, and the port has one listener.
