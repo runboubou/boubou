@@ -159,7 +159,7 @@ Boubou forwards one operation, its content type and the framed body to the local
 
 ### Completing a reading
 
-By default, `/audio/speech` returns the complete WAV or PCM with its exact `Content-Length`. If synthesis fails or produces no audio, Boubou discards any buffered samples and returns `500 inference_failed`.
+By default, `/audio/speech` returns the complete WAV or PCM with its exact `Content-Length`. If synthesis fails or produces no audio, Boubou discards any buffered samples and returns `500 inference_failed`, or `504 runner_timeout` if the voice stopped producing audio for 300 seconds.
 
 With `stream: true`, playback can start with the first audio block. A `200` confirms only that playback can begin. If synthesis then fails, Boubou closes the transfer without the final HTTP chunk. No JSON follows the audio. On a read error or incomplete transfer, stop playback, discard the partial reading and [do not retry automatically](#request-errors).
 
