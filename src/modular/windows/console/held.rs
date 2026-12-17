@@ -1,0 +1,287 @@
+//! Turn talk-key edges and captured audio into one recording per hold
+//! (#181 §3.6). A press stops the current reply. Each accepted press becomes one
+//! hold on the runner session. A release or the 30-second limit ends it, and the
+//! recording is sent once. The key and the microphone sit behind `Hands`.
+
+use super::super::capture::hold::{Hold, Outcome, Press, PressPermit};
+use super::super::turn::{Conversation, Holds, Output, Sink};
+use anyhow::Result;
+use cpal::StreamInstant;
+use std::mem;
+use std::time::Instant;
+
+/// A talk-key edge with its original time, or the loss of key or audio input.
+#[cfg_attr(test, derive(Clone, Copy, Debug))]
+pub(in crate::windows) enum Edge {
+    Press(Instant),
+    Release(Instant),
+    Lost,
+}
+
+/// The talk key and the microphone.
+pub(in crate::windows) trait Hands {
+    /// The next edge, oldest first. Never blocks.
+    fn edge(&mut self) -> Option<Edge>;
+    /// Conservative stream bounds for a press: its start and the press plus
+    /// 30 seconds. `None` means the clocks cannot be mapped, and the press gets
+    /// no hold.
+    fn interval(&self, at: Instant) -> Option<(StreamInstant, StreamInstant)>;
+    /// A conservative stream bound for a release. `None` cancels the hold.
+    fn bound(&self, at: Instant) -> Option<StreamInstant>;
+    /// Pushes the captured packets that are ready into the hold. Never blocks.
+    fn feed(&mut self, hold: &mut Hold, press: Press, now: Instant);
+}
+
+enum State {
+    Idle,
+    /// The key is down and the hold is open.
+    Holding(PressPermit),
+    /// The key is up. The hold waits for captured audio to reach the release.
+    Released(PressPermit),
+    /// The 30-second limit sent the hold. The next press needs this release.
+    Limited(Press),
+}
+
+pub(in crate::windows) struct Held<H> {
+    hands: H,
+    hold: Hold,
+    source: u64,
+    state: State,
+}
+
+impl<H: Hands> Held<H> {
+    pub(in crate::windows) fn new(hands: H, hold: Hold, source: u64) -> Self {
+        Self {
+            hands,
+            hold,
+            source,
+            state: State::Idle,
+        }
+    }
+
+    /// A hold is open or its recording is unsent. Typed input waits meanwhile.
+    pub(in crate::windows) fn busy(&self) -> bool {
+        matches!(self.state, State::Holding(_) | State::Released(_))
+    }
+
+    /// Applies every queued edge before any captured audio, so a release that
+    /// arrives with later audio still ends the hold where the key went up. Then
+    /// feeds the hold and sends its recording once it is complete. Reports
+    /// `Interrupted` when a press cut a reply off.
+    pub(in crate::windows) fn tick(
+        &mut self,
+        talk: &mut Conversation,
+        runner: &mut impl Holds,
+        sink: &mut impl Sink,
+        now: Instant,
+    ) -> Result<Option<Output>> {
+        let mut cut = false;
+        while let Some(edge) = self.hands.edge() {
+            match edge {
+                Edge::Press(at) => cut |= self.press(talk, runner, sink, at)?,
+                Edge::Release(at) => self.release(talk, at),
+                Edge::Lost => self.lost(talk, now),
+            }
+        }
+        if let State::Holding(permit) | State::Released(permit) = &self.state {
+            self.hands.feed(&mut self.hold, permit.press(), now);
+        }
+        self.settle(talk, runner, now)?;
+        Ok(cut.then_some(Output::Interrupted))
+    }
+
+    fn press(
+        &mut self,
+        talk: &mut Conversation,
+        runner: &mut impl Holds,
+        sink: &mut impl Sink,
+        at: Instant,
+    ) -> Result<bool> {
+        let cut = talk.press(runner, sink)?;
+        let Some((start, ceiling)) = self.hands.interval(at) else {
+            // A new press ends any earlier hold, as an accepted press would.
+            self.drop_hold();
+            return Ok(cut);
+        };
+        // An accepted press supersedes the earlier hold, and the runner revokes
+        // its permit. A refused press leaves the state as it is.
+        if let Some(permit) = runner.begin_hold(&mut self.hold, self.source, at, start, ceiling)? {
+            self.state = State::Holding(permit);
+        }
+        Ok(cut)
+    }
+
+    fn release(&mut self, talk: &mut Conversation, at: Instant) {
+        self.state = match mem::replace(&mut self.state, State::Idle) {
+            State::Holding(permit) => {
+                match self.hands.bound(at) {
+                    Some(bound) => self.hold.release(permit.press(), at, bound),
+                    None => self.hold.cancel(permit.press()),
+                }
+                // Replies stay cancelled until the recording is sent.
+                State::Released(permit)
+            }
+            State::Released(permit) => State::Released(permit),
+            State::Limited(press) => {
+                self.rearm(press, at);
+                talk.release();
+                State::Idle
+            }
+            State::Idle => {
+                talk.release();
+                State::Idle
+            }
+        };
+    }
+
+    /// The hold reports the loss on the next poll, and `settle` drops it there.
+    fn lost(&mut self, talk: &mut Conversation, now: Instant) {
+        match &self.state {
+            State::Holding(permit) | State::Released(permit) => {
+                self.hold.input_lost(permit.press());
+            }
+            State::Limited(press) => {
+                self.rearm(*press, now);
+                self.state = State::Idle;
+                talk.release();
+            }
+            // No release may follow a loss, so a press without a hold lets go too.
+            State::Idle => talk.release(),
+        }
+    }
+
+    /// The release of a press the limit already sent. Its times do not matter.
+    fn rearm(&mut self, press: Press, at: Instant) {
+        self.hold.release(press, at, StreamInstant::ZERO);
+    }
+
+    fn drop_hold(&mut self) {
+        if let State::Holding(permit) | State::Released(permit) =
+            mem::replace(&mut self.state, State::Idle)
+        {
+            self.hold.cancel(permit.press());
+            permit.revoke();
+        }
+    }
+
+    fn settle(
+        &mut self,
+        talk: &mut Conversation,
+        runner: &mut impl Holds,
+        now: Instant,
+    ) -> Result<()> {
+        let outcome = self.hold.poll(now);
+        if matches!(outcome, Outcome::Pending) {
+            return Ok(());
+        }
+        // The hold reports only the press it was last given, which is this one.
+        let (State::Holding(permit) | State::Released(permit)) = &self.state else {
+            return Ok(());
+        };
+        let permit = permit.clone();
+        let press = permit.press();
+        // The hold finishes without a release only at the limit. The key must
+        // then go up before the next press.
+        let limited =
+            matches!(self.state, State::Holding(_)) && !matches!(outcome, Outcome::Discarded(..));
+        if let Outcome::Recording(recording) = outcome {
+            // Nothing else runs during the send, so the press stays current. The
+            // runner checks the permit's revocation itself.
+            runner.send_recording(recording, || Some(press))?;
+        } else {
+            // A tap, digital silence, lost input or invalid timing sends nothing.
+            permit.revoke();
+        }
+        self.state = if limited {
+            State::Limited(press)
+        } else {
+            State::Idle
+        };
+        talk.release();
+        Ok(())
+    }
+}
+
+/// Scripted key edges and 16 kHz packets. Stream time is the time since `base`.
+#[cfg(test)]
+pub(in crate::windows) struct Scripted {
+    pub(in crate::windows) base: Instant,
+    pub(in crate::windows) edges: std::collections::VecDeque<Edge>,
+    /// Captured packets as (capture offset from `base`, samples), in order. A
+    /// packet is fed once its last sample was captured.
+    pub(in crate::windows) packets: std::collections::VecDeque<(std::time::Duration, Vec<i16>)>,
+    /// The clocks cannot be mapped.
+    pub(in crate::windows) unmapped: bool,
+}
+
+#[cfg(test)]
+impl Scripted {
+    pub(in crate::windows) const PERIOD: std::time::Duration =
+        std::time::Duration::from_nanos(62_500);
+
+    pub(in crate::windows) fn new(base: Instant) -> Self {
+        Self {
+            base,
+            edges: Default::default(),
+            packets: Default::default(),
+            unmapped: false,
+        }
+    }
+
+    fn map(&self, at: Instant) -> Option<StreamInstant> {
+        let offset = at.checked_duration_since(self.base)?;
+        (!self.unmapped).then(|| StreamInstant::from_nanos(offset.as_nanos() as u64))
+    }
+
+    /// Queues contiguous packets of `size` samples from `offset`.
+    pub(in crate::windows) fn capture(
+        &mut self,
+        offset: std::time::Duration,
+        pcm: &[i16],
+        size: usize,
+    ) {
+        for (i, chunk) in pcm.chunks(size).enumerate() {
+            let start = offset + Self::PERIOD * (i * size) as u32;
+            self.packets.push_back((start, chunk.to_vec()));
+        }
+    }
+}
+
+#[cfg(test)]
+impl Hands for Scripted {
+    fn edge(&mut self) -> Option<Edge> {
+        self.edges.pop_front()
+    }
+
+    fn interval(&self, at: Instant) -> Option<(StreamInstant, StreamInstant)> {
+        let start = self.map(at)?;
+        Some((
+            start,
+            start.checked_add(std::time::Duration::from_secs(30))?,
+        ))
+    }
+
+    fn bound(&self, at: Instant) -> Option<StreamInstant> {
+        self.map(at)
+    }
+
+    fn feed(&mut self, hold: &mut Hold, press: Press, now: Instant) {
+        use cpal::{InputCallbackInfo, InputStreamTimestamp};
+
+        while let Some((offset, pcm)) = self.packets.front() {
+            let end = *offset + Self::PERIOD * pcm.len() as u32;
+            if self.base + end > now {
+                break;
+            }
+            let info = InputCallbackInfo::new(InputStreamTimestamp {
+                capture: StreamInstant::from_nanos(offset.as_nanos() as u64),
+                callback: StreamInstant::from_nanos(end.as_nanos() as u64),
+            });
+            hold.push(press, pcm, &info, now);
+            self.packets.pop_front();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

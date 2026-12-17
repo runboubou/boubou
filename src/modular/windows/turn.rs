@@ -3,9 +3,11 @@
 //! the bounded look-ahead of `Speaker::refill` in `src/live.rs`, which the
 //! Windows binary cannot include.
 
+use super::capture::hold::{Delivery, Hold, Press, PressPermit, Recording};
 use super::playback::PlaybackError;
 use super::reply::{Reply, ReplyEvent};
 use anyhow::{Result, anyhow, ensure};
+use cpal::StreamInstant;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -61,6 +63,49 @@ impl Runner for super::runner::Owner {
 
     fn send_event(&mut self, event: Value) -> Result<()> {
         Self::send_event(self, event)
+    }
+}
+
+/// The runner session's held-key audio path.
+pub(in crate::windows) trait Holds: Runner {
+    /// Starts a hold for a fresh press. `None` means the hold refused the press:
+    /// it is stale, or an automatically finished press still awaits its release.
+    fn begin_hold(
+        &mut self,
+        hold: &mut Hold,
+        source: u64,
+        started_at: Instant,
+        start: StreamInstant,
+        ceiling: StreamInstant,
+    ) -> Result<Option<PressPermit>>;
+
+    /// Sends a finished recording once, if its permit is current and not revoked.
+    fn send_recording(
+        &mut self,
+        recording: Recording<'_>,
+        current: impl Fn() -> Option<Press>,
+    ) -> Result<Delivery>;
+}
+
+#[cfg(windows)]
+impl Holds for super::runner::Owner {
+    fn begin_hold(
+        &mut self,
+        hold: &mut Hold,
+        source: u64,
+        started_at: Instant,
+        start: StreamInstant,
+        ceiling: StreamInstant,
+    ) -> Result<Option<PressPermit>> {
+        Self::begin_hold(self, hold, source, started_at, start, ceiling)
+    }
+
+    fn send_recording(
+        &mut self,
+        recording: Recording<'_>,
+        current: impl Fn() -> Option<Press>,
+    ) -> Result<Delivery> {
+        Self::send_recording(self, recording, current)
     }
 }
 
@@ -361,12 +406,61 @@ impl Sink for FakeSink {
     }
 }
 
-/// Plays back scripted runner events, then reports no event, and records what was sent.
+/// Plays back scripted runner events, then reports no event, and records what was
+/// sent. Holds follow `Configured` in `runner.rs`: one current permit, and a
+/// recording is delivered once.
 #[cfg(test)]
 #[derive(Default)]
 pub(in crate::windows) struct Script {
     pub(in crate::windows) events: VecDeque<Result<Value, &'static str>>,
     pub(in crate::windows) sent: Vec<Value>,
+    pub(in crate::windows) expected: Option<PressPermit>,
+    pub(in crate::windows) recordings: Vec<Vec<i16>>,
+}
+
+/// The session identity a scripted press is issued for.
+#[cfg(test)]
+pub(in crate::windows) const SCRIPT_OWNER: u64 = 1;
+
+#[cfg(test)]
+impl Holds for Script {
+    fn begin_hold(
+        &mut self,
+        hold: &mut Hold,
+        source: u64,
+        started_at: Instant,
+        start: StreamInstant,
+        ceiling: StreamInstant,
+    ) -> Result<Option<PressPermit>> {
+        let press = Press::issue(SCRIPT_OWNER, source)?;
+        let accepted = hold.begin(press, started_at, start, ceiling);
+        if matches!(accepted, Ok(false)) {
+            return Ok(None);
+        }
+        if let Some(previous) = self.expected.take() {
+            previous.revoke();
+        }
+        accepted.map_err(|error| anyhow!("Cannot begin the T1 audio hold ({error:?})."))?;
+        let permit = PressPermit::new(press);
+        self.expected = Some(permit.clone());
+        Ok(Some(permit))
+    }
+
+    fn send_recording(
+        &mut self,
+        recording: Recording<'_>,
+        current: impl Fn() -> Option<Press>,
+    ) -> Result<Delivery> {
+        let (press, samples) = recording.into_audio();
+        let Some(permit) = self.expected.take_if(|expected| expected.press() == press) else {
+            return Ok(Delivery::Discarded);
+        };
+        if current() != Some(press) || permit.revoked() {
+            return Ok(Delivery::Discarded);
+        }
+        self.recordings.push(samples.to_vec());
+        Ok(Delivery::Written)
+    }
 }
 
 #[cfg(test)]

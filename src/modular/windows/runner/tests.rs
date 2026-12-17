@@ -153,7 +153,7 @@ fn finalized_holds_require_a_current_one_use_authorization() {
             .is_none()
     );
     assert_eq!(session.expected.as_ref().unwrap().press(), press);
-    assert!(!current.revoked.load(Ordering::Acquire));
+    assert!(!current.revoked());
     for wrong in [
         wrong_owner,
         wrong_source,
@@ -191,7 +191,7 @@ fn finalized_holds_require_a_current_one_use_authorization() {
     for (i, current_press) in [None, Some(press)].into_iter().enumerate() {
         let started = limit + Duration::from_secs(i as u64);
         let permit = start_hold(&mut session, &mut prior, started);
-        assert!(!permit.revoked.load(Ordering::Acquire));
+        assert!(!permit.revoked());
         let recording = finish(&mut prior, permit.press(), started, &[54]);
         assert_eq!(
             session
@@ -225,7 +225,7 @@ fn finalized_holds_require_a_current_one_use_authorization() {
     let old_recording = finish(&mut prior, superseded.press(), later, &[57]);
     let mut newer = capture();
     let last = start_hold(&mut session, &mut newer, later);
-    assert!(superseded.revoked.load(Ordering::Acquire));
+    assert!(superseded.revoked());
     // The full-length hold still awaits its release while the newer permit is live.
     assert!(
         session
@@ -240,7 +240,7 @@ fn finalized_holds_require_a_current_one_use_authorization() {
             .is_none()
     );
     assert_eq!(session.expected.as_ref().unwrap().press(), last.press());
-    assert!(!last.revoked.load(Ordering::Acquire));
+    assert!(!last.revoked());
     hold.release(press, later, StreamInstant::from_nanos(HOLD_NS));
     assert!(matches!(hold.poll(later), Outcome::Pending));
     assert_eq!(
