@@ -18,6 +18,7 @@ impl Route {
         transport: &Transport,
         key: &str,
         require_key: bool,
+        robots: bool,
     ) -> Result<Access, Refusal> {
         // Count even empty or malformed credentials. A valid key cannot excuse a second one.
         let mut authorizations = headers
@@ -44,7 +45,9 @@ impl Route {
             && !ambiguous
             && key_value.is_none()
             && !headers.iter().any(|h| requires_key(h.name));
+        // Only someone at the terminal can approve a robot.
         if direct
+            && robots
             && matches!(self, Self::Realtime)
             && matches!(authorization, None | Some(b"Bearer DUMMY"))
             && let IpAddr::V4(peer) = transport.peer
@@ -143,7 +146,7 @@ mod tests {
                 local,
                 encrypted: false,
             };
-            Route::Realtime.access(&headers, "", &transport, "secret", false)
+            Route::Realtime.access(&headers, "", &transport, "secret", false, true)
         };
         for host in [
             "127.0.0.1:2682",
@@ -208,7 +211,7 @@ mod tests {
                     local,
                     encrypted: true,
                 };
-                Route::Realtime.access(&headers, "", &transport, "secret", false)
+                Route::Realtime.access(&headers, "", &transport, "secret", false, true)
             };
             for name in [
                 "oRiGin",
@@ -232,5 +235,44 @@ mod tests {
                 Err(Refusal::InvalidKey)
             );
         }
+    }
+
+    #[test]
+    fn without_robots_a_lan_realtime_upgrade_needs_the_key_over_tls() {
+        let here: SocketAddr = "127.0.0.1:2682".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.20:2682".parse().unwrap();
+        let check = |at: SocketAddr, auth: Option<&'static [u8]>, encrypted, robots| {
+            let mut headers = vec![Header {
+                name: "Host",
+                value: b"localhost:2682",
+            }];
+            headers.extend(auth.map(|value| Header {
+                name: "Authorization",
+                value,
+            }));
+            let transport = Transport {
+                peer: at.ip(),
+                local: at,
+                encrypted,
+            };
+            Route::Realtime.access(&headers, "", &transport, "secret", false, robots)
+        };
+        for auth in [None, Some(&b"Bearer DUMMY"[..])] {
+            assert!(matches!(
+                check(lan, auth, true, true),
+                Ok(Access::DeviceApproval(_))
+            ));
+            assert_eq!(check(lan, auth, false, false), Err(Refusal::TlsRequired));
+            assert_eq!(check(lan, auth, true, false), Err(Refusal::InvalidKey));
+        }
+        let key = Some(&b"Bearer secret"[..]);
+        assert_eq!(check(lan, key, true, false), Ok(Access::Granted));
+        assert_eq!(check(lan, key, false, false), Err(Refusal::TlsRequired));
+        // Apps on this computer keep their access.
+        assert_eq!(check(here, None, false, false), Ok(Access::Granted));
+        assert_eq!(
+            check(here, Some(b"Bearer unused"), false, false),
+            Ok(Access::Granted)
+        );
     }
 }

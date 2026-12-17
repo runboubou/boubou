@@ -450,10 +450,14 @@ pub struct Options {
     /// once, and ask lan.runboubou.com for no certificate.
     #[arg(long)]
     self_signed: bool,
-    /// Run as an unattended service for apps on this computer: no terminal, prompts, phone page
-    /// or key-bearing links. Keeps running with stdin closed.
+    /// Run as an unattended service for apps on this computer, and the network with --lan: no
+    /// terminal, prompts, phone page or key-bearing links. Keeps running with stdin closed.
     #[arg(long)]
     headless: bool,
+    /// With --headless, also listen on this computer's private network address. Apps there need
+    /// the key over HTTPS or WSS.
+    #[arg(long, requires = "headless", conflicts_with = "local")]
+    lan: bool,
 }
 
 impl Options {
@@ -471,6 +475,9 @@ impl Options {
         }
         if self.headless {
             flags.push_str(" --headless");
+        }
+        if self.lan {
+            flags.push_str(" --lan");
         }
         if offline {
             flags.push_str(" --offline");
@@ -513,6 +520,36 @@ struct Links {
 }
 
 impl Links {
+    /// What a service prints once it is ready: where to connect and where the key is, never
+    /// the key itself.
+    fn ready(&self, profile: &str, network: Option<Ipv4Addr>, cache: &Path) -> String {
+        let serve = cache.join("serve");
+        let mut note = format!("Ready. Serving {profile} at {}", self.api_here);
+        if let Some(address) = network {
+            note.push_str(&format!(" and {}", self.api_elsewhere));
+            // Where a router does not let a name point at a local address, apps use the address
+            // itself, and trust Boubou's own certificate for it.
+            if let Some(fallback) = &self.fallback {
+                let base = fallback
+                    .split_once("/#")
+                    .map_or(fallback.as_str(), |(at, _)| at);
+                note.push_str(&format!(" or {base}/v1"));
+            }
+            let own = serve.join(address.to_string()).join("certificate.der");
+            let which = if self.fallback.is_some() {
+                "for the address "
+            } else {
+                ""
+            };
+            note.push_str(&format!(
+                ", with the certificate {which}in {}",
+                own.display()
+            ));
+        }
+        let stored = serve.join("key");
+        note + &format!(". Apps read the API key from {}.", stored.display())
+    }
+
     /// What is printed under the checklist: a section for each way to connect. What a person
     /// scans or types stands out and the long links stay dim. `code` is the QR code of the
     /// network link, empty where the terminal cannot show one.
@@ -753,8 +790,19 @@ impl Door {
     /// Starts serving and tells the person where to connect. `cache` keeps the certificate
     /// between starts.
     pub fn open(options: &Options, cache: &Path, service: Service) -> Result<Self> {
-        // A service listens on loopback only, so it needs no certificate or names lookup.
-        let network = network_address().filter(|_| !options.local && !options.headless);
+        // A service listens on loopback only unless asked, so it needs no certificate or names
+        // lookup.
+        let network = if options.headless {
+            let found = network_address().filter(|_| options.lan);
+            ensure!(
+                found.is_some() || !options.lan,
+                "--lan found no private IPv4 address on Wi-Fi or Ethernet. Connect this computer \
+                 to one first."
+            );
+            found
+        } else {
+            network_address().filter(|_| !options.local)
+        };
         let profile = service.id();
         let (door, links) = Self::bind(
             options.port,
@@ -766,13 +814,7 @@ impl Door {
             options.headless,
         )?;
         if options.headless {
-            // Report where to connect and where the key is, never the key itself.
-            let stored = cache.join("serve").join("key");
-            let note = format!(
-                "Ready. Serving {profile} at {}. Apps read the API key from {}.",
-                links.api_here,
-                stored.display()
-            );
+            let note = links.ready(profile, network, cache);
             // End a startup checklist drawn on a terminal, so it does not draw over this.
             if !progress::finish(&note) {
                 eprintln!("{note}");
@@ -859,7 +901,7 @@ impl Door {
                 .api()
                 .filter(|api| api.voices.is_some())
                 .and(network)
-                .filter(|_| !require_key)
+                .filter(|_| !require_key && !headless)
                 .map(|address| (address, port)),
             api_here,
             api_elsewhere,
@@ -903,7 +945,8 @@ impl Door {
         let approvals = Arc::new(Approvals::load(cache));
         let approvals_active = identity.is_some()
             && service.api().is_some_and(|api| api.voices.is_some())
-            && !require_key;
+            && !require_key
+            && !headless;
         let asks = Arc::new(Prompts::default());
         let desk = Arc::new(Desk {
             key,
@@ -1734,6 +1777,7 @@ fn answer(
             &transport,
             &desk.key,
             desk.require_key,
+            !desk.headless,
         ) {
             Err(reason) => return refuse(reason, &mut stream),
             Ok(access) => access,
@@ -2292,6 +2336,15 @@ mod tests {
     /// Exercise the real prompt, saved addresses and relay over loopback sockets. Only the
     /// two addresses normally reported by the accepted socket stand in for a private LAN.
     fn lan(cache: &Path, api: Option<Api>, require_key: bool) -> (Door, String) {
+        lan_door(cache, api, require_key, false)
+    }
+
+    fn lan_door(
+        cache: &Path,
+        api: Option<Api>,
+        require_key: bool,
+        headless: bool,
+    ) -> (Door, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let key = super::key(cache, false).unwrap();
         let link = format!("http://{}/#{key}", listener.local_addr().unwrap());
@@ -2309,7 +2362,7 @@ mod tests {
             tls,
             service,
             accept,
-            false,
+            headless,
         )
         .unwrap();
         (door, link)
@@ -2511,9 +2564,16 @@ mod tests {
             "--require-key --self-signed",
             "--headless",
             "--port 4242 --require-key --headless --offline",
+            "--headless --lan --self-signed",
         ] {
             let shown = parse(flags).command_flags(flags.contains("--offline"));
             assert_eq!(shown, format!(" {flags}"));
+        }
+        // The network is opt-in for a service and never for a computer-only one.
+        for flags in ["--lan", "--lan --local", "--headless --lan --local"] {
+            let line = format!("boubou serve {} {flags}", crate::profiles::DEFAULT.id);
+            let error = crate::Cli::try_parse_from(line.split_whitespace()).err();
+            assert!(error.is_some(), "{flags}");
         }
     }
 
@@ -2540,6 +2600,34 @@ mod tests {
             Ok(())
         });
         assert!(waited.unwrap().is_none() && ticks == 3);
+        let stored = cache.join("serve/key");
+        let ready = links.ready("kokoro:82m", None, &cache);
+        let expected = format!(
+            "Ready. Serving kokoro:82m at {}. Apps read the API key from {}.",
+            links.api_here,
+            stored.display()
+        );
+        assert_eq!(ready, expected);
+        assert!(!ready.contains(key));
+        drop(door);
+
+        // On the network it adds the HTTPS address and the certificate that apps there trust.
+        let lan = Ipv4Addr::LOCALHOST;
+        let service = Service::Modular(offers(runner.local_addr().unwrap()).unwrap());
+        let (_door, links) = Door::bind(0, &cache, Some(lan), service, None, false, true).unwrap();
+        assert!(links.bare.is_none() && links.fallback.is_none());
+        let own = cache.join(format!("serve/{lan}/certificate.der"));
+        assert!(own.is_file());
+        let ready = links.ready("kokoro:82m", Some(lan), &cache);
+        let expected = format!(
+            "Ready. Serving kokoro:82m at {} and {}, with the certificate in {}. Apps read the API key from {}.",
+            links.api_here,
+            links.api_elsewhere,
+            own.display(),
+            stored.display()
+        );
+        assert_eq!(ready, expected);
+        assert!(links.api_elsewhere.starts_with("https://") && !ready.contains(key));
         fs::remove_dir_all(cache).unwrap();
     }
 
@@ -3766,6 +3854,38 @@ mod tests {
     }
 
     #[test]
+    fn a_service_on_the_lan_takes_only_the_key_over_tls_and_ignores_saved_approvals() {
+        let cache = cache();
+        let server = model_server();
+        remember_both(&Approvals::load(&cache));
+        let (door, link) = lan_door(&cache, offers(server), false, true);
+        assert!(!door.approvals_active);
+        for credential in [None, Some("DUMMY"), Some("unused")] {
+            let auth =
+                credential.map_or(String::new(), |v| format!("Authorization: Bearer {v}\r\n"));
+            let head = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}{auth}\r\n");
+            api_refusal(&request(&link, &head), 403, "tls_required");
+            api_refusal(
+                &exchange(lan_tls(&cache, &link), &head),
+                401,
+                "invalid_api_key",
+            );
+        }
+        let keyed = Some(key(&link));
+        assert_eq!(status(realtime(&link, "", keyed, None)), 403);
+        let models = format!(
+            "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+            key(&link)
+        );
+        assert!(exchange(lan_tls(&cache, &link), &models).starts_with("HTTP/1.1 200 "));
+        let url = format!("wss://{}/v1/realtime?key={}", address(&link), key(&link));
+        let mut keyed = handshake(url, lan_tls(&cache, &link)).unwrap();
+        assert_eq!(keyed.read().unwrap().to_text().unwrap(), "created");
+        assert!(door.asks.is_empty());
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
     fn only_a_direct_realtime_robot_can_use_device_approval() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let cache = cache();
@@ -3905,6 +4025,26 @@ mod tests {
             Ok(())
         };
         assert!(door.next_guest(&stopped, idle).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_service_with_a_certified_name_also_reports_the_address_and_its_certificate() {
+        let links = Links {
+            here: "http://127.0.0.1:2682/#key".into(),
+            key: "key".into(),
+            require_key: false,
+            network: Some("https://name:2682/#key".into()),
+            fallback: Some("https://192.168.1.20:2682/#key".into()),
+            bare: None,
+            api_here: "http://127.0.0.1:2682/v1".into(),
+            api_elsewhere: "https://name:2682/v1".into(),
+            voice: None,
+            private_voice: false,
+        };
+        let cache = Path::new("/cache");
+        let ready = links.ready("kokoro:82m", Some(Ipv4Addr::new(192, 168, 1, 20)), cache);
+        let expected = "Ready. Serving kokoro:82m at http://127.0.0.1:2682/v1 and https://name:2682/v1 or https://192.168.1.20:2682/v1, with the certificate for the address in /cache/serve/192.168.1.20/certificate.der. Apps read the API key from /cache/serve/key.";
+        assert_eq!(ready, expected);
     }
 
     #[test]
