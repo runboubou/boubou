@@ -2,7 +2,7 @@
 #import <ServiceManagement/ServiceManagement.h>
 #import <sys/sysctl.h>
 
-extern void bou_start(void);
+extern void bou_start(bool automatic);
 extern void bou_action(unsigned char command);
 
 static NSURL *dataFolder(void) {
@@ -26,14 +26,13 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
 
 @implementation BouBou {
     NSStatusItem *_icon;
-    NSMenuItem *_header, *_show, *_login, *_remove;
+    NSMenuItem *_header, *_show, *_login, *_remove, *_assistance;
     NSWindow *_window;
     NSTextField *_title, *_detail, *_amount, *_percent;
     NSProgressIndicator *_progress;
     NSButton *_preference, *_action;
     NSString *_state, *_app;
     BOOL _initial, _installed, _started;
-    uint64_t _downloaded;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
@@ -55,6 +54,8 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     _header = item(menu, @"BouBou", nil);
     _show = item(menu, @"Show setup", @selector(reveal:));
     _login = item(menu, @"Open at Login", @selector(login:));
+    _assistance = item(menu, @"Action assistance", @selector(assistance:));
+    _assistance.toolTip = @"Automatically prepare actions for apps that request them. The first download is about 600 MB.";
     [menu addItem:NSMenuItem.separatorItem];
     item(menu, @"Open reports folder", @selector(reports:));
     item(menu, @"Licenses", @selector(licenses:));
@@ -74,7 +75,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     if (NSProcessInfo.processInfo.physicalMemory < (12ULL << 30)) {
         [self update:@"Needs memory" detail:@"BouBou needs at least 12 GB of unified memory." done:0 total:0];
     } else {
-        bou_start();
+        bou_start(![NSUserDefaults.standardUserDefaults boolForKey:@"DisableAssistance"]);
         _started = YES;
         if ([NSUserDefaults.standardUserDefaults boolForKey:@"Paused"]) {
             [self update:@"Paused" detail:@"" done:0 total:0];
@@ -146,8 +147,9 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     _state = state;
     BOOL preparing = [state isEqual:@"Preparing"];
     BOOL ready = [state isEqual:@"Ready"];
-    if (ready) _downloaded = done;
-    BOOL connected = [state isEqual:@"Connected"];
+    BOOL actions = [state isEqual:@"Preparing actions"];
+    BOOL unavailable = [state isEqual:@"Chat only"];
+    BOOL connected = [state isEqual:@"Connected"] || actions || unavailable;
     BOOL paused = [state isEqual:@"Paused"];
     BOOL checking = [state isEqual:@"Checking"];
     BOOL testing = [state isEqual:@"Testing"];
@@ -155,21 +157,25 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
                         componentsJoinedByString:@" "] : @"";
     _title.stringValue = preparing ? @"Getting ready" : ready ? @"BouBou is ready" :
         checking ? @"Checking this Mac" : testing ? @"Trying a local reply" : state;
-    _detail.stringValue = connected ? _app : ready ? @"You can reopen BouBou from the menu bar." :
+    _detail.stringValue = actions ? @"You can keep chatting while BouBou prepares actions." :
+        unavailable ? @"Chat still works. Check your connection and free space, then retry." :
+        connected ? _app : ready ? @"You can reopen BouBou from the menu bar." :
         paused ? @"Your progress is saved." : detail.length ? detail : @"You can keep using your computer.";
-    _progress.hidden = !(checking || testing || preparing || [state isEqual:@"Connecting"]);
+    _progress.hidden = !(checking || testing || preparing || actions || [state isEqual:@"Connecting"]);
     _progress.indeterminate = !total;
     if (total) {
         _progress.doubleValue = (double)done / total;
-        _amount.stringValue = [NSString stringWithFormat:@"%.2f of %.2f GB", done / 1e9, total / 1e9];
+        _amount.stringValue = [NSString stringWithFormat:@"%@ of %@",
+            [NSByteCountFormatter stringFromByteCount:done countStyle:NSByteCountFormatterCountStyleFile],
+            [NSByteCountFormatter stringFromByteCount:total countStyle:NSByteCountFormatterCountStyleFile]];
         _percent.stringValue = [NSString stringWithFormat:@"%.0f%%", 100. * done / total];
     } else {
         _amount.stringValue = _percent.stringValue = @"";
         if (!_progress.hidden) [_progress startAnimation:nil];
     }
     _preference.hidden = !_started;
-    _action.hidden = !(preparing || checking || paused || [state isEqual:@"Needs attention"] || !_started);
-    _action.title = !_started ? @"Quit" : paused ? @"Resume" : (preparing || checking) ? @"Pause" : @"Retry";
+    _action.hidden = !(preparing || checking || actions || unavailable || paused || [state isEqual:@"Needs attention"] || !_started);
+    _action.title = !_started ? @"Quit" : actions ? @"Turn off" : paused ? @"Resume" : (preparing || checking) ? @"Pause" : @"Retry";
     [self menuNeedsUpdate:_icon.menu];
     if (changed && ![state isEqual:@"Standby"]) {
         NSAccessibilityPostNotificationWithUserInfo(_window, NSAccessibilityAnnouncementRequestedNotification,
@@ -190,7 +196,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
 }
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {
-    BOOL connected = [_state isEqual:@"Connected"];
+    BOOL connected = [_state isEqual:@"Connected"] || [_state isEqual:@"Preparing actions"] || [_state isEqual:@"Chat only"];
     BOOL ready = [_state isEqual:@"Ready"];
     NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
     style.tabStops = @[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentRight location:219 options:@{}]];
@@ -213,6 +219,9 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     [_show setAccessibilityLabel:_app.length ? [NSString stringWithFormat:@"%@, %@", action, _app] : action];
     SMAppServiceStatus status = SMAppService.mainAppService.status;
     _login.hidden = !_started;
+    _assistance.hidden = !_started;
+    _assistance.state = [NSUserDefaults.standardUserDefaults boolForKey:@"DisableAssistance"] ?
+        NSControlStateValueOff : NSControlStateValueOn;
     _login.title = _preference.title = status == SMAppServiceStatusRequiresApproval ?
         @"Open Login Items…" : @"Open at Login";
     _login.state = _preference.state = status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
@@ -221,9 +230,17 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
 
 - (void)action:(id)sender {
     if (!_started) { [NSApp terminate:nil]; return; }
+    if ([_state isEqual:@"Preparing actions"]) { [self assistance:sender]; return; }
     BOOL pause = [_state isEqual:@"Preparing"] || [_state isEqual:@"Checking"];
     [NSUserDefaults.standardUserDefaults setBool:pause forKey:@"Paused"];
     bou_action(pause ? 'p' : 's');
+}
+
+- (void)assistance:(id)sender {
+    BOOL disable = _assistance.state == NSControlStateValueOn;
+    [NSUserDefaults.standardUserDefaults setBool:disable forKey:@"DisableAssistance"];
+    bou_action(disable ? 'd' : 'a');
+    [self menuNeedsUpdate:_icon.menu];
 }
 
 - (void)login:(id)sender {
@@ -274,9 +291,17 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
 
 - (void)remove:(id)sender {
     if (![_state isEqual:@"Ready"]) return;
+    // Count the current installation, including optional files and resumable downloads.
+    NSURL *root = [dataFolder() URLByAppendingPathComponent:@"desktop/qwen"];
+    int64_t bytes = 0;
+    for (NSURL *file in [NSFileManager.defaultManager enumeratorAtURL:root
+         includingPropertiesForKeys:@[NSURLIsRegularFileKey, NSURLFileSizeKey] options:0 errorHandler:nil]) {
+        NSDictionary *info = [file resourceValuesForKeys:@[NSURLIsRegularFileKey, NSURLFileSizeKey] error:nil];
+        if ([info[NSURLIsRegularFileKey] boolValue]) bytes += [info[NSURLFileSizeKey] longLongValue];
+    }
     NSAlert *alert = [NSAlert new];
     alert.messageText = [NSString stringWithFormat:@"Remove %@ of downloaded files from this Mac?",
-        [NSByteCountFormatter stringFromByteCount:_downloaded countStyle:NSByteCountFormatterCountStyleFile]];
+        [NSByteCountFormatter stringFromByteCount:bytes countStyle:NSByteCountFormatterCountStyleFile]];
     alert.informativeText = @"BouBou will quit. Your saves and personal voices stay in place. To uninstall, move BouBou to the Trash.";
     [alert addButtonWithTitle:@"Cancel"];
     [alert addButtonWithTitle:@"Remove downloaded files"];

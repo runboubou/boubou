@@ -10,6 +10,7 @@ use crate::{
 };
 use std::{
     sync::{
+        Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
@@ -22,6 +23,7 @@ const PROFILE: &str = "pocket-tts:english_2026-10";
 pub enum Action {
     Start,
     Pause,
+    Assistance(bool),
     Remove,
     Quit,
 }
@@ -32,9 +34,12 @@ pub enum Status {
     Download(u64, u64),
     Testing,
     Paused,
-    Ready(u64),
+    Ready,
     Loading,
     Connected(String),
+    PreparingActions(String, u64, u64),
+    StoppingDownload,
+    ActionsUnavailable(String),
     Attention(String),
     Removed,
 }
@@ -64,7 +69,7 @@ fn transfer_size(files: &[(&Path, &Download<'_>)], free: u64) -> Result<u64> {
 }
 
 impl Installation {
-    fn prepare(&self, stop: &AtomicBool, show: &impl Fn(Status), offline: bool) -> Result<u64> {
+    fn prepare(&self, stop: &AtomicBool, show: &impl Fn(Status), offline: bool) -> Result<()> {
         if !offline {
             show(Status::Checking);
         }
@@ -80,10 +85,46 @@ impl Installation {
         check_cancel(stop)?;
         let dir = self.contents.join("Resources/qwen");
         let files = needed(PROFILE, &Voices::default(), &dir)?;
+        // The desktop owner serializes optional writes separately. A retiring
+        // transfer cannot hold the next app's base installation lock.
+        let _lock = assets::preparation_lock(&self.root)?;
+        self.install(&files, stop, offline, &|done, total| {
+            show(Status::Download(done, total))
+        })
+    }
+
+    fn prepare_actions(&self, cancel: &AtomicBool, progress: &Mutex<(u64, u64)>) -> Result<()> {
+        let (_, files) = decision_files();
+        let fetch = || {
+            self.install(&files, cancel, false, &|done, total| {
+                *progress.lock().unwrap() = (done, total);
+            })
+        };
+        match fetch() {
+            // One resumable retry for a dropped connection. A bad digest, insufficient
+            // space or a rejected model needs attention, not another automatic download.
+            Err(error) if error.is::<reqwest::Error>() => {
+                for _ in 0..30 {
+                    check_cancel(cancel)?;
+                    thread::sleep(Duration::from_millis(100));
+                }
+                check_cancel(cancel)?;
+                fetch()
+            }
+            result => result,
+        }
+    }
+
+    fn install(
+        &self,
+        files: &[ModelFile],
+        stop: &AtomicBool,
+        offline: bool,
+        progress: &impl Fn(u64, u64),
+    ) -> Result<()> {
         let root = &self.root;
-        let _lock = assets::preparation_lock(root)?;
         let mut specs = Vec::new();
-        for file in &files {
+        for file in files {
             integrity::safe_destination(root, &file.path)?;
             specs.push((root.join(&file.path), file.download()?));
         }
@@ -98,6 +139,9 @@ impl Installation {
             "Open BouBou to finish setup."
         );
         let total = transfer_size(&missing, fs2::available_space(root)?)?;
+        if total != 0 {
+            progress(0, total);
+        }
         let cache = dirs::cache_dir().map(|dir| dir.join("boubou/qwen"));
         let mut done = 0;
         for (path, spec) in missing {
@@ -117,17 +161,19 @@ impl Installation {
                     fs::copy(old, &partial)?;
                 }
             }
+            check_cancel(stop)?;
             assets::fetch_observed(spec, folder, offline, &|bytes| {
                 check_cancel(stop)?;
-                show(Status::Download(done + bytes, total));
+                progress(done + bytes, total);
                 Ok(())
             })
             .context("Could not finish the download. Check your connection and retry.")?;
             done += spec.size;
         }
+        check_cancel(stop)?;
         let paths: Vec<_> = files.iter().map(|file| file.path.as_path()).collect();
         integrity::model_snapshots(root, &paths, &paths)?;
-        Ok(files.iter().map(|file| file.size).sum())
+        Ok(())
     }
 
     fn launch(&self, key: &str, stop: &AtomicBool) -> Result<(Server, Session)> {
@@ -143,6 +189,9 @@ impl Installation {
             .env("PYTHONHOME", runtime.join("Resources"))
             .env("HF_HUB_OFFLINE", "1")
             .env("BOUBOU_LINK_KEY", key)
+            // Only an acknowledged, locally verified session can ask the private
+            // runner to open this path. It may not exist when chat starts.
+            .env("BOUBOU_DECISION_MODEL", self.root.join(decision_files().0))
             .args(["-s", "-P", "-B"])
             .arg(dir.join("mac.py"))
             .arg(PROFILE)
@@ -208,7 +257,24 @@ impl Device for Captions {
     }
 }
 
-pub fn run(actions: &Receiver<Action>, retry: bool, show: impl Fn(Status) + Sync) -> Result<()> {
+/// One preparation for the selected app. The download can outlive the
+/// selection briefly, but its result cannot authorize another session.
+#[derive(Clone, Copy, PartialEq)]
+enum Assistance {
+    Waiting,
+    Preparing,
+    Verified,
+    Requested,
+    Failed,
+    Releasing,
+}
+
+pub fn run(
+    actions: &Receiver<Action>,
+    retry: bool,
+    automatic: &mut bool,
+    show: impl Fn(Status) + Sync,
+) -> Result<()> {
     let _owner = MailboxWriter::claim()?.context("Quit the other copy of BouBou and try again.")?;
     let data = dirs::data_dir()
         .context("Cannot locate Application Support.")?
@@ -230,13 +296,25 @@ pub fn run(actions: &Receiver<Action>, retry: bool, show: impl Fn(Status) + Sync
     let mut speaker = Speaker::new();
     let (_sender, captured) = mpsc::channel();
     let stop = AtomicBool::new(false);
+    let cancel = AtomicBool::new(false);
+    let progress = Mutex::new((0, 0));
     thread::scope(|scope| {
-        type Work = Result<(Server, Session, String, u64)>;
+        // Signal both workers before the scope joins them, including on a Link error.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _cleanup = (Stop(&stop), Stop(&cancel));
+        type Work = Result<(Server, Session, String)>;
         let mut job: Option<thread::ScopedJoinHandle<'_, Work>> = None;
+        let mut download: Option<thread::ScopedJoinHandle<'_, Result<()>>> = None;
+        let mut assistance = Assistance::Waiting;
         let mut running = None;
         let mut selected: Option<(usize, String)> = None;
         let mut previous = None;
-        let mut ready = None;
+        let mut ready = false;
         let mut paused = false;
         let mut requested = retry;
         let mut setting_up = false;
@@ -244,25 +322,40 @@ pub fn run(actions: &Receiver<Action>, retry: bool, show: impl Fn(Status) + Sync
         loop {
             for action in actions.try_iter() {
                 match action {
-                    Action::Quit => {
-                        stop.store(true, Ordering::Release);
-                        return Ok(());
+                    Action::Quit => return Ok(()),
+                    Action::Assistance(on) => {
+                        *automatic = on;
+                        if !on {
+                            cancel.store(true, Ordering::Release);
+                            if let Some((index, _)) = &selected
+                                && assistance == Assistance::Requested
+                            {
+                                games[*index].withdraw_assistance();
+                                assistance = Assistance::Releasing;
+                            } else if assistance != Assistance::Releasing {
+                                assistance = Assistance::Waiting;
+                            }
+                        }
                     }
-                    Action::Pause if ready.is_none() => {
+                    Action::Pause if !ready => {
                         stop.store(true, Ordering::Release);
                         paused = true;
                         requested = false;
                         show(Status::Paused);
                     }
                     Action::Start => {
+                        if assistance == Assistance::Failed {
+                            assistance = Assistance::Waiting;
+                        }
                         paused = false;
                         failed = false;
-                        requested = ready.is_none();
+                        requested = !ready;
                     }
                     Action::Remove
-                        if ready.is_some()
+                        if ready
                             && selected.is_none()
                             && job.is_none()
+                            && download.is_none()
                             && games.iter().all(|game| game.reserved().is_none()) =>
                     {
                         if install.root.exists() {
@@ -297,19 +390,31 @@ pub fn run(actions: &Receiver<Action>, retry: bool, show: impl Fn(Status) + Sync
             if let Some((index, epoch)) = &selected
                 && games[*index].reserved() != Some(epoch)
             {
+                cancel.store(true, Ordering::Release);
+                assistance = Assistance::Waiting;
                 if !setting_up {
                     stop.store(true, Ordering::Release);
                 }
                 running = None;
                 selected = None;
             }
+            if download.as_ref().is_some_and(|t| t.is_finished()) {
+                let result = download.take().unwrap().join().expect("action preparation");
+                if !cancel.load(Ordering::Acquire) {
+                    assistance = if result.is_ok() {
+                        Assistance::Verified
+                    } else {
+                        Assistance::Failed
+                    };
+                }
+            }
             if job.as_ref().is_some_and(|task| task.is_finished()) {
                 setting_up = false;
                 let result = job.take().unwrap().join().expect("desktop worker");
                 if !stop.load(Ordering::Acquire) {
                     match result {
-                        Ok((server, session, key, size)) => {
-                            ready = Some(size);
+                        Ok((server, session, key)) => {
+                            ready = true;
                             previous = None;
                             if let Some((index, _)) = &selected {
                                 // Game::tick opens a fresh conversation before sending any app input.
@@ -319,7 +424,7 @@ pub fn run(actions: &Receiver<Action>, retry: bool, show: impl Fn(Status) + Sync
                         }
                         Err(error) => {
                             failed = true;
-                            ready = None;
+                            ready = false;
                             show(Status::Attention(error.to_string()));
                         }
                     }
@@ -353,7 +458,7 @@ pub fn run(actions: &Receiver<Action>, retry: bool, show: impl Fn(Status) + Sync
                     .runner_key
                     .clone();
                 job = Some(scope.spawn(move || {
-                    let size = install.prepare(stop, show, !setup)?;
+                    install.prepare(stop, show, !setup)?;
                     check_cancel(stop)?;
                     if setup {
                         show(Status::Testing);
@@ -365,8 +470,15 @@ pub fn run(actions: &Receiver<Action>, retry: bool, show: impl Fn(Status) + Sync
                         self_test(&mut session, stop)
                             .context("BouBou could not complete a local reply. Try again.")?;
                     }
-                    Ok((server, session, key, size))
+                    Ok((server, session, key))
                 }));
+            }
+            // The runner can release the weights even if the app is paused.
+            if assistance == Assistance::Releasing
+                && let Some((index, _)) = &selected
+                && games[*index].configure_assistance(false)
+            {
+                assistance = Assistance::Waiting;
             }
             if let Some((index, _)) = eligible
                 && let Some((server, _)) = &mut running
@@ -376,13 +488,46 @@ pub fn run(actions: &Receiver<Action>, retry: bool, show: impl Fn(Status) + Sync
                 if !game.linked() {
                     game.activate_text(PROFILE);
                 }
+                if game.assistance() == Some(false) {
+                    match assistance {
+                        Assistance::Waiting if *automatic && download.is_none() => {
+                            cancel.store(false, Ordering::Release);
+                            *progress.lock().unwrap() = (0, 0);
+                            download =
+                                Some(scope.spawn(|| install.prepare_actions(&cancel, &progress)));
+                            assistance = Assistance::Preparing;
+                        }
+                        Assistance::Verified if game.configure_assistance(true) => {
+                            assistance = Assistance::Requested;
+                        }
+                        Assistance::Requested if !game.assistance_pending() => {
+                            assistance = Assistance::Failed;
+                        }
+                        _ => {}
+                    }
+                }
             }
-            if let Some(size) = ready {
+            if ready {
                 let state = match selected.as_ref() {
-                    None => Status::Ready(size),
-                    Some((index, _)) => games[*index]
-                        .connected_app()
-                        .map_or(Status::Loading, |name| Status::Connected(name.to_owned())),
+                    None if download.is_some() => Status::StoppingDownload,
+                    None => Status::Ready,
+                    Some((index, _)) => {
+                        games[*index]
+                            .connected_app()
+                            .map_or(Status::Loading, |name| match assistance {
+                                Assistance::Preparing => {
+                                    let (done, total) = *progress.lock().unwrap();
+                                    Status::PreparingActions(name.to_owned(), done, total)
+                                }
+                                Assistance::Verified | Assistance::Requested
+                                    if games[*index].assistance() == Some(false) =>
+                                {
+                                    Status::PreparingActions(name.to_owned(), 0, 0)
+                                }
+                                Assistance::Failed => Status::ActionsUnavailable(name.to_owned()),
+                                _ => Status::Connected(name.to_owned()),
+                            })
+                    }
                 };
                 if previous.as_ref() != Some(&state) {
                     show(state.clone());

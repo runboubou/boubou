@@ -239,7 +239,7 @@ Forced and named choices skip the decision model. A required choice needs a none
 
 ### Optional decision model
 
-Start the packaged language model with `boubou serve <model> --decision-model` or [use the local game link](docs/link.md). Only this host option provisions the [separate package](packaging/qwen/README.md#optional-action-decisions) of about 600 MB. With `--offline`, missing or damaged files leave the base conversation available. Apps cannot install weights or supply a model path.
+For Realtime, the operator provisions the [separate package](packaging/qwen/README.md#optional-action-decisions) of about 600 MB with `boubou serve <model> --decision-model`. Discovery and API requests cannot download weights or supply a model path. The [local desktop link](docs/link.md#optional-decision-model) can prepare the component automatically for a connected app.
 
 On a fresh socket, request assistance before offering any tools. To change strategy later, finish outstanding work and clear the session tools first. A robot without access to discovery can use the same exchange.
 

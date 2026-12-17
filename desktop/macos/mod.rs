@@ -18,6 +18,8 @@ extern "C" fn bou_action(action: u8) {
     let action = match action {
         b's' => Action::Start,
         b'p' => Action::Pause,
+        b'a' => Action::Assistance(true),
+        b'd' => Action::Assistance(false),
         b'r' => Action::Remove,
         b'q' => Action::Quit,
         _ => return,
@@ -33,9 +35,14 @@ fn show(status: Status) {
         Status::Download(done, total) => (c"Preparing", "", done, total),
         Status::Testing => (c"Testing", "", 0, 0),
         Status::Paused => (c"Paused", "", 0, 0),
-        Status::Ready(bytes) => (c"Ready", "", bytes, 0),
+        Status::Ready => (c"Ready", "", 0, 0),
+        Status::StoppingDownload => (c"Stopping download", "", 0, 0),
         Status::Loading => (c"Connecting", "", 0, 0),
         Status::Connected(ref name) => (c"Connected", name.as_str(), 0, 0),
+        Status::PreparingActions(ref name, done, total) => {
+            (c"Preparing actions", name.as_str(), done, total)
+        }
+        Status::ActionsUnavailable(ref name) => (c"Chat only", name.as_str(), 0, 0),
         Status::Attention(ref message) => (c"Needs attention", message.as_str(), 0, 0),
         Status::Removed => (c"Removed", "", 0, 0),
     };
@@ -45,17 +52,22 @@ fn show(status: Status) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn bou_start() {
+extern "C" fn bou_start(automatic: bool) {
     let (send, receive) = mpsc::channel();
     if EVENTS.set(send).is_err() {
         return;
     }
     std::thread::spawn(move || {
         let mut retry = false;
-        while let Err(error) = desktop::run(&receive, retry, show) {
+        let mut automatic = automatic;
+        while let Err(error) = desktop::run(&receive, retry, &mut automatic, show) {
             show(Status::Attention(error.to_string()));
-            if !matches!(receive.recv(), Ok(Action::Start)) {
-                break;
+            loop {
+                match receive.recv() {
+                    Ok(Action::Start) => break,
+                    Ok(Action::Assistance(enabled)) => automatic = enabled,
+                    _ => return,
+                }
             }
             retry = true;
         }
