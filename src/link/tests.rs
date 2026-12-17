@@ -217,6 +217,83 @@ fn greeting_extensions_depend_on_the_reader_and_wire_versions() {
 }
 
 #[test]
+fn a_greeting_too_new_to_read_is_refused_whatever_its_shape() {
+    let examples = vectors("v2/too_new.json");
+    let examples = examples.as_array().unwrap();
+    assert!(!examples.is_empty());
+    for case in examples {
+        let (hello, why) = (&case["message"], &case["why"]);
+        for reader in [1, 2] {
+            let message = Message::parse_for(&hello.to_string(), reader)
+                .unwrap_or_else(|rule| panic!("{why}, reader {reader}: {rule}"));
+            assert_eq!((message.e.as_str(), message.s), ("k3h9x0qa", 1), "{why}");
+            assert!(matches!(message.body, Body::Hello(_)), "{why}");
+        }
+        // At startup.
+        let mut game = Game::with_hello(talk(), vec![], hello.clone());
+        let mail = game.mail();
+        let [welcome] = mail.as_slice() else {
+            panic!("{why}: expected one welcome, got {mail:?}");
+        };
+        assert_eq!(welcome["e"], "k3h9x0qa", "{why}");
+        assert_eq!(
+            (&welcome["v"], &welcome["error"]["code"]),
+            (&json!(2), &json!("update_boubou")),
+            "{why}"
+        );
+        assert!(game.runner.sessions.is_empty(), "{why}");
+        assert!(game.link.session().is_none(), "{why}");
+        // A turn in the refused epoch reaches nobody.
+        game.turn("g1", 1, "Hi");
+        assert!(game.runner.inputs.is_empty(), "{why}");
+
+        // While linked, a new load of a newer app replaces the session.
+        let mut game = Game::new(talk(), vec![]);
+        game.status(0, false);
+        assert!(game.link.session().is_some(), "{why}");
+        let mut newer = hello.clone();
+        newer["e"] = json!("n4w8q2zz");
+        game.file += &format!("{newer}\n");
+        game.step(0);
+        let mail = game.mail();
+        let welcome = mail.iter().find(|m| m["t"] == "welcome").unwrap();
+        assert_eq!(welcome["e"], "n4w8q2zz", "{why}");
+        assert_eq!(welcome["error"]["code"], "update_boubou", "{why}");
+        assert!(game.link.session().is_none(), "{why}");
+    }
+
+    // The envelope still holds, and a version this side reads keeps every check.
+    let base = &examples[0]["message"];
+    for (key, value) in [("s", json!(2)), ("e", json!("K3H9")), ("v", json!(4.0))] {
+        let mut hello = base.clone();
+        hello[key] = value;
+        assert!(Message::parse_for(&hello.to_string(), 2).is_err(), "{key}");
+        assert_eq!(
+            Game::with_hello(talk(), vec![], hello).mail(),
+            Vec::<Value>::new()
+        );
+    }
+    for case in examples {
+        let mut hello = case["message"].clone();
+        if hello.get("mood").is_some() {
+            continue;
+        }
+        hello["v"] = json!(3);
+        assert!(
+            Message::parse_for(&hello.to_string(), 2).is_err(),
+            "{}",
+            case["why"]
+        );
+        hello["v"] = json!(2);
+        assert!(
+            Message::parse_for(&hello.to_string(), 2).is_err(),
+            "{}",
+            case["why"]
+        );
+    }
+}
+
+#[test]
 fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     let mut hello = vectors("valid.json")[1].clone();
     hello["decision_model"] = json!("enabled");
