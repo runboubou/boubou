@@ -1,0 +1,3359 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "boubou serve",
+    "version": "1",
+    "summary": "Local OpenAI-style voice API of `boubou serve`.",
+    "description": "HTTP API and Realtime handshake of `boubou serve`, matching `api_version` 1 and API.md. Every final HTTP response except the Realtime handshake answers relayed from the voice runner has `Connection: close`; the Realtime 101 has `Connection: Upgrade`, and an interim `100 Continue` has no header fields. Peers outside loopback and private IPv4 are disconnected without a reply, and connections beyond 32 at once are closed unread. A request head that is malformed, or not complete within 5 seconds, closes the connection without a reply. Boubou checks the request head (at most 8 KiB and 64 header fields, else 400 `invalid_request`), then the path (404 `not_found`), method (405), upgrade (400), transport and credentials, profile and voice access, then `shutting_down`. Any other path under `/v1` gets 404 `not_found`, and a known path without `/v1` gets 404 with advice to add it; that 404 carries `Access-Control-Allow-Origin` when `Origin` was sent, but no `Access-Control-Expose-Headers`. A `HEAD` request gets the refusal the same path would get with a wrong method (405 with `Allow` on a documented route, 404 on any other path, 400 for an overlong head), with headers only and no `Content-Length`. `OPTIONS` on each documented route returns the 204 preflight modelled as its `options` operation, without checking access; `OPTIONS` on any other path gets 404. A refused POST under `/v1`, and a request whose head is too long, gets its refusal without waiting for the rest of the body. Boubou then closes its side and discards the rest of the upload for up to 30 seconds. A path outside `/v1` gets its 404 without that draining."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:2682/v1",
+      "description": "Default local base. Use the API URL that `boubou serve` prints as the base; it already ends in `/v1` and can be HTTPS on the LAN."
+    }
+  ],
+  "security": [
+    {},
+    {
+      "bearer": []
+    },
+    {
+      "queryKey": []
+    }
+  ],
+  "paths": {
+    "/capabilities": {
+      "get": {
+        "operationId": "getCapabilities",
+        "summary": "Identify the profile, its operations and limits, and check capacity",
+        "description": "Runs no inference and reserves no slot. Answered on Liquid too.",
+        "tags": [
+          "Discovery"
+        ],
+        "responses": {
+          "200": {
+            "description": "Capabilities for this client.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_request",
+                            "ambiguous_credentials",
+                            "key_in_url"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "invalid_request",
+              "ambiguous_credentials",
+              "key_in_url"
+            ]
+          },
+          "401": {
+            "description": "Unauthorized. `invalid_api_key`: missing or wrong key.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWWAuthenticate"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_api_key"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "invalid_api_key"
+            ]
+          },
+          "403": {
+            "description": "Forbidden. `tls_required`: plaintext request from the network.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "tls_required"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "tls_required"
+            ]
+          },
+          "405": {
+            "description": "Method Not Allowed. `method_not_allowed`: wrong method; use the method in Allow.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "method_not_allowed"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "503": {
+            "description": "Service Unavailable. `shutting_down`: boubou serve is stopping.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "shutting_down"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "shutting_down"
+            ]
+          }
+        }
+      },
+      "options": {
+        "operationId": "getCapabilitiesPreflight",
+        "summary": "CORS preflight for GET /capabilities",
+        "description": "Answered without checking the path's access rules, `Origin` or the request headers.",
+        "tags": [
+          "Discovery"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content. No body, no `Content-Type` and no `Cache-Control`.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "description": "Always `*`, even without `Origin`.",
+                "required": true,
+                "schema": {
+                  "const": "*"
+                }
+              },
+              "Access-Control-Expose-Headers": {
+                "required": true,
+                "schema": {
+                  "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+                }
+              },
+              "Access-Control-Allow-Methods": {
+                "description": "The route's one method.",
+                "required": true,
+                "schema": {
+                  "const": "GET"
+                }
+              },
+              "Access-Control-Allow-Headers": {
+                "description": "A fixed list of SDK headers; request headers are never reflected.",
+                "required": true,
+                "schema": {
+                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                }
+              },
+              "Access-Control-Allow-Private-Network": {
+                "required": true,
+                "schema": {
+                  "const": "true"
+                }
+              },
+              "Access-Control-Max-Age": {
+                "required": true,
+                "schema": {
+                  "const": "600"
+                }
+              },
+              "Connection": {
+                "required": true,
+                "schema": {
+                  "const": "close"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/models": {
+      "get": {
+        "operationId": "listModels",
+        "summary": "List models",
+        "tags": [
+          "Discovery"
+        ],
+        "responses": {
+          "200": {
+            "description": "The model list.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_request",
+                            "ambiguous_credentials",
+                            "key_in_url"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "invalid_request",
+              "ambiguous_credentials",
+              "key_in_url"
+            ]
+          },
+          "401": {
+            "description": "Unauthorized. `invalid_api_key`: missing or wrong key.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWWAuthenticate"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_api_key"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "invalid_api_key"
+            ]
+          },
+          "403": {
+            "description": "Forbidden. `tls_required`: plaintext request from the network.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "tls_required"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "tls_required"
+            ]
+          },
+          "405": {
+            "description": "Method Not Allowed. `method_not_allowed`: wrong method; use the method in Allow.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "method_not_allowed"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "503": {
+            "description": "Service Unavailable. `shutting_down`: boubou serve is stopping.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "shutting_down"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "shutting_down"
+            ]
+          }
+        }
+      },
+      "options": {
+        "operationId": "listModelsPreflight",
+        "summary": "CORS preflight for GET /models",
+        "description": "Answered without checking the path's access rules, `Origin` or the request headers.",
+        "tags": [
+          "Discovery"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content. No body, no `Content-Type` and no `Cache-Control`.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "description": "Always `*`, even without `Origin`.",
+                "required": true,
+                "schema": {
+                  "const": "*"
+                }
+              },
+              "Access-Control-Expose-Headers": {
+                "required": true,
+                "schema": {
+                  "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+                }
+              },
+              "Access-Control-Allow-Methods": {
+                "description": "The route's one method.",
+                "required": true,
+                "schema": {
+                  "const": "GET"
+                }
+              },
+              "Access-Control-Allow-Headers": {
+                "description": "A fixed list of SDK headers; request headers are never reflected.",
+                "required": true,
+                "schema": {
+                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                }
+              },
+              "Access-Control-Allow-Private-Network": {
+                "required": true,
+                "schema": {
+                  "const": "true"
+                }
+              },
+              "Access-Control-Max-Age": {
+                "required": true,
+                "schema": {
+                  "const": "600"
+                }
+              },
+              "Connection": {
+                "required": true,
+                "schema": {
+                  "const": "close"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/audio/voices": {
+      "get": {
+        "operationId": "listVoices",
+        "summary": "List voices",
+        "tags": [
+          "Speech"
+        ],
+        "responses": {
+          "200": {
+            "description": "The voice catalog.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_request",
+                            "ambiguous_credentials",
+                            "key_in_url",
+                            "unsupported_profile"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "invalid_request",
+              "ambiguous_credentials",
+              "key_in_url",
+              "unsupported_profile"
+            ]
+          },
+          "401": {
+            "description": "Unauthorized. `invalid_api_key`: missing or wrong key.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWWAuthenticate"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_api_key"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "invalid_api_key"
+            ]
+          },
+          "403": {
+            "description": "Forbidden. `tls_required`: plaintext request from the network; `voice_access_denied`: private voice hides this route.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "tls_required",
+                            "voice_access_denied"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "tls_required",
+              "voice_access_denied"
+            ]
+          },
+          "405": {
+            "description": "Method Not Allowed. `method_not_allowed`: wrong method; use the method in Allow.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "method_not_allowed"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "503": {
+            "description": "Service Unavailable. `shutting_down`: boubou serve is stopping.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "shutting_down"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "shutting_down"
+            ]
+          }
+        }
+      },
+      "options": {
+        "operationId": "listVoicesPreflight",
+        "summary": "CORS preflight for GET /audio/voices",
+        "description": "Answered without checking the path's access rules, `Origin` or the request headers.",
+        "tags": [
+          "Speech"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content. No body, no `Content-Type` and no `Cache-Control`.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "description": "Always `*`, even without `Origin`.",
+                "required": true,
+                "schema": {
+                  "const": "*"
+                }
+              },
+              "Access-Control-Expose-Headers": {
+                "required": true,
+                "schema": {
+                  "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+                }
+              },
+              "Access-Control-Allow-Methods": {
+                "description": "The route's one method.",
+                "required": true,
+                "schema": {
+                  "const": "GET"
+                }
+              },
+              "Access-Control-Allow-Headers": {
+                "description": "A fixed list of SDK headers; request headers are never reflected.",
+                "required": true,
+                "schema": {
+                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                }
+              },
+              "Access-Control-Allow-Private-Network": {
+                "required": true,
+                "schema": {
+                  "const": "true"
+                }
+              },
+              "Access-Control-Max-Age": {
+                "required": true,
+                "schema": {
+                  "const": "600"
+                }
+              },
+              "Connection": {
+                "required": true,
+                "schema": {
+                  "const": "close"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/audio/speech": {
+      "post": {
+        "operationId": "createSpeech",
+        "summary": "Read text aloud",
+        "description": "Takes a turn in the audio POST queue. Disable automatic retries: the work may have started. With `Expect: 100-continue` on HTTP/1.1, Boubou sends `100 Continue` once the request has its turn and the runner is connected, unless the whole body already arrived. On HTTP/1.0 that value sends no `100 Continue`. Any other `Expect` value, or more than one `Expect` field, gets 400 `invalid_request`.",
+        "tags": [
+          "Speech"
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "At most 64 KiB. Use `Content-Length` (digits only) or, on HTTP/1.1, `Transfer-Encoding: chunked`; with neither, the body is empty. `Content-Type`, `Content-Length`, `Transfer-Encoding` and `Expect` may each appear at most once. Both length fields together, another transfer coding, chunked on HTTP/1.0 or a non-digit length gets 400 `invalid_request`. An announced length over the limit gets 413 `body_too_large` before the request takes a queue turn. The voice runner matches the media type case-insensitively and also accepts `application/<suffix>+json`; only transcription needs lowercase.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpeechRequest"
+              }
+            },
+            "application/*+json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpeechRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The reading: 16-bit little-endian mono PCM at 24 kHz, as WAV or raw PCM. Buffered replies have `Content-Length`. With `stream: true`, chunked transfer; a streamed WAV header has size fields of 0xFFFFFFFF, and a failure after the first audio ends the transfer without its final chunk. No `Cache-Control`.",
+            "headers": {
+              "Boubou-Voice": {
+                "$ref": "#/components/headers/BoubouVoice"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "audio/wav": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "audio/wav"
+                }
+              },
+              "audio/pcm": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "audio/pcm"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API; `invalid_input`: missing, blank or invalid input, including lone UTF-16 surrogates; `invalid_format`: unknown response_format; `unsupported_parameter`: a setting Boubou cannot apply; `voice_not_found`: strict_voice with a missing, blank or unlisted voice. Framing problems come from the gateway; body checks come from the voice runner.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_request",
+                            "ambiguous_credentials",
+                            "key_in_url",
+                            "unsupported_profile",
+                            "invalid_input",
+                            "invalid_format",
+                            "unsupported_parameter",
+                            "voice_not_found"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "invalid_request",
+              "ambiguous_credentials",
+              "key_in_url",
+              "unsupported_profile",
+              "invalid_input",
+              "invalid_format",
+              "unsupported_parameter",
+              "voice_not_found"
+            ]
+          },
+          "401": {
+            "description": "Unauthorized. `invalid_api_key`: missing or wrong key.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWWAuthenticate"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_api_key"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "invalid_api_key"
+            ]
+          },
+          "403": {
+            "description": "Forbidden. `tls_required`: plaintext request from the network; `voice_access_denied`: private voice hides this route.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "tls_required",
+                            "voice_access_denied"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "tls_required",
+              "voice_access_denied"
+            ]
+          },
+          "405": {
+            "description": "Method Not Allowed. `method_not_allowed`: wrong method; use the method in Allow.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "method_not_allowed"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "408": {
+            "description": "Request Timeout. `upload_timeout`: body paused for 30 seconds.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "upload_timeout"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "upload_timeout"
+            ]
+          },
+          "409": {
+            "description": "Conflict. `busy`: the voice is held by a Realtime visit or phone call.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "busy"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "busy"
+            ]
+          },
+          "413": {
+            "description": "Content Too Large. `body_too_large`: body over the route limit; `input_too_long`: input over 4,096 code points.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "body_too_large",
+                            "input_too_long"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "body_too_large",
+              "input_too_long"
+            ]
+          },
+          "415": {
+            "description": "Unsupported Media Type. `unsupported_media_type`: wrong Content-Type.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "unsupported_media_type"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "unsupported_media_type"
+            ]
+          },
+          "429": {
+            "description": "Too Many Requests. `queue_full`: eight audio POSTs already waiting.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "queue_full"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "queue_full"
+            ]
+          },
+          "500": {
+            "description": "Internal Server Error. `inference_failed`: synthesis or recognition failed.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "inference_failed"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "inference_failed"
+            ]
+          },
+          "503": {
+            "description": "Service Unavailable. `shutting_down`: boubou serve is stopping; `queue_timeout`: waited 30 seconds without a turn; `runner_unavailable`: voice runner unreachable, closed early, or still busy after 10 seconds. Voice runner errors use `Content-Type: application/json` without charset, and `param` names the field when one is at fault. `runner_unavailable` comes from the gateway (runner unreachable or closed before its status) or from the runner (still busy 10 seconds after the whole POST arrived).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "shutting_down",
+                            "queue_timeout",
+                            "runner_unavailable"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "shutting_down",
+              "queue_timeout",
+              "runner_unavailable"
+            ]
+          },
+          "504": {
+            "description": "Gateway Timeout. `runner_timeout`: no new audio for 300 seconds before any audio was sent. A stall after streamed audio has started ends the transfer without its final chunk.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "runner_timeout"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "runner_timeout"
+            ]
+          }
+        }
+      },
+      "options": {
+        "operationId": "createSpeechPreflight",
+        "summary": "CORS preflight for POST /audio/speech",
+        "description": "Answered without checking the path's access rules, `Origin` or the request headers.",
+        "tags": [
+          "Speech"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content. No body, no `Content-Type` and no `Cache-Control`.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "description": "Always `*`, even without `Origin`.",
+                "required": true,
+                "schema": {
+                  "const": "*"
+                }
+              },
+              "Access-Control-Expose-Headers": {
+                "required": true,
+                "schema": {
+                  "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+                }
+              },
+              "Access-Control-Allow-Methods": {
+                "description": "The route's one method.",
+                "required": true,
+                "schema": {
+                  "const": "POST"
+                }
+              },
+              "Access-Control-Allow-Headers": {
+                "description": "A fixed list of SDK headers; request headers are never reflected.",
+                "required": true,
+                "schema": {
+                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                }
+              },
+              "Access-Control-Allow-Private-Network": {
+                "required": true,
+                "schema": {
+                  "const": "true"
+                }
+              },
+              "Access-Control-Max-Age": {
+                "required": true,
+                "schema": {
+                  "const": "600"
+                }
+              },
+              "Connection": {
+                "required": true,
+                "schema": {
+                  "const": "close"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/audio/transcriptions": {
+      "post": {
+        "operationId": "createTranscription",
+        "summary": "Transcribe a recording",
+        "description": "Takes a turn in the audio POST queue. Disable automatic retries: the work may have started. Available with a private voice. With `Expect: 100-continue` on HTTP/1.1, Boubou sends `100 Continue` once the request has its turn and the runner is connected, unless the whole body already arrived. On HTTP/1.0 that value sends no `100 Continue`. Any other `Expect` value, or more than one `Expect` field, gets 400 `invalid_request`.",
+        "tags": [
+          "Transcription"
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "At most 26 MiB including multipart framing. Use `Content-Length` (digits only) or, on HTTP/1.1, `Transfer-Encoding: chunked`; with neither, the body is empty. `Content-Type`, `Content-Length`, `Transfer-Encoding` and `Expect` may each appear at most once. Both length fields together, another transfer coding, chunked on HTTP/1.0 or a non-digit length gets 400 `invalid_request`. An announced length over the limit gets 413 `body_too_large` before the request takes a queue turn. The media type must be lowercase `multipart/form-data`.",
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/TranscriptionRequest"
+              },
+              "encoding": {
+                "file": {
+                  "contentType": "*/*"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The transcript in the requested `response_format`. No `Cache-Control`.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Transcription"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VerboseTranscription"
+                    }
+                  ]
+                }
+              },
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API; `unsupported_parameter`: a setting Boubou cannot apply; `invalid_format`: unknown response_format; `invalid_audio`: file cannot be decoded as audio, or exceeds 192 kHz or 8 channels; `empty_audio`: file has no audio frames. Framing problems come from the gateway; body checks come from the voice runner.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_request",
+                            "ambiguous_credentials",
+                            "key_in_url",
+                            "unsupported_profile",
+                            "unsupported_parameter",
+                            "invalid_format",
+                            "invalid_audio",
+                            "empty_audio"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "invalid_request",
+              "ambiguous_credentials",
+              "key_in_url",
+              "unsupported_profile",
+              "unsupported_parameter",
+              "invalid_format",
+              "invalid_audio",
+              "empty_audio"
+            ]
+          },
+          "401": {
+            "description": "Unauthorized. `invalid_api_key`: missing or wrong key.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWWAuthenticate"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_api_key"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "invalid_api_key"
+            ]
+          },
+          "403": {
+            "description": "Forbidden. `tls_required`: plaintext request from the network.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "tls_required"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "tls_required"
+            ]
+          },
+          "405": {
+            "description": "Method Not Allowed. `method_not_allowed`: wrong method; use the method in Allow.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "method_not_allowed"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "408": {
+            "description": "Request Timeout. `upload_timeout`: body paused for 30 seconds.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "upload_timeout"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "upload_timeout"
+            ]
+          },
+          "409": {
+            "description": "Conflict. `busy`: the voice is held by a Realtime visit or phone call.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "busy"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "busy"
+            ]
+          },
+          "413": {
+            "description": "Content Too Large. `body_too_large`: body over the route limit; `file_too_large`: file over 25 MiB; `audio_too_long`: over 600 seconds of decoded audio.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "body_too_large",
+                            "file_too_large",
+                            "audio_too_long"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "body_too_large",
+              "file_too_large",
+              "audio_too_long"
+            ]
+          },
+          "415": {
+            "description": "Unsupported Media Type. `unsupported_media_type`: wrong Content-Type.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "unsupported_media_type"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "unsupported_media_type"
+            ]
+          },
+          "429": {
+            "description": "Too Many Requests. `queue_full`: eight audio POSTs already waiting.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "queue_full"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "queue_full"
+            ]
+          },
+          "500": {
+            "description": "Internal Server Error. `inference_failed`: synthesis or recognition failed.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "inference_failed"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "inference_failed"
+            ]
+          },
+          "503": {
+            "description": "Service Unavailable. `shutting_down`: boubou serve is stopping; `queue_timeout`: waited 30 seconds without a turn; `runner_unavailable`: voice runner unreachable, closed early, or still busy after 10 seconds. Voice runner errors use `Content-Type: application/json` without charset, and `param` names the field when one is at fault. `runner_unavailable` comes from the gateway (runner unreachable or closed before its status) or from the runner (still busy 10 seconds after the recording was decoded).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "shutting_down",
+                            "queue_timeout",
+                            "runner_unavailable"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "shutting_down",
+              "queue_timeout",
+              "runner_unavailable"
+            ]
+          }
+        }
+      },
+      "options": {
+        "operationId": "createTranscriptionPreflight",
+        "summary": "CORS preflight for POST /audio/transcriptions",
+        "description": "Answered without checking the path's access rules, `Origin` or the request headers.",
+        "tags": [
+          "Transcription"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content. No body, no `Content-Type` and no `Cache-Control`.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "description": "Always `*`, even without `Origin`.",
+                "required": true,
+                "schema": {
+                  "const": "*"
+                }
+              },
+              "Access-Control-Expose-Headers": {
+                "required": true,
+                "schema": {
+                  "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+                }
+              },
+              "Access-Control-Allow-Methods": {
+                "description": "The route's one method.",
+                "required": true,
+                "schema": {
+                  "const": "POST"
+                }
+              },
+              "Access-Control-Allow-Headers": {
+                "description": "A fixed list of SDK headers; request headers are never reflected.",
+                "required": true,
+                "schema": {
+                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                }
+              },
+              "Access-Control-Allow-Private-Network": {
+                "required": true,
+                "schema": {
+                  "const": "true"
+                }
+              },
+              "Access-Control-Max-Age": {
+                "required": true,
+                "schema": {
+                  "const": "600"
+                }
+              },
+              "Connection": {
+                "required": true,
+                "schema": {
+                  "const": "close"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/realtime": {
+      "get": {
+        "operationId": "connectRealtime",
+        "summary": "Start a Realtime conversation over WebSocket",
+        "description": "HTTP/1.1 GET with a WebSocket upgrade, over WS on loopback or WSS. The documented responses cover the handshake only; events follow docs/link.md. Robot approval: only when `boubou serve` runs at a terminal (not `--headless`) without `--require-key`, and both the peer and the listening address are private IPv4, a client may connect over WS or WSS with no `Authorization` or with `Authorization: Bearer DUMMY` (exact bytes) and wait up to 60 seconds for approval at the terminal. An `Origin`, `Sec-Fetch-*`, forwarding or `Proxy-*` header, a `key` query parameter, a key offer or a second credential rules it out. A headless service never asks: the same robot gets 403 `tls_required` over plaintext or 401 `invalid_api_key` over WSS. Browsers hide handshake statuses; check the key with `GET /models`.",
+        "tags": [
+          "Realtime"
+        ],
+        "security": [
+          {},
+          {
+            "bearer": []
+          },
+          {
+            "realtimeOffer": []
+          },
+          {
+            "queryKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "description": "All query parameters except `key` are passed to the voice runner. `model` selects nothing.",
+            "schema": {
+              "type": "string",
+              "examples": [
+                "boubou"
+              ]
+            }
+          },
+          {
+            "name": "Host",
+            "in": "header",
+            "required": true,
+            "description": "Exactly one. A valid authority without userinfo (`@`) and with a nonempty host, either bare or with a numeric port. Otherwise 400 `invalid_request`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Connection",
+            "in": "header",
+            "required": true,
+            "description": "Must contain the `upgrade` token.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Upgrade",
+            "in": "header",
+            "required": true,
+            "description": "Exactly one, `websocket`, case-insensitive.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "websocket"
+              ]
+            }
+          },
+          {
+            "name": "Sec-WebSocket-Version",
+            "in": "header",
+            "required": true,
+            "description": "Exactly one, `13`.",
+            "schema": {
+              "const": "13"
+            }
+          },
+          {
+            "name": "Sec-WebSocket-Key",
+            "in": "header",
+            "required": true,
+            "description": "Exactly one, 24 characters of base64 encoding 16 bytes.",
+            "schema": {
+              "type": "string",
+              "minLength": 24,
+              "maxLength": 24
+            }
+          },
+          {
+            "name": "Sec-WebSocket-Protocol",
+            "in": "header",
+            "required": false,
+            "description": "Optional offers, each an HTTP token and each name at most once. Offer exactly `realtime` (lowercase) to have it selected. The key offer `openai-insecure-api-key.<key>` needs an exact `realtime` offer too and is never echoed. The bare `openai-insecure-api-key`, or any other letter case of the `openai-insecure-api-key.` prefix, gets 400 `invalid_request`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Sec-WebSocket-Extensions",
+            "in": "header",
+            "required": false,
+            "description": "Optional, valid extension grammar.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching Protocols, relayed from the voice runner. No `Cache-Control`.",
+            "headers": {
+              "Upgrade": {
+                "schema": {
+                  "const": "websocket"
+                }
+              },
+              "Connection": {
+                "description": "From the voice runner.",
+                "schema": {
+                  "const": "Upgrade"
+                }
+              },
+              "Sec-WebSocket-Accept": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sec-WebSocket-Protocol": {
+                "description": "`realtime` when offered; otherwise absent.",
+                "schema": {
+                  "const": "realtime"
+                }
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request. `invalid_request`: malformed request or WebSocket handshake (not HTTP/1.1, or a `Host`, `Connection`, `Upgrade`, `Sec-WebSocket-*` field breaking the rules of its parameter); `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_request",
+                            "ambiguous_credentials",
+                            "key_in_url",
+                            "unsupported_profile"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "invalid_request",
+              "ambiguous_credentials",
+              "key_in_url",
+              "unsupported_profile"
+            ]
+          },
+          "401": {
+            "description": "Unauthorized. `invalid_api_key`: missing or wrong key.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWWAuthenticate"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_api_key"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "invalid_api_key"
+            ]
+          },
+          "403": {
+            "description": "Forbidden. `tls_required`: plaintext request from the network; `voice_access_denied`: private voice hides this route; `device_denied`: robot approval denied, timed out or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "tls_required",
+                            "voice_access_denied",
+                            "device_denied"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "tls_required",
+              "voice_access_denied",
+              "device_denied"
+            ]
+          },
+          "404": {
+            "description": "Not Found. `not_found`: unknown path. Only a robot awaiting approval on a Liquid profile gets this.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "not_found"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "description": "Method Not Allowed. `method_not_allowed`: wrong method; use the method in Allow.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              },
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "method_not_allowed"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "409": {
+            "description": "Conflict. `busy`: another Realtime visit, a phone call, or an audio POST being read or transcribed holds the voice.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "busy"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "busy"
+            ]
+          },
+          "503": {
+            "description": "Service Unavailable. `shutting_down`: boubou serve is stopping, including while a robot awaits approval; `runner_unavailable`: Boubou could not connect to the voice runner.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "shutting_down",
+                            "runner_unavailable"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "shutting_down",
+              "runner_unavailable"
+            ]
+          },
+          "default": {
+            "description": "Any other status after admission comes from the voice runner unchanged, with its own headers and body (for example 403 with an empty body, or 500), not the error schema. `Access-Control-Allow-Origin` and `Access-Control-Expose-Headers` are added when the request had `Origin`.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            }
+          }
+        }
+      },
+      "options": {
+        "operationId": "connectRealtimePreflight",
+        "summary": "CORS preflight for GET /realtime",
+        "description": "Answered without checking the path's access rules, `Origin` or the request headers.",
+        "tags": [
+          "Realtime"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content. No body, no `Content-Type` and no `Cache-Control`.",
+            "headers": {
+              "Access-Control-Allow-Origin": {
+                "description": "Always `*`, even without `Origin`.",
+                "required": true,
+                "schema": {
+                  "const": "*"
+                }
+              },
+              "Access-Control-Expose-Headers": {
+                "required": true,
+                "schema": {
+                  "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+                }
+              },
+              "Access-Control-Allow-Methods": {
+                "description": "The route's one method.",
+                "required": true,
+                "schema": {
+                  "const": "GET"
+                }
+              },
+              "Access-Control-Allow-Headers": {
+                "description": "A fixed list of SDK headers; request headers are never reflected.",
+                "required": true,
+                "schema": {
+                  "const": "Authorization, Content-Type, Accept, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, X-Client-Request-Id, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+                }
+              },
+              "Access-Control-Allow-Private-Network": {
+                "required": true,
+                "schema": {
+                  "const": "true"
+                }
+              },
+              "Access-Control-Max-Age": {
+                "required": true,
+                "schema": {
+                  "const": "600"
+                }
+              },
+              "Connection": {
+                "required": true,
+                "schema": {
+                  "const": "close"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "The key printed by `boubou serve`, in one `Authorization` header. Required over the network, where only HTTPS or WSS is accepted (else 403 `tls_required`), except for an approved robot on `/realtime`, which may connect over WS without a key (see that operation). Send at most one credential; a second one of any kind gets 400 `ambiguous_credentials`."
+      },
+      "realtimeOffer": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Sec-WebSocket-Protocol",
+        "description": "Browser Realtime only: offer `realtime` and `openai-insecure-api-key.<key>` as WebSocket subprotocols. The key offer is never echoed back."
+      },
+      "queryKey": {
+        "type": "apiKey",
+        "in": "query",
+        "name": "key",
+        "description": "A `key` query parameter. Deprecated for REST: HTTPS REST accepts it for one transition release only, so move saved REST URLs to a Bearer header. For Realtime, the WSS link with `?key=` that `boubou serve` prints when it listens on the LAN with TLS is the way for URL-only devices to connect; keep it private, because URLs can appear in logs. Over plaintext HTTP or WS, any `key` parameter, even an empty one, is refused: 400 `key_in_url` on loopback, 403 `tls_required` from any other peer.",
+        "x-deprecated": true
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "description": "Error body from the gateway or the voice runner. Gateway errors use `Content-Type: application/json; charset=utf-8` and `param: null`. The voice runner orders the keys differently and can set `param`.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "message",
+              "type",
+              "param",
+              "code"
+            ],
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "Human-readable advice. Do not parse."
+              },
+              "type": {
+                "$ref": "#/components/schemas/ErrorType"
+              },
+              "param": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Request field at fault. Always null for gateway errors."
+              },
+              "code": {
+                "$ref": "#/components/schemas/ErrorCode"
+              }
+            }
+          }
+        }
+      },
+      "ErrorType": {
+        "type": "string",
+        "description": "`permission_error`: tls_required, device_denied, voice_access_denied. `authentication_error`: invalid_api_key. `conflict_error`: busy. `rate_limit_error`: queue_full. `server_error`: every status 500 or above. `invalid_request_error`: the rest.",
+        "enum": [
+          "invalid_request_error",
+          "authentication_error",
+          "permission_error",
+          "conflict_error",
+          "rate_limit_error",
+          "server_error"
+        ]
+      },
+      "ErrorCode": {
+        "type": "string",
+        "description": "Stable machine-readable code. Gateway codes: not_found, method_not_allowed, invalid_request, tls_required, device_denied, voice_access_denied, key_in_url, invalid_api_key, ambiguous_credentials, unsupported_profile, busy, body_too_large, queue_full, queue_timeout, upload_timeout, runner_unavailable, shutting_down. Voice runner codes: invalid_request, runner_unavailable, unsupported_media_type, invalid_input, input_too_long, invalid_format, unsupported_parameter, voice_not_found, file_too_large, invalid_audio, audio_too_long, empty_audio, runner_timeout, inference_failed.",
+        "enum": [
+          "not_found",
+          "method_not_allowed",
+          "invalid_request",
+          "tls_required",
+          "device_denied",
+          "voice_access_denied",
+          "key_in_url",
+          "invalid_api_key",
+          "ambiguous_credentials",
+          "unsupported_profile",
+          "busy",
+          "body_too_large",
+          "queue_full",
+          "queue_timeout",
+          "upload_timeout",
+          "runner_unavailable",
+          "shutting_down",
+          "unsupported_media_type",
+          "invalid_input",
+          "input_too_long",
+          "invalid_format",
+          "unsupported_parameter",
+          "voice_not_found",
+          "file_too_large",
+          "invalid_audio",
+          "audio_too_long",
+          "empty_audio",
+          "runner_timeout",
+          "inference_failed"
+        ]
+      },
+      "Capabilities": {
+        "type": "object",
+        "description": "What this server and client can use. A modular profile fills the operations it permits. A Liquid profile sets every operation, `components`, `model` and `queue` to null. Stop on an unknown `api_version`. Treat missing flags as unsupported.",
+        "required": [
+          "object",
+          "api_version",
+          "profile",
+          "profile_id",
+          "state",
+          "components",
+          "model",
+          "queue",
+          "speech",
+          "transcription",
+          "realtime"
+        ],
+        "properties": {
+          "object": {
+            "const": "boubou.capabilities"
+          },
+          "api_version": {
+            "const": 1
+          },
+          "profile": {
+            "type": "string",
+            "enum": [
+              "modular",
+              "liquid"
+            ]
+          },
+          "profile_id": {
+            "type": "string",
+            "description": "Profile or catalog ID, such as `kokoro:82m` or `LFM3-Audio-2B`."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "busy"
+            ],
+            "description": "`busy` while a Realtime visit, a phone call or an audio POST holds the voice runner."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "boubou",
+              null
+            ]
+          },
+          "components": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Components"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "queue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Queue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "speech": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SpeechCapability"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null on Liquid and when the voice is private."
+          },
+          "transcription": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TranscriptionCapability"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null on Liquid."
+          },
+          "realtime": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RealtimeCapability"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null on Liquid and when the voice is private."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Components": {
+        "type": "object",
+        "description": "Current speech components. A custom pipeline reports `custom` for each.",
+        "required": [
+          "stt",
+          "llm",
+          "tts"
+        ],
+        "properties": {
+          "stt": {
+            "type": "string"
+          },
+          "llm": {
+            "type": "string"
+          },
+          "tts": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Queue": {
+        "type": "object",
+        "description": "How many audio POSTs can wait behind the active one, and for how long.",
+        "required": [
+          "max_waiters",
+          "max_wait_seconds"
+        ],
+        "properties": {
+          "max_waiters": {
+            "const": 8
+          },
+          "max_wait_seconds": {
+            "const": 30
+          }
+        },
+        "additionalProperties": false
+      },
+      "SpeechCapability": {
+        "type": "object",
+        "required": [
+          "ready",
+          "formats",
+          "sample_rate_hz",
+          "stream",
+          "strict_voice",
+          "voice_selection",
+          "default_voice",
+          "max_input_chars",
+          "max_body_bytes"
+        ],
+        "properties": {
+          "ready": {
+            "const": true
+          },
+          "formats": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "wav",
+                "pcm"
+              ]
+            }
+          },
+          "sample_rate_hz": {
+            "const": 24000
+          },
+          "stream": {
+            "const": true
+          },
+          "strict_voice": {
+            "const": true
+          },
+          "voice_selection": {
+            "type": "boolean",
+            "description": "True when `/audio/voices` lists more than one voice."
+          },
+          "default_voice": {
+            "type": "string",
+            "description": "First ID in `/audio/voices`."
+          },
+          "max_input_chars": {
+            "const": 4096,
+            "description": "Unicode code points of `input`."
+          },
+          "max_body_bytes": {
+            "const": 65536,
+            "description": "Bytes of request body."
+          }
+        },
+        "additionalProperties": false
+      },
+      "TranscriptionCapability": {
+        "type": "object",
+        "required": [
+          "ready",
+          "input_formats",
+          "formats",
+          "stream",
+          "language_hint",
+          "max_file_bytes",
+          "max_body_bytes",
+          "max_seconds"
+        ],
+        "properties": {
+          "ready": {
+            "const": true
+          },
+          "input_formats": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "wav",
+                "flac",
+                "ogg",
+                "mp3"
+              ]
+            }
+          },
+          "formats": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "json",
+                "text",
+                "verbose_json"
+              ]
+            }
+          },
+          "stream": {
+            "const": false
+          },
+          "language_hint": {
+            "const": false
+          },
+          "max_file_bytes": {
+            "const": 26214400,
+            "description": "Bytes of the `file` part."
+          },
+          "max_body_bytes": {
+            "const": 27262976,
+            "description": "Bytes of request body, including multipart framing."
+          },
+          "max_seconds": {
+            "const": 600,
+            "description": "Seconds of decoded audio."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RealtimeCapability": {
+        "type": "object",
+        "required": [
+          "ready",
+          "sample_rate_hz",
+          "tools",
+          "decision_model",
+          "turn_detection",
+          "item_retrieve",
+          "item_truncate"
+        ],
+        "properties": {
+          "ready": {
+            "const": true
+          },
+          "sample_rate_hz": {
+            "const": 24000
+          },
+          "tools": {
+            "type": "boolean",
+            "description": "True permits negotiating tools. It does not enable them."
+          },
+          "decision_model": {
+            "type": "boolean",
+            "description": "True permits negotiating the decision model. It does not enable it."
+          },
+          "turn_detection": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "server_vad"
+              ]
+            }
+          },
+          "item_retrieve": {
+            "const": false
+          },
+          "item_truncate": {
+            "const": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "ModelList": {
+        "type": "object",
+        "description": "`data` lists `boubou` on a modular profile and is empty on Liquid.",
+        "required": [
+          "object",
+          "data"
+        ],
+        "properties": {
+          "object": {
+            "const": "list"
+          },
+          "data": {
+            "type": "array",
+            "maxItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/Model"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "Model": {
+        "type": "object",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "owned_by"
+        ],
+        "properties": {
+          "id": {
+            "const": "boubou"
+          },
+          "object": {
+            "const": "model"
+          },
+          "created": {
+            "const": 0
+          },
+          "owned_by": {
+            "const": "boubou"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VoiceList": {
+        "type": "object",
+        "description": "Voices of the running profile, default first. A custom pipeline lists one voice `default` with no languages.",
+        "required": [
+          "voices"
+        ],
+        "properties": {
+          "voices": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/Voice"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "Voice": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "languages"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Lowercase voice ID."
+          },
+          "name": {
+            "type": "string"
+          },
+          "languages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "code",
+                "title"
+              ],
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "SpeechRequest": {
+        "type": "object",
+        "description": "One UTF-8 JSON object with each key at most once and only finite numbers. Unknown fields are ignored.",
+        "required": [
+          "input"
+        ],
+        "properties": {
+          "input": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Nonblank text, at most 4,096 Unicode code points counting surrounding spaces. Whitespace-only text or lone UTF-16 surrogates (`\\ud800` escapes) get `invalid_input`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
+            "pattern": "\\S"
+          },
+          "model": {
+            "type": "string",
+            "description": "Selects nothing."
+          },
+          "voice": {
+            "type": "string",
+            "description": "Voice ID; only ASCII letter case may differ. A missing, blank or unlisted ID uses the first voice in `/audio/voices` unless `strict_voice` is true."
+          },
+          "strict_voice": {
+            "type": "boolean",
+            "default": false,
+            "description": "Refuse a missing, blank or unlisted `voice` with `voice_not_found` instead of using the default."
+          },
+          "response_format": {
+            "type": "string",
+            "enum": [
+              "wav",
+              "pcm"
+            ],
+            "default": "wav"
+          },
+          "stream": {
+            "type": "boolean",
+            "default": false,
+            "description": "Start playback with the first audio block. A later failure ends the transfer without its final chunk."
+          },
+          "speed": {
+            "type": "number",
+            "const": 1,
+            "default": 1,
+            "description": "Any other number gets `unsupported_parameter`; a non-number (including a boolean) gets `invalid_request`."
+          },
+          "instructions": {
+            "type": "string",
+            "default": "",
+            "description": "Must be empty or whitespace. Other text gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
+            "pattern": "^\\s*$"
+          },
+          "stream_format": {
+            "type": "string",
+            "const": "audio",
+            "default": "audio",
+            "description": "Any other string gets `unsupported_parameter`; a non-string gets `invalid_request`."
+          }
+        }
+      },
+      "TranscriptionRequest": {
+        "type": "object",
+        "description": "Send one `file` part and each setting at most once, as text fields. Other fields are ignored. `timestamp_granularities`, `timestamp_granularities[]`, `include`, `include[]`, `chunking_strategy`, `known_speaker_names`, `known_speaker_names[]`, `known_speaker_references` and `known_speaker_references[]` get `unsupported_parameter`.",
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "description": "A file part (with a `filename` in `Content-Disposition`; otherwise `invalid_request` with `param: file`). The part's `Content-Type` is ignored. Supported formats are WAV, FLAC, Ogg and MP3; the runner decodes what libsndfile reads. At most 25 MiB and 600 seconds of decoded audio, up to 192 kHz and 8 channels, with at least one frame."
+          },
+          "model": {
+            "type": "string",
+            "description": "Selects nothing."
+          },
+          "response_format": {
+            "type": "string",
+            "enum": [
+              "json",
+              "text",
+              "verbose_json"
+            ],
+            "default": "json"
+          },
+          "language": {
+            "type": "string",
+            "description": "Must be empty or whitespace. Other text gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
+            "pattern": "^\\s*$"
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Must be empty or whitespace. Other text gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
+            "pattern": "^\\s*$"
+          },
+          "temperature": {
+            "type": "string",
+            "default": "0",
+            "description": "A decimal number equal to 0; surrounding whitespace is allowed. A non-numeric or non-finite value gets `invalid_request`; a finite non-zero value gets `unsupported_parameter`."
+          },
+          "stream": {
+            "type": "string",
+            "enum": [
+              "true",
+              "false"
+            ],
+            "default": "false",
+            "description": "`true` gets `unsupported_parameter`."
+          }
+        }
+      },
+      "Transcription": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VerboseTranscription": {
+        "type": "object",
+        "description": "No segments or words.",
+        "required": [
+          "task",
+          "language",
+          "duration",
+          "text"
+        ],
+        "properties": {
+          "task": {
+            "const": "transcribe"
+          },
+          "language": {
+            "type": "string"
+          },
+          "duration": {
+            "type": "number",
+            "description": "Seconds of decoded audio, rounded to 3 decimals."
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "headers": {
+      "CacheControlNoStore": {
+        "description": "Always `no-store`.",
+        "schema": {
+          "const": "no-store"
+        }
+      },
+      "AccessControlAllowOrigin": {
+        "description": "`*`, present only when the request had an `Origin` header; always present on a preflight and on a 400 for an overlong head.",
+        "schema": {
+          "const": "*"
+        }
+      },
+      "AccessControlExposeHeaders": {
+        "description": "On `/v1` routes, present with `Access-Control-Allow-Origin`. The 404 for a path without `/v1` has no such header.",
+        "schema": {
+          "const": "Allow, Retry-After, Boubou-Voice, WWW-Authenticate"
+        }
+      },
+      "Allow": {
+        "description": "The one method this route accepts.",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "GET",
+            "POST"
+          ]
+        }
+      },
+      "WWWAuthenticate": {
+        "description": "Always `Bearer`.",
+        "schema": {
+          "const": "Bearer"
+        }
+      },
+      "RetryAfter": {
+        "description": "Seconds to wait before retrying.",
+        "schema": {
+          "const": "1"
+        }
+      },
+      "BoubouVoice": {
+        "description": "Canonical ID of the voice that read the text. Sent on every successful reading, buffered or streamed; absent on errors.",
+        "schema": {
+          "type": "string"
+        },
+        "required": true
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "Discovery"
+    },
+    {
+      "name": "Speech"
+    },
+    {
+      "name": "Transcription"
+    },
+    {
+      "name": "Realtime"
+    }
+  ],
+  "x-boubou-keyless": "The empty security requirement `{}` means keyless local access: without `--require-key`, a client on the same computer (loopback peer and listener, one `Host` of `localhost:<port>` or a loopback IP with the listening port, no `Origin`, `Sec-Fetch-*` or forwarding headers, no query or offer key) may send no `Authorization` or `Bearer unused`. On `/realtime` it also covers a robot awaiting approval. Robot approval: only when `boubou serve` runs at a terminal (not `--headless`) without `--require-key`, and both the peer and the listening address are private IPv4, a client may connect over WS or WSS with no `Authorization` or with `Authorization: Bearer DUMMY` (exact bytes) and wait up to 60 seconds for approval at the terminal. An `Origin`, `Sec-Fetch-*`, forwarding or `Proxy-*` header, a `key` query parameter, a key offer or a second credential rules it out. A headless service never asks: the same robot gets 403 `tls_required` over plaintext or 401 `invalid_api_key` over WSS."
+}

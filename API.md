@@ -1,6 +1,6 @@
 # Requests to `boubou serve`
 
-Use the printed API URL as the base for the paths below. It already ends in `/v1`. Send the key once, preferably in `Authorization: Bearer <key>`. For browser WebSockets, use the [Realtime offers below](#browser-realtime).
+Use the printed API URL as the base for the paths below. It already ends in `/v1`. Send the key once, preferably in `Authorization: Bearer <key>`. For browser WebSockets, use the [Realtime offers below](#browser-realtime). [openapi.json](docs/openapi.json) describes these routes, their requests and their HTTP failures in OpenAPI 3.1.
 
 | Method | Path | Purpose |
 |---|---|---|
