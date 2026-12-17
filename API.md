@@ -4,7 +4,7 @@ Use the printed API URL as the base for the paths below. It already ends in `/v1
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/capabilities` | Identify the running Liquid profile and check capacity |
+| GET | `/capabilities` | Identify the running profile, its operations and limits, and check capacity |
 | GET | `/models` or `/audio/voices` | List models or voices |
 | POST | `/audio/speech` or `/audio/transcriptions` | Read text or transcribe a recording |
 | GET with a WebSocket upgrade | `/realtime` | Start a conversation |
@@ -26,7 +26,32 @@ Liquid returns its catalog ID and the current phone status. For example, an idle
 
 During a phone visit, `state` is `busy`. The read runs no inference and reserves no slot. In either state, `/models` lists no models and the three `null` operations are unavailable to apps. The phone page still works.
 
-A modular profile returns `model: "boubou"`, the current speech components and the operations available to this client. A private voice hides speech and Realtime. A custom pipeline reports `custom` instead of publishing local settings. For a built-in voice, check `realtime.tools` and `realtime.decision_model` independently. Treat missing flags as unsupported. A true flag permits negotiation and does not enable the option.
+A modular profile returns `model: "boubou"`, the current speech components and the operations available to this client. For example, an idle `boubou serve kokoro:82m` on Linux returns something like
+
+```json
+{
+  "object": "boubou.capabilities", "api_version": 1,
+  "profile": "modular", "profile_id": "kokoro:82m", "model": "boubou", "state": "idle",
+  "components": {"stt": "parakeet-tdt-0.6b-v3", "llm": "Qwen3.5-4B-Q4_K_M", "tts": "kokoro:82m"},
+  "speech": {
+    "ready": true, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
+    "stream": true, "strict_voice": true, "voice_selection": false,
+    "default_voice": "default", "max_input_chars": 4096, "max_body_bytes": 65536
+  },
+  "transcription": {
+    "ready": true, "input_formats": ["wav", "flac", "ogg", "mp3"],
+    "formats": ["json", "text", "verbose_json"], "stream": false, "language_hint": false,
+    "max_file_bytes": 26214400, "max_body_bytes": 27262976, "max_seconds": 600
+  },
+  "realtime": {
+    "ready": true, "sample_rate_hz": 24000, "tools": true, "decision_model": false,
+    "turn_detection": ["server_vad"], "item_retrieve": false, "item_truncate": false
+  },
+  "queue": {"max_waiters": 8, "max_wait_seconds": 30}
+}
+```
+
+The `max_` fields in `speech` and `transcription` are the limits this server enforces: Unicode code points of speech `input`, bytes of request body, bytes of the transcription file and seconds of decoded audio. `queue` gives how many audio POSTs can wait behind an active audio POST, and for how many seconds. `state` is `busy` while a Realtime visit, a phone call or an audio POST holds the voice runner. During a visit or call, an audio POST gets `409 busy` instead of waiting. A private voice hides speech and Realtime. A custom pipeline reports `custom` instead of publishing local settings. For a built-in voice, check `realtime.tools` and `realtime.decision_model` independently. Treat missing flags as unsupported. A true flag permits negotiation and does not enable the option.
 
 Refresh on connection, configuration changes or a capability error. Stop on an unknown API version. Only a readable `404` response to `GET /capabilities` from an older server allows a compatibility check with `GET /models` using the same credentials. If the browser reports a network error or blocks the preflight, stop.
 
