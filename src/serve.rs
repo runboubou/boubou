@@ -90,8 +90,9 @@ const CERTIFICATE_DAYS: u32 = 397;
 const ASKING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// Connections from one address that may wait for approval at once, over WS and WSS together.
 const ASKING_PER_ADDRESS: usize = 4;
-/// Connections that may wait for approval at once, so that waiting robots leave half of
-/// `MAX_REQUESTS` to clients with the key.
+/// Connections that may wait for approval at once, so that robots waiting up to `ASKING`
+/// leave most of `MAX_REQUESTS` to other clients. Robots whose question is being answered
+/// no longer count, so up to `ASKING_PER_ADDRESS` more can briefly wait.
 const ASKING_IN_ALL: usize = MAX_REQUESTS / 2;
 /// How often to recheck a connection waiting for approval or for its turn to read aloud.
 const WAITING: Duration = Duration::from_millis(20);
@@ -4708,15 +4709,15 @@ mod tests {
     }
 
     #[test]
-    fn robots_waiting_for_approval_leave_room_for_other_addresses_and_clients_with_the_key() {
+    fn robots_waiting_for_approval_are_capped_per_address_and_in_all() {
         let server = model_server();
         let stopped = AtomicBool::new(false);
         let cache = cache();
         let (door, link) = lan(&cache, offers(server), false);
         // Refused at once, without a question, where an asked robot waits out `ASKING`.
-        let refused_at_once = || {
+        let refused_at_once = |encrypted| {
             let started = Instant::now();
-            assert_eq!(status(robot(&cache, &link, false)), 403);
+            assert_eq!(status(robot(&cache, &link, encrypted)), 403);
             assert!(
                 started.elapsed() < ASKING,
                 "The robot waited for a question"
@@ -4728,7 +4729,7 @@ mod tests {
             .map(|robot| hold_question(&door, robot).unwrap())
             .collect();
         assert!(hold_question(&door, WSS).is_none());
-        refused_at_once();
+        refused_at_once(false);
         assert_eq!(door.asks.pending().len(), 2);
         // Another address still gets its own question.
         let other = hold_question(&door, OTHER).unwrap();
@@ -4758,7 +4759,7 @@ mod tests {
             })
             .collect();
         assert!(hold_question(&door, OTHER).is_none());
-        assert_eq!(status(robot(&cache, &link, true)), 403);
+        refused_at_once(true);
         many[0].store(false, Ordering::SeqCst);
         assert!(hold_question(&door, OTHER).is_some());
         drop(many);

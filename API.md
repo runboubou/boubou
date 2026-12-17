@@ -146,7 +146,7 @@ Prefer WSS. With plaintext WS, others on the network may hear the conversation. 
 | Y | Allow until this process exits |
 | R | Remember until revoked, including across restarts |
 
-Each decision covers only Realtime. WS and WSS need separate approval. Overlapping retries share the question, but each request has its own 60-second deadline. If everyone leaves or times out, Boubou discards the question. At most 4 connections from one address, over WS and WSS together, and 16 in all wait for an answer. A further connection gets `403 device_denied` at once, without a question, so wait for the current question before retrying.
+Each decision covers only Realtime. WS and WSS need separate approval. Overlapping retries share the question, but each request has its own 60-second deadline. If everyone leaves or times out, Boubou discards the question. At most 4 connections from one address, over WS and WSS together, and 16 in all wait for an answer. A further connection gets `403 device_denied` at once, without a question. Retry after a waiting connection is answered or leaves.
 
 Boubou ignores old `serve/allowed` entries because they recorded only an address. Approve the robot again. At startup Boubou shows remembered approvals and marks them inactive when they cannot be used, including with `--require-key`.
 
@@ -186,7 +186,7 @@ With `Expect: 100-continue`, Boubou sends `100 Continue` when the upload gets it
 
 Audio POSTs take turns in arrival order. Up to eight can wait behind the active one. A ninth gets `429 queue_full` with `Retry-After: 1`, and a POST still waiting after 30 seconds gets `503 queue_timeout`. Neither reaches the voice runner, so you can send the request again. While a Realtime visit or phone call is live, an audio POST gets `409 busy` instead of waiting.
 
-Boubou answers up to 32 connections at once, including requests waiting their turn, uploads, Realtime sessions, a phone call and robots waiting for approval. It closes a further connection without reading it or answering, so open fewer connections and retry after one ends. Each request head must arrive within 5 seconds, without a pause of 2 seconds, or Boubou closes the connection. A head over 8 KiB or with more than 64 header fields gets `400 invalid_request`. Body bytes sent with the head do not count toward its size.
+Boubou answers up to 32 connections at once, including requests waiting their turn, uploads, Realtime sessions, a phone call and up to 16 robots waiting for approval. It closes a further connection without reading it or answering, so open fewer connections and retry after one ends. Each request head must arrive within 5 seconds, without a pause of 2 seconds, or Boubou closes the connection. A head over 8 KiB or with more than 64 header fields gets `400 invalid_request`. Body bytes sent with the head do not count toward its size.
 
 Once a POST has its turn, its body must keep moving. If the body stops for 30 seconds before it is complete, Boubou answers `408 upload_timeout` and the voice runner never gets the whole request. Time spent waiting in line does not count. A reply that is not streamed, and every transcription, arrives only when the work is done, so Boubou waits for it. The voice runner answers `504 runner_timeout` instead if a reading produces no new audio for 300 seconds before any audio is sent. A recognition has no time limit, because the runner cannot stop it safely partway. If the client leaves before recognition starts, the runner stops decoding or waiting and does not recognize the recording. Once a reply has started, if it stops for 300 seconds, Boubou closes the connection, so a streamed reply ends without its last chunk.
 
@@ -293,7 +293,7 @@ Boubou checks the size of the request head, then the route, method and upgrade, 
 | 415 `unsupported_media_type` | Set `Content-Type: application/json` on a speech request and `multipart/form-data` on a transcription, spelled in lowercase. |
 | 403 `tls_required` | Reconnect over HTTPS or WSS before sending a key on the LAN. |
 | 403 `voice_access_denied` | Ask the owner to [restart with a built-in voice](#voice-access). Changing keys or requesting another voice cannot enable speech. |
-| 403 `device_denied` | Check the [terminal decision](#approving-a-robot). Time spent behind other prompts counts toward the deadline. Reconnect after a timeout or use WSS with the real key. |
+| 403 `device_denied` | Check the [terminal decision](#approving-a-robot). Time spent behind other prompts counts toward the deadline. An immediate refusal means too many robots were already waiting. Reconnect after a timeout or use WSS with the real key. |
 | 400 `ambiguous_credentials` | Send one key by Bearer header, WebSocket offer or query. Remove duplicates even if they agree. |
 | 400 `key_in_url` | Remove the `key` query parameter entirely, even if its value is empty. Use a Bearer header or the browser offers. |
 | 401 `invalid_api_key` | Use the key printed by `serve`. The two placeholders work only in Bearer headers under the default rules above. |

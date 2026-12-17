@@ -2350,7 +2350,7 @@
             ]
           },
           "403": {
-            "description": "Forbidden. `tls_required`: plaintext request from the network; `voice_access_denied`: private voice hides this route; `device_denied`: robot approval denied, timed out or revoked.",
+            "description": "Forbidden. `tls_required`: plaintext request from the network; `voice_access_denied`: private voice hides this route; `device_denied`: robot approval denied, timed out or revoked, or too many robots already waiting.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
