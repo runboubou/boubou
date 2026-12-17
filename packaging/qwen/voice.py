@@ -1067,6 +1067,10 @@ class Unsettled(RuntimeError):
     """The voice was still in use after IDLE_PATIENCE seconds."""
 
 
+class Abandoned(Exception):
+    """The client left before recognition started."""
+
+
 def read_aloud():
     """Add OpenAI's requests for speech from text, POST /v1/audio/speech, and for text from
     speech, POST /v1/audio/transcriptions, to the pipeline's server.
@@ -1126,10 +1130,12 @@ def read_aloud():
         error = {"type": kind, "code": code, "param": param, "message": message}
         return JSONResponse({"error": error}, status_code=status, headers={"Cache-Control": "no-store"})
 
-    def wait_for_idle(unit):
+    def wait_for_idle(unit, left=None):
         # A conversation or reading that just disconnected can still be releasing the pipeline.
         patience = time.monotonic() + IDLE_PATIENCE
         while (unit.session is not None or turn.locked()) and time.monotonic() < patience:
+            if left is not None and left.is_set():
+                return
             time.sleep(0.05)
 
     def take_turn(unit):
@@ -1470,13 +1476,30 @@ def read_aloud():
                     return invalid("stream", "Set stream to true or false.")
                 if stream == "true":
                     return invalid("stream", "Transcription streaming is not supported.", "unsupported_parameter")
-                # Recognition is one call with no progress to watch. Its thread cannot be stopped, and
-                # answering early would let another request or a Realtime visit share the recognizer.
-                return await asyncio.to_thread(transcribe, file.file, wanted)
+                # The gateway frees the voice as soon as its client leaves. Stop decoding and waiting
+                # then, so abandoned work does not hold up the next request.
+                left = threading.Event()
+
+                async def watch():
+                    while (await request.receive())["type"] != "http.disconnect":
+                        pass
+                    left.set()
+
+                watcher = asyncio.create_task(watch())
+                try:
+                    # Recognition is one call with no progress to watch. Its thread cannot be stopped,
+                    # and answering early would let another request or a Realtime visit share the
+                    # recognizer.
+                    return await asyncio.to_thread(transcribe, file.file, wanted, left)
+                except Abandoned:
+                    # Nobody is left to read this.
+                    return invalid(None, "The client left before recognition.")
+                finally:
+                    watcher.cancel()
             finally:
                 await form.close()
 
-        def decode(recording):
+        def decode(recording, left):
             """Return the recording as one 16 kHz channel, the way the pipeline hears it, or a refusal."""
             unreadable = invalid("file", "Send the recording as WAV, FLAC, Ogg or MP3.", "invalid_audio")
             try:
@@ -1497,12 +1520,16 @@ def read_aloud():
                 resampler = soxr.ResampleStream(rate, 16000, 1, dtype="float32") if rate != 16000 else None
                 try:
                     while len(block := source.read(size, dtype="float32", always_2d=True)):
+                        if left.is_set():
+                            raise Abandoned
                         frames += len(block)
                         if frames > MAX_SECONDS * rate:
                             return invalid("file", f"Send at most {MAX_SECONDS} seconds of audio.",
                                            "audio_too_long", 413)
                         block = block.mean(axis=1)
                         pieces.append(resampler.resample_chunk(block) if resampler else block)
+                except Abandoned:
+                    raise
                 except Exception:
                     return unreadable
             if resampler:
@@ -1512,8 +1539,8 @@ def read_aloud():
                 return invalid("file", "The recording has no audio frames.", "empty_audio")
             return np.concatenate(pieces)
 
-        def transcribe(recording, response_format):
-            samples = decode(recording)
+        def transcribe(recording, response_format, left):
+            samples = decode(recording, left)
             if not isinstance(samples, np.ndarray):
                 return samples
             # Parakeet and MLX Whisper log a failed recognition and return empty text.
@@ -1523,7 +1550,9 @@ def read_aloud():
             caller = threading.get_ident()
             listener.emit = lambda record: record.thread == caller and errors.append(record)
             log = logging.getLogger(type(ears).__module__)
-            wait_for_idle(unit)
+            wait_for_idle(unit, left)
+            if left.is_set():
+                raise Abandoned
             try:
                 take_turn(unit)
             except Unsettled:
