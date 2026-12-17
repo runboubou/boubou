@@ -253,6 +253,34 @@ async def manual_turns():
     np.testing.assert_array_equal(turn.audio[turn.audio != 0], np.full(16 * 512, -1000 / 32768))
 
 
+async def manual_limit():
+    """A manual turn holds at most 60 seconds. One sample more discards it until clear or commit."""
+    manual = {"type": "realtime", "audio": {"input": {"turn_detection": None}}}
+    runner = Runner()
+    await runner.dispatch({"type": "session.update", "session": manual})
+    audio_format = runner.service._state(runner.session).runtime_config.session.audio.input.format
+    limit = 60 * (getattr(audio_format, "rate", None) or 16000)
+    await runner.append(1000, limit)
+    await runner.dispatch({"type": "input_audio_buffer.commit"})
+    await runner.append(2000, limit - 512)
+    await runner.append(2000, 513)  # One sample over.
+    await runner.append(3000, 512)  # Ignored until the client resets collection.
+    await runner.dispatch({"type": "input_audio_buffer.commit", "event_id": "over"})
+    await runner.append(-1000, 4 * 512)
+    await runner.dispatch({"type": "input_audio_buffer.commit"})
+    sent = [event for call in runner.transport.send_events.await_args_list for event in call.args[0]]
+    assert [event.type for event in sent] == ["session.updated", "error", "error"], sent
+    assert sent[1].error.code == "input_audio_buffer_too_long", sent[1]
+    assert "input_audio_buffer_commit_empty" in (sent[2].error.type, sent[2].error.code), sent[2]
+    assert sent[2].error.event_id == "over", sent[2]
+    (first, second), _ = runner.run()
+    assert abs(len(first.audio) - 60 * 16000) <= 512, len(first.audio)  # The whole minute, at the VAD's rate.
+    heard = first.audio[first.audio != 0]
+    assert len(heard) and (heard > 0).all() and heard.max() < 1500 / 32768, heard.max()
+    heard = second.audio[second.audio != 0]
+    assert len(heard) and (heard < 0).all(), second.audio  # Nothing of the discarded turn.
+
+
 def check_marked_items(voice):
     voice["preserve_qwen_user_turns"]()
     chat = Chat(10)
@@ -1080,6 +1108,7 @@ if __name__ == "__main__":
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
     asyncio.run(manual_turns())
+    asyncio.run(manual_limit())
     check_provider(voice)
     from speech_to_speech.api.openai_realtime import server
     with (patch.object(server, "create_app", server.create_app),
