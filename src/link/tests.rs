@@ -1231,6 +1231,60 @@ fn tool_choice_needs_live_mutual_confirmation_and_known_tools() {
 }
 
 #[test]
+fn a_turn_that_does_not_raise_the_generation_is_ignored() {
+    let lost =
+        json!({"type":"session.updated","session":{"id":"live","decision_model":"disabled"}});
+    for session in ["v1", "tool choice", "lost tool choice"] {
+        let replies = vec![FOLLOW_CALL, FOLLOW_CALL, FOLLOW_CALL];
+        let mut game = match session {
+            "v1" => Game::new(talk(), replies),
+            _ => choosing_game(replies, &[]),
+        };
+        game.turn("g1", 1, "Follow me.");
+        game.step(0);
+        game.send(json!({"t":"result","call":"c1","status":"started"}));
+        game.step(0);
+        if session == "lost tool choice" {
+            let mut lost = lost.clone();
+            lost["session"]["audio"]["input"]["turn_detection"] = json!(game.runner.detection);
+            game.link.runner_event(&lost, game.now);
+            game.step(0);
+            let welcome = game
+                .mail()
+                .into_iter()
+                .find(|m| m["t"] == "welcome")
+                .unwrap();
+            assert!(welcome.get("tool_choice").is_none());
+        }
+        let inputs = game.runner.inputs.clone();
+        // Another line, then the first one again.
+        for (id, input) in [("g2", "Wait."), ("g1", "Follow me.")] {
+            game.turn(id, 1, input);
+            game.step(0);
+        }
+        assert_eq!(game.runner.responses, 1, "{session}");
+        assert_eq!(game.runner.inputs, inputs, "{session}");
+        assert_eq!(game.runner.cancels, 0, "{session}");
+    }
+
+    // Nor does it take the words of a hold.
+    let mut game = Game::new(talk(), vec![text_reply("Hello.")]);
+    game.send(json!({"t":"status","ack":0,"gen":1,"paused":false,"state":{},"offered":[]}));
+    game.link.speech(game.now);
+    game.runner.take(&mut game.link);
+    let item = game.runner.speech_started();
+    game.runner.deliver(&mut game.link, game.now);
+    game.turn("g1", 1, "Hi");
+    game.link.spoken(game.now);
+    game.runner.hear(&item, "Hello?");
+    game.step(0);
+    game.step(0);
+    assert_eq!(game.says(), ["Hello."]);
+    let say = game.mail().into_iter().find(|m| m["t"] == "say").unwrap();
+    assert_eq!(say["heard"], "Hello?");
+}
+
+#[test]
 fn a_typed_app_reply_requires_negotiation_but_not_the_decision_model() {
     let mut examples = vectors("v2.json");
     let line = "You told me you like green.";
@@ -3968,7 +4022,9 @@ fn a_later_failure_without_audio_does_not_cut_off_the_previous_reading() {
     assert_eq!(game.runner.played, [vec![1, -2]]);
     // The device is still playing the first line when another reply fails.
     game.runner.replies.push_back(text_reply(""));
-    game.send(json!({"t":"turn","id":"g2","gen":1,"input":"Hi","state":{},"offered":[]}));
+    game.send(json!({"t":"turn","id":"g2","gen":2,"input":"Hi","state":{},"offered":[]}));
+    // The turn itself stops playback; the failure must not do so again.
+    assert!(std::mem::take(&mut game.link.out.silence));
     game.runner.events.back_mut().unwrap()["response"]["status"] = json!("failed");
     game.step(0);
     assert!(!game.link.out.silence);
@@ -4348,7 +4404,7 @@ fn a_reply_that_stops_or_never_comes_fails_its_turn() {
     game.runner.events.truncate(2);
     wait(&mut game);
     assert_eq!(game.runner.readings, ["Say that again?"]);
-    game.turn("g2", 1, "Still there?");
+    game.turn("g2", 2, "Still there?");
     // It never starts the second.
     game.runner.events.clear();
     wait(&mut game);

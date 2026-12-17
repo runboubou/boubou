@@ -1206,11 +1206,7 @@ impl Epoch {
     }
 
     fn turn(&mut self, turn: Turn, out: &mut Out, now: Instant) {
-        if turn.r#gen < self.r#gen
-            || (turn.reply.is_some() && self.welcome.app_reply.is_none())
-            || (turn.r#gen == self.r#gen
-                && (turn.reply.is_some() || self.welcome.tool_choice.is_some()))
-        {
+        if turn.r#gen <= self.r#gen || (turn.reply.is_some() && self.welcome.app_reply.is_none()) {
             return;
         }
         // Consume the generation even if the chosen name is absent from this session.
