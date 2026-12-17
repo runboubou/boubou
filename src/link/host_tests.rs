@@ -187,3 +187,31 @@ fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
     let file = fs::read_to_string(mailbox.0.join("to_game.json")).unwrap();
     assert!(!file.contains(&game.runner_key) && !file.contains("Hello."));
 }
+
+#[cfg(windows)]
+#[test]
+fn a_report_hides_the_short_name_of_the_home_folder() {
+    // This account's own names. Windows may keep no short one, which then equals the long one.
+    let home = dirs::home_dir().unwrap();
+    let short = short(&home).unwrap();
+    assert_eq!(short.canonicalize().unwrap(), home.canonicalize().unwrap());
+    let user = short.file_name().unwrap().to_string_lossy();
+    let text = format!(
+        "{} {} {user}, {}",
+        home.join("Zomboid").display(),
+        short.join("Zomboid").display(),
+        user.to_lowercase()
+    );
+    assert_eq!(
+        anonymous(&text),
+        "~\\Zomboid ~\\Zomboid <user>, <user>",
+        "{text}"
+    );
+
+    // Names that do not depend on this account.
+    let text = r"C:\Users\JOHNSM~1\Zomboid c:\\users\\johnsm~1\\mods JOHNSM~10";
+    assert_eq!(
+        without(text, Path::new(r"C:\Users\JOHNSM~1")),
+        r"~\Zomboid c:\\users\\<user>\\mods JOHNSM~10"
+    );
+}
