@@ -92,6 +92,31 @@ second Ctrl+C ends everything at once and may leave the directory behind. So
 may signing out, shutting down, or a window that Windows closes before the
 runner has stopped.
 
+### Answer games from the desktop app
+
+The desktop app can answer games with the same runner:
+
+```powershell
+.\target\x86_64-pc-windows-msvc\debug\boubou-desktop.exe --runner .\runner --index .\t1\index.json --index-sha256 $pin
+```
+
+It starts the runner at once, out of sight, and stays in the notification
+area. A game that says hello while the runner loads is told to wait, then
+links. The app has no microphone or talk key yet, so the game's typed and tool
+turns are the whole conversation, and replies play on the default output.
+`--game-folder <FOLDER>` works as for `boubou run`.
+
+Only one BouBou per user answers games. A second launch of the app shows the
+first. If `boubou run` already answers games when the app starts, the app
+starts no runner and does not take over later. A `boubou run` started after
+the app loads a second runner that answers no game.
+
+The app shows no errors yet. With options that are incomplete or wrong, it
+starts without a runner. If a game gets no answer, quit the app and run
+`boubou run` with the same arguments to see why. Quit stops the runner, which
+can take a few seconds after the icon goes. Start with Windows starts the app
+without a runner.
+
 ### Optional action decisions
 
 Native tools require only the six base components. For a host that also
