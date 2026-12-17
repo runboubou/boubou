@@ -194,7 +194,12 @@ pub(super) fn attempt(
 }
 
 pub(super) fn flush(folder: &Path, contents: &str, runner_failed: bool) {
-    let budget = if runner_failed { BURST } else { Duration::ZERO };
+    // On Windows a game that is reading the file blocks its replacement.
+    let budget = if runner_failed || cfg!(windows) {
+        BURST
+    } else {
+        Duration::ZERO
+    };
     let _ = replace(folder, contents, &|| true, budget);
 }
 
@@ -326,5 +331,97 @@ mod tests {
         );
         shutdown.join().unwrap();
         assert!(attempts.try_recv().is_err());
+    }
+
+    /// A mailbox folder that holds an empty `to_game.json`.
+    #[cfg(windows)]
+    struct Mailbox(PathBuf);
+
+    #[cfg(windows)]
+    impl Mailbox {
+        fn new(name: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!("boubou-{name}-{}", std::process::id()));
+            fs::create_dir_all(&folder).unwrap();
+            let mailbox = Self(folder);
+            assert!(attempt(&mailbox.0, "[]\n", &|| true).unwrap());
+            mailbox
+        }
+
+        /// Opens the file like a game that lets others read and write it, but not
+        /// delete or replace it.
+        fn reader(&self) -> fs::File {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(self.0.join("to_game.json"))
+                .unwrap()
+        }
+
+        fn contents(&self) -> String {
+            fs::read_to_string(self.0.join("to_game.json")).unwrap()
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Mailbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_open_reader_blocks_the_replacement_and_keeps_the_old_line() {
+        let mailbox = Mailbox::new("blocked");
+        let reader = mailbox.reader();
+        assert!(attempt(&mailbox.0, "[1]\n", &|| true).is_err());
+        assert_eq!(mailbox.contents(), "[]\n");
+        assert!(!mailbox.0.join("to_game.json.tmp").exists());
+        drop(reader);
+        assert!(attempt(&mailbox.0, "[1]\n", &|| true).unwrap());
+        assert_eq!(mailbox.contents(), "[1]\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_latest_line_arrives_once_the_reader_closes() {
+        let mailbox = Mailbox::new("latest");
+        let reader = mailbox.reader();
+        let (attempted, attempts) = channel();
+        let mut writer = Writer::start(move |folder, contents, current| {
+            let result = attempt(folder, contents, current);
+            let _ = attempted.send(result.as_ref().is_ok_and(|written| *written));
+            result
+        })
+        .unwrap();
+        let watchdog = Duration::from_secs(5);
+        writer.select(&mailbox.0);
+        writer.submit("[1]\n".into());
+        assert!(!attempts.recv_timeout(watchdog).unwrap());
+        writer.submit("[2]\n".into());
+        drop(reader);
+        // The first line may still land before the second.
+        while mailbox.contents() != "[2]\n" {
+            attempts.recv_timeout(watchdog).unwrap();
+        }
+        assert!(writer.finish().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_last_line_waits_for_a_short_read() {
+        let mailbox = Mailbox::new("last");
+        assert!(attempt(&mailbox.0, "[1]\n", &|| true).unwrap());
+        let reader = mailbox.reader();
+        let game = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(reader);
+        });
+        flush(&mailbox.0, "[]\n", false);
+        assert_eq!(mailbox.contents(), "[]\n");
+        game.join().unwrap();
     }
 }
