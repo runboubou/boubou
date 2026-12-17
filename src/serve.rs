@@ -2239,7 +2239,8 @@ fn finish_refused_upload(mut socket: &TcpStream) -> io::Result<()> {
 }
 
 /// The gateway owns authentication and subprotocols. Pass only the WebSocket handshake
-/// and extension offers to the runner, followed by any frames already read.
+/// to the runner, followed by any frames already read. Without an extension such as
+/// permessage-deflate, each frame carries its message bytes as sent.
 fn realtime_request(
     api: &Api,
     query: &str,
@@ -2260,7 +2261,7 @@ fn realtime_request(
     for h in headers {
         if matches!(
             h.name.to_ascii_lowercase().as_str(),
-            "host" | "sec-websocket-key" | "sec-websocket-version" | "sec-websocket-extensions"
+            "host" | "sec-websocket-key" | "sec-websocket-version"
         ) {
             append_header(&mut request, h);
         }
@@ -3688,7 +3689,7 @@ mod tests {
                 assert_eq!(frame, FRAME);
                 let reply = format!(
                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-                     Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n{EXT}\r\n{selected}\r\n"
+                     Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n{selected}\r\n"
                 );
                 stream
                     .write_all(&[reply.as_bytes(), b"\x81\x02hi"].concat())
@@ -3739,10 +3740,19 @@ mod tests {
             assert_eq!(head.contains("Sec-WebSocket-Protocol: realtime"), browser);
             assert_eq!(head.contains(ANY_SITE), browser);
             assert!(head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
-            assert!(head.contains(EXT));
+            assert!(
+                !head
+                    .to_ascii_lowercase()
+                    .contains("sec-websocket-extensions")
+            );
             let sent = runner.join().unwrap();
             assert!(sent.starts_with("GET /v1/realtime?model=boubou HTTP/1.1\r\n"));
-            assert!(sent.contains(&format!("{EXT}; client_max_window_bits\r\n")));
+            // Compressed frames would hide the message size from the gateway.
+            assert!(
+                !sent
+                    .to_ascii_lowercase()
+                    .contains("sec-websocket-extensions")
+            );
             assert!(sent.contains(&format!("\r\nBoubou-Runner-Key: {RUNNER_KEY}\r\n")));
             assert_eq!(
                 sent.to_ascii_lowercase()
