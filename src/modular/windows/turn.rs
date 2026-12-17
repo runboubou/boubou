@@ -202,6 +202,8 @@ impl Takes {
                 self.end(item);
             }
             ("response.created", _) if !asked => self.owed = self.owed.saturating_sub(1),
+            // A cancel also drops the replies not created yet, without an event.
+            ("response.done", _) if event["response"]["status"] == "cancelled" => self.owed = 0,
             _ => {}
         }
         self.until = Some(now + ANSWER_WAIT);

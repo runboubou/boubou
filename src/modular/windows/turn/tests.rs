@@ -716,6 +716,24 @@ fn a_take_in_which_no_speech_is_found_keeps_the_wait_for_an_earlier_reply() {
 }
 
 #[test]
+fn a_cancelled_reply_takes_the_owed_ones_with_it() {
+    let now = Instant::now();
+    // A take still being transcribed is answered after the cancel.
+    for (second, busy) in [(Some(heard("Two.")), false), (None, true)] {
+        let mut talk = Conversation::new(now);
+        talk.take_sent(now);
+        let mut events = vec![
+            speech_in("first"),
+            speech_in("take"),
+            heard_in("first", "One."),
+        ];
+        events.extend(second);
+        events.extend([created("a"), done("a", "cancelled")]);
+        assert_eq!(waits(&mut talk, &events, now), busy);
+    }
+}
+
+#[test]
 fn speech_cancels_the_replies_still_owed() {
     let now = Instant::now();
     let mut talk = Conversation::new(now);
@@ -782,7 +800,7 @@ fn the_late_reply_to_a_typed_turn_does_not_end_the_wait_for_a_take() {
         speech_in("take"),
         heard("Two."),
         created("a"),
-        done("a", "cancelled"),
+        done("a", "completed"),
     ];
     assert!(waits(&mut talk, &typed, now));
     let answer = [created("b"), done("b", "completed")];
