@@ -1696,6 +1696,8 @@ fn preflight(stream: &mut impl Write, method: &str) -> Result<Option<Guest>> {
 #[derive(Debug, PartialEq)]
 enum Refusal {
     NotFound,
+    /// A known API path without its `/v1` prefix.
+    NoPrefix,
     Method(&'static str),
     Upgrade,
     Framing,
@@ -1705,7 +1707,9 @@ enum Refusal {
     KeyInUrl,
     InvalidKey,
     AmbiguousCredentials,
-    UnsupportedProfile { require_key: bool },
+    UnsupportedProfile {
+        require_key: bool,
+    },
     Busy,
     QueueFull,
     QueueTimeout,
@@ -1722,6 +1726,11 @@ impl Refusal {
                 "404 Not Found",
                 "not_found",
                 "Check the API path and access key.",
+            ),
+            Self::NoPrefix => (
+                "404 Not Found",
+                "not_found",
+                "Start API paths with /v1, as in /v1/capabilities.",
             ),
             Self::Method(_) => (
                 "405 Method Not Allowed",
@@ -1936,6 +1945,23 @@ fn answer(
             Err(reason) => return refuse(reason, &mut stream),
             Ok(access) => access,
         };
+        // Liquid can never answer these, so the lasting refusal comes before the passing one.
+        if matches!(desk.service, Service::Liquid(_))
+            && !matches!(route, Route::Capabilities | Route::Models)
+        {
+            let reason = match access {
+                Access::DeviceApproval(_) => Refusal::NotFound,
+                _ => Refusal::UnsupportedProfile {
+                    require_key: desk.require_key,
+                },
+            };
+            return refuse(reason, &mut stream);
+        }
+        if desk.service.private_voice()
+            && matches!(route, Route::Voices | Route::Speech | Route::Realtime)
+        {
+            return refuse(Refusal::VoiceAccessDenied, &mut stream);
+        }
         if desk.closing() {
             return refuse(Refusal::ShuttingDown, &mut stream);
         }
@@ -1968,15 +1994,7 @@ fn answer(
                 let models = serde_json::json!({"object": "list", "data": data.as_slice()});
                 return json(&models.to_string());
             }
-            (_, Service::Liquid(_)) if matches!(access, Access::DeviceApproval(_)) => {
-                return refuse(Refusal::NotFound, &mut stream);
-            }
-            (_, Service::Liquid(_)) => {
-                let reason = Refusal::UnsupportedProfile {
-                    require_key: desk.require_key,
-                };
-                return refuse(reason, &mut stream);
-            }
+            (_, Service::Liquid(_)) => unreachable!("Refused above"),
             (
                 Route::Voices,
                 Service::Modular(Api {
@@ -1986,9 +2004,7 @@ fn answer(
             (
                 Route::Voices | Route::Speech | Route::Realtime,
                 Service::Modular(Api { voices: None, .. }),
-            ) => {
-                return refuse(Refusal::VoiceAccessDenied, &mut stream);
-            }
+            ) => unreachable!("Refused above"),
             (Route::Speech | Route::Transcriptions, Service::Modular(api)) => {
                 let end = if let Some(post) = upload::Post::new(api, path, &parsed) {
                     if post.too_large() {
@@ -2100,19 +2116,25 @@ fn answer(
             }
             accept
         }
-        _ => return respond(&mut stream, "404 Not Found", "text/html", cors, Some("")),
+        _ => {
+            let prefixed = Route::at(&format!("/v1{path}")).is_some();
+            let reason = if prefixed {
+                Refusal::NoPrefix
+            } else {
+                Refusal::NotFound
+            };
+            return reason.send(&mut stream, cors, method == "HEAD");
+        }
     };
     if desk.closing() {
-        let status = "503 Service Unavailable";
-        return respond(&mut stream, status, "text/html", cors, Some(""));
+        return Refusal::ShuttingDown.send(&mut stream, cors, false);
     }
     let Some(seat) = desk.seat(true) else {
-        return respond(&mut stream, "409 Conflict", "text/html", cors, Some(""));
+        return Refusal::Busy.send(&mut stream, cors, false);
     };
     // Boubou may have stopped waiting for phones since the check above.
     if desk.closing() {
-        let status = "503 Service Unavailable";
-        return respond(&mut stream, status, "text/html", cors, Some(""));
+        return Refusal::ShuttingDown.send(&mut stream, cors, false);
     }
     write!(
         stream,
@@ -3333,11 +3355,19 @@ mod tests {
                 let line = format!("{method} {path}?key=secret HTTP/1.1");
                 request(link, &format!("{line}\r\nOrigin: null\r\n{headers}\r\n"))
             };
-            for path in ["/", "/talk"] {
+            for path in ["/", "/talk", "/favicon.ico"] {
                 let response = ask("OPTIONS", path, "");
-                assert!(response.starts_with("HTTP/1.1 404 "));
+                api_refusal(&response, 404, "not_found");
                 assert!(!response.contains("Access-Control-Allow-Methods"));
             }
+            // A base URL without /v1 is the likely mistake, so the refusal says so.
+            for path in ["/capabilities", "/audio/speech"] {
+                let response = ask("GET", path, "");
+                api_refusal(&response, 404, "not_found");
+                assert!(response.contains("Start API paths with /v1"), "{response}");
+            }
+            let talk = format!("GET /talk?key={} HTTP/1.1\r\n{UPGRADE}\r\n", key(link));
+            api_refusal(&request(link, &talk), 409, "busy");
             for path in ["/v1", "/v1/missing", "/v1/models/", "/v1/capabilities/"] {
                 for method in ["GET", "OPTIONS"] {
                     let response = ask(method, path, "");
@@ -4999,8 +5029,45 @@ mod tests {
         assert!(door.next_guest(&stopped, || Ok(())).unwrap().is_none());
         let talk = format!("GET /talk?key={} HTTP/1.1\r\n{UPGRADE}\r\n", key(&link));
         let answer = exchange(early, &talk);
-        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        api_refusal(&answer, 503, "shutting_down");
         assert!(door.arrivals.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_stopping_liquid_server_still_says_which_requests_can_never_work() {
+        let (door, link) = local();
+        let early: Vec<_> = (0..3)
+            .map(|_| TcpStream::connect(address(&link)).unwrap())
+            .collect();
+        let desk = door.desk.upgrade().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&desk) < 2 + early.len() {
+            assert!(
+                Instant::now() < deadline,
+                "The requests were never admitted"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(desk);
+        let stopped = AtomicBool::new(true);
+        assert!(door.next_guest(&stopped, || Ok(())).unwrap().is_none());
+        let key = key(&link);
+        let [speech, voices, capabilities] = early.try_into().unwrap();
+        let speech = exchange(
+            speech,
+            &format!(
+                "POST /v1/audio/speech HTTP/1.1\r\nAuthorization: Bearer {key}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        );
+        // Restarting would not help, so the client hears that first.
+        api_refusal(&speech, 400, "unsupported_profile");
+        let voices = exchange(
+            voices,
+            &format!("GET /v1/audio/voices HTTP/1.1\r\nAuthorization: Bearer {key}\r\n\r\n"),
+        );
+        api_refusal(&voices, 400, "unsupported_profile");
+        let read = format!("GET /v1/capabilities HTTP/1.1\r\nAuthorization: Bearer {key}\r\n\r\n");
+        api_refusal(&exchange(capabilities, &read), 503, "shutting_down");
     }
 
     #[test]
