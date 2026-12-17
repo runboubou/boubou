@@ -864,7 +864,7 @@ fn from_files(
             match chat.poll()? {
                 Some(Output::Text(text)) => {
                     has_text |= !text.trim().is_empty();
-                    print!("{text}");
+                    print!("{}", talk::plain_lines(&text, "\n"));
                     io::stdout().flush()?;
                 }
                 Some(Output::Audio(pcm)) => {
