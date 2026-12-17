@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, ThreadId},
@@ -77,7 +77,7 @@ const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
 const MAX_MESSAGE: usize = 1 << 16;
 /// Bound the initial request and the parts of a runner response kept for parsing.
 const MAX_HTTP_HEAD: usize = 8192;
-/// Requests answered at once; a flood beyond this is turned away.
+/// Connections answered at once. Beyond this, a new connection is closed unread.
 const MAX_REQUESTS: usize = 32;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Apple's browsers reject server certificates valid for more than 398 days. The first of
@@ -138,6 +138,8 @@ struct Desk {
     headless: bool,
     /// Set once Boubou is stopping: nothing new reaches the model.
     closing: Arc<AtomicBool>,
+    /// Connections being answered, each counted by its [`Connection`].
+    connections: AtomicUsize,
     /// Set once stopping has waited long enough for the audio POST at the runner.
     cancelled: AtomicBool,
 }
@@ -148,7 +150,8 @@ impl Desk {
     }
 
     fn seat(self: &Arc<Self>, visit: bool) -> Option<Seat> {
-        let seat = (!self.seated.swap(true, Ordering::SeqCst)).then(|| Seat(Arc::clone(self)))?;
+        let seat =
+            (!self.seated.swap(true, Ordering::SeqCst)).then(|| Seat(Arc::clone(self), None))?;
         self.visiting.store(visit, Ordering::SeqCst);
         Some(seat)
     }
@@ -463,8 +466,30 @@ fn connected(stream: &mut impl Read, frames: &mut Vec<u8>) -> bool {
     }
 }
 
-/// Held by whoever has the model. Dropping it lets the next visitor in.
-struct Seat(Arc<Desk>);
+/// Held by the thread that answers a connection, until it is done with it.
+struct Connection(Arc<Desk>);
+
+impl Connection {
+    /// `None` once [`MAX_REQUESTS`] connections are being answered. Only the thread that
+    /// accepts connections counts them, so the check and the count cannot race.
+    fn count(desk: &Arc<Desk>) -> Option<Self> {
+        if desk.connections.load(Ordering::SeqCst) >= MAX_REQUESTS {
+            return None;
+        }
+        desk.connections.fetch_add(1, Ordering::SeqCst);
+        Some(Self(Arc::clone(desk)))
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Held by whoever has the model. Dropping it lets the next visitor in. A phone call keeps
+/// its connection counted here once the thread that answered it is done.
+struct Seat(Arc<Desk>, Option<Connection>);
 
 impl Drop for Seat {
     fn drop(&mut self) {
@@ -1039,6 +1064,7 @@ impl Door {
             asks: Arc::downgrade(&asks),
             headless,
             closing: Arc::default(),
+            connections: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
         });
         let closing = desk.closing.clone();
@@ -1059,15 +1085,16 @@ impl Door {
                     if stream.set_nonblocking(false).is_err() {
                         continue;
                     }
-                    // Every request in progress holds the desk.
-                    if Arc::strong_count(&desk) > MAX_REQUESTS {
+                    // Dropping the stream closes a connection over the limit.
+                    let Some(connection) = Connection::count(&desk) else {
                         continue;
-                    }
-                    let (desk, admitted) = (desk.clone(), admitted.clone());
+                    };
+                    let admitted = admitted.clone();
                     // Browsers open connections they leave idle; each waits on its own thread.
                     thread::spawn(move || {
                         // A failed request costs only its own connection.
-                        if let Ok(Some(arrival)) = accept(stream, &desk) {
+                        if let Ok(Some(mut arrival)) = accept(stream, &connection.0) {
+                            arrival.1.1 = Some(connection);
                             let _ = admitted.send(arrival);
                         }
                     });
@@ -5011,6 +5038,83 @@ mod tests {
                 .map(drop)
             },
         );
+    }
+
+    #[test]
+    fn thirty_two_connections_are_answered_and_the_next_is_closed_until_one_ends() {
+        // Each connection waits for one byte. It answers a "G" with "ok", and a "P" becomes a
+        // phone call that outlives the thread that answered it.
+        let accept = |mut stream: TcpStream, desk: &Arc<Desk>| {
+            let mut first = [0];
+            if stream.read(&mut first)? == 1 && first[0] == b'P' {
+                let stream: Box<dyn Stream> = Box::new(stream);
+                let socket = WebSocket::from_raw_socket(stream, Role::Server, None);
+                return Ok(Some(Guest(socket, desk.seat(true).unwrap())));
+            }
+            if first[0] == b'G' {
+                stream.write_all(b"ok")?;
+            }
+            Ok(None)
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let cache = cache();
+        let door = Door::listen(
+            listener,
+            &cache,
+            "k".repeat(32),
+            false,
+            None,
+            LIQUID,
+            accept,
+            false,
+        )
+        .unwrap();
+        // Listening writes nothing to the cache.
+        let _ = fs::remove_dir_all(cache);
+        let desk = door.desk.upgrade().unwrap();
+        let counted = |n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while desk.connections.load(Ordering::SeqCst) != n {
+                assert!(Instant::now() < deadline, "Never {n} connections");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let connect = || {
+            let stream = TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+        };
+        let answered = |mut stream: TcpStream| {
+            stream.write_all(b"G").unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            answer == "ok"
+        };
+        let mut phone = connect();
+        phone.write_all(b"P").unwrap();
+        let call = door.arrivals.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(desk.connections.load(Ordering::SeqCst), 1);
+        let mut held: Vec<_> = (0..MAX_REQUESTS - 2).map(|_| connect()).collect();
+        counted(MAX_REQUESTS - 1);
+        held.push(connect());
+        counted(MAX_REQUESTS);
+        // One over the limit is closed before anything is read from it.
+        let mut over = connect();
+        let mut nothing = Vec::new();
+        assert_eq!(over.read_to_end(&mut nothing).ok(), Some(0));
+        assert_eq!(desk.connections.load(Ordering::SeqCst), MAX_REQUESTS);
+        // The last one admitted is answered, and its end makes room for the next.
+        assert!(answered(held.pop().unwrap()));
+        counted(MAX_REQUESTS - 1);
+        assert!(answered(connect()));
+        drop(held);
+        counted(1);
+        // The call counts until it ends.
+        drop((call, phone));
+        counted(0);
     }
 
     #[test]
