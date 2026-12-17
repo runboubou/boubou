@@ -1414,6 +1414,49 @@ mod tests {
     }
 
     #[test]
+    fn the_example_service_files_start_a_headless_offline_serve() {
+        let systemd = include_str!("../docs/service/boubou.service")
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStart="))
+            .unwrap()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let plist = include_str!("../docs/service/com.runboubou.boubou.plist");
+        let (_, arguments) = plist.split_once("<key>ProgramArguments</key>").unwrap();
+        let (arguments, _) = arguments.split_once("</array>").unwrap();
+        let launchd = arguments
+            .split("<string>")
+            .skip(1)
+            .map(|item| item.split_once("</string>").unwrap().0.to_owned())
+            .collect::<Vec<_>>();
+        for mut line in [systemd, launchd] {
+            assert!(line[0].ends_with("/boubou"), "{line:?}");
+            // Modular presets are listed only beside a packaged runner, so check this one by
+            // name and parse the rest with a preset every build lists.
+            assert!(
+                profiles::MODULAR_IDS.contains(&line[2].as_str()),
+                "{line:?}"
+            );
+            line[2] = profiles::DEFAULT.id.into();
+            let cli = Cli::try_parse_from(&line).unwrap();
+            let Some(Action::Serve {
+                offline,
+                door,
+                pipeline,
+                ..
+            }) = cli.command
+            else {
+                panic!("{line:?}")
+            };
+            assert!(
+                offline && door.headless() && pipeline.is_empty(),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
     fn pipeline_options_follow_the_model_and_boubou_options() {
         let parse = |line: &str| {
             let cli = Cli::try_parse_from(line.split(' ')).unwrap();
