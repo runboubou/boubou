@@ -30,7 +30,7 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
@@ -88,6 +88,9 @@ const CERTIFICATE_DAYS: u32 = 397;
 const ASKING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How often to recheck a connection waiting for approval or for its turn to read aloud.
 const WAITING: Duration = Duration::from_millis(20);
+/// Every holder of a cache lock writes a few small files and lets go, so a longer
+/// hold means another process has stalled with it.
+const HOLDING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How often the listener looks for a new connection, and so the most it delays one.
 const ADMITTING: Duration = Duration::from_millis(5);
 /// How long stopping gives admitted requests to answer before the runner stops and Boubou
@@ -933,9 +936,14 @@ impl Door {
         let identity = network
             .map(|address| identity(cache, address, names.clone()))
             .transpose()
-            .context(
-                "Cannot prepare the HTTPS certificate. Delete the cache's serve folder and retry.",
-            )?;
+            .map_err(|error| {
+                if error.is::<Stalled>() {
+                    return error;
+                }
+                error.context(
+                    "Cannot prepare the HTTPS certificate. Delete the cache's serve folder and retry.",
+                )
+            })?;
         let listen = |address: Ipv4Addr| {
             TcpListener::bind((address, port)).with_context(|| {
                 format!("Cannot listen on port {port}. Choose another with --port.")
@@ -1271,9 +1279,44 @@ fn lock_file(folder: &Path) -> Result<File> {
     Ok(lock)
 }
 
+/// Another process kept a cache folder locked past [`HOLDING`]. Its message is the whole
+/// repair step, so callers pass it on without adding one of their own.
+#[derive(Debug)]
+struct Stalled(PathBuf);
+
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Stop the other Boubou that uses {}, then retry. It has kept that folder locked for {} seconds.",
+            self.0.display(),
+            HOLDING.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for Stalled {}
+
 /// Makes `folder` and holds it until the returned file is dropped, so that two starts at once
-/// do not both write a secret there.
+/// do not both write a secret there. A start gives up after [`HOLDING`].
 fn hold(folder: &Path) -> Result<File> {
+    let lock = lock_file(folder)?;
+    let until = Instant::now() + HOLDING;
+    while let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
+        if error.kind() != ErrorKind::WouldBlock {
+            return Err(error.into());
+        }
+        if Instant::now() >= until {
+            return Err(Stalled(folder.to_owned()).into());
+        }
+        std::thread::sleep(WAITING);
+    }
+    Ok(lock)
+}
+
+/// Like [`hold`], but waits as long as it takes, for work in the background that must not
+/// lose what it is about to save.
+fn hold_until_free(folder: &Path) -> Result<File> {
     let lock = lock_file(folder)?;
     fs2::FileExt::lock_exclusive(&lock)?;
     Ok(lock)
@@ -2760,6 +2803,54 @@ mod tests {
         );
         assert_eq!(ready, expected);
         assert!(links.api_elsewhere.starts_with("https://") && !ready.contains(key));
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_stalled_holder_of_the_key_folder_names_one_step() {
+        let cache = cache();
+        let folder = cache.join("serve");
+        let lock = hold(&folder).unwrap();
+        let started = Instant::now();
+        let error = super::key(&cache, true).unwrap_err();
+        assert!(started.elapsed() >= HOLDING);
+        assert!(started.elapsed() < HOLDING + Duration::from_secs(1));
+        assert_eq!(
+            format!("{error:#}"),
+            format!(
+                "Stop the other Boubou that uses {}, then retry. It has kept that folder locked for 1 seconds.",
+                folder.display()
+            )
+        );
+        // The certificate's folder too, with no second step that would delete a live folder.
+        let address = cache.join("serve/127.0.0.1");
+        let certificate = hold(&address).unwrap();
+        let error = Door::bind(
+            0,
+            &cache,
+            Some(Ipv4Addr::LOCALHOST),
+            LIQUID,
+            None,
+            false,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{error:#}").starts_with(&format!(
+                "Stop the other Boubou that uses {}",
+                address.display()
+            )),
+            "{error:#}"
+        );
+        drop(certificate);
+        // A short hold, like another start writing its files, only delays the key.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(HOLDING / 4);
+            drop(lock);
+        });
+        super::key(&cache, true).unwrap();
+        release.join().unwrap();
         fs::remove_dir_all(cache).unwrap();
     }
 
