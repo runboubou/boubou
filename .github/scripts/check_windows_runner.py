@@ -19,6 +19,7 @@ from tempfile import TemporaryDirectory
 
 SESSION_CASES = (
     "session-typed",
+    "session-interrupt",
     "session-delayed",
     "session-refused", "session-after-refused",
     "session-withheld", "session-after-withheld",
@@ -191,6 +192,22 @@ def websocket_fixture(sock, stop, case, key, link):
                     (case / "turn-started").touch()
                     await expect_disconnect()
                     return
+                if name == "session-interrupt":
+                    # The key is pressed during the reply. The host cancels it once
+                    # and drops its late output.
+                    await send("response.created", response={"id": "fixture-cut", "status": "in_progress"})
+                    part = dict(response_id="fixture-cut", item_id="fixture-message",
+                                output_index=0, content_index=0)
+                    pcm = struct.pack("<100h", *[5] * 100)
+                    await send("response.output_audio.delta", delta=base64.b64encode(pcm).decode(), **part)
+                    await send("response.output_audio_transcript.delta", delta="One", **part)
+                    assert await receive() == {"type": "response.cancel"}
+                    count("cancels")
+                    pcm = struct.pack("<10h", *[9] * 10)
+                    await send("response.output_audio.delta", delta=base64.b64encode(pcm).decode(), **part)
+                    await send("response.output_audio_transcript.delta", delta=", two.", **part)
+                    await send("response.done", response={"id": "fixture-cut", "status": "cancelled"})
+                    continue
                 await answer()
             await expect_disconnect()
         except Exception:
@@ -385,6 +402,10 @@ def exercise(case, host):
             assert (case / "heard").read_bytes() == b"x"
         else:
             assert not (case / "heard").exists()
+        if name == "session-interrupt":
+            assert (case / "cancels").read_bytes() == b"x"
+        else:
+            assert not (case / "cancels").exists()
         if name == "session-after-recording-revoked":
             assert (case / "recordings").read_bytes() == b"x"
         assert (case / "update").exists() == (name != "session-refused")
