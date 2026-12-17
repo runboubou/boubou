@@ -639,6 +639,29 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         assert!(owner.send_event(enable()).is_err());
     }
     assert!(owner.connect(budget).is_err());
+    if name == "session-busy" {
+        // The runner never lets go. The last attempt may also time out.
+        failure(owner.reconnect(Duration::from_secs(1)), "", secrets);
+        return Ok(());
+    }
+    if name == "session-replaced" {
+        let mut hold = capture();
+        let now = Instant::now();
+        let permit = fixture_hold(owner, &mut hold, now)?;
+        let target = owner.running.as_mut().unwrap().decision.as_mut().unwrap();
+        let package = verify::tests::install_fixture(target.root());
+        let late = target.prepare(true);
+        owner.reconnect(budget)?;
+        // Neither a check nor a recording from the old session reaches this one.
+        assert!(late(&package, &|_, _| {}).is_err());
+        assert!(owner.send_event(enable()).is_err());
+        assert!(permit.revoked());
+        let recording = finish(&mut hold, permit.press(), now, &[17]);
+        assert_eq!(
+            owner.send_recording(recording, || Some(permit.press()))?,
+            Delivery::Discarded
+        );
+    }
     if name == "session-recording-revoked" {
         let mut hold = capture();
         let started = Instant::now();
@@ -925,7 +948,7 @@ fn owner_fixture() -> Result<()> {
 
     for name in env::var("BOUBOU_TEST_CASES")?.split_whitespace() {
         let case = Path::new(name);
-        if name == "session-assistance" {
+        if matches!(name, "session-assistance" | "session-replaced") {
             let directory = case.join("Action 语音");
             fs::create_dir(&directory)?;
             owner = Owner::with_decision_model(directory);
@@ -996,7 +1019,7 @@ fn owner_fixture() -> Result<()> {
         }
         assert!(owner.check().is_err());
         owner.stop()?;
-        if name == "session-assistance" {
+        if matches!(name, "session-assistance" | "session-replaced") {
             owner = Owner::default();
         }
         fs::write(case.join("done"), [])?;

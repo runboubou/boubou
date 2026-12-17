@@ -21,6 +21,7 @@ SESSION_CASES = (
     "session-typed",
     "session-interrupt",
     "session-held",
+    "session-busy", "session-replaced",
     "session-assistance",
     "session-delayed",
     "session-refused", "session-after-refused",
@@ -116,6 +117,11 @@ def websocket_fixture(sock, stop, case, key, link):
                 f"<{len(samples)}h", *samples
             )
 
+        # Connection numbers start at 1. The host never opens two at once.
+        number = (case / "accepts").stat().st_size
+        if name == "session-busy" and number > 1 or name == "session-replaced" and number == 2:
+            await send("error", error={"type": "session_limit_reached", "message": PRIVATE})
+            return
         try:
             await send("session.created", event_id="fixture-created", session={
                 "id": session_id, "type": "realtime", "audio": {"input": {"format": None}},
@@ -136,6 +142,9 @@ def websocket_fixture(sock, stop, case, key, link):
             await send("session.updated", event_id="fixture-updated",
                  session={"id": session_id, "type": "realtime", "audio": audio, "instructions": PRIVATE})
             if name == "session-wrong-audio":
+                await expect_disconnect()
+                return
+            if name in ("session-busy", "session-replaced") and number == 1:
                 await expect_disconnect()
                 return
             if name == "session-recording-revoked":
@@ -276,7 +285,7 @@ def serve(sock, stop, **options):
     assert ctypes.windll.kernel32.GetProcessId(ctypes.c_void_p(handle)) != pid
     assert not os.environ.get("PATH") and Path(os.environ["USERPROFILE"]) == Path.cwd()
     assert not set(os.environ).intersection(("BOUBOU_TEST_PIN", "PYTHONPATH", "OPENAI_API_KEY", "CUDA_VISIBLE_DEVICES"))
-    if case.name == "session-assistance":
+    if case.name in ("session-assistance", "session-replaced"):
         directory = Path(os.environ.pop("BOUBOU_DECISION_MODEL"))
         assert directory == case / "Action 语音" and not list(directory.iterdir())
     else:
@@ -425,10 +434,14 @@ def exercise(case, host):
     if session:
         assert not (case / "bad-request").exists()
         assert not (case / "fixture-error").exists()
-        assert (case / "accepts").read_bytes() == b"x"
+        accepts = (case / "accepts").read_bytes()
+        if name == "session-busy":
+            assert len(accepts) > 2
+        else:
+            assert accepts == (b"xxx" if name == "session-replaced" else b"x")
         turns = case / "turns"
         if name in ("session-refused", "session-withheld", "session-wrong-audio",
-                    "session-cancelled", "session-recording-revoked"):
+                    "session-cancelled", "session-recording-revoked", "session-busy"):
             assert not turns.exists()
         else:
             assert turns.read_bytes() == (b"xx" if name == "session-typed" else b"x")
