@@ -2,6 +2,7 @@
 
 mod clock;
 pub(in crate::windows) mod held;
+pub(in crate::windows) mod packets;
 
 use super::turn::{Conversation, Holds, Output, Sink};
 use anyhow::{Result, bail};

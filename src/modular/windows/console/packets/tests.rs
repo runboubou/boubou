@@ -1,0 +1,530 @@
+use super::super::super::capture::CaptureError;
+use super::super::super::capture::hold::Outcome;
+use super::super::clock::{Anchor, DEVICE_SLACK};
+use super::*;
+use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfig};
+
+const SOURCE: u64 = 4;
+const RATE: u32 = 16_000;
+/// 20 milliseconds at 16 kHz.
+const PACKET: usize = 320;
+
+fn ms(value: u64) -> Duration {
+    Duration::from_millis(value)
+}
+
+fn at(nanos: u64) -> StreamInstant {
+    StreamInstant::from_nanos(nanos)
+}
+
+fn stamp(capture: StreamInstant, frames: usize) -> InputStreamTimestamp {
+    InputStreamTimestamp {
+        capture,
+        callback: capture
+            .checked_add(Duration::from_nanos(frames as u64 * 62_500))
+            .unwrap(),
+    }
+}
+
+/// PCM16 values as the microphone would deliver them, from sample `first`.
+fn pcm(first: usize, frames: usize) -> Vec<i16> {
+    (first..first + frames)
+        .map(|i| (i % 200) as i16 + 1)
+        .collect()
+}
+
+/// Writes 20-millisecond packets from `from` to `to` milliseconds. `skew`
+/// reports each odd packet one 100-nanosecond grid step early.
+fn record(capture: &Capture, from: u64, to: u64, skew: bool) {
+    for k in from / 20..to / 20 {
+        let nanos = k * 20_000_000 - if skew && k % 2 == 1 { 100 } else { 0 };
+        let samples = pcm(k as usize * PACKET, PACKET);
+        capture.write(&samples, stamp(at(nanos), PACKET));
+    }
+}
+
+fn hold() -> Hold {
+    let config =
+        SupportedStreamConfig::new(1, RATE, SupportedBufferSize::Unknown, SampleFormat::F32);
+    Hold::new(SOURCE, &config).unwrap()
+}
+
+impl Ring {
+    /// Removes the oldest packet, copying its samples into `into`.
+    fn take(&mut self, into: &mut Vec<f32>) -> Option<Slot> {
+        let slot = self.copy(0, into)?;
+        self.pop();
+        Some(slot)
+    }
+}
+
+fn seqs(capture: &Capture) -> Vec<u64> {
+    capture.ring().slots.iter().map(|slot| slot.seq).collect()
+}
+
+#[test]
+fn packets_are_downmixed_and_read_back_in_order() {
+    let capture = Capture::new(RATE, 2).unwrap();
+    capture.write(&[1_000_i16, 3_000, -2_000, 0], stamp(at(0), 2));
+    capture.write(&[0.5_f32, 0.25], stamp(at(125_000), 1));
+    let four = Capture::new(RATE, 4).unwrap();
+    four.write(&[0.5_f32, 0.25, 0.0, -0.25], stamp(at(0), 1));
+
+    let mut into = Vec::new();
+    let mut ring = capture.ring();
+    assert_eq!(ring.get(0).unwrap().1, at(125_000));
+    assert_eq!(ring.take(&mut into).unwrap().seq, 0);
+    assert_eq!(into, [2_000.0 / 32_768.0, -1_000.0 / 32_768.0]);
+    assert_eq!(ring.take(&mut into).unwrap().stamp.capture, at(125_000));
+    assert_eq!(into, [0.375]);
+    assert!(ring.take(&mut into).is_none());
+    four.ring().take(&mut into).unwrap();
+    assert_eq!(into, [0.125]);
+}
+
+#[test]
+fn a_full_ring_drops_its_oldest_packets_without_allocating() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    let (length, slots) = {
+        let ring = capture.ring();
+        (ring.samples.len(), ring.slots.capacity())
+    };
+    record(&capture, 0, 4_000, false);
+    // Two seconds stay: the last hundred packets, in order and wrapping.
+    assert_eq!(seqs(&capture), (100..200).collect::<Vec<_>>());
+    let mut ring = capture.ring();
+    assert_eq!((ring.samples.len(), ring.slots.capacity()), (length, slots));
+    let mut into = Vec::new();
+    ring.take(&mut into).unwrap();
+    assert_eq!(
+        into,
+        pcm(100 * PACKET, PACKET)
+            .iter()
+            .map(|&s| f32::from(s) / 32_768.0)
+            .collect::<Vec<_>>()
+    );
+    drop(ring);
+
+    // Many short packets are bounded by the slot count.
+    let short = Capture::new(RATE, 1).unwrap();
+    for k in 0..600 {
+        short.write(&[1_i16], stamp(at(k * 62_500), 1));
+    }
+    assert_eq!(short.ring().slots.len(), SLOTS);
+}
+
+#[test]
+fn packets_the_ring_cannot_keep_leave_a_hole() {
+    let capture = Capture::new(RATE, 2).unwrap();
+    capture.write(&[1_i16, 2], stamp(at(0), 1));
+    capture.write(&[1_i16, 2, 3], stamp(at(62_500), 1));
+    capture.write(
+        &vec![0_i16; 2 * (RATE as usize + 1)],
+        stamp(at(125_000), RATE as usize + 1),
+    );
+    capture.gap();
+    capture.write(&[1_i16, 2], stamp(at(2_000_000_000), 1));
+    assert_eq!(seqs(&capture), [0, 4]);
+    // A sample the converter would refuse drops its whole packet.
+    capture.write(&[0.5_f32, f32::NAN], stamp(at(2_000_062_500), 1));
+    capture.write(&[1_i16, 2], stamp(at(2_000_125_000), 1));
+    assert_eq!(seqs(&capture), [0, 4, 6]);
+    assert!(!capture.dead());
+    capture.fail();
+    assert!(capture.dead());
+}
+
+/// A hold from `start` to `end` milliseconds of stream time, released with
+/// the physical times one millisecond wider.
+struct Take {
+    base: Instant,
+    hold: Hold,
+    press: Press,
+    feeder: Feeder,
+}
+
+fn begin(start: u64) -> Take {
+    let base = Instant::now();
+    let mut hold = hold();
+    let press = Press::issue(1, SOURCE).unwrap();
+    let begun = hold.begin(
+        press,
+        base + ms(start),
+        at(start * 1_000_000),
+        at((start + 30_000) * 1_000_000),
+    );
+    assert_eq!(begun, Ok(true));
+    Take {
+        base,
+        hold,
+        press,
+        feeder: Feeder::new(RATE).unwrap(),
+    }
+}
+
+impl Take {
+    fn feed(&mut self, capture: &Capture, upto: Upto, now: u64) {
+        let now = self.base + ms(now);
+        self.feeder
+            .feed(capture, &mut self.hold, self.press, upto, now);
+    }
+
+    fn release(&mut self, end: u64) {
+        self.hold
+            .release(self.press, self.base + ms(end), at(end * 1_000_000));
+    }
+
+    fn poll(&mut self, now: u64) -> Option<Vec<i16>> {
+        match self.hold.poll(self.base + ms(now)) {
+            Outcome::Recording(recording) => Some(recording.into_audio().1.to_vec()),
+            Outcome::Pending => None,
+            other => panic!("unexpected outcome {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_hold_gets_exactly_the_packets_between_its_edges() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_500, false);
+    let mut take = begin(1_000);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(take.poll(1_450), Some(pcm(16_000, 6_400)));
+    // Packets from the release on stay for the next press.
+    assert_eq!(
+        capture.ring().get(0).unwrap().0.stamp.capture,
+        at(1_400_000_000)
+    );
+}
+
+#[test]
+fn packets_past_the_gate_wait_for_the_key() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_500, false);
+    let mut take = begin(1_000);
+    take.feed(&capture, Upto::Gate(at(1_200_000_000)), 1_300);
+    // Packets up to 1.2 s were pushed, later ones wait.
+    assert_eq!(capture.ring().get(0).unwrap().1, at(1_220_000_000));
+    take.release(1_300);
+    take.feed(&capture, Upto::Any, 1_310);
+    assert_eq!(take.poll(1_310), Some(pcm(16_000, 4_800)));
+}
+
+#[test]
+fn a_hole_inside_a_hold_loses_it_but_a_hole_before_it_does_not() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 500, false);
+    capture.gap();
+    record(&capture, 500, 1_500, false);
+    let mut take = begin(1_000);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(take.poll(1_450), Some(pcm(16_000, 6_400)));
+
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_200, false);
+    capture.gap();
+    record(&capture, 1_200, 1_500, false);
+    let mut take = begin(1_000);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(
+        take.hold.poll(take.base + ms(1_450)),
+        Outcome::Discarded(take.press, Some(CaptureError::InputUnavailable))
+    );
+}
+
+#[test]
+fn audio_up_to_the_gate_never_passes_a_release_seen_later() {
+    // An early-reported packet is admitted one grid step past its reported end.
+    // Each gate lands exactly on the end of such a packet.
+    for k in (11..27).step_by(2) {
+        let base = Instant::now();
+        let anchor = Anchor::sample(|| (base, at(0), base), 1, DEVICE_SLACK).unwrap();
+        let capture = Capture::new(RATE, 1).unwrap();
+        record(&capture, 0, 600, true);
+        let press = base + ms(100);
+        let (start, ceiling) = anchor.interval(press).unwrap();
+        let mut hold = hold();
+        let issued = Press::issue(1, SOURCE).unwrap();
+        assert_eq!(hold.begin(issued, press, start, ceiling), Ok(true));
+        let mut feeder = Feeder::new(RATE).unwrap();
+        let through = base + ms((k + 1) * 20 + 1) + Duration::from_nanos(200);
+        let gate = anchor.gate(through).unwrap();
+        assert_eq!(gate, at((k + 1) * 20_000_000 - 100));
+        feeder.feed(&capture, &mut hold, issued, Upto::Gate(gate), through);
+        assert_eq!(capture.ring().get(0).unwrap().1, at((k + 2) * 20_000_000));
+        // The release is observed only now, at the key time the gate allowed.
+        hold.release(issued, through, anchor.bound(through).unwrap());
+        feeder.feed(&capture, &mut hold, issued, Upto::Any, through);
+        assert!(
+            matches!(hold.poll(through), Outcome::Recording(_)),
+            "packet {k}"
+        );
+    }
+}
+
+#[test]
+fn a_packet_ends_after_its_last_frame_even_off_the_nanosecond_grid() {
+    let capture = Capture::new(44_100, 1).unwrap();
+    capture.write(&[1_i16], stamp(at(0), 1));
+    // One frame at 44.1 kHz lasts 22,675.7 ns.
+    assert_eq!(capture.ring().get(0).unwrap().1, at(22_676));
+}
+
+#[test]
+fn a_packet_that_wraps_the_ring_reads_back_whole() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    for k in 0..107 {
+        capture.write(&pcm(k * 300, 300), stamp(at(k as u64 * 18_750_000), 300));
+    }
+    let mut ring = capture.ring();
+    let mut into = Vec::new();
+    let mut last = None;
+    while let Some(slot) = ring.take(&mut into) {
+        let expected: Vec<f32> = pcm(slot.seq as usize * 300, 300)
+            .iter()
+            .map(|&s| f32::from(s) / 32_768.0)
+            .collect();
+        assert_eq!(into, expected, "packet {}", slot.seq);
+        last = Some(slot.seq);
+    }
+    assert_eq!(last, Some(106));
+}
+
+#[test]
+fn a_hole_before_the_packet_that_opens_the_hold_is_harmless() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_000, false);
+    capture.gap();
+    record(&capture, 1_000, 1_500, false);
+    let mut take = begin(1_000);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(take.poll(1_450), Some(pcm(16_000, 6_400)));
+}
+
+#[test]
+fn missing_opening_audio_loses_the_hold() {
+    // The packet holding the hold's start was lost.
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_000, false);
+    capture.gap();
+    record(&capture, 1_020, 1_500, false);
+    let mut take = begin(1_010);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(
+        take.hold.poll(take.base + ms(1_450)),
+        Outcome::Discarded(take.press, Some(CaptureError::InputUnavailable))
+    );
+
+    // The ring no longer holds the hold's start.
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 3_000, false);
+    let mut take = begin(500);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(
+        take.hold.poll(take.base + ms(1_450)),
+        Outcome::Discarded(take.press, Some(CaptureError::InputUnavailable))
+    );
+}
+
+#[test]
+fn a_hole_after_the_release_is_harmless() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_400, false);
+    capture.gap();
+    record(&capture, 1_420, 1_500, false);
+    let mut take = begin(1_000);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(take.poll(1_450), Some(pcm(16_000, 6_400)));
+}
+
+#[test]
+fn the_next_press_keeps_the_audio_after_a_release() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_000, false);
+    let mut first = begin(0);
+    first.release(400);
+    first.feed(&capture, Upto::Any, 450);
+    assert!(first.poll(450).is_some());
+    let mut next = begin(400);
+    next.feeder = first.feeder;
+    next.release(900);
+    next.feed(&capture, Upto::Any, 950);
+    assert_eq!(next.poll(950), Some(pcm(6_400, 8_000)));
+}
+
+#[test]
+fn a_hole_between_holds_does_not_lose_the_next_one() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 500, false);
+    let mut first = begin(0);
+    first.release(400);
+    first.feed(&capture, Upto::Any, 450);
+    assert!(first.poll(450).is_some());
+    capture.gap();
+    record(&capture, 500, 1_000, false);
+    // The same feeder serves the next press.
+    let mut next = begin(500);
+    next.feeder = first.feeder;
+    next.release(900);
+    next.feed(&capture, Upto::Any, 950);
+    assert_eq!(next.poll(950), Some(pcm(8_000, 6_400)));
+}
+
+#[test]
+fn a_gap_in_idle_audio_before_the_hold_is_skipped() {
+    // Pushing the stale packets around the gap would break their continuity.
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 500, false);
+    capture.gap();
+    record(&capture, 520, 1_500, false);
+    let mut take = begin(1_000);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(take.poll(1_450), Some(pcm(16_000, 6_400)));
+}
+
+#[test]
+fn a_late_report_at_the_start_still_follows_the_packet_before() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 980, false);
+    capture.write(
+        &pcm(49 * PACKET, PACKET),
+        stamp(at(980_000_000 - 100), PACKET),
+    );
+    capture.write(
+        &pcm(50 * PACKET, PACKET),
+        stamp(at(1_000_000_000 + 100), PACKET),
+    );
+    record(&capture, 1_020, 1_500, false);
+    let mut take = begin(1_000);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert!(take.poll(1_450).is_some());
+}
+
+#[test]
+fn a_press_inside_the_packet_that_ended_the_last_hold_keeps_its_opening() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_000, false);
+    let mut first = begin(0);
+    first.release(410);
+    first.feed(&capture, Upto::Any, 450);
+    assert_eq!(first.poll(450), Some(pcm(0, 6_560)));
+    // The packet from 400 to 420 also serves the next press.
+    assert_eq!(
+        capture.ring().get(0).unwrap().0.stamp.capture,
+        at(400_000_000)
+    );
+    let mut next = begin(415);
+    next.feeder = first.feeder;
+    next.release(900);
+    next.feed(&capture, Upto::Any, 950);
+    assert_eq!(next.poll(950), Some(pcm(6_640, 7_760)));
+}
+
+/// Writes 20-millisecond packets from `from` to `to` milliseconds, each
+/// reported one 100-nanosecond grid step early.
+fn record_early(capture: &Capture, from: u64, to: u64) {
+    for k in from / 20..to / 20 {
+        let samples = pcm(k as usize * PACKET, PACKET);
+        capture.write(&samples, stamp(at(k * 20_000_000 - 100), PACKET));
+    }
+}
+
+#[test]
+fn a_release_just_past_an_early_packet_still_completes() {
+    // A hold that opens on an early packet ends one grid step short of the
+    // packet before the release. The packet at the release closes it.
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 20, false);
+    record_early(&capture, 20, 1_400);
+    record(&capture, 1_400, 1_500, false);
+    let mut first = begin(1_000);
+    first.release(1_400);
+    first.feed(&capture, Upto::Any, 1_450);
+    // The first frame sits one grid step before the start.
+    assert_eq!(first.poll(1_450), Some(pcm(16_001, 6_399)));
+    // The closing packet stays for the next press.
+    assert_eq!(
+        capture.ring().get(0).unwrap().0.stamp.capture,
+        at(1_400_000_000)
+    );
+
+    // The same feeder closes the next hold the same way.
+    record(&capture, 1_500, 2_000, false);
+    record_early(&capture, 2_000, 2_400);
+    record(&capture, 2_400, 2_500, false);
+    let mut next = begin(2_000);
+    next.feeder = first.feeder;
+    next.release(2_400);
+    next.feed(&capture, Upto::Any, 2_450);
+    assert!(next.poll(2_450).is_some());
+}
+
+#[test]
+fn audio_after_a_hold_that_reached_its_end_cannot_spoil_it() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_420, false);
+    // The packet after the release jumps its clock without a reported xrun.
+    capture.write(&pcm(71 * PACKET, PACKET), stamp(at(1_421_000_000), PACKET));
+    let mut take = begin(1_000);
+    take.release(1_410);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(take.poll(1_450), Some(pcm(16_000, 6_560)));
+
+    // A release on a packet boundary is reached by the packet before it.
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_400, false);
+    capture.write(&pcm(70 * PACKET, PACKET), stamp(at(1_401_000_000), PACKET));
+    let mut take = begin(1_000);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(take.poll(1_450), Some(pcm(16_000, 6_400)));
+}
+
+#[test]
+fn audio_that_jumps_back_after_a_complete_hold_cannot_spoil_it() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_400, false);
+    capture.write(&pcm(70 * PACKET, PACKET), stamp(at(1_390_000_000), PACKET));
+    let mut take = begin(1_000);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(take.poll(1_450), Some(pcm(16_000, 6_400)));
+
+    // An xrun after the end, then a packet reported a grid step early.
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_400, false);
+    capture.gap();
+    capture.write(
+        &pcm(70 * PACKET, PACKET),
+        stamp(at(1_400_000_000 - 100), PACKET),
+    );
+    let mut take = begin(1_000);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(take.poll(1_450), Some(pcm(16_000, 6_400)));
+}
+
+#[test]
+fn a_hole_where_the_closing_packet_belongs_loses_the_hold() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 20, false);
+    record_early(&capture, 20, 1_400);
+    capture.gap();
+    record(&capture, 1_400, 1_500, false);
+    let mut take = begin(1_000);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(
+        take.hold.poll(take.base + ms(1_450)),
+        Outcome::Discarded(take.press, Some(CaptureError::InputUnavailable))
+    );
+}

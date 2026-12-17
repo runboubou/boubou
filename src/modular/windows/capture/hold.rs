@@ -295,6 +295,27 @@ impl Hold {
         Ok(true)
     }
 
+    /// Where the open hold of `press` starts and ends in stream time. It ends
+    /// at the applied release, or at the 30-second ceiling until then.
+    pub(in crate::windows) fn span(&self, press: Press) -> Option<(StreamInstant, StreamInstant)> {
+        let active = self
+            .active
+            .as_ref()
+            .filter(|active| active.press == press)?;
+        let end = active
+            .release
+            .map_or(active.ceiling, |release| release.bound.min(active.ceiling));
+        Some((active.start, end))
+    }
+
+    /// Whether the audio pushed into the open hold of `press` reaches its end.
+    pub(in crate::windows) fn reached(&self, press: Press) -> bool {
+        self.span(press).is_some_and(|(start, end)| {
+            let watermark = self.active.as_ref().and_then(|active| active.watermark);
+            end == start || watermark.is_some_and(|watermark| watermark >= end)
+        })
+    }
+
     /// `now` is the current processing time, monotonic across pushes and polls.
     /// CPAL's stream timestamps describe when the audio was captured and delivered.
     pub fn push<T: SizedSample>(
