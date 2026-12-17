@@ -275,7 +275,10 @@ fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
                 assert!(request.starts_with("get /notice "));
                 assert_eq!(request.contains("range: bytes=3-"), range);
                 assert_eq!(request.contains("if-range: \"a\""), range);
-                write!(stream, "HTTP/1.1 {response}").unwrap();
+                // The fixture accepts a new socket for every response, including
+                // the full retry after an inconsistent partial response.
+                let (status, rest) = response.split_once("\r\n").unwrap();
+                write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\n{rest}").unwrap();
             };
             reply(
                 false,
