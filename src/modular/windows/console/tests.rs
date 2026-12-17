@@ -51,7 +51,7 @@ fn talk(
         &mut Conversation::new(Instant::now()),
         runner,
         sink,
-        &mut (),
+        &mut None::<Held<Scripted>>,
         input,
         &mut out,
         Instant::now,
@@ -261,7 +261,7 @@ fn a_reply_that_never_comes_fails_after_the_stall_bound() {
         &mut Conversation::new(start),
         &mut runner,
         &mut instant(),
-        &mut (),
+        &mut None::<Held<Scripted>>,
         &typed(&["Hello."]),
         &mut out,
         clock,
@@ -295,7 +295,7 @@ fn a_closed_console_ends_the_conversation() {
         &mut Conversation::new(Instant::now()),
         &mut runner,
         &mut instant(),
-        &mut (),
+        &mut None::<Held<Scripted>>,
         &typed(&["First.", "Second."]),
         &mut Closed,
         Instant::now,
@@ -432,7 +432,7 @@ fn hands(base: Instant, takes: &[(u64, u64)]) -> Held<Scripted> {
 /// Converses with a clock that advances 10 milliseconds on every reading.
 fn hold_talk(
     runner: &mut Takes,
-    voice: &mut Held<Scripted>,
+    voice: &mut impl Voice,
     base: Instant,
     input: &Receiver<io::Result<String>>,
 ) -> (Result<()>, String) {
@@ -529,4 +529,78 @@ fn a_take_the_runner_ignores_does_not_hold_the_end_of_input_forever() {
     result.unwrap();
     assert_eq!(runner.script.recordings, [spoken(0, 200)]);
     assert_eq!(out, "");
+}
+
+#[test]
+fn a_notice_prints_once_on_its_own_line_during_a_reply() {
+    let base = Instant::now();
+    let mut hands = Scripted::new(base);
+    hands.notice = Some("The microphone stopped.");
+    let config =
+        SupportedStreamConfig::new(1, 16_000, SupportedBufferSize::Unknown, SampleFormat::I16);
+    let held = Held::new(hands, Hold::new(SOURCE, &config).unwrap(), SOURCE);
+    let mut voice = Some(Late { held, ticks: 5 });
+    let mut runner = Script::default();
+    runner
+        .events
+        .extend(reply("a", &["One", ", two."], &[1; 10]));
+    let mut out = Vec::new();
+    converse(
+        &mut Conversation::new(base),
+        &mut runner,
+        &mut instant(),
+        &mut voice,
+        &typed(&["Count to two."]),
+        &mut out,
+        || base,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "One\nThe microphone stopped.\n, two.\n"
+    );
+}
+
+#[test]
+fn an_optional_voice_still_holds_typed_lines_back() {
+    let base = Instant::now();
+    let mut runner = Takes {
+        after_take: reply("a", &["Yes."], &[]),
+        ..Takes::default()
+    };
+    let mut voice = Some(hands(base, &[(0, 200)]));
+    let (result, _) = hold_talk(&mut runner, &mut voice, base, &typed(&["Later."]));
+    result.unwrap();
+    assert_eq!(runner.sent_before_take, Some(0));
+    assert_eq!(runner.script.recordings, [spoken(0, 200)]);
+}
+
+/// Holds the notice back until the given tick.
+struct Late {
+    held: Held<Scripted>,
+    ticks: usize,
+}
+
+impl Voice for Late {
+    fn busy(&self) -> bool {
+        self.held.busy()
+    }
+
+    fn tick(
+        &mut self,
+        talk: &mut Conversation,
+        runner: &mut impl Holds,
+        sink: &mut impl Sink,
+        now: Instant,
+    ) -> Result<Option<Output>> {
+        self.ticks = self.ticks.saturating_sub(1);
+        self.held.tick(talk, runner, sink, now)
+    }
+
+    fn notice(&mut self) -> Option<&'static str> {
+        if self.ticks > 0 {
+            return None;
+        }
+        self.held.notice()
+    }
 }

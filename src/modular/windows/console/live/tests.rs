@@ -1,6 +1,6 @@
 use super::super::super::turn::{Conversation, FakeSink, Output, Script};
 use super::super::clock::DEVICE_SLACK;
-use super::super::held::Held;
+use super::super::held::{Held, Voice};
 use super::super::key::{Gate, Key, Link, POLL, Sample, link};
 use super::*;
 use cpal::{InputStreamTimestamp, SampleFormat, SupportedBufferSize, SupportedStreamConfig};
@@ -271,13 +271,16 @@ fn a_failed_microphone_discards_the_hold_and_opens_no_more() {
     let hand = Hand::hold(ms(100), ms(600));
     bench.run(&hand, ms(300));
     assert!(bench.held.busy());
+    assert_eq!(bench.held.notice(), None);
     bench.fail();
     // The hold needs audio past the failure, so it goes at once.
     bench.run(&hand, ms(320));
     assert!(!bench.held.busy());
     bench.run(&hand, ms(700));
     assert!(bench.runner.recordings.is_empty());
-    assert!(bench.held.hands().lost());
+    // The player is told once.
+    assert!(bench.held.notice().is_some());
+    assert_eq!(bench.held.notice(), None);
     // The key still reaches the conversation, but opens no hold.
     let first = bench.runner.expected.as_ref().map(|permit| permit.press());
     let hand = Hand::hold(ms(800), ms(1_200));

@@ -31,6 +31,8 @@ pub(in crate::windows) trait Hands {
     fn bound(&self, at: Instant) -> Option<StreamInstant>;
     /// Pushes the captured packets that are ready into the hold. Never blocks.
     fn feed(&mut self, hold: &mut Hold, press: Press, now: Instant);
+    /// A line for the player, reported once.
+    fn notice(&mut self) -> Option<&'static str>;
 }
 
 enum State {
@@ -56,22 +58,31 @@ pub(in crate::windows) trait Voice {
         sink: &mut impl Sink,
         now: Instant,
     ) -> Result<Option<Output>>;
+    /// A line for the player, reported once.
+    fn notice(&mut self) -> Option<&'static str>;
 }
 
-/// No talk key: typed input only.
-impl Voice for () {
+/// `None` is no talk key: typed input only.
+impl<V: Voice> Voice for Option<V> {
     fn busy(&self) -> bool {
-        false
+        self.as_ref().is_some_and(V::busy)
     }
 
     fn tick(
         &mut self,
-        _: &mut Conversation,
-        _: &mut impl Holds,
-        _: &mut impl Sink,
-        _: Instant,
+        talk: &mut Conversation,
+        runner: &mut impl Holds,
+        sink: &mut impl Sink,
+        now: Instant,
     ) -> Result<Option<Output>> {
-        Ok(None)
+        match self {
+            Some(voice) => voice.tick(talk, runner, sink, now),
+            None => Ok(None),
+        }
+    }
+
+    fn notice(&mut self) -> Option<&'static str> {
+        self.as_mut().and_then(V::notice)
     }
 }
 
@@ -88,6 +99,10 @@ impl<H: Hands> Voice for Held<H> {
         now: Instant,
     ) -> Result<Option<Output>> {
         Self::tick(self, talk, runner, sink, now)
+    }
+
+    fn notice(&mut self) -> Option<&'static str> {
+        self.hands.notice()
     }
 }
 
@@ -106,10 +121,6 @@ impl<H: Hands> Held<H> {
             source,
             state: State::Idle,
         }
-    }
-
-    pub(in crate::windows) fn hands(&self) -> &H {
-        &self.hands
     }
 
     /// A hold is open or its recording is unsent. Typed input waits meanwhile.
@@ -267,6 +278,7 @@ pub(in crate::windows) struct Scripted {
     pub(in crate::windows) packets: std::collections::VecDeque<(std::time::Duration, Vec<i16>)>,
     /// The clocks cannot be mapped.
     pub(in crate::windows) unmapped: bool,
+    pub(in crate::windows) notice: Option<&'static str>,
 }
 
 #[cfg(test)]
@@ -280,6 +292,7 @@ impl Scripted {
             edges: Default::default(),
             packets: Default::default(),
             unmapped: false,
+            notice: None,
         }
     }
 
@@ -339,6 +352,10 @@ impl Hands for Scripted {
             hold.push(press, pcm, &info, now);
             self.packets.pop_front();
         }
+    }
+
+    fn notice(&mut self) -> Option<&'static str> {
+        self.notice.take()
     }
 }
 

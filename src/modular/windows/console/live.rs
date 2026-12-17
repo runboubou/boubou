@@ -9,6 +9,7 @@ use super::key::{Keys, Through};
 use super::packets::{Capture, Feeder, Upto};
 use cpal::StreamInstant;
 use std::collections::TryReserveError;
+use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,6 +21,8 @@ pub(in crate::windows) struct Live {
     /// The microphone failed. Edges still reach the console, so a press still
     /// cuts a reply and a release lets replies play, but no hold opens.
     lost: bool,
+    /// The player has been told about the failure.
+    told: bool,
 }
 
 impl Live {
@@ -36,12 +39,8 @@ impl Live {
             keys,
             feeder: Feeder::new(rate)?,
             lost: false,
+            told: false,
         })
-    }
-
-    /// The microphone has failed and the key can no longer record.
-    pub(in crate::windows) fn lost(&self) -> bool {
-        self.lost
     }
 }
 
@@ -81,6 +80,13 @@ impl Hands for Live {
         if self.feeder.feed(&self.capture, hold, press, upto, now) && dead {
             hold.input_lost(press);
         }
+    }
+
+    fn notice(&mut self) -> Option<&'static str> {
+        (self.lost && !mem::replace(&mut self.told, true)).then_some(
+            "The microphone stopped or the default one changed. \
+             Restart boubou run to talk again. Typing still works.",
+        )
     }
 }
 
