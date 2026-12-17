@@ -182,17 +182,35 @@ impl Owner {
             run.session.is_none(),
             "The T1 session is already connected."
         );
-        let identity = next_identity()?;
-        match run.connect(patience) {
-            Ok(connection) => {
-                run.session = Some(Configured {
-                    connection,
-                    identity,
-                    expected: None,
-                });
-                Ok(())
-            }
+        match run.configure(patience) {
+            Ok(()) => Ok(()),
             Err(error) => Err(self.abandon(error)),
+        }
+    }
+
+    /// Replace the session without reloading the models, for another client or
+    /// save. Nothing carries over: recordings and decision checks that began in
+    /// the old session are refused. The runner holds one session at a time and
+    /// takes a moment to let go of the last one, so retry the whole handshake.
+    pub(crate) fn reconnect(&mut self, patience: Duration) -> Result<()> {
+        const RETRY: Duration = Duration::from_millis(200);
+        let deadline = Instant::now()
+            .checked_add(patience)
+            .context("Invalid T1 session budget.")?;
+        self.cancel_decision_check();
+        if let Some(run) = &mut self.running {
+            run.disconnect();
+        }
+        loop {
+            self.check()?;
+            let run = self.running.as_mut().unwrap();
+            match run.configure(deadline.saturating_duration_since(Instant::now())) {
+                Ok(()) => return Ok(()),
+                Err(_) if !run.child.cancelled() && Instant::now() + RETRY < deadline => {
+                    thread::sleep(RETRY);
+                }
+                Err(error) => return Err(self.abandon(error)),
+            }
         }
     }
 
@@ -318,12 +336,7 @@ impl Owner {
         let Some(mut run) = self.running.take() else {
             return Ok(());
         };
-        if let Some(session) = run.session.take() {
-            session.connection.shutdown();
-            if let Some(expected) = session.expected {
-                expected.revoke();
-            }
-        }
+        run.disconnect();
         run.child.stop.store(true, Ordering::Release);
         run.watcher
             .join()
@@ -442,6 +455,25 @@ impl Running {
 
     fn check(&self) -> Result<()> {
         self.child.check(&self.watcher)
+    }
+
+    fn configure(&mut self, patience: Duration) -> Result<()> {
+        let identity = next_identity()?;
+        self.session = Some(Configured {
+            connection: self.connect(patience)?,
+            identity,
+            expected: None,
+        });
+        Ok(())
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.connection.shutdown();
+            if let Some(expected) = session.expected {
+                expected.revoke();
+            }
+        }
     }
 
     fn connect(&self, patience: Duration) -> Result<Connection> {

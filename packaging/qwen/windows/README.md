@@ -104,8 +104,10 @@ resumable parts and quarantined copies outside the installed package.
 
 After success, send the [enable update](../../../docs/link.md#optional-decision-model)
 at idle. The check permits one update on this connection. Wait for confirmation
-before offering actions. Call `cancel_decision_check` on withdrawal or client
-replacement. A failed check leaves the conversation running.
+before offering actions. Call `cancel_decision_check` on withdrawal. For
+another client or save, `Owner::reconnect` starts a fresh session on the loaded
+runner and cancels the check itself. A failed check leaves the conversation
+running.
 
 ### Test runner ownership and Realtime without models
 
@@ -126,8 +128,9 @@ descendant holding a second port. It checks ordinary shutdown, startup
 failure and cancellation, forced cleanup, and runner and host crashes.
 The Realtime cases check 24 kHz session setup, delayed listening, a typed
 reply, and retirement after a refusal, missing or incorrect acknowledgement,
-cancellation or runner exit. The same host starts a fresh session after each
-failure. The unrelated control process must survive every case.
+cancellation or runner exit. One case replaces the session on a loaded runner
+that is briefly busy. In another, the runner stays busy until the host gives up.
+The same host starts a fresh session after each failure. The unrelated control process must survive every case.
 
 The verified owner creates a fresh DXGI inventory before each runner launch.
 It chooses NVIDIA hardware by exact dedicated video memory bytes, breaking
