@@ -949,6 +949,21 @@ fn npm_launcher_runs_the_native_cli_and_rejects_unknown_models() {
             "{error}"
         );
     }
+    // Without a terminal, serve points at service mode, which only a voice API can use.
+    for (flags, error) in [
+        (&[][..], "add --headless"),
+        (
+            &["--headless"][..],
+            "offers no voice API to serve unattended",
+        ),
+    ] {
+        let mut args = vec!["--cache-dir", cache_arg, "serve", "LFM3-Omni-2B"];
+        args.extend_from_slice(flags);
+        let result = package.run(&args);
+        assert_eq!(result.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(error), "{stderr}");
+    }
     for command in ["run", "serve"] {
         let result = package.run(&[
             "--cache-dir",

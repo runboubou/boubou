@@ -116,6 +116,8 @@ struct Desk {
     approvals: Arc<Approvals>,
     /// Dropping the door releases anyone still waiting for a terminal answer.
     asks: Weak<Prompts>,
+    /// An unattended service offers the API only. The phone page needs someone at the terminal.
+    headless: bool,
 }
 
 impl Desk {
@@ -243,6 +245,13 @@ impl Service {
 
     fn private_voice(&self) -> bool {
         self.api().is_some_and(|api| api.voices.is_none())
+    }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Liquid(id) => id,
+            Self::Modular(api) => api.profile.id,
+        }
     }
 }
 
@@ -441,6 +450,10 @@ pub struct Options {
     /// once, and ask lan.runboubou.com for no certificate.
     #[arg(long)]
     self_signed: bool,
+    /// Run as an unattended service for apps on this computer: no terminal, prompts, phone page
+    /// or key-bearing links. Keeps running with stdin closed.
+    #[arg(long)]
+    headless: bool,
 }
 
 impl Options {
@@ -456,12 +469,19 @@ impl Options {
         if self.require_key {
             flags.push_str(" --require-key");
         }
+        if self.headless {
+            flags.push_str(" --headless");
+        }
         if offline {
             flags.push_str(" --offline");
         } else if self.self_signed {
             flags.push_str(" --self-signed");
         }
         flags
+    }
+
+    pub fn headless(&self) -> bool {
+        self.headless
     }
 
     /// Contacts no names service, as `--offline` promises no network.
@@ -723,6 +743,7 @@ pub struct Door {
     approvals_active: bool,
     input: RefCell<approval::Input>,
     menu: RefCell<approval::Menu>,
+    headless: bool,
     /// Lets tests see the line without holding a request's place.
     #[cfg(test)]
     desk: Weak<Desk>,
@@ -732,7 +753,9 @@ impl Door {
     /// Starts serving and tells the person where to connect. `cache` keeps the certificate
     /// between starts.
     pub fn open(options: &Options, cache: &Path, service: Service) -> Result<Self> {
-        let network = network_address().filter(|_| !options.local);
+        // A service listens on loopback only, so it needs no certificate or names lookup.
+        let network = network_address().filter(|_| !options.local && !options.headless);
+        let profile = service.id();
         let (door, links) = Self::bind(
             options.port,
             cache,
@@ -740,7 +763,22 @@ impl Door {
             service,
             (!options.self_signed).then_some(names::SERVICE),
             options.require_key,
+            options.headless,
         )?;
+        if options.headless {
+            // Report where to connect and where the key is, never the key itself.
+            let stored = cache.join("serve").join("key");
+            let note = format!(
+                "Ready. Serving {profile} at {}. Apps read the API key from {}.",
+                links.api_here,
+                stored.display()
+            );
+            // End a startup checklist drawn on a terminal, so it does not draw over this.
+            if !progress::finish(&note) {
+                eprintln!("{note}");
+            }
+            return Ok(door);
+        }
         let note = "Ready. Choose how to connect below.";
         if !progress::finish(note) {
             eprintln!("{note}");
@@ -773,6 +811,7 @@ impl Door {
         service: Service,
         names_service: Option<&str>,
         require_key: bool,
+        headless: bool,
     ) -> Result<(Self, Links)> {
         let names = match (network, names_service) {
             (Some(_), Some(service)) => Some(names::start(cache, service)?),
@@ -797,7 +836,7 @@ impl Door {
             listener = listen(Ipv4Addr::UNSPECIFIED)?;
         }
         let port = listener.local_addr()?.port();
-        let key = key(cache)?;
+        let key = key(cache, headless)?;
         let named = network.zip(names.filter(|names| names.certificate().is_some()));
         let named = named.map(|(address, names)| names.name(address));
         let by_address = network.map(|address| format!("https://{address}:{port}/#{key}"));
@@ -837,10 +876,20 @@ impl Door {
                         .unwrap_or("default".into())
                 }),
         };
-        let door = Self::listen(listener, cache, key, require_key, identity, service, accept)?;
+        let door = Self::listen(
+            listener,
+            cache,
+            key,
+            require_key,
+            identity,
+            service,
+            accept,
+            headless,
+        )?;
         Ok((door, links))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn listen(
         listener: TcpListener,
         cache: &Path,
@@ -849,6 +898,7 @@ impl Door {
         identity: Option<Arc<ServerConfig>>,
         service: Service,
         accept: fn(TcpStream, &Arc<Desk>) -> Result<Option<Guest>>,
+        headless: bool,
     ) -> Result<Self> {
         let approvals = Arc::new(Approvals::load(cache));
         let approvals_active = identity.is_some()
@@ -865,6 +915,7 @@ impl Door {
             service,
             approvals: approvals.clone(),
             asks: Arc::downgrade(&asks),
+            headless,
         });
         #[cfg(test)]
         let weak = Arc::downgrade(&desk);
@@ -895,6 +946,7 @@ impl Door {
             approvals_active,
             input: RefCell::default(),
             menu: RefCell::default(),
+            headless,
             #[cfg(test)]
             desk: weak,
         })
@@ -908,6 +960,14 @@ impl Door {
         stopped: &AtomicBool,
         mut idle: impl FnMut() -> Result<()>,
     ) -> Result<Option<Guest>> {
+        if self.headless {
+            // No phone can arrive and no one is at a terminal: keep the model alive until stopped.
+            while !stopped.load(Ordering::SeqCst) {
+                thread::sleep(WAITING);
+                idle()?;
+            }
+            return Ok(None);
+        }
         let mut terminal = Some(crate::Terminal::enter()?);
         let mut shown = None;
         self.next_guest(stopped, || {
@@ -1091,7 +1151,7 @@ fn private(path: &Path) -> io::Result<File> {
 
 /// The key that lets a visitor talk. It is made once and kept, so a bookmarked link or a
 /// robot's settings keep working across starts. Deleting its file replaces it.
-fn key(cache: &Path) -> Result<String> {
+fn key(cache: &Path, owner_only: bool) -> Result<String> {
     let folder = cache.join("serve");
     let _held = hold(&folder)?;
     let stored = folder.join("key");
@@ -1099,6 +1159,16 @@ fn key(cache: &Path) -> Result<String> {
         let mut fresh = [0; 16];
         File::open("/dev/urandom")?.read_exact(&mut fresh)?;
         private(&stored)?.write_all(crate::assets::hex(&fresh).as_bytes())?;
+    }
+    // A service points apps at this file instead of printing the key, so it must stay private.
+    if owner_only {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&stored)?.permissions().mode();
+        ensure!(
+            mode & 0o077 == 0,
+            "Other users can read the key in {0}. Run `chmod 600 {0}` and retry.",
+            stored.display()
+        );
     }
     let key = fs::read_to_string(&stored)?.trim().to_owned();
     ensure!(
@@ -1795,7 +1865,7 @@ fn answer(
     let home = own_page(text("Origin"), text("Host"), transport.local.port());
     let accept = header("Sec-WebSocket-Key").map(|key| derive_accept_key(key.value));
     let accept = match (method, path, accept) {
-        ("GET", "/", None) if trusted => {
+        ("GET", "/", None) if trusted && !desk.headless => {
             return respond(&mut stream, "200 OK", "text/html", cors, Some(PAGE));
         }
         ("GET", "/character.webp" | "/icon.png", None) if trusted => {
@@ -1812,7 +1882,9 @@ fn answer(
             stream.flush()?;
             return Ok(None);
         }
-        ("GET", "/talk", Some(accept)) if trusted && (keyed() || peer.is_loopback() && home) => {
+        ("GET", "/talk", Some(accept))
+            if trusted && !desk.headless && (keyed() || peer.is_loopback() && home) =>
+        {
             if desk.service.private_voice() {
                 return Refusal::VoiceAccessDenied.send(&mut stream, cors, false);
             }
@@ -2118,7 +2190,7 @@ mod tests {
 
     fn loopback(cache: &Path, api: Option<Api>, require_key: bool) -> (Door, Links) {
         let service = api.map_or(LIQUID, Service::Modular);
-        Door::bind(0, cache, None, service, None, require_key).unwrap()
+        Door::bind(0, cache, None, service, None, require_key, false).unwrap()
     }
 
     /// A door that only this computer can reach, in front of a model without a Realtime API.
@@ -2221,7 +2293,7 @@ mod tests {
     /// two addresses normally reported by the accepted socket stand in for a private LAN.
     fn lan(cache: &Path, api: Option<Api>, require_key: bool) -> (Door, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let key = super::key(cache).unwrap();
+        let key = super::key(cache, false).unwrap();
         let link = format!("http://{}/#{key}", listener.local_addr().unwrap());
         let accept = |stream: TcpStream, desk: &Arc<Desk>| {
             let local = SocketAddr::from((LAN, stream.local_addr()?.port()));
@@ -2229,7 +2301,17 @@ mod tests {
         };
         let tls = Some(identity(cache, LAN, None).unwrap());
         let service = api.map_or(LIQUID, Service::Modular);
-        let door = Door::listen(listener, cache, key, require_key, tls, service, accept).unwrap();
+        let door = Door::listen(
+            listener,
+            cache,
+            key,
+            require_key,
+            tls,
+            service,
+            accept,
+            false,
+        )
+        .unwrap();
         (door, link)
     }
 
@@ -2427,10 +2509,60 @@ mod tests {
             "--local --require-key",
             "--port 4242 --local --require-key --offline",
             "--require-key --self-signed",
+            "--headless",
+            "--port 4242 --require-key --headless --offline",
         ] {
             let shown = parse(flags).command_flags(flags.contains("--offline"));
             assert_eq!(shown, format!(" {flags}"));
         }
+    }
+
+    #[test]
+    fn a_service_offers_the_api_on_loopback_without_a_terminal_or_the_phone_page() {
+        let cache = cache();
+        let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+        let service = Service::Modular(offers(runner.local_addr().unwrap()).unwrap());
+        let (door, links) = Door::bind(0, &cache, None, service, None, false, true).unwrap();
+        assert!(links.network.is_none());
+        let link = &links.here;
+        let key = key(link);
+        assert!(request(link, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404 "));
+        let talk = format!("GET /talk?key={key} HTTP/1.1\r\n{UPGRADE}\r\n");
+        assert!(request(link, &talk).starts_with("HTTP/1.1 404 "));
+        let models = format!("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer {key}\r\n\r\n");
+        assert!(request(link, &models).starts_with("HTTP/1.1 200 "));
+        // With no terminal to read, the wait keeps the model alive until a stop request.
+        let stopped = AtomicBool::new(false);
+        let mut ticks = 0;
+        let waited = door.wait(&stopped, || {
+            ticks += 1;
+            stopped.store(ticks == 3, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(waited.unwrap().is_none() && ticks == 3);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_service_refuses_a_key_file_that_other_users_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let cache = cache();
+        let made = super::key(&cache, true).unwrap();
+        let stored = cache.join("serve/key");
+        assert_eq!(
+            fs::metadata(&stored).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&stored, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = super::key(&cache, true).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("chmod 600 {}", stored.display())),
+            "{error}"
+        );
+        assert!(!error.contains(&made));
+        // An interactive start prints the key anyway, so it does not insist.
+        assert_eq!(super::key(&cache, false).unwrap(), made);
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]
@@ -2587,7 +2719,8 @@ mod tests {
         let cache = cache();
         // Loopback stands in for the Wi-Fi address.
         let network = Ipv4Addr::LOCALHOST;
-        let (door, links) = Door::bind(0, &cache, Some(network), LIQUID, None, false).unwrap();
+        let (door, links) =
+            Door::bind(0, &cache, Some(network), LIQUID, None, false, false).unwrap();
         let link = links.network.unwrap();
         assert!(link.starts_with("https://127.0.0.1:"), "{link}");
 
@@ -2615,7 +2748,7 @@ mod tests {
 
         // A later start presents the same certificate and key, so a browser's trust and a
         // saved link carry over.
-        let (_, later) = Door::bind(0, &cache, Some(network), LIQUID, None, false).unwrap();
+        let (_, later) = Door::bind(0, &cache, Some(network), LIQUID, None, false, false).unwrap();
         assert_eq!(fs::read(&stored).unwrap(), certificate);
         assert_eq!(key(&later.here), key(&link));
         for secret in ["serve/127.0.0.1/key.der", "serve/key"] {
@@ -2624,7 +2757,7 @@ mod tests {
             assert_eq!(mode & 0o077, 0, "Only the owner may read {secret}");
         }
         fs::write(cache.join("serve/key"), "not a key").unwrap();
-        assert!(Door::bind(0, &cache, Some(network), LIQUID, None, false).is_err());
+        assert!(Door::bind(0, &cache, Some(network), LIQUID, None, false, false).is_err());
         fs::remove_dir_all(cache).unwrap();
     }
 
@@ -2634,7 +2767,7 @@ mod tests {
         let address = Ipv4Addr::LOCALHOST;
         let start = || -> Result<String> {
             identity(&cache, address, None)?;
-            super::key(&cache)
+            super::key(&cache, false)
         };
         let keys: Vec<_> = thread::scope(|scope| {
             let starts: Vec<_> = (0..8).map(|_| scope.spawn(start)).collect();
@@ -2736,8 +2869,16 @@ mod tests {
             .to_vec();
         let (service, requests) = names_service(rcgen::Issuer::new(authority, authority_key));
 
-        let (door, links) =
-            Door::bind(0, &cache, Some(network), LIQUID, Some(&service), false).unwrap();
+        let (door, links) = Door::bind(
+            0,
+            &cache,
+            Some(network),
+            LIQUID,
+            Some(&service),
+            false,
+            false,
+        )
+        .unwrap();
         assert!(requests.try_recv().is_ok());
         let link = links.network.unwrap();
         let name = address(&link).split(':').next().unwrap().to_owned();
@@ -2773,7 +2914,8 @@ mod tests {
             .local_addr()
             .unwrap();
         let gone = format!("http://{gone}/v1/certificate");
-        let (_, later) = Door::bind(0, &cache, Some(network), LIQUID, Some(&gone), false).unwrap();
+        let (_, later) =
+            Door::bind(0, &cache, Some(network), LIQUID, Some(&gone), false, false).unwrap();
         assert!(requests.try_recv().is_err());
         assert!(later.network.unwrap().contains(&name));
         let kept = fs::metadata(cache.join("serve/name/key.der")).unwrap();
@@ -2784,7 +2926,8 @@ mod tests {
 
         // Without a certificate, and the service gone, phones are sent to the address.
         fs::remove_file(cache.join("serve/name/certificate.json")).unwrap();
-        let (_, alone) = Door::bind(0, &cache, Some(network), LIQUID, Some(&gone), false).unwrap();
+        let (_, alone) =
+            Door::bind(0, &cache, Some(network), LIQUID, Some(&gone), false, false).unwrap();
         assert!(alone.network.unwrap().starts_with("https://127.0.0.1:"));
         assert!(alone.fallback.is_none());
         fs::remove_dir_all(cache).unwrap();
@@ -2923,6 +3066,7 @@ mod tests {
             Service::Modular(api),
             None,
             false,
+            false,
         )
         .unwrap();
         fs::remove_dir_all(cache).unwrap();
@@ -3042,7 +3186,7 @@ mod tests {
         const FRAME: &[u8] = b"\x81\x82\x01\x02\x03\x04ik"; // Masked "hi".
         const EXT: &str = "Sec-WebSocket-Extensions: permessage-deflate";
         let cache = cache();
-        let key = super::key(&cache).unwrap();
+        let key = super::key(&cache, false).unwrap();
         let offer = format!("openai-insecure-api-key.{key}");
         let standard = format!("Sec-WebSocket-Protocol: realtime, {offer}\r\n");
         let split = format!(
@@ -3836,7 +3980,8 @@ mod tests {
         ] {
             let modular = api.is_some();
             let service = api.map_or(LIQUID, Service::Modular);
-            let (_, links) = Door::bind(0, &cache, network, service, None, require_key).unwrap();
+            let (_, links) =
+                Door::bind(0, &cache, network, service, None, require_key, false).unwrap();
             let guide = links.guide(&Ink::default(), 80, &[]).join("\n");
             let key = key(&links.here);
             assert!(guide.contains(&format!("API key   {key}")));
@@ -4528,7 +4673,7 @@ mod tests {
         for profile in crate::profiles::PROFILES {
             let cache = cache();
             let service = Service::Liquid(profile.id);
-            let (door, links) = Door::bind(0, &cache, None, service, None, false).unwrap();
+            let (door, links) = Door::bind(0, &cache, None, service, None, false, false).unwrap();
             fs::remove_dir_all(cache).unwrap();
             let link = &links.here;
             let check = |headers: &str, state: &str| {

@@ -426,8 +426,10 @@ fn run() -> Result<()> {
             "--decision-model requires Realtime with a built-in voice."
         );
     }
-    // The commands that may download anyway also look for a newer Boubou.
+    // The commands that may download anyway also look for a newer Boubou. A service never updates.
+    let service = matches!(&command, Action::Serve { door, .. } if door.headless());
     if !guided
+        && !service
         && matches!(
             command,
             Action::Run { offline: false, .. }
@@ -667,7 +669,17 @@ fn run() -> Result<()> {
             decision_model,
             pipeline,
         } => {
-            ensure!(io::stdin().is_terminal(), "boubou serve needs a terminal.");
+            let headless = door.headless();
+            ensure!(
+                headless || io::stdin().is_terminal(),
+                "boubou serve needs a terminal. To run it as a service, add --headless."
+            );
+            if headless && let profiles::Model::Liquid(profile) = model {
+                bail!(
+                    "{} offers no voice API to serve unattended. Try {program} serve kokoro:82m --headless.",
+                    profile.id
+                );
+            }
             let door = if offline { door.offline() } else { door };
             let command = if model.library_voice(voice.as_deref()) {
                 format!("Starting {} with a private voice", model.id())
@@ -711,7 +723,15 @@ fn run() -> Result<()> {
                     &pipeline,
                     None,
                     &*interrupted()?,
-                ),
+                )
+                // A service manager's stop request is how a service is meant to end.
+                .or_else(|error| {
+                    if headless && error.is::<Cancelled>() {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                }),
             }
         }
     })();

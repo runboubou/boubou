@@ -139,7 +139,9 @@ async function selectPackage() {
   const commandArgs = without(args, "--cache-dir");
   const voiceArgs = without(commandArgs, "--voices-dir");
   const inspecting = voiceArgs[0] === "voices" && voiceArgs.some((arg) => arg === "--inspect" || arg.startsWith("--inspect="));
-  if (process.env.BOUBOU_NO_UPDATE_CHECK || process.env.npm_config_offline === "true" || args.includes("--offline") || commandArgs[0] === "doctor" || inspecting) return selected;
+  // A service never updates, even when nobody is there to be asked.
+  const service = commandArgs[0] === "serve" && commandArgs.includes("--headless");
+  if (process.env.BOUBOU_NO_UPDATE_CHECK || process.env.npm_config_offline === "true" || args.includes("--offline") || commandArgs[0] === "doctor" || inspecting || service) return selected;
   // Ask npm at most once an hour, whatever its answer, so most starts never wait for the network.
   const checked = join(versions, "..", "checked");
   if (Date.now() - (await fs.stat(checked).catch(() => ({ mtimeMs: 0 }))).mtimeMs < 3600e3) return selected;

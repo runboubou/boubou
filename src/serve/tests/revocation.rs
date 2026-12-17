@@ -121,7 +121,7 @@ fn revoking_a_robot_does_not_interrupt_a_key_holder_or_phone_at_the_same_address
     door.approvals.revoke(WS, Remember).unwrap();
     remote.enqueue(&[42]).unwrap();
     assert_eq!(page.read().unwrap().into_data().as_ref(), [42, 0]);
-    assert_eq!(crate::serve::key(&cache).unwrap(), key(&link));
+    assert_eq!(crate::serve::key(&cache, false).unwrap(), key(&link));
     fs::remove_dir_all(cache).unwrap();
 }
 
