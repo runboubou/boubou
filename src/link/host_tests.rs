@@ -4,6 +4,8 @@ use super::*;
 /// Confirms each session, and answers each request with one line of speech.
 #[derive(Default)]
 struct Scripted {
+    /// There is no conversation yet.
+    loading: bool,
     restarts: Vec<bool>,
     sent: Vec<Value>,
     events: VecDeque<Value>,
@@ -14,7 +16,7 @@ struct Scripted {
 
 impl Host for Scripted {
     fn talking(&self) -> bool {
-        true
+        !self.loading
     }
 
     fn restart(&mut self, linked: bool) -> Result<()> {
@@ -186,6 +188,116 @@ fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
     // Neither the launcher secret nor an old message reaches the next game.
     let file = fs::read_to_string(mailbox.0.join("to_game.json")).unwrap();
     assert!(!file.contains(&game.runner_key) && !file.contains("Hello."));
+}
+
+fn waiting(mailbox: &Mailbox) -> (Game, Scripted) {
+    let game = Game::new(vec![mailbox.0.clone()], Ready::waiting()).unwrap();
+    let host = Scripted {
+        loading: true,
+        ..Scripted::default()
+    };
+    (game, host)
+}
+
+#[test]
+fn a_game_that_waited_for_the_runner_talks_on_the_same_epoch() {
+    for (version, request, confirmed) in [
+        (1, Some("enabled"), None),
+        (2, None, Some("disabled")),
+        (2, Some("enabled"), Some("unavailable")),
+    ] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host) = waiting(&mailbox);
+        let app = |mut line: Value| {
+            line["v"] = json!(version);
+            mailbox.app(&[line]);
+        };
+        let turn = |s: u64, id: &str, input: &str| {
+            json!({"e": "k3h9x0qa", "s": s, "t": "turn", "id": id, "gen": 1, "input": input,
+                "state": {}, "offered": []})
+        };
+        let mut first = hello("k3h9x0qa");
+        if let Some(request) = request {
+            first["decision_model"] = json!(request);
+        }
+        app(first);
+        let wait = until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
+        assert_eq!(wait["error"]["code"], "not_ready");
+        app(turn(2, "g1", "Too early."));
+        let mut paused = status("k3h9x0qa", 3, 1);
+        paused["paused"] = json!(true);
+        app(paused);
+        // Heartbeats go on.
+        until(&mut game, &mut host, &mailbox, |m| {
+            m["t"] == "status" && m["ack"] == 3
+        });
+        assert!(host.restarts.is_empty() && host.sent.is_empty() && !game.linked());
+
+        host.loading = false;
+        game.activate(Ready::t1());
+        // The session opens, but a paused game is welcomed only once it resumes.
+        for _ in 0..5 {
+            game.tick_with(&mut host, false).unwrap();
+        }
+        assert!(game.linked() && game.configuring());
+        app(status("k3h9x0qa", 4, 1));
+        let ready = until(&mut game, &mut host, &mailbox, |m| {
+            m["t"] == "welcome" && m["text"] == true
+        });
+        assert_eq!((&ready["e"], &ready["b"]), (&wait["e"], &wait["b"]));
+        assert!(ready["s"].as_u64() > wait["s"].as_u64());
+        assert_eq!(ready["voice"], false);
+        assert_eq!(ready["decision_model"], json!(confirmed));
+
+        app(turn(5, "g2", "Hi."));
+        let say = until(&mut game, &mut host, &mailbox, |m| {
+            m["t"] == "say" && m["final"] == true
+        });
+        assert_eq!(say["turn"], "g2");
+        assert_eq!(host.restarts, [true]);
+        assert!(!json!(host.sent).to_string().contains("Too early."));
+        assert_eq!(host.shown.concat().matches("Linked with").count(), 1);
+    }
+}
+
+#[test]
+fn only_the_latest_epoch_of_this_boot_stops_waiting() {
+    let welcomed = |epoch: &'static str| {
+        move |m: &Value| m["t"] == "welcome" && m["e"] == epoch && m["text"] == true
+    };
+    // The game loads another save while the runner loads.
+    let mailbox = Mailbox::new();
+    let (mut game, mut host) = waiting(&mailbox);
+    for epoch in ["k3h9x0qa", "m4j0y1rb"] {
+        mailbox.app(&[hello(epoch)]);
+        until(&mut game, &mut host, &mailbox, |m| {
+            m["t"] == "welcome" && m["e"] == epoch
+        });
+    }
+    host.loading = false;
+    game.activate(Ready::t1());
+    until(&mut game, &mut host, &mailbox, welcomed("m4j0y1rb"));
+    assert_eq!(host.restarts, [true]);
+
+    // An epoch that talked with an earlier BouBou, and one refused for another reason.
+    let mut long = hello("k3h9x0qa");
+    long["instructions"] = json!("x".repeat(CONTENT_LIMIT + 1));
+    for lines in [
+        vec![hello("k3h9x0qa"), status("k3h9x0qa", 7, 3)],
+        vec![long],
+    ] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host) = waiting(&mailbox);
+        mailbox.app(&lines);
+        until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
+        host.loading = false;
+        game.activate(Ready::t1());
+        game.tick_with(&mut host, false).unwrap();
+        assert!(!game.linked() && host.restarts.is_empty());
+        // Its next epoch needs no wait.
+        mailbox.app(&[hello("m4j0y1rb")]);
+        until(&mut game, &mut host, &mailbox, welcomed("m4j0y1rb"));
+    }
 }
 
 #[cfg(windows)]

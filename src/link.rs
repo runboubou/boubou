@@ -106,6 +106,14 @@ impl Ready {
         }
     }
 
+    /// The runner is still loading. The app keeps its epoch and waits.
+    pub fn waiting() -> Self {
+        Self::Refuse(Refusal {
+            code: Code::NotReady,
+            fix: "Wait for BouBou to finish getting ready.".into(),
+        })
+    }
+
     /// Liquid models take no tools.
     pub fn liquid() -> Self {
         Self::Refuse(Refusal {
@@ -179,7 +187,7 @@ struct Epoch {
     welcome: Welcome,
     runner_session: Option<String>,
     talking: bool,
-    /// A waiting desktop host must see a new welcome after the initial session update.
+    /// An app that was told to wait must see a new welcome after the initial session update.
     promoting: bool,
     decision_gate: DecisionGate,
     /// The highest `s` handled from the game.
@@ -296,6 +304,13 @@ struct ReplyTo {
     event: bool,
     /// Whether this follows the result of an action, which already answered the turn.
     after_action: bool,
+}
+
+fn linked_note(hello: &Hello) -> String {
+    format!(
+        "Linked with {} {} · {}",
+        hello.game, hello.game_version, hello.name
+    )
 }
 
 fn session_settings(hello: &Hello, engine: &str) -> Value {
@@ -522,9 +537,10 @@ impl Link {
                     .map_or(String::new(), |r| format!(", refused: {}", r.fix)),
             ));
             self.out.shown.push(Shown::Note(match &refusal {
-                None => format!(
-                    "Linked with {} {} · {}",
-                    hello.game, hello.game_version, hello.name
+                None => linked_note(&hello),
+                Some(refusal) if refusal.code == Code::NotReady => format!(
+                    "{} {} is waiting. {}",
+                    hello.game, hello.game_version, refusal.fix
                 ),
                 Some(refusal) => format!(
                     "Cannot link with {} {}. {}",
@@ -935,6 +951,28 @@ fn function_output(call: &str, output: &str) -> Value {
 }
 
 impl Epoch {
+    /// Opens the conversation of an app that was told to wait. A new welcome on this epoch
+    /// follows once the runner confirms the session and the app is neither paused nor silent.
+    fn promote(&mut self, ready: &Ready, out: &mut Out, now: Instant) {
+        let Ready::Talk {
+            model,
+            tier,
+            engine,
+            voice,
+        } = ready
+        else {
+            return;
+        };
+        let session = session_settings(&self.hello, engine);
+        self.talking = true;
+        self.promoting = true;
+        let welcome = &mut self.welcome;
+        welcome.error = None;
+        (welcome.voice, welcome.text) = (Some(*voice), Some(true));
+        (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
+        self.write(Write::Session, session, out, now);
+    }
+
     fn configuring(&self) -> bool {
         self.promoting
             || (self.version == 2 && self.talking && self.welcome.decision_model.is_none())
@@ -2167,6 +2205,26 @@ impl Game {
             beat: Instant::now(),
             linked: None,
         })
+    }
+
+    /// The runner has loaded. Later apps link at once, and the one that was told to wait is
+    /// promoted on its own epoch by the next tick, which needs a host that talks. An epoch
+    /// from an earlier boot has to start over, and any other refusal stands.
+    #[cfg(any(windows, test))]
+    pub(crate) fn activate(&mut self, ready: Ready) {
+        let link = &mut self.link;
+        if let Some(epoch) = &mut link.epoch
+            && link.inherited.as_ref() != Some(&epoch.e)
+            && epoch
+                .welcome
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == Code::NotReady)
+        {
+            link.out.shown.push(Shown::Note(linked_note(&epoch.hello)));
+            epoch.promote(&ready, &mut link.out, Instant::now());
+        }
+        link.ready = ready;
     }
 
     pub fn linked(&self) -> bool {

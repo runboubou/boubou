@@ -3,13 +3,7 @@ use super::*;
 
 impl Game {
     pub(crate) fn waiting(folder: PathBuf) -> Result<Self> {
-        Self::new(
-            vec![folder],
-            Ready::Refuse(Refusal {
-                code: Code::NotReady,
-                fix: "Wait for BouBou to finish getting ready.".into(),
-            }),
-        )
+        Self::new(vec![folder], Ready::waiting())
     }
 
     pub(crate) fn reserved(&self) -> Option<&str> {
@@ -51,28 +45,12 @@ impl Game {
         let Some(epoch) = &mut self.link.epoch else {
             return;
         };
-        let Ready::Talk {
-            model,
-            tier,
-            engine,
-            ..
-        } = Ready::modular(profile)
-        else {
-            unreachable!()
-        };
-        let session = session_settings(&epoch.hello, &engine);
         if epoch.version == 2 && epoch.hello.decision_model == Some(DecisionRequest::Enabled) {
             epoch.decision_gate = DecisionGate::WaitingForFiles;
         }
-        epoch.talking = true;
-        epoch.promoting = true;
-        let welcome = &mut epoch.welcome;
-        welcome.error = None;
-        welcome.text = Some(true);
-        welcome.voice = Some(false);
-        welcome.model = Some(model);
-        welcome.tier = Some(tier);
-        epoch.write(Write::Session, session, &mut self.link.out, Instant::now());
+        epoch.promote(&Ready::modular(profile), &mut self.link.out, Instant::now());
+        // The desktop takes no held speech.
+        epoch.welcome.voice = Some(false);
     }
 
     pub(crate) fn connected_app(&self) -> Option<&str> {
