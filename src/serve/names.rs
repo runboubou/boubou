@@ -5,7 +5,7 @@
 //! computer, and conversations never pass through the service: only the signing request and
 //! the certificate do. The service's code is in `names/`.
 
-use super::{hold, private};
+use super::{hold, hold_until_free, private};
 use crate::progress;
 use anyhow::{Context, Result, ensure};
 use rcgen::{KeyPair, PublicKeyData};
@@ -176,7 +176,8 @@ impl Names {
         );
         let certified = self.certify(&answer)?;
         {
-            let _held = hold(&self.folder)?;
+            // An issued certificate is worth waiting for: asking again spends the issuer's quota.
+            let _held = hold_until_free(&self.folder)?;
             let partial = self.folder.join("certificate.partial");
             private(&partial)?.write_all(&answer)?;
             fs::rename(partial, self.folder.join("certificate.json"))?;
