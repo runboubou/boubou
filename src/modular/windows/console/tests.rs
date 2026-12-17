@@ -356,6 +356,12 @@ struct Takes {
     after_cancel: Vec<Result<Value, &'static str>>,
     after_take: Vec<Result<Value, &'static str>>,
     sent_before_take: Option<usize>,
+    /// Runner events still unread whenever an event was sent.
+    unread: Vec<usize>,
+}
+
+fn speech_started() -> Result<Value, &'static str> {
+    Ok(json!({"type":"input_audio_buffer.speech_started","item_id":"take"}))
 }
 
 impl Runner for Takes {
@@ -367,6 +373,7 @@ impl Runner for Takes {
         if event["type"] == "response.cancel" {
             self.script.events.extend(self.after_cancel.drain(..));
         }
+        self.unread.push(self.script.events.len());
         self.script.send_event(event)
     }
 }
@@ -459,7 +466,7 @@ fn a_press_during_a_reply_interrupts_it_and_the_take_is_answered() {
             "response_id":"a","delta":", two."})),
         Ok(json!({"type":"response.done","response":{"id":"a","status":"cancelled"}})),
     ];
-    runner.after_take = [heard(" Count to two. ")]
+    runner.after_take = [speech_started(), heard(" Count to two. ")]
         .into_iter()
         .chain(reply("b", &["One", ", two."], &[2; 10]))
         .chain([Err("end")])
@@ -474,10 +481,16 @@ fn a_press_during_a_reply_interrupts_it_and_the_take_is_answered() {
 }
 
 #[test]
-fn a_line_typed_during_a_hold_waits_until_the_take_is_sent() {
+fn a_line_typed_during_a_hold_waits_until_the_take_is_answered() {
     let base = Instant::now();
+    let second = reply("b", &["Sure."], &[]);
+    let unread = second.len();
     let mut runner = Takes {
-        after_take: reply("a", &["Yes."], &[]),
+        after_take: [speech_started(), heard("Really?")]
+            .into_iter()
+            .chain(reply("a", &["Yes."], &[]))
+            .chain(second)
+            .collect(),
         ..Takes::default()
     };
     let mut voice = hands(base, &[(0, 200)]);
@@ -485,11 +498,30 @@ fn a_line_typed_during_a_hold_waits_until_the_take_is_sent() {
     result.unwrap();
     assert_eq!(runner.sent_before_take, Some(0));
     assert_eq!(runner.script.sent, request("Later."));
-    assert_eq!(out, "Yes.\n");
+    // Only its own reply was still to come.
+    assert_eq!(runner.unread, [unread; 2]);
+    assert_eq!(out, "You: Really?\nYes.\nSure.\n");
 }
 
 #[test]
-fn the_end_of_input_waits_for_an_open_hold() {
+fn the_end_of_input_waits_for_an_open_hold_and_its_answer() {
+    let base = Instant::now();
+    let mut runner = Takes {
+        after_take: [speech_started(), heard("Really?")]
+            .into_iter()
+            .chain(reply("a", &["Yes."], &[]))
+            .collect(),
+        ..Takes::default()
+    };
+    let mut voice = hands(base, &[(0, 200)]);
+    let (result, out) = hold_talk(&mut runner, &mut voice, base, &typed(&[]));
+    result.unwrap();
+    assert_eq!(runner.script.recordings, [spoken(0, 200)]);
+    assert_eq!(out, "You: Really?\nYes.\n");
+}
+
+#[test]
+fn a_take_the_runner_ignores_does_not_hold_the_end_of_input_forever() {
     let base = Instant::now();
     let mut runner = Takes::default();
     let mut voice = hands(base, &[(0, 200)]);

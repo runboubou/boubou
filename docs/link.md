@@ -75,7 +75,7 @@ The app and BouBou exchange `status` with the common `ack` and the following fie
 
 After each successful `welcome`, send current state and offers in a `status` that acknowledges it. BouBou queues a `status` on the tick that reads the first such unpaused update, even with no offers, and schedules the next periodic heartbeat for one second later. A typed turn carries its own state and offers.
 
-The app starts `gen` at 0. Raise it for each typed turn or stop. A higher generation in any `turn`, `cancel`, `event` or `status` stops playback and cancels any current response and any waiting `ask`. Drop old `say` and `act` messages and still return `cancelled` for each dropped act. Cancellation cannot undo an action.
+The app starts `gen` at 0. Raise it for each typed turn or stop. BouBou ignores a `turn` whose `gen` is not higher than every `gen` it has seen in the epoch, so send the turn before any `status` with its new `gen`. A higher generation in any `turn`, `cancel`, `event` or `status` stops playback and cancels any current response and any waiting `ask`. Drop old `say` and `act` messages and still return `cancelled` for each dropped act. Cancellation cannot undo an action.
 
 | Message | Fields and handling |
 | --- | --- |
@@ -175,7 +175,7 @@ Allow **5,120 ASCII JSON characters in total** for each of the following pairs. 
 - `hello` charges `instructions` plus the complete `tools` array, including unselected tools.
 - `ask` charges `instructions` plus `input`.
 
-Count the string quotes, escapes, array brackets, schema keys and all other JSON punctuation inside those two values. Exclude the enclosing message, field names for the pair and line ending. For example, `"A\n\ud83d\ude00"` costs 17 characters and `[]` costs 2. Sending a different escape for the same text does not change the charge.
+Count the string quotes, escapes, array brackets, schema keys and all other JSON punctuation inside those two values. Exclude the enclosing message, field names for the pair and line ending. For example, `"A\n\ud83d\ude00"` costs 17 characters and `[]` costs 2. Sending a different escape for the same text does not change the charge. BouBou may respell numbers and charges its own spelling, so use small integers or short decimals in tool schemas.
 
 This budgets one token per charged character, leaving 3,072 of the [8,192-token T1 context](https://github.com/runboubou/boubou/issues/181) for formatting, runtime rules, other inputs, history and the reply. Actual token counts depend on the model. Keep state, turns and history small too. BouBou never shortens a value to fit. An oversized hello gets `welcome.error.code` `too_long` and a one-line fix. An oversized request gets `answer` with `status` `failed` and `reason` `too_long`.
 

@@ -570,6 +570,243 @@ fn a_recording_without_words_or_a_reply_leaves_the_conversation_idle() {
     assert_eq!(talk.step(None, &mut sink, later).unwrap(), None);
 }
 
+fn speech_in(item: &str) -> Value {
+    json!({"type":"input_audio_buffer.speech_started","item_id":item})
+}
+
+fn failed(item: &str) -> Value {
+    json!({"type":"conversation.item.input_audio_transcription.failed","item_id":item})
+}
+
+fn waits(talk: &mut Conversation, events: &[Value], now: Instant) -> bool {
+    let mut sink = instant();
+    run(talk, &mut sink, events, now);
+    !talk.idle(&sink).unwrap()
+}
+
+#[test]
+fn a_delivered_take_keeps_the_conversation_busy_until_its_reply_ends() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    talk.take_sent(now);
+    assert!(waits(&mut talk, &[speech_in("take")], now));
+    // The runner refuses a typed request while it prepares the reply.
+    let mut runner = Script::default();
+    assert!(talk.say(&mut runner, &instant(), "Hello.", now).is_err());
+    assert!(runner.sent.is_empty());
+    assert!(waits(&mut talk, &[heard("Count to two.")], now));
+    assert!(waits(&mut talk, &[created("a")], now));
+    assert!(!waits(&mut talk, &[done("a", "completed")], now));
+}
+
+#[test]
+fn a_take_without_words_ends_the_wait_once_the_runner_says_so() {
+    let now = Instant::now();
+    for end in [heard(""), heard("  "), failed("take")] {
+        let mut talk = Conversation::new(now);
+        talk.take_sent(now);
+        assert!(waits(&mut talk, &[speech_in("take")], now));
+        assert!(!waits(&mut talk, &[end], now));
+    }
+}
+
+#[test]
+fn a_take_in_which_no_speech_is_found_is_waited_for_only_briefly() {
+    let start = Instant::now();
+    let mut talk = Conversation::new(start);
+    let mut sink = instant();
+    talk.take_sent(start);
+    let almost = start + SPEECH_WAIT - Duration::from_millis(1);
+    talk.step(None, &mut sink, almost).unwrap();
+    assert!(!talk.idle(&sink).unwrap());
+    talk.step(None, &mut sink, start + SPEECH_WAIT).unwrap();
+    assert!(talk.idle(&sink).unwrap());
+}
+
+#[test]
+fn a_take_with_speech_and_no_reply_never_ends_the_session() {
+    let start = Instant::now();
+    let mut talk = Conversation::new(start);
+    let mut sink = instant();
+    talk.take_sent(start);
+    run(&mut talk, &mut sink, &[speech_in("take")], start);
+    let almost = start + ANSWER_WAIT - Duration::from_millis(1);
+    talk.step(None, &mut sink, almost).unwrap();
+    assert!(!talk.idle(&sink).unwrap());
+    talk.step(None, &mut sink, start + ANSWER_WAIT).unwrap();
+    assert!(talk.idle(&sink).unwrap());
+    talk.step(None, &mut sink, start + STALL).unwrap();
+}
+
+fn heard_in(item: &str, transcript: &str) -> Value {
+    let mut event = heard(transcript);
+    event["item_id"] = item.into();
+    event
+}
+
+#[test]
+fn a_take_transcribed_after_the_next_one_began_is_answered_too() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    talk.take_sent(now);
+    waits(&mut talk, &[speech_in("first")], now);
+    talk.take_sent(now);
+    let first = [
+        speech_in("take"),
+        heard_in("first", "One."),
+        created("a"),
+        done("a", "completed"),
+    ];
+    assert!(waits(&mut talk, &first, now));
+    let second = [heard("Two."), created("b")];
+    assert!(waits(&mut talk, &second, now));
+    assert!(!waits(&mut talk, &[done("b", "completed")], now));
+}
+
+#[test]
+fn two_takes_transcribed_before_either_reply_are_both_waited_for() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    talk.take_sent(now);
+    let first = [
+        speech_in("first"),
+        speech_in("take"),
+        heard_in("first", "One."),
+        heard("Two."),
+        created("a"),
+        done("a", "completed"),
+    ];
+    assert!(waits(&mut talk, &first, now));
+    let second = [created("b"), done("b", "completed")];
+    assert!(!waits(&mut talk, &second, now));
+}
+
+#[test]
+fn a_take_without_words_does_not_end_the_wait_for_an_earlier_reply() {
+    let now = Instant::now();
+    for end in [heard(""), failed("take")] {
+        let mut talk = Conversation::new(now);
+        talk.take_sent(now);
+        talk.take_sent(now);
+        let events = [
+            speech_in("first"),
+            speech_in("take"),
+            heard_in("first", "One."),
+            end,
+        ];
+        assert!(waits(&mut talk, &events, now));
+        let reply = [created("a"), done("a", "completed")];
+        assert!(!waits(&mut talk, &reply, now));
+    }
+}
+
+#[test]
+fn a_take_in_which_no_speech_is_found_keeps_the_wait_for_an_earlier_reply() {
+    let start = Instant::now();
+    let mut talk = Conversation::new(start);
+    let mut sink = instant();
+    talk.take_sent(start);
+    run(&mut talk, &mut sink, &[speech_in("take")], start);
+    talk.take_sent(start);
+    let later = start + SPEECH_WAIT * 2;
+    talk.step(None, &mut sink, later).unwrap();
+    assert!(!talk.idle(&sink).unwrap());
+    let reply = [heard("One."), created("a"), done("a", "completed")];
+    assert!(!waits(&mut talk, &reply, later));
+}
+
+#[test]
+fn a_cancelled_reply_takes_the_owed_ones_with_it() {
+    let now = Instant::now();
+    // A take still being transcribed is answered after the cancel.
+    for (second, busy) in [(Some(heard("Two.")), false), (None, true)] {
+        let mut talk = Conversation::new(now);
+        talk.take_sent(now);
+        let mut events = vec![
+            speech_in("first"),
+            speech_in("take"),
+            heard_in("first", "One."),
+        ];
+        events.extend(second);
+        events.extend([created("a"), done("a", "cancelled")]);
+        assert_eq!(waits(&mut talk, &events, now), busy);
+    }
+}
+
+#[test]
+fn speech_cancels_the_replies_still_owed() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    talk.take_sent(now);
+    let events = [
+        speech_in("first"),
+        heard_in("first", "One."),
+        speech_in("take"),
+        heard("Two."),
+        created("b"),
+        done("b", "completed"),
+    ];
+    assert!(!waits(&mut talk, &events, now));
+}
+
+#[test]
+fn each_runner_event_renews_the_wait_for_an_owed_reply() {
+    let start = Instant::now();
+    let mut talk = Conversation::new(start);
+    let mut sink = instant();
+    talk.take_sent(start);
+    run(&mut talk, &mut sink, &[speech_in("take")], start);
+    let words = start + ANSWER_WAIT - Duration::from_millis(1);
+    run(&mut talk, &mut sink, &[heard("One.")], words);
+    let almost = words + ANSWER_WAIT - Duration::from_millis(1);
+    talk.step(None, &mut sink, almost).unwrap();
+    assert!(!talk.idle(&sink).unwrap());
+    talk.step(None, &mut sink, words + ANSWER_WAIT).unwrap();
+    assert!(talk.idle(&sink).unwrap());
+}
+
+#[test]
+fn speech_reported_after_the_short_wait_still_counts() {
+    let start = Instant::now();
+    let mut talk = Conversation::new(start);
+    let mut sink = instant();
+    talk.take_sent(start);
+    let late = start + SPEECH_WAIT;
+    talk.step(None, &mut sink, late).unwrap();
+    assert!(talk.idle(&sink).unwrap());
+    assert!(waits(&mut talk, &[speech_in("take")], late));
+}
+
+#[test]
+fn takes_without_speech_in_quick_succession_never_stall_the_session() {
+    let start = Instant::now();
+    let mut talk = Conversation::new(start);
+    let mut sink = instant();
+    for i in 0..40 {
+        let now = start + Duration::from_secs(4) * i;
+        talk.step(None, &mut sink, now).unwrap();
+        talk.take_sent(now);
+    }
+}
+
+#[test]
+fn the_late_reply_to_a_typed_turn_does_not_end_the_wait_for_a_take() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut runner = Script::default();
+    talk.say(&mut runner, &instant(), "Hello.", now).unwrap();
+    talk.take_sent(now);
+    let typed = [
+        speech_in("take"),
+        heard("Two."),
+        created("a"),
+        done("a", "completed"),
+    ];
+    assert!(waits(&mut talk, &typed, now));
+    let answer = [created("b"), done("b", "completed")];
+    assert!(!waits(&mut talk, &answer, now));
+}
+
 #[test]
 fn speech_heard_during_a_reply_does_not_mute_it() {
     let now = Instant::now();
