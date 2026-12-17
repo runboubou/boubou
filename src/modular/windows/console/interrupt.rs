@@ -1,5 +1,6 @@
-//! Ctrl+C and the other ways a console ends `boubou run`. Windows would end the
-//! process at once and leave the runner's work directory behind.
+//! Ctrl+C and closing the window in `boubou run`. Windows would end the process
+//! at once and leave the runner's work directory behind. It still does so when the
+//! user signs out or shuts down: a process that loads user32 is not told here.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
@@ -19,8 +20,8 @@ enum Response {
     Stop,
     /// End the process now. The player asked twice.
     End,
-    /// The window closes, or the session ends. Windows ends the process once the
-    /// handler returns, or after a few seconds.
+    /// The window closes. Windows ends the process once the handler returns, or
+    /// after a few seconds.
     Wait,
 }
 

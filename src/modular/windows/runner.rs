@@ -82,7 +82,7 @@ fn retire(job: &Job) -> Result<()> {
     Ok(())
 }
 
-/// The caller asked the runner to stop, and it did.
+/// The caller cancelled the runner, and its processes are gone.
 #[derive(Debug)]
 pub(crate) struct Cancelled(&'static str);
 
@@ -462,8 +462,12 @@ impl Child {
             }
         }
         drop(control);
-        match self.process.wait(10_000)? {
+        // A runner that is loading its models ignores the stop. Once cancelled,
+        // it may be killed. Windows allows a closing console about five seconds.
+        let cancelled = self.cancelled.load(Ordering::Acquire);
+        match self.process.wait(if cancelled { 3_000 } else { 10_000 })? {
             Some(0) => Ok(()),
+            _ if cancelled => Ok(()),
             Some(code) => bail!("The T1 runner failed to stop cleanly (status {code})."),
             None => bail!("The T1 runner timed out during shutdown."),
         }

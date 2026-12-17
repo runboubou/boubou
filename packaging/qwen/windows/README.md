@@ -74,8 +74,9 @@ Ctrl count as talking, so use the left one for those.
 Press left Ctrl+Z, then Enter, to finish the current reply and stop the runner.
 Ctrl+C or closing the window drops the current reply, stops the runner and
 removes its `%TEMP%\boubou-*` work directory. That can take a few seconds. A
-second Ctrl+C ends everything at once and may leave the directory behind, as
-may a window that Windows closes before the runner has stopped.
+second Ctrl+C ends everything at once and may leave the directory behind. So
+may signing out, shutting down, or a window that Windows closes before the
+runner has stopped.
 
 ### Optional action decisions
 
