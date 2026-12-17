@@ -7,6 +7,7 @@ import logging
 import os
 import runpy
 import sys
+import time
 import wave
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -377,6 +378,43 @@ async def check_transcriptions(app, unit):
     assert not heard
     assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
 
+    # A client that leaves stops the work before recognition: while decoding, or while waiting for
+    # the voice. The next request is recognized as usual.
+    async def abandon(media, body, after=0, more=False):
+        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+        scope = {"type": "http", "method": "POST", "path": "/v1/audio/transcriptions", "query_string": b"",
+                 "headers": [(b"boubou-runner-key", RUNNER_KEY), (b"content-type", media)],
+                 "asgi": {"spec_version": "2.3"}}
+        incoming.put_nowait({"type": "http.request", "body": body, "more_body": more})
+        asyncio.get_running_loop().call_later(after, incoming.put_nowait, {"type": "http.disconnect"})
+        await asyncio.wait_for(app(scope, incoming.get, outgoing.put), 3)
+        # Nobody reads this answer. It shows the route stopped for the departure, not another reason.
+        return outgoing.get_nowait()["status"]
+
+    def slow(source, *args, **kwargs):
+        reads.append(1)
+        time.sleep(0.3)
+        return read(source, *args, **kwargs)
+
+    reads.clear()
+    heard.clear()
+    # Leaving partway through the upload is an ordinary departure, not a failure.
+    media, body = multipart(recording)
+    assert await abandon(media, body[:len(body) // 2], more=True) == 400
+    assert not heard
+    with patch.object(soundfile.SoundFile, "read", slow):
+        assert await abandon(*multipart(("file", "a.wav", wav_bytes(1600)))) == 400
+    assert len(reads) == 1 and not heard, reads
+    unit.session = object()
+    with patch.object(VOICE, "IDLE_PATIENCE", 5):
+        started = time.monotonic()
+        # Decoding is over by the time the client leaves.
+        assert await abandon(*multipart(recording), after=0.5) == 400
+        assert 0.5 <= time.monotonic() - started < 2
+    unit.session = None
+    assert not heard
+    assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
+
 
 async def check(handler, names, folder, language):
     stop, scope = Event(), CancelScope()
@@ -652,6 +690,16 @@ async def check(handler, names, folder, language):
     emit(await take(), AUDIO_RESPONSE_DONE)
     await task
     failed(received)
+
+    # Leaving partway through the body is an ordinary departure, not a failure.
+    incoming, received = asyncio.Queue(), asyncio.Queue()
+    scope = {"type": "http", "method": "POST", "path": "/v1/audio/speech", "query_string": b"",
+             "headers": [(b"boubou-runner-key", RUNNER_KEY), (b"content-type", b"application/json")],
+             "asgi": {"spec_version": "2.3"}}
+    incoming.put_nowait({"type": "http.request", "body": b'{"input":', "more_body": True})
+    incoming.put_nowait({"type": "http.disconnect"})
+    await asyncio.wait_for(app(scope, incoming.get, received.put), 3)
+    assert received.get_nowait()["status"] == 400 and voice.queue_in.empty()
 
     # A voice still in use after the wait is reported before any text reaches it.
     with patch.object(VOICE, "IDLE_PATIENCE", 0.2):
