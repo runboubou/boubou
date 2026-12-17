@@ -30,7 +30,7 @@ SESSION_CASES = (
     "session-recording",
     "session-recording-revoked", "session-after-recording-revoked",
 )
-CASES = ("clean", "plain", "failure", "crash", "cancel", "stuck", "loading", *SESSION_CASES, "host")
+CASES = ("clean", "plain", "failure", "crash", "cancel", "stuck", "loading", "closing", *SESSION_CASES, "host")
 NO_LAUNCH = ("selection-unverified", "selection-stale", "selection-cancelled")
 PRIVATE = "private-fixture"
 LOOPBACK = "127.0.0.1"
@@ -282,7 +282,7 @@ def serve(sock, stop, **options):
     digest = hashlib.sha256(key + (link or "").encode()).hexdigest()
     (case / "runner").write_text(f"{os.getpid()} {sock.getsockname()[1]} {digest}")
     session = case.name.startswith("session-")
-    if not session and case.name not in ("failure", "cancel", "stuck", "loading"):
+    if not session and case.name not in ("failure", "cancel", "stuck", "loading", "closing"):
         sock.listen()
     child = subprocess.Popen(
         [sys.executable, "-I", "-B", "-m", "boubou_realtime", "child"],
@@ -296,7 +296,7 @@ def serve(sock, stop, **options):
     else:
         assert stop.wait(45)
     (case / "stopped").touch()
-    if case.name in ("stuck", "loading", "host"):
+    if case.name in ("stuck", "loading", "closing", "host"):
         time.sleep(120)
     if case.name == "clean":
         child.kill()

@@ -195,10 +195,21 @@ impl Owner {
                 });
                 Ok(())
             }
-            Err(error) => {
-                self.stop()?;
-                Err(error)
-            }
+            Err(error) => Err(self.abandon(error)),
+        }
+    }
+
+    /// Stop after `error`. A cancelled runner may close the session before the
+    /// owner sees the flag, so the cancellation replaces the error it caused.
+    fn abandon(&mut self, error: anyhow::Error) -> anyhow::Error {
+        let cancelled = self
+            .running
+            .as_ref()
+            .is_some_and(|run| run.child.cancelled());
+        match self.stop() {
+            Err(error) => error,
+            Ok(()) if cancelled => Cancelled("T1 session cancelled.").into(),
+            Ok(()) => error,
         }
     }
 
@@ -206,8 +217,7 @@ impl Owner {
     pub(crate) fn check(&mut self) -> Result<&Endpoint> {
         let run = self.running.as_ref().context("No T1 runner.")?;
         if let Err(error) = run.check() {
-            self.stop()?;
-            return Err(error);
+            return Err(self.abandon(error));
         }
         Ok(&self.running.as_ref().unwrap().endpoint)
     }
@@ -258,12 +268,10 @@ impl Owner {
         let run = self.running.as_mut().unwrap();
         let session = run.session.as_mut().context("No configured T1 session.")?;
         let result = exchange(session, &|| run.child.check(&run.watcher));
-        if result.is_err() {
-            self.stop()?;
-        } else {
-            self.check()?;
+        match result {
+            Ok(value) => self.check().map(|_| value),
+            Err(error) => Err(self.abandon(error)),
         }
-        result
     }
 
     pub(crate) fn stop(&mut self) -> Result<()> {
@@ -439,10 +447,7 @@ struct Child {
 
 impl Child {
     fn check(&self, watcher: &JoinHandle<Result<()>>) -> Result<()> {
-        ensure!(
-            !self.cancelled.load(Ordering::Acquire),
-            Cancelled("T1 session cancelled.")
-        );
+        ensure!(!self.cancelled(), Cancelled("T1 session cancelled."));
         ensure!(
             !self.stopping() && !watcher.is_finished() && matches!(self.process.wait(0), Ok(None)),
             "The T1 runner stopped."
@@ -450,8 +455,12 @@ impl Child {
         Ok(())
     }
 
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
     fn stopping(&self) -> bool {
-        self.stop.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
+        self.stop.load(Ordering::Acquire) || self.cancelled()
     }
 
     fn watch(&self, control: File) -> Result<()> {
@@ -464,10 +473,18 @@ impl Child {
         drop(control);
         // A runner that is loading its models ignores the stop. Once cancelled,
         // it may be killed. Windows allows a closing console about five seconds.
-        let cancelled = self.cancelled.load(Ordering::Acquire);
-        match self.process.wait(if cancelled { 3_000 } else { 10_000 })? {
+        // The caller can still cancel during an ordinary stop.
+        let started = Instant::now();
+        let status = loop {
+            let patience = Duration::from_secs(if self.cancelled() { 3 } else { 10 });
+            let status = self.process.wait(50)?;
+            if status.is_some() || started.elapsed() >= patience {
+                break status;
+            }
+        };
+        match status {
             Some(0) => Ok(()),
-            _ if cancelled => Ok(()),
+            _ if self.cancelled() => Ok(()),
             Some(code) => bail!("The T1 runner failed to stop cleanly (status {code})."),
             None => bail!("The T1 runner timed out during shutdown."),
         }

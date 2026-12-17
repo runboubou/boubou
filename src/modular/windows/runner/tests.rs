@@ -949,13 +949,17 @@ fn owner_fixture() -> Result<()> {
                 owner.stop()?;
             }
             "stuck" => assert!(owner.stop().is_err()),
-            "loading" => {
+            "loading" | "closing" => {
                 let cancel = std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(500));
                     cancelled.store(true, Ordering::Release);
                 });
-                let error = owner.connect(Duration::from_secs(30)).unwrap_err();
-                assert!(error.is::<Cancelled>(), "{error:#}");
+                if name == "loading" {
+                    let error = owner.connect(Duration::from_secs(30)).unwrap_err();
+                    assert!(error.is::<Cancelled>(), "{error:#}");
+                } else {
+                    owner.stop()?;
+                }
                 cancel.join().unwrap();
             }
             "host" => bail!("The host should have been terminated."),
