@@ -15,7 +15,7 @@ use crate::{
     audio::{CaptureFrame, Remote},
     progress, tui,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rustls::{
     ServerConfig, ServerConnection, StreamOwned,
@@ -1198,6 +1198,12 @@ fn key(cache: &Path, owner_only: bool) -> Result<String> {
     let folder = cache.join("serve");
     let _held = hold(&folder)?;
     let stored = folder.join("key");
+    let damaged = || {
+        format!(
+            "The key in {} is damaged. Delete that file and retry.",
+            stored.display()
+        )
+    };
     if !stored.exists() {
         let mut fresh = [0; 16];
         File::open("/dev/urandom")?.read_exact(&mut fresh)?;
@@ -1206,19 +1212,22 @@ fn key(cache: &Path, owner_only: bool) -> Result<String> {
     // A service points apps at this file instead of printing the key, so it must stay private.
     if owner_only {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&stored)?.permissions().mode();
+        let mode = fs::metadata(&stored)
+            .with_context(damaged)?
+            .permissions()
+            .mode();
         ensure!(
             mode & 0o077 == 0,
             "Other users can read the key in {0}. Run `chmod 600 {0}` and retry.",
             stored.display()
         );
     }
-    let key = fs::read_to_string(&stored)?.trim().to_owned();
-    ensure!(
-        key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "The key in {} is damaged. Delete that file and retry.",
-        stored.display()
-    );
+    // Unreadable or not text is as damaged as the wrong length.
+    let key = fs::read(&stored).with_context(damaged)?;
+    let key = String::from_utf8_lossy(&key).trim().to_owned();
+    if key.len() != 32 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!(damaged());
+    }
     Ok(key)
 }
 
@@ -2628,6 +2637,37 @@ mod tests {
         );
         assert_eq!(ready, expected);
         assert!(links.api_elsewhere.starts_with("https://") && !ready.contains(key));
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_key_file_names_one_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let cache = cache();
+        let stored = cache.join("serve/key");
+        let step = format!(
+            "The key in {} is damaged. Delete that file and retry.",
+            stored.display()
+        );
+        super::key(&cache, true).unwrap();
+        let hex = "0123456789abcdef".repeat(2);
+        for content in [&b"short"[..], &[b'z'; 32], &[0xff; 32]] {
+            fs::write(&stored, content).unwrap();
+            for owner_only in [false, true] {
+                let error = super::key(&cache, owner_only).unwrap_err();
+                assert_eq!(format!("{error:#}"), step);
+            }
+        }
+        fs::write(&stored, format!("{hex}\n")).unwrap();
+        assert_eq!(super::key(&cache, true).unwrap(), hex);
+        // Something that cannot be read as a file at all.
+        fs::remove_file(&stored).unwrap();
+        fs::create_dir(&stored).unwrap();
+        fs::set_permissions(&stored, fs::Permissions::from_mode(0o700)).unwrap();
+        for owner_only in [false, true] {
+            let error = super::key(&cache, owner_only).unwrap_err();
+            assert!(format!("{error:#}").starts_with(&step), "{error:#}");
+        }
         fs::remove_dir_all(cache).unwrap();
     }
 
