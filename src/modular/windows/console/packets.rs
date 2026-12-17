@@ -203,7 +203,8 @@ impl Feeder {
     /// oldest first. Packets that end by the hold's start are dropped. A packet
     /// that ends past `upto` waits. Audio missing inside the hold discards it
     /// as lost input. A packet that reaches past the hold's end stays for the
-    /// next press, which may begin inside it.
+    /// next press, which may begin inside it. Returns true when it stopped for
+    /// want of a packet.
     pub(in crate::windows) fn feed(
         &mut self,
         capture: &Capture,
@@ -211,7 +212,7 @@ impl Feeder {
         press: Press,
         upto: Upto,
         now: Instant,
-    ) {
+    ) -> bool {
         if self.press != Some(press) {
             self.press = Some(press);
             self.last = None;
@@ -222,7 +223,7 @@ impl Feeder {
             // place the packet before the end a little early, short of the end.
             // Then the next packet carries the hold to it.
             if hold.reached(press) {
-                return;
+                return false;
             }
             let mut ring = capture.ring();
             // Packets this press took stay in front while they reach past its end.
@@ -233,7 +234,7 @@ impl Feeder {
                     .count()
             });
             let Some((slot, finish)) = ring.get(index) else {
-                return;
+                return true;
             };
             if finish <= start {
                 if index == 0 {
@@ -248,7 +249,7 @@ impl Feeder {
             if let Upto::Gate(gate) = upto
                 && finish > gate
             {
-                return;
+                return false;
             }
             ring.copy(index, &mut self.scratch);
             if index == 0 && finish <= end {
@@ -258,7 +259,7 @@ impl Feeder {
             self.last = Some(slot.seq);
             if !follows && slot.stamp.capture > start {
                 hold.input_lost(press);
-                return;
+                return false;
             }
             hold.push(
                 press,
@@ -267,6 +268,7 @@ impl Feeder {
                 now,
             );
         }
+        false
     }
 }
 
