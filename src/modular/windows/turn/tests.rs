@@ -599,3 +599,213 @@ fn speech_heard_during_a_reply_does_not_mute_it() {
     );
     assert_eq!(sink.played, [4; 10]);
 }
+
+fn cancels(sent: &[Value]) -> usize {
+    sent.iter()
+        .filter(|event| **event == json!({"type":"response.cancel"}))
+        .count()
+}
+
+/// Polls every scripted event and returns the outputs.
+fn drain(talk: &mut Conversation, runner: &mut Script, sink: &mut FakeSink) -> Vec<Output> {
+    let now = Instant::now();
+    let mut outputs = Vec::new();
+    while !runner.events.is_empty() {
+        outputs.extend(talk.poll(runner, sink, now).unwrap());
+    }
+    outputs
+}
+
+#[test]
+fn a_press_cancels_a_generating_reply_once_and_drops_its_speech() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = FakeSink::default();
+    let mut runner = Script::default();
+    run(
+        &mut talk,
+        &mut sink,
+        &[
+            created("a"),
+            audio("a", &vec![5; 10 * 24_000]),
+            transcript("a", "One"),
+        ],
+        now,
+    );
+    let played = sink.played.len();
+    assert!(talk.press(&mut runner, &mut sink).unwrap());
+    assert_eq!(runner.sent, [json!({"type":"response.cancel"})]);
+    assert_eq!(sink.pending, 0);
+    // Late output of the cancelled reply is dropped. A second press cuts nothing.
+    runner
+        .events
+        .extend([transcript("a", ", two."), audio("a", &[9; 10])].map(Ok));
+    assert!(drain(&mut talk, &mut runner, &mut sink).is_empty());
+    assert!(!talk.press(&mut runner, &mut sink).unwrap());
+    assert_eq!(cancels(&runner.sent), 1);
+    talk.release();
+    runner.events.push_back(Ok(done("a", "cancelled")));
+    drain(&mut talk, &mut runner, &mut sink);
+    assert_eq!(sink.played.len(), played);
+    assert!(talk.idle(&sink).unwrap());
+}
+
+#[test]
+fn a_press_after_the_end_only_drops_queued_speech() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = FakeSink::default();
+    let mut runner = Script::default();
+    // Nothing plays and nothing is known to run: the press cuts nothing.
+    assert!(!talk.press(&mut runner, &mut sink).unwrap());
+    talk.release();
+    run(
+        &mut talk,
+        &mut sink,
+        &[
+            created("a"),
+            audio("a", &vec![5; 10 * 24_000]),
+            done("a", "completed"),
+        ],
+        now,
+    );
+    assert!(talk.press(&mut runner, &mut sink).unwrap());
+    talk.release();
+    assert!(runner.sent.is_empty());
+    assert!(talk.idle(&sink).unwrap());
+    assert_eq!(sink.played.len(), AHEAD);
+}
+
+#[test]
+fn a_reply_created_while_the_key_is_held_is_cancelled_once() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = instant();
+    let mut runner = Script::default();
+    talk.press(&mut runner, &mut sink).unwrap();
+    runner.events.extend(
+        [
+            created("b"),
+            transcript("b", "Old."),
+            audio("b", &[9; 10]),
+            done("b", "cancelled"),
+        ]
+        .map(Ok),
+    );
+    assert!(drain(&mut talk, &mut runner, &mut sink).is_empty());
+    assert_eq!(runner.sent, [json!({"type":"response.cancel"})]);
+    assert!(sink.played.is_empty());
+    assert!(talk.idle(&sink).unwrap());
+    // After the release, the answer to the recording plays.
+    talk.release();
+    runner.events.extend(
+        [
+            created("c"),
+            transcript("c", "New."),
+            audio("c", &[1; 10]),
+            done("c", "completed"),
+        ]
+        .map(Ok),
+    );
+    assert_eq!(
+        drain(&mut talk, &mut runner, &mut sink),
+        [Output::Text("New.".into())]
+    );
+    assert_eq!(cancels(&runner.sent), 1);
+    assert_eq!(sink.played, [1; 10]);
+}
+
+#[test]
+fn a_press_supersedes_the_late_reply_to_a_typed_turn() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = instant();
+    let mut runner = Script::default();
+    talk.say(&mut runner, &sink, "Hello.", now).unwrap();
+    // No reply is known yet, so the press sends nothing and cuts nothing.
+    assert!(!talk.press(&mut runner, &mut sink).unwrap());
+    talk.release();
+    assert_eq!(cancels(&runner.sent), 0);
+    runner
+        .events
+        .extend([created("a"), audio("a", &[9; 10]), done("a", "cancelled")].map(Ok));
+    assert!(drain(&mut talk, &mut runner, &mut sink).is_empty());
+    assert_eq!(cancels(&runner.sent), 1);
+    assert!(sink.played.is_empty());
+    assert!(talk.idle(&sink).unwrap());
+    // Only that reply was superseded.
+    runner
+        .events
+        .extend([created("b"), audio("b", &[1; 10]), done("b", "completed")].map(Ok));
+    drain(&mut talk, &mut runner, &mut sink);
+    assert_eq!(cancels(&runner.sent), 1);
+    assert_eq!(sink.played, [1; 10]);
+}
+
+#[test]
+fn a_superseded_reply_created_while_held_is_cancelled_once() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = instant();
+    let mut runner = Script::default();
+    talk.say(&mut runner, &sink, "Hello.", now).unwrap();
+    talk.press(&mut runner, &mut sink).unwrap();
+    runner
+        .events
+        .extend([created("a"), audio("a", &[9; 10]), done("a", "cancelled")].map(Ok));
+    drain(&mut talk, &mut runner, &mut sink);
+    assert_eq!(cancels(&runner.sent), 1);
+    assert!(sink.played.is_empty());
+}
+
+#[test]
+fn a_press_cuts_a_reply_that_has_not_spoken_yet() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = FakeSink::default();
+    let mut runner = Script::default();
+    run(&mut talk, &mut sink, &[created("a")], now);
+    assert!(talk.press(&mut runner, &mut sink).unwrap());
+    assert_eq!(cancels(&runner.sent), 1);
+}
+
+#[test]
+fn a_press_cuts_speech_not_yet_handed_to_a_drained_speaker() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = FakeSink::default();
+    let mut runner = Script::default();
+    run(
+        &mut talk,
+        &mut sink,
+        &[
+            created("a"),
+            audio("a", &vec![5; 10 * 24_000]),
+            done("a", "completed"),
+        ],
+        now,
+    );
+    // The speaker played what it had before the next refill.
+    sink.pending = 0;
+    assert!(talk.press(&mut runner, &mut sink).unwrap());
+    assert!(runner.sent.is_empty());
+    assert!(talk.idle(&sink).unwrap());
+}
+
+#[test]
+fn a_press_cuts_speech_the_speaker_still_holds() {
+    let now = Instant::now();
+    let mut talk = Conversation::new(now);
+    let mut sink = FakeSink::default();
+    let mut runner = Script::default();
+    run(
+        &mut talk,
+        &mut sink,
+        &[created("a"), audio("a", &[5; 100]), done("a", "completed")],
+        now,
+    );
+    assert_eq!(sink.pending, 100);
+    assert!(talk.press(&mut runner, &mut sink).unwrap());
+    assert!(runner.sent.is_empty());
+    assert_eq!(sink.pending, 0);
+}
