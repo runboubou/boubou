@@ -31,7 +31,7 @@ SESSION_CASES = (
     "session-recording",
     "session-recording-revoked", "session-after-recording-revoked",
 )
-CASES = ("clean", "plain", "failure", "crash", "cancel", "stuck", *SESSION_CASES, "host")
+CASES = ("clean", "plain", "failure", "crash", "cancel", "stuck", "loading", "closing", *SESSION_CASES, "host")
 NO_LAUNCH = ("selection-unverified", "selection-stale", "selection-cancelled")
 PRIVATE = "private-fixture"
 LOOPBACK = "127.0.0.1"
@@ -294,7 +294,7 @@ def serve(sock, stop, **options):
     digest = hashlib.sha256(key + (link or "").encode()).hexdigest()
     (case / "runner").write_text(f"{os.getpid()} {sock.getsockname()[1]} {digest}")
     session = case.name.startswith("session-")
-    if not session and case.name not in ("failure", "cancel", "stuck"):
+    if not session and case.name not in ("failure", "cancel", "stuck", "loading", "closing"):
         sock.listen()
     child = subprocess.Popen(
         [sys.executable, "-I", "-B", "-m", "boubou_realtime", "child"],
@@ -308,7 +308,7 @@ def serve(sock, stop, **options):
     else:
         assert stop.wait(45)
     (case / "stopped").touch()
-    if case.name in ("stuck", "host"):
+    if case.name in ("stuck", "loading", "closing", "host"):
         time.sleep(120)
     if case.name == "clean":
         child.kill()
@@ -404,8 +404,8 @@ def exercise(case, host):
             _winapi.TerminateProcess(process, 42)
         if name in ("clean", "plain") or session:
             wait(case / "done", host)
-        # The original ownership cases also require autonomous cleanup
-        # while the host stays outside Owner::check and Owner::stop.
+        # Cleanup must be autonomous in the cases where the host stays
+        # outside Owner::check and Owner::stop.
         deadline = time.monotonic() + (20 if name == "stuck" else 10)
         for handle in (process, descendant_process):
             millis = max(0, int((deadline - time.monotonic()) * 1000))
@@ -453,7 +453,7 @@ def exercise(case, host):
     if name != "host":
         assert host.poll() is None
         assert (case / "stopped").exists() == (name not in ("failure", "crash", "session-crash"))
-        if name in ("cancel", "stuck"):
+        if name == "cancel":
             (case / "retired").touch()
         elif name in ("failure", "crash"):
             (case / "action").touch()
