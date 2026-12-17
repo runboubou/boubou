@@ -1434,6 +1434,32 @@ fn passing_a_review_uses_the_original_input_and_offers_once() {
 }
 
 #[test]
+fn a_heard_turn_that_expires_while_paused_reports_the_timeout_once() {
+    let mut game = reviewed_game(vec![]);
+    game.status(1, true);
+    game.speak(Some("Take the first one."));
+    game.now += REPLY_LIMIT + HEARTBEAT;
+    game.status(1, true);
+    assert_eq!(game.runner.events[0]["type"], "conversation.item.deleted");
+    game.status(1, false);
+    assert_eq!(
+        game.link
+            .out
+            .shown
+            .iter()
+            .filter(|s| matches!(s, Shown::Note(text) if text.contains("paused")))
+            .count(),
+        1
+    );
+    assert!(
+        game.mail()
+            .iter()
+            .all(|m| m["t"] != "say" && m["t"] != "act")
+    );
+    assert_eq!(game.runner.responses, 0);
+}
+
+#[test]
 fn expired_or_interrupted_reviews_cannot_answer_later() {
     let mut game = reviewed_game(vec![]);
     game.speak(Some("First."));

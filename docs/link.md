@@ -142,6 +142,8 @@ Request `"app_reply":true` in a v2 `hello`. Wait for `"app_reply":true` in the s
 
 To let the model answer, send `"review":{"turn":"b1"}`. BouBou uses the transcript and the offers from the start of the hold. Never resubmit the words as a typed turn. Repeat the same review on heartbeats until BouBou acknowledges the first one carrying it or the turn ends. BouBou accepts it once, within five seconds of numbering the transcript. New input, cancellation, a new session or expiry invalidates the review. A missing review cannot authorize a reply or an action.
 
+A pause can delay delivery of the transcript. If it still awaits delivery 30 seconds after key release, BouBou discards the turn and displays a retry notice. Resuming the game cannot run an expired request.
+
 Use the same [one-line limit and playback rules](#an-exact-reply-to-a-result) as a result. For an app answer, BouBou keeps the typed question out of the model conversation or removes the matching voice transcript before playback. The supplied line goes to the final subtitle and local voice, outside the model's history. No tool runs. The local mailbox and a report requested by the user can contain the question and answer.
 
 ### Choose a tool for one turn
