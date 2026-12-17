@@ -1,6 +1,8 @@
 //! Conversation with the private T1 runner from a console (`boubou run`).
 
 mod clock;
+#[cfg(windows)]
+pub(in crate::windows) mod game;
 pub(in crate::windows) mod held;
 mod interrupt;
 pub(in crate::windows) mod key;
@@ -8,31 +10,99 @@ pub(in crate::windows) mod live;
 pub(in crate::windows) mod mic;
 pub(in crate::windows) mod packets;
 
-use super::turn::{Conversation, Holds, Output, Sink};
-use anyhow::{Result, bail};
+use super::turn::{Conversation, Holds, Output, STALL, Sink, playback, queue::Queue};
+use anyhow::{Result, bail, ensure};
 use held::Voice;
 use std::io::{self, Write};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
+/// Who has the runner after a pass of the game link.
+#[derive(Clone, Copy)]
+pub(in crate::windows) enum Floor {
+    /// The console. No game is linked.
+    Free,
+    /// A game. Nothing else may read the runner.
+    Game,
+    /// The console again, on a session that has just replaced the game's.
+    Back,
+}
+
+/// A game that can take the runner over, as the console loop drives it.
+pub(in crate::windows) trait Guest<R, S> {
+    /// Watches for a game, and talks for the linked one. Its speech goes to `queue`.
+    fn tick(
+        &mut self,
+        runner: &mut R,
+        sink: &mut S,
+        queue: &mut Queue,
+        console: &mut Console<'_, impl Write>,
+    ) -> Result<Floor>;
+}
+
+/// `None` is no game link, as when another BouBou answers games.
+impl<R, S, G: Guest<R, S>> Guest<R, S> for Option<G> {
+    fn tick(
+        &mut self,
+        runner: &mut R,
+        sink: &mut S,
+        queue: &mut Queue,
+        console: &mut Console<'_, impl Write>,
+    ) -> Result<Floor> {
+        match self {
+            Some(guest) => guest.tick(runner, sink, queue, console),
+            None => Ok(Floor::Free),
+        }
+    }
+}
+
 /// Sends each typed line once the conversation is idle and no hold is open,
 /// unsent or unanswered, so lines typed during a reply or a hold wait in order.
 /// Prints reply text as it arrives. What the runner heard from a held recording
 /// prints on its own line, as does a notice from the voice. Ends once the input
-/// has closed, no hold is pending and the conversation is idle.
-pub(in crate::windows) fn converse(
-    talk: &mut Conversation,
-    runner: &mut impl Holds,
-    sink: &mut impl Sink,
+/// has closed, no hold is pending and the conversation is idle. While a game is
+/// linked, only the game talks: typed lines and the end of the input wait, and the
+/// talk key does nothing.
+pub(in crate::windows) fn converse<R: Holds, S: Sink>(
+    guest: &mut impl Guest<R, S>,
+    runner: &mut R,
+    sink: &mut S,
     voice: &mut impl Voice,
     input: &Receiver<io::Result<String>>,
     out: &mut impl Write,
     mut now: impl FnMut() -> Instant,
 ) -> Result<()> {
+    let mut talk = Conversation::new(now());
     let mut console = Console { out, open: false };
+    // The game's speech, and since when none of it has played.
+    let mut queue = Queue::default();
+    let mut stuck = None;
     loop {
+        // First, so nothing below uses a session that has just been replaced.
+        match guest.tick(runner, sink, &mut queue, &mut console)? {
+            Floor::Free => {}
+            Floor::Game => {
+                let at = now();
+                voice.discard(at);
+                sink.check().map_err(playback)?;
+                if queue.refill(sink)? || queue.idle(sink)? {
+                    stuck = None;
+                }
+                ensure!(
+                    at.saturating_duration_since(*stuck.get_or_insert(at)) < STALL,
+                    "Reply playback stopped making progress. Check the output device and restart."
+                );
+                continue;
+            }
+            Floor::Back => {
+                talk = Conversation::new(now());
+                stuck = None;
+                // Presses made while the session was being replaced are dropped too.
+                voice.discard(now());
+            }
+        }
         // Key edges first, so a press cuts the reply before more of it is read.
-        let output = voice.tick(talk, runner, sink, now())?;
+        let output = voice.tick(&mut talk, runner, sink, now())?;
         console.show(output)?;
         if let Some(line) = voice.notice() {
             console.line(line)?;
@@ -59,7 +129,7 @@ pub(in crate::windows) fn converse(
     }
 }
 
-struct Console<'a, W> {
+pub(in crate::windows) struct Console<'a, W> {
     out: &'a mut W,
     /// Reply text has been printed without its closing newline.
     open: bool,
@@ -131,20 +201,39 @@ fn talk_key() -> Result<(cpal::Stream, held::Held<live::Live>), &'static str> {
 /// Verifies and starts the installed runner, then talks with it until the
 /// typed input ends. Without a microphone the conversation is typed only. The
 /// job ends the runner tree if this process is killed. Ctrl+C stops the runner
-/// and returns `Cancelled`.
+/// and returns `Cancelled`. A game that writes to a mailbox in its usual folder or
+/// in one of `game_folders` takes the conversation over until it stops.
 #[cfg(windows)]
-pub(crate) fn run(root: &std::path::Path, index: &std::path::Path, pin: &str) -> Result<()> {
-    use super::{playback::Speaker, runner::Owner, turn::playback};
+pub(crate) fn run(
+    root: &std::path::Path,
+    index: &std::path::Path,
+    pin: &str,
+    game_folders: Vec<std::path::PathBuf>,
+) -> Result<()> {
+    use super::{
+        playback::Speaker,
+        runner::{Cancelled, Owner},
+    };
+    use crate::shared::{link, owner::MailboxWriter};
     use std::{sync::mpsc, thread, time::Duration};
 
     let stop = interrupt::watch()?;
     let mut status = io::stderr();
+    // Held until the game's last message is out. One BouBou per user answers games.
+    let writer = MailboxWriter::claim()?;
+    if writer.is_none() {
+        let _ = writeln!(
+            status,
+            "Another BouBou is already answering games for this user. This one won't link a game."
+        );
+    }
     let _ = writeln!(status, "Starting the T1 runner.");
     let mut owner = Owner::default();
-    owner.start(root, index, pin, false, stop)?;
+    owner.start(root, index, pin, writer.is_some(), stop)?;
     // Find a missing output device before the long model load.
     let mut speaker = Speaker::open().map_err(playback)?;
     owner.connect(Duration::from_secs(300))?;
+    let mut game = game::watch(&mut owner, link::folders(game_folders))?;
     // Opened last, so nothing is captured while the models load.
     let (_stream, mut voice) = match talk_key() {
         Ok((stream, voice)) => {
@@ -176,7 +265,7 @@ pub(crate) fn run(root: &std::path::Path, index: &std::path::Path, pin: &str) ->
             }
         })?;
     let result = converse(
-        &mut Conversation::new(Instant::now()),
+        &mut game,
         &mut owner,
         &mut speaker,
         &mut voice,
@@ -184,6 +273,13 @@ pub(crate) fn run(root: &std::path::Path, index: &std::path::Path, pin: &str) ->
         &mut io::stdout().lock(),
         Instant::now,
     );
+    if let (Some(game), Err(error)) = (&mut game, &result)
+        && !error.is::<Cancelled>()
+    {
+        game.runner_failed(Instant::now());
+    }
+    // An orderly stop can take seconds, so the game's last messages go out first.
+    drop(game);
     result.and(owner.stop())
 }
 

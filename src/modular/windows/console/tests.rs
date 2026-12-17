@@ -1,7 +1,7 @@
 use super::*;
 use crate::windows::capture::hold::{Delivery, Hold, Press, PressPermit, Recording};
 use crate::windows::playback::PlaybackError;
-use crate::windows::turn::{FakeSink, Runner, Script, request};
+use crate::windows::turn::{FakeSink, Runner, Script, queue::Queue, request};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cpal::StreamInstant;
 use serde_json::{Value, json};
@@ -41,6 +41,46 @@ fn instant() -> FakeSink {
     }
 }
 
+/// A link that follows a script, then stays free. Its first linked pass stops the
+/// speaker, as a handover does, and queues `pcm`.
+#[derive(Default)]
+struct Visit {
+    steps: VecDeque<Result<Floor, &'static str>>,
+    pcm: Option<Vec<i16>>,
+}
+
+impl Visit {
+    fn new(steps: impl IntoIterator<Item = Floor>, pcm: &[i16]) -> Self {
+        Self {
+            steps: steps.into_iter().map(Ok).collect(),
+            pcm: Some(pcm.to_vec()),
+        }
+    }
+}
+
+impl<R, S: Sink> Guest<R, S> for Visit {
+    fn tick(
+        &mut self,
+        _: &mut R,
+        sink: &mut S,
+        queue: &mut Queue,
+        _: &mut Console<'_, impl Write>,
+    ) -> Result<Floor> {
+        let floor = self
+            .steps
+            .pop_front()
+            .unwrap_or(Ok(Floor::Free))
+            .map_err(anyhow::Error::msg)?;
+        if matches!(floor, Floor::Game)
+            && let Some(pcm) = self.pcm.take()
+        {
+            queue.clear(sink)?;
+            queue.push(pcm);
+        }
+        Ok(floor)
+    }
+}
+
 fn talk(
     runner: &mut impl Holds,
     sink: &mut impl Sink,
@@ -48,7 +88,7 @@ fn talk(
 ) -> (Result<()>, String) {
     let mut out = Vec::new();
     let result = converse(
-        &mut Conversation::new(Instant::now()),
+        &mut None::<Visit>,
         runner,
         sink,
         &mut None::<Held<Scripted>>,
@@ -258,7 +298,7 @@ fn a_reply_that_never_comes_fails_after_the_stall_bound() {
     };
     let mut out = Vec::new();
     let error = converse(
-        &mut Conversation::new(start),
+        &mut None::<Visit>,
         &mut runner,
         &mut instant(),
         &mut None::<Held<Scripted>>,
@@ -292,7 +332,7 @@ fn a_closed_console_ends_the_conversation() {
     let mut runner = Script::default();
     runner.events.extend(reply("a", &["One."], &[]));
     let result = converse(
-        &mut Conversation::new(Instant::now()),
+        &mut None::<Visit>,
         &mut runner,
         &mut instant(),
         &mut None::<Held<Scripted>>,
@@ -443,7 +483,7 @@ fn hold_talk(
         base + ms(10 * ticks)
     };
     let result = converse(
-        &mut Conversation::new(base),
+        &mut None::<Visit>,
         runner,
         &mut instant(),
         voice,
@@ -546,7 +586,7 @@ fn a_notice_prints_once_on_its_own_line_during_a_reply() {
         .extend(reply("a", &["One", ", two."], &[1; 10]));
     let mut out = Vec::new();
     converse(
-        &mut Conversation::new(base),
+        &mut None::<Visit>,
         &mut runner,
         &mut instant(),
         &mut voice,
@@ -607,4 +647,184 @@ impl Voice for Late {
         }
         self.held.notice()
     }
+
+    fn discard(&mut self, now: Instant) {
+        self.held.discard(now);
+    }
+}
+
+#[test]
+fn typed_lines_and_the_end_of_input_wait_for_the_game() {
+    let run = |guest: &mut Visit, runner: &mut Script, input: &Receiver<io::Result<String>>| {
+        let none = &mut None::<Held<Scripted>>;
+        let mut out = Vec::new();
+        converse(
+            guest,
+            runner,
+            &mut instant(),
+            none,
+            input,
+            &mut out,
+            Instant::now,
+        )
+    };
+    let input = typed(&["Later."]);
+    let mut runner = Script::default();
+    let mut guest = Visit::new([Floor::Game, Floor::Game], &[]);
+    guest.steps.push_back(Err("end"));
+    let error = run(&mut guest, &mut runner, &input).unwrap_err();
+    assert_eq!(error.to_string(), "end");
+    assert!(runner.sent.is_empty());
+
+    // The same line goes out once the game has left, and then the input ends.
+    runner.events.extend(reply("a", &["Yes."], &[]));
+    let mut guest = Visit::new([Floor::Game, Floor::Back], &[]);
+    run(&mut guest, &mut runner, &input).unwrap();
+    assert_eq!(runner.sent, request("Later."));
+}
+
+#[test]
+fn a_reply_cut_by_a_game_does_not_resume() {
+    // The speaker takes five seconds at a time, so 10,000 samples still wait when
+    // the game arrives.
+    let mut first = reply("a", &[], &vec![1; 130_000]);
+    first.pop();
+    let mut runner = Script::default();
+    runner.events.extend(first);
+    runner.events.extend(reply("b", &["Two."], &[2; 40]));
+    let mut sink = instant();
+    let free = [Floor::Free; 3];
+    converse(
+        &mut Visit::new(free.into_iter().chain([Floor::Game, Floor::Back]), &[3; 40]),
+        &mut runner,
+        &mut sink,
+        &mut None::<Held<Scripted>>,
+        &typed(&["One.", "Two."]),
+        &mut Vec::new(),
+        Instant::now,
+    )
+    .unwrap();
+    assert!(sink.played == [vec![1; 120_000], vec![3; 40], vec![2; 40]].concat());
+    assert_eq!(runner.sent, [request("One."), request("Two.")].concat());
+}
+
+#[test]
+fn the_talk_key_does_nothing_while_a_game_is_linked() {
+    let base = Instant::now();
+    let mut hands = Scripted::new(base);
+    for (press, release) in [(0, 100), (150, 300), (400, 600)] {
+        hands.edges.push_back(Edge::Press(base + ms(press)));
+        hands.edges.push_back(Edge::Release(base + ms(release)));
+    }
+    hands.capture(ms(400), &spoken(400, 600), 320);
+    let config =
+        SupportedStreamConfig::new(1, 16_000, SupportedBufferSize::Unknown, SampleFormat::I16);
+    let mut voice = Held::new(hands, Hold::new(SOURCE, &config).unwrap(), SOURCE);
+    let mut runner = Takes {
+        after_take: [Err("end")].into(),
+        ..Takes::default()
+    };
+    let steps = std::iter::once(Floor::Free)
+        .chain((0..30).map(|_| Floor::Game))
+        .chain([Floor::Back]);
+    let mut ticks = 0;
+    let (_open, input) = mpsc::channel();
+    let error = converse(
+        &mut Visit::new(steps, &[]),
+        &mut runner,
+        &mut instant(),
+        &mut voice,
+        &input,
+        &mut Vec::new(),
+        || {
+            ticks += 1;
+            base + ms(10 * ticks)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "end");
+    assert_eq!(runner.script.recordings, [spoken(400, 600)]);
+    assert!(runner.script.sent.is_empty());
+}
+
+/// Runs until `guest` fails or the input ends, with a clock that advances by `step`
+/// on every reading.
+fn visited(
+    mut guest: Visit,
+    sink: &mut FakeSink,
+    voice: &mut impl Voice,
+    runner: &mut Takes,
+    base: Instant,
+    step: Duration,
+) -> Result<()> {
+    let mut at = base;
+    let mut out = Vec::new();
+    converse(
+        &mut guest,
+        runner,
+        sink,
+        voice,
+        &typed(&[]),
+        &mut out,
+        || {
+            at += step;
+            at
+        },
+    )
+}
+
+#[test]
+fn a_hold_ends_when_a_game_links_and_a_key_still_down_records_nothing() {
+    let base = Instant::now();
+    let mut guest = Visit::new([Floor::Free, Floor::Game], &[]);
+    guest.steps.push_back(Err("end"));
+    let mut voice = hands(base, &[(0, 200)]);
+    let mut runner = Takes::default();
+    visited(guest, &mut instant(), &mut voice, &mut runner, base, ms(10)).unwrap_err();
+    assert!(
+        runner
+            .script
+            .expected
+            .is_some_and(|permit| permit.revoked())
+    );
+    assert!(!voice.busy());
+
+    // The key goes down after the last pass of the game, at 20 ms, and stays down.
+    let guest = Visit::new([Floor::Game, Floor::Back], &[]);
+    let mut voice = hands(base, &[(25, 200)]);
+    let mut runner = Takes::default();
+    visited(guest, &mut instant(), &mut voice, &mut runner, base, ms(10)).unwrap();
+    assert!(runner.script.recordings.is_empty());
+}
+
+#[test]
+fn a_games_speech_is_bounded_and_a_dead_speaker_ends_the_run() {
+    let run = |sink: &mut FakeSink, pcm: Option<Vec<i16>>| {
+        let mut guest = Visit {
+            steps: (0..200).map(|_| Ok(Floor::Game)).collect(),
+            pcm,
+        };
+        guest.steps.push_back(Err("end"));
+        let none = &mut None::<Held<Scripted>>;
+        let runner = &mut Takes::default();
+        visited(guest, sink, none, runner, Instant::now(), ms(1_000))
+            .unwrap_err()
+            .to_string()
+    };
+    let mut stuck = FakeSink::default();
+    assert_eq!(
+        run(&mut stuck, Some(vec![1; 5_000])),
+        "Reply playback stopped making progress. Check the output device and restart."
+    );
+    assert_eq!(stuck.writes, [2_400, 2_400, 200]);
+    // Silence is no stall, but a lost speaker ends even a silent game.
+    assert_eq!(run(&mut FakeSink::default(), None), "end");
+    let mut lost = FakeSink {
+        lost: true,
+        ..FakeSink::default()
+    };
+    assert_eq!(
+        run(&mut lost, None),
+        "The Windows audio output was lost. Check the output device and restart."
+    );
 }

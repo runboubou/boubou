@@ -17,7 +17,7 @@ use queue::Queue;
 
 /// Neither a runner event nor drained playback for this long ends the turn.
 /// The Unix session uses the same bound for requests and playback.
-const STALL: Duration = Duration::from_secs(120);
+pub(in crate::windows) const STALL: Duration = Duration::from_secs(120);
 /// How long the runner may take to report speech in a delivered take. It says
 /// nothing about a take in which it hears none.
 const SPEECH_WAIT: Duration = Duration::from_secs(5);

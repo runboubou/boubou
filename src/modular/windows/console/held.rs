@@ -60,6 +60,9 @@ pub(in crate::windows) trait Voice {
     ) -> Result<Option<Output>>;
     /// A line for the player, reported once.
     fn notice(&mut self) -> Option<&'static str>;
+    /// A game took the runner, or the session was replaced. Drops every edge so far
+    /// and the open hold with its audio. A key still down needs a fresh press.
+    fn discard(&mut self, now: Instant);
 }
 
 /// `None` is no talk key: typed input only.
@@ -84,6 +87,12 @@ impl<V: Voice> Voice for Option<V> {
     fn notice(&mut self) -> Option<&'static str> {
         self.as_mut().and_then(V::notice)
     }
+
+    fn discard(&mut self, now: Instant) {
+        if let Some(voice) = self {
+            voice.discard(now);
+        }
+    }
 }
 
 impl<H: Hands> Voice for Held<H> {
@@ -103,6 +112,15 @@ impl<H: Hands> Voice for Held<H> {
 
     fn notice(&mut self) -> Option<&'static str> {
         self.hands.notice()
+    }
+
+    fn discard(&mut self, now: Instant) {
+        while self.hands.edge(now).is_some() {}
+        if let State::Limited(press) = self.state {
+            self.rearm(press, now);
+        }
+        self.drop_hold();
+        self.muted = false;
     }
 }
 

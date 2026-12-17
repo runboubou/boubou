@@ -73,7 +73,8 @@ def check(exe, work):
         if last not in [b"boubou: " + reason.encode() for reason in reasons]:
             raise AssertionError("run must refuse the installation before it starts")
 
-    refused(command(digest="0" * 64, verb="run"),
+    folders = ["--game-folder", private, "--game-folder", private]
+    refused([*command(digest="0" * 64, verb="run"), *folders],
             "The T1 index does not match the trusted digest.")
     python.write_bytes(b"PYTHON")
     refused(command(verb="run"), "The installed T1 runner does not match the index.")

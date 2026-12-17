@@ -276,10 +276,11 @@ impl Owner {
             && run.endpoint.link_key.is_some()
         {
             match event["session"]["decision_model"].as_str() {
+                // Without a package, the runner itself answers that the model is unavailable.
                 Some("enabled") => ensure!(
                     run.decision
                         .as_mut()
-                        .is_some_and(verify::DecisionTarget::take_ready),
+                        .is_none_or(verify::DecisionTarget::take_ready),
                     "The decision package has not been verified."
                 ),
                 Some("disabled") => self.cancel_decision_check(),

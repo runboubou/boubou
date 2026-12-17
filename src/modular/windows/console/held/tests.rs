@@ -399,3 +399,49 @@ fn an_edge_stamped_after_the_tick_waits_for_a_later_tick() {
     rig.tick(100);
     assert!(rig.held.busy());
 }
+
+#[test]
+fn discarding_drops_the_hold_and_a_fresh_press_works() {
+    let mut rig = rig();
+    rig.press(0);
+    rig.tick(0);
+    rig.capture(0, &speech(samples(ms(200))));
+    rig.tick(200);
+    assert!(rig.held.busy());
+    let permit = rig.permit();
+    rig.held.discard(rig.base + ms(200));
+    assert!(!rig.held.busy() && permit.revoked());
+    // The key goes up and the audio of the dropped hold arrives later.
+    rig.release(250);
+    rig.tick(300);
+    // Both edges of a press that nobody looked at are dropped too.
+    rig.press(310);
+    rig.release(390);
+    rig.held.discard(rig.base + ms(390));
+    assert!(rig.held.hands.edges.is_empty());
+    assert!(rig.runner.recordings.is_empty());
+
+    let pcm = speech(samples(ms(200)));
+    rig.press(400);
+    rig.tick(400);
+    rig.capture(400, &pcm);
+    rig.release(600);
+    rig.tick(600);
+    assert_eq!(rig.runner.recordings, [pcm]);
+}
+
+#[test]
+fn discarding_after_the_limit_re_arms_the_key() {
+    let mut rig = rig();
+    rig.press(0);
+    rig.tick(0);
+    rig.capture(0, &speech(samples(ms(30_000))));
+    for at in (1_000..=30_000).step_by(1_000) {
+        rig.tick(at);
+    }
+    assert_eq!(rig.runner.recordings.len(), 1);
+    rig.held.discard(rig.base + ms(31_000));
+    rig.press(31_100);
+    rig.tick(31_100);
+    assert!(rig.held.busy() && rig.runner.expected.is_some());
+}

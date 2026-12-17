@@ -71,6 +71,15 @@ command says so and takes typed lines only. In Windows Terminal, the key also
 works while another tab of the same window is selected. Shortcuts with Right
 Ctrl count as talking, so use the left one for those.
 
+A game can take the conversation over through its [mailbox](../../../docs/link.md).
+The command watches the usual game folders and every `--game-folder <FOLDER>`.
+When a game links, the current reply or recording stops. Until the game leaves,
+only the game talks, without held speech: Right Ctrl does nothing, and lines
+typed in the console wait, as does Ctrl+Z. If the game goes silent for five
+seconds, for example while it loads a save, the waiting lines go to the private
+conversation, and an earlier Ctrl+Z then ends the run. A second BouBou for the
+same user runs without a game link.
+
 Press left Ctrl+Z, then Enter, to finish the current reply and stop the runner.
 Ctrl+C or closing the window drops the current reply, stops the runner and
 removes its `%TEMP%\boubou-*` work directory. That can take a few seconds. A
@@ -128,8 +137,8 @@ descendant holding a second port. It checks ordinary shutdown, startup
 failure and cancellation, forced cleanup, and runner and host crashes.
 The Realtime cases check 24 kHz session setup, delayed listening, a typed
 reply, and retirement after a refusal, missing or incorrect acknowledgement,
-cancellation or runner exit. One case replaces the session on a loaded runner
-that is briefly busy. In another, the runner stays busy until the host gives up.
+cancellation or runner exit. One case links a game through a real mailbox
+folder. One case replaces the session on a loaded runner that is briefly busy. In another, the runner stays busy until the host gives up.
 The same host starts a fresh session after each failure. The unrelated control process must survive every case.
 
 The verified owner creates a fresh DXGI inventory before each runner launch.

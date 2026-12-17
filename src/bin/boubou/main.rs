@@ -14,13 +14,14 @@ fn main() {
 #[path = "../../modular/windows/mod.rs"]
 mod windows;
 
-/// The parts of the library that the Windows host shares. `boubou run` does not link a
-/// game yet.
+/// The parts of the library that the Windows host shares. The talk key does not reach a
+/// game yet, so some of the link is unused.
 #[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../.."]
 mod shared {
     pub(crate) mod link;
+    pub(crate) mod owner;
     pub(crate) mod trace;
     pub(crate) mod voice;
 }
@@ -54,6 +55,9 @@ fn main() -> std::process::ExitCode {
             /// SHA-256 of the index from a trusted source.
             #[arg(long, value_name = "DIGEST")]
             index_sha256: String,
+            /// Search this additional game data folder for a mailbox. Repeat for several folders.
+            #[arg(long, value_name = "FOLDER")]
+            game_folder: Vec<PathBuf>,
         },
     }
 
@@ -68,8 +72,9 @@ fn main() -> std::process::ExitCode {
             runner,
             index,
             index_sha256,
+            game_folder,
         }) => {
-            return match windows::console::run(&runner, &index, &index_sha256) {
+            return match windows::console::run(&runner, &index, &index_sha256, game_folder) {
                 Ok(()) => ExitCode::SUCCESS,
                 // Ctrl+C, as on macOS and Linux.
                 Err(error) if error.is::<windows::runner::Cancelled>() => ExitCode::from(130),
@@ -84,7 +89,7 @@ fn main() -> std::process::ExitCode {
             // Parser errors can include the argument that failed.
             let _ = writeln!(
                 std::io::stderr(),
-                "Usage: boubou verify <RUNNER> <INDEX> --index-sha256 <DIGEST> [--decision-model <DIR>]\n       boubou run <RUNNER> <INDEX> --index-sha256 <DIGEST>"
+                "Usage: boubou verify <RUNNER> <INDEX> --index-sha256 <DIGEST> [--decision-model <DIR>]\n       boubou run <RUNNER> <INDEX> --index-sha256 <DIGEST> [--game-folder <FOLDER>]..."
             );
             return ExitCode::from(2);
         }
