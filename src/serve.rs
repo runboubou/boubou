@@ -103,6 +103,10 @@ const DRAIN: Duration = Duration::from_millis(500);
 const MAX_WAITING: usize = 8;
 /// How long an audio POST can wait for its turn. Tests wait out the limit.
 const QUEUE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+// The runner enforces these. Discovery publishes them, and a test keeps them equal.
+const MAX_INPUT_CHARS: usize = 4096;
+const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_SECONDS: u64 = 600;
 
 /// A plain or TLS connection.
 trait Stream: Read + Write + Send {}
@@ -327,9 +331,13 @@ impl Api {
             "components": {"stt": stt, "llm": llm, "tts": tts},
             "transcription": {
                 "ready": true, "input_formats": ["wav", "flac", "ogg", "mp3"],
-                "formats": ["json", "text", "verbose_json"], "stream": false, "language_hint": false
+                "formats": ["json", "text", "verbose_json"], "stream": false, "language_hint": false,
+                "max_file_bytes": MAX_FILE_BYTES, "max_body_bytes": upload::MAX_TRANSCRIPTION_BODY,
+                "max_seconds": MAX_SECONDS
             },
-            "queue": null, "speech": null, "realtime": null
+            // Transcription is always permitted here, so the queue is too.
+            "queue": {"max_waiters": MAX_WAITING, "max_wait_seconds": QUEUE_WAIT.as_secs()},
+            "speech": null, "realtime": null
         });
         if let Some(list) = &self.voices {
             let catalog =
@@ -338,7 +346,8 @@ impl Api {
             result["speech"] = json!({
                 "ready": true, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
                 "stream": true, "strict_voice": true, "voice_selection": catalog["voices"].as_array().is_some_and(|v| v.len() > 1),
-                "default_voice": first
+                "default_voice": first, "max_input_chars": MAX_INPUT_CHARS,
+                "max_body_bytes": upload::MAX_SPEECH_BODY
             });
             result["realtime"] = json!({
                 "ready": true, "sample_rate_hz": 24000, "tools": self.profile.tools,
@@ -4935,6 +4944,14 @@ mod tests {
         assert_eq!(public["state"], "busy");
         assert_eq!(public["realtime"]["decision_model"], true);
         assert_eq!(public["speech"]["default_voice"], "default");
+        assert_eq!(public["speech"]["max_input_chars"], 4096);
+        assert_eq!(public["speech"]["max_body_bytes"], 65536);
+        assert_eq!(public["transcription"]["max_file_bytes"], 26214400);
+        assert_eq!(public["transcription"]["max_body_bytes"], 27262976);
+        assert_eq!(public["transcription"]["max_seconds"], 600);
+        let queue = serde_json::json!({"max_waiters": 8, "max_wait_seconds": QUEUE_WAIT.as_secs()});
+        assert_eq!(public["queue"], queue);
+        assert!(public["realtime"].get("max_message_bytes").is_none());
         api.voices = Some(r#"{"voices":[{"id":"aiden"}]}"#.into());
         api.profile.id = "kitten-tts:mini-0.8";
         let single = api.capabilities("idle");
@@ -4948,6 +4965,25 @@ mod tests {
         assert!(private["realtime"].is_null());
         assert!(private["speech"].is_null());
         assert_eq!(private["transcription"]["ready"], true);
+        assert_eq!(private["transcription"]["max_seconds"], 600);
+        // Transcription stays permitted, and so does its queue.
+        assert_eq!(private["queue"], queue);
+    }
+
+    #[test]
+    fn discovery_publishes_the_limits_the_runner_enforces() {
+        let runner = include_str!("../packaging/qwen/voice.py");
+        let value = |name: &str| {
+            let line = runner
+                .lines()
+                .find(|line| line.trim_start().starts_with(&format!("{name} = ")))
+                .unwrap_or_else(|| panic!("voice.py sets {name}"));
+            line.split('=').nth(1).unwrap().trim().to_string()
+        };
+        assert_eq!(value("MAX_INPUT_CHARS"), MAX_INPUT_CHARS.to_string());
+        assert_eq!(value("MAX_FILE_BYTES"), "25 * 1024 * 1024");
+        assert_eq!(MAX_FILE_BYTES, 25 * 1024 * 1024);
+        assert_eq!(value("MAX_SECONDS"), MAX_SECONDS.to_string());
     }
 
     #[test]
