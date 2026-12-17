@@ -107,7 +107,9 @@ const DRAIN: Duration = Duration::from_millis(500);
 /// Audio POSTs that can wait behind the active one.
 const MAX_WAITING: usize = 8;
 /// How long an audio POST can wait for its turn. Tests wait out the limit.
-const QUEUE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+const QUEUE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { RELEASE_QUEUE_WAIT });
+/// The seconds [`QUEUE_WAIT`] lasts outside tests, which discovery reports.
+const RELEASE_QUEUE_WAIT: u64 = 30;
 // The runner enforces these. Discovery publishes them, and a test keeps them equal.
 const MAX_INPUT_CHARS: usize = 4096;
 const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
@@ -2460,6 +2462,7 @@ mod tests {
     use super::*;
     use crate::audio::Device;
 
+    mod openapi;
     mod revocation;
     mod uploads;
 

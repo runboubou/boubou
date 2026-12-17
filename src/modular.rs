@@ -692,7 +692,7 @@ fn public_voices(
 /// What `GET /v1/audio/voices` answers for a model: the voices a text to read aloud can name,
 /// first the one that reads when none is named. Qwen3-TTS offers its built-in speakers.
 /// Every other model offers the one voice it starts with.
-fn voices(id: &str, voice: Option<&profiles::Voice>) -> String {
+pub(crate) fn voices(id: &str, voice: Option<&profiles::Voice>) -> String {
     let named = |name: &str, speaks: &[&str]| {
         let languages: Vec<_> = speaks
             .iter()

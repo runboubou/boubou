@@ -60,7 +60,7 @@ curl -fsS http://127.0.0.1:2682/v1/audio/transcriptions \
 
 </details>
 
-See `API.md` for connections and authentication. Apps that communicate through local files can use the mailbox described in `docs/link.md`.
+See `API.md` for connections and authentication, and `docs/openapi.json` for an OpenAPI 3.1 description of the same routes and their failures. Apps that communicate through local files can use the mailbox described in `docs/link.md`.
 
 ## Voice as an interface
 
