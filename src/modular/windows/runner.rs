@@ -82,8 +82,23 @@ fn retire(job: &Job) -> Result<()> {
     Ok(())
 }
 
+/// The caller asked the runner to stop, and it did.
+#[derive(Debug)]
+pub(crate) struct Cancelled(&'static str);
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
 fn check_startup(cancelled: &AtomicBool) -> Result<()> {
-    ensure!(!cancelled.load(Ordering::Acquire), "T1 startup cancelled.");
+    ensure!(
+        !cancelled.load(Ordering::Acquire),
+        Cancelled("T1 startup cancelled.")
+    );
     Ok(())
 }
 
@@ -426,7 +441,7 @@ impl Child {
     fn check(&self, watcher: &JoinHandle<Result<()>>) -> Result<()> {
         ensure!(
             !self.cancelled.load(Ordering::Acquire),
-            "T1 session cancelled."
+            Cancelled("T1 session cancelled.")
         );
         ensure!(
             !self.stopping() && !watcher.is_finished() && matches!(self.process.wait(0), Ok(None)),

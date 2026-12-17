@@ -2,6 +2,7 @@
 
 mod clock;
 pub(in crate::windows) mod held;
+mod interrupt;
 pub(in crate::windows) mod key;
 pub(in crate::windows) mod live;
 pub(in crate::windows) mod mic;
@@ -129,16 +130,18 @@ fn talk_key() -> Result<(cpal::Stream, held::Held<live::Live>), &'static str> {
 
 /// Verifies and starts the installed runner, then talks with it until the
 /// typed input ends. Without a microphone the conversation is typed only. The
-/// job ends the runner tree if this process is killed.
+/// job ends the runner tree if this process is killed. Ctrl+C stops the runner
+/// and returns `Cancelled`.
 #[cfg(windows)]
 pub(crate) fn run(root: &std::path::Path, index: &std::path::Path, pin: &str) -> Result<()> {
     use super::{playback::Speaker, runner::Owner, turn::playback};
     use std::{sync::mpsc, thread, time::Duration};
 
+    let stop = interrupt::watch()?;
     let mut status = io::stderr();
     let _ = writeln!(status, "Starting the T1 runner.");
     let mut owner = Owner::default();
-    owner.start(root, index, pin, false, Default::default())?;
+    owner.start(root, index, pin, false, stop)?;
     // Find a missing output device before the long model load.
     let mut speaker = Speaker::open().map_err(playback)?;
     owner.connect(Duration::from_secs(300))?;

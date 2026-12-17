@@ -618,6 +618,8 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         _ => None,
     };
     if let Some(expected) = expected_error {
+        let cancelled = result.as_ref().is_err_and(|error| error.is::<Cancelled>());
+        assert_eq!(cancelled, name == "session-cancelled");
         failure(result, expected, secrets);
         return Ok(());
     }
@@ -889,6 +891,7 @@ fn owner_fixture() -> Result<()> {
             })
             .unwrap_err();
         assert_eq!(format!("{error:#}"), expected);
+        assert_eq!(error.is::<Cancelled>(), name == "selection-cancelled");
         assert!(owner.check().is_err());
         assert!(!OCCUPIED.load(Ordering::Acquire));
         assert!(!Path::new(name).join("calls").exists());
