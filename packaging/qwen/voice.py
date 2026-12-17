@@ -1098,6 +1098,7 @@ def read_aloud():
     from starlette.datastructures import UploadFile
     from starlette.exceptions import HTTPException as StarletteHTTPException
     from starlette.formparsers import MultiPartException
+    from starlette.requests import ClientDisconnect
     from speech_to_speech.api.openai_realtime import server
     from speech_to_speech.pipeline.console import console
     from speech_to_speech.pipeline.events import ResponseFailedEvent
@@ -1146,6 +1147,10 @@ def read_aloud():
     def unsettled():
         return invalid(None, f"The voice was still finishing earlier work after a {IDLE_PATIENCE}-second wait. "
                        "Try again later.", "runner_unavailable", 503)
+
+    def departed():
+        # Nobody reads this. It keeps an ordinary departure out of the failure log.
+        return invalid(None, "The client left before the request was complete.")
 
     def failure(request, error):
         # Anything a route did not answer itself. Starlette logs the exception after this reply.
@@ -1349,6 +1354,8 @@ def read_aloud():
             try:
                 body = (await request.body()).decode("utf-8")
                 pairs = json.loads(body, object_pairs_hook=tuple)
+            except ClientDisconnect:
+                return departed()
             except (ValueError, RecursionError):
                 pairs = None
             if not isinstance(pairs, tuple):
@@ -1434,6 +1441,8 @@ def read_aloud():
                 return invalid(None, "Send the recording as multipart/form-data.", "unsupported_media_type", 415)
             try:
                 form = await request.form()
+            except ClientDisconnect:
+                return departed()
             # Starlette's own exception, which FastAPI's subclasses.
             except (MultiPartException, StarletteHTTPException):
                 return invalid(None, "Send valid multipart/form-data with one file part.")
@@ -1492,8 +1501,7 @@ def read_aloud():
                     # recognizer.
                     return await asyncio.to_thread(transcribe, file.file, wanted, left)
                 except Abandoned:
-                    # Nobody is left to read this.
-                    return invalid(None, "The client left before recognition.")
+                    return departed()
                 finally:
                     watcher.cancel()
             finally:
