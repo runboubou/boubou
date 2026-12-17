@@ -268,6 +268,10 @@ struct ReplyTo {
     tools: Vec<String>,
     choice: Option<ToolChoice>,
     correction: bool,
+    /// Whether this answers an event the app reported rather than the player.
+    event: bool,
+    /// Whether this follows the result of an action, which already answered the turn.
+    after_action: bool,
 }
 
 fn session_settings(hello: &Hello, engine: &str) -> Value {
@@ -1196,6 +1200,8 @@ impl Epoch {
             tools,
             choice,
             correction: false,
+            event: false,
+            after_action: false,
         }))
     }
 
@@ -1402,6 +1408,7 @@ impl Epoch {
                 tools: Vec::new(),
                 choice: None,
                 correction: false,
+                after_action: true,
                 ..call
             })),
             Ending::Refused => self.refused(call),
@@ -1432,6 +1439,22 @@ impl Epoch {
             r#gen,
             text,
         });
+    }
+
+    /// End a turn that got no answer. The player hears a no_answer line, while the reply
+    /// to an event the app reported ends with an empty final say, unheard and unseen.
+    /// After an action, asking again could repeat it: a completed follow-up leaves the
+    /// turn its last line, and a failed one may have streamed part of a line, so it ends
+    /// with an empty final say.
+    fn unanswered(&mut self, reply: ReplyTo, failed: bool) {
+        if reply.after_action && !failed {
+            return;
+        }
+        if reply.event || reply.after_action {
+            self.say(reply.turn, reply.r#gen, String::new(), true);
+        } else {
+            self.fallback(reply.turn, reply.r#gen, 0);
+        }
     }
 
     /// A `say` of a speech turn carries what was heard.
@@ -1511,6 +1534,8 @@ impl Epoch {
                         tools: Vec::new(),
                         choice: None,
                         correction: false,
+                        event: true,
+                        after_action: false,
                     }));
                     return;
                 }
@@ -1840,12 +1865,20 @@ impl Epoch {
         if !silent {
             self.say(reply.turn.clone(), reply.r#gen, text, true);
         }
+        // The reply, while nothing has answered its turn yet.
+        let mut left = Some(reply);
         if let Some((call, name, arguments)) = calls.next() {
+            let reply = left.take().expect("the reply is still open");
             match serde_json::from_str(&arguments) {
-                _ if ambiguous => self.output(&call, "refused: ambiguous call ID", out, now),
+                _ if ambiguous => {
+                    self.output(&call, "refused: ambiguous call ID", out, now);
+                    left = Some(reply);
+                }
                 _ if !reply.tools.contains(&name) => {
                     self.output(&call, "refused: tool was not offered", out, now);
-                    if !reply.tools.is_empty() {
+                    if reply.tools.is_empty() {
+                        left = Some(reply);
+                    } else {
                         self.refused(reply);
                     }
                 }
@@ -1880,12 +1913,16 @@ impl Epoch {
         for (call, ..) in calls {
             self.output(&call, "refused: one action at a time", out, now);
         }
+        // Text already ended the turn. Without text or a call to retry or forward, nothing would.
+        if silent && let Some(reply) = left {
+            self.unanswered(reply, false);
+        }
     }
 
     /// A runner error or a reply that does not come fails the turn, not the link.
     fn fail(&mut self, response: ReplyTo, out: &mut Out) {
         out.shown.push(Shown::ReplyDone);
-        self.fallback(response.turn, response.r#gen, 0);
+        self.unanswered(response, true);
     }
 }
 
