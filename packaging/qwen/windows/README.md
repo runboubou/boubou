@@ -72,8 +72,11 @@ works while another tab of the same window is selected. Shortcuts with Right
 Ctrl count as talking, so use the left one for those.
 
 Press left Ctrl+Z, then Enter, to finish the current reply and stop the runner.
-Ctrl+C also ends the runner and its processes, but may leave a
-`%TEMP%\boubou-*` work directory behind.
+Ctrl+C or closing the window drops the current reply, stops the runner and
+removes its `%TEMP%\boubou-*` work directory. That can take a few seconds. A
+second Ctrl+C ends everything at once and may leave the directory behind. So
+may signing out, shutting down, or a window that Windows closes before the
+runner has stopped.
 
 ### Optional action decisions
 

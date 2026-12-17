@@ -618,6 +618,8 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         _ => None,
     };
     if let Some(expected) = expected_error {
+        let cancelled = result.as_ref().is_err_and(|error| error.is::<Cancelled>());
+        assert_eq!(cancelled, name == "session-cancelled");
         failure(result, expected, secrets);
         return Ok(());
     }
@@ -889,6 +891,7 @@ fn owner_fixture() -> Result<()> {
             })
             .unwrap_err();
         assert_eq!(format!("{error:#}"), expected);
+        assert_eq!(error.is::<Cancelled>(), name == "selection-cancelled");
         assert!(owner.check().is_err());
         assert!(!OCCUPIED.load(Ordering::Acquire));
         assert!(!Path::new(name).join("calls").exists());
@@ -940,10 +943,24 @@ fn owner_fixture() -> Result<()> {
         match name {
             "plain" => drop(std::mem::take(&mut owner)),
             "failure" | "crash" => assert!(owner.check().is_err()),
-            "cancel" | "stuck" => {
+            "cancel" => {
                 cancelled.store(true, Ordering::Release);
                 wait(&case.join("retired"))?;
-                assert_eq!(owner.stop().is_err(), name == "stuck");
+                owner.stop()?;
+            }
+            "stuck" => assert!(owner.stop().is_err()),
+            "loading" | "closing" => {
+                let cancel = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(500));
+                    cancelled.store(true, Ordering::Release);
+                });
+                if name == "loading" {
+                    let error = owner.connect(Duration::from_secs(30)).unwrap_err();
+                    assert!(error.is::<Cancelled>(), "{error:#}");
+                } else {
+                    owner.stop()?;
+                }
+                cancel.join().unwrap();
             }
             "host" => bail!("The host should have been terminated."),
             name if name.starts_with("session-") => session_fixture(&mut owner, case, cancelled)?,

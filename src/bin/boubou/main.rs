@@ -58,6 +58,8 @@ fn main() -> std::process::ExitCode {
         }) => {
             return match windows::console::run(&runner, &index, &index_sha256) {
                 Ok(()) => ExitCode::SUCCESS,
+                // Ctrl+C, as on macOS and Linux.
+                Err(error) if error.is::<windows::runner::Cancelled>() => ExitCode::from(130),
                 Err(error) => {
                     let _ = writeln!(std::io::stderr(), "boubou: {error}");
                     ExitCode::FAILURE
