@@ -124,6 +124,13 @@ pub(in crate::windows) struct Link {
     gone: Arc<AtomicBool>,
 }
 
+impl Link {
+    /// Hands one message to the console. False once the console is gone.
+    pub(in crate::windows) fn send(&self, key: Key) -> bool {
+        self.keys.send(key).is_ok()
+    }
+}
+
 /// Connects a key thread to the console.
 pub(in crate::windows) fn link() -> (Link, Keys) {
     let (tx, rx) = mpsc::channel();
@@ -148,7 +155,7 @@ pub(in crate::windows) fn watch(
     let mut previous = None;
     while !link.gone.load(Ordering::Relaxed) {
         let sample = read();
-        if !gate.step(sample, previous, &mut |key| link.keys.send(key).is_ok()) {
+        if !gate.step(sample, previous, &mut |key| link.send(key)) {
             return;
         }
         previous = Some(sample.after);

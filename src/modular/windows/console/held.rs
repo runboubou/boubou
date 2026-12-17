@@ -108,6 +108,10 @@ impl<H: Hands> Held<H> {
         }
     }
 
+    pub(in crate::windows) fn hands(&self) -> &H {
+        &self.hands
+    }
+
     /// A hold is open or its recording is unsent. Typed input waits meanwhile.
     pub(in crate::windows) fn busy(&self) -> bool {
         matches!(self.state, State::Holding(_) | State::Released(_))
