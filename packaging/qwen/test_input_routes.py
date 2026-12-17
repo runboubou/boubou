@@ -202,6 +202,50 @@ async def link_holds():
     assert not state.current_input_item_id and not state.pending_input_terminals
 
 
+async def manual_turns():
+    """With turn detection off, only the client ends a turn and asks for its reply."""
+    manual = {"type": "realtime", "audio": {"input": {"turn_detection": None}}}
+    manual = {"type": "session.update", "session": manual}
+    runner = Runner()
+    await runner.dispatch(manual)
+    await runner.dispatch({"type": "input_audio_buffer.commit", "event_id": "empty"})
+    await runner.append(1000, 511)  # Less than one VAD chunk.
+    await runner.dispatch({"type": "input_audio_buffer.commit", "event_id": "short"})
+    await runner.append(1000, 4 * 512 - 511)  # 128 ms is enough when the client ends the turn.
+    await runner.append(0, 2 * 16000)  # A pause does not end it.
+    await runner.append(-1000, 4 * 512 + 37)
+    await runner.dispatch({"type": "input_audio_buffer.commit"})
+    sent = [event for call in runner.transport.send_events.await_args_list for event in call.args[0]]
+    assert [event.type for event in sent] == ["session.updated", "error", "error"], sent
+    for error, event_id in zip(sent[1:], ["empty", "short"]):
+        assert "input_audio_buffer_commit_empty" in (error.error.type, error.error.code), error
+        assert error.error.event_id == event_id, error
+    (turn,), wire = runner.run()
+    np.testing.assert_array_equal(
+        turn.audio[turn.audio != 0], np.repeat([1000 / 32768, -1000 / 32768], [4 * 512, 4 * 512 + 37])
+    )
+    wire.extend(runner.service.dispatch_pipeline_event(runner.session, TranscriptionCompletedEvent(
+        transcript="Held.", turn_id=turn.turn_id, turn_revision=turn.turn_revision)))
+    committed = [event.item_id for event in wire if event.type == "input_audio_buffer.committed"]
+    assert len(committed) == 1, wire
+    speech = {"input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped"}
+    assert not speech & {event.type for event in wire}, wire  # The client marks its own speech.
+    assert runner.service.text_prompt_queue.empty()  # No automatic reply.
+    await runner.dispatch({"type": "response.create"})
+    request = runner.service.text_prompt_queue.get_nowait()
+    assert request.turn_id == turn.turn_id and runner.service.text_prompt_queue.empty(), request
+    # Back to automatic: input never committed is dropped, and the VAD ends turns again.
+    runner = Runner()
+    await runner.dispatch(manual)
+    await runner.append(1000, 16 * 512)
+    automatic = {"type": "realtime", "audio": {"input": {"turn_detection": {"type": "server_vad"}}}}
+    await runner.dispatch({"type": "session.update", "session": automatic})
+    await runner.append(-1000, 16 * 512)
+    await runner.dispatch(BOUNDARY)
+    (turn,), _ = runner.run()
+    np.testing.assert_array_equal(turn.audio[turn.audio != 0], np.full(16 * 512, -1000 / 32768))
+
+
 def check_marked_items(voice):
     voice["preserve_qwen_user_turns"]()
     chat = Chat(10)
@@ -1028,6 +1072,7 @@ if __name__ == "__main__":
     for soft_ended in (False, True):
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
+    asyncio.run(manual_turns())
     check_provider(voice)
     from speech_to_speech.api.openai_realtime import server
     with (patch.object(server, "create_app", server.create_app),
