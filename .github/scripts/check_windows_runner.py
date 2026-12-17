@@ -20,6 +20,7 @@ from tempfile import TemporaryDirectory
 SESSION_CASES = (
     "session-typed",
     "session-interrupt",
+    "session-held",
     "session-delayed",
     "session-refused", "session-after-refused",
     "session-withheld", "session-after-withheld",
@@ -192,6 +193,29 @@ def websocket_fixture(sock, stop, case, key, link):
                     (case / "turn-started").touch()
                     await expect_disconnect()
                     return
+                if name == "session-held":
+                    # A tap cancels the reply and sends nothing. The held take
+                    # that follows is heard and answered.
+                    await send("response.created", response={"id": "fixture-cut", "status": "in_progress"})
+                    part = dict(response_id="fixture-cut", item_id="fixture-message",
+                                output_index=0, content_index=0)
+                    pcm = struct.pack("<100h", *[5] * 100)
+                    await send("response.output_audio.delta", delta=base64.b64encode(pcm).decode(), **part)
+                    await send("response.output_audio_transcript.delta", delta="One", **part)
+                    assert await receive() == {"type": "response.cancel"}
+                    count("cancels")
+                    pcm = struct.pack("<10h", *[9] * 10)
+                    await send("response.output_audio.delta", delta=base64.b64encode(pcm).decode(), **part)
+                    await send("response.done", response={"id": "fixture-cut", "status": "cancelled"})
+                    await append([i % 200 + 1 for i in range(8000)])
+                    assert await receive() == {"type": "boubou.input_audio_boundary"}
+                    count("recordings")
+                    await send("conversation.item.input_audio_transcription.completed",
+                               item_id="fixture-heard", content_index=0,
+                               transcript=" Count to two. ")
+                    await answer()
+                    count("heard")
+                    continue
                 if name == "session-interrupt":
                     # The key is pressed during the reply. The host cancels it once
                     # and drops its late output.
@@ -399,10 +423,13 @@ def exercise(case, host):
             assert not (case / "recordings").exists()
         if name == "session-recording":
             assert (case / "recordings").read_bytes() == b"xx"
+        if name == "session-held":
+            assert (case / "recordings").read_bytes() == b"x"
+        if name in ("session-recording", "session-held"):
             assert (case / "heard").read_bytes() == b"x"
         else:
             assert not (case / "heard").exists()
-        if name == "session-interrupt":
+        if name in ("session-interrupt", "session-held"):
             assert (case / "cancels").read_bytes() == b"x"
         else:
             assert not (case / "cancels").exists()
