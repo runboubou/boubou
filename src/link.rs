@@ -2253,6 +2253,31 @@ impl Game {
         link.ready = ready;
     }
 
+    /// The microphone has stopped for good. Later games link without held speech. A linked
+    /// game is told so by a new welcome on its epoch, or by the one that ends its setup.
+    #[cfg(any(windows, test))]
+    pub(crate) fn voice_lost(&mut self) {
+        let link = &mut self.link;
+        if let Ready::Talk { voice, .. } = &mut link.ready {
+            *voice = false;
+        }
+        let Some(epoch) = &mut link.epoch else {
+            return;
+        };
+        if epoch.welcome.voice != Some(true) {
+            return;
+        }
+        epoch.welcome.voice = Some(false);
+        // A welcome held back for a paused game would still offer voice.
+        let held = epoch
+            .waiting
+            .iter()
+            .any(|body| matches!(body, Body::Welcome(welcome) if welcome.error.is_none()));
+        if epoch.talking && (held || !epoch.configuring()) {
+            epoch.queue(Body::Welcome(epoch.welcome.clone()));
+        }
+    }
+
     pub fn linked(&self) -> bool {
         self.linked.is_some()
     }

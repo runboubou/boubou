@@ -346,3 +346,12 @@ fn a_key_thread_gone_mid_hold_discards_it() {
     assert!(bench.runner.recordings.is_empty());
     assert!(!bench.held.busy());
 }
+
+#[test]
+fn a_failed_microphone_counts_as_stopped() {
+    let mut bench = Bench::new(ms(0));
+    assert!(!Voice::stopped(&bench.held));
+    bench.fail();
+    assert!(Voice::stopped(&bench.held));
+    assert!(!Voice::stopped(&None::<Held<Live>>));
+}

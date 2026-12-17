@@ -33,6 +33,10 @@ pub(in crate::windows) trait Hands {
     fn feed(&mut self, hold: &mut Hold, press: Press, now: Instant);
     /// A line for the player, reported once.
     fn notice(&mut self) -> Option<&'static str>;
+    /// The microphone has stopped for good. Only a restart opens it again.
+    fn stopped(&self) -> bool {
+        false
+    }
 }
 
 /// A shorter recording, 150 ms at 16 kHz, is a tap. The runner hears no speech in it and
@@ -67,6 +71,10 @@ pub(in crate::windows) trait Voice {
     /// A game took the runner, or the session was replaced. Drops every edge so far
     /// and the open hold with its audio. A key still down needs a fresh press.
     fn discard(&mut self, now: Instant);
+    /// The microphone has stopped for good, so held speech cannot work until a restart.
+    fn stopped(&self) -> bool {
+        false
+    }
 }
 
 /// `None` is no talk key: typed input only.
@@ -90,6 +98,10 @@ impl<V: Voice> Voice for Option<V> {
 
     fn notice(&mut self) -> Option<&'static str> {
         self.as_mut().and_then(V::notice)
+    }
+
+    fn stopped(&self) -> bool {
+        self.as_ref().is_some_and(V::stopped)
     }
 
     fn discard(&mut self, now: Instant) {
@@ -116,6 +128,10 @@ impl<H: Hands> Voice for Held<H> {
 
     fn notice(&mut self) -> Option<&'static str> {
         self.hands.notice()
+    }
+
+    fn stopped(&self) -> bool {
+        self.hands.stopped()
     }
 
     fn discard(&mut self, now: Instant) {
