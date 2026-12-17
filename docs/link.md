@@ -173,7 +173,7 @@ Allow **5,120 ASCII JSON characters in total** for each of the following pairs. 
 - `hello` charges `instructions` plus the complete `tools` array, including unselected tools.
 - `ask` charges `instructions` plus `input`.
 
-Count the string quotes, escapes, array brackets, schema keys and all other JSON punctuation inside those two values. Exclude the enclosing message, field names for the pair and line ending. For example, `"A\n\ud83d\ude00"` costs 17 characters and `[]` costs 2. Sending a different escape for the same text does not change the charge.
+Count the string quotes, escapes, array brackets, schema keys and all other JSON punctuation inside those two values. Exclude the enclosing message, field names for the pair and line ending. For example, `"A\n\ud83d\ude00"` costs 17 characters and `[]` costs 2. Sending a different escape for the same text does not change the charge. BouBou may respell numbers and charges its own spelling, so use small integers or short decimals in tool schemas.
 
 This budgets one token per charged character, leaving 3,072 of the [8,192-token T1 context](https://github.com/runboubou/boubou/issues/181) for formatting, runtime rules, other inputs, history and the reply. Actual token counts depend on the model. Keep state, turns and history small too. BouBou never shortens a value to fit. An oversized hello gets `welcome.error.code` `too_long` and a one-line fix. An oversized request gets `answer` with `status` `failed` and `reason` `too_long`.
 
