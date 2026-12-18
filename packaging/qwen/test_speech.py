@@ -14,7 +14,7 @@ from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("NLTK_DATA", str(Path(sys.executable).resolve().parents[1] / "nltk_data"))
@@ -70,6 +70,39 @@ def check_transcript():
         console.print("[yellow]USER: ", "[bold]multi[/bold]", end="?")
         console.print("ordinary [/red]", end=".")
         assert output.getvalue() == "ordinary!USER:  multi?ordinary [/red]."
+
+
+def check_clone_whisper(load_whisper):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        cache, work = root / "cache", root / "work"
+        work.mkdir()
+        names = ("whisper-large-v3-turbo", "whisper-large-v3")
+        found = {name: Path(name) for name in names}
+        for name, unique in zip(names, ("weights.safetensors", "tokenizer.json")):
+            snapshot = cache / found[name]
+            snapshot.mkdir(parents=True)
+            (snapshot / unique).write_text(name)
+            (snapshot / "config.json").write_text(name)
+            (snapshot / "README.md").write_text(name)
+
+        loader = Mock(return_value=object())
+        generate = ModuleType("mlx_audio.stt.generate")
+        generate.load_model = loader
+        with patch.dict(sys.modules, {"mlx_audio": ModuleType("mlx_audio"),
+                                      "mlx_audio.stt": ModuleType("mlx_audio.stt"),
+                                      "mlx_audio.stt.generate": generate,
+                                      "mlx_audio.tts": None, "mlx_audio.tts.utils": None,
+                                      "mlx_lm": None, "speech_to_speech.LLM": None}):
+            model = load_whisper(cache, found, work)
+
+        target = work / "whisper"
+        loader.assert_called_once_with(str(target))
+        assert model is loader.return_value
+        assert (target / "weights.safetensors").read_text() == names[0]
+        assert (target / "tokenizer.json").read_text() == names[1]
+        assert (target / "config.json").read_text() == names[0]
+        assert (target / "README.md").read_text() == names[0]
 
 
 def record(folder, name, pitch=200):
@@ -873,6 +906,7 @@ if __name__ == "__main__":
         named = "configure_server" in entry
         if named:
             assert all(entry[key] is None for key in ("CLONES", "CLONER", "OWN", "VOXCPM", "OMNIVOICE"))
+            check_clone_whisper(entry["load_clone_whisper"])
             record(Path(directory), "private")
             record(Path(directory), "ryan")
             lookup = Mock(wraps=entry["cloned"])
