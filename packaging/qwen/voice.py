@@ -1017,12 +1017,15 @@ def end_input_on_request():
     ignores audio until the client clears or commits.
     """
     import base64
+    from contextvars import ContextVar
     from fractions import Fraction
 
     import numpy as np
     from speech_to_speech.api.openai_realtime import runtime_config, service, websocket_router as router
     from speech_to_speech.api.openai_realtime.handlers.audio import CHUNK_SIZE_BYTES, PIPELINE_SAMPLE_RATE
-    from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
+    from speech_to_speech.pipeline.events import (
+        AudioInputCompletedEvent, SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent,
+    )
     from speech_to_speech.pipeline.messages import VADAudio
     from speech_to_speech.pipeline.speculative_turns import TurnPhase
     from speech_to_speech.VAD.vad_handler import VADHandler
@@ -1042,16 +1045,43 @@ def end_input_on_request():
         audio_input = config.session.audio.input
         return audio_input.turn_detection is None and "turn_detection" in audio_input.model_fields_set
 
-    # In manual mode only the client asks for a reply.
-    RuntimeConfig.create_response_enabled = property(lambda config: not manual(config) and create.fget(config))
+    # Suppress automatic replies only while handling this manual item's completion.
+    completing_manual = ContextVar("boubou_completing_manual", default=None)
+    RuntimeConfig.create_response_enabled = property(
+        lambda config: completing_manual.get() is not config and not manual(config) and create.fget(config)
+    )
 
     def pipeline_route(service, session_id, event, *args, **kwargs):
-        sent = pipeline(service, session_id, event, *args, **kwargs)
-        if not sent or not manual(service._state(session_id).runtime_config):
+        if not isinstance(event, (
+                SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent, AudioInputCompletedEvent)):
+            return pipeline(service, session_id, event, *args, **kwargs)
+        state = service._state(session_id)
+        turn_id = getattr(event, "turn_id", None)
+        revision = getattr(event, "turn_revision", None)
+        item_id = state.input_item_by_turn_revision.get((turn_id, revision)) if turn_id is not None else None
+        item = state.input_items.get(item_id)
+        if isinstance(event, (TranscriptionCompletedEvent, AudioInputCompletedEvent)) and getattr(
+                item, "_boubou_manual_commit", False):
+            token = completing_manual.set(state.runtime_config)
+            try:
+                sent = pipeline(service, session_id, event, *args, **kwargs)
+            finally:
+                completing_manual.reset(token)
+        else:
+            sent = pipeline(service, session_id, event, *args, **kwargs)
+        if not getattr(event, "_boubou_manual_commit", False):
             return sent
-        # The client marks its own speech. Its item still opens and commits as usual.
+        if isinstance(event, SpeechStartedEvent):
+            item_id = state.input_item_by_turn_revision.get((turn_id, revision)) if turn_id is not None else None
+            item = state.input_items.get(item_id)
+            if item is not None and any(
+                    response.type == "input_audio_buffer.speech_started" and response.item_id == item_id
+                    for response in sent):
+                item._boubou_manual_commit = True
+        # Filter only this item's synthetic notifications, not a preceding turn's terminal.
         speech = ("input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped")
-        return [item for item in sent if item.type not in speech]
+        return [response for response in sent if not (
+            response.type in speech and getattr(response, "item_id", None) == item_id)]
 
     def flush(unit, session_id, config):
         service = unit.service
@@ -1191,11 +1221,14 @@ def end_input_on_request():
         vad._notify_streaming_turn(turn_id, revision)
         vad._stream_audio_chunk(pcm, speech_active=True)
         if vad.text_output_queue:
-            vad.text_output_queue.put(SpeechStartedEvent(
-                audio_start_ms=start_ms, turn_id=turn_id, turn_revision=revision, interrupt_response=False))
-            vad.text_output_queue.put(SpeechStoppedEvent(
+            started = SpeechStartedEvent(
+                audio_start_ms=start_ms, turn_id=turn_id, turn_revision=revision, interrupt_response=False)
+            stopped = SpeechStoppedEvent(
                 duration_s=len(audio) / vad.sample_rate, audio_end_ms=end_ms, turn_id=turn_id,
-                turn_revision=revision))
+                turn_revision=revision)
+            started._boubou_manual_commit = stopped._boubou_manual_commit = True
+            vad.text_output_queue.put(started)
+            vad.text_output_queue.put(stopped)
         # Final at once: no reopen grace, and no later speech can reopen it.
         with turns._condition:
             turns.segment_finalized(end_ms)

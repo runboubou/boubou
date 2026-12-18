@@ -351,6 +351,8 @@ async def manual_completion_after_auto(completion_type, create_response):
         "input": {"turn_detection": automatic}}}})
     assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
     (turn,), wire = runner.run()
+    speech = {"input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped"}
+    assert not speech & {event.type for event in wire}, wire
     fields = {"turn_id": turn.turn_id, "turn_revision": turn.turn_revision}
     if completion_type is TranscriptionCompletedEvent:
         completion = completion_type(transcript="Manual words.", **fields)
@@ -362,6 +364,10 @@ async def manual_completion_after_auto(completion_type, create_response):
     committed = [event.item_id for event in wire if event.type == "input_audio_buffer.committed"]
     assert len(committed) == 1, committed
     assert committed[0] in runner.chat.item_ids(), runner.chat.item_ids()
+    assert runner.service._state(runner.session).runtime_config.create_response_enabled
+    await runner.dispatch({"type": "response.create"})
+    request = runner.service.text_prompt_queue.get_nowait()
+    assert request.turn_id == turn.turn_id and runner.service.text_prompt_queue.empty()
 
 
 async def committed_manual_transcription_after_auto():
@@ -379,7 +385,8 @@ async def automatic_completions_still_reply():
         runner = Runner()
         await runner.append(1000, 16 * 512)
         await runner.dispatch(BOUNDARY)
-        (turn,), _ = runner.run()
+        (turn,), wire = runner.run()
+        assert any(event.type == "input_audio_buffer.speech_started" for event in wire), wire
         fields = {"turn_id": turn.turn_id, "turn_revision": turn.turn_revision}
         if completion_type is TranscriptionCompletedEvent:
             completion = completion_type(transcript="Automatic words.", **fields)
