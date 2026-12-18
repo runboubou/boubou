@@ -890,19 +890,18 @@ def runner_access(key):
 
 
 def print_literally():
-    """Keep the conversation transcript from failing on text that looks like Rich markup.
-
-    The pinned handlers print each heard and spoken text inside a Rich markup string, so a reply
-    or reading with an unmatched closing tag such as "[/red]" would fail before or after it reaches
-    the voice. Print a line that is not valid markup without any formatting instead, tags included.
-    This changes only the runner's log. The voice still reads the text as sent.
-    """
+    """Print the pinned handlers' transcript text literally, preserving their role colors."""
     from rich.errors import MarkupError
+    from rich.text import Text
     from speech_to_speech.pipeline.console import console
 
     show = console.print
 
     def show_literally(*objects, **options):
+        if len(objects) == 1 and isinstance(objects[0], str):
+            for prefix, color in (("[yellow]USER: ", "yellow"), ("[green]ASSISTANT: ", "green")):
+                if objects[0].startswith(prefix):
+                    return show(Text(objects[0][len(color) + 2:], style=color), **options)
         try:
             return show(*objects, **options)
         except MarkupError:

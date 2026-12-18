@@ -1305,7 +1305,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         # What that request and the end of input need once the server runs, which this stand-in
         # never does.
         for name in ("fastapi", "fastapi.responses", "nltk", "numpy",
-                     "rich", "rich.errors", "soundfile", "soxr", "starlette", "starlette.datastructures", "starlette.exceptions",
+                     "rich", "rich.errors", "rich.text", "soundfile", "soxr", "starlette", "starlette.datastructures", "starlette.exceptions",
                      "starlette.formparsers", "starlette.requests", "speech_to_speech.api",
                      "speech_to_speech.pipeline",
                      "speech_to_speech.pipeline.console", "speech_to_speech.pipeline.events",
