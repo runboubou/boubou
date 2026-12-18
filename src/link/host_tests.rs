@@ -228,6 +228,188 @@ fn group_tick(group: &mut desktop::DesktopGroup, host: &mut Scripted, expire: bo
 }
 
 #[test]
+fn desktop_guarded_promotion_retires_paused_stage_and_delivers_fresh_welcome() {
+    use std::sync::mpsc::channel;
+
+    for version in [1, 2] {
+        let mailbox = Mailbox::new();
+        let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()]).unwrap();
+        let mut host = Scripted::default();
+        let mut waiting = Scripted {
+            loading: true,
+            ..Scripted::default()
+        };
+        let (staged, reached) = channel();
+        let (release, blocked) = channel();
+        let (completed, results) = channel();
+        let mut ready_attempts = 0;
+        let mut writer = Some(
+            Writer::start(move |folder, contents, current| {
+                let ready =
+                    contents.contains("\"t\":\"welcome\"") && contents.contains("\"text\":true");
+                let gated = ready && ready_attempts < 2;
+                ready_attempts += usize::from(gated);
+                let result = writer::attempt(folder, contents, &|| {
+                    if gated {
+                        staged.send(contents.to_owned()).unwrap();
+                        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    current()
+                });
+                completed
+                    .send((ready, result.as_ref().is_ok_and(|value| *value)))
+                    .unwrap();
+                result
+            })
+            .unwrap(),
+        );
+        let mut greeting = hello("k3h9x0qa");
+        greeting["v"] = json!(version);
+        mailbox.app(&[greeting]);
+        group
+            .poll(|game, _| {
+                game.writer = writer.take().unwrap();
+                game.tick_with(&mut waiting, false)?;
+                Ok(None::<()>)
+            })
+            .unwrap();
+        assert_eq!(
+            results.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (false, true)
+        );
+        let not_ready = mailbox
+            .host()
+            .into_iter()
+            .find(|m| m["error"]["code"] == "not_ready")
+            .unwrap();
+        let boot = not_ready["b"].clone();
+
+        let mut fresh = status("k3h9x0qa", 2, 0);
+        fresh["v"] = json!(version);
+        mailbox.app(&[fresh.clone()]);
+        group
+            .poll(|game, _| {
+                game.tick_with(&mut waiting, false)?;
+                Ok(None::<()>)
+            })
+            .unwrap();
+        group_tick(&mut group, &mut host, false).unwrap();
+        let first = reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        let first: Vec<Value> = serde_json::from_str(&first).unwrap();
+        let first_s = first.iter().find(|m| m["t"] == "welcome").unwrap()["s"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            mailbox
+                .host()
+                .iter()
+                .any(|m| m["error"]["code"] == "not_ready")
+        );
+
+        let mut paused = fresh.clone();
+        paused["s"] = json!(3);
+        paused["paused"] = json!(true);
+        let early = json!({"v":version,"e":"k3h9x0qa","s":4,"t":"turn","id":"g1",
+            "gen":1,"input":"Before ready","state":{"health":40},"offered":[]});
+        mailbox.app(&[paused, early]);
+        group_tick(&mut group, &mut host, false).unwrap();
+        release.send(()).unwrap();
+        loop {
+            let result = results.recv_timeout(Duration::from_secs(5)).unwrap();
+            if result.0 {
+                assert!(!result.1);
+                break;
+            }
+        }
+        assert!(
+            mailbox
+                .host()
+                .iter()
+                .any(|m| m["error"]["code"] == "not_ready")
+        );
+
+        fresh["s"] = json!(5);
+        mailbox.app(&[fresh]);
+        group_tick(&mut group, &mut host, false).unwrap();
+        let second = reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second: Vec<Value> = serde_json::from_str(&second).unwrap();
+        let welcome = second.iter().find(|m| m["t"] == "welcome").unwrap();
+        let ready_s = welcome["s"].as_u64().unwrap();
+        assert!(ready_s > first_s);
+        assert_eq!(welcome["e"], "k3h9x0qa");
+        assert_eq!(welcome["b"], boot);
+        release.send(()).unwrap();
+        loop {
+            let result = results.recv_timeout(Duration::from_secs(5)).unwrap();
+            if result.0 {
+                assert!(result.1);
+                break;
+            }
+        }
+        group_tick(&mut group, &mut host, false).unwrap();
+        let before_ack = mailbox.host();
+        let mut ack = status("k3h9x0qa", 6, ready_s);
+        ack["v"] = json!(version);
+        mailbox.app(&[ack]);
+        group_tick(&mut group, &mut host, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mailbox
+            .host()
+            .iter()
+            .any(|m| m["t"] == "status" && m["ack"] == 6)
+        {
+            group_tick(&mut group, &mut host, false).unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let after_ack = mailbox.host();
+        assert_ne!(before_ack, after_ack);
+        assert!(
+            after_ack
+                .iter()
+                .any(|m| m["t"] == "status" && m["ack"] == 6)
+        );
+        group
+            .poll(|game, _| {
+                let epoch = game.link.epoch.as_ref().unwrap();
+                assert_eq!(epoch.e, "k3h9x0qa");
+                assert!(!epoch.promoting);
+                assert!(epoch.game.as_ref().unwrap().ack >= ready_s);
+                Ok(None::<()>)
+            })
+            .unwrap();
+        assert!(
+            host.sent
+                .iter()
+                .all(|event| event["type"] != "response.create")
+        );
+        let turn = json!({"v":version,"e":"k3h9x0qa","s":7,"t":"turn","id":"g2",
+            "gen":2,"input":"After ready","state":{"health":92},"offered":[]});
+        mailbox.app(&[turn]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !host
+            .sent
+            .iter()
+            .any(|event| event["type"] == "response.create")
+        {
+            group_tick(&mut group, &mut host, false).unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            host.sent
+                .iter()
+                .filter(|event| event["type"] == "response.create")
+                .count(),
+            1
+        );
+        let sent = serde_json::to_string(&host.sent).unwrap();
+        assert!(sent.contains("After ready"));
+        assert!(!sent.contains("Before ready"));
+    }
+}
+
+#[test]
 fn desktop_group_keeps_owner_and_hands_over_after_it_leaves() {
     for version in [1, 2] {
         let a = Mailbox::new();

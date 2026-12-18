@@ -190,6 +190,9 @@ struct Epoch {
     talking: bool,
     /// An app that was told to wait must see a new welcome after the initial session update.
     promoting: bool,
+    guarded_promotion: bool,
+    provisional_welcome: Option<Message>,
+    promotion_ticket: Option<writer::Ticket>,
     decision_gate: DecisionGate,
     /// The highest `s` handled from the game.
     handled: u64,
@@ -569,6 +572,9 @@ impl Link {
             version,
             talking: session.is_some(),
             promoting: false,
+            guarded_promotion: false,
+            provisional_welcome: None,
+            promotion_ticket: None,
             decision_gate: DecisionGate::Open,
             hello: *hello,
             welcome,
@@ -1158,7 +1164,12 @@ impl Epoch {
             (Body::Status(_), Body::Status(_)) | (Body::Welcome(_), Body::Welcome(_)) => true,
             _ => false,
         };
-        self.sent.retain(|message| !replaces(&message.body));
+        let guarded_welcome = self.guarded_promotion
+            && self.promoting
+            && matches!(&body, Body::Welcome(welcome) if welcome.error.is_none());
+        if !guarded_welcome {
+            self.sent.retain(|message| !replaces(&message.body));
+        }
         self.waiting.retain(|old| !replaces(old));
         if matches!(body, Body::Welcome(_)) {
             // A fast setup can replace not_ready before the first heartbeat goes out.
@@ -1176,8 +1187,8 @@ impl Epoch {
         let mut line = ascii(&self.sent);
         let mut kept = VecDeque::new();
         while let Some(body) = self.waiting.pop_front() {
-            if held
-                && (self.promoting || self.decision_gate == DecisionGate::WaitingForApp)
+            if (self.guarded_promotion && self.promoting
+                || held && (self.promoting || self.decision_gate == DecisionGate::WaitingForApp))
                 && matches!(&body, Body::Welcome(w) if w.error.is_none())
             {
                 kept.push_back(body);
@@ -1214,8 +1225,81 @@ impl Epoch {
         line + "\n"
     }
 
+    /// Reserve a sequence without exposing the provisional welcome to retransmission.
+    fn stage_promotion(&mut self, now: Instant) -> Option<(String, Instant)> {
+        if !self.guarded_promotion || !self.promoting || self.provisional_welcome.is_some() {
+            return None;
+        }
+        let game = self.game.as_ref()?;
+        let not_after = game.at + STALE;
+        if game.paused || now >= not_after {
+            return None;
+        }
+        let index = self
+            .waiting
+            .iter()
+            .position(|body| matches!(body, Body::Welcome(welcome) if welcome.error.is_none()))?;
+        let body = self.waiting.remove(index)?;
+        let message = Message {
+            v: self.version,
+            e: self.e.clone(),
+            s: self.next_s,
+            body,
+        };
+        self.next_s += 1;
+        let mut view: Vec<_> = self
+            .sent
+            .iter()
+            .filter(|message| !matches!(message.body, Body::Welcome(_)))
+            .collect();
+        view.push(&message);
+        let line = ascii(&view) + "\n";
+        self.provisional_welcome = Some(message);
+        Some((line, not_after))
+    }
+
+    /// Finalize only after the writer resolves the exact staged packet.
+    fn resolve_promotion(&mut self, receipt: writer::Receipt) {
+        if matches!(
+            receipt,
+            writer::Receipt::Pending | writer::Receipt::Admitted
+        ) {
+            return;
+        }
+        let Some(message) = self.provisional_welcome.take() else {
+            return;
+        };
+        match receipt {
+            writer::Receipt::Delivered => {
+                self.sent
+                    .retain(|sent| !matches!(sent.body, Body::Welcome(_)));
+                let s = message.s;
+                if self.game.as_ref().is_none_or(|game| game.ack < s) {
+                    self.sent.push(message);
+                }
+                self.awaiting_state = self.talking.then_some(s);
+                self.promoting = self
+                    .waiting
+                    .iter()
+                    .any(|body| matches!(body, Body::Welcome(welcome) if welcome.error.is_none()));
+            }
+            writer::Receipt::Retired => {
+                if self.promoting
+                    && !self
+                        .waiting
+                        .iter()
+                        .any(|body| matches!(body, Body::Welcome(_)))
+                {
+                    self.waiting.push_front(message.body);
+                }
+            }
+            writer::Receipt::Pending | writer::Receipt::Admitted => unreachable!(),
+        }
+    }
+
     fn take_ready_status(&mut self, now: Instant) -> bool {
         if let Some(s) = self.awaiting_state
+            && !(self.guarded_promotion && self.promoting)
             && let Some(game) = &self.game
             && game.ack >= s
             && !game.paused
@@ -2458,6 +2542,7 @@ impl Game {
         let now = Instant::now();
         let was_configuring = self.configuring();
         let (link, mailbox) = (&mut self.link, &mut self.mailbox);
+        resolve_promotion_ticket(link);
         let mut changed = false;
         // The mailbox is the folder whose `to_boubou.txt` changed last.
         let newest = self
@@ -2563,8 +2648,7 @@ impl Game {
                     Err(error) => link.out.note(format!("Could not save the report: {error}")),
                 }
             }
-            let contents = link.file(Instant::now());
-            publish(&self.writer, link, contents);
+            publish_current(&self.writer, link, Instant::now());
         }
         // Both notes are about the microphone.
         let speech = self
@@ -2598,6 +2682,62 @@ impl Drop for Game {
 
 fn terminal(body: &Body) -> bool {
     matches!(body, Body::Answer(_) | Body::Say(Say { done: true, .. }))
+}
+
+fn resolve_promotion_ticket(link: &mut Link) {
+    let Some(epoch) = &mut link.epoch else {
+        return;
+    };
+    let Some(ticket) = &epoch.promotion_ticket else {
+        return;
+    };
+    let receipt = ticket.status();
+    if matches!(
+        receipt,
+        writer::Receipt::Delivered | writer::Receipt::Retired
+    ) {
+        epoch.promotion_ticket = None;
+        epoch.resolve_promotion(receipt);
+    }
+}
+
+fn publish_current(writer: &Writer, link: &mut Link, now: Instant) {
+    resolve_promotion_ticket(link);
+    if let Some(epoch) = &mut link.epoch
+        && let Some(ticket) = &epoch.promotion_ticket
+    {
+        let wanted = epoch.promoting
+            && epoch
+                .game
+                .as_ref()
+                .is_some_and(|game| !game.paused && now.duration_since(game.at) <= STALE)
+            && !epoch
+                .waiting
+                .iter()
+                .any(|body| matches!(body, Body::Welcome(_)));
+        if !wanted {
+            writer.retire_guarded(ticket);
+        }
+        resolve_promotion_ticket(link);
+        if link
+            .epoch
+            .as_ref()
+            .is_some_and(|epoch| epoch.promotion_ticket.is_some())
+        {
+            return;
+        }
+    }
+    if let Some(epoch) = &mut link.epoch
+        && let Some((contents, deadline)) = epoch.stage_promotion(now)
+    {
+        epoch.promotion_ticket = writer.submit_guarded(contents, deadline);
+        if epoch.promotion_ticket.is_none() {
+            epoch.resolve_promotion(writer::Receipt::Retired);
+        }
+        return;
+    }
+    let contents = link.file(now);
+    publish(writer, link, contents);
 }
 
 fn publish(writer: &Writer, link: &mut Link, contents: String) {
