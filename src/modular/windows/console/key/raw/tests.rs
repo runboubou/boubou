@@ -10,6 +10,7 @@ struct Script {
     queue: VecDeque<Report>,
     held: bool,
     refuse: bool,
+    refuse_stop: bool,
     on: bool,
     starts: usize,
     stops: usize,
@@ -22,9 +23,10 @@ impl Keyboard for Script {
         self.on
     }
 
-    fn stop(&mut self) {
+    fn stop(&mut self) -> bool {
         self.stops += 1;
-        self.on = false;
+        self.on &= self.refuse_stop;
+        !self.on
     }
 
     fn held(&self) -> bool {
@@ -161,6 +163,34 @@ fn a_refused_start_reads_nothing_and_tries_again() {
     assert!(!run.read(true).eligible);
     assert!(run.read(true).eligible);
     assert_eq!(run.keyboard().starts, 3);
+}
+
+#[test]
+fn a_refused_stop_is_tried_again() {
+    let mut run = Run::armed();
+    run.keyboard().refuse_stop = true;
+    run.read(false);
+    run.read(false);
+    assert!(run.keyboard().on);
+    assert_eq!(run.keyboard().stops, 2);
+    run.keyboard().refuse_stop = false;
+    run.read(false);
+    run.read(false);
+    assert!(!run.keyboard().on);
+    assert_eq!(run.keyboard().stops, 3);
+}
+
+#[test]
+fn a_refused_stop_still_needs_a_fresh_press_afterwards() {
+    let mut run = Run::armed();
+    run.keyboard().refuse_stop = true;
+    // Pressed while not allowed, so its report is dropped.
+    run.queue(&[Report::Down]);
+    run.read(false);
+    assert!(!run.read(true).eligible);
+    assert_eq!(run.keyboard().starts, 2);
+    assert!(run.read(true).down);
+    assert!(run.edges.is_empty(), "{:?}", run.edges);
 }
 
 #[test]

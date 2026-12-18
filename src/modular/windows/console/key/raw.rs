@@ -51,8 +51,9 @@ pub(in crate::windows) trait Keyboard {
     /// Starts taking raw keyboard input, also while another app is in front.
     /// False if Windows refuses.
     fn start(&mut self) -> bool;
-    /// Stops taking raw keyboard input.
-    fn stop(&mut self);
+    /// Stops taking raw keyboard input. False if Windows refuses, and it
+    /// stays on.
+    fn stop(&mut self) -> bool;
     /// Right Ctrl is down, as Windows last saw it.
     fn held(&self) -> bool;
     /// The next Right Ctrl report taken in, oldest first.
@@ -64,6 +65,9 @@ pub(in crate::windows) struct Reader<K> {
     keyboard: K,
     /// Raw input is on.
     on: bool,
+    /// `down` has followed every report since a start. A pause ends this, even
+    /// if raw input could not be turned off.
+    following: bool,
     down: bool,
     /// Reads in a row that found a key believed down to be up.
     up_reads: u8,
@@ -74,28 +78,31 @@ impl<K: Keyboard> Reader<K> {
         Self {
             keyboard,
             on: false,
+            following: false,
             down: false,
             up_reads: 0,
         }
     }
 
     /// One read of the key. `allowed` is asked before the read and after it,
-    /// and raw input is on only while it holds. The read that turns raw input
-    /// on counts from the next read, so a key already down needs a fresh press.
+    /// and raw input is on only while it holds. The read that starts raw input
+    /// counts from the next read, so a key already down needs a fresh press.
     pub(in crate::windows) fn read(&mut self, allowed: &mut impl FnMut() -> bool) -> Sample {
         let before = Instant::now();
         let mut known = false;
         if !allowed() {
+            self.following = false;
+            // A refused stop is tried again at the next read.
             if self.on {
-                self.keyboard.stop();
-                self.on = false;
+                self.on = !self.keyboard.stop();
             }
             // Reports left from before say nothing about later reads.
             self.drain();
-        } else if !self.on {
+        } else if !self.following {
             self.drain();
             if self.keyboard.start() {
                 self.on = true;
+                self.following = true;
                 self.down = self.keyboard.held();
                 self.up_reads = 0;
             }

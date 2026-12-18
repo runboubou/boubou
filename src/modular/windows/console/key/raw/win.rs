@@ -163,15 +163,17 @@ impl Window {
 
 impl Keyboard for Window {
     fn start(&mut self) -> bool {
-        self.on = device(RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, self.handle);
-        self.on
+        let started = device(RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, self.handle);
+        // A refusal leaves an earlier registration in place.
+        self.on |= started;
+        started
     }
 
-    fn stop(&mut self) {
+    fn stop(&mut self) -> bool {
         // A removal names no window.
-        if device(RIDEV_REMOVE, ptr::null_mut()) {
-            self.on = false;
-        }
+        let stopped = device(RIDEV_REMOVE, ptr::null_mut());
+        self.on &= !stopped;
+        stopped
     }
 
     fn held(&self) -> bool {
@@ -422,7 +424,7 @@ mod tests {
         // Windows does not report RIDEV_DEVNOTIFY back, so it goes unchecked.
         // Nothing is suppressed.
         assert_eq!(flags & RIDEV_NOLEGACY, 0);
-        window.stop();
+        assert!(window.stop());
         assert_eq!(registered(), None);
         assert!(window.start());
         drop(window);
