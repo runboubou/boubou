@@ -65,7 +65,10 @@ jobs:
           fi
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
       - name: Build the Linux CLI
-        run: cargo build --locked --release
+        run: |
+          set -e
+          python3 -I -B packaging/qwen/test_cuda.py ModelMetadata
+          cargo build --locked --release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: boubou-linux-x64

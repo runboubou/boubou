@@ -173,12 +173,12 @@ KITTEN = [
 # and Kokoro through its PyTorch package. A file without a profile serves every Linux profile.
 CUDA = [
     ("nvidia/parakeet-tdt-0.6b-v3", "541d1f99c6b0c3cd0b11a95167540bb8edefd82b",
-     {"README.md", "parakeet-tdt-0.6b-v3.nemo"}, None),
+     {"README.md", "parakeet-tdt-0.6b-v3.nemo"}, None, "stt"),
     ("unsloth/Qwen3.5-4B-GGUF", "e87f176479d0855a907a41277aca2f8ee7a09523",
-     {"README.md", "Qwen3.5-4B-Q4_K_M.gguf"}, None),
+     {"README.md", "Qwen3.5-4B-Q4_K_M.gguf"}, None, "llm"),
     ("hexgrad/Kokoro-82M", "f3ff3571791e39611d31c381e3a41a3af07b4987",
      {"README.md", "config.json", "kokoro-v1_0.pth", *(f"voices/{v}.pt" for v in KOKORO_VOICES if v[0] not in "hjz")},
-     "kokoro:82m"),
+     "kokoro:82m", "tts"),
 ]
 
 
@@ -278,7 +278,7 @@ def pocket():
         directory = f"hub/models--{POCKET.replace('/', '--')}/snapshots/{revision}"
         for file in snapshot(POCKET, revision, directory, None, set(names)):
             for profile in names[file["path"].removeprefix(f"{directory}/")]:
-                yield {**file, "profile": profile}
+                yield {**file, "profile": profile, "components": ["tts"]}
     for file in snapshot(POCKET, POCKET_VOICE_REVISION, f"licenses/{POCKET}/{POCKET_VOICE_REVISION}",
                          None, {"README.md"}):
         for config in POCKET_CONFIGS:
@@ -406,9 +406,10 @@ def shared():
 def cuda():
     """List the x86-64 Linux runner's files and the profiles each one serves."""
     files = []
-    for repo, revision, only, profile in CUDA:
+    for repo, revision, only, profile, component in CUDA:
         directory = f"hub/models--{repo.replace('/', '--')}/snapshots/{revision}"
-        files.extend(snapshot(repo, revision, directory, profile, only))
+        files.extend({**file, "components": [component]}
+                     for file in snapshot(repo, revision, directory, profile, only))
     for repo, revision, only, profile in ORIGINALS:
         if repo == "Qwen/Qwen3.5-4B":
             files.extend(snapshot(repo, revision, f"licenses/{repo}/{revision}", profile, only))
