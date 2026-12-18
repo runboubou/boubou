@@ -1052,10 +1052,9 @@ def end_input_on_request():
     )
 
     def pipeline_route(service, session_id, event, *args, **kwargs):
-        if not isinstance(event, (
-                SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent, AudioInputCompletedEvent)):
+        state = service._conns.get(session_id)
+        if state is None:
             return pipeline(service, session_id, event, *args, **kwargs)
-        state = service._state(session_id)
         turn_id = getattr(event, "turn_id", None)
         revision = getattr(event, "turn_revision", None)
         item_id = state.input_item_by_turn_revision.get((turn_id, revision)) if turn_id is not None else None
@@ -1069,17 +1068,20 @@ def end_input_on_request():
                 completing_manual.reset(token)
         else:
             sent = pipeline(service, session_id, event, *args, **kwargs)
-        if not getattr(event, "_boubou_manual_commit", False):
-            return sent
-        if isinstance(event, SpeechStartedEvent):
+        marked = getattr(event, "_boubou_manual_commit", False)
+        if marked and isinstance(event, SpeechStartedEvent):
             item_id = state.input_item_by_turn_revision.get((turn_id, revision)) if turn_id is not None else None
             item = state.input_items.get(item_id)
             if item is not None and any(
                     response.type == "input_audio_buffer.speech_started" and response.item_id == item_id
                     for response in sent):
                 item._boubou_manual_commit = True
-        # Filter only this item's synthetic notifications, not a preceding turn's terminal.
         speech = ("input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped")
+        if manual(state.runtime_config):
+            return [response for response in sent if response.type not in speech]
+        if not marked:
+            return sent
+        # With automatic mode restored, filter only this item's synthetic notifications.
         return [response for response in sent if not (
             response.type in speech and getattr(response, "item_id", None) == item_id)]
 

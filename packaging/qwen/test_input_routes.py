@@ -18,7 +18,8 @@ from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.LLM.chat import Chat, make_user_message
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import (
-    AssistantOutputEvent, AudioInputCompletedEvent, ResponseGenerationDoneEvent, TranscriptionCompletedEvent,
+    AssistantOutputEvent, AudioInputCompletedEvent, ResponseGenerationDoneEvent, SpeechStartedEvent,
+    SpeechStoppedEvent, TranscriptionCompletedEvent,
 )
 from speech_to_speech.pipeline.history import ResponseHistory
 from speech_to_speech.pipeline.messages import PIPELINE_END
@@ -278,6 +279,24 @@ async def mode_updates_only_on_change():
     await runner.dispatch(automatic)
     assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
     assert runner.unit.input_queue.qsize() == 2
+
+
+async def manual_filter_and_unregistered_session():
+    runner = Runner()
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": None}}}})
+    started = SpeechStartedEvent(turn_id="legacy", turn_revision=0)
+    stopped = SpeechStoppedEvent(turn_id="legacy", turn_revision=0, duration_s=0.1)
+    for event in (started, stopped):
+        sent = runner.service.dispatch_pipeline_event(runner.session, event)
+        assert not {"input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped"} & {
+            response.type for response in sent}, sent
+    runner.service.unregister(runner.session)
+    try:
+        runner.service.dispatch_pipeline_event(runner.session, SpeechStartedEvent())
+    except KeyError:
+        pass
+    assert runner.session not in runner.service._conns
 
 
 async def queued_manual_to_auto():
@@ -1258,6 +1277,7 @@ if __name__ == "__main__":
     asyncio.run(push_to_talk())
     asyncio.run(manual_turns())
     asyncio.run(mode_updates_only_on_change())
+    asyncio.run(manual_filter_and_unregistered_session())
     asyncio.run(queued_manual_to_auto())
     asyncio.run(held_manual_across_mode_switch())
     asyncio.run(committed_manual_before_auto())
