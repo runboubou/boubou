@@ -38,33 +38,55 @@ fn a_runner_that_stops_before_accepting_an_upload_is_reported_unavailable() {
 
 #[test]
 fn a_runner_that_is_gone_or_closes_without_a_status_gets_runner_unavailable() {
-    let cache = cache();
-    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (_door, links) = loopback(&cache, offers(runner.local_addr().unwrap()), false);
-    let link = &links.here;
-    let body = r#"{"input":"Hi."}"#;
-    let post = || {
+    // Closing without a reply or partway through the status line. Never pass the fragment on.
+    for (case, reply) in [("empty", ""), ("partial", "HTTP/1.1 20")] {
+        let cache = cache();
+        let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = runner.local_addr().unwrap();
+        let (door, links) = loopback(&cache, offers(api), false);
+        let desk = door.desk.clone();
+        let link = &links.here;
+        let body = format!(r#"{{"input":"{case}"}}"#);
         let mut client = TcpStream::connect(address(link)).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let framing = format!("Content-Length: {}", body.len());
         write!(client, "{}{body}", speech_head(link, &framing)).unwrap();
-        client
-    };
-    // Closing without a reply or partway through the status line. Never pass the fragment on.
-    for reply in ["", "HTTP/1.1 20"] {
-        let mut client = post();
+
         let held = runner_connection(&runner);
-        assert!(fixed_post(&held).ends_with(body.as_bytes()));
+        let sent = fixed_post(&held);
+        let end = sent
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap();
+        let line = sent[..end].split(|byte| *byte == b'\n').next().unwrap();
+        let mut words = line.split(|byte| byte.is_ascii_whitespace());
+        assert_eq!(words.next(), Some(b"POST".as_slice()), "{case}");
+        assert_eq!(words.next(), Some(b"/v1/audio/speech".as_slice()), "{case}");
+        assert_eq!(&sent[end + 4..], body.as_bytes(), "{case}");
         (&held).write_all(reply.as_bytes()).unwrap();
         drop(held);
         let refused = read_all(&mut client);
         api_error(&refused, 503, "runner_unavailable");
-        assert!(!refused.contains("HTTP/1.1 20\r\n"), "{refused}");
+        assert!(!refused.contains("HTTP/1.1 20\r\n"), "{case}: {refused}");
+        drop(client);
+
+        // Drop waits for admitted requests; do not inspect the listener if that wait expired.
+        drop(door);
+        assert_eq!(
+            desk.strong_count(),
+            0,
+            "{case}: gateway workers still active"
+        );
+        assert_eq!(
+            runner.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{case}: another runner connection"
+        );
+        fs::remove_dir_all(cache).unwrap();
     }
     // gateway_workers_never_send_a_key_after_the_runner_releases_its_port covers a runner that is gone.
-    fs::remove_dir_all(cache).unwrap();
 }
 
 #[test]
