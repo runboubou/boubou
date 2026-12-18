@@ -632,6 +632,9 @@ fn script(name: &str) -> Script {
         "assistance_confirmed_v2.json" | "ready_after_setup.json" | "ready_after_setup_v2.json" => {
             (vec![reply(ALL, "I'm here.", &[])], &[], &["Are you there?"])
         }
+        "assistance_unconfirmed_v2.json" => {
+            (vec![reply(&[], "I'm here.", &[])], &[], &["Are you there?"])
+        }
         "empty_reply_falls_back.json" => (vec![reply(ALL, "", &[])], &[], &["Are you there?"]),
         "non_ascii_round_trip.json" => (
             vec![reply(ALL, "Ça va. Café? 你好 😀", &[])],
@@ -697,7 +700,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 13);
+    assert_eq!(names.len(), 14);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
