@@ -1470,6 +1470,8 @@ def _private_transcription_app(key, recognize):
                 raise Abandoned
             try:
                 text, language = recognize(samples)
+                if not isinstance(text, str) or not (language is None or isinstance(language, str)):
+                    raise TypeError("Invalid recognizer result")
             except Exception:
                 return invalid(None, "Recognition failed. Check the speech recognizer before trying again.",
                                "inference_failed", 500)

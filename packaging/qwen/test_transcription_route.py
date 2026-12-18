@@ -123,6 +123,19 @@ class PrivateTranscriptionApp(unittest.TestCase):
             for path in ("/v1/audio/speech", "/v1/realtime", "/docs", "/openapi.json", "/redoc"):
                 self.assertEqual(client.post(path, headers=headers).status_code, 404)
 
+    def test_malformed_recognizer_result_returns_sanitized_error(self):
+        for result in ((123, "en"), ("words", 123), ("words",), None):
+            with self.subTest(result=result):
+                app = voice._private_transcription_app(self.key, Mock(return_value=result))
+                with TestClient(app) as client:
+                    response = client.post(
+                        "/v1/audio/transcriptions", headers={"boubou-runner-key": self.key.decode()},
+                        files={"file": ("sample.wav", self.recording(), "audio/wav")})
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(response.json(), {"error": {
+                    "type": "server_error", "code": "inference_failed", "param": None,
+                    "message": "Recognition failed. Check the speech recognizer before trying again."}})
+
     def test_concurrent_requests_serialize_recognition(self):
         entered, release, second_decoded = threading.Event(), threading.Event(), threading.Event()
         calls = []
