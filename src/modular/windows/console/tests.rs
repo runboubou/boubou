@@ -898,7 +898,7 @@ fn text_from_a_game_or_the_model_cannot_command_the_terminal() {
 fn desktop_release_clears_audio_without_sending_a_generic_turn() {
     let speaker = Draining::default();
     let mut runner = Script::default();
-    let mut guest = Visit::new([Floor::Game, Floor::Release], &[1; 100]);
+    let mut guest = Visit::new([Floor::Game, Floor::Waiting, Floor::Release], &[1; 100]);
     let input = typed(&["must not be sent"]);
     converse(
         &mut guest,

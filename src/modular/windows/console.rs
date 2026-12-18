@@ -1,7 +1,7 @@
 //! Conversation with the private T1 runner from a console (`boubou run`).
 
 mod clock;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod desktop_lifecycle;
 #[cfg(windows)]
 pub(in crate::windows) mod game;
