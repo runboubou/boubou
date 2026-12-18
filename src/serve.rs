@@ -326,9 +326,15 @@ pub struct Api {
 }
 
 impl Api {
+    fn runner_reserved(&self) -> bool {
+        self.reservation.upgrade().is_some()
+    }
+
     /// No model probes or file I/O on discovery. A private voice hides both playback routes.
     fn capabilities(&self, state: &str) -> serde_json::Value {
         use serde_json::json;
+        let ready = self.runner_reserved();
+        let state = if ready { state } else { "unavailable" };
         let id = self.profile.id;
         let (stt, llm, tts) = if id == "custom" {
             ("custom", "custom", "custom")
@@ -349,7 +355,7 @@ impl Api {
             "profile": "modular", "profile_id": id, "model": MODEL,
             "components": {"stt": stt, "llm": llm, "tts": tts},
             "transcription": {
-                "ready": true, "input_formats": ["wav", "flac", "ogg", "mp3"],
+                "ready": ready, "input_formats": ["wav", "flac", "ogg", "mp3"],
                 "formats": ["json", "text", "verbose_json"], "stream": false, "language_hint": false,
                 "max_file_bytes": MAX_FILE_BYTES, "max_body_bytes": upload::MAX_TRANSCRIPTION_BODY,
                 "max_seconds": MAX_SECONDS
@@ -363,13 +369,13 @@ impl Api {
                 serde_json::from_str::<serde_json::Value>(list).expect("generated voice catalog");
             let first = &catalog["voices"][0]["id"];
             result["speech"] = json!({
-                "ready": true, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
+                "ready": ready, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
                 "stream": true, "strict_voice": true, "voice_selection": catalog["voices"].as_array().is_some_and(|v| v.len() > 1),
                 "default_voice": first, "max_input_chars": MAX_INPUT_CHARS,
                 "max_body_bytes": upload::MAX_SPEECH_BODY
             });
             result["realtime"] = json!({
-                "ready": true, "sample_rate_hz": 24000, "tools": self.profile.tools,
+                "ready": ready, "sample_rate_hz": 24000, "tools": self.profile.tools,
                 "decision_model": self.profile.decision_model, "turn_detection": ["server_vad"],
                 "item_retrieve": false, "item_truncate": false,
                 "max_message_bytes": MAX_MESSAGE
@@ -2082,11 +2088,18 @@ fn answer(
                     if post.too_large() {
                         return refuse(Refusal::BodyTooLarge, &mut stream);
                     }
+                    if !api.runner_reserved() {
+                        return refuse(Refusal::RunnerUnavailable, &mut stream);
+                    }
                     socket.set_read_timeout(Some(WAITING))?;
                     let turn = match desk.turn(&mut stream, &mut request)? {
                         Ok(turn) => turn,
                         Err(reason) => return refuse(reason, &mut stream),
                     };
+                    if !api.runner_reserved() {
+                        drop(turn);
+                        return refuse(Refusal::RunnerUnavailable, &mut stream);
+                    }
                     let Some(_seat) = desk.seat(false) else {
                         drop(turn);
                         return refuse(Refusal::Busy, &mut stream);
@@ -2138,6 +2151,9 @@ fn answer(
         // Boubou may have stopped while the robot waited for an answer.
         if desk.closing() {
             return refuse(Refusal::ShuttingDown, &mut stream);
+        }
+        if !api.runner_reserved() {
+            return refuse(Refusal::RunnerUnavailable, &mut stream);
         }
         let Some(_seat) = desk.seat(true) else {
             return refuse(Refusal::Busy, &mut stream);
@@ -2200,6 +2216,9 @@ fn answer(
     };
     if desk.closing() {
         return Refusal::ShuttingDown.send(&mut stream, cors, false);
+    }
+    if desk.service.api().is_some_and(|api| !api.runner_reserved()) {
+        return Refusal::RunnerUnavailable.send(&mut stream, cors, false);
     }
     let Some(seat) = desk.seat(true) else {
         return Refusal::Busy.send(&mut stream, cors, false);
@@ -2647,11 +2666,66 @@ mod tests {
         let mut api = offers(other.local_addr().unwrap()).unwrap();
         api.reservation = Arc::downgrade(&reservation);
         let cache = cache();
-        let (_door, links) = loopback(&cache, Some(api), true);
+        let (door, links) = loopback(&cache, Some(api), true);
         fs::remove_dir_all(cache).unwrap();
-        drop(reservation);
         let link = &links.here;
         let host = address(link);
+        let discover = || {
+            let reply = request(
+                link,
+                &format!(
+                    "GET /v1/capabilities HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\n\r\n",
+                    key(link)
+                ),
+            );
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+            serde_json::from_str::<serde_json::Value>(reply.split_once("\r\n\r\n").unwrap().1)
+                .unwrap()
+        };
+        let live = discover();
+        assert_eq!(live["state"], "idle");
+        for operation in ["speech", "transcription", "realtime"] {
+            assert_eq!(live[operation]["ready"], true);
+        }
+        let desk = door.desk.upgrade().unwrap();
+        let _seat = desk.seat(true).unwrap();
+        assert_eq!(discover()["state"], "busy");
+        drop(reservation);
+        let unavailable = discover();
+        assert_eq!(unavailable["state"], "unavailable");
+        for operation in ["speech", "transcription", "realtime"] {
+            assert_eq!(unavailable[operation]["ready"], false);
+        }
+        let unauthenticated = request(
+            link,
+            &format!("GET /v1/capabilities HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        );
+        api_refusal(&unauthenticated, 401, "invalid_api_key");
+        let bad_framing = request(
+            link,
+            &format!(
+                "POST /v1/audio/speech HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nContent-Length: invalid\r\n\r\n",
+                key(link)
+            ),
+        );
+        api_refusal(&bad_framing, 400, "invalid_request");
+        let oversized = request(
+            link,
+            &format!(
+                "POST /v1/audio/speech HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nContent-Length: 65537\r\n\r\n",
+                key(link)
+            ),
+        );
+        api_refusal(&oversized, 413, "body_too_large");
+        let phone = request(
+            link,
+            &format!(
+                "GET /talk HTTP/1.1\r\n{}Authorization: Bearer {}\r\n\r\n",
+                UPGRADE.replace("localhost", host),
+                key(link)
+            ),
+        );
+        api_refusal(&phone, 503, "runner_unavailable");
         for head in [
             format!("POST /v1/audio/speech HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n"),
             format!(
@@ -5575,6 +5649,12 @@ mod tests {
         assert_eq!(private["transcription"]["max_seconds"], 600);
         // Transcription stays permitted, and so does its queue.
         assert_eq!(private["queue"], queue);
+        api.reservation = Weak::new();
+        let unavailable = api.capabilities("idle");
+        assert_eq!(unavailable["state"], "unavailable");
+        assert!(unavailable["speech"].is_null());
+        assert!(unavailable["realtime"].is_null());
+        assert_eq!(unavailable["transcription"]["ready"], false);
     }
 
     #[test]
