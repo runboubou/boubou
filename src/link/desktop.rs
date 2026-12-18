@@ -1,6 +1,68 @@
 //! Keep the same boot, epoch and sequence numbers while the desktop loads its text profile.
 use super::*;
 
+#[cfg(any(windows, test))]
+pub(crate) struct DesktopGroup {
+    games: Vec<Game>,
+    selected: Option<(usize, String)>,
+}
+
+#[cfg(any(windows, test))]
+impl DesktopGroup {
+    pub(crate) fn new(folders: Vec<PathBuf>) -> Result<Self> {
+        let mut unique = Vec::new();
+        for folder in folders {
+            let folder = folder.canonicalize().unwrap_or(folder);
+            if !unique.contains(&folder) {
+                unique.push(folder);
+            }
+        }
+        Ok(Self {
+            games: unique
+                .into_iter()
+                .map(Game::waiting)
+                .collect::<Result<_>>()?,
+            selected: None,
+        })
+    }
+
+    pub(crate) fn poll<T>(
+        &mut self,
+        mut tick: impl FnMut(&mut Game, Option<&str>) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let selected = &self.selected;
+        let mut output = None;
+        for (index, game) in self.games.iter_mut().enumerate() {
+            let epoch = selected.as_ref().filter(|(owner, _)| *owner == index);
+            game.busy(selected.is_some() && epoch.is_none());
+            let result = tick(game, epoch.map(|(_, epoch)| epoch.as_str()))?;
+            if epoch.is_some() {
+                output = result;
+            }
+        }
+        if let Some((index, epoch)) = selected {
+            let game = &self.games[*index];
+            if game.reserved() != Some(epoch) && !game.linked() {
+                self.selected = None;
+            }
+        } else {
+            self.selected = self.games.iter().enumerate().find_map(|(index, game)| {
+                game.reserved()
+                    .filter(|_| game.eligible())
+                    .map(|epoch| (index, epoch.to_owned()))
+            });
+        }
+        Ok(output)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn runner_failed(&mut self, now: Instant) {
+        if let Some((index, _)) = &self.selected {
+            self.games[*index].runner_failed(now);
+        }
+    }
+}
+
 impl Game {
     pub(crate) fn waiting(folder: PathBuf) -> Result<Self> {
         Self::new(vec![folder], Ready::waiting())
@@ -41,6 +103,27 @@ impl Game {
         }
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn activate_desktop(&mut self, epoch: &str, key: &str, voice: bool) {
+        if self.reserved() != Some(epoch) || !self.eligible() {
+            return;
+        }
+        let Some(current) = &mut self.link.epoch else {
+            return;
+        };
+        if !current
+            .welcome
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == Code::NotReady)
+        {
+            return;
+        }
+        self.runner_key = key.to_owned();
+        current.promote(&Ready::t1(voice), &mut self.link.out, Instant::now());
+    }
+
+    #[cfg(target_os = "macos")]
     pub(crate) fn activate_text(&mut self, profile: &str) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
@@ -53,6 +136,7 @@ impl Game {
         epoch.welcome.voice = Some(false);
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn connected_app(&self) -> Option<&str> {
         let epoch = self.link.epoch.as_ref()?;
         (self.linked()
@@ -68,6 +152,7 @@ impl Game {
 
     /// None until this client acknowledges a live, usable conversation. Tools
     /// may legitimately be empty until we confirm the requested strategy.
+    #[cfg(target_os = "macos")]
     pub(crate) fn assistance(&self) -> Option<bool> {
         self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
@@ -79,6 +164,7 @@ impl Game {
     }
 
     /// Revoke permission immediately, even while an older load is completing.
+    #[cfg(target_os = "macos")]
     pub(crate) fn withdraw_assistance(&mut self) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
@@ -99,6 +185,7 @@ impl Game {
 
     /// Keep the same conversation. A decision receipt can change the next
     /// request, never a held input, an in-flight reply or a pending effect.
+    #[cfg(target_os = "macos")]
     pub(crate) fn configure_assistance(&mut self, enable: bool) -> bool {
         if !self.linked() || (enable && self.assistance() != Some(false)) {
             return false;
@@ -125,6 +212,7 @@ impl Game {
         true
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn assistance_pending(&self) -> bool {
         self.link
             .epoch

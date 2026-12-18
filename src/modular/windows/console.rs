@@ -279,6 +279,7 @@ pub(crate) fn run(
         pin,
         game_folders,
         linked,
+        false,
         stop,
         &mut status,
         &mut io::stdout(),
@@ -350,6 +351,7 @@ pub(crate) fn serve(
         pin,
         game_folders,
         true,
+        true,
         stop,
         &mut io::sink(),
         &mut io::sink(),
@@ -383,6 +385,7 @@ fn host<W: Write>(
     pin: &str,
     game_folders: Vec<std::path::PathBuf>,
     linked: bool,
+    desktop: bool,
     stop: std::sync::Arc<AtomicBool>,
     status: &mut W,
     out: &mut impl Write,
@@ -398,13 +401,20 @@ fn host<W: Write>(
     let mut owner = Owner::default();
     // Declared after the owner, so on an early return the game's last messages go out
     // before the runner stops.
-    let mut game = linked
-        .then(|| link::Game::new(link::folders(game_folders), link::Ready::waiting()))
-        .transpose()?;
-    let mut answer = || match &mut game {
-        Some(game) => game::wait(game, &mut *out),
-        None => Ok(()),
+    let mut game = if !linked {
+        game::Games::None
+    } else if desktop {
+        game::Games::Desktop {
+            group: link::desktop::DesktopGroup::new(link::folders(game_folders))?,
+            voice: false,
+        }
+    } else {
+        game::Games::Single(Box::new(link::Game::new(
+            link::folders(game_folders),
+            link::Ready::waiting(),
+        )?))
     };
+    let mut answer = || game.wait(&mut *out);
     beside(&stop, &mut answer, || {
         owner.start(root, index, pin, linked, stop.clone())
     })?;
@@ -429,9 +439,7 @@ fn host<W: Write>(
         typed,
     } = inputs(status)?;
     // Last, so the first pass below answers a game that has been waiting.
-    if let Some(game) = &mut game {
-        game::hand_over(game, &mut owner, voice.is_some())?;
-    }
+    game.hand_over(&mut owner, voice.is_some())?;
     let result = converse(
         &mut game,
         &mut owner,
@@ -441,7 +449,7 @@ fn host<W: Write>(
         out,
         Instant::now,
     );
-    if let (Some(game), Err(error)) = (&mut game, &result)
+    if let Err(error) = &result
         && !error.is::<Cancelled>()
     {
         game.runner_failed(Instant::now());
