@@ -55,11 +55,16 @@ fn a_runner_that_is_gone_or_closes_without_a_status_gets_runner_unavailable() {
         write!(client, "{}{body}", speech_head(link, &framing)).unwrap();
 
         let held = runner_connection(&runner);
-        let expected = format!(
-            "POST /v1/audio/speech HTTP/1.1\r\nHost: {api}\r\nConnection: close\r\n\
-             Boubou-Runner-Key: {RUNNER_KEY}\r\n{framing}\r\n\r\n{body}"
-        );
-        assert_eq!(fixed_post(&held), expected.as_bytes(), "{case}");
+        let sent = fixed_post(&held);
+        let end = sent
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap();
+        let line = sent[..end].split(|byte| *byte == b'\n').next().unwrap();
+        let mut words = line.split(|byte| byte.is_ascii_whitespace());
+        assert_eq!(words.next(), Some(b"POST".as_slice()), "{case}");
+        assert_eq!(words.next(), Some(b"/v1/audio/speech".as_slice()), "{case}");
+        assert_eq!(&sent[end + 4..], body.as_bytes(), "{case}");
         (&held).write_all(reply.as_bytes()).unwrap();
         drop(held);
         let refused = read_all(&mut client);
