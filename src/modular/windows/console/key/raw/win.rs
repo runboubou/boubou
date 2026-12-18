@@ -5,7 +5,7 @@
 //! injected.
 
 use super::super::{Link, watch};
-use super::{Keyboard, Reader, Report, decode};
+use super::{CONTROL, Keyboard, Reader, Report, decode};
 use std::cell::Cell;
 use std::io;
 use std::mem;
@@ -17,15 +17,18 @@ use windows_sys::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WAIT_FAILED, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RCONTROL};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, VK_RCONTROL,
+};
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RID_INPUT,
     RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG,
-    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-    RegisterClassExW, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetWindowThreadProcessId, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+    PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassExW, WM_INPUT, WM_INPUT_DEVICE_CHANGE,
+    WNDCLASSEXW,
 };
 
 const CLASS: &str = "BouBou.TalkKey";
@@ -179,7 +182,7 @@ impl Keyboard for Window {
     fn held(&self) -> bool {
         // SAFETY: GetAsyncKeyState takes a virtual-key code and reads key
         // state. The most significant bit is set while the key is down.
-        unsafe { GetAsyncKeyState(i32::from(VK_RCONTROL)) < 0 }
+        unsafe { GetAsyncKeyState(i32::from(right_ctrl())) < 0 }
     }
 
     fn take(&mut self) -> Option<Report> {
@@ -205,6 +208,26 @@ impl Drop for Window {
         }
         // SAFETY: this thread created the window and destroys it once.
         unsafe { DestroyWindow(self.handle) };
+    }
+}
+
+/// The virtual key that Right Ctrl's scan code has in the layout of the app in
+/// front, which need not be `VK_RCONTROL`: Canadian Multilingual Standard
+/// makes it `VK_OEM_8`, and Korean 101 type A `VK_HANJA`.
+fn right_ctrl() -> u16 {
+    // SAFETY: the calls only read window and keyboard layout state. A null
+    // window or process pointer is allowed, and thread 0 is this thread.
+    let key = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), ptr::null_mut());
+        MapVirtualKeyExW(
+            0xE000 | u32::from(CONTROL),
+            MAPVK_VSC_TO_VK_EX,
+            GetKeyboardLayout(thread),
+        )
+    };
+    match u16::try_from(key) {
+        Ok(0) | Err(_) => VK_RCONTROL,
+        Ok(key) => key,
     }
 }
 
@@ -399,6 +422,12 @@ mod tests {
         assert_eq!(u32::from(BREAK), RI_KEY_BREAK);
         assert_eq!(u32::from(E0), RI_KEY_E0);
         assert_eq!(u32::from(E1), RI_KEY_E1);
+    }
+
+    /// The test machine has a US layout.
+    #[test]
+    fn right_ctrls_scan_code_maps_to_its_virtual_key() {
+        assert_eq!(right_ctrl(), VK_RCONTROL);
     }
 
     #[test]

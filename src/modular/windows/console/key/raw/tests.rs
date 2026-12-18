@@ -9,6 +9,9 @@ use std::time::Duration;
 struct Script {
     queue: VecDeque<Report>,
     held: bool,
+    /// The key state never shows Right Ctrl, as when a layout gives its scan
+    /// code another virtual key.
+    blind: bool,
     refuse: bool,
     refuse_stop: bool,
     on: bool,
@@ -30,7 +33,7 @@ impl Keyboard for Script {
     }
 
     fn held(&self) -> bool {
-        self.held
+        self.held && !self.blind
     }
 
     fn take(&mut self) -> Option<Report> {
@@ -312,6 +315,52 @@ fn a_release_that_is_never_reported_loses_the_hold() {
     run.read(true);
     assert!(
         matches!(run.edges[..], [Edge::Press(_), Edge::Lost, Edge::Press(_)]),
+        "{:?}",
+        run.edges
+    );
+}
+
+#[test]
+fn a_key_state_that_never_shows_the_key_loses_no_hold() {
+    let mut run = Run::armed();
+    run.keyboard().blind = true;
+    run.queue(&[Report::Down]);
+    run.read(true);
+    for _ in 0..2 * MISSED_RELEASE {
+        assert!(run.read(true).eligible);
+    }
+    // Typematic repeats.
+    for _ in 0..2 * MISSED_RELEASE {
+        run.queue(&[Report::Down]);
+        let sample = run.read(true);
+        assert!(sample.eligible && sample.down);
+    }
+    run.queue(&[Report::Up]);
+    run.read(true);
+    assert!(
+        matches!(run.edges[..], [Edge::Press(_), Edge::Release(_)]),
+        "{:?}",
+        run.edges
+    );
+}
+
+#[test]
+fn a_hold_the_key_state_showed_does_not_vouch_for_the_next() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down]);
+    run.read(true);
+    run.queue(&[Report::Up]);
+    run.read(true);
+    run.keyboard().blind = true;
+    run.queue(&[Report::Down]);
+    for _ in 0..2 * MISSED_RELEASE {
+        assert!(run.read(true).eligible);
+    }
+    assert!(
+        matches!(
+            run.edges[..],
+            [Edge::Press(_), Edge::Release(_), Edge::Press(_)]
+        ),
         "{:?}",
         run.edges
     );

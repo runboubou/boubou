@@ -69,6 +69,9 @@ pub(in crate::windows) struct Reader<K> {
     /// if raw input could not be turned off.
     following: bool,
     down: bool,
+    /// The key state has agreed that the key is down since `down` last became
+    /// true. Until it does, it cannot say that a release was missed.
+    seen_down: bool,
     /// Reads in a row that found a key believed down to be up.
     up_reads: u8,
 }
@@ -80,6 +83,7 @@ impl<K: Keyboard> Reader<K> {
             on: false,
             following: false,
             down: false,
+            seen_down: false,
             up_reads: 0,
         }
     }
@@ -103,8 +107,7 @@ impl<K: Keyboard> Reader<K> {
             if self.keyboard.start() {
                 self.on = true;
                 self.following = true;
-                self.down = self.keyboard.held();
-                self.up_reads = 0;
+                self.follow_key_state();
             }
         } else {
             known = self.apply();
@@ -130,13 +133,13 @@ impl<K: Keyboard> Reader<K> {
                 Report::Up => false,
                 Report::Unknown => {
                     self.drain();
-                    self.down = self.keyboard.held();
-                    self.up_reads = 0;
+                    self.follow_key_state();
                     return false;
                 }
             };
             if down != self.down {
                 self.down = down;
+                self.seen_down = down && self.keyboard.held();
                 self.up_reads = 0;
                 return true;
             }
@@ -144,10 +147,20 @@ impl<K: Keyboard> Reader<K> {
         self.check_release()
     }
 
+    /// Takes the level from the key state.
+    fn follow_key_state(&mut self) {
+        self.down = self.keyboard.held();
+        self.seen_down = self.down;
+        self.up_reads = 0;
+    }
+
     /// False once a release went unreported, such as one another app's hook
-    /// swallowed.
+    /// swallowed. A key state that never showed this hold says nothing about
+    /// it.
     fn check_release(&mut self) -> bool {
-        if !self.down || self.keyboard.held() {
+        let held = self.down && self.keyboard.held();
+        self.seen_down |= held;
+        if held || !self.down || !self.seen_down {
             self.up_reads = 0;
             return true;
         }
