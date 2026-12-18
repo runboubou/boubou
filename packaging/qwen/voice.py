@@ -1392,6 +1392,100 @@ def register_transcriptions(app, transcribe, *, invalid, departed, max_file_byte
             await form.close()
 
 
+def _transcription_decoder(invalid, soundfile, soxr, np):
+    MAX_SECONDS = 600
+    MAX_RATE = 192000
+    MAX_CHANNELS = 8
+
+    def decode(recording, left):
+        """Return the recording as one 16 kHz channel, the way the pipeline hears it, or a refusal."""
+        unreadable = invalid("file", "Send the recording as WAV, FLAC, Ogg or MP3.", "invalid_audio")
+        try:
+            source = soundfile.SoundFile(recording)
+        except Exception:
+            return unreadable
+        with source:
+            rate = source.samplerate
+            if rate > MAX_RATE or source.channels > MAX_CHANNELS:
+                return invalid("file", "Send audio sampled at up to 192 kHz with up to 8 channels.",
+                               "invalid_audio")
+            # soundfile seeks back to its own count after each read of a seekable file. On MP3 that
+            # seek restarts the decoder and garbles the next block, so read straight through instead.
+            source.seekable = lambda: False
+            # Decode in blocks of at most 1 Mi samples, so memory follows the 16 kHz result
+            # rather than the source.
+            size, frames, pieces = max(1, (1 << 20) // source.channels), 0, []
+            resampler = soxr.ResampleStream(rate, 16000, 1, dtype="float32") if rate != 16000 else None
+            try:
+                while len(block := source.read(size, dtype="float32", always_2d=True)):
+                    if left.is_set():
+                        raise Abandoned
+                    frames += len(block)
+                    if frames > MAX_SECONDS * rate:
+                        return invalid("file", f"Send at most {MAX_SECONDS} seconds of audio.",
+                                       "audio_too_long", 413)
+                    block = block.mean(axis=1)
+                    pieces.append(resampler.resample_chunk(block) if resampler else block)
+            except Abandoned:
+                raise
+            except Exception:
+                return unreadable
+        if resampler:
+            pieces.append(resampler.resample_chunk(np.empty(0, np.float32), last=True))
+        # A few frames at a high rate can round to no samples at 16 kHz.
+        if not frames or not sum(map(len, pieces)):
+            return invalid("file", "The recording has no audio frames.", "empty_audio")
+        return np.concatenate(pieces)
+
+    return decode
+
+
+def _private_transcription_app(key, recognize):
+    """Build an authenticated transcription-only ASGI app around a synchronous recognizer."""
+    import threading
+
+    import numpy as np
+    import soundfile
+    import soxr
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse, PlainTextResponse
+
+    def invalid(param, message, code="invalid_request", status=400):
+        kind = "server_error" if status >= 500 else "invalid_request_error"
+        error = {"type": kind, "code": code, "param": param, "message": message}
+        return JSONResponse({"error": error}, status_code=status, headers={"Cache-Control": "no-store"})
+
+    def departed():
+        return invalid(None, "The client left before the request was complete.")
+
+    decode = _transcription_decoder(invalid, soundfile, soxr, np)
+    turn = threading.Lock()
+
+    def transcribe(recording, response_format, left):
+        samples = decode(recording, left)
+        if not isinstance(samples, np.ndarray):
+            return samples
+        with turn:
+            if left.is_set():
+                raise Abandoned
+            try:
+                text, language = recognize(samples)
+            except Exception:
+                return invalid(None, "Recognition failed. Check the speech recognizer before trying again.",
+                               "inference_failed", 500)
+        text = text.strip()
+        if response_format == "text":
+            return PlainTextResponse(text)
+        if response_format == "json":
+            return {"text": text}
+        return {"task": "transcribe", "language": (language or "").removesuffix("-auto"),
+                "duration": round(len(samples) / 16000, 3), "text": text}
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    register_transcriptions(app, transcribe, invalid=invalid, departed=departed, max_file_bytes=25 * 1024 * 1024)
+    return runner_access(key)(app)
+
+
 def read_aloud():
     """Add OpenAI's requests for speech from text, POST /v1/audio/speech, and for text from
     speech, POST /v1/audio/transcriptions, to the pipeline's server.
@@ -1438,11 +1532,6 @@ def read_aloud():
     MAX_INPUT_CHARS = 4096
     # A transcription takes one file part of at most 25 MiB that decodes to at most 600 seconds.
     MAX_FILE_BYTES = 25 * 1024 * 1024
-    MAX_SECONDS = 600
-    # Decoding costs grow with rate times channels, which a small compressed file can make large.
-    # These bounds cover hi-res stereo and 7.1 recordings.
-    MAX_RATE = 192000
-    MAX_CHANNELS = 8
 
     def invalid(param, message, code="invalid_request", status=400):
         kind = "server_error" if status >= 500 else "invalid_request_error"
@@ -1756,45 +1845,7 @@ def read_aloud():
             response.headers["Boubou-Voice"] = selected
             return response
 
-        def decode(recording, left):
-            """Return the recording as one 16 kHz channel, the way the pipeline hears it, or a refusal."""
-            unreadable = invalid("file", "Send the recording as WAV, FLAC, Ogg or MP3.", "invalid_audio")
-            try:
-                source = soundfile.SoundFile(recording)
-            except Exception:
-                return unreadable
-            with source:
-                rate = source.samplerate
-                if rate > MAX_RATE or source.channels > MAX_CHANNELS:
-                    return invalid("file", "Send audio sampled at up to 192 kHz with up to 8 channels.",
-                                   "invalid_audio")
-                # soundfile seeks back to its own count after each read of a seekable file. On MP3 that
-                # seek restarts the decoder and garbles the next block, so read straight through instead.
-                source.seekable = lambda: False
-                # Decode in blocks of at most 1 Mi samples, so memory follows the 16 kHz result
-                # rather than the source.
-                size, frames, pieces = max(1, (1 << 20) // source.channels), 0, []
-                resampler = soxr.ResampleStream(rate, 16000, 1, dtype="float32") if rate != 16000 else None
-                try:
-                    while len(block := source.read(size, dtype="float32", always_2d=True)):
-                        if left.is_set():
-                            raise Abandoned
-                        frames += len(block)
-                        if frames > MAX_SECONDS * rate:
-                            return invalid("file", f"Send at most {MAX_SECONDS} seconds of audio.",
-                                           "audio_too_long", 413)
-                        block = block.mean(axis=1)
-                        pieces.append(resampler.resample_chunk(block) if resampler else block)
-                except Abandoned:
-                    raise
-                except Exception:
-                    return unreadable
-            if resampler:
-                pieces.append(resampler.resample_chunk(np.empty(0, np.float32), last=True))
-            # A few frames at a high rate can round to no samples at 16 kHz.
-            if not frames or not sum(map(len, pieces)):
-                return invalid("file", "The recording has no audio frames.", "empty_audio")
-            return np.concatenate(pieces)
+        decode = _transcription_decoder(invalid, soundfile, soxr, np)
 
         def transcribe(recording, response_format, left):
             samples = decode(recording, left)

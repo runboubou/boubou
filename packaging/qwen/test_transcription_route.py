@@ -1,9 +1,14 @@
 """Exercise the extracted transcription route without loading models."""
 
+import asyncio
 import importlib.util
+import io
+import threading
 import unittest
+import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -43,6 +48,172 @@ class TranscriptionRoute(unittest.TestCase):
             self.assertEqual(good.status_code, 200)
             self.assertEqual(good.json(), {"text": "Park Street."})
             fake.assert_called_once()
+
+
+class PrivateTranscriptionApp(unittest.TestCase):
+    key = b"secret-key"
+
+    @staticmethod
+    def recording():
+        out = io.BytesIO()
+        with wave.open(out, "wb") as audio:
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(16000)
+            audio.writeframes(b"\x00\x20" * 160)
+        return out.getvalue()
+
+    def test_authentication_precedes_body_read(self):
+        recognize = Mock()
+        app = voice._private_transcription_app(self.key, recognize)
+
+        async def rejected(headers):
+            sent = []
+
+            async def receive():
+                self.fail("unauthorized request read its body")
+
+            async def send(message):
+                sent.append(message)
+
+            await app({"type": "http", "method": "POST", "path": "/v1/audio/transcriptions",
+                       "headers": headers}, receive, send)
+            self.assertEqual(sent[0]["status"], 403)
+
+        for headers in ([], [(b"boubou-runner-key", b"wrong")],
+                        [(b"boubou-runner-key", self.key), (b"boubou-runner-key", self.key)]):
+            with self.subTest(headers=headers):
+                asyncio.run(rejected(headers))
+        recognize.assert_not_called()
+
+    def test_factory_does_not_import_pipeline_or_mlx(self):
+        import builtins
+
+        actual_import = builtins.__import__
+
+        def guarded(name, *args, **kwargs):
+            if name == "mlx" or name.startswith(("mlx.", "mlx_audio", "speech_to_speech")):
+                raise AssertionError(f"unexpected model or pipeline import: {name}")
+            return actual_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", side_effect=guarded):
+            voice._private_transcription_app(self.key, Mock())
+
+    def test_upload_validation_and_formats(self):
+        recognize = Mock(return_value=(" Park Street. ", "en-auto"))
+        app = voice._private_transcription_app(self.key, recognize)
+        headers = {"boubou-runner-key": self.key.decode()}
+        with TestClient(app) as client:
+            bad = client.post("/v1/audio/transcriptions", headers=headers, content=b"bad")
+            self.assertEqual((bad.status_code, bad.json()["error"]["code"]), (415, "unsupported_media_type"))
+            bad = client.post("/v1/audio/transcriptions", headers=headers,
+                              files={"file": ("bad.wav", b"bad", "audio/wav")})
+            self.assertEqual((bad.status_code, bad.json()["error"]["code"]), (400, "invalid_audio"))
+            recognize.assert_not_called()
+            for fmt, expected in (("json", {"text": "Park Street."}),
+                                  ("text", "Park Street."),
+                                  ("verbose_json", {"task": "transcribe", "language": "en",
+                                                    "duration": 0.01, "text": "Park Street."})):
+                response = client.post("/v1/audio/transcriptions", headers=headers, data={"response_format": fmt},
+                                       files={"file": ("sample.wav", self.recording(), "audio/wav")})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.text if fmt == "text" else response.json(), expected)
+            self.assertEqual(recognize.call_count, 3)
+            self.assertEqual(len(recognize.call_args.args[0]), 160)
+            for path in ("/v1/audio/speech", "/v1/realtime", "/docs", "/openapi.json", "/redoc"):
+                self.assertEqual(client.post(path, headers=headers).status_code, 404)
+
+    def test_concurrent_requests_serialize_recognition(self):
+        entered, release, second_decoded = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+        decode_count = 0
+        count_lock = threading.Lock()
+        original = voice._transcription_decoder
+
+        def decoder(*args):
+            decode = original(*args)
+
+            def tracked(*args):
+                nonlocal decode_count
+                samples = decode(*args)
+                with count_lock:
+                    decode_count += 1
+                    if decode_count == 2:
+                        second_decoded.set()
+                return samples
+            return tracked
+
+        def recognize(samples):
+            calls.append(len(samples))
+            if len(calls) == 1:
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("first request was not released")
+            return "ok", "en"
+
+        with patch.object(voice, "_transcription_decoder", side_effect=decoder):
+            app = voice._private_transcription_app(self.key, recognize)
+
+        def post():
+            with TestClient(app) as client:
+                return client.post("/v1/audio/transcriptions", headers={"boubou-runner-key": self.key.decode()},
+                                   files={"file": ("sample.wav", self.recording(), "audio/wav")})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(post)
+            try:
+                self.assertTrue(entered.wait(5))
+                second = pool.submit(post)
+                self.assertTrue(second_decoded.wait(5))
+                self.assertEqual(calls, [160])
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=5).status_code, 200)
+            self.assertEqual(second.result(timeout=5).status_code, 200)
+        self.assertEqual(calls, [160, 160])
+
+    def test_abandoned_request_waiting_for_recognizer_does_not_start(self):
+        entered, release, decoded = threading.Event(), threading.Event(), threading.Event()
+        abandoned = threading.Event()
+        original = voice._transcription_decoder
+        captured = {}
+
+        def decoder(*args):
+            decode = original(*args)
+
+            def tracked(recording, left):
+                samples = decode(recording, left)
+                if left is abandoned:
+                    decoded.set()
+                return samples
+            return tracked
+
+        def register(app, transcribe, **kwargs):
+            captured["transcribe"] = transcribe
+
+        def recognize(samples):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("recognizer was not released")
+            return "ok", "en"
+
+        with patch.object(voice, "_transcription_decoder", side_effect=decoder), \
+             patch.object(voice, "register_transcriptions", side_effect=register):
+            voice._private_transcription_app(self.key, recognize)
+        transcribe = captured["transcribe"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(transcribe, io.BytesIO(self.recording()), "json", threading.Event())
+            try:
+                self.assertTrue(entered.wait(5))
+                second = pool.submit(transcribe, io.BytesIO(self.recording()), "json", abandoned)
+                self.assertTrue(decoded.wait(5))
+                abandoned.set()
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=5), {"text": "ok"})
+            with self.assertRaises(voice.Abandoned):
+                second.result(timeout=5)
 
 
 if __name__ == "__main__":
