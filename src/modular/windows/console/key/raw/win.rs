@@ -6,13 +6,16 @@
 
 use super::super::{Link, watch};
 use super::{Keyboard, Reader, Report, decode};
+use std::cell::Cell;
 use std::io;
 use std::mem;
 use std::ptr;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, WAIT_FAILED};
+use windows_sys::Win32::Foundation::{
+    ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WAIT_FAILED, WPARAM,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RCONTROL};
 use windows_sys::Win32::UI::Input::{
@@ -31,6 +34,11 @@ const GENERIC: u16 = 0x01;
 const KEYBOARD: u16 = 0x06;
 /// The longest wait in milliseconds, so a wait never becomes endless.
 const LONGEST: u32 = 1_000;
+
+thread_local! {
+    /// A keyboard came or went since this thread's window last looked.
+    static CHANGED: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Starts the desktop app's key thread. It takes raw keyboard input only while
 /// `allowed`, which the caller makes true only while the linked game is in
@@ -85,6 +93,22 @@ fn wait(period: Duration) {
     }
 }
 
+/// The window procedure. It records a keyboard change here because Windows may
+/// send the message rather than post it, and a sent message never comes out of
+/// `PeekMessageW`.
+unsafe extern "system" fn procedure(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_INPUT_DEVICE_CHANGE {
+        CHANGED.set(true);
+    }
+    // SAFETY: the arguments are the ones this procedure was called with.
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
 /// A hidden message-only window on the key thread that takes raw keyboard
 /// input.
 struct Window {
@@ -97,13 +121,13 @@ impl Window {
     fn open() -> io::Result<Self> {
         let class = wide(CLASS);
         // SAFETY: the class name is NUL-terminated and outlives the calls, the
-        // structure has its declared size, and DefWindowProcW is a window
-        // procedure.
+        // structure has its declared size, and `procedure` has the window
+        // procedure's signature.
         unsafe {
             let instance = GetModuleHandleW(ptr::null());
             let window_class = WNDCLASSEXW {
                 cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(DefWindowProcW),
+                lpfnWndProc: Some(procedure),
                 hInstance: instance,
                 lpszClassName: class.as_ptr(),
                 ..mem::zeroed()
@@ -158,7 +182,14 @@ impl Keyboard for Window {
 
     fn take(&mut self) -> Option<Report> {
         loop {
-            if let Some(report) = message()? {
+            // Looking for a message also runs the procedure for sent ones.
+            let next = message();
+            // Keystrokes may be missing. A report taken in with the change is
+            // dropped with the rest.
+            if CHANGED.replace(false) {
+                return Some(Report::Unknown);
+            }
+            if let Some(report) = next? {
                 return Some(report);
             }
         }
@@ -199,8 +230,6 @@ fn message() -> Option<Option<Report>> {
         }
         let report = match message.message {
             WM_INPUT => keyboard(message.lParam as HRAWINPUT),
-            // A keyboard came or went, so keystrokes may be missing.
-            WM_INPUT_DEVICE_CHANGE => Some(Report::Unknown),
             _ => None,
         };
         DispatchMessageW(&message);
@@ -255,7 +284,9 @@ mod tests {
         KEYEVENTF_SCANCODE, SendInput,
     };
     use windows_sys::Win32::UI::Input::{GetRegisteredRawInputDevices, RIDEV_NOLEGACY};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1, SendMessageW,
+    };
 
     /// A process has one raw keyboard target, so tests that set it take turns.
     static RAW: Mutex<()> = Mutex::new(());
@@ -388,6 +419,7 @@ mod tests {
         let (target, flags) = registered().unwrap();
         assert_eq!(target, window.handle);
         assert_ne!(flags & RIDEV_INPUTSINK, 0);
+        // Windows does not report RIDEV_DEVNOTIFY back, so it goes unchecked.
         // Nothing is suppressed.
         assert_eq!(flags & RIDEV_NOLEGACY, 0);
         window.stop();
@@ -415,6 +447,41 @@ mod tests {
         drop(keys);
         thread.join().unwrap();
         assert_eq!(registered(), None);
+    }
+
+    #[test]
+    fn a_keyboard_change_loses_the_hold_whether_sent_or_posted() {
+        let _raw = raw();
+        let (link, mut keys) = link();
+        let thread = spawn(link, || true).unwrap();
+        assert!(until(|| registered().is_some()));
+        let (window, _) = registered().unwrap();
+
+        for posted in [false, true] {
+            // Let the gate see the key up.
+            thread::sleep(Duration::from_millis(200));
+            let right = Pressed::new(true);
+            let seen = edges(&mut keys, Duration::from_millis(500));
+            assert!(matches!(seen[..], [Edge::Press(_)]), "{seen:?}");
+            // SAFETY: the window lives until the key thread is joined, and the
+            // message carries no pointers.
+            unsafe {
+                if posted {
+                    assert_ne!(PostMessageW(window, WM_INPUT_DEVICE_CHANGE, 0, 0), 0);
+                } else {
+                    SendMessageW(window, WM_INPUT_DEVICE_CHANGE, 0, 0);
+                }
+            }
+            let seen = edges(&mut keys, Duration::from_secs(2));
+            assert!(
+                matches!(seen[..], [Edge::Lost]),
+                "posted {posted}: {seen:?}"
+            );
+            drop(right);
+        }
+
+        drop(keys);
+        thread.join().unwrap();
     }
 
     #[test]
