@@ -1,0 +1,330 @@
+use super::super::super::held::Edge;
+use super::super::{Gate, Key, POLL, link, watch};
+use super::*;
+use std::collections::VecDeque;
+use std::time::Duration;
+
+/// A keyboard whose reports the test queues.
+#[derive(Default)]
+struct Script {
+    queue: VecDeque<Report>,
+    held: bool,
+    refuse: bool,
+    on: bool,
+    starts: usize,
+    stops: usize,
+}
+
+impl Keyboard for Script {
+    fn start(&mut self) -> bool {
+        self.starts += 1;
+        self.on = !self.refuse;
+        self.on
+    }
+
+    fn stop(&mut self) {
+        self.stops += 1;
+        self.on = false;
+    }
+
+    fn held(&self) -> bool {
+        self.held
+    }
+
+    fn take(&mut self) -> Option<Report> {
+        self.queue.pop_front()
+    }
+}
+
+/// Reads through a gate and collects its edges. The gate runs on a clock of
+/// its own, one poll per read, so a slow test machine never makes a gap.
+struct Run {
+    reader: Reader<Script>,
+    gate: Gate,
+    at: Instant,
+    previous: Option<Instant>,
+    edges: Vec<Edge>,
+}
+
+impl Run {
+    fn new() -> Self {
+        Self {
+            reader: Reader::new(Script::default()),
+            gate: Gate::new(),
+            at: Instant::now(),
+            previous: None,
+            edges: Vec::new(),
+        }
+    }
+
+    /// Raw input on, and the gate armed with the key up.
+    fn armed() -> Self {
+        let mut run = Self::new();
+        assert!(!run.read(true).eligible);
+        assert!(run.read(true).eligible);
+        run
+    }
+
+    fn keyboard(&mut self) -> &mut Script {
+        &mut self.reader.keyboard
+    }
+
+    fn queue(&mut self, reports: &[Report]) {
+        self.keyboard().queue.extend(reports);
+    }
+
+    fn read(&mut self, allowed: bool) -> Sample {
+        self.read_with(&mut || allowed)
+    }
+
+    fn read_with(&mut self, allowed: &mut impl FnMut() -> bool) -> Sample {
+        let read = self.reader.read(allowed);
+        assert!(read.before <= read.after);
+        self.at += POLL;
+        let sample = Sample {
+            before: self.at,
+            after: self.at + Duration::from_micros(10),
+            ..read
+        };
+        let edges = &mut self.edges;
+        assert!(self.gate.step(sample, self.previous, &mut |key| {
+            if let Key::Edge(edge) = key {
+                edges.push(edge);
+            }
+            true
+        }));
+        self.previous = Some(sample.after);
+        sample
+    }
+}
+
+#[test]
+fn right_ctrl_is_its_scan_code_with_the_e0_prefix() {
+    assert_eq!(decode(0x1D, E0), Some(Report::Down));
+    assert_eq!(decode(0x1D, E0 | BREAK), Some(Report::Up));
+    // Left Ctrl, and the Left Ctrl that AltGr sends.
+    assert_eq!(decode(0x1D, 0), None);
+    assert_eq!(decode(0x1D, BREAK), None);
+    // Pause.
+    assert_eq!(decode(0x1D, E1), None);
+    assert_eq!(decode(0x1D, E0 | E1), None);
+    // Right Alt and another key.
+    assert_eq!(decode(0x38, E0), None);
+    assert_eq!(decode(0x1E, 0), None);
+}
+
+#[test]
+fn an_overrun_counts_as_missing_keystrokes() {
+    assert_eq!(decode(0xFF, 0), Some(Report::Unknown));
+    assert_eq!(decode(0xFF, BREAK), Some(Report::Unknown));
+}
+
+#[test]
+fn raw_input_is_on_only_while_allowed() {
+    let mut run = Run::new();
+    assert!(!run.read(false).eligible);
+    assert_eq!(run.keyboard().starts, 0);
+    assert!(!run.read(true).eligible);
+    assert!(run.keyboard().on);
+    assert!(run.read(true).eligible);
+    assert!(run.read(true).eligible);
+    assert_eq!(run.keyboard().starts, 1);
+    assert!(!run.read(false).eligible);
+    assert!(!run.read(false).eligible);
+    assert!(!run.keyboard().on);
+    assert_eq!(run.keyboard().stops, 1);
+}
+
+#[test]
+fn the_read_that_loses_permission_is_ineligible() {
+    let mut run = Run::armed();
+    let mut answers = [true, false].into_iter();
+    assert!(!run.read_with(&mut || answers.next().unwrap()).eligible);
+    assert!(run.keyboard().on);
+    run.read(false);
+    assert!(!run.keyboard().on);
+}
+
+#[test]
+fn a_refused_start_reads_nothing_and_tries_again() {
+    let mut run = Run::new();
+    run.keyboard().refuse = true;
+    assert!(!run.read(true).eligible);
+    assert!(!run.read(true).eligible);
+    assert_eq!(run.keyboard().starts, 2);
+    run.keyboard().refuse = false;
+    assert!(!run.read(true).eligible);
+    assert!(run.read(true).eligible);
+    assert_eq!(run.keyboard().starts, 3);
+}
+
+#[test]
+fn reports_from_before_the_start_are_dropped() {
+    let mut run = Run::new();
+    run.queue(&[Report::Down]);
+    assert!(!run.read(false).down);
+    assert!(run.keyboard().queue.is_empty());
+    run.queue(&[Report::Down]);
+    assert!(!run.read(true).down);
+    assert!(run.keyboard().queue.is_empty());
+    let sample = run.read(true);
+    assert!(sample.eligible && !sample.down);
+    assert!(run.edges.is_empty(), "{:?}", run.edges);
+}
+
+#[test]
+fn a_key_down_at_the_start_needs_a_release_first() {
+    let mut run = Run::new();
+    run.keyboard().held = true;
+    assert!(run.read(true).down);
+    let sample = run.read(true);
+    assert!(sample.eligible && sample.down);
+    assert!(run.edges.is_empty(), "{:?}", run.edges);
+    run.queue(&[Report::Up]);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(matches!(run.edges[..], [Edge::Press(_)]), "{:?}", run.edges);
+}
+
+#[test]
+fn a_press_and_release_taken_in_together_take_two_reads() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down, Report::Up]);
+    assert!(run.read(true).down);
+    assert!(!run.read(true).down);
+    assert!(
+        matches!(run.edges[..], [Edge::Press(press), Edge::Release(release)] if press == release),
+        "{:?}",
+        run.edges
+    );
+}
+
+#[test]
+fn a_release_and_press_taken_in_together_end_the_hold_first() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down]);
+    run.read(true);
+    run.queue(&[Report::Up, Report::Down]);
+    assert!(!run.read(true).down);
+    assert!(run.read(true).down);
+    assert!(
+        matches!(
+            run.edges[..],
+            [Edge::Press(_), Edge::Release(_), Edge::Press(_)]
+        ),
+        "{:?}",
+        run.edges
+    );
+}
+
+#[test]
+fn repeats_while_held_make_one_press() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down, Report::Down, Report::Down]);
+    assert!(run.read(true).down);
+    assert!(run.read(true).down);
+    assert!(run.keyboard().queue.is_empty());
+    run.queue(&[Report::Down, Report::Down, Report::Up]);
+    assert!(!run.read(true).down);
+    assert!(
+        matches!(run.edges[..], [Edge::Press(_), Edge::Release(_)]),
+        "{:?}",
+        run.edges
+    );
+}
+
+#[test]
+fn missing_keystrokes_lose_the_hold_and_need_a_fresh_press() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down]);
+    run.read(true);
+    run.keyboard().held = true;
+    run.queue(&[Report::Unknown, Report::Up, Report::Down]);
+    let sample = run.read(true);
+    assert!(!sample.eligible && sample.down);
+    assert!(run.keyboard().queue.is_empty());
+    assert!(run.read(true).eligible);
+    assert!(
+        matches!(run.edges[..], [Edge::Press(_), Edge::Lost]),
+        "{:?}",
+        run.edges
+    );
+    run.queue(&[Report::Up]);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(
+        matches!(run.edges[..], [Edge::Press(_), Edge::Lost, Edge::Press(_)]),
+        "{:?}",
+        run.edges
+    );
+}
+
+#[test]
+fn losing_permission_while_held_loses_the_hold() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down]);
+    run.read(true);
+    run.keyboard().held = true;
+    assert!(!run.read(false).eligible);
+    assert_eq!(run.keyboard().stops, 1);
+    run.read(true);
+    assert_eq!(run.keyboard().starts, 2);
+    assert!(run.read(true).down);
+    assert!(
+        matches!(run.edges[..], [Edge::Press(_), Edge::Lost]),
+        "{:?}",
+        run.edges
+    );
+    run.queue(&[Report::Up]);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(
+        matches!(run.edges[..], [Edge::Press(_), Edge::Lost, Edge::Press(_)]),
+        "{:?}",
+        run.edges
+    );
+}
+
+#[test]
+fn watch_follows_the_reader_until_the_console_lets_go() {
+    let base = Instant::now();
+    let (link, keys) = link();
+    let script = [None, None, Some(Report::Down), None, Some(Report::Up)];
+    let mut reader = Reader::new(Script::default());
+    let mut reads = 0;
+    let mut keys = Some(keys);
+    let mut seen = Vec::new();
+    watch(
+        || {
+            assert!(reads <= script.len(), "watch kept reading");
+            // The console goes away with the key up, once the script runs out.
+            if reads == script.len()
+                && let Some(mut keys) = keys.take()
+            {
+                while let Some(edge) = keys.edge(base + Duration::from_secs(1)) {
+                    seen.push(edge);
+                    assert!(seen.len() <= 4, "{seen:?}");
+                }
+            }
+            let report = script.get(reads).copied().flatten();
+            reader.keyboard.queue.extend(report);
+            reads += 1;
+            let at = base + POLL * reads as u32;
+            Sample {
+                before: at,
+                after: at + Duration::from_micros(10),
+                ..reader.read(&mut || true)
+            }
+        },
+        |_| {},
+        &link,
+    );
+    assert_eq!(reads, script.len() + 1);
+    assert!(
+        matches!(seen[..], [Edge::Press(_), Edge::Release(_)]),
+        "{seen:?}"
+    );
+}
