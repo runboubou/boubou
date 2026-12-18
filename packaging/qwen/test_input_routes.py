@@ -18,7 +18,7 @@ from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.LLM.chat import Chat, make_user_message
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import (
-    AssistantOutputEvent, ResponseGenerationDoneEvent, TranscriptionCompletedEvent,
+    AssistantOutputEvent, AudioInputCompletedEvent, ResponseGenerationDoneEvent, TranscriptionCompletedEvent,
 )
 from speech_to_speech.pipeline.history import ResponseHistory
 from speech_to_speech.pipeline.messages import PIPELINE_END
@@ -336,6 +336,60 @@ async def committed_manual_before_auto():
     assert np.array_equal(samples[1], np.full(16 * 512, -1000)), np.unique(samples[1], return_counts=True)
     assert len({turn.turn_id for turn in turns}) == 2
     assert runner.service.text_prompt_queue.empty()
+
+
+async def manual_completion_after_auto(completion_type, create_response):
+    runner = Runner()
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": None}}}})
+    await runner.append(1000, 4 * 512)
+    await runner.dispatch({"type": "input_audio_buffer.commit"})
+    automatic = {"type": "server_vad"}
+    if create_response is not None:
+        automatic["create_response"] = create_response
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": automatic}}}})
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    (turn,), wire = runner.run()
+    fields = {"turn_id": turn.turn_id, "turn_revision": turn.turn_revision}
+    if completion_type is TranscriptionCompletedEvent:
+        completion = completion_type(transcript="Manual words.", **fields)
+    else:
+        completion = completion_type(audio=turn.audio, audio_sample_rate=16000,
+                                     audio_duration_s=len(turn.audio) / 16000, **fields)
+    wire.extend(runner.service.dispatch_pipeline_event(runner.session, completion))
+    assert runner.service.text_prompt_queue.empty(), "manual turn requested an automatic reply"
+    committed = [event.item_id for event in wire if event.type == "input_audio_buffer.committed"]
+    assert len(committed) == 1, committed
+    assert committed[0] in runner.chat.item_ids(), runner.chat.item_ids()
+
+
+async def committed_manual_transcription_after_auto():
+    for create_response in (None, True):
+        await manual_completion_after_auto(TranscriptionCompletedEvent, create_response)
+
+
+async def committed_manual_audio_after_auto():
+    for create_response in (None, True):
+        await manual_completion_after_auto(AudioInputCompletedEvent, create_response)
+
+
+async def automatic_completions_still_reply():
+    for completion_type in (TranscriptionCompletedEvent, AudioInputCompletedEvent):
+        runner = Runner()
+        await runner.append(1000, 16 * 512)
+        await runner.dispatch(BOUNDARY)
+        (turn,), _ = runner.run()
+        fields = {"turn_id": turn.turn_id, "turn_revision": turn.turn_revision}
+        if completion_type is TranscriptionCompletedEvent:
+            completion = completion_type(transcript="Automatic words.", **fields)
+        else:
+            completion = completion_type(audio=turn.audio, audio_sample_rate=16000,
+                                         audio_duration_s=len(turn.audio) / 16000, **fields)
+        runner.service.dispatch_pipeline_event(runner.session, completion)
+        request = runner.service.text_prompt_queue.get_nowait()
+        assert (request.turn_id, request.turn_revision) == (turn.turn_id, turn.turn_revision)
+        assert runner.service.text_prompt_queue.empty()
 
 
 async def manual_limit():
@@ -1200,6 +1254,9 @@ if __name__ == "__main__":
     asyncio.run(queued_manual_to_auto())
     asyncio.run(held_manual_across_mode_switch())
     asyncio.run(committed_manual_before_auto())
+    asyncio.run(committed_manual_transcription_after_auto())
+    asyncio.run(committed_manual_audio_after_auto())
+    asyncio.run(automatic_completions_still_reply())
     asyncio.run(manual_limit())
     check_provider(voice)
     from speech_to_speech.api.openai_realtime import server
