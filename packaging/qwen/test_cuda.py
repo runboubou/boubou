@@ -499,6 +499,249 @@ class Context(Fixture):
                 self.assertEqual(model.client.context_tokens(), context)
                 model.cleanup()
 
+    def connect(self, mode="context", load=None):
+        from queue import Queue
+        from threading import Event
+        from unittest.mock import AsyncMock, Mock
+        from speech_to_speech.api.openai_realtime import websocket_router
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
+        from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
+        from speech_to_speech.pipeline.cancel_scope import CancelScope
+        from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE
+
+        self.record = self.dir / mode
+        prompts, generated, sentences = Queue(), Queue(), Queue()
+        self.service = RealtimeService(text_prompt_queue=prompts)
+        self.session = self.service.register()
+        self.state = self.service._state(self.session)
+        scope = CancelScope()
+        self.enterContext(cuda.local_model(self.record))
+        self.model = ResponsesApiModelHandler(Event(), prompts, generated, setup_kwargs=dict(
+            base_url=cuda.MODEL_URL, model_name="qwen", cancel_scope=scope))
+        self.addCleanup(self.model.cleanup)
+        self.speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
+        processor = SimpleNamespace(queue_in=generated, queue_out=sentences)
+        self.unit = SimpleNamespace(service=self.service, handlers=[self.model, processor, self.speaker],
+                                    text_prompt_queue=prompts, cancel_scope=scope)
+        cuda.voice.order_replies(self.unit)
+        self.prompts, self.wire = prompts, AsyncMock()
+        negotiate = cuda.voice.actions.negotiate(websocket_router._dispatch_client_event, load or Mock())
+        self.route = cuda.voice.keep_startup_voice(cuda.voice.fit_context(negotiate))
+
+    def send(self, kind, **fields):
+        """Dispatch one client event and return the events sent back."""
+        import asyncio
+
+        self.wire.reset_mock()
+        raw = dict(type=kind, event_id="client", **fields)
+        asyncio.run(self.route(self.unit, self.session, raw, self.wire))
+        return [event for call in self.wire.send_events.await_args_list for event in call.args[0]]
+
+    def accept(self, kind, reply, **fields):
+        self.assertEqual([event.type for event in self.send(kind, **fields)], [reply] if reply else [])
+
+    def refuse(self, kind, param, **fields):
+        (event,) = self.send(kind, **fields)
+        self.assertEqual((event.type, event.error.type, event.error.code, event.error.param, event.error.event_id),
+                         ("error", "invalid_request_error", "input_too_long", param, "client"))
+        self.assertIn("context", event.error.message)
+
+    def posts(self, path):
+        lines = self.record.read_text().splitlines()[1:]
+        return [body for sent, _, body in map(json.loads, lines) if sent == path]
+
+    def reply(self):
+        """Generate the queued reply and end it as the send loop would."""
+        from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse
+
+        *_, end = self.model.process(self.prompts.get_nowait())
+        self.assertIsInstance(end, EndOfResponse)
+        self.assertEqual(list(self.speaker.process(end)), [AUDIO_RESPONSE_DONE])  # Releases the reply slot.
+        self.service.finish_response(self.session)
+        return end
+
+    @staticmethod
+    def user(text, item_id=None):
+        item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+        return {**item, "id": item_id} if item_id else item
+
+    def test_each_event_is_refused_before_it_changes_the_session(self):
+        self.connect()
+        config = self.state.runtime_config
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello", "u1"))
+        before = config.session.model_dump(), config.chat.to_responses_api_chat()
+        long = "a" * 10000
+        tool = {"type": "function", "name": "lookup", "description": long,
+                "parameters": {"type": "object", "properties": {}}}
+        cases = (
+            ("session.update", "session", {"session": {"type": "realtime", "instructions": long}}),
+            ("session.update", "session", {"session": {"type": "realtime", "tools": [tool]}}),
+            ("conversation.item.create", "item", {"item": self.user(long)}),
+            ("response.create", "response", {"response": {"input": [self.user(long)]}}),
+            ("response.create", "response", {"response": {"instructions": long}}),
+            ("response.create", "response", {"response": {"conversation": "none", "input": [self.user(long)],
+                                                          "output_modalities": ["text"]}}),
+            ("response.create", "response", {"response": {"tools": [tool], "tool_choice": "required"}}),
+        )
+        for case, (kind, param, fields) in enumerate(cases):
+            with self.subTest(case=case, kind=kind):
+                self.refuse(kind, param, **fields)
+                self.assertEqual((config.session.model_dump(), config.chat.to_responses_api_chat()), before)
+                self.assertTrue(self.prompts.empty())
+                self.assertFalse(self.state.in_response or self.state.response_pending)
+        self.assertEqual(len(self.posts("/v1/responses/input_tokens")), 8)
+        self.assertEqual(len(self.posts("/v1/responses")), 1)  # The warm-up only: no reply or call started.
+        # The same connection accepts smaller events and replies with the earlier item intact.
+        self.accept("session.update", "session.updated", session={"type": "realtime", "instructions": "Be brief."})
+        self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
+        self.assertFalse(self.reply().error)
+        sent = json.dumps(self.posts("/v1/responses")[-1]["input"])
+        self.assertIn("Hello", sent)
+        self.assertIn("Be brief.", sent)
+
+    def test_small_events_are_refused_when_the_history_fills_the_context(self):
+        self.connect()
+        part = "b" * 3000  # About 3 KB on the socket, far below the 64 KiB event limit.
+        for _ in range(2):
+            self.accept("conversation.item.create", "conversation.item.created", item=self.user(part))
+        self.refuse("conversation.item.create", "item", item=self.user(part))
+        self.refuse("response.create", "response", response={"max_output_tokens": 4000, "output_modalities": ["text"]})  # The reply counts too.
+        self.accept("response.create", "response.created", response={"max_output_tokens": 100, "output_modalities": ["text"]})
+        # While that reply runs, a new item waits for it and still counts toward the next request.
+        self.accept("conversation.item.create", None, item=self.user("c" * 1000))
+        self.refuse("conversation.item.create", "item", item=self.user("d" * 1500))
+        self.assertEqual(len(self.state.deferred_items), 1)
+        self.assertFalse(self.reply().error)
+        self.assertEqual(self.state.deferred_items, [])
+        history = json.dumps(self.state.runtime_config.chat.to_responses_api_chat())
+        self.assertIn("c" * 1000, history)
+        self.assertNotIn("d" * 1500, history)
+
+    def test_settings_that_shape_no_request_apply_when_the_history_is_over_budget(self):
+        from openai.types.realtime import ConversationItemCreateEvent
+        from speech_to_speech.LLM.chat import add_supported_item
+
+        self.connect()
+        # Speech turns skip the check, so the history can already overflow.
+        item = ConversationItemCreateEvent.model_validate(
+            {"type": "conversation.item.create", "item": self.user("a" * 9000, "s1")}).item
+        add_supported_item(self.state.runtime_config.chat, item)
+        self.refuse("session.update", "session", session={"type": "realtime", "instructions": "Be brief."})
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "audio": {"input": {"turn_detection": None}}})
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "audio": {"output": {"speed": 1.1}}})
+        self.assertEqual(self.state.runtime_config.session.audio.output.speed, 1.1)
+        self.assertEqual(self.state.runtime_config.session.instructions, None)
+        self.accept("conversation.item.delete", "conversation.item.deleted", item_id="s1")
+
+    def test_an_empty_chat_still_counts_instructions_and_tools(self):
+        self.connect()
+        config = self.state.runtime_config
+        self.assertEqual(config.chat.to_responses_api_chat(), [])
+        before = config.session.model_dump()
+        tool = {"type": "function", "name": "lookup", "description": "a" * 10000,
+                "parameters": {"type": "object", "properties": {}}}
+        self.refuse("session.update", "session", session={"type": "realtime", "tools": [tool]})
+        self.assertEqual(config.session.model_dump(), before)
+
+    def test_a_refused_decision_model_update_does_not_load_the_model(self):
+        from unittest.mock import Mock
+
+        load = Mock(return_value=Mock())
+        self.connect(load=load)
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello", "u1"))
+        enable = {"type": "realtime", "tools": [], "tool_choice": "auto", "decision_model": "enabled"}
+        self.refuse("session.update", "session", session={**enable, "instructions": "z" * 20000})
+        load.assert_not_called()
+        self.accept("session.update", "session.updated", session=enable)
+        self.assertEqual(load.call_count, 1)
+
+    def test_multibyte_text_is_counted_by_the_server_not_by_bytes(self):
+        self.connect()
+        wide = "字" * 3000 + "😀"
+        self.assertGreater(len(wide.encode()), 8192)  # More UTF-8 bytes than the context holds tokens.
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user(wide))
+        self.assertEqual(self.posts("/v1/responses/input_tokens")[-1]["input"][-1]["content"][-1]["text"], wide)
+        self.refuse("conversation.item.create", "item", item=self.user("字" * 6000))
+        self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
+        self.assertFalse(self.reply().error)
+        self.assertEqual(self.posts("/v1/responses")[-1]["input"][-1]["content"][-1]["text"], wide)
+
+    def test_the_count_is_the_reply_request_without_generation_settings(self):
+        self.connect()
+        tool = {"type": "function", "name": "lookup", "description": "Find a word.",
+                "parameters": {"type": "object", "properties": {"word": {"type": "string"}}}}
+        self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [tool]})
+        for item in (self.user("Look up cat.", "u1"),
+                     {"type": "function_call", "id": "fc1", "call_id": "call1", "name": "lookup",
+                      "arguments": '{"word":"cat"}'},
+                     {"type": "function_call_output", "id": "fo1", "call_id": "call1", "output": "A small animal."}):
+            self.accept("conversation.item.create", "conversation.item.created", item=item)
+        for response in (
+            {},  # The session's tools and native choice.
+            {"tools": [], "tool_choice": "none"},  # Tool results as app data, without tools.
+            {"tool_choice": {"type": "function", "name": "lookup"}},  # A forced call's private prompt.
+            {"conversation": "none", "input": [self.user("Private notes")], "output_modalities": ["text"]},
+        ):
+            with self.subTest(response=response):
+                self.accept("response.create", "response.created", response=response)
+                count = self.posts("/v1/responses/input_tokens")[-1]
+                self.reply()  # The fake stream fails a forced call. Its request is still recorded.
+                generation = self.posts("/v1/responses")[-1]
+                self.assertEqual(count, {key: value for key, value in generation.items()
+                                         if key not in ("stream", "max_output_tokens", "temperature")})
+
+    def test_with_the_decision_model_the_count_leaves_out_tools(self):
+        from unittest.mock import Mock
+
+        self.connect(load=Mock(return_value=Mock()))
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "tool_choice": "auto", "decision_model": "enabled"})
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello"))
+        tool = {"type": "function", "name": "lookup", "description": "Find a word.",
+                "parameters": {"type": "object", "properties": {}}}
+        self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [tool]})
+        count = self.posts("/v1/responses/input_tokens")[-1]
+        self.assertEqual((count["tools"], count["tool_choice"]), ([], "none"))
+
+    def test_a_failed_count_applies_the_event(self):
+        self.connect("count-error")
+        with self.assertLogs(level="WARNING") as logs:
+            self.accept("conversation.item.create", "conversation.item.created", item=self.user("e" * 10000))
+        self.assertIn("without a context check", "\n".join(logs.output))
+        self.assertNotIn("PRIVATE", "\n".join(logs.output))
+        self.assertEqual(len(self.posts("/v1/responses/input_tokens")), 1)  # No retry.
+
+    def test_the_launch_context_applies_when_the_server_reports_none(self):
+        self.connect("no-props")
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("e" * 10000))
+        self.refuse("response.create", "response", response={"max_output_tokens": 30000})
+        self.assertEqual(len(self.posts("/props")), 1)  # Read once.
+
+    def test_link_and_models_that_cannot_count_skip_the_check(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from speech_to_speech.api.openai_realtime import server, websocket_router
+
+        for link_key in (None, "0" * 32):
+            with (patch.object(server, "create_app", server.create_app),
+                  patch.object(websocket_router, "create_app", websocket_router.create_app),
+                  patch.object(websocket_router, "_dispatch_client_event", websocket_router._dispatch_client_event),
+                  patch.object(cuda.voice, "link_speech"), patch.object(cuda.voice, "print_literally"),
+                  patch.object(cuda.voice, "fit_context", wraps=cuda.voice.fit_context) as guard):
+                cuda.voice.wait_for_speech(b"a" * 64, link_key)
+            self.assertEqual(guard.call_count, 0 if link_key else 1)
+        # The macOS MLX model has no client. Windows has one that cannot count.
+        prompts, dispatch = object(), AsyncMock()
+        raw = {"type": "conversation.item.create", "item": self.user("f" * 100000)}
+        for model in (SimpleNamespace(queue_in=prompts),
+                      SimpleNamespace(queue_in=prompts, client=SimpleNamespace(), stream=True, _tool_call=None)):
+            unit = SimpleNamespace(text_prompt_queue=prompts, handlers=[model])
+            asyncio.run(cuda.voice.fit_context(dispatch)(unit, "session", raw, "wire"))
+            dispatch.assert_awaited_once_with(unit, "session", raw, "wire", transport_kind="websocket")
+            dispatch.reset_mock()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -740,6 +740,113 @@ def keep_startup_voice(dispatch):
 COUNT_SECONDS = 5
 
 
+def fit_context(dispatch):
+    """Refuse an event whose next model request would not fit the model's context, before the runner
+    applies it. Only a model client that can count enables this: the Linux pin's. Others pass through."""
+    import asyncio
+    import logging
+
+    log = logging.getLogger(__name__)
+    fields = {"session.update": "session", "conversation.item.create": "item", "response.create": "response"}
+    # Session settings that shape the model request or the reply room.
+    SHAPES = {"instructions", "tools", "tool_choice", "max_output_tokens", "decision_model", "output_modalities"}
+
+    def counting_model(unit):
+        # The Responses model that order_replies routes through actions.responses().
+        prompts = getattr(unit, "text_prompt_queue", None)
+        model = next((handler for handler in getattr(unit, "handlers", ())
+                      if prompts is not None and getattr(handler, "queue_in", None) is prompts), None)
+        client = getattr(model, "client", None)
+        if (callable(getattr(type(client), "count_tokens", None)) and getattr(model, "stream", False)
+                and hasattr(model, "_tool_call")):
+            return model
+        return None
+
+    def next_request(model, state, kind, raw):
+        """The request the runner would send next if it applied this event, built on copies.
+        None if it would send nothing or refuses the event itself."""
+        from openai.types.realtime import (
+            ConversationItemCreateEvent, ConversationItemDeleteEvent, ResponseCreateEvent, SessionUpdateEvent,
+        )
+        from speech_to_speech.LLM.chat import ChatItemError, add_supported_item, build_active_chat
+        from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
+
+        parse = {"session.update": SessionUpdateEvent, "conversation.item.create": ConversationItemCreateEvent,
+                 "response.create": ResponseCreateEvent}[kind]
+        try:
+            event = parse.model_validate(raw)
+            cfg = state.runtime_config
+            chat = cfg.chat.copy(deep=True)
+            if state.in_response or state.response_pending:
+                if kind == "response.create":
+                    return None  # The runner refuses a second reply.
+                # The runner applies these after the current reply, whose output cannot be counted yet.
+                for deferred in state.deferred_items:
+                    try:
+                        if isinstance(deferred, ConversationItemDeleteEvent):
+                            chat.delete_item(deferred.item_id)
+                        else:
+                            add_supported_item(chat, deferred.model_copy(deep=True))
+                    except ChatItemError:
+                        pass  # The runner reports it when it applies the item.
+            config, response = cfg, None
+            if kind == "session.update":
+                if getattr(event.session, "type", None) != "realtime":
+                    return None  # The runner reports invalid_session_type.
+                if not event.session.model_fields_set & SHAPES:
+                    return None  # Voice, turn detection and the like change no model request.
+                config = cfg.model_copy(update={"session": cfg.session.model_copy(deep=True)})
+                config.apply_session_update(event.session)
+            elif kind == "conversation.item.create":
+                add_supported_item(chat, event.item)
+            else:
+                response = event.response
+                if is_out_of_band(response):
+                    chat = build_active_chat(chat, response)
+                else:
+                    for item in getattr(response, "input", None) or []:
+                        add_supported_item(chat, item)
+                    if chat.has_pending_tool_calls():
+                        return None  # The runner refuses a reply that waits for tool results.
+            instructions = (response.instructions if response is not None and response.instructions is not None
+                            else config.session.instructions) or ""
+            model._apply_config(chat, instructions, response_wants_audio(response))
+            return actions.preview(model, chat, config, response, is_out_of_band(response))
+        except (ChatItemError, ValueError):
+            return None  # Invalid input. The runner and tool negotiation report it as before.
+
+    async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        kind = raw.get("type")
+        model = counting_model(unit) if kind in fields else None
+        preview = None
+        if model is not None:
+            try:
+                preview = next_request(model, unit.service._state(session_id), kind, raw)
+            except Exception as error:
+                log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
+        if preview is None:
+            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        request, reserve = preview
+        client = model.client
+        try:
+            tokens, context = await asyncio.wait_for(asyncio.to_thread(
+                lambda: (client.count_tokens(**request), client.context_tokens())), COUNT_SECONDS)
+        except Exception as error:
+            log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
+            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        if tokens + reserve <= context:
+            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        event = unit.service.make_error(
+            f"The next model request would need {tokens} tokens plus {reserve} for the reply, but the context "
+            f"holds {context}. Send less, delete earlier items or lower max_output_tokens.", "invalid_request_error")
+        event.error.code, event.error.param = "input_too_long", fields[kind]
+        if isinstance(raw.get("event_id"), str):
+            event.error.event_id = raw["event_id"]
+        await transport.send_events([event])
+
+    return route
+
+
 def link_speech(key):
     """Authenticate the local game link's held inputs and direct readings."""
     from contextvars import ContextVar
@@ -931,7 +1038,9 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
     if link_key:
         link_line = link_speech(link_key)
     else:
-        websocket_router._dispatch_client_event = keep_startup_voice(websocket_router._dispatch_client_event)
+        # Refuse voice fields first, then count before tool negotiation can load a decision model.
+        websocket_router._dispatch_client_event = keep_startup_voice(
+            fit_context(websocket_router._dispatch_client_event))
         print_literally()
 
     def with_ordered_replies(pool, *args, **kwargs):
