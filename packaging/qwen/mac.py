@@ -255,6 +255,72 @@ def load_clone_whisper(cache, found, work, *, load_model=None):
     return load_model(str(whisper))
 
 
+def _serve_transcription(cache, *paths):
+    """Serve only the caller's already-verified Whisper files on the inherited socket."""
+    import signal
+    import stat
+    from contextlib import contextmanager
+    from tempfile import TemporaryDirectory
+
+    @contextmanager
+    def clean_on_term():
+        previous = signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    listener, key = voice.private_channel()
+    with listener, clean_on_term(), TemporaryDirectory(prefix="boubou-transcription-") as work:
+        root = Path(cache).resolve(strict=True)
+        groups = {
+            "models--mlx-community--whisper-large-v3-turbo": 2,
+            "models--openai--whisper-large-v3": 8,
+        }
+        seen, names, revisions = set(), set(), {}
+        sources = []
+        if len(paths) != 10:
+            raise ValueError("Expected ten Whisper files")
+        for raw in paths:
+            parts = raw.split("/")
+            if (len(parts) != 5 or any(part in ("", ".", "..") for part in parts)
+                    or parts[0] != "hub" or parts[1] not in groups or parts[2] != "snapshots"
+                    or not re.fullmatch(r"[0-9a-f]{40}", parts[3])
+                    or raw in seen or parts[4] in names
+                    or parts[1] in revisions and revisions[parts[1]] != parts[3]):
+                raise ValueError("Invalid Whisper file path")
+            seen.add(raw)
+            names.add(parts[4])
+            revisions[parts[1]] = parts[3]
+            groups[parts[1]] -= 1
+            source = root
+            for index, part in enumerate(parts):
+                source /= part
+                mode = source.lstat().st_mode
+                if not (stat.S_ISREG(mode) if index == len(parts) - 1 else stat.S_ISDIR(mode)):
+                    raise ValueError("Whisper path is not a regular cache file")
+            sources.append(source)
+        if any(groups.values()):
+            raise ValueError("Incomplete Whisper file groups")
+
+        os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", XDG_CACHE_HOME=f"{work}/cache")
+        whisper = Path(work, "whisper")
+        whisper.mkdir()
+        for source in sources:
+            (whisper / source.name).symlink_to(source)
+        from mlx_audio.stt.generate import load_model
+        import uvicorn
+
+        model = load_model(str(whisper))
+
+        def recognize(samples):
+            heard = model.generate(samples, verbose=False)
+            return heard.text, getattr(heard, "language", None)
+
+        app = voice._private_transcription_app(key, recognize)
+        uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
+
+
 def clone(profile, cache, manifest, *extra):
     """Serve the page that clones a voice: from a recording of a sentence the page shows, or from a
     clip whose words Whisper writes down, which `profile` holds. The Base weights that BOUBOU_CLONER
@@ -575,5 +641,7 @@ if __name__ == "__main__":
     # Boubou owns the microphone and speakers; the pipeline serves the Realtime API on loopback.
     if sys.argv[1] == "clone":
         clone(*sys.argv[2:])
+    elif sys.argv[1] == "serve-transcription":
+        _serve_transcription(*sys.argv[2:])
     else:
         run("serve", *sys.argv[1:])
