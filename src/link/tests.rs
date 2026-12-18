@@ -627,7 +627,8 @@ fn script(name: &str) -> Script {
     let (replies, outputs, inputs): (_, &[_], &[_]) = match name {
         "ack_trimming.json"
         | "new_epoch_after_boubou_restart.json"
-        | "new_epoch_after_load.json" => (vec![], &[], &[]),
+        | "new_epoch_after_load.json"
+        | "stale_ack_after_restart.json" => (vec![], &[], &[]),
         "ask_and_answer.json" => (vec![reply(&[], "41", &[])], &[], &[]),
         "assistance_confirmed_v2.json" | "ready_after_setup.json" | "ready_after_setup_v2.json" => {
             (vec![reply(ALL, "I'm here.", &[])], &[], &["Are you there?"])
@@ -709,7 +710,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 16);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
@@ -795,6 +796,8 @@ fn replay(name: &str, scenario: &Value) {
                     };
                     link = Some(Link::new(b.clone(), ready));
                     session = None;
+                    // A new boot numbers its messages from 1 again, so it has written none yet.
+                    written.clear();
                     runner.restart();
                 }
                 let link = link.as_mut().expect("BouBou has started");
