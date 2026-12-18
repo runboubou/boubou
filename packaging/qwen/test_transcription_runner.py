@@ -206,6 +206,7 @@ runpy.run_path(script, run_name="__main__")
             with TemporaryDirectory() as logs:
                 log_path = Path(logs, "child.log")
                 with log_path.open("w+b") as log:
+                    child = None
                     try:
                         child = subprocess.Popen(
                             [sys.executable, "-c", child_code, str(Path(mac.__file__)), "serve-transcription",
@@ -216,6 +217,9 @@ runpy.run_path(script, run_name="__main__")
                         os.close(key_read)
                         os.close(ready_write)
                         os.close(release_read)
+                        if child is None:
+                            os.close(ready_read)
+                            os.close(release_write)
                     try:
                         readable, _, _ = select.select([ready_read], [], [], 10)
                         self.assertTrue(readable, "model load did not begin within 10 seconds")
