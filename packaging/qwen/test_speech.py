@@ -21,6 +21,7 @@ os.environ.setdefault("NLTK_DATA", str(Path(sys.executable).resolve().parents[1]
 
 import numpy as np
 import soundfile
+from rich.color import ColorSystem
 from speech_to_speech.api.openai_realtime import server
 from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse, TTSInput
@@ -50,6 +51,25 @@ def check_transcript():
                 if actual != expected:
                     failures.append((role, text, expected, actual))
     assert not failures, failures
+
+    with patch.dict(os.environ, {"TERM": "xterm"}), patch.object(console, "_file", output), \
+            patch.object(console, "quiet", False), patch.object(console, "no_color", False), \
+            patch.object(console, "_width", 1000), patch.object(console, "_force_terminal", True), \
+            patch.object(console, "_color_system", ColorSystem.STANDARD):
+        for color, code, role in (("yellow", "33", "USER"), ("green", "32", "ASSISTANT")):
+            output.seek(0)
+            output.truncate()
+            console.print(f"[{color}]{role}: [bold]x[/bold] :smile:")
+            assert output.getvalue() == f"\x1b[{code}m{role}: [bold]x[/bold] :smile:\x1b[0m\n"
+
+    with patch.object(console, "_file", output), patch.object(console, "quiet", False), \
+            patch.object(console, "_width", 1000), patch.object(console, "_color_system", None):
+        output.seek(0)
+        output.truncate()
+        console.print("[bold]ordinary[/bold]", end="!")
+        console.print("[yellow]USER: ", "[bold]multi[/bold]", end="?")
+        console.print("ordinary [/red]", end=".")
+        assert output.getvalue() == "ordinary!USER:  multi?ordinary [/red]."
 
 
 def record(folder, name, pitch=200):
