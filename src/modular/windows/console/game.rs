@@ -4,11 +4,95 @@
 use super::super::runner::{Cancelled, Owner};
 use super::super::turn::{Runner, Sink, Talk, queue::Queue};
 use super::{Console, Floor, Guest, Output, Voice, plain};
-use crate::shared::link::{Game, Host, Ready, Shown};
+use crate::shared::link::{Game, Host, Ready, Shown, desktop::DesktopGroup};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::io::Write;
 use std::time::{Duration, Instant};
+
+pub(in crate::windows) enum Games {
+    None,
+    Single(Box<Game>),
+    Desktop { group: DesktopGroup, voice: bool },
+}
+
+impl Games {
+    pub(in crate::windows) fn wait(&mut self, out: &mut impl Write) -> Result<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::Single(game) => wait(game.as_mut(), out),
+            Self::Desktop { group, .. } => {
+                group.poll(|game, _| {
+                    wait(game, out)?;
+                    Ok(None::<()>)
+                })?;
+                Ok(())
+            }
+        }
+    }
+
+    pub(in crate::windows) fn hand_over(&mut self, runner: &mut Owner, voice: bool) -> Result<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::Single(game) => hand_over(game.as_mut(), runner, voice),
+            Self::Desktop { voice: enabled, .. } => {
+                *enabled = voice;
+                Ok(())
+            }
+        }
+    }
+
+    pub(in crate::windows) fn runner_failed(&mut self, now: Instant) {
+        match self {
+            Self::None => {}
+            Self::Single(game) => game.as_mut().runner_failed(now),
+            Self::Desktop { group, .. } => group.runner_failed(now),
+        }
+    }
+}
+
+impl<S: Sink> Guest<Owner, S> for Games {
+    fn tick(
+        &mut self,
+        runner: &mut Owner,
+        sink: &mut S,
+        queue: &mut Queue,
+        voice: &mut impl Voice,
+        console: &mut Console<'_, impl Write>,
+    ) -> Result<Floor> {
+        match self {
+            Self::None => Ok(Floor::Free),
+            Self::Single(game) => {
+                <Game as Guest<Owner, S>>::tick(game.as_mut(), runner, sink, queue, voice, console)
+            }
+            Self::Desktop {
+                group,
+                voice: enabled,
+            } => {
+                runner.check()?;
+                let result = group.poll(|game, selected| {
+                    let Some(epoch) = selected else {
+                        wait(game, &mut *console.out)?;
+                        return Ok(None);
+                    };
+                    if !game.linked() {
+                        wait(game, &mut *console.out)?;
+                        let key = runner
+                            .check()?
+                            .link_key
+                            .as_deref()
+                            .context("The T1 runner was started without a game link.")?;
+                        game.activate_desktop(epoch, key, *enabled);
+                    }
+                    Ok(Some(<Game as Guest<Owner, S>>::tick(
+                        game, runner, sink, queue, voice, console,
+                    )?))
+                })?;
+                Ok(result.unwrap_or(Floor::Free))
+            }
+        }
+    }
+}
 
 /// One pass while the runner loads. A game that says hello is told to wait.
 pub(in crate::windows) fn wait(game: &mut Game, out: &mut impl Write) -> Result<()> {

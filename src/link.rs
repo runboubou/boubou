@@ -3,8 +3,8 @@
 //! BouBou replaces `to_game.json` with every message the game has not acknowledged. The app
 //! supplies the instructions and tools. See `docs/link.md` for the Realtime mapping.
 
-#[cfg(target_os = "macos")]
-mod desktop;
+#[cfg(any(target_os = "macos", windows, test))]
+pub(crate) mod desktop;
 #[cfg(test)]
 mod host_tests;
 mod protocol;

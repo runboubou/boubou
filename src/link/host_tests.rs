@@ -200,6 +200,122 @@ fn waiting(mailbox: &Mailbox) -> (Game, Scripted) {
     (game, host)
 }
 
+fn group_tick(group: &mut desktop::DesktopGroup, host: &mut Scripted, expire: bool) -> Result<()> {
+    group.poll(|game, selected| {
+        if let Some(epoch) = selected {
+            if !game.linked() {
+                let mut waiting = Scripted {
+                    loading: true,
+                    ..Scripted::default()
+                };
+                game.tick_with(&mut waiting, false)?;
+                game.activate_desktop(epoch, "test-runner-key", false);
+            }
+            if expire && let Some(epoch) = &mut game.link.epoch {
+                epoch.heard = Instant::now() - SILENT - Duration::from_secs(1);
+            }
+            game.tick_with(host, false)?;
+        } else {
+            let mut waiting = Scripted {
+                loading: true,
+                ..Scripted::default()
+            };
+            game.tick_with(&mut waiting, false)?;
+        }
+        Ok(None::<()>)
+    })?;
+    Ok(())
+}
+
+#[test]
+fn desktop_group_keeps_owner_and_hands_over_after_it_leaves() {
+    for version in [1, 2] {
+        let a = Mailbox::new();
+        let b = Mailbox::new();
+        let mut group =
+            desktop::DesktopGroup::new(vec![a.0.clone(), a.0.join("."), b.0.clone()]).unwrap();
+        let mut host = Scripted::default();
+        let send = |mailbox: &Mailbox, mut value: Value| {
+            value["v"] = json!(version);
+            mailbox.app(&[value]);
+        };
+        let wait_for = |group: &mut desktop::DesktopGroup,
+                        host: &mut Scripted,
+                        mailbox: &Mailbox,
+                        wanted: &dyn Fn(&Value) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                group_tick(group, host, false).unwrap();
+                if let Some(found) = mailbox.host().into_iter().find(|m| wanted(m)) {
+                    break found;
+                }
+                assert!(Instant::now() < deadline, "{:?}", mailbox.host());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        send(&a, hello("k3h9x0qa"));
+        let pending = wait_for(&mut group, &mut host, &a, &|m| m["t"] == "welcome");
+        assert_eq!(pending["error"]["code"], "not_ready");
+        for _ in 0..5 {
+            group_tick(&mut group, &mut host, false).unwrap();
+        }
+        assert!(host.restarts.is_empty());
+        let mut paused = status("k3h9x0qa", 2, 1);
+        paused["paused"] = json!(true);
+        send(&a, paused);
+        wait_for(&mut group, &mut host, &a, &|m| {
+            m["t"] == "status" && m["ack"] == 2
+        });
+        assert!(host.restarts.is_empty());
+        send(&a, status("k3h9x0qa", 3, 1));
+        let welcome = wait_for(&mut group, &mut host, &a, &|m| {
+            m["t"] == "welcome" && m["text"] == true
+        });
+        assert!(welcome["s"].as_u64() > pending["s"].as_u64());
+        assert_eq!(host.restarts, [true]);
+
+        fs::write(b.0.join("to_boubou.txt"), "{").unwrap();
+        group_tick(&mut group, &mut host, false).unwrap();
+        assert_eq!(host.restarts, [true]);
+        fs::write(b.0.join("to_boubou.txt"), "").unwrap();
+        send(&b, hello("k3h9x0qa"));
+        let busy = wait_for(&mut group, &mut host, &b, &|m| {
+            m["t"] == "welcome" && m["error"]["fix"] == "BouBou is in use."
+        });
+        assert_eq!(busy["error"]["code"], "not_ready");
+        send(&b, status("k3h9x0qa", 2, 1));
+        wait_for(&mut group, &mut host, &b, &|m| {
+            m["t"] == "status" && m["ack"] == 2
+        });
+        send(
+            &a,
+            json!({"e":"k3h9x0qa","s":4,"t":"turn","id":"g1","gen":1,"input":"Hi.","state":{},"offered":[]}),
+        );
+        let reply = wait_for(&mut group, &mut host, &a, &|m| {
+            m["t"] == "say" && m["final"] == true
+        });
+        assert_eq!(
+            (&reply["turn"], &reply["text"]),
+            (&json!("g1"), &json!("Hello."))
+        );
+        assert!(!b.host().iter().any(|message| message["t"] == "say"));
+        assert_eq!(host.restarts, [true]);
+        group_tick(&mut group, &mut host, true).unwrap();
+        assert_eq!(host.restarts, [true, false]);
+        host.events.push_back(json!({
+            "type": "response.output_audio_transcript.delta", "response_id": "reply",
+            "item_id": "said", "output_index": 0, "content_index": 0, "delta": "Old reply."
+        }));
+        let next = wait_for(&mut group, &mut host, &b, &|m| {
+            m["t"] == "welcome" && m["text"] == true
+        });
+        assert_eq!(next["e"], "k3h9x0qa");
+        assert_eq!(host.restarts, [true, false, true]);
+        assert!(!b.host().iter().any(|message| message["t"] == "say"));
+        assert!(!host.shown.concat().contains("Old reply."));
+    }
+}
+
 #[test]
 fn a_game_that_waited_for_the_runner_talks_on_the_same_epoch() {
     for (version, request, confirmed) in [
