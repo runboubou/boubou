@@ -847,80 +847,46 @@ fn selected_model_files<'a>(
     }
 
     const PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
-    const REPOS: [(&str, &str, &[&str]); 2] = [
-        (
-            "models--mlx-community--whisper-large-v3-turbo",
-            "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
-            &["config.json", "weights.safetensors"],
-        ),
-        (
-            "models--openai--whisper-large-v3",
-            "06f233fe06e710322aca913c1bc4249a0d71fce1",
-            &[
-                "added_tokens.json",
-                "merges.txt",
-                "normalizer.json",
-                "preprocessor_config.json",
-                "special_tokens_map.json",
-                "tokenizer.json",
-                "tokenizer_config.json",
-                "vocab.json",
-            ],
-        ),
+    const INVENTORY: [&str; 10] = [
+        "hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/config.json",
+        "hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/weights.safetensors",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/added_tokens.json",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/merges.txt",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/normalizer.json",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/preprocessor_config.json",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/special_tokens_map.json",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer.json",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer_config.json",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/vocab.json",
     ];
     ensure!(
         matches!(owner_ids, [id] if id == PROFILE),
         "Unsupported Whisper-only profile"
     );
-    let mut seen = [0u16; 2];
+    let mut seen = [false; 10];
     let mut selected = Vec::new();
-    for file in files.iter().filter(|file| {
-        file.applies_to(PROFILE)
-            && file
-                .components
-                .as_ref()
-                .and_then(|v| v.as_array())
-                .is_some_and(|tags| tags.iter().any(|tag| tag == "stt"))
-    }) {
-        ensure!(
-            file.components
-                .as_ref()
-                .and_then(|v| v.as_array())
-                .is_some_and(|tags| matches!(tags.as_slice(), [tag] if tag == "stt")),
-            "Mixed Whisper component tags"
-        );
-        let path = file.path.to_str().context("Invalid Whisper asset path")?;
-        let mut parts = path.split('/');
-        let (Some("hub"), Some(repo), Some("snapshots"), Some(revision), Some(name), None) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        ) else {
-            bail!("Invalid Whisper asset path");
-        };
-        let repo = REPOS
+    for file in files.iter().filter(|file| file.applies_to(PROFILE)) {
+        let tags = file.components.as_ref().and_then(|v| v.as_array());
+        if let Some(index) = INVENTORY
             .iter()
-            .position(|(candidate, _, _)| *candidate == repo)
-            .context("Unexpected Whisper asset")?;
-        ensure!(revision == REPOS[repo].1, "Unexpected Whisper revision");
-        let index = REPOS[repo]
-            .2
-            .iter()
-            .position(|candidate| *candidate == name)
-            .context("Unexpected Whisper asset")?;
-        let bit = 1u16 << index;
-        ensure!(seen[repo] & bit == 0, "Duplicate Whisper asset");
-        seen[repo] |= bit;
-        selected.push(file);
+            .position(|path| file.path.as_os_str() == std::ffi::OsStr::new(path))
+        {
+            ensure!(
+                tags.is_some_and(|tags| matches!(tags.as_slice(), [tag] if tag == "stt")),
+                "Invalid Whisper component tags"
+            );
+            ensure!(!seen[index], "Duplicate Whisper asset");
+            seen[index] = true;
+            selected.push(file);
+        } else {
+            ensure!(
+                !tags.is_some_and(|tags| tags.iter().any(|tag| tag == "stt")),
+                "Unexpected Whisper asset"
+            );
+        }
     }
     ensure!(
-        REPOS
-            .iter()
-            .enumerate()
-            .all(|(i, (_, _, names))| seen[i] == (1 << names.len()) - 1),
+        seen.into_iter().all(|found| found),
         "Incomplete Whisper inventory"
     );
     Ok(selected)
@@ -2019,13 +1985,7 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
     }
 
     fn whisper_manifest_fixture() -> Vec<serde_json::Value> {
-        let owners = [
-            "chattts:whisper",
-            "kokoro:82m-whisper",
-            "qwen3-tts:0.6b-customvoice-whisper",
-            "qwen3-tts:1.7b-customvoice-whisper",
-            "qwen3-tts:clone",
-        ];
+        let owners = ["qwen3-tts:0.6b-customvoice-whisper", "qwen3-tts:clone"];
         let repos: [(&str, &str, &[&str]); 2] = [
             (
                 "models--mlx-community--whisper-large-v3-turbo",
@@ -2147,6 +2107,11 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
         changed.push(changed[0].clone());
         rejects(&changed)?;
         let mut changed = records.clone();
+        let mut untagged = changed[0].clone();
+        untagged.as_object_mut().unwrap().remove("components");
+        changed.push(untagged);
+        rejects(&changed)?;
+        let mut changed = records.clone();
         let mut mixed = changed[0].clone();
         mixed["components"] = json!(["stt", "tts"]);
         changed.push(mixed);
@@ -2166,6 +2131,14 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
         }
         let mut changed = records.clone();
         changed[0]["path"] = json!(format!("{}/extra", changed[0]["path"].as_str().unwrap()));
+        rejects(&changed)?;
+        let mut changed = records.clone();
+        changed[0]["path"] = json!(
+            changed[0]["path"]
+                .as_str()
+                .unwrap()
+                .replacen("hub/", "hub//", 1)
+        );
         rejects(&changed)?;
         let mut changed = records.clone();
         changed.push(json!({
