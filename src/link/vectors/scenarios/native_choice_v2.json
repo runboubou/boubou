@@ -1,0 +1,85 @@
+{
+  "about": "A v2 game keeps native tool choice: its hello requests decision_model disabled, not assistance. BouBou confirms decision_model disabled without asking the runner for the decision model. The game offers its tools right after the welcome, and its first typed turn gets an answer, with the choice of tool left to the model.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Epoch k3h9x0qa starts: the game empties the file and appends a v2 hello that requests decision_model disabled, not assistance.",
+      "rewrite": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "You are a ranger. When action_done arrives, describe the outcome.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "wait", "description": "Wait here until told otherwise.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "rest", "description": "Sit down and rest.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "give_item", "description": "Give the player an item from her own bag.", "parameters": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}}], "voices": {"kokoro": "af_heart", "pocket-tts": "alba"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "decision_model": "disabled"}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "A hello of a new epoch: BouBou opens it, and the runner confirms the session at once. The session reports no decision model, so BouBou keeps native choice and sends no decision request.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "BouBou answers with a successful welcome with decision_model disabled. The runner confirmed the session before BouBou's first write, so no not_ready welcome goes out.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled"}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The epoch's b is m2p7r4tz. The game stops repeating hello and starts its heartbeat. It did not request assistance, so it may offer actions now.",
+      "handle": [1]
+    },
+    {
+      "ms": 1000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Heartbeat: the game has handled BouBou's s 1 and offers its tools.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+      ]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "ack 1: BouBou forgets the welcome.",
+      "handle": [2]
+    },
+    {
+      "ms": 1200,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The player types: gen 1, with the turn's own state and offers.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Are you there?", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+      ]
+    },
+    {
+      "ms": 1250,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts a response with gen 1. It gives the session the offered tools and leaves the choice to the model.",
+      "handle": [3]
+    },
+    {
+      "ms": 1800,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "BouBou answers.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "say", "turn": "g1", "gen": 1, "text": "I'm here.", "final": true}
+      ]
+    },
+    {
+      "ms": 1950,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g1.",
+      "handle": [2]
+    }
+  ]
+}

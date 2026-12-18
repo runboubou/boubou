@@ -627,9 +627,13 @@ fn script(name: &str) -> Script {
     let (replies, outputs, inputs): (_, &[_], &[_]) = match name {
         "ack_trimming.json"
         | "new_epoch_after_boubou_restart.json"
-        | "new_epoch_after_load.json" => (vec![], &[], &[]),
+        | "new_epoch_after_load.json"
+        | "stale_ack_after_restart.json" => (vec![], &[], &[]),
         "ask_and_answer.json" => (vec![reply(&[], "41", &[])], &[], &[]),
-        "assistance_confirmed_v2.json" | "ready_after_setup.json" | "ready_after_setup_v2.json" => {
+        "assistance_confirmed_v2.json"
+        | "native_choice_v2.json"
+        | "ready_after_setup.json"
+        | "ready_after_setup_v2.json" => {
             (vec![reply(ALL, "I'm here.", &[])], &[], &["Are you there?"])
         }
         "assistance_lost_v2.json" => (
@@ -709,7 +713,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 17);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
@@ -795,6 +799,8 @@ fn replay(name: &str, scenario: &Value) {
                     };
                     link = Some(Link::new(b.clone(), ready));
                     session = None;
+                    // A new boot numbers its messages from 1 again, so it has written none yet.
+                    written.clear();
                     runner.restart();
                 }
                 let link = link.as_mut().expect("BouBou has started");
@@ -871,6 +877,22 @@ fn replay(name: &str, scenario: &Value) {
         .filter(|input| !marked(input))
         .collect();
     assert_eq!(said, script.inputs, "{name}");
+    // Scenario-wide: BouBou may send the runner a decision_model only if some hello in the
+    // scenario requested "enabled".
+    let requested = steps.iter().any(|step| {
+        ["rewrite", "append"]
+            .into_iter()
+            .flat_map(|key| step[key].as_array().into_iter().flatten())
+            .any(|line| line["decision_model"] == "enabled")
+    });
+    let asked = runner
+        .sessions
+        .iter()
+        .any(|s| s.get("decision_model").is_some());
+    assert!(
+        requested || !asked,
+        "{name}: BouBou asked the runner for a decision model the app did not request"
+    );
 }
 
 #[test]

@@ -1,0 +1,152 @@
+{
+  "about": "BouBou quits and starts again with a new b while the game's hello and first status are still in to_boubou.txt. Its first write holds its own s 1 and 2. The game has not read it yet when it sends a status whose ack 2 refers to the old boot, and a turn. BouBou ignores both: the stale ack removes none of its messages, and the turn does no work. Once the game sees the new b, it starts a new epoch, which BouBou opens as usual.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Epoch k3h9x0qa starts: the game empties the file and appends hello.",
+      "rewrite": [
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "You are a ranger. When action_done arrives, describe the outcome.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "wait", "description": "Wait here until told otherwise.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "rest", "description": "Sit down and rest.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "give_item", "description": "Give the player an item from her own bag.", "parameters": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}}], "voices": {"kokoro": "af_heart", "pocket-tts": "alba"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "A hello of a new epoch: BouBou opens it.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "BouBou answers.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b"}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The epoch's b is m2p7r4tz. The game stops repeating hello and starts its heartbeat.",
+      "handle": [1]
+    },
+    {
+      "ms": 1000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Heartbeat: the game has handled BouBou's s 1.",
+      "append": [
+        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+      ]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "ack 1: BouBou forgets the welcome.",
+      "handle": [2]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "Heartbeat.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 2, "b": "m2p7r4tz", "mode": "idle"}
+      ]
+    },
+    {
+      "ms": 1250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "ack 2: the game forgets hello and its status s 2. Both stay in the file.",
+      "handle": [2]
+    },
+    {
+      "ms": 1900,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou quits and starts again with b q5n1c8vy. On start it reads the last hello in the file, of epoch k3h9x0qa, and counts every line of that epoch (s 1 and 2) as handled. The status s 2 shows the epoch was already in use, so BouBou opens no session and only advertises its boot.",
+      "handle": [1]
+    },
+    {
+      "ms": 1900,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "Its s starts at 1 again: a welcome and its first heartbeat, both with b q5n1c8vy. BouBou has now written s 1 and 2 of its own. Its status acknowledges s 2, the game's last line in the file.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "q5n1c8vy", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b"},
+        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 2, "b": "q5n1c8vy", "mode": "idle"}
+      ]
+    },
+    {
+      "ms": 2000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The game has not read to_game.json since BouBou restarted. Its heartbeat still has ack 2, which refers to the old boot's status s 2. Then the player types: gen 1, with the turn's own state and offers.",
+      "append": [
+        {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "status", "ack": 2, "gen": 0, "paused": false, "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]},
+        {"v": 1, "e": "k3h9x0qa", "s": 4, "t": "turn", "id": "g1", "gen": 1, "input": "Follow me.", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
+      ]
+    },
+    {
+      "ms": 2050,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "Both lines belong to the epoch BouBou only advertises to. It ignores the acknowledgement and the turn: no response starts.",
+      "handle": []
+    },
+    {
+      "ms": 2050,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The game's ack 2, meant for the old boot, removes none of BouBou's messages. Its own s 1 and 2 stay in the file: it keeps advertising b q5n1c8vy and waits for a new epoch.",
+      "replace": [
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "q5n1c8vy", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b"},
+        {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 2, "b": "q5n1c8vy", "mode": "idle"}
+      ]
+    },
+    {
+      "ms": 2100,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "A welcome and a status of the epoch naming b q5n1c8vy, not m2p7r4tz. The game checks b before s (it has already handled s 1 and 2 of the old boot) and starts a new epoch. It does not send the turn again.",
+      "handle": []
+    },
+    {
+      "ms": 2100,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Epoch p8d2w6mf: a new e, gen 0, its s back to 1, the file emptied, then hello.",
+      "rewrite": [
+        {"v": 1, "e": "p8d2w6mf", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "You are a ranger. When action_done arrives, describe the outcome.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "wait", "description": "Wait here until told otherwise.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "go_to_marker", "description": "Walk to the player's map marker.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "rest", "description": "Sit down and rest.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "give_item", "description": "Give the player an item from her own bag.", "parameters": {"type": "object", "properties": {"item": {"type": "string", "description": "An item type listed in state.bag"}}, "required": ["item"], "additionalProperties": false}}], "voices": {"kokoro": "af_heart", "pocket-tts": "alba"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
+      ]
+    },
+    {
+      "ms": 2150,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "A hello of a new epoch: BouBou leaves k3h9x0qa and opens p8d2w6mf, this time with a session.",
+      "handle": [1]
+    },
+    {
+      "ms": 2150,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "BouBou answers.",
+      "replace": [
+        {"v": 1, "e": "p8d2w6mf", "s": 1, "t": "welcome", "b": "q5n1c8vy", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b"}
+      ]
+    },
+    {
+      "ms": 2300,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The epoch's b is q5n1c8vy. The game starts its heartbeat, and BouBou accepts work on this epoch.",
+      "handle": [1]
+    }
+  ]
+}
