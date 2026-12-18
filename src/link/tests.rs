@@ -384,6 +384,10 @@ struct Runner {
     /// Input audio items, one per held speech.
     items: u32,
     hold: Option<String>,
+    /// Set by a scenario: the link gets no events until the scenario releases them.
+    withheld: bool,
+    /// Set by a scenario: receipts echo the decision model without confirming it.
+    unconfirmed: bool,
 }
 
 impl Runner {
@@ -411,7 +415,9 @@ impl Runner {
                     receipt["session"]["id"] = json!("live");
                     if let Some(strategy) = event["session"].get("decision_model") {
                         self.decision_model = Some(strategy.clone());
-                        receipt["decision_model_confirmed"] = json!(true);
+                        if !self.unconfirmed {
+                            receipt["decision_model_confirmed"] = json!(true);
+                        }
                     }
                     if let Some(strategy) = &self.decision_model {
                         receipt["session"]["decision_model"] = strategy.clone();
@@ -482,6 +488,9 @@ impl Runner {
     /// Simulate the short round trips for items without finishing a model request.
     fn exchange(&mut self, link: &mut Link, now: Instant) {
         self.take(link);
+        if self.withheld {
+            return;
+        }
         while self.events.front().is_some_and(|e| {
             e["type"] == "conversation.item.created" || e["type"] == "session.updated"
         }) {
@@ -572,8 +581,19 @@ impl Runner {
         }));
     }
 
+    /// The live session loses the decision model and says so unasked, then echoes the loss.
+    fn lose(&mut self) {
+        let session = json!({"id": "live", "decision_model": "disabled"});
+        self.decision_model = Some(session["decision_model"].clone());
+        self.events
+            .push_back(json!({"type": "session.updated", "session": session}));
+    }
+
     /// Hands the link what the server sent, and takes its answers.
     fn deliver(&mut self, link: &mut Link, now: Instant) {
+        if self.withheld {
+            return;
+        }
         while let Some(event) = self.events.pop_front() {
             match event["type"].as_str().unwrap() {
                 "response.function_call_arguments.done" => {
@@ -711,6 +731,12 @@ fn replay(name: &str, scenario: &Value) {
         ready_at.is_none_or(|at| steps[at]["side"] == "boubou"),
         "{name}: only a BouBou step can be marked ready"
     );
+    assert!(
+        steps
+            .iter()
+            .all(|step| step.get("runner").is_none() || step["side"] == "boubou"),
+        "{name}: only a BouBou step can set the runner"
+    );
     let script = script(name);
     let mut runner = Runner {
         replies: script.replies.into(),
@@ -765,6 +791,15 @@ fn replay(name: &str, scenario: &Value) {
                     link.ready = talk();
                     let epoch = link.epoch.as_mut().expect("an epoch waits");
                     epoch.promote(&link.ready, &mut link.out, now);
+                }
+                if let Some(answer) = step.get("runner") {
+                    match answer.as_str().unwrap_or_default() {
+                        "hold" => runner.withheld = true,
+                        "release" => runner.withheld = false,
+                        "unconfirmed" => (runner.withheld, runner.unconfirmed) = (false, true),
+                        "lose" => runner.lose(),
+                        _ => panic!("{why}: unknown runner {answer}"),
+                    }
                 }
                 runner.deliver(link, now);
                 if file == "to_boubou.txt" {
