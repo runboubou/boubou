@@ -253,6 +253,33 @@ async def manual_turns():
     np.testing.assert_array_equal(turn.audio[turn.audio != 0], np.full(16 * 512, -1000 / 32768))
 
 
+async def mode_updates_only_on_change():
+    runner = Runner()
+    config = runner.service._state(runner.session).runtime_config
+    audio_input = config.session.audio.input if config.session.audio is not None else None
+    assert audio_input is None or "turn_detection" not in audio_input.model_fields_set
+    manual = {"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": None}}}}
+    automatic = {"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": {"type": "server_vad"}}}}}
+    await runner.dispatch(manual)
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    assert runner.unit.input_queue.qsize() == 1
+    await runner.dispatch(manual)
+    await runner.dispatch({"type": "session.update", "session": {
+        "type": "realtime", "instructions": "Keep listening."}})
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    await runner.dispatch({"type": "session.update", "session": {"type": "transcription"}})
+    assert runner.transport.send_events.await_args.args[0][0].type == "error"
+    assert runner.unit.input_queue.qsize() == 1
+    await runner.dispatch(automatic)
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    assert runner.unit.input_queue.qsize() == 2
+    await runner.dispatch(automatic)
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    assert runner.unit.input_queue.qsize() == 2
+
+
 async def queued_manual_to_auto():
     runner = Runner()
     await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
@@ -1169,6 +1196,7 @@ if __name__ == "__main__":
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
     asyncio.run(manual_turns())
+    asyncio.run(mode_updates_only_on_change())
     asyncio.run(queued_manual_to_auto())
     asyncio.run(held_manual_across_mode_switch())
     asyncio.run(committed_manual_before_auto())

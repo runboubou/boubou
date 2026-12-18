@@ -1029,6 +1029,7 @@ def end_input_on_request():
 
     RuntimeConfig, RealtimeService = runtime_config.RuntimeConfig, service.RealtimeService
     boundary, release, clear = object(), object(), object()
+    enter_manual, leave_manual = object(), object()
     dispatch, process, session_end = router._dispatch_client_event, VADHandler.process, VADHandler.on_session_end
     create, pipeline = RuntimeConfig.create_response_enabled, RealtimeService.dispatch_pipeline_event
     unregister, held = RealtimeService.unregister, {}  # Seconds of manual input per session, None past the limit.
@@ -1067,15 +1068,29 @@ def end_input_on_request():
             state.audio_remainder = b""
         state.audio_buffer_has_data = False
 
-    def discard(unit, state, config):
+    def clear_audio(state):
         state.input_audio_resampler = state.input_audio_resampler_rate = None
         state.audio_remainder, state.audio_buffer_has_data = b"", False
+
+    def discard(unit, state, config):
+        clear_audio(state)
         unit.input_queue.put((clear, config))
 
     async def dispatch_route(unit, session_id, raw, transport, *, transport_kind="websocket"):
         state = unit.service._state(session_id)
         config = state.runtime_config
         kind = raw.get("type")
+        if kind == "session.update":
+            was_manual = manual(config)
+            result = await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+            config = unit.service._state(session_id).runtime_config
+            is_manual = manual(config)
+            if was_manual != is_manual:
+                if not is_manual:
+                    clear_audio(state)
+                    held.pop(session_id, None)
+                unit.input_queue.put((enter_manual if is_manual else leave_manual, config))
+            return result
         if not manual(config) or kind == "input_audio_buffer.clear" or (
                 kind == "boubou.input_audio_boundary" and transport_kind == "websocket"):
             held.pop(session_id, None)  # Collection starts over. A boundary submits like a commit.
@@ -1196,22 +1211,27 @@ def end_input_on_request():
     def process_route(vad, item):
         if isinstance(item, tuple):
             chunk, config = item
+            if chunk is enter_manual:
+                vad._boubou_manual = True
+                return iter(())
+            if chunk is leave_manual:
+                vad._boubou_manual = False
+                if getattr(vad, "_boubou_input", None) is not None:
+                    vad._boubou_input = None
+                    vad.iterator.current_sample = vad._total_samples
+                return iter(())
             if chunk is clear:
                 return drop(vad)
-            if chunk is release or (chunk is boundary and manual(config)):
+            if chunk is release or (chunk is boundary and getattr(vad, "_boubou_manual", False)):
                 return submit(vad, config)
             if chunk is boundary:
                 return finish(vad, config)
-            if manual(config):
+            if getattr(vad, "_boubou_manual", False):
                 return hold(vad, chunk, config)
-            if getattr(vad, "_boubou_input", None) is not None:
-                # Back to automatic: input never committed is dropped, and detection resumes on the
-                # session's clock.
-                vad._boubou_input = None
-                vad.iterator.current_sample = vad._total_samples
         return process(vad, item)
 
     def end_session(vad):
+        vad._boubou_manual = False
         vad._boubou_input = None
         return session_end(vad)
 
