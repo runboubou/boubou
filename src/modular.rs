@@ -201,14 +201,14 @@ fn archive(runner: &Runner, dir: &Path, engine: &Path, offline: bool) -> Result<
 
 /// Checks, and online completes, the model files `id` and its voices need.
 fn verified_models(
-    id: &str,
-    voices: &Voices,
+    owners: &[String],
     root: &Path,
-    dir: &Path,
+    files: &[ModelFile],
     offline: bool,
 ) -> Result<()> {
-    for owner in owners(id, voices) {
-        model_assets(&owner, root, dir, Some(offline))?;
+    for owner in owners {
+        require_model_profile(owner, files)?;
+        verify_files(owner, root, files, Some(offline))?;
     }
     Ok(())
 }
@@ -248,7 +248,9 @@ pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result
     if !current && runner.url.is_some() {
         assets::prefetch(&runner.archive(), &engine, offline)?;
     }
-    for f in needed(id, voices, &dir)? {
+    let files = model_files(id, &dir)?;
+    let owner_ids = owners(id, voices);
+    for f in files.iter().filter(|f| applies_to_any(f, &owner_ids)) {
         integrity::safe_destination(&root, &f.path)?;
         let path = root.join(&f.path);
         assets::prefetch(
@@ -266,7 +268,7 @@ pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result
     } else {
         Some(archive(&runner, &dir, &engine, offline)?)
     };
-    verified_models(id, voices, &root, &dir, offline)?;
+    verified_models(&owner_ids, &root, &files, offline)?;
     progress::step(Step::Start);
     let Some(archive) = archive else {
         return Ok(installed);
@@ -817,22 +819,35 @@ fn owners(id: &str, voices: &Voices) -> Vec<String> {
         .collect()
 }
 
+fn applies_to_any(file: &ModelFile, owner_ids: &[String]) -> bool {
+    owner_ids.iter().any(|id| file.applies_to(id))
+}
+
 /// The files `id` reads with `voices`.
 fn needed(id: &str, voices: &Voices, dir: &Path) -> Result<Vec<ModelFile>> {
     let ids = owners(id, voices);
     let mut files = model_files(id, dir)?;
-    files.retain(|f| ids.iter().any(|id| f.applies_to(id)));
+    files.retain(|f| applies_to_any(f, &ids));
     Ok(files)
 }
 
-fn model_files(id: &str, dir: &Path) -> Result<Vec<ModelFile>> {
-    let files: Vec<ModelFile> = serde_json::from_slice(&fs::read(dir.join("models.json"))?)?;
+fn read_model_files(dir: &Path) -> Result<Vec<ModelFile>> {
+    Ok(serde_json::from_slice(&fs::read(dir.join("models.json"))?)?)
+}
+
+fn require_model_profile(id: &str, files: &[ModelFile]) -> Result<()> {
     ensure!(
         files.iter().any(|f| {
             f.profile.as_deref() == Some(id) || f.profiles.iter().any(|profile| profile == id)
         }),
         "Missing modular model profile {id}"
     );
+    Ok(())
+}
+
+fn model_files(id: &str, dir: &Path) -> Result<Vec<ModelFile>> {
+    let files = read_model_files(dir)?;
+    require_model_profile(id, &files)?;
     Ok(files)
 }
 
@@ -1274,7 +1289,9 @@ mod tests {
         }]);
         fs::write(dir.join("models.json"), file.to_string())?;
         let voices = Voices::default();
-        let prepare = |offline| verified_models("test:1b", &voices, &root, &dir, offline);
+        let files = model_files("test:1b", &dir)?;
+        let owner_ids = owners("test:1b", &voices);
+        let prepare = |offline| verified_models(&owner_ids, &root, &files, offline);
         let step = "Cannot prepare test:1b offline. Run it once without --offline: ";
         let message = format!("{:#}", prepare(true).unwrap_err());
         assert!(message.starts_with(step), "{message}");
@@ -1823,6 +1840,65 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
         assert!(version("595.84").unwrap() >= version("580.65.06").unwrap());
         assert!(version("575.57.08").unwrap() < version("580.65.06").unwrap());
         assert_eq!(nvidia_driver("NVRM version: unavailable"), None);
+    }
+
+    #[test]
+    fn one_manifest_preserves_owner_selection_and_snapshot_checks() -> Result<()> {
+        let dir = env::temp_dir().join(format!("boubou-owner-snapshot-{}", std::process::id()));
+        let root = dir.join("qwen");
+        let snapshot = "hub/models--x/snapshots/a";
+        fs::create_dir_all(root.join(snapshot))?;
+        let digest = assets::sha256(&b"a"[..], None)?;
+        let file = |name: &str, ownership: serde_json::Value| {
+            let mut item = serde_json::json!({
+                "path": format!("{snapshot}/{name}"),
+                "url": format!("https://example.invalid/{name}"),
+                "size": 1,
+                "sha256": digest,
+            });
+            item.as_object_mut()
+                .unwrap()
+                .extend(ownership.as_object().unwrap().clone());
+            item
+        };
+        let manifest = serde_json::json!([
+            file("main", serde_json::json!({"profile": "main"})),
+            file("reader", serde_json::json!({"profiles": ["reader"]})),
+            file("other", serde_json::json!({"profile": "other"})),
+            file("shared", serde_json::json!({})),
+        ]);
+        fs::write(dir.join("models.json"), manifest.to_string())?;
+        for name in ["main", "reader", "other", "shared"] {
+            fs::write(root.join(snapshot).join(name), b"a")?;
+        }
+        let result = (|| -> Result<()> {
+            let files = model_files("main", &dir)?;
+            let owner_ids = vec!["main".to_owned(), "reader".to_owned()];
+            let selected: Vec<_> = files
+                .iter()
+                .filter(|file| applies_to_any(file, &owner_ids))
+                .map(|file| file.path.file_name().unwrap().to_str().unwrap())
+                .collect();
+            assert_eq!(selected, ["main", "reader", "shared"]);
+            fs::remove_file(dir.join("models.json"))?;
+            verified_models(&owner_ids, &root, &files, true)?;
+
+            fs::write(root.join(snapshot).join("reader"), b"b")?;
+            assert!(verified_models(&owner_ids, &root, &files, true).is_err());
+            fs::write(root.join(snapshot).join("reader"), b"a")?;
+            let missing = vec!["main".to_owned(), "absent".to_owned()];
+            let error = verified_models(&missing, &root, &files, true).unwrap_err();
+            assert_eq!(error.to_string(), "Missing modular model profile absent");
+            assert_eq!(
+                require_model_profile("absent", &files)
+                    .unwrap_err()
+                    .to_string(),
+                "Missing modular model profile absent"
+            );
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
     }
 
     #[test]
