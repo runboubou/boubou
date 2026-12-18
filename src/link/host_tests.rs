@@ -410,6 +410,99 @@ fn desktop_guarded_promotion_retires_paused_stage_and_delivers_fresh_welcome() {
 }
 
 #[test]
+fn desktop_lease_tracks_same_folder_epochs_and_waits_for_retirement() {
+    for version in [1, 2] {
+        let a = Mailbox::new();
+        let b = Mailbox::new();
+        let canonical_a = a.0.canonicalize().unwrap();
+        let canonical_b = b.0.canonicalize().unwrap();
+        let mut group = desktop::DesktopGroup::new(vec![a.0.join("."), b.0.clone()]).unwrap();
+        let mut waiting = Scripted {
+            loading: true,
+            ..Scripted::default()
+        };
+        let send = |mailbox: &Mailbox, mut value: Value| {
+            value["v"] = json!(version);
+            mailbox.app(&[value]);
+        };
+        let poll = |group: &mut desktop::DesktopGroup, host: &mut Scripted| {
+            group
+                .poll(|game, _| {
+                    game.tick_with(host, false)?;
+                    Ok(None::<()>)
+                })
+                .unwrap();
+        };
+
+        send(&a, hello("k3h9x0qa"));
+        poll(&mut group, &mut waiting);
+        assert_eq!(group.selected_lease(), None);
+        send(&a, status("k3h9x0qa", 2, 0));
+        poll(&mut group, &mut waiting);
+        assert_eq!(group.selected_lease(), Some((canonical_a.as_path(), true)));
+
+        send(&a, hello("k3h9x0qb"));
+        poll(&mut group, &mut waiting);
+        assert_eq!(group.selected_lease(), Some((canonical_a.as_path(), false)));
+        let mut paused = status("k3h9x0qb", 2, 0);
+        paused["paused"] = json!(true);
+        send(&a, paused);
+        poll(&mut group, &mut waiting);
+        assert_eq!(group.selected_lease(), Some((canonical_a.as_path(), false)));
+        send(&a, status("k3h9x0qb", 3, 0));
+        poll(&mut group, &mut waiting);
+        assert_eq!(group.selected_lease(), Some((canonical_a.as_path(), true)));
+
+        send(&b, hello("k3h9x0qc"));
+        poll(&mut group, &mut waiting);
+        send(&b, status("k3h9x0qc", 2, 0));
+        poll(&mut group, &mut waiting);
+        assert_eq!(group.selected_lease(), Some((canonical_a.as_path(), true)));
+        group
+            .poll(|game, selected| {
+                if selected.is_some() {
+                    game.link.epoch.as_mut().unwrap().heard =
+                        Instant::now() - SILENT - Duration::from_secs(1);
+                }
+                game.tick_with(&mut waiting, false)?;
+                Ok(None::<()>)
+            })
+            .unwrap();
+        assert_eq!(group.selected_lease(), None);
+        poll(&mut group, &mut waiting);
+        assert_eq!(group.selected_lease(), Some((canonical_b.as_path(), true)));
+    }
+}
+
+#[test]
+fn desktop_lease_rejects_a_new_refused_epoch() {
+    let a = Mailbox::new();
+    let mut group = desktop::DesktopGroup::new(vec![a.0.clone()]).unwrap();
+    let mut waiting = Scripted {
+        loading: true,
+        ..Scripted::default()
+    };
+    let poll = |group: &mut desktop::DesktopGroup, host: &mut Scripted| {
+        group
+            .poll(|game, _| {
+                game.tick_with(host, false)?;
+                Ok(None::<()>)
+            })
+            .unwrap();
+    };
+    a.app(&[hello("k3h9x0qa")]);
+    poll(&mut group, &mut waiting);
+    a.app(&[status("k3h9x0qa", 2, 0)]);
+    poll(&mut group, &mut waiting);
+    assert!(group.selected_lease().is_some());
+    let mut refused = hello("k3h9x0qb");
+    refused["v"] = json!(VERSION + 2);
+    a.app(&[refused]);
+    poll(&mut group, &mut waiting);
+    assert_eq!(group.selected_lease(), None);
+}
+
+#[test]
 fn desktop_group_keeps_owner_and_hands_over_after_it_leaves() {
     for version in [1, 2] {
         let a = Mailbox::new();

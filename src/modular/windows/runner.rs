@@ -189,6 +189,13 @@ impl Owner {
         }
     }
 
+    pub(crate) fn disconnect_game_session(&mut self) {
+        self.cancel_decision_check();
+        if let Some(run) = &mut self.running {
+            run.disconnect();
+        }
+    }
+
     /// Replace the session without reloading the models, for another client or
     /// save. Nothing carries over: recordings and decision checks that began in
     /// the old session are refused. The runner holds one session at a time and

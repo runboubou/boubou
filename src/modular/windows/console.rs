@@ -1,6 +1,8 @@
 //! Conversation with the private T1 runner from a console (`boubou run`).
 
 mod clock;
+#[cfg(any(windows, test))]
+mod desktop_lifecycle;
 #[cfg(windows)]
 pub(in crate::windows) mod game;
 pub(in crate::windows) mod held;
@@ -30,6 +32,10 @@ pub(in crate::windows) enum Floor {
     Speech,
     /// The console again, on a session that has just replaced the game's.
     Back,
+    /// A desktop lease remains while the game waits for readiness.
+    Waiting,
+    /// The desktop lease ended; release the runner.
+    Release,
 }
 
 /// A game that can take the runner over, as the console loop drives it.
@@ -111,6 +117,15 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
                 stuck = None;
                 // Presses made while the session was being replaced are dropped too.
                 voice.discard(now());
+            }
+            Floor::Waiting => {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Floor::Release => {
+                voice.discard(now());
+                queue.clear(sink)?;
+                return Ok(());
             }
         }
         // Key edges first, so a press cuts the reply before more of it is read.
@@ -279,7 +294,6 @@ pub(crate) fn run(
         pin,
         game_folders,
         linked,
-        false,
         stop,
         &mut status,
         &mut io::stdout(),
@@ -345,24 +359,125 @@ pub(crate) fn serve(
     let Some(_writer) = MailboxWriter::claim()? else {
         return Ok(());
     };
-    host(
-        root,
-        index,
-        pin,
-        game_folders,
-        true,
-        true,
-        stop,
-        &mut io::sink(),
-        &mut io::sink(),
-        |_| {
-            Ok(Inputs {
-                _stream: None,
-                voice: None,
-                typed,
-            })
-        },
-    )
+    use super::{
+        playback::{PlaybackError, Speaker},
+        runner::{Cancelled, Owner},
+    };
+    use crate::shared::link;
+    use desktop_lifecycle::{Action, Lifecycle};
+
+    let mut game = game::Games::Desktop {
+        group: link::desktop::DesktopGroup::new(link::folders(game_folders))?,
+        voice: false,
+        lease: None,
+        stop: stop.clone(),
+    };
+    let mut lifecycle = Lifecycle::default();
+    let mut out = io::sink();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        game.wait(&mut out)?;
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let lease = game.selected_lease();
+        let action = lifecycle.observe(
+            lease.map(|(folder, _)| folder),
+            lease.is_some_and(|(_, eligible)| eligible),
+            stop.load(Ordering::Acquire),
+        );
+        let Some(Action::Start { folder, attempt }) = action else {
+            // The desktop holds an unused sender; Quit sets `stop`.
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let game::Games::Desktop { lease, .. } = &mut game {
+            *lease = Some(folder);
+        }
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let mut owner = Owner::default();
+        let startup = beside(
+            &cancel,
+            || {
+                game.wait(&mut out)?;
+                let lease = game.selected_lease();
+                lifecycle.watch(
+                    lease.map(|(folder, _)| folder),
+                    lease.is_some_and(|(_, eligible)| eligible),
+                    stop.load(Ordering::Acquire),
+                    &cancel,
+                );
+                Ok(())
+            },
+            || {
+                owner.start(root, index, pin, true, cancel.clone())?;
+                owner.connect(Duration::from_secs(300))
+            },
+        );
+        game.wait(&mut out)?;
+        let lease = game.selected_lease();
+        let lost = matches!(
+            lifecycle.observe(
+                lease.map(|(folder, _)| folder),
+                lease.is_some_and(|(_, eligible)| eligible),
+                stop.load(Ordering::Acquire)
+            ),
+            Some(Action::Stop { .. })
+        ) || cancel.load(Ordering::Acquire);
+        lifecycle.completed(attempt, startup.as_ref().map(|_| ()).map_err(|_| ()));
+        if lost {
+            owner.stop()?;
+            lifecycle.stopped(attempt);
+            if let Err(error) = startup
+                && !error.is::<Cancelled>()
+            {
+                game.runner_failed(Instant::now());
+                return Err(error);
+            }
+            continue;
+        }
+        if let Err(error) = startup {
+            if !error.is::<Cancelled>() {
+                game.runner_failed(Instant::now());
+            }
+            return Err(error);
+        }
+        let mut speaker = match Speaker::open() {
+            Ok(speaker) => Some(speaker),
+            Err(PlaybackError::OutputUnavailable) => None,
+            Err(error) => return Err(playback(error)),
+        };
+        game.hand_over(&mut owner, false)?;
+        let result = converse(
+            &mut game,
+            &mut owner,
+            &mut speaker,
+            &mut None::<held::Held<live::Live>>,
+            &typed,
+            &mut out,
+            Instant::now,
+        );
+        if let Err(error) = &result
+            && !error.is::<Cancelled>()
+        {
+            game.runner_failed(Instant::now());
+        }
+        drop(speaker);
+        lifecycle.release(attempt);
+        let stopped = owner.stop();
+        if stopped.is_ok() {
+            lifecycle.stopped(attempt);
+        }
+        result.and(stopped)?;
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+    }
 }
 
 /// The talk key, microphone and typed lines of a conversation.
@@ -385,7 +500,6 @@ fn host<W: Write>(
     pin: &str,
     game_folders: Vec<std::path::PathBuf>,
     linked: bool,
-    desktop: bool,
     stop: std::sync::Arc<AtomicBool>,
     status: &mut W,
     out: &mut impl Write,
@@ -403,11 +517,6 @@ fn host<W: Write>(
     // before the runner stops.
     let mut game = if !linked {
         game::Games::None
-    } else if desktop {
-        game::Games::Desktop {
-            group: link::desktop::DesktopGroup::new(link::folders(game_folders))?,
-            voice: false,
-        }
     } else {
         game::Games::Single(Box::new(link::Game::new(
             link::folders(game_folders),

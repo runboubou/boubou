@@ -40,9 +40,11 @@ impl DesktopGroup {
                 output = result;
             }
         }
-        if let Some((index, epoch)) = selected {
+        if let Some((index, _)) = selected {
             let game = &self.games[*index];
-            if game.reserved() != Some(epoch) && !game.linked() {
+            if let Some(epoch) = game.desktop_epoch() {
+                self.selected = Some((*index, epoch.to_owned()));
+            } else if !game.linked() {
                 self.selected = None;
             }
         } else {
@@ -53,6 +55,13 @@ impl DesktopGroup {
             });
         }
         Ok(output)
+    }
+
+    pub(crate) fn selected_lease(&self) -> Option<(&Path, bool)> {
+        let (index, _) = self.selected.as_ref()?;
+        let game = &self.games[*index];
+        game.desktop_epoch()?;
+        Some((game.folders.first()?.as_path(), game.eligible()))
     }
 
     #[cfg(windows)]
@@ -66,6 +75,17 @@ impl DesktopGroup {
 impl Game {
     pub(crate) fn waiting(folder: PathBuf) -> Result<Self> {
         Self::new(vec![folder], Ready::waiting())
+    }
+
+    #[cfg(any(windows, test))]
+    fn desktop_epoch(&self) -> Option<&str> {
+        let epoch = self.link.epoch.as_ref()?;
+        (self.link.inherited.as_ref() != Some(&epoch.e)
+            && match &epoch.welcome.error {
+                Some(error) => error.code == Code::NotReady,
+                None => epoch.talking,
+            })
+        .then_some(&epoch.e)
     }
 
     pub(crate) fn reserved(&self) -> Option<&str> {
