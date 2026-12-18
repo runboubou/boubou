@@ -257,11 +257,21 @@ def load_clone_whisper(cache, found, work, *, load_model=None):
 
 def _serve_transcription(cache, *paths):
     """Serve only the caller's already-verified Whisper files on the inherited socket."""
+    import signal
     import stat
+    from contextlib import contextmanager
     from tempfile import TemporaryDirectory
 
+    @contextmanager
+    def clean_on_term():
+        previous = signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
     listener, key = voice.private_channel()
-    with listener, TemporaryDirectory(prefix="boubou-transcription-") as work:
+    with listener, clean_on_term(), TemporaryDirectory(prefix="boubou-transcription-") as work:
         root = Path(cache).resolve(strict=True)
         groups = {
             "models--mlx-community--whisper-large-v3-turbo": 2,
