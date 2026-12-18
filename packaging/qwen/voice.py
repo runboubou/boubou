@@ -1017,18 +1017,22 @@ def end_input_on_request():
     ignores audio until the client clears or commits.
     """
     import base64
+    from contextvars import ContextVar
     from fractions import Fraction
 
     import numpy as np
     from speech_to_speech.api.openai_realtime import runtime_config, service, websocket_router as router
     from speech_to_speech.api.openai_realtime.handlers.audio import CHUNK_SIZE_BYTES, PIPELINE_SAMPLE_RATE
-    from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
+    from speech_to_speech.pipeline.events import (
+        AudioInputCompletedEvent, SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent,
+    )
     from speech_to_speech.pipeline.messages import VADAudio
     from speech_to_speech.pipeline.speculative_turns import TurnPhase
     from speech_to_speech.VAD.vad_handler import VADHandler
 
     RuntimeConfig, RealtimeService = runtime_config.RuntimeConfig, service.RealtimeService
     boundary, release, clear = object(), object(), object()
+    enter_manual, leave_manual = object(), object()
     dispatch, process, session_end = router._dispatch_client_event, VADHandler.process, VADHandler.on_session_end
     create, pipeline = RuntimeConfig.create_response_enabled, RealtimeService.dispatch_pipeline_event
     unregister, held = RealtimeService.unregister, {}  # Seconds of manual input per session, None past the limit.
@@ -1041,16 +1045,45 @@ def end_input_on_request():
         audio_input = config.session.audio.input
         return audio_input.turn_detection is None and "turn_detection" in audio_input.model_fields_set
 
-    # In manual mode only the client asks for a reply.
-    RuntimeConfig.create_response_enabled = property(lambda config: not manual(config) and create.fget(config))
+    # Suppress automatic replies only while handling this manual item's completion.
+    completing_manual = ContextVar("boubou_completing_manual", default=None)
+    RuntimeConfig.create_response_enabled = property(
+        lambda config: completing_manual.get() is not config and not manual(config) and create.fget(config)
+    )
 
     def pipeline_route(service, session_id, event, *args, **kwargs):
-        sent = pipeline(service, session_id, event, *args, **kwargs)
-        if not sent or not manual(service._state(session_id).runtime_config):
-            return sent
-        # The client marks its own speech. Its item still opens and commits as usual.
+        state = service._conns.get(session_id)
+        if state is None:
+            return pipeline(service, session_id, event, *args, **kwargs)
+        turn_id = getattr(event, "turn_id", None)
+        revision = getattr(event, "turn_revision", None)
+        item_id = state.input_item_by_turn_revision.get((turn_id, revision)) if turn_id is not None else None
+        item = state.input_items.get(item_id)
+        if isinstance(event, (TranscriptionCompletedEvent, AudioInputCompletedEvent)) and getattr(
+                item, "_boubou_manual_commit", False):
+            token = completing_manual.set(state.runtime_config)
+            try:
+                sent = pipeline(service, session_id, event, *args, **kwargs)
+            finally:
+                completing_manual.reset(token)
+        else:
+            sent = pipeline(service, session_id, event, *args, **kwargs)
+        marked = getattr(event, "_boubou_manual_commit", False)
+        if marked and isinstance(event, SpeechStartedEvent):
+            item_id = state.input_item_by_turn_revision.get((turn_id, revision)) if turn_id is not None else None
+            item = state.input_items.get(item_id)
+            if item is not None and any(
+                    response.type == "input_audio_buffer.speech_started" and response.item_id == item_id
+                    for response in sent):
+                item._boubou_manual_commit = True
         speech = ("input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped")
-        return [item for item in sent if item.type not in speech]
+        if manual(state.runtime_config):
+            return [response for response in sent if response.type not in speech]
+        if not marked:
+            return sent
+        # With automatic mode restored, filter only this item's synthetic notifications.
+        return [response for response in sent if not (
+            response.type in speech and getattr(response, "item_id", None) == item_id)]
 
     def flush(unit, session_id, config):
         service = unit.service
@@ -1067,15 +1100,29 @@ def end_input_on_request():
             state.audio_remainder = b""
         state.audio_buffer_has_data = False
 
-    def discard(unit, state, config):
+    def clear_audio(state):
         state.input_audio_resampler = state.input_audio_resampler_rate = None
         state.audio_remainder, state.audio_buffer_has_data = b"", False
+
+    def discard(unit, state, config):
+        clear_audio(state)
         unit.input_queue.put((clear, config))
 
     async def dispatch_route(unit, session_id, raw, transport, *, transport_kind="websocket"):
         state = unit.service._state(session_id)
         config = state.runtime_config
         kind = raw.get("type")
+        if kind == "session.update":
+            was_manual = manual(config)
+            result = await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+            config = unit.service._state(session_id).runtime_config
+            is_manual = manual(config)
+            if was_manual != is_manual:
+                if not is_manual:
+                    clear_audio(state)
+                    held.pop(session_id, None)
+                unit.input_queue.put((enter_manual if is_manual else leave_manual, config))
+            return result
         if not manual(config) or kind == "input_audio_buffer.clear" or (
                 kind == "boubou.input_audio_boundary" and transport_kind == "websocket"):
             held.pop(session_id, None)  # Collection starts over. A boundary submits like a commit.
@@ -1176,11 +1223,14 @@ def end_input_on_request():
         vad._notify_streaming_turn(turn_id, revision)
         vad._stream_audio_chunk(pcm, speech_active=True)
         if vad.text_output_queue:
-            vad.text_output_queue.put(SpeechStartedEvent(
-                audio_start_ms=start_ms, turn_id=turn_id, turn_revision=revision, interrupt_response=False))
-            vad.text_output_queue.put(SpeechStoppedEvent(
+            started = SpeechStartedEvent(
+                audio_start_ms=start_ms, turn_id=turn_id, turn_revision=revision, interrupt_response=False)
+            stopped = SpeechStoppedEvent(
                 duration_s=len(audio) / vad.sample_rate, audio_end_ms=end_ms, turn_id=turn_id,
-                turn_revision=revision))
+                turn_revision=revision)
+            started._boubou_manual_commit = stopped._boubou_manual_commit = True
+            vad.text_output_queue.put(started)
+            vad.text_output_queue.put(stopped)
         # Final at once: no reopen grace, and no later speech can reopen it.
         with turns._condition:
             turns.segment_finalized(end_ms)
@@ -1196,22 +1246,27 @@ def end_input_on_request():
     def process_route(vad, item):
         if isinstance(item, tuple):
             chunk, config = item
+            if chunk is enter_manual:
+                vad._boubou_manual = True
+                return iter(())
+            if chunk is leave_manual:
+                vad._boubou_manual = False
+                if getattr(vad, "_boubou_input", None) is not None:
+                    vad._boubou_input = None
+                    vad.iterator.current_sample = vad._total_samples
+                return iter(())
             if chunk is clear:
                 return drop(vad)
-            if chunk is release or (chunk is boundary and manual(config)):
+            if chunk is release or (chunk is boundary and getattr(vad, "_boubou_manual", False)):
                 return submit(vad, config)
             if chunk is boundary:
                 return finish(vad, config)
-            if manual(config):
+            if getattr(vad, "_boubou_manual", False):
                 return hold(vad, chunk, config)
-            if getattr(vad, "_boubou_input", None) is not None:
-                # Back to automatic: input never committed is dropped, and detection resumes on the
-                # session's clock.
-                vad._boubou_input = None
-                vad.iterator.current_sample = vad._total_samples
         return process(vad, item)
 
     def end_session(vad):
+        vad._boubou_manual = False
         vad._boubou_input = None
         return session_end(vad)
 

@@ -18,7 +18,8 @@ from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.LLM.chat import Chat, make_user_message
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import (
-    AssistantOutputEvent, ResponseGenerationDoneEvent, TranscriptionCompletedEvent,
+    AssistantOutputEvent, AudioInputCompletedEvent, ResponseGenerationDoneEvent, SpeechStartedEvent,
+    SpeechStoppedEvent, TranscriptionCompletedEvent,
 )
 from speech_to_speech.pipeline.history import ResponseHistory
 from speech_to_speech.pipeline.messages import PIPELINE_END
@@ -251,6 +252,170 @@ async def manual_turns():
     await runner.dispatch(BOUNDARY)
     (turn,), _ = runner.run()
     np.testing.assert_array_equal(turn.audio[turn.audio != 0], np.full(16 * 512, -1000 / 32768))
+
+
+async def mode_updates_only_on_change():
+    runner = Runner()
+    config = runner.service._state(runner.session).runtime_config
+    audio_input = config.session.audio.input if config.session.audio is not None else None
+    assert audio_input is None or "turn_detection" not in audio_input.model_fields_set
+    manual = {"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": None}}}}
+    automatic = {"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": {"type": "server_vad"}}}}}
+    await runner.dispatch(manual)
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    assert runner.unit.input_queue.qsize() == 1
+    await runner.dispatch(manual)
+    await runner.dispatch({"type": "session.update", "session": {
+        "type": "realtime", "instructions": "Keep listening."}})
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    await runner.dispatch({"type": "session.update", "session": {"type": "transcription"}})
+    assert runner.transport.send_events.await_args.args[0][0].type == "error"
+    assert runner.unit.input_queue.qsize() == 1
+    await runner.dispatch(automatic)
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    assert runner.unit.input_queue.qsize() == 2
+    await runner.dispatch(automatic)
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    assert runner.unit.input_queue.qsize() == 2
+
+
+async def manual_filter_and_unregistered_session():
+    runner = Runner()
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": None}}}})
+    started = SpeechStartedEvent(turn_id="legacy", turn_revision=0)
+    stopped = SpeechStoppedEvent(turn_id="legacy", turn_revision=0, duration_s=0.1)
+    for event in (started, stopped):
+        sent = runner.service.dispatch_pipeline_event(runner.session, event)
+        assert not {"input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped"} & {
+            response.type for response in sent}, sent
+    runner.service.unregister(runner.session)
+    try:
+        runner.service.dispatch_pipeline_event(runner.session, SpeechStartedEvent())
+    except KeyError:
+        pass
+    assert runner.session not in runner.service._conns
+
+
+async def queued_manual_to_auto():
+    runner = Runner()
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": None}}}})
+    await runner.append(1000, 4 * 512)
+    await runner.append(2000, 37)  # Distinguish the partial tail from the complete manual blocks.
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": {"type": "server_vad", "create_response": False}}}}})
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    await runner.append(-1000, 16 * 512)
+    await runner.dispatch(BOUNDARY)
+    (turn,), _ = runner.run()
+    samples = np.rint(turn.audio[turn.audio != 0] * 32768).astype(np.int16)
+    assert np.array_equal(samples, np.full(16 * 512, -1000)), np.unique(samples, return_counts=True)
+
+
+async def held_manual_across_mode_switch():
+    runner = Runner()
+    manual = {"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": None}}}}
+    automatic = {"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": {"type": "server_vad"}}}}}
+    await runner.dispatch(manual)
+    await runner.append(1000, 4 * 512)
+    while not runner.unit.input_queue.empty():
+        list(runner.vad.process(runner.unit.input_queue.get_nowait()))
+    await runner.dispatch(automatic)
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    await runner.dispatch(manual)
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    await runner.append(-1000, 4 * 512)
+    await runner.dispatch({"type": "input_audio_buffer.commit"})
+    (turn,), _ = runner.run()
+    samples = np.rint(turn.audio[turn.audio != 0] * 32768).astype(np.int16)
+    assert np.array_equal(samples, np.full(4 * 512, -1000)), np.unique(samples, return_counts=True)
+    assert runner.service.text_prompt_queue.empty()
+
+
+async def committed_manual_before_auto():
+    runner = Runner()
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": None}}}})
+    await runner.append(1000, 4 * 512)
+    await runner.dispatch({"type": "input_audio_buffer.commit"})
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": {"type": "server_vad", "create_response": False}}}}})
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    await runner.append(-1000, 16 * 512)
+    await runner.dispatch(BOUNDARY)
+    turns, wire = runner.run()
+    samples = [np.rint(turn.audio[turn.audio != 0] * 32768).astype(np.int16) for turn in turns]
+    assert len(samples) == 2, [np.unique(audio, return_counts=True) for audio in samples]
+    assert np.array_equal(samples[0], np.full(4 * 512, 1000)), np.unique(samples[0], return_counts=True)
+    assert np.array_equal(samples[1], np.full(16 * 512, -1000)), np.unique(samples[1], return_counts=True)
+    assert len({turn.turn_id for turn in turns}) == 2
+    assert runner.service.text_prompt_queue.empty()
+
+
+async def manual_completion_after_auto(completion_type, create_response):
+    runner = Runner()
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": None}}}})
+    await runner.append(1000, 4 * 512)
+    await runner.dispatch({"type": "input_audio_buffer.commit"})
+    automatic = {"type": "server_vad"}
+    if create_response is not None:
+        automatic["create_response"] = create_response
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": automatic}}}})
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    (turn,), wire = runner.run()
+    speech = {"input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped"}
+    assert not speech & {event.type for event in wire}, wire
+    fields = {"turn_id": turn.turn_id, "turn_revision": turn.turn_revision}
+    if completion_type is TranscriptionCompletedEvent:
+        completion = completion_type(transcript="Manual words.", **fields)
+    else:
+        completion = completion_type(audio=turn.audio, audio_sample_rate=16000,
+                                     audio_duration_s=len(turn.audio) / 16000, **fields)
+    wire.extend(runner.service.dispatch_pipeline_event(runner.session, completion))
+    assert runner.service.text_prompt_queue.empty(), "manual turn requested an automatic reply"
+    committed = [event.item_id for event in wire if event.type == "input_audio_buffer.committed"]
+    assert len(committed) == 1, committed
+    assert committed[0] in runner.chat.item_ids(), runner.chat.item_ids()
+    assert runner.service._state(runner.session).runtime_config.create_response_enabled
+    await runner.dispatch({"type": "response.create"})
+    request = runner.service.text_prompt_queue.get_nowait()
+    assert request.turn_id == turn.turn_id and runner.service.text_prompt_queue.empty()
+
+
+async def committed_manual_transcription_after_auto():
+    for create_response in (None, True):
+        await manual_completion_after_auto(TranscriptionCompletedEvent, create_response)
+
+
+async def committed_manual_audio_after_auto():
+    for create_response in (None, True):
+        await manual_completion_after_auto(AudioInputCompletedEvent, create_response)
+
+
+async def automatic_completions_still_reply():
+    for completion_type in (TranscriptionCompletedEvent, AudioInputCompletedEvent):
+        runner = Runner()
+        await runner.append(1000, 16 * 512)
+        await runner.dispatch(BOUNDARY)
+        (turn,), wire = runner.run()
+        assert any(event.type == "input_audio_buffer.speech_started" for event in wire), wire
+        fields = {"turn_id": turn.turn_id, "turn_revision": turn.turn_revision}
+        if completion_type is TranscriptionCompletedEvent:
+            completion = completion_type(transcript="Automatic words.", **fields)
+        else:
+            completion = completion_type(audio=turn.audio, audio_sample_rate=16000,
+                                         audio_duration_s=len(turn.audio) / 16000, **fields)
+        runner.service.dispatch_pipeline_event(runner.session, completion)
+        request = runner.service.text_prompt_queue.get_nowait()
+        assert (request.turn_id, request.turn_revision) == (turn.turn_id, turn.turn_revision)
+        assert runner.service.text_prompt_queue.empty()
 
 
 async def manual_limit():
@@ -1111,6 +1276,14 @@ if __name__ == "__main__":
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
     asyncio.run(manual_turns())
+    asyncio.run(mode_updates_only_on_change())
+    asyncio.run(manual_filter_and_unregistered_session())
+    asyncio.run(queued_manual_to_auto())
+    asyncio.run(held_manual_across_mode_switch())
+    asyncio.run(committed_manual_before_auto())
+    asyncio.run(committed_manual_transcription_after_auto())
+    asyncio.run(committed_manual_audio_after_auto())
+    asyncio.run(automatic_completions_still_reply())
     asyncio.run(manual_limit())
     check_provider(voice)
     from speech_to_speech.api.openai_realtime import server
