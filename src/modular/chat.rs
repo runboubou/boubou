@@ -287,10 +287,11 @@ exec "$@" </dev/null
         };
         let lines: Vec<_> = lines.iter().map(String::as_str).collect();
         let output = format!("\nLast runner output:\n{}", lines.join("\n"));
-        match &self.channel {
+        let redacted = match &self.channel {
             Some(channel) => output.replace(&channel.key, "[redacted]"),
             None => output,
-        }
+        };
+        crate::talk::plain_lines(&redacted, "\n")
     }
 }
 
@@ -1364,8 +1365,8 @@ import os, sys
 with os.fdopen(int(os.environ["BOUBOU_RUNNER_FD"])) as pipe:
     key = pipe.read()
 assert len(key) == 64
-print("loading", key)
-print("missing weights", key, file=sys.stderr)
+print("loading", key, "你好 \x1b[1mbright\u009b text\rhere")
+print("missing weights", key, "é", file=sys.stderr)
 sys.exit(3)
 "#,
         ]);
@@ -1379,8 +1380,13 @@ sys.exit(3)
         .expect("startup must fail");
         let message = format!("{error:#}");
         assert!(message.contains("exit status: 3"), "{message}");
-        assert!(message.contains("loading [redacted]"));
-        assert!(message.contains("missing weights [redacted]"));
+        assert!(message.contains("Last runner output:\n"));
+        assert!(message.contains("loading [redacted] 你好  [1mbright  text here"));
+        assert!(message.contains("missing weights [redacted] é"));
+        assert!(message.contains("here\nmissing") || message.contains("é\nloading"));
+        assert!(!message.contains('\x1b'));
+        assert!(!message.contains('\u{9b}'));
+        assert!(!message.contains('\r'));
     }
 
     #[test]
