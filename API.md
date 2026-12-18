@@ -276,6 +276,16 @@ On modular profiles, you can send the next `response.create` as soon as the canc
 
 If cleanup takes more than 10 seconds, the runner stops and the connection closes. Discard pending requests and open a fresh session after restarting `boubou serve`.
 
+## Realtime context limit
+
+With the packaged Linux language model, the voice runner checks `session.update`, `conversation.item.create` and `response.create` before applying them. The model server counts the request for the reply that would follow: instructions, tools, conversation and new input. Boubou keeps room for that reply: `max_output_tokens` from the response or session when it is a number, otherwise 256 tokens, and at most 256 for a required or named function. With the decision model enabled, the count leaves out the tools.
+
+A `session.update` is checked only when it sets `instructions`, `tools`, `tool_choice`, `max_output_tokens`, `output_modalities` or `decision_model`.
+
+If the request and its reply do not fit the model's context, Boubou rejects the entire event. The `error` event carries `input_too_long` in `error.code`, `session`, `item` or `response` in `error.param` and your `event_id` in `error.event_id` if you supplied a string. No settings or conversation items change and no reply or function call starts. Send less, delete earlier items with `conversation.item.delete` or lower `max_output_tokens`, then retry on the same connection.
+
+This is separate from the `max_message_bytes` limit on one event. Replies to speech are not checked in advance. If counting fails, the event applies unchecked. The macOS and Windows runners do not check yet.
+
 ## Request errors
 
 Boubou checks the size of the request head, then the route, method and upgrade, then the transport, credentials and voice access, before asking for approval or reserving the model. Refusals that a restart would not change, a Liquid profile's `unsupported_profile` and a private voice's `voice_access_denied`, come before `shutting_down`. When the gateway refuses a request, read `error.code` in the JSON response. This includes paths outside `/v1` and a refused phone connection. A `HEAD` response has no body. Errors from the model server can have a different format.
