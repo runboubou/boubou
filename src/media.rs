@@ -141,9 +141,13 @@ impl Input {
         // The pinned non-reasoning Omni CLI emits this empty template prefix.
         let text = text.strip_prefix("<think></think>").unwrap_or(text).trim();
         ensure!(!text.is_empty(), "The model returned no answer");
-        println!("{text}");
+        println!("{}", display_answer(text));
         Ok(())
     }
+}
+
+fn display_answer(text: &str) -> String {
+    crate::talk::plain_lines(text, "\n")
 }
 
 /// Reads PNG or JPEG dimensions from the file's header without decoding it.
@@ -309,6 +313,14 @@ mod tests {
     use super::*;
     use crate::profiles::{DEFAULT, OMNI};
     use serde_json::json;
+
+    #[test]
+    fn answer_display_preserves_lines_and_neutralizes_controls() {
+        assert_eq!(
+            display_answer("你好 \x1b[1mbright\u{9b} text\rhere\r\nsecond\nlast"),
+            "你好  [1mbright  text here\nsecond\nlast"
+        );
+    }
 
     #[test]
     fn validates_model_and_local_input_before_asset_preparation() {
