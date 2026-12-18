@@ -64,12 +64,14 @@ class ModelMetadata(unittest.TestCase):
 
         everyone = sorted({item["profile"] for item in expected_pocket + [extra]
                            if "/" not in item["profile"]} | {"kokoro:82m"})
+        revisions = {repo: revision for repo, revision, _, _, _ in lock_models.CUDA}
+        original = next(revision for repo, revision, _, _ in lock_models.ORIGINALS if repo == "Qwen/Qwen3.5-4B")
         expected_cuda = [
-            entry("hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/fixture"),
-            entry("hub/models--unsloth--Qwen3.5-4B-GGUF/snapshots/e87f176479d0855a907a41277aca2f8ee7a09523/fixture"),
-            entry("hub/models--hexgrad--Kokoro-82M/snapshots/f3ff3571791e39611d31c381e3a41a3af07b4987/fixture",
+            entry(f"hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/{revisions['nvidia/parakeet-tdt-0.6b-v3']}/fixture"),
+            entry(f"hub/models--unsloth--Qwen3.5-4B-GGUF/snapshots/{revisions['unsloth/Qwen3.5-4B-GGUF']}/fixture"),
+            entry(f"hub/models--hexgrad--Kokoro-82M/snapshots/{revisions['hexgrad/Kokoro-82M']}/fixture",
                   "kokoro:82m"),
-            entry("licenses/Qwen/Qwen3.5-4B/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a/fixture"),
+            entry(f"licenses/Qwen/Qwen3.5-4B/{original}/fixture"),
             *expected_pocket,
             extra,
         ]
