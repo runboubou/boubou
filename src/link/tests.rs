@@ -871,6 +871,22 @@ fn replay(name: &str, scenario: &Value) {
         .filter(|input| !marked(input))
         .collect();
     assert_eq!(said, script.inputs, "{name}");
+    // Scenario-wide: BouBou may send the runner a decision_model only if some hello in the
+    // scenario requested "enabled".
+    let requested = steps.iter().any(|step| {
+        ["rewrite", "append"]
+            .into_iter()
+            .flat_map(|key| step[key].as_array().into_iter().flatten())
+            .any(|line| line["decision_model"] == "enabled")
+    });
+    let asked = runner
+        .sessions
+        .iter()
+        .any(|s| s.get("decision_model").is_some());
+    assert!(
+        requested || !asked,
+        "{name}: BouBou asked the runner for a decision model the app did not request"
+    );
 }
 
 #[test]
