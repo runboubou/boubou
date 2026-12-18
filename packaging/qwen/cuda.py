@@ -40,6 +40,8 @@ TTS = {
 # cannot turn this into a request to a network service.
 MODEL_URL = "boubou://model/v1"
 START_TIMEOUT = 120
+# The model server's context with its one slot. Realtime events that would overflow it are refused.
+CONTEXT_TOKENS = 32768
 
 # The runner already has threads when it builds the LLM. Set PR_SET_PDEATHSIG
 # in a fresh interpreter, outside the interval between fork and exec. Check for
@@ -120,7 +122,7 @@ def bind_model(model, ready, stack):
         server = subprocess.Popen(
             [sys.executable, "-I", "-B", "-S", "-c", START_MODEL, str(os.getpid()),
              voice.RUNNER / "llama-b11960/llama-server", "-m", model, "--alias", "qwen", "--host", "model.sock",
-             "-ngl", "999", "-c", "32768", "-np", "1", "-fa", "on", "--reasoning", "off",
+             "-ngl", "999", "-c", str(CONTEXT_TOKENS), "-np", "1", "-fa", "on", "--reasoning", "off",
              "--no-mmproj", "--no-webui", "--offline", "--log-disable"],
             cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -216,7 +218,7 @@ def local_model(model):
     from speech_to_speech.LLM import base_openai_compatible_language_model as llm
 
     create = llm.OpenAI
-    http = server = None
+    http = server = context = None
     warmed = threading.Event()
 
     def valid_warmup(reply):
@@ -266,6 +268,29 @@ def local_model(model):
             except Exception:
                 # The SDK includes the response body in status errors.
                 raise ModelError(self.private_model_error) from None
+
+        def count_tokens(self, **request):
+            """Count a Responses request as the server renders it for generation."""
+            reply = self.with_options(max_retries=0, timeout=voice.COUNT_SECONDS).responses.input_tokens.count(**request)
+            tokens = getattr(reply, "input_tokens", None)
+            if type(tokens) is not int or tokens < 0:
+                raise ModelError(self.private_model_error)
+            return tokens
+
+        def context_tokens(self):
+            """The slot's context as the server reports it, read once. Otherwise the launch value."""
+            nonlocal context
+            if context is None:
+                context = CONTEXT_TOKENS
+                try:
+                    with private_request():
+                        props = http.get("http://localhost/props", timeout=voice.COUNT_SECONDS).json()
+                    size = props["default_generation_settings"]["n_ctx"]
+                    if type(size) is int and size > 0:
+                        context = size
+                except Exception:
+                    pass  # Keep the launch value.
+            return context
 
     with ExitStack() as stack:
         def client(*, base_url, api_key):

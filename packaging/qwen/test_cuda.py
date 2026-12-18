@@ -157,6 +157,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(body).encode())
 
     def do_GET(self):
+        if self.path == "/props":
+            with record.open("a") as log:
+                print(json.dumps([self.path, dict(self.headers), None]), file=log)
+            if record.name == "no-props":
+                return self.reply({"error": {"message": "PRIVATE"}}, 404)
+            return self.reply({"default_generation_settings": {"n_ctx": 8192}, "total_slots": 1})
         assert self.path == "/health"
         assert not work.exists()
         if record.name == "stalled":
@@ -174,6 +180,12 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with record.open("a") as log:
             print(json.dumps([self.path, dict(self.headers), body]), file=log)
+        if self.path == "/v1/responses/input_tokens":
+            if record.name == "count-error":
+                return self.reply({"error": {"message": "PRIVATE"}}, 500)
+            # One token per code point of the canonical body, never per UTF-8 byte.
+            tokens = len(json.dumps(body, ensure_ascii=False, sort_keys=True))
+            return self.reply({"object": "response.input_tokens", "input_tokens": tokens})
         if record.name == "bad-warmup":
             return self.reply({"error": {"message": "PRIVATE"}}, 400)
         if record.name == "failed-warmup":
@@ -461,6 +473,31 @@ class Pipeline(Fixture):
         lines = record.read_text().splitlines()[1:]
         self.assertEqual(len(lines), 7)  # Warm-up and one POST per turn.
         self.assertNotIn("PRIVATE", "".join(lines))
+
+
+class Context(Fixture):
+    """Realtime events against the fake server: one token per code point of the canonical
+    request body and an 8,192-token context."""
+
+    def test_the_server_counts_a_request_and_reports_its_context(self):
+        from queue import Queue
+        from threading import Event
+        from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
+
+        for mode, context in (("context", 8192), ("no-props", cuda.CONTEXT_TOKENS), ("count-error", 8192)):
+            with self.subTest(mode), cuda.local_model(self.dir / mode):
+                model = ResponsesApiModelHandler(Event(), Queue(), Queue(), setup_kwargs=dict(
+                    base_url=cuda.MODEL_URL, model_name="qwen"))
+                request = {"model": "qwen", "input": "字字"}
+                if mode == "count-error":
+                    with self.assertRaises(cuda.ModelError) as error:
+                        model.client.count_tokens(**request)
+                    self.assertNotIn("PRIVATE", str(error.exception))
+                else:
+                    self.assertEqual(model.client.count_tokens(**request),
+                                     len(json.dumps(request, ensure_ascii=False, sort_keys=True)))
+                self.assertEqual(model.client.context_tokens(), context)
+                model.cleanup()
 
 
 if __name__ == "__main__":

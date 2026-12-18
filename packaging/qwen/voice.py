@@ -736,6 +736,10 @@ def keep_startup_voice(dispatch):
     return route
 
 
+# Seconds the Linux runner waits for its model server to count the request an event leads to.
+COUNT_SECONDS = 5
+
+
 def link_speech(key):
     """Authenticate the local game link's held inputs and direct readings."""
     from contextvars import ContextVar
