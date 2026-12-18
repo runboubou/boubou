@@ -24,6 +24,7 @@ import soundfile
 from speech_to_speech.api.openai_realtime import server
 from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse, TTSInput
+from speech_to_speech.pipeline.console import console
 from speech_to_speech.pipeline.events import ResponseFailedEvent
 from speech_to_speech.pipeline.messages import Transcription, TranscriptionFailure
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
@@ -31,6 +32,24 @@ from speech_to_speech.TTS.kitten_tts_handler import KittenTTSHandler
 from speech_to_speech.TTS.qwen3_tts_handler import Qwen3TTSHandler
 
 RUNNER_KEY = b"a" * 64
+
+
+def check_transcript():
+    cases = ("Keep [bold]x[/bold] as written.", "Keep [/red] as written.", "Keep :smile: as written.")
+    failures = []
+    output = io.StringIO()
+    with patch.object(console, "_file", output), patch.object(console, "quiet", False), \
+            patch.object(console, "_width", 1000), patch.object(console, "_color_system", None):
+        for color, role in (("yellow", "USER"), ("green", "ASSISTANT")):
+            for text in cases:
+                output.seek(0)
+                output.truncate()
+                console.print(f"[{color}]{role}: {text}")
+                actual = output.getvalue()
+                expected = f"{role}: {text}\n"
+                if actual != expected:
+                    failures.append((role, text, expected, actual))
+    assert not failures, failures
 
 
 def record(folder, name, pitch=200):
@@ -449,6 +468,13 @@ async def check(handler, names, folder, language):
         assert voice.cancel_scope is scope
     # A reply is plain text. The pinned voices print it as Rich markup, which must not fail it.
     assert list(voice.process(TTSInput(text="Hello [/red] [bold.", response_key="direct"))) == [startup]
+    if handler is Qwen and language == "english":
+        text = "Keep [bold]x[/bold] and :smile: as written."
+        output = io.StringIO()
+        with patch.object(console, "_file", output), patch.object(console, "quiet", False), \
+                patch.object(console, "_width", 1000), patch.object(console, "_color_system", None):
+            assert list(voice.process(TTSInput(text=text, response_key="direct"))) == [startup]
+        assert output.getvalue() == f"ASSISTANT: {text}\n", repr(output.getvalue())
     scope.cancel()
     scope.reset()
     assert not list(voice.process(TTSInput(text="Old.", cancel_generation=0)))
@@ -832,6 +858,7 @@ if __name__ == "__main__":
             lookup = Mock(wraps=entry["cloned"])
             entry["configure_server"].__globals__["cloned"] = lookup
         entry["voice"].wait_for_speech(RUNNER_KEY)
+        check_transcript()
 
         def launch(handler, names, *languages):
             catalog = {"voices": [{"id": name.lower(), "name": name} for name in names]}
