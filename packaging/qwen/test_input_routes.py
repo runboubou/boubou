@@ -253,6 +253,64 @@ async def manual_turns():
     np.testing.assert_array_equal(turn.audio[turn.audio != 0], np.full(16 * 512, -1000 / 32768))
 
 
+async def queued_manual_to_auto():
+    runner = Runner()
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": None}}}})
+    await runner.append(1000, 4 * 512)
+    await runner.append(2000, 37)  # Distinguish the partial tail from the complete manual blocks.
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": {"type": "server_vad", "create_response": False}}}}})
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    await runner.append(-1000, 16 * 512)
+    await runner.dispatch(BOUNDARY)
+    (turn,), _ = runner.run()
+    samples = np.rint(turn.audio[turn.audio != 0] * 32768).astype(np.int16)
+    assert np.array_equal(samples, np.full(16 * 512, -1000)), np.unique(samples, return_counts=True)
+
+
+async def held_manual_across_mode_switch():
+    runner = Runner()
+    manual = {"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": None}}}}
+    automatic = {"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": {"type": "server_vad"}}}}}
+    await runner.dispatch(manual)
+    await runner.append(1000, 4 * 512)
+    while not runner.unit.input_queue.empty():
+        list(runner.vad.process(runner.unit.input_queue.get_nowait()))
+    await runner.dispatch(automatic)
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    await runner.dispatch(manual)
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    await runner.append(-1000, 4 * 512)
+    await runner.dispatch({"type": "input_audio_buffer.commit"})
+    (turn,), _ = runner.run()
+    samples = np.rint(turn.audio[turn.audio != 0] * 32768).astype(np.int16)
+    assert np.array_equal(samples, np.full(4 * 512, -1000)), np.unique(samples, return_counts=True)
+    assert runner.service.text_prompt_queue.empty()
+
+
+async def committed_manual_before_auto():
+    runner = Runner()
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": None}}}})
+    await runner.append(1000, 4 * 512)
+    await runner.dispatch({"type": "input_audio_buffer.commit"})
+    await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "audio": {
+        "input": {"turn_detection": {"type": "server_vad", "create_response": False}}}}})
+    assert runner.transport.send_events.await_args.args[0][0].type == "session.updated"
+    await runner.append(-1000, 16 * 512)
+    await runner.dispatch(BOUNDARY)
+    turns, wire = runner.run()
+    samples = [np.rint(turn.audio[turn.audio != 0] * 32768).astype(np.int16) for turn in turns]
+    assert len(samples) == 2, [np.unique(audio, return_counts=True) for audio in samples]
+    assert np.array_equal(samples[0], np.full(4 * 512, 1000)), np.unique(samples[0], return_counts=True)
+    assert np.array_equal(samples[1], np.full(16 * 512, -1000)), np.unique(samples[1], return_counts=True)
+    assert len({turn.turn_id for turn in turns}) == 2
+    assert runner.service.text_prompt_queue.empty()
+
+
 async def manual_limit():
     """A manual turn holds at most 60 seconds. One sample more discards it until clear or commit."""
     manual = {"type": "realtime", "audio": {"input": {"turn_detection": None}}}
@@ -1111,6 +1169,9 @@ if __name__ == "__main__":
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
     asyncio.run(manual_turns())
+    asyncio.run(queued_manual_to_auto())
+    asyncio.run(held_manual_across_mode_switch())
+    asyncio.run(committed_manual_before_auto())
     asyncio.run(manual_limit())
     check_provider(voice)
     from speech_to_speech.api.openai_realtime import server
