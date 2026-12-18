@@ -1989,9 +1989,10 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
             fs::write(root.join(&files[2].path), b"keep")?;
             verified_models(&owners, &root, &files, &selected, true)?;
             assert_eq!(fs::read(root.join(&files[2].path))?, b"keep");
+            let error = verified_models(&owners, &root, &files, &[], true).unwrap_err();
+            assert!(error.to_string().contains("contains no snapshots"));
             fs::write(root.join(&files[0].path), b"broken")?;
             assert!(verified_models(&owners, &root, &files, &selected, true).is_err());
-            assert!(verified_models(&owners, &root, &files, &[], true).is_err());
             Ok(())
         })();
         fs::remove_dir_all(dir)?;
