@@ -2540,6 +2540,130 @@ fn read_host_mail(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+fn guarded_promotion() -> Game {
+    let mut game = Game::new(talk(), vec![]);
+    let epoch = game.link.epoch.as_mut().unwrap();
+    let Body::Welcome(mut pending) = Message::parse_for(&vectors("valid.json")[6].to_string(), 1)
+        .unwrap()
+        .body
+    else {
+        panic!("expected not_ready welcome");
+    };
+    pending.b.clone_from(&epoch.welcome.b);
+    epoch.queue(Body::Welcome(pending));
+    epoch.file(game.now);
+    epoch.guarded_promotion = true;
+    epoch.promoting = true;
+    epoch.queue(Body::Welcome(epoch.welcome.clone()));
+    game
+}
+
+#[test]
+fn guarded_promotion_stages_only_fresh_unpaused_state_and_retries_with_a_gap() {
+    let mut game = guarded_promotion();
+    let now = game.now;
+    let epoch = game.link.epoch.as_mut().unwrap();
+    epoch.game = None;
+    assert!(epoch.stage_promotion(now).is_none());
+    epoch.game = Some(GameStatus {
+        at: now,
+        ack: 0,
+        paused: true,
+        state: Flat::default(),
+        offered: Vec::new(),
+    });
+    assert!(epoch.stage_promotion(now).is_none());
+    epoch.game.as_mut().unwrap().paused = false;
+    assert!(epoch.stage_promotion(now + STALE).is_none());
+    assert!(
+        epoch
+            .stage_promotion(now + STALE + Duration::from_nanos(1))
+            .is_none()
+    );
+    let ordinary: Vec<Value> = serde_json::from_str(&epoch.file(now)).unwrap();
+    assert_eq!(ordinary.len(), 1);
+    assert_eq!(ordinary[0]["error"]["code"], "not_ready");
+    let (line, deadline) = epoch.stage_promotion(now).unwrap();
+    assert_eq!(deadline, now + STALE);
+    let candidate: Vec<Value> = serde_json::from_str(&line).unwrap();
+    assert_eq!(candidate.len(), 1);
+    let first = candidate[0]["s"].as_u64().unwrap();
+    assert!(candidate[0].get("error").is_none());
+    assert!(epoch.promoting);
+    assert_eq!(epoch.awaiting_state, None);
+    assert!(epoch.sent.iter().all(|message| message.s != first));
+    assert!(epoch.stage_promotion(now).is_none());
+    epoch.resolve_promotion(writer::Receipt::Retired);
+    assert!(epoch.promoting);
+    assert!(!epoch.game.as_mut().unwrap().paused);
+    let retry: Vec<Value> = serde_json::from_str(&epoch.stage_promotion(now).unwrap().0).unwrap();
+    assert_eq!(retry[0]["s"], first + 1);
+    epoch.resolve_promotion(writer::Receipt::Delivered);
+    assert!(!epoch.promoting);
+    assert_eq!(epoch.awaiting_state, Some(first + 1));
+    assert!(epoch.sent.iter().any(|message| message.s == first + 1));
+    assert!(epoch.sent.iter().all(|message| message.s != first));
+}
+
+#[test]
+fn guarded_promotion_allows_ordinary_heartbeat_before_staging() {
+    let mut game = guarded_promotion();
+    let now = game.now;
+    game.link.heartbeat(false, false);
+    let epoch = game.link.epoch.as_mut().unwrap();
+    let mail: Vec<Value> = serde_json::from_str(&epoch.file(now)).unwrap();
+    assert_eq!(mail[0]["error"]["code"], "not_ready");
+    assert_eq!(mail[1]["t"], "status");
+    assert!(epoch.promoting);
+    assert_eq!(epoch.awaiting_state, None);
+    assert!(matches!(epoch.waiting.front(), Some(Body::Welcome(w)) if w.error.is_none()));
+}
+
+#[test]
+fn guarded_promotion_keeps_newer_welcome_across_old_receipt() {
+    for old_result in [writer::Receipt::Retired, writer::Receipt::Delivered] {
+        let mut game = guarded_promotion();
+        let now = game.now;
+        let epoch = game.link.epoch.as_mut().unwrap();
+        epoch.game = Some(GameStatus {
+            at: now,
+            ack: 0,
+            paused: false,
+            state: Flat::default(),
+            offered: Vec::new(),
+        });
+        let old: Vec<Value> = serde_json::from_str(&epoch.stage_promotion(now).unwrap().0).unwrap();
+        let first = old[0]["s"].as_u64().unwrap();
+        let mut newer = epoch.welcome.clone();
+        newer.voice = Some(false);
+        epoch.queue(Body::Welcome(newer.clone()));
+        let before: Vec<Value> = serde_json::from_str(&epoch.file(now)).unwrap();
+        assert_eq!(before[0]["error"]["code"], "not_ready");
+        epoch.resolve_promotion(writer::Receipt::Pending);
+        epoch.resolve_promotion(writer::Receipt::Admitted);
+        assert!(epoch.provisional_welcome.is_some());
+        epoch.resolve_promotion(old_result);
+        assert!(epoch.promoting);
+        assert!(!epoch.take_ready_status(now));
+        assert!(matches!(epoch.waiting.front(), Some(Body::Welcome(w)) if w == &newer));
+        assert_eq!(
+            epoch.sent.iter().any(|message| message.s == first),
+            old_result == writer::Receipt::Delivered
+        );
+        let next: Vec<Value> =
+            serde_json::from_str(&epoch.stage_promotion(now).unwrap().0).unwrap();
+        assert_eq!(next[0]["s"], first + 1);
+        assert_eq!(next[0]["voice"], false);
+        epoch.game.as_mut().unwrap().ack = first;
+        assert!(!epoch.take_ready_status(now));
+        epoch.game.as_mut().unwrap().ack = first + 1;
+        epoch.resolve_promotion(writer::Receipt::Delivered);
+        assert!(!epoch.promoting);
+        assert_eq!(epoch.awaiting_state, Some(first + 1));
+        assert!(epoch.sent.iter().all(|message| message.s != first + 1));
+    }
+}
+
 #[test]
 fn the_first_usable_status_is_acknowledged_on_the_reading_tick() {
     let root = TestMailbox::new();

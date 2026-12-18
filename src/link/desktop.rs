@@ -120,6 +120,7 @@ impl Game {
             return;
         }
         self.runner_key = key.to_owned();
+        current.guarded_promotion = true;
         current.promote(&Ready::t1(voice), &mut self.link.out, Instant::now());
     }
 
