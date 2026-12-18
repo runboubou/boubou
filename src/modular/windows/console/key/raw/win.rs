@@ -243,12 +243,17 @@ fn wide(text: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::link;
+    use super::super::super::super::held::Edge;
+    use super::super::super::{Keys, link};
     use super::super::{BREAK, E0, E1};
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Instant;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        KEYEVENTF_SCANCODE, SendInput,
+    };
     use windows_sys::Win32::UI::Input::{GetRegisteredRawInputDevices, RIDEV_NOLEGACY};
     use windows_sys::Win32::UI::WindowsAndMessaging::{RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1};
 
@@ -288,6 +293,72 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         done()
+    }
+
+    /// Ctrl held down by an injected scan code and released on drop, even when a
+    /// test fails. `right` adds the E0 prefix of Right Ctrl.
+    struct Pressed {
+        right: bool,
+    }
+
+    impl Pressed {
+        fn new(right: bool) -> Self {
+            assert!(
+                inject(right, false),
+                "SendInput: {}",
+                io::Error::last_os_error()
+            );
+            Self { right }
+        }
+    }
+
+    impl Drop for Pressed {
+        fn drop(&mut self) {
+            inject(self.right, true);
+        }
+    }
+
+    fn inject(right: bool, up: bool) -> bool {
+        let mut flags = KEYEVENTF_SCANCODE;
+        if right {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    // Ctrl's scan code.
+                    wScan: 0x1D,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        // SAFETY: one keyboard input of the declared size.
+        unsafe { SendInput(1, &input, mem::size_of::<INPUT>() as i32) == 1 }
+    }
+
+    /// The edges the console sees within `span`, up to the end of a hold.
+    fn edges(keys: &mut Keys, span: Duration) -> Vec<Edge> {
+        let end = Instant::now() + span;
+        let mut edges = Vec::new();
+        while Instant::now() < end && edges.len() < 4 {
+            match keys.edge(Instant::now()) {
+                Some(edge) => {
+                    edges.push(edge);
+                    if matches!(edge, Edge::Release(_) | Edge::Lost) {
+                        break;
+                    }
+                }
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        edges
     }
 
     #[test]
@@ -344,5 +415,33 @@ mod tests {
         drop(keys);
         thread.join().unwrap();
         assert_eq!(registered(), None);
+    }
+
+    #[test]
+    fn an_injected_right_ctrl_reaches_the_console_and_left_ctrl_does_not() {
+        let _raw = raw();
+        let (link, mut keys) = link();
+        let thread = spawn(link, || true).unwrap();
+        assert!(until(|| registered().is_some()));
+        // Let the gate see the key up.
+        thread::sleep(Duration::from_millis(200));
+
+        let left = Pressed::new(false);
+        thread::sleep(Duration::from_millis(50));
+        drop(left);
+        let seen = edges(&mut keys, Duration::from_millis(300));
+        assert!(seen.is_empty(), "{seen:?}");
+
+        let right = Pressed::new(true);
+        thread::sleep(Duration::from_millis(50));
+        drop(right);
+        let seen = edges(&mut keys, Duration::from_secs(2));
+        assert!(
+            matches!(seen[..], [Edge::Press(press), Edge::Release(release)] if press <= release),
+            "{seen:?}"
+        );
+
+        drop(keys);
+        thread.join().unwrap();
     }
 }
