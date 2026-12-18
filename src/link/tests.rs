@@ -632,6 +632,15 @@ fn script(name: &str) -> Script {
         "assistance_confirmed_v2.json" | "ready_after_setup.json" | "ready_after_setup_v2.json" => {
             (vec![reply(ALL, "I'm here.", &[])], &[], &["Are you there?"])
         }
+        "assistance_lost_v2.json" => (
+            vec![
+                reply(ALL, "", &[("c1", "follow", "{}")]),
+                // Without the decision model, replies offer no actions.
+                reply(&[], "I'm here.", &[]),
+            ],
+            &[("c1", "cancelled: decision model unavailable")],
+            &["Follow me.", "Are you there?"],
+        ),
         "assistance_unconfirmed_v2.json" => {
             (vec![reply(&[], "I'm here.", &[])], &[], &["Are you there?"])
         }
@@ -700,7 +709,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 14);
+    assert_eq!(names.len(), 15);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
