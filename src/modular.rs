@@ -264,10 +264,7 @@ pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result
     }
     let files = model_files(id, &dir)?;
     let owner_ids = owners(id, voices);
-    let selected: Vec<_> = files
-        .iter()
-        .filter(|f| applies_to_any(f, &owner_ids))
-        .collect();
+    let selected = selected_model_files(&files, &owner_ids, false)?;
     prefetch_models(&selected, &root, offline)?;
     progress::step(Step::Verify);
     // A bundled archive comes with the package, so only a download can repair it.
@@ -786,6 +783,8 @@ struct ModelFile {
     profile: Option<String>,
     #[serde(default)]
     profiles: Vec<String>,
+    #[serde(default)]
+    components: Option<serde_json::Value>,
 }
 
 impl ModelFile {
@@ -831,6 +830,66 @@ fn owners(id: &str, voices: &Voices) -> Vec<String> {
 
 fn applies_to_any(file: &ModelFile, owner_ids: &[String]) -> bool {
     owner_ids.iter().any(|id| file.applies_to(id))
+}
+
+// Only this preset and these two revisions have an isolated Whisper receipt.
+// A pin change requires a new receipt; untagged files are not generally unnecessary.
+fn selected_model_files<'a>(
+    files: &'a [ModelFile],
+    owner_ids: &[String],
+    whisper_only: bool,
+) -> Result<Vec<&'a ModelFile>> {
+    if !whisper_only {
+        return Ok(files
+            .iter()
+            .filter(|file| applies_to_any(file, owner_ids))
+            .collect());
+    }
+
+    const PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
+    const INVENTORY: [&str; 10] = [
+        "hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/config.json",
+        "hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/weights.safetensors",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/added_tokens.json",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/merges.txt",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/normalizer.json",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/preprocessor_config.json",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/special_tokens_map.json",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer.json",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/tokenizer_config.json",
+        "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/vocab.json",
+    ];
+    ensure!(
+        matches!(owner_ids, [id] if id == PROFILE),
+        "Unsupported Whisper-only profile"
+    );
+    let mut seen = [false; 10];
+    let mut selected = Vec::new();
+    for file in files.iter().filter(|file| file.applies_to(PROFILE)) {
+        let tags = file.components.as_ref().and_then(|v| v.as_array());
+        if let Some(index) = INVENTORY
+            .iter()
+            .position(|path| file.path.as_os_str() == std::ffi::OsStr::new(path))
+        {
+            ensure!(
+                tags.is_some_and(|tags| matches!(tags.as_slice(), [tag] if tag == "stt")),
+                "Invalid Whisper component tags"
+            );
+            ensure!(!seen[index], "Duplicate Whisper asset");
+            seen[index] = true;
+            selected.push(file);
+        } else {
+            ensure!(
+                !tags.is_some_and(|tags| tags.iter().any(|tag| tag == "stt")),
+                "Unexpected Whisper asset"
+            );
+        }
+    }
+    ensure!(
+        seen.into_iter().all(|found| found),
+        "Incomplete Whisper inventory"
+    );
+    Ok(selected)
 }
 
 /// The files `id` reads with `voices`.
@@ -968,6 +1027,7 @@ fn decision_files() -> (PathBuf, Vec<ModelFile>) {
             sha256: file.sha256,
             profile: None,
             profiles: Vec::new(),
+            components: None,
         })
         .collect();
     (snapshot, files)
@@ -1924,6 +1984,171 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
         result
     }
 
+    fn whisper_manifest_fixture() -> Vec<serde_json::Value> {
+        let owners = ["qwen3-tts:0.6b-customvoice-whisper", "qwen3-tts:clone"];
+        let repos: [(&str, &str, &[&str]); 2] = [
+            (
+                "models--mlx-community--whisper-large-v3-turbo",
+                "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+                &["config.json", "weights.safetensors"],
+            ),
+            (
+                "models--openai--whisper-large-v3",
+                "06f233fe06e710322aca913c1bc4249a0d71fce1",
+                &[
+                    "added_tokens.json",
+                    "merges.txt",
+                    "normalizer.json",
+                    "preprocessor_config.json",
+                    "special_tokens_map.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "vocab.json",
+                ],
+            ),
+        ];
+        let mut files = Vec::new();
+        for (repo, revision, names) in repos {
+            for name in names {
+                files.push(json!({
+                    "path": format!("hub/{repo}/snapshots/{revision}/{name}"),
+                    "url": "https://example.invalid/file", "size": 1, "sha256": "fake",
+                    "profiles": owners, "components": ["stt"]
+                }));
+            }
+            files.push(json!({
+                "path": format!("hub/{repo}/snapshots/{revision}/README.md"),
+                "url": "https://example.invalid/readme", "size": 1, "sha256": "fake",
+                "profiles": owners
+            }));
+        }
+        for component in ["tts", "llm"] {
+            files.push(json!({
+                "path": format!("hub/models--other/snapshots/revision/{component}"),
+                "url": "https://example.invalid/file", "size": 1, "sha256": "fake",
+                "profiles": owners, "components": [component]
+            }));
+        }
+        files
+    }
+
+    #[test]
+    fn whisper_inventory_selection_is_pin_bounded_and_fail_closed() -> Result<()> {
+        let owner = "qwen3-tts:0.6b-customvoice-whisper".to_owned();
+        let owners = vec![owner.clone()];
+        let records = whisper_manifest_fixture();
+        let parse = |values: &[serde_json::Value]| -> Result<Vec<ModelFile>> {
+            Ok(serde_json::from_value(json!(values))?)
+        };
+        let files = parse(&records)?;
+        let expected: Vec<_> = files
+            .iter()
+            .filter(|f| f.components.as_ref() == Some(&json!(["stt"])))
+            .collect();
+        let selected = selected_model_files(&files, &owners, true)?;
+        assert_eq!(selected.len(), 10);
+        assert!(
+            selected
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| std::ptr::eq(*a, *b))
+        );
+
+        for bad_owners in [
+            vec![],
+            vec!["other".to_owned()],
+            vec![owner.clone(), "other".to_owned()],
+        ] {
+            assert!(selected_model_files(&files, &bad_owners, true).is_err());
+        }
+
+        let mut legacy = records.clone();
+        for (i, value) in [
+            json!(null),
+            json!("stt"),
+            json!({"stt": true}),
+            json!([1, false]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            legacy[i]["components"] = value;
+        }
+        legacy[4].as_object_mut().unwrap().remove("components");
+        let legacy = parse(&legacy)?;
+        let all = selected_model_files(&legacy, &owners, false)?;
+        assert_eq!(all.len(), legacy.len());
+        assert!(all.iter().zip(&legacy).all(|(a, b)| std::ptr::eq(*a, b)));
+
+        let rejects = |values: &[serde_json::Value]| -> Result<()> {
+            assert!(selected_model_files(&parse(values)?, &owners, true).is_err());
+            Ok(())
+        };
+        let mut changed = records.clone();
+        changed.remove(0);
+        rejects(&changed)?;
+        let mut changed = records.clone();
+        changed[0]["profiles"] = json!(["other"]);
+        rejects(&changed)?;
+        let mut changed = records.clone();
+        changed[0].as_object_mut().unwrap().remove("components");
+        rejects(&changed)?;
+        for tag in [
+            json!(null),
+            json!("stt"),
+            json!({"stt": true}),
+            json!([1, false]),
+        ] {
+            let mut changed = records.clone();
+            changed[0]["components"] = tag;
+            rejects(&changed)?;
+        }
+        let mut changed = records.clone();
+        changed.push(changed[0].clone());
+        rejects(&changed)?;
+        let mut changed = records.clone();
+        let mut untagged = changed[0].clone();
+        untagged.as_object_mut().unwrap().remove("components");
+        changed.push(untagged);
+        rejects(&changed)?;
+        let mut changed = records.clone();
+        let mut mixed = changed[0].clone();
+        mixed["components"] = json!(["stt", "tts"]);
+        changed.push(mixed);
+        rejects(&changed)?;
+        for (index, revision) in [
+            (0, "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb"),
+            (3, "06f233fe06e710322aca913c1bc4249a0d71fce1"),
+        ] {
+            let mut changed = records.clone();
+            changed[index]["path"] = json!(
+                changed[index]["path"]
+                    .as_str()
+                    .unwrap()
+                    .replace(revision, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)
+            );
+            rejects(&changed)?;
+        }
+        let mut changed = records.clone();
+        changed[0]["path"] = json!(format!("{}/extra", changed[0]["path"].as_str().unwrap()));
+        rejects(&changed)?;
+        let mut changed = records.clone();
+        changed[0]["path"] = json!(
+            changed[0]["path"]
+                .as_str()
+                .unwrap()
+                .replacen("hub/", "hub//", 1)
+        );
+        rejects(&changed)?;
+        let mut changed = records.clone();
+        changed.push(json!({
+            "path": "hub/models--other/snapshots/revision/extra",
+            "url": "", "size": 0, "sha256": "", "profiles": [owner], "components": ["stt"]
+        }));
+        rejects(&changed)?;
+        Ok(())
+    }
+
     #[test]
     fn selected_model_files_are_prefetched_and_verified_without_other_assets() -> Result<()> {
         let dir = env::temp_dir().join(format!("boubou-model-selection-{}", std::process::id()));
@@ -1951,6 +2176,7 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
                     sha256: assets::sha256(*bytes, None)?,
                     profile: Some("main".to_owned()),
                     profiles: vec![],
+                    components: None,
                 })
             })
             .collect::<Result<_>>()?;
