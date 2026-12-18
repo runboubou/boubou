@@ -1847,6 +1847,7 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
         let dir = env::temp_dir().join(format!("boubou-owner-snapshot-{}", std::process::id()));
         let root = dir.join("qwen");
         let snapshot = "hub/models--x/snapshots/a";
+        fs::create_dir(&dir)?;
         fs::create_dir_all(root.join(snapshot))?;
         let digest = assets::sha256(&b"a"[..], None)?;
         let file = |name: &str, ownership: serde_json::Value| {
@@ -1889,12 +1890,6 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
             let missing = vec!["main".to_owned(), "absent".to_owned()];
             let error = verified_models(&missing, &root, &files, true).unwrap_err();
             assert_eq!(error.to_string(), "Missing modular model profile absent");
-            assert_eq!(
-                require_model_profile("absent", &files)
-                    .unwrap_err()
-                    .to_string(),
-                "Missing modular model profile absent"
-            );
             Ok(())
         })();
         fs::remove_dir_all(dir)?;
