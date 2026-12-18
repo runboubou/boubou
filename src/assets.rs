@@ -751,7 +751,7 @@ fn executable_valid(server: &Path) -> Result<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         io::BufRead,
@@ -785,7 +785,9 @@ mod tests {
         serve_sequence(&[response])
     }
 
-    fn serve_sequence(responses: &[&'static str]) -> (String, thread::JoinHandle<String>) {
+    pub(crate) fn serve_sequence(
+        responses: &[&'static str],
+    ) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/weights", listener.local_addr().unwrap());
