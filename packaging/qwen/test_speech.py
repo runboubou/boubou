@@ -104,6 +104,16 @@ def check_clone_whisper(load_whisper):
         assert (target / "config.json").read_text() == names[0]
         assert (target / "README.md").read_text() == names[0]
 
+        other_work = root / "injected"
+        other_work.mkdir()
+        injected = Mock(return_value=object())
+        with patch.dict(sys.modules, {"mlx_audio": None, "mlx_audio.stt": None,
+                                      "mlx_audio.stt.generate": None}):
+            model = load_whisper(cache, found, other_work, load_model=injected)
+        injected.assert_called_once_with(str(other_work / "whisper"))
+        assert model is injected.return_value
+        assert (other_work / "whisper" / "config.json").read_text() == names[0]
+
 
 def record(folder, name, pitch=200):
     with wave.open(str(folder / f"{name}.wav"), "wb") as wav:

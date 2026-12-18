@@ -241,8 +241,9 @@ voice.arguments, voice.read_aloud = arguments, configure_server
 run = voice.run
 
 
-def load_clone_whisper(cache, found, work):
-    from mlx_audio.stt.generate import load_model
+def load_clone_whisper(cache, found, work, *, load_model=None):
+    if load_model is None:
+        from mlx_audio.stt.generate import load_model
 
     # MLX's Whisper conversion omits its processor, which the original snapshot holds.
     whisper = Path(work, "whisper")
@@ -274,7 +275,7 @@ def clone(profile, cache, manifest, *extra):
     from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
     from fastapi.concurrency import run_in_threadpool
     from fastapi.responses import HTMLResponse, Response
-    from mlx_audio.stt.generate import load_model as ears  # Preserve import order before TTS.
+    from mlx_audio.stt.generate import load_model as ears
     from mlx_audio.tts.utils import load_model as mouth
     from scipy.signal import resample_poly
 
@@ -289,7 +290,7 @@ def clone(profile, cache, manifest, *extra):
     found = snapshots(manifest, profile)
     with TemporaryDirectory(prefix="boubou-clone-") as work:
         os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", XDG_CACHE_HOME=f"{work}/cache")
-        hear = load_clone_whisper(cache, found, work)
+        hear = load_clone_whisper(cache, found, work, load_model=ears)
         # The Base weights of the size Boubou chose for this computer, BOUBOU_CLONER's.
         (base,) = (path for name, path in snapshots(manifest, CLONER).items() if name.startswith("Qwen3-TTS"))
         speak = mouth(str(cache / base))
