@@ -615,6 +615,7 @@ fn script(name: &str) -> Script {
             &[],
             &["Ça va? 你好 😀"],
         ),
+        "ready_after_setup.json" => (vec![reply(ALL, "I'm here.", &[])], &[], &["Are you there?"]),
         "rewrite_past_16kb.json" => (vec![reply(ALL, "Staying.", &[])], &[], &["Wait here."]),
         "second_call_refused.json" => (
             vec![
@@ -674,7 +675,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 10);
+    assert_eq!(names.len(), 11);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
