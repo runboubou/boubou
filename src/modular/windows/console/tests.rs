@@ -895,6 +895,88 @@ fn text_from_a_game_or_the_model_cannot_command_the_terminal() {
 }
 
 #[test]
+fn desktop_release_clears_audio_without_sending_a_generic_turn() {
+    let speaker = Draining::default();
+    let mut runner = Script::default();
+    let mut guest = Visit::new([Floor::Game, Floor::Release], &[1; 100]);
+    let input = typed(&["must not be sent"]);
+    converse(
+        &mut guest,
+        &mut runner,
+        &mut speaker.clone(),
+        &mut None::<Held<Scripted>>,
+        &input,
+        &mut Vec::new(),
+        Instant::now,
+    )
+    .unwrap();
+    assert_eq!(speaker.0.get(), 0);
+    assert!(runner.sent.is_empty());
+    assert_eq!(input.try_recv().unwrap().unwrap(), "must not be sent");
+}
+
+#[test]
+fn desktop_start_watch_cancels_only_its_attempt_and_joins_before_successor() {
+    use super::desktop_lifecycle::{Action, Lifecycle};
+    use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
+
+    for quit in [false, true] {
+        let tray = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        let ticks = AtomicUsize::new(0);
+        let mut lifecycle = Lifecycle::default();
+        let a = Path::new("a");
+        let b = Path::new("b");
+        assert!(matches!(
+            lifecycle.observe(Some(a), true, false),
+            Some(Action::Start { attempt: 1, .. })
+        ));
+        let (ready, worker_ready) = mpsc::sync_channel(0);
+        let worker_cancel = &cancel;
+        beside(
+            &cancel,
+            || {
+                let step = ticks.fetch_add(1, Ordering::Relaxed);
+                if step == 0 {
+                    lifecycle.watch(Some(a), false, false, &cancel);
+                    assert!(!cancel.load(Ordering::Acquire));
+                    lifecycle.watch(Some(a), true, false, &cancel);
+                    assert!(!cancel.load(Ordering::Acquire));
+                    ready.send(()).unwrap();
+                } else {
+                    if quit {
+                        tray.store(true, Ordering::Release);
+                    }
+                    lifecycle.watch(None, false, tray.load(Ordering::Acquire), &cancel);
+                }
+                Ok(())
+            },
+            move || {
+                worker_ready.recv_timeout(Duration::from_secs(2)).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !worker_cancel.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline, "attempt was not cancelled");
+                    thread::yield_now();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(tray.load(Ordering::Acquire), quit);
+        lifecycle.completed(1, Ok(()));
+        assert_eq!(lifecycle.observe(Some(b), true, false), None);
+        lifecycle.stopped(1);
+        let next = lifecycle.observe(Some(b), true, false);
+        if quit {
+            assert_eq!(next, None);
+        } else {
+            assert!(matches!(next, Some(Action::Start { attempt: 2, .. })));
+        }
+    }
+}
+
+#[test]
 fn games_are_answered_while_the_runner_loads_and_a_failed_answer_stops_it() {
     use std::sync::atomic::AtomicUsize;
 

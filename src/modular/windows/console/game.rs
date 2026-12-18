@@ -13,7 +13,12 @@ use std::time::{Duration, Instant};
 pub(in crate::windows) enum Games {
     None,
     Single(Box<Game>),
-    Desktop { group: DesktopGroup, voice: bool },
+    Desktop {
+        group: DesktopGroup,
+        voice: bool,
+        lease: Option<std::path::PathBuf>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 
 impl Games {
@@ -39,6 +44,13 @@ impl Games {
                 *enabled = voice;
                 Ok(())
             }
+        }
+    }
+
+    pub(in crate::windows) fn selected_lease(&self) -> Option<(&std::path::Path, bool)> {
+        match self {
+            Self::Desktop { group, .. } => group.selected_lease(),
+            _ => None,
         }
     }
 
@@ -68,7 +80,12 @@ impl<S: Sink> Guest<Owner, S> for Games {
             Self::Desktop {
                 group,
                 voice: enabled,
+                lease,
+                stop,
             } => {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(Floor::Release);
+                }
                 runner.check()?;
                 let result = group.poll(|game, selected| {
                     let Some(epoch) = selected else {
@@ -77,6 +94,9 @@ impl<S: Sink> Guest<Owner, S> for Games {
                     };
                     if !game.linked() {
                         wait(game, &mut *console.out)?;
+                        if !game.eligible() {
+                            return Ok(Some(Floor::Waiting));
+                        }
                         let key = runner
                             .check()?
                             .link_key
@@ -84,11 +104,21 @@ impl<S: Sink> Guest<Owner, S> for Games {
                             .context("The T1 runner was started without a game link.")?;
                         game.activate_desktop(epoch, key, *enabled);
                     }
-                    Ok(Some(<Game as Guest<Owner, S>>::tick(
-                        game, runner, sink, queue, voice, console,
+                    Ok(Some(tick_game(
+                        game, runner, sink, queue, voice, console, true,
                     )?))
                 })?;
-                Ok(result.unwrap_or(Floor::Free))
+                if stop.load(std::sync::atomic::Ordering::Acquire)
+                    || group.selected_lease().map(|(folder, _)| folder) != lease.as_deref()
+                {
+                    Ok(Floor::Release)
+                } else {
+                    Ok(match result {
+                        Some(Floor::Game) => Floor::Game,
+                        Some(Floor::Speech) => Floor::Speech,
+                        _ => Floor::Waiting,
+                    })
+                }
             }
         }
     }
@@ -164,6 +194,7 @@ struct Desk<'a, S> {
     runner: &'a mut Owner,
     sink: &'a mut S,
     queue: &'a mut Queue,
+    desktop: bool,
     /// Printed after the pass, where a closed console can end the run.
     shown: Vec<Shown>,
 }
@@ -173,8 +204,13 @@ impl<S: Sink> Host for Desk<'_, S> {
         true
     }
 
-    fn restart(&mut self, _linked: bool) -> Result<()> {
-        self.runner.reconnect(Duration::from_secs(15))
+    fn restart(&mut self, linked: bool) -> Result<()> {
+        if self.desktop && !linked {
+            self.runner.disconnect_game_session();
+            Ok(())
+        } else {
+            self.runner.reconnect(Duration::from_secs(15))
+        }
     }
 
     fn send_event(&mut self, event: Value) -> Result<()> {
@@ -231,60 +267,75 @@ impl<S: Sink> Guest<Owner, S> for Game {
         voice: &mut impl Voice,
         console: &mut Console<'_, impl Write>,
     ) -> Result<Floor> {
-        let mut desk = Desk {
-            runner,
-            sink,
-            queue,
-            shown: Vec::new(),
-        };
-        if voice.stopped() {
-            // Later calls find nothing left to change.
-            self.voice_lost();
-        }
-        let at = Instant::now();
-        let pass = self.tick_with(&mut desk, voice.busy()).and_then(|changed| {
-            // A press from before the link or during its setup must not reach the game.
-            let speech = self.linked() && !changed && !self.configuring();
-            if speech {
-                voice.tick(self, desk.runner, desk.sink, Instant::now())?;
-            }
-            Ok((changed, speech))
-        });
-        let (changed, speech) = match pass {
-            Ok(pass) => pass,
-            Err(error) => {
-                // The runner has stopped by now, which can take ten seconds. Judge the
-                // game's last status by when the pass began, or its messages are held back.
-                if !error.is::<Cancelled>() {
-                    self.runner_failed(at);
-                }
-                return Err(error);
-            }
-        };
-        for shown in desk.shown {
-            match shown {
-                Shown::Note(text) => console.line(&format!("Game link: {text}"))?,
-                Shown::Input(text) => console.line(&format!("You: {text}"))?,
-                Shown::Reply(who, text) => {
-                    let name = if console.open {
-                        String::new()
-                    } else {
-                        format!("{}: ", plain(&who))
-                    };
-                    console.show(Some(Output::Text(name + &text)))?;
-                }
-                Shown::ReplyDone => console.close()?,
-            }
-        }
-        Ok(match (self.linked(), changed) {
-            (true, true) => {
-                console.line("Type in the game. Lines typed here wait until it unlinks. Press Ctrl+C to quit.")?;
-                Floor::Game
-            }
-            (true, false) if speech => Floor::Speech,
-            (true, false) => Floor::Game,
-            (false, true) => Floor::Back,
-            (false, false) => Floor::Free,
-        })
+        tick_game(self, runner, sink, queue, voice, console, false)
     }
+}
+
+fn tick_game<S: Sink>(
+    game: &mut Game,
+    runner: &mut Owner,
+    sink: &mut S,
+    queue: &mut Queue,
+    voice: &mut impl Voice,
+    console: &mut Console<'_, impl Write>,
+    desktop: bool,
+) -> Result<Floor> {
+    let mut desk = Desk {
+        runner,
+        sink,
+        queue,
+        desktop,
+        shown: Vec::new(),
+    };
+    if voice.stopped() {
+        // Later calls find nothing left to change.
+        game.voice_lost();
+    }
+    let at = Instant::now();
+    let pass = game.tick_with(&mut desk, voice.busy()).and_then(|changed| {
+        // A press from before the link or during its setup must not reach the game.
+        let speech = game.linked() && !changed && !game.configuring();
+        if speech {
+            voice.tick(game, desk.runner, desk.sink, Instant::now())?;
+        }
+        Ok((changed, speech))
+    });
+    let (changed, speech) = match pass {
+        Ok(pass) => pass,
+        Err(error) => {
+            // The runner has stopped by now, which can take ten seconds. Judge the
+            // game's last status by when the pass began, or its messages are held back.
+            if !error.is::<Cancelled>() {
+                game.runner_failed(at);
+            }
+            return Err(error);
+        }
+    };
+    for shown in desk.shown {
+        match shown {
+            Shown::Note(text) => console.line(&format!("Game link: {text}"))?,
+            Shown::Input(text) => console.line(&format!("You: {text}"))?,
+            Shown::Reply(who, text) => {
+                let name = if console.open {
+                    String::new()
+                } else {
+                    format!("{}: ", plain(&who))
+                };
+                console.show(Some(Output::Text(name + &text)))?;
+            }
+            Shown::ReplyDone => console.close()?,
+        }
+    }
+    Ok(match (game.linked(), changed) {
+        (true, true) => {
+            console.line(
+                "Type in the game. Lines typed here wait until it unlinks. Press Ctrl+C to quit.",
+            )?;
+            Floor::Game
+        }
+        (true, false) if speech => Floor::Speech,
+        (true, false) => Floor::Game,
+        (false, true) => Floor::Back,
+        (false, false) => Floor::Free,
+    })
 }
