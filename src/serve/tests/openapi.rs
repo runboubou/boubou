@@ -370,6 +370,8 @@ fn discovery_and_lists_match_their_schemas() {
     let mut api = offers("127.0.0.1:1".parse().unwrap()).unwrap();
     check("Capabilities", &api.capabilities("idle"));
     check("Capabilities", &api.capabilities("busy"));
+    api.reservation = Weak::new();
+    check("Capabilities", &api.capabilities("idle"));
     api.voices = None;
     api.profile.id = "custom";
     check("Capabilities", &api.capabilities("idle"));

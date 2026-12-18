@@ -2775,9 +2775,10 @@
             "type": "string",
             "enum": [
               "idle",
-              "busy"
+              "busy",
+              "unavailable"
             ],
-            "description": "`busy` while a Realtime visit, a phone call or an audio POST holds the voice runner."
+            "description": "`busy` while a Realtime visit, a phone call or an audio POST holds the voice runner. `unavailable` when the gateway has lost the private modular runner reservation."
           },
           "model": {
             "type": [
@@ -2898,7 +2899,7 @@
         ],
         "properties": {
           "ready": {
-            "const": true
+            "type": "boolean"
           },
           "formats": {
             "type": "array",
@@ -2952,7 +2953,7 @@
         ],
         "properties": {
           "ready": {
-            "const": true
+            "type": "boolean"
           },
           "input_formats": {
             "type": "array",
@@ -3012,7 +3013,7 @@
         ],
         "properties": {
           "ready": {
-            "const": true
+            "type": "boolean"
           },
           "sample_rate_hz": {
             "const": 24000
