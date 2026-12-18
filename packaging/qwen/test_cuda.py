@@ -13,6 +13,78 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cuda
+import lock_models
+
+
+class ModelMetadata(unittest.TestCase):
+    def test_cuda_and_pocket_components_preserve_records_and_owners(self):
+        pocket = lock_models.POCKET
+        configs = ("english_2026-10", "english_2026-09")
+        revision = lock_models.POCKET_VOICE_REVISION
+
+        def entry(path, profile=None):
+            item = {"path": path, "url": "https://example.invalid/" + path, "size": 1, "sha256": "digest"}
+            if profile:
+                item["profile"] = profile
+            return item
+
+        def snapshot(repo, rev, directory, profile, only=None):
+            if repo == pocket:
+                return iter(entry(f"{directory}/{name}", profile) for name in sorted(only))
+            return iter([entry(f"{directory}/fixture", profile)])
+
+        text = f"weights_path: hf://{pocket}/shared/model@shared-rev\n"
+        with (patch.object(lock_models, "snapshot", side_effect=snapshot),
+              patch.object(lock_models, "pocket_configs", return_value={config: text for config in configs}),
+              patch.object(lock_models, "POCKET_CONFIGS", configs),
+              patch.object(lock_models, "POCKET_PRESETS", ("alba", "marius"))):
+            pocket_files = list(lock_models.pocket())
+
+        voice_dir = f"hub/models--{pocket.replace('/', '--')}/snapshots/{revision}"
+        model_dir = f"hub/models--{pocket.replace('/', '--')}/snapshots/shared-rev"
+        license_dir = f"licenses/{pocket}/{revision}"
+        expected_pocket = []
+        for config in sorted(configs):
+            base = f"pocket-tts:{config}"
+            expected_pocket.extend([
+                entry(f"{voice_dir}/languages/{config}/embeddings/alba.safetensors", base),
+                entry(f"{voice_dir}/languages/{config}/embeddings/marius.safetensors", base + "/marius"),
+            ])
+        expected_pocket.extend(entry(f"{model_dir}/shared/model", f"pocket-tts:{config}") for config in configs)
+        expected_pocket.extend(entry(f"{license_dir}/README.md", f"pocket-tts:{config}") for config in configs)
+        self.assertEqual([{k: v for k, v in item.items() if k != "components"} for item in pocket_files],
+                         expected_pocket)
+        self.assertTrue(all(item.get("components") == ["tts"] for item in pocket_files[:-len(configs)]))
+        self.assertTrue(all("components" not in item for item in pocket_files[-len(configs):]))
+
+        extra = entry("other/unclassified", "other:voice")
+        with (patch.object(lock_models, "snapshot", side_effect=snapshot),
+              patch.object(lock_models, "shared", return_value=[*pocket_files, extra])):
+            files = lock_models.cuda()
+
+        everyone = sorted({item["profile"] for item in expected_pocket + [extra]
+                           if "/" not in item["profile"]} | {"kokoro:82m"})
+        expected_cuda = [
+            entry("hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/fixture"),
+            entry("hub/models--unsloth--Qwen3.5-4B-GGUF/snapshots/e87f176479d0855a907a41277aca2f8ee7a09523/fixture"),
+            entry("hub/models--hexgrad--Kokoro-82M/snapshots/f3ff3571791e39611d31c381e3a41a3af07b4987/fixture",
+                  "kokoro:82m"),
+            entry("licenses/Qwen/Qwen3.5-4B/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a/fixture"),
+            *expected_pocket,
+            extra,
+        ]
+        for item in expected_cuda:
+            profile = item.pop("profile", None)
+            item["profiles"] = [profile] if profile else everyone
+        self.assertEqual([{k: v for k, v in item.items() if k != "components"} for item in files], expected_cuda)
+        self.assertEqual([item["components"] for item in files[:3]], [["stt"], ["llm"], ["tts"]])
+        self.assertNotIn("components", files[3])
+        self.assertEqual(files[4:-1], [
+            {**{k: v for k, v in item.items() if k != "profile"},
+             "profiles": [item["profile"]], **({"components": item["components"]} if "components" in item else {})}
+            for item in pocket_files
+        ])
+        self.assertNotIn("components", files[-1])
 
 
 # Each invocation is a real child with its own listening socket. Record synthetic
