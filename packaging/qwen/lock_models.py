@@ -317,7 +317,8 @@ def with_whisper_profiles(files):
           "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json", "vocab.json"}),
     ]:
         directory = f"hub/models--{repo.replace('/', '--')}/snapshots/{revision}"
-        result.extend({**file, "profiles": list(WHISPER_PROFILES.values())}
+        result.extend({**file, "profiles": list(WHISPER_PROFILES.values()),
+                       **({"components": ["stt"]} if file["path"] != f"{directory}/README.md" else {})}
                       for file in snapshot(repo, revision, directory, None, only))
     return result
 

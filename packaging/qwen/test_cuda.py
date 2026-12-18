@@ -17,6 +17,38 @@ import lock_models
 
 
 class ModelMetadata(unittest.TestCase):
+    def test_mac_whisper_components_preserve_records_and_clone_owners(self):
+        control = {"path": "other/voice", "url": "voice-url", "size": 1, "sha256": "voice-hash",
+                   "profile": "kokoro:82m"}
+        originals = []
+
+        def snapshot(repo, revision, directory, profile, only=None):
+            if repo not in ("mlx-community/whisper-large-v3-turbo", "openai/whisper-large-v3"):
+                return iter([])
+            records = [{"path": f"{directory}/{name}", "url": f"https://example.invalid/{repo}/{name}",
+                        "size": 1, "sha256": "digest"} for name in sorted(only)]
+            originals.extend(records)
+            return iter(records)
+
+        with (patch.object(lock_models, "snapshot", side_effect=snapshot),
+              patch.object(lock_models, "BASE", [])):
+            files = lock_models.with_cloning(lock_models.with_whisper_profiles([control]))
+
+        profiles = list(lock_models.WHISPER_PROFILES.values())
+        expected = [{**{k: v for k, v in control.items() if k != "profile"},
+                     "profiles": ["kokoro:82m", lock_models.WHISPER_PROFILES["kokoro:82m"]]}]
+        expected.extend({**record, "profiles": [*profiles, lock_models.CLONE]} for record in originals)
+        self.assertEqual([{k: v for k, v in file.items() if k != "components"} for file in files], expected)
+        self.assertEqual(len(originals), 12)
+        self.assertEqual({file["path"].split("/")[1] for file in originals},
+                         {"models--mlx-community--whisper-large-v3-turbo", "models--openai--whisper-large-v3"})
+        self.assertNotIn("components", files[0])
+        for file in files[1:]:
+            if file["path"].endswith("/README.md"):
+                self.assertNotIn("components", file)
+            else:
+                self.assertEqual(file["components"], ["stt"])
+
     def test_cuda_and_pocket_components_preserve_records_and_owners(self):
         pocket = lock_models.POCKET
         configs = ("english_2026-10", "english_2026-09")
