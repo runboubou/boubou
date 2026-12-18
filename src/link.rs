@@ -311,6 +311,8 @@ enum Next {
 struct ReplyTo {
     turn: String,
     r#gen: u64,
+    /// State and words waiting for the preceding action's result.
+    pending_input: Option<(String, String)>,
     tools: Vec<String>,
     choice: Option<ToolChoice>,
     correction: bool,
@@ -1326,6 +1328,7 @@ impl Epoch {
         Some(Next::Reply(ReplyTo {
             turn,
             r#gen,
+            pending_input: None,
             tools,
             choice,
             correction: false,
@@ -1341,7 +1344,7 @@ impl Epoch {
         // Consume the generation even if the chosen name is absent from this session.
         // A repeated turn without the invalid choice must not reopen automatic selection.
         self.see(turn.r#gen, out, now);
-        let Some(next) = self.answer(
+        let Some(mut next) = self.answer(
             turn.id.clone(),
             turn.r#gen,
             self.offered(&turn.offered),
@@ -1354,6 +1357,24 @@ impl Epoch {
         out.shown.push(Shown::Input(turn.input.clone()));
         out.record(&turn.id, turn.input.clone(), now);
         let state = serde_json::to_string(&turn.state).expect("state serializes");
+        // The runner checks the newest item for a request. A call can still
+        // arrive in the cancelled response, even before we send it to the app.
+        let settling = matches!(
+            self.response.as_ref().map(|r| &r.target),
+            Some(Target::Cancelled { settle_calls: true })
+        );
+        if let Next::Reply(reply) = &mut next
+            && (settling || !self.calls.is_empty())
+        {
+            reply.pending_input = Some((state, turn.input));
+        } else {
+            let words = matches!(next, Next::Reply(_)).then_some(turn.input.as_str());
+            self.write_input(&state, words, out, now);
+        }
+        self.next.push_back(next);
+    }
+
+    fn write_input(&mut self, state: &str, words: Option<&str>, out: &mut Out, now: Instant) {
         self.write(
             Write::Item,
             user_message(&format!("{STATE_MARK} {state}")),
@@ -1362,10 +1383,9 @@ impl Epoch {
         );
         // The context item also supersedes any late transcript. An app-only
         // question would look unanswered to the next model turn.
-        if matches!(next, Next::Reply(_)) {
-            self.write(Write::Item, user_message(&turn.input), out, now);
+        if let Some(words) = words {
+            self.write(Write::Item, user_message(words), out, now);
         }
-        self.next.push_back(next);
     }
 
     /// The game's state and tools belong to the press that captured the audio.
@@ -1670,6 +1690,7 @@ impl Epoch {
                     self.next.push_front(Next::Reply(ReplyTo {
                         turn: event.id,
                         r#gen: event.r#gen,
+                        pending_input: None,
                         tools: Vec::new(),
                         choice: None,
                         correction: false,
@@ -1678,7 +1699,12 @@ impl Epoch {
                     }));
                     return;
                 }
-                Next::Reply(reply) if reply.r#gen >= self.r#gen => {
+                Next::Reply(mut reply) if reply.r#gen >= self.r#gen => {
+                    if let Some((state, words)) = reply.pending_input.take() {
+                        self.write_input(&state, Some(&words), out, now);
+                        self.next.push_front(Next::Reply(reply));
+                        return;
+                    }
                     let response = if reply.tools.is_empty() {
                         // An event or follow-up can disable tools for just this reply.
                         json!({"tools": [], "tool_choice": "none"})

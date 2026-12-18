@@ -2070,6 +2070,49 @@ fn a_hold_interrupts_a_turn_still_waiting_for_its_receipts() {
 }
 
 #[test]
+fn a_typed_request_stays_after_the_result_for_the_previous_turn() {
+    for delivered in [true, false] {
+        let reply = Reply {
+            tools: ALL,
+            text: "Here.",
+            calls: &[],
+        };
+        let mut game = choosing_game(vec![FOLLOW_CALL, reply], &[]);
+        game.turn("g1", 1, "Follow.");
+        if delivered {
+            game.step(0);
+        } else {
+            // The runner finished the call but Link hasn't read its events.
+            game.runner.active = None;
+        }
+        let sent = game.runner.inputs.len();
+        game.before_events(
+            json!({"t":"turn","id":"g2","gen":2,"input":"Rest.","state":{},"offered":ALL}),
+        );
+        game.before_events(json!({"t":"turn","id":"g3","gen":3,"input":"Wait.","state":{"health":100},"offered":ALL}));
+        assert_eq!(game.runner.inputs.len(), sent);
+        if delivered {
+            game.before_events(
+                json!({"t":"result","call":"c1","status":"cancelled","reason":"New turn."}),
+            );
+        } else {
+            game.step(0);
+        }
+        assert_eq!(game.runner.outputs.len(), 1);
+        assert!(game.runner.outputs[0].1.starts_with("cancelled:"));
+        assert_eq!(
+            &game.runner.inputs[sent..],
+            [
+                format!(r#"{STATE_MARK} {{"health":100}}"#),
+                "Wait.".to_owned()
+            ]
+        );
+        game.step(0);
+        assert_eq!(game.says(), ["Here."]);
+    }
+}
+
+#[test]
 fn a_result_after_key_down_settles_the_call_without_retrying_it() {
     let mut game = Game::new(
         talk(),
