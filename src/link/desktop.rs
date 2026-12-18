@@ -55,6 +55,7 @@ impl DesktopGroup {
         Ok(output)
     }
 
+    #[cfg(windows)]
     pub(crate) fn runner_failed(&mut self, now: Instant) {
         if let Some((index, _)) = &self.selected {
             self.games[*index].runner_failed(now);
