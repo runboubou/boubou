@@ -214,6 +214,22 @@ fn verified_models(
     Ok(())
 }
 
+fn verified_model_paths(
+    owners: &[String],
+    root: &Path,
+    files: &[ModelFile],
+    selected: &[&ModelFile],
+    offline: bool,
+    whisper_only: bool,
+) -> Result<Vec<PathBuf>> {
+    verified_models(owners, root, files, selected, offline)?;
+    Ok(if whisper_only {
+        selected.iter().map(|file| file.path.clone()).collect()
+    } else {
+        Vec::new()
+    })
+}
+
 fn prefetch_models(selected: &[&ModelFile], root: &Path, offline: bool) -> Result<()> {
     for f in selected {
         integrity::safe_destination(root, &f.path)?;
@@ -243,9 +259,28 @@ fn tree_matches(installed: &Path, tree: &str) -> Result<bool> {
     Ok(integrity::tree_digest(installed)?.as_deref() == Some(tree))
 }
 
+fn check_selection_host(host: &Host, whisper_only: bool) -> Result<()> {
+    ensure!(
+        !whisper_only || matches!(host, Host::Mac { .. }),
+        "Whisper-only preparation requires the macOS modular runtime."
+    );
+    Ok(())
+}
+
 pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result<PathBuf> {
+    Ok(prepare_selected(id, voices, cache, offline, false)?.0)
+}
+
+fn prepare_selected(
+    id: &str,
+    voices: &Voices,
+    cache: &Path,
+    offline: bool,
+    whisper_only: bool,
+) -> Result<(PathBuf, Vec<PathBuf>)> {
     let dir = release_dir()?;
     let runner = runner(&dir)?;
+    check_selection_host(&runner.host, whisper_only)?;
     check_host(&runner)?;
     let root = cache.join("qwen");
     integrity::safe_destination(cache, Path::new("qwen/install.lock"))?;
@@ -264,7 +299,7 @@ pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result
     }
     let files = model_files(id, &dir)?;
     let owner_ids = owners(id, voices);
-    let selected = selected_model_files(&files, &owner_ids, false)?;
+    let selected = selected_model_files(&files, &owner_ids, whisper_only)?;
     prefetch_models(&selected, &root, offline)?;
     progress::step(Step::Verify);
     // A bundled archive comes with the package, so only a download can repair it.
@@ -275,10 +310,10 @@ pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result
     } else {
         Some(archive(&runner, &dir, &engine, offline)?)
     };
-    verified_models(&owner_ids, &root, &files, &selected, offline)?;
+    let paths = verified_model_paths(&owner_ids, &root, &files, &selected, offline, whisper_only)?;
     progress::step(Step::Start);
     let Some(archive) = archive else {
-        return Ok(installed);
+        return Ok((installed, paths));
     };
     assets::install_runtime(&archive, &installed, true, |staging| {
         tree_matches(staging, &runner.tree_sha256)
@@ -286,7 +321,7 @@ pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result
     if runner.url.is_some() {
         fs::remove_file(&archive)?;
     }
-    Ok(installed)
+    Ok((installed, paths))
 }
 
 /// The checklist's download chips: speech-to-text, language model, voice and runner.
@@ -2147,6 +2182,64 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
         }));
         rejects(&changed)?;
         Ok(())
+    }
+
+    #[test]
+    fn whisper_selection_requires_a_mac_runner_manifest() -> Result<()> {
+        let mac = Host::Mac {
+            min_macos: "15".into(),
+        };
+        let cuda = Host::Cuda {
+            min_nvidia_driver: "1".into(),
+            min_glibc: "1".into(),
+        };
+        check_selection_host(&mac, true)?;
+        check_selection_host(&mac, false)?;
+        check_selection_host(&cuda, false)?;
+        assert!(check_selection_host(&cuda, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn whisper_verified_paths_use_only_the_pinned_selection() -> Result<()> {
+        let dir = env::temp_dir().join(format!("boubou-whisper-verified-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let root = dir.join("qwen");
+        let result = (|| -> Result<()> {
+            let mut records = whisper_manifest_fixture();
+            let digest = assets::sha256(&b"a"[..], None)?;
+            for record in &mut records {
+                record["sha256"] = json!(digest);
+            }
+            let files: Vec<ModelFile> = serde_json::from_value(json!(records))?;
+            let owners = vec!["qwen3-tts:0.6b-customvoice-whisper".to_owned()];
+            let selected = selected_model_files(&files, &owners, true)?;
+            for file in &selected {
+                let path = root.join(&file.path);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(path, b"a")?;
+            }
+
+            prefetch_models(&selected, &root, true)?;
+            let paths = verified_model_paths(&owners, &root, &files, &selected, true, true)?;
+            let expected: Vec<_> = selected.iter().map(|file| file.path.clone()).collect();
+            assert_eq!(paths, expected);
+            assert_eq!(paths.len(), 10);
+            for file in files
+                .iter()
+                .filter(|file| !selected.iter().any(|f| std::ptr::eq(*f, *file)))
+            {
+                assert!(!root.join(&file.path).exists());
+            }
+            assert!(
+                verified_model_paths(&owners, &root, &files, &selected, true, false)?.is_empty()
+            );
+            fs::write(root.join(&paths[0]), b"b")?;
+            assert!(verified_model_paths(&owners, &root, &files, &selected, true, true).is_err());
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
     }
 
     #[test]
