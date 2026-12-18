@@ -204,11 +204,25 @@ fn verified_models(
     owners: &[String],
     root: &Path,
     files: &[ModelFile],
+    selected: &[&ModelFile],
     offline: bool,
 ) -> Result<()> {
     for owner in owners {
         require_model_profile(owner, files)?;
-        verify_files(owner, root, files, Some(offline))?;
+        verify_selected(owner, root, files, selected.iter().copied(), Some(offline))?;
+    }
+    Ok(())
+}
+
+fn prefetch_models(selected: &[&ModelFile], root: &Path, offline: bool) -> Result<()> {
+    for f in selected {
+        integrity::safe_destination(root, &f.path)?;
+        let path = root.join(&f.path);
+        assets::prefetch(
+            &f.download()?,
+            path.parent().context("Missing asset directory")?,
+            offline,
+        )?;
     }
     Ok(())
 }
@@ -250,15 +264,11 @@ pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result
     }
     let files = model_files(id, &dir)?;
     let owner_ids = owners(id, voices);
-    for f in files.iter().filter(|f| applies_to_any(f, &owner_ids)) {
-        integrity::safe_destination(&root, &f.path)?;
-        let path = root.join(&f.path);
-        assets::prefetch(
-            &f.download()?,
-            path.parent().context("Missing asset directory")?,
-            offline,
-        )?;
-    }
+    let selected: Vec<_> = files
+        .iter()
+        .filter(|f| applies_to_any(f, &owner_ids))
+        .collect();
+    prefetch_models(&selected, &root, offline)?;
     progress::step(Step::Verify);
     // A bundled archive comes with the package, so only a download can repair it.
     let archive = if current {
@@ -268,7 +278,7 @@ pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result
     } else {
         Some(archive(&runner, &dir, &engine, offline)?)
     };
-    verified_models(&owner_ids, &root, &files, offline)?;
+    verified_models(&owner_ids, &root, &files, &selected, offline)?;
     progress::step(Step::Start);
     let Some(archive) = archive else {
         return Ok(installed);
@@ -907,10 +917,20 @@ fn model_assets(id: &str, root: &Path, dir: &Path, prepare: Option<bool>) -> Res
 }
 
 fn verify_files(id: &str, root: &Path, files: &[ModelFile], prepare: Option<bool>) -> Result<()> {
+    verify_selected(id, root, files, files.iter(), prepare)
+}
+
+fn verify_selected<'a>(
+    id: &str,
+    root: &Path,
+    files: &[ModelFile],
+    candidates: impl Iterator<Item = &'a ModelFile>,
+    prepare: Option<bool>,
+) -> Result<()> {
     let mut ready = true;
     let mut selected = Vec::new();
     let mut specs = Vec::new();
-    for f in files.iter().filter(|f| f.applies_to(id)) {
+    for f in candidates.filter(|f| f.applies_to(id)) {
         integrity::safe_destination(root, &f.path)?;
         selected.push(f.path.as_path());
         specs.push((root.join(&f.path), f.download()?));
@@ -1291,7 +1311,11 @@ mod tests {
         let voices = Voices::default();
         let files = model_files("test:1b", &dir)?;
         let owner_ids = owners("test:1b", &voices);
-        let prepare = |offline| verified_models(&owner_ids, &root, &files, offline);
+        let selected: Vec<_> = files
+            .iter()
+            .filter(|f| applies_to_any(f, &owner_ids))
+            .collect();
+        let prepare = |offline| verified_models(&owner_ids, &root, &files, &selected, offline);
         let step = "Cannot prepare test:1b offline. Run it once without --offline: ";
         let message = format!("{:#}", prepare(true).unwrap_err());
         assert!(message.starts_with(step), "{message}");
@@ -1882,14 +1906,93 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
                 .collect();
             assert_eq!(selected, ["main", "reader", "shared"]);
             fs::remove_file(dir.join("models.json"))?;
-            verified_models(&owner_ids, &root, &files, true)?;
+            let selected: Vec<_> = files
+                .iter()
+                .filter(|f| applies_to_any(f, &owner_ids))
+                .collect();
+            verified_models(&owner_ids, &root, &files, &selected, true)?;
 
             fs::write(root.join(snapshot).join("reader"), b"b")?;
-            assert!(verified_models(&owner_ids, &root, &files, true).is_err());
+            assert!(verified_models(&owner_ids, &root, &files, &selected, true).is_err());
             fs::write(root.join(snapshot).join("reader"), b"a")?;
             let missing = vec!["main".to_owned(), "absent".to_owned()];
-            let error = verified_models(&missing, &root, &files, true).unwrap_err();
+            let error = verified_models(&missing, &root, &files, &selected, true).unwrap_err();
             assert_eq!(error.to_string(), "Missing modular model profile absent");
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn selected_model_files_are_prefetched_and_verified_without_other_assets() -> Result<()> {
+        let dir = env::temp_dir().join(format!("boubou-model-selection-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let root = dir.join("qwen");
+        let (url, server) = assets::tests::serve_sequence(&[
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfirst!",
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecond",
+        ]);
+        let base = url.strip_suffix("/weights").unwrap();
+        let snapshot = "hub/models--whisper/snapshots/revision";
+        let entries = [
+            ("whisper-config", b"first!" as &[u8]),
+            ("whisper-weights", b"second"),
+            ("tts", b"unused"),
+            ("llm", b"unused"),
+        ];
+        let files: Vec<ModelFile> = entries
+            .iter()
+            .map(|(name, bytes)| {
+                Ok(ModelFile {
+                    path: Path::new(snapshot).join(name),
+                    url: format!("{base}/{name}"),
+                    size: bytes.len() as u64,
+                    sha256: assets::sha256(*bytes, None)?,
+                    profile: Some("main".to_owned()),
+                    profiles: vec![],
+                })
+            })
+            .collect::<Result<_>>()?;
+        let owners = vec!["main".to_owned()];
+        let selected: Vec<_> = files
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.path.file_name().unwrap().to_str().unwrap(),
+                    "whisper-config" | "whisper-weights"
+                )
+            })
+            .collect();
+        let result = (|| -> Result<()> {
+            prefetch_models(&selected, &root, false)?;
+            verified_models(&owners, &root, &files, &selected, false)?;
+            let requests = server.join().unwrap();
+            let requests: Vec<_> = requests
+                .lines()
+                .filter(|line| line.starts_with("GET "))
+                .collect();
+            assert_eq!(
+                requests,
+                [
+                    "GET /whisper-config HTTP/1.1",
+                    "GET /whisper-weights HTTP/1.1"
+                ]
+            );
+            assert_eq!(fs::read(root.join(&files[0].path))?, b"first!");
+            assert_eq!(fs::read(root.join(&files[1].path))?, b"second");
+            assert!(!root.join(&files[2].path).exists());
+            assert!(!root.join(&files[3].path).exists());
+
+            prefetch_models(&selected, &root, true)?;
+            verified_models(&owners, &root, &files, &selected, true)?;
+            fs::write(root.join(&files[2].path), b"keep")?;
+            verified_models(&owners, &root, &files, &selected, true)?;
+            assert_eq!(fs::read(root.join(&files[2].path))?, b"keep");
+            let error = verified_models(&owners, &root, &files, &[], true).unwrap_err();
+            assert!(error.to_string().contains("contains no snapshots"));
+            fs::write(root.join(&files[0].path), b"broken")?;
+            assert!(verified_models(&owners, &root, &files, &selected, true).is_err());
             Ok(())
         })();
         fs::remove_dir_all(dir)?;
