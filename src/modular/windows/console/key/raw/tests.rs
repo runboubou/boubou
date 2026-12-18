@@ -69,8 +69,13 @@ impl Run {
         &mut self.reader.keyboard
     }
 
+    /// Queues reports, with the key state following the last press or release.
     fn queue(&mut self, reports: &[Report]) {
-        self.keyboard().queue.extend(reports);
+        let keyboard = self.keyboard();
+        keyboard.queue.extend(reports);
+        if let Some(last) = reports.iter().rfind(|&&report| report != Report::Unknown) {
+            keyboard.held = *last == Report::Down;
+        }
     }
 
     fn read(&mut self, allowed: bool) -> Sample {
@@ -161,10 +166,11 @@ fn a_refused_start_reads_nothing_and_tries_again() {
 #[test]
 fn reports_from_before_the_start_are_dropped() {
     let mut run = Run::new();
-    run.queue(&[Report::Down]);
+    // The key itself stays up.
+    run.keyboard().queue.push_back(Report::Down);
     assert!(!run.read(false).down);
     assert!(run.keyboard().queue.is_empty());
-    run.queue(&[Report::Down]);
+    run.keyboard().queue.push_back(Report::Down);
     assert!(!run.read(true).down);
     assert!(run.keyboard().queue.is_empty());
     let sample = run.read(true);
@@ -256,6 +262,51 @@ fn missing_keystrokes_lose_the_hold_and_need_a_fresh_press() {
     run.read(true);
     assert!(
         matches!(run.edges[..], [Edge::Press(_), Edge::Lost, Edge::Press(_)]),
+        "{:?}",
+        run.edges
+    );
+}
+
+#[test]
+fn a_release_that_is_never_reported_loses_the_hold() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down]);
+    run.read(true);
+    run.keyboard().held = false;
+    assert!(run.read(true).eligible);
+    assert!(run.read(true).eligible);
+    let sample = run.read(true);
+    assert!(!sample.eligible && !sample.down);
+    assert!(run.read(true).eligible);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(
+        matches!(run.edges[..], [Edge::Press(_), Edge::Lost, Edge::Press(_)]),
+        "{:?}",
+        run.edges
+    );
+}
+
+#[test]
+fn a_key_state_ahead_of_its_release_report_is_still_a_release() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down]);
+    run.read(true);
+    // Twice over, so an earlier mismatch does not count towards the next.
+    for _ in 0..2 {
+        run.keyboard().held = false;
+        run.read(true);
+        run.read(true);
+        run.keyboard().held = true;
+        assert!(run.read(true).eligible);
+    }
+    run.keyboard().held = false;
+    run.read(true);
+    run.read(true);
+    run.queue(&[Report::Up]);
+    assert!(run.read(true).eligible);
+    assert!(
+        matches!(run.edges[..], [Edge::Press(_), Edge::Release(_)]),
         "{:?}",
         run.edges
     );

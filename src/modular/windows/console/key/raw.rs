@@ -18,6 +18,9 @@ const BREAK: u16 = 1;
 const E0: u16 = 2;
 /// `RI_KEY_E1`: the scan code had the E1 prefix, as Pause has.
 const E1: u16 = 4;
+/// Reads in a row that find the key up, with no report left, before its release
+/// counts as missed. The key state can run a little ahead of the reports.
+const MISSED_RELEASE: u8 = 3;
 
 /// What one keyboard report says about Right Ctrl.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +65,8 @@ pub(in crate::windows) struct Reader<K> {
     /// Raw input is on.
     on: bool,
     down: bool,
+    /// Reads in a row that found a key believed down to be up.
+    up_reads: u8,
 }
 
 impl<K: Keyboard> Reader<K> {
@@ -70,6 +75,7 @@ impl<K: Keyboard> Reader<K> {
             keyboard,
             on: false,
             down: false,
+            up_reads: 0,
         }
     }
 
@@ -91,6 +97,7 @@ impl<K: Keyboard> Reader<K> {
             if self.keyboard.start() {
                 self.on = true;
                 self.down = self.keyboard.held();
+                self.up_reads = 0;
             }
         } else {
             known = self.apply();
@@ -106,8 +113,9 @@ impl<K: Keyboard> Reader<K> {
 
     /// Applies reports up to the first change of level, so each change gets a
     /// read of its own and a release never merges with the next press. False
-    /// if keystrokes may be missing: the reports left are dropped and the level
-    /// comes from the key state.
+    /// if keystrokes may be missing, as also when the key state says a key
+    /// believed down is up: the reports left are dropped and the level comes
+    /// from the key state.
     fn apply(&mut self) -> bool {
         while let Some(report) = self.keyboard.take() {
             let down = match report {
@@ -116,15 +124,33 @@ impl<K: Keyboard> Reader<K> {
                 Report::Unknown => {
                     self.drain();
                     self.down = self.keyboard.held();
+                    self.up_reads = 0;
                     return false;
                 }
             };
             if down != self.down {
                 self.down = down;
-                break;
+                self.up_reads = 0;
+                return true;
             }
         }
-        true
+        self.check_release()
+    }
+
+    /// False once a release went unreported, such as one another app's hook
+    /// swallowed.
+    fn check_release(&mut self) -> bool {
+        if !self.down || self.keyboard.held() {
+            self.up_reads = 0;
+            return true;
+        }
+        self.up_reads += 1;
+        if self.up_reads < MISSED_RELEASE {
+            return true;
+        }
+        self.down = false;
+        self.up_reads = 0;
+        false
     }
 
     fn drain(&mut self) {
