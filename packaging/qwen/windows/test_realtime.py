@@ -25,8 +25,9 @@ from unittest.mock import Mock, patch
 PRIVATE = Path(sys.executable).with_name("python311._pth").is_file()
 # Leave room for cleanup inside run_case's 180-second subprocess deadline.
 STARTUP_TIMEOUT = 150
-RAW_REPLY = "**Look up.** The sky is clear. Never read this."
-SPOKEN_REPLY = "Look up. The sky is clear."
+LITERAL_READING = "Keep [/red] and [bold as written."
+RAW_REPLY = f"**Look up.** {LITERAL_READING} Never read this."
+SPOKEN_REPLY = f"Look up. {LITERAL_READING}"
 LINK_READING = "private-fixture. One more. " + "Read this aloud. " * 10
 
 
@@ -169,19 +170,23 @@ def check_channel(address, key, link):
         with connect(url + path, proxy=None, additional_headers=[header]) as busy:
             assert json.loads(busy.recv(5))["error"]["type"] == "session_limit_reached"
 
-        def answer(request, kind):
+        def answer(request, kind=None, *, readings=0):
             ws.send(json.dumps(request))
             assert json.loads(ws.recv(5))["type"] == "response.created"
             deltas = []
             captions = []
+            pcm_bytes = 0
             while True:
                 event = json.loads(ws.recv(5))
                 if event["type"] == kind:
                     deltas.append(event["delta"])
+                if event["type"] == "response.output_audio.delta":
+                    pcm_bytes += len(base64.b64decode(event["delta"]))
                 if event["type"] == "response.output_audio_transcript.done":
                     captions.append(event["transcript"])
                 if event["type"] == "response.done":
                     assert event["response"]["status"] == "completed"
+                    assert pcm_bytes == readings * 1536 * 2
                     if kind == "response.output_audio_transcript.delta":
                         assert captions == [SPOKEN_REPLY]
                         assert event["response"]["output"][0]["content"][0]["transcript"] == SPOKEN_REPLY
@@ -197,11 +202,11 @@ def check_channel(address, key, link):
         ws.send(json.dumps({"type": "session.update", "session": {"type": "realtime", "audio": audio}}))
         assert json.loads(ws.recv(5))["type"] == "session.updated"
         spoken = {"type": "response.create", "response": {"input": [message], "output_modalities": ["audio"]}}
-        assert "".join(answer(spoken, "response.output_audio_transcript.delta")) == SPOKEN_REPLY
+        assert "".join(answer(spoken, "response.output_audio_transcript.delta", readings=2)) == SPOKEN_REPLY
         followup = {"type": "response.create", "response": {"output_modalities": ["text"]}}
         assert "".join(answer(followup, "response.output_text.delta")) == RAW_REPLY
         speak = {"type": "boubou.link.speak", "event_id": "line", "text": LINK_READING, "key": link}
-        assert sum(len(base64.b64decode(d)) for d in answer(speak, "response.output_audio.delta")) == 1536 * 2
+        answer(speak, readings=1)
 
 
 def check_service(case, options):
@@ -453,6 +458,7 @@ def check_application(runner, key, link):
                 return
 
             read(TTSInput(text="private-fixture"))
+            read(TTSInput(text=LITERAL_READING))
             for mode in ("audio", "text"):
                 messages = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
                             for text in ("[context, not said by the user] fixture", "private-fixture")]
@@ -572,10 +578,12 @@ def exercise(case, port):
                 check_application(runner, key, link)
             assert runner.stop_event.is_set()
             assert not hasattr(runner.unit.handlers[1], "model")
+            if case == "standalone":
+                assert readings == ["private-fixture", LITERAL_READING]
         else:
             check_service(case, options)
             if case == "service":
-                assert readings == ["Look up.", "The sky is clear.", LINK_READING]
+                assert readings == ["Look up.", LITERAL_READING, LINK_READING]
         with check.assertRaisesRegex(RuntimeError, "fresh runner"), boubou_realtime.application(**options):
             raise AssertionError("Reused the interpreter")
         assert process.poll() == 0
