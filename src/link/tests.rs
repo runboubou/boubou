@@ -702,6 +702,12 @@ fn replay(name: &str, scenario: &Value) {
             }
         }
     }
+    // BouBou answers not_ready until the step marked ready.
+    let ready_at = steps.iter().position(|step| step["ready"] == true);
+    assert!(
+        ready_at.is_none_or(|at| steps[at]["side"] == "boubou"),
+        "{name}: only a BouBou step can be marked ready"
+    );
     let script = script(name);
     let mut runner = Runner {
         replies: script.replies.into(),
@@ -741,11 +747,22 @@ fn replay(name: &str, scenario: &Value) {
             ("game", _) => {}
             (_, file) => {
                 if let Some((_, b)) = starts.iter().find(|(at, _)| *at == index) {
-                    link = Some(Link::new(b.clone(), talk()));
+                    let ready = if ready_at.is_some_and(|at| index < at) {
+                        Ready::waiting()
+                    } else {
+                        talk()
+                    };
+                    link = Some(Link::new(b.clone(), ready));
                     session = None;
                     runner.restart();
                 }
                 let link = link.as_mut().expect("BouBou has started");
+                if ready_at == Some(index) {
+                    // Promote the waiting epoch as the host's `Game::activate` does.
+                    link.ready = talk();
+                    let epoch = link.epoch.as_mut().expect("an epoch waits");
+                    epoch.promote(&link.ready, &mut link.out, now);
+                }
                 runner.deliver(link, now);
                 if file == "to_boubou.txt" {
                     let acted = link.read(&to_boubou, now);
