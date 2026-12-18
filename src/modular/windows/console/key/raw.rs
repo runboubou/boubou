@@ -132,5 +132,8 @@ impl<K: Keyboard> Reader<K> {
     }
 }
 
+#[cfg(windows)]
+pub(in crate::windows) mod win;
+
 #[cfg(test)]
 mod tests;
