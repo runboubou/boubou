@@ -1300,6 +1300,98 @@ class Abandoned(Exception):
     """The client left before recognition started."""
 
 
+def register_transcriptions(app, transcribe, *, invalid, departed, max_file_bytes):
+    import asyncio
+    import math
+    import threading
+
+    from fastapi import Request
+    from starlette.datastructures import UploadFile
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+    from starlette.formparsers import MultiPartException
+    from starlette.requests import ClientDisconnect
+
+    # OpenAI options this recognizer cannot honor. Refuse them rather than ignore them.
+    unsupported = {"timestamp_granularities", "timestamp_granularities[]", "include", "include[]",
+                   "chunking_strategy", "known_speaker_names", "known_speaker_names[]",
+                   "known_speaker_references", "known_speaker_references[]"}
+    settings = ("model", "response_format", "language", "prompt", "temperature", "stream")
+
+    @app.post("/v1/audio/transcriptions")
+    async def transcriptions(request: Request):
+        # Starlette parses only the lowercase media type, so another spelling would read as an empty form.
+        media = request.headers.get("content-type", "").partition(";")[0].strip()
+        if media != "multipart/form-data":
+            return invalid(None, "Send the recording as multipart/form-data.", "unsupported_media_type", 415)
+        try:
+            form = await request.form()
+        except ClientDisconnect:
+            return departed()
+        # Starlette's own exception, which FastAPI's subclasses.
+        except (MultiPartException, StarletteHTTPException):
+            return invalid(None, "Send valid multipart/form-data with one file part.")
+        try:
+            fields = {}
+            # A mapping would keep only one of each repeated field.
+            for key, value in form.multi_items():
+                if key in unsupported:
+                    return invalid(key, f"Remove {key}. It is not supported.", "unsupported_parameter")
+                if key not in ("file", *settings):
+                    continue
+                if key in fields:
+                    return invalid(key, f"Send {key} only once.")
+                fields[key] = value
+            file = fields.get("file")
+            if not isinstance(file, UploadFile):
+                return invalid("file", "Send the recording in a file part named file.")
+            if file.size > max_file_bytes:
+                return invalid("file", "Send a recording file of at most 25 MiB.", "file_too_large", 413)
+            for key in settings:
+                if not isinstance(fields.get(key, ""), str):
+                    return invalid(key, f"Send {key} as a text field.")
+            wanted = fields.get("response_format", "json")
+            if wanted not in ("json", "text", "verbose_json"):
+                return invalid("response_format", "Set response_format to json, text or verbose_json.",
+                               "invalid_format")
+            for key in ("language", "prompt"):
+                if fields.get(key, "").strip():
+                    return invalid(key, f"Remove {key}. It is not supported.", "unsupported_parameter")
+            try:
+                temperature = float(fields.get("temperature", "0"))
+            except ValueError:
+                temperature = math.nan
+            if not math.isfinite(temperature):
+                return invalid("temperature", "Set temperature to 0 or omit it.")
+            if temperature:
+                return invalid("temperature", "Only temperature 0 is supported.", "unsupported_parameter")
+            stream = fields.get("stream", "false")
+            if stream not in ("true", "false"):
+                return invalid("stream", "Set stream to true or false.")
+            if stream == "true":
+                return invalid("stream", "Transcription streaming is not supported.", "unsupported_parameter")
+            # The gateway frees the voice as soon as its client leaves. Stop decoding and waiting
+            # then, so abandoned work does not hold up the next request.
+            left = threading.Event()
+
+            async def watch():
+                while (await request.receive())["type"] != "http.disconnect":
+                    pass
+                left.set()
+
+            watcher = asyncio.create_task(watch())
+            try:
+                # Recognition is one call with no progress to watch. Its thread cannot be stopped,
+                # and answering early would let another request or a Realtime visit share the
+                # recognizer.
+                return await asyncio.to_thread(transcribe, file.file, wanted, left)
+            except Abandoned:
+                return departed()
+            finally:
+                watcher.cancel()
+        finally:
+            await form.close()
+
+
 def read_aloud():
     """Add OpenAI's requests for speech from text, POST /v1/audio/speech, and for text from
     speech, POST /v1/audio/transcriptions, to the pipeline's server.
@@ -1324,9 +1416,6 @@ def read_aloud():
     from fastapi import Request
     from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
     from nltk import sent_tokenize
-    from starlette.datastructures import UploadFile
-    from starlette.exceptions import HTTPException as StarletteHTTPException
-    from starlette.formparsers import MultiPartException
     from starlette.requests import ClientDisconnect
     from speech_to_speech.api.openai_realtime import server
     from speech_to_speech.pipeline.console import console
@@ -1667,86 +1756,6 @@ def read_aloud():
             response.headers["Boubou-Voice"] = selected
             return response
 
-        # OpenAI options this recognizer cannot honor. Refuse them rather than ignore them.
-        unsupported = {"timestamp_granularities", "timestamp_granularities[]", "include", "include[]",
-                       "chunking_strategy", "known_speaker_names", "known_speaker_names[]",
-                       "known_speaker_references", "known_speaker_references[]"}
-        settings = ("model", "response_format", "language", "prompt", "temperature", "stream")
-
-        @app.post("/v1/audio/transcriptions")
-        async def transcriptions(request: Request):
-            # Starlette parses only the lowercase media type, so another spelling would read as an empty form.
-            media = request.headers.get("content-type", "").partition(";")[0].strip()
-            if media != "multipart/form-data":
-                return invalid(None, "Send the recording as multipart/form-data.", "unsupported_media_type", 415)
-            try:
-                form = await request.form()
-            except ClientDisconnect:
-                return departed()
-            # Starlette's own exception, which FastAPI's subclasses.
-            except (MultiPartException, StarletteHTTPException):
-                return invalid(None, "Send valid multipart/form-data with one file part.")
-            try:
-                fields = {}
-                # A mapping would keep only one of each repeated field.
-                for key, value in form.multi_items():
-                    if key in unsupported:
-                        return invalid(key, f"Remove {key}. It is not supported.", "unsupported_parameter")
-                    if key not in ("file", *settings):
-                        continue
-                    if key in fields:
-                        return invalid(key, f"Send {key} only once.")
-                    fields[key] = value
-                file = fields.get("file")
-                if not isinstance(file, UploadFile):
-                    return invalid("file", "Send the recording in a file part named file.")
-                if file.size > MAX_FILE_BYTES:
-                    return invalid("file", "Send a recording file of at most 25 MiB.", "file_too_large", 413)
-                for key in settings:
-                    if not isinstance(fields.get(key, ""), str):
-                        return invalid(key, f"Send {key} as a text field.")
-                wanted = fields.get("response_format", "json")
-                if wanted not in ("json", "text", "verbose_json"):
-                    return invalid("response_format", "Set response_format to json, text or verbose_json.",
-                                   "invalid_format")
-                for key in ("language", "prompt"):
-                    if fields.get(key, "").strip():
-                        return invalid(key, f"Remove {key}. It is not supported.", "unsupported_parameter")
-                try:
-                    temperature = float(fields.get("temperature", "0"))
-                except ValueError:
-                    temperature = math.nan
-                if not math.isfinite(temperature):
-                    return invalid("temperature", "Set temperature to 0 or omit it.")
-                if temperature:
-                    return invalid("temperature", "Only temperature 0 is supported.", "unsupported_parameter")
-                stream = fields.get("stream", "false")
-                if stream not in ("true", "false"):
-                    return invalid("stream", "Set stream to true or false.")
-                if stream == "true":
-                    return invalid("stream", "Transcription streaming is not supported.", "unsupported_parameter")
-                # The gateway frees the voice as soon as its client leaves. Stop decoding and waiting
-                # then, so abandoned work does not hold up the next request.
-                left = threading.Event()
-
-                async def watch():
-                    while (await request.receive())["type"] != "http.disconnect":
-                        pass
-                    left.set()
-
-                watcher = asyncio.create_task(watch())
-                try:
-                    # Recognition is one call with no progress to watch. Its thread cannot be stopped,
-                    # and answering early would let another request or a Realtime visit share the
-                    # recognizer.
-                    return await asyncio.to_thread(transcribe, file.file, wanted, left)
-                except Abandoned:
-                    return departed()
-                finally:
-                    watcher.cancel()
-            finally:
-                await form.close()
-
         def decode(recording, left):
             """Return the recording as one 16 kHz channel, the way the pipeline hears it, or a refusal."""
             unreadable = invalid("file", "Send the recording as WAV, FLAC, Ogg or MP3.", "invalid_audio")
@@ -1830,6 +1839,7 @@ def read_aloud():
             return {"task": "transcribe", "language": language,
                     "duration": round(len(samples) / 16000, 3), "text": text}
 
+        register_transcriptions(app, transcribe, invalid=invalid, departed=departed, max_file_bytes=MAX_FILE_BYTES)
         return app
 
     server.create_app = with_speech
