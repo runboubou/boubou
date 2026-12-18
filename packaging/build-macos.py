@@ -21,6 +21,10 @@ MAX_PACKED = 32 * 1024 * 1024
 # Each computer installs only its own binary. cli.cjs names the same packages.
 PLATFORMS = {"darwin-arm64": "boubou-darwin-arm64", "linux-x64": "boubou-linux-x64"}
 DESCRIPTIONS = {"darwin-arm64": "Apple Silicon Macs", "linux-x64": "x86-64 Linux"}
+# Upstream license texts, stored under packaging/licenses/ so a build never downloads them:
+# raw.githubusercontent.com rate-limits CI runners with HTTP 429. To update one, replace its
+# file with the text at the new URL and change both the URL and the checksum here.
+LICENSE_DIR = ROOT / "packaging/licenses"
 LICENSES = [
     (
         "LFM-Open-License.txt",
@@ -48,13 +52,11 @@ def sha256(path):
 
 
 
-def fetch_license(path, url, expected):
-    subprocess.run(
-        ["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "40", "--output", str(path), url],
-        check=True,
-    )
-    if sha256(path) != expected:
-        raise SystemExit(f"Upstream license checksum mismatch: {path.name}")
+def copy_license(path, expected):
+    source = LICENSE_DIR / path.name
+    if sha256(source) != expected:
+        raise SystemExit(f"Upstream license checksum mismatch: {source.relative_to(ROOT)}")
+    shutil.copyfile(source, path)
 
 
 def reachable_packages(target):
@@ -74,8 +76,8 @@ def reachable_packages(target):
 def write_licenses(folder, packages):
     """Upstream and dependency license texts for one binary; returns BUILD.json's dependency list."""
     (folder / "licenses").mkdir()
-    for filename, url, expected in LICENSES:
-        fetch_license(folder / "licenses" / filename, url, expected)
+    for filename, _url, expected in LICENSES:
+        copy_license(folder / "licenses" / filename, expected)
     dependencies = []
     for package in packages:
         directory = Path(package["manifest_path"]).parent
