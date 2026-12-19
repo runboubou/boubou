@@ -3,6 +3,7 @@ restart, Start with Windows on only at the first launch, a second launch that op
 it quits when asked. When games get no answer, the menu says why and can try again."""
 
 import ctypes
+import hashlib
 import json
 import msvcrt
 import os
@@ -15,6 +16,10 @@ from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packaging/qwen/windows"))
+from build_archive import write_archive
+from test_archive import FILES
 
 CLASS = "BouBou.Desktop"
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -36,6 +41,10 @@ WRONG_OPTIONS = ["Some start options are missing or wrong.",
                  "Use --runner, --index and --index-sha256 together."]
 OCCUPIED = ["Another BouBou is answering games.", "Quit the other copy, then try again.",
             "Try again"]
+WRONG_FILES = ["BouBou could not verify its runner files.", "Reinstall them, then try again.",
+               "Try again"]
+NO_CARD = ["BouBou found no NVIDIA graphics card.",
+           "If you have one, install its driver, then try again.", "Try again"]
 FAILED = ["BouBou stopped answering games.", "Try again, or quit BouBou and start it again.",
           "Try again"]
 
@@ -304,14 +313,20 @@ def check_troubles(exe, data, env):
     explained(exe, env, owner, WRONG_OPTIONS)
     close(owner, window)
 
-    index, game = data / "private.json", data / "private-game"
+    runner, pair, game = data / "private", data / "private-pair", data / "private-game"
+    for name, content in FILES.items():
+        path = runner / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    write_archive(runner, pair)
+    index = pair / "index.json"
+    matching = index.read_bytes()
     index.write_text("{}")
     mailbox = game / "Lua/Someone"
     mailbox.mkdir(parents=True)
-    options = ["--runner", data / "private", "--index", index, "--index-sha256", "0" * 64,
-               "--game-folder", game]
+    options = ["--runner", runner, "--index", index, "--game-folder", game, "--index-sha256"]
     with another_boubou():
-        owner, window = launch(exe, env, *options)
+        owner, window = launch(exe, env, *options, "malformed")
         explained(exe, env, owner, OCCUPIED)
     # With the other copy gone, another attempt takes the lock and answers games.
     try_again(exe, env, owner)
@@ -322,14 +337,18 @@ def check_troubles(exe, data, env):
     except OSError:
         pass
     quiet(exe, env, owner, "after a retry that works")
+    # A malformed digest says nothing about the files, so the menu blames none.
+    Game(mailbox, "q7c5n2vd").play()
+    explained(exe, env, owner, FAILED)
     close(owner, window)
 
-    # The app looks at its runner only for a game, so a wrong digest stays quiet until then.
-    owner, window = launch(exe, env, *options)
+    # The app looks at its runner only for a game, so wrong files stay quiet until then.
+    owner, window = launch(exe, env, *options, hashlib.sha256(matching).hexdigest())
     quiet(exe, env, owner, "until a game connects")
     game = Game(mailbox, "m4j0y1rb")
     game.play()
-    explained(exe, env, owner, FAILED)
+    explained(exe, env, owner, WRONG_FILES)
+    index.write_bytes(matching)
     # The game goes on in its old epoch. The next attempt only asks it to start a new one.
     game.play()
     try_again(exe, env, owner, game)
@@ -337,7 +356,8 @@ def check_troubles(exe, data, env):
     game.play()
     quiet(exe, env, owner, "until the game starts over")
     Game(mailbox, "p8d2w6mf").play()
-    explained(exe, env, owner, FAILED)
+    # The files pass now. CI has no NVIDIA card, so the next cause shows.
+    explained(exe, env, owner, NO_CARD)
     close(owner, window)
 
 

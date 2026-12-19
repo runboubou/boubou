@@ -835,6 +835,8 @@ fn a_press_is_dropped_while_the_desktop_waits_for_a_game() {
 
 #[test]
 fn a_games_speech_is_bounded_and_a_dead_speaker_ends_the_run() {
+    use super::desktop_trouble::Trouble;
+
     let run = |sink: &mut FakeSink, pcm: Option<Vec<i16>>| {
         let mut guest = Visit {
             steps: (0..200).map(|_| Ok(Floor::Game)).collect(),
@@ -843,26 +845,30 @@ fn a_games_speech_is_bounded_and_a_dead_speaker_ends_the_run() {
         guest.steps.push_back(Err("end"));
         let none = &mut None::<Held<Scripted>>;
         let runner = &mut Takes::default();
-        visited(guest, sink, none, runner, Instant::now(), ms(1_000))
-            .unwrap_err()
-            .to_string()
+        let error = visited(guest, sink, none, runner, Instant::now(), ms(1_000)).unwrap_err();
+        (error.to_string(), Trouble::from(error))
     };
     let mut stuck = FakeSink::default();
+    let (text, trouble) = run(&mut stuck, Some(vec![1; 5_000]));
     assert_eq!(
-        run(&mut stuck, Some(vec![1; 5_000])),
+        text,
         "Reply playback stopped making progress. Check the output device and restart."
     );
+    // A stall can also follow sleep, so the desktop does not blame the sound output.
+    assert_eq!(trouble, Trouble::Failed);
     assert_eq!(stuck.writes, [2_400, 2_400, 200]);
     // Silence is no stall, but a lost speaker ends even a silent game.
-    assert_eq!(run(&mut FakeSink::default(), None), "end");
+    assert_eq!(run(&mut FakeSink::default(), None).0, "end");
     let mut lost = FakeSink {
         lost: true,
         ..FakeSink::default()
     };
+    let (text, trouble) = run(&mut lost, None);
     assert_eq!(
-        run(&mut lost, None),
+        text,
         "The Windows audio output was lost. Check the output device and restart."
     );
+    assert_eq!(trouble, Trouble::Sound);
 }
 
 #[test]

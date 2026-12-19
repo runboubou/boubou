@@ -1,5 +1,7 @@
 //! Why the desktop app answers no games, in fixed words for its menu.
 
+use crate::windows::{adapter::NoCard, playback::PlaybackError, verify::Unverified};
+
 /// Games get no answer until the person does something about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Trouble {
@@ -7,7 +9,13 @@ pub(crate) enum Trouble {
     Options,
     /// Another BouBou holds the mailbox writer lock.
     Occupied,
-    /// The host stopped answering games: the runner, lock file, game folder, mailbox or sound failed.
+    /// The installed runner failed its check.
+    Files,
+    /// No NVIDIA card was found.
+    Card,
+    /// The sound output was lost during a game.
+    Sound,
+    /// Anything else: the runner, lock file, game folder, mailbox or playback failed.
     Failed,
 }
 
@@ -16,6 +24,9 @@ impl Trouble {
         match self {
             Self::Options => "Some start options are missing or wrong.",
             Self::Occupied => "Another BouBou is answering games.",
+            Self::Files => "BouBou could not verify its runner files.",
+            Self::Card => "BouBou found no NVIDIA graphics card.",
+            Self::Sound => "The sound output stopped or changed.",
             Self::Failed => "BouBou stopped answering games.",
         }
     }
@@ -25,6 +36,9 @@ impl Trouble {
         match self {
             Self::Options => "Use --runner, --index and --index-sha256 together.",
             Self::Occupied => "Quit the other copy, then try again.",
+            Self::Files => "Reinstall them, then try again.",
+            Self::Card => "If you have one, install its driver, then try again.",
+            Self::Sound => "Check your speakers or headset, then try again.",
             Self::Failed => "Try again, or quit BouBou and start it again.",
         }
     }
@@ -35,38 +49,96 @@ impl Trouble {
     }
 }
 
-/// Drops the error, because its text can hold private paths.
+/// Keeps only the cause that the error's type proves, because its text can hold private paths.
 impl From<anyhow::Error> for Trouble {
-    fn from(_: anyhow::Error) -> Self {
-        Self::Failed
+    fn from(error: anyhow::Error) -> Self {
+        if error.is::<Unverified>() {
+            Self::Files
+        } else if error.is::<NoCard>() {
+            Self::Card
+        } else if let Some(PlaybackError::OutputLost) = error.downcast_ref() {
+            Self::Sound
+        } else {
+            Self::Failed
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::{adapter::select_luid, turn::playback, verify::runner_until};
+    use anyhow::{Result, anyhow, bail};
+    use std::{collections::HashSet, path::Path};
+
+    const TROUBLES: [Trouble; 6] = [
+        Trouble::Options,
+        Trouble::Occupied,
+        Trouble::Files,
+        Trouble::Card,
+        Trouble::Sound,
+        Trouble::Failed,
+    ];
 
     #[test]
     fn every_trouble_is_a_short_cause_and_a_short_action() {
-        let troubles = [Trouble::Options, Trouble::Occupied, Trouble::Failed];
-        for trouble in troubles {
+        for trouble in TROUBLES {
             for line in [trouble.cause(), trouble.advice()] {
                 assert!(line.ends_with('.') && line.len() <= 60, "{line}");
                 // A menu starts a column at a tab and underlines the letter after an `&`.
                 assert!(!line.contains(['\t', '\n', '&']), "{line}");
             }
         }
+        // The menu tells them apart.
+        let causes = HashSet::from(TROUBLES.map(Trouble::cause));
+        assert_eq!(causes.len(), TROUBLES.len());
     }
 
     #[test]
     fn only_wrong_options_need_a_new_launch() {
-        assert!(!Trouble::Options.can_retry());
-        assert!(Trouble::Occupied.can_retry() && Trouble::Failed.can_retry());
+        for trouble in TROUBLES {
+            assert_eq!(trouble.can_retry(), trouble != Trouble::Options);
+        }
     }
 
     #[test]
     fn an_error_leaves_only_fixed_words() {
-        let error = anyhow::anyhow!(r"Cannot open C:\Users\Mara\runner");
+        let error = anyhow!(r"Cannot open C:\Users\Mara\runner");
         assert_eq!(Trouble::from(error), Trouble::Failed);
+    }
+
+    #[test]
+    fn only_the_type_of_an_error_names_its_cause() {
+        type Check = fn() -> Result<()>;
+        let (go, cancelled): (Check, Check) = (|| Ok(()), || bail!("T1 startup cancelled."));
+        let absent = Path::new("absent");
+        let files = |pin: &str, check| runner_until(absent, absent, pin, check).unwrap_err();
+        let card =
+            |current, check: Check| select_luid(&[], |_| Ok(1), || current, &check).unwrap_err();
+        let digest = "0".repeat(64);
+        for (error, trouble) in [
+            (files(&digest, go), Trouble::Files),
+            // A malformed digest says nothing about the files.
+            (files("0", go), Trouble::Failed),
+            (files(&digest, cancelled), Trouble::Failed),
+            (card(true, go), Trouble::Card),
+            // A card may have come or gone meanwhile.
+            (card(false, go), Trouble::Failed),
+            (card(true, cancelled), Trouble::Failed),
+            (playback(PlaybackError::OutputLost), Trouble::Sound),
+            (playback(PlaybackError::OutputUnavailable), Trouble::Failed),
+            (playback(PlaybackError::QueueFull), Trouble::Failed),
+            (playback(PlaybackError::Storage), Trouble::Failed),
+        ] {
+            let text = error.to_string();
+            // Words that a caller adds hide no cause.
+            assert_eq!(
+                Trouble::from(error.context("Cannot start.")),
+                trouble,
+                "{text}"
+            );
+            // The same words without the type prove nothing.
+            assert_eq!(Trouble::from(anyhow!(text)), Trouble::Failed);
+        }
     }
 }

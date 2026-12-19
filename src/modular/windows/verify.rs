@@ -40,6 +40,17 @@ struct Entry {
     extra: HashMap<String, IgnoredAny>,
 }
 
+/// The installed runner or its index is missing, unreadable or not the expected one. Prints as
+/// its text. The desktop app tells this cause by the type.
+#[derive(Debug)]
+pub(super) struct Unverified(&'static str);
+
+impl std::fmt::Display for Unverified {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
 pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -420,29 +431,32 @@ pub(super) fn runner_until(
     // Bound the untrusted read before parsing. The T1 index is about 11 MiB.
     const MAX_INDEX: u64 = 32 * 1024 * 1024;
     #[cfg(windows)]
-    local(index).context("Expected a local T1 index.")?;
+    local(index).context(Unverified("Expected a local T1 index."))?;
     let mut bytes = Vec::new();
     open(index)
-        .context("Cannot open the T1 index.")?
+        .context(Unverified("Cannot open the T1 index."))?
         .take(MAX_INDEX + 1)
         .read_to_end(&mut bytes)
-        .context("Cannot read the T1 index.")?;
+        .context(Unverified("Cannot read the T1 index."))?;
     ensure!(
         bytes.len() as u64 <= MAX_INDEX,
-        "The T1 index exceeds 32 MiB."
+        Unverified("The T1 index exceeds 32 MiB.")
     );
     ensure!(
         hex(&Sha256::digest(&bytes)).eq_ignore_ascii_case(pin),
-        "The T1 index does not match the trusted digest."
+        Unverified("The T1 index does not match the trusted digest.")
     );
     check()?;
-    let index: Index = serde_json::from_slice(&bytes).context("Cannot parse the T1 index.")?;
-    let tree = expected(&index).context("Invalid T1 index.")?;
+    let index: Index =
+        serde_json::from_slice(&bytes).context(Unverified("Cannot parse the T1 index."))?;
+    let tree = expected(&index).context(Unverified("Invalid T1 index."))?;
     #[cfg(windows)]
-    local(root).context("Expected a local T1 runner.")?;
+    local(root).context(Unverified("Expected a local T1 runner."))?;
     let result = check_tree(root, tree, &check);
     check()?;
-    result.context("The installed T1 runner does not match the index.")?;
+    result.context(Unverified(
+        "The installed T1 runner does not match the index.",
+    ))?;
     Ok(index.entries.len())
 }
 

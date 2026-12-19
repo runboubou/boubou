@@ -7,6 +7,16 @@ const NVIDIA: u32 = 0x10de;
 const REMOTE: u32 = 1;
 const SOFTWARE: u32 = 2;
 
+/// Windows lists no NVIDIA adapter. A card without a working driver looks the same.
+#[derive(Debug)]
+pub(super) struct NoCard;
+
+impl std::fmt::Display for NoCard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("No eligible NVIDIA hardware for T1.")
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Luid(pub(super) i32, pub(super) u32);
 
@@ -74,8 +84,7 @@ pub(super) fn select_luid(
     }
     check()?;
     ensure!(current(), "The T1 adapter inventory changed.");
-    best.map(|(_, Reverse(luid))| luid)
-        .context("No eligible NVIDIA hardware for T1.")
+    best.map(|(_, Reverse(luid))| luid).context(NoCard)
 }
 
 #[cfg(windows)]
