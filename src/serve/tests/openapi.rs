@@ -275,6 +275,7 @@ fn every_refusal_and_error_code_is_described_and_none_is_invented() {
             .iter()
             .any(|(m, p, s, c)| m == method && p == path && *s == status && c == code)
     };
+    let mut sendable = Vec::new();
     for refusal in refusals() {
         let operations = operations(&refusal);
         let (status, code) = sent(refusal);
@@ -284,22 +285,26 @@ fn every_refusal_and_error_code_is_described_and_none_is_invented() {
                 documents(operation, status, &code),
                 "{operation:?} does not document {status} {code}"
             );
+            sendable.push((operation, status, code.clone()));
         }
     }
-    let mut sent_codes: Vec<String> = refusals().into_iter().map(|r| sent(r).1).collect();
     for (operation, status, code) in runner_errors() {
         assert!(
             documents(operation, status, &code),
             "{operation:?} does not document the runner's {status} {code}"
         );
-        sent_codes.push(code);
+        sendable.push((operation, status, code));
     }
     for (method, path, status, code) in &documented {
         assert!(
-            sent_codes.contains(code),
-            "{method} {path} {status} lists {code}, which nothing sends"
+            sendable
+                .iter()
+                .any(|((m, p), s, c)| m == method && p == path && s == status && c == code),
+            "{method} {path} {status} lists {code}, which it never sends"
         );
     }
+    let mut sent_codes: Vec<String> = refusals().into_iter().map(|r| sent(r).1).collect();
+    sent_codes.extend(sendable.into_iter().map(|(_, _, code)| code));
     // The enum names exactly what the gateway and the voice runner can send.
     sent_codes.sort();
     sent_codes.dedup();
