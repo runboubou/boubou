@@ -7,6 +7,8 @@ on:
       - 'packaging/qwen/pocket_speech.py'
       - '.github/scripts/check_windows_selected_speech.py'
       - '.github/scripts/test_windows_selected_speech.py'
+      - '.github/scripts/check_windows_selected_transcription.py'
+      - '.github/scripts/test_windows_selected_transcription.py'
       - 'src/bin/boubou/main.rs'
       - 'src/modular/windows/selected.rs'
       - 'src/modular/windows/runner.rs'
@@ -30,7 +32,7 @@ concurrency:
 jobs:
   runtime:
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,8 +64,33 @@ jobs:
           $exe = (Resolve-Path "target/x86_64-pc-windows-msvc/debug/boubou.exe").Path
           python -B .github/scripts/test_windows_selected_speech.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -B .github/scripts/check_windows_selected_speech.py $exe "$env:RUNNER_TEMP\Moved 语音" "$env:RUNNER_TEMP\tts"
+          python -B .github/scripts/check_windows_selected_speech.py $exe "$env:RUNNER_TEMP\Moved 语音" "$env:RUNNER_TEMP\tts" --save-wav "$env:RUNNER_TEMP\selected-speech.wav"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Check installed transcription-only CLI on Windows
+        timeout-minutes: 25
+        run: |
+          $runtime = "$env:RUNNER_TEMP\Moved 语音"
+          $exe = (Resolve-Path "target/x86_64-pc-windows-msvc/debug/boubou.exe").Path
+          $source = "$env:RUNNER_TEMP\selected-parakeet.nemo"
+          $stt = "$env:RUNNER_TEMP\selected-stt"
+          $env:PYTHONUSERBASE = $runtime
+          $env:NVTOOLSEXT_PATH = $runtime
+          $env:HF_HUB_OFFLINE = "1"
+          $env:HF_HUB_DISABLE_TELEMETRY = "1"
+          $env:TORCHINDUCTOR_CACHE_DIR = "$env:RUNNER_TEMP\selected-torch"
+          try {
+            python -B .github/scripts/test_windows_selected_transcription.py
+            if ($LASTEXITCODE) { throw "Transcription fixture tests failed" }
+            curl.exe --fail --location --retry 2 --retry-max-time 900 --connect-timeout 30 --max-time 900 --max-filesize 3221225472 --output "$source" "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo"
+            if ($LASTEXITCODE) { throw "Parakeet source download failed" }
+            & "$runtime\python.exe" -I -B packaging/qwen/windows/build_parakeet.py "$source" "$stt"
+            if ($LASTEXITCODE) { throw "Parakeet conversion failed" }
+            Remove-Item -LiteralPath "$source" -Force
+            python -B .github/scripts/check_windows_selected_transcription.py "$exe" "$runtime" "$stt" "$env:RUNNER_TEMP\selected-speech.wav"
+            if ($LASTEXITCODE) { throw "Transcription acceptance failed" }
+          } finally {
+            if (Test-Path -LiteralPath "$source") { Remove-Item -LiteralPath "$source" -Force }
+          }
       - name: Stage Silero and Smart Turn for CPU speech detection
         run: python -B packaging/qwen/windows/build_vad.py "$env:RUNNER_TEMP\vad"
       - name: Read aloud and detect speech offline after relocation and restart
