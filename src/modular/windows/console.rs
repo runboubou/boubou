@@ -124,6 +124,8 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
                 voice.discard(now());
             }
             Floor::Waiting => {
+                // No game can take a hold now, and the next link needs a fresh press.
+                voice.discard(now());
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }

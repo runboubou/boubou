@@ -229,6 +229,12 @@ fn the_press_that_opens_the_microphone_also_cuts_the_reply() {
     assert_eq!(rig.tick(110), None);
     assert_eq!(rig.runner.sent, [json!({"type":"response.cancel"})]);
     assert_eq!(rig.mic.opens.get(), 1);
+
+    // It also cuts a finished reply that only the speaker still has.
+    let mut rig = plain();
+    rig.sink.0.pending = 1;
+    rig.press(100);
+    assert_eq!(rig.tick(100), Some(Output::Interrupted));
 }
 
 /// Counts the presses that reach the talker.
@@ -269,6 +275,22 @@ fn each_press_reaches_the_talker_once() {
     rig.press(400);
     tick(&mut rig, &mut talk, 400);
     assert_eq!(talk.presses, 3);
+}
+
+#[test]
+fn a_reply_that_the_talker_leaves_playing_stops_before_the_microphone_opens() {
+    let mut rig = plain();
+    rig.press(100);
+    for (at, cleared) in [(99, false), (100, true)] {
+        let now = rig.at(at);
+        // It ignores the speaker, as a linked game does until its next pass.
+        let mut talk = Listener::default();
+        rig.voice
+            .tick(&mut talk, &mut rig.runner, &mut rig.sink, now)
+            .unwrap();
+        assert_eq!(rig.mic.cleared.get(), cleared);
+    }
+    assert!(rig.mic.cut_first.get());
 }
 
 #[test]
