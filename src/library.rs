@@ -1356,8 +1356,10 @@ mod tests {
 
         // The launcher runs the command it names in the person's own login shell.
         let shell = folder.join("shell");
-        fs::write(&shell, "#!/bin/sh\nprintf '%s|' \"$@\" > \"$0.args\"\n").unwrap();
-        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_program(
+            &shell,
+            "#!/bin/sh\nprintf '%s|' \"$@\" > \"$0.args\"\n",
+        );
         let ran = std::process::Command::new(folder.join("mother.command"))
             .env("SHELL", &shell)
             .status()
