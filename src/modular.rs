@@ -324,6 +324,48 @@ fn prepare_selected(
     Ok((installed, paths))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn transcription_command(
+    installed: &Path,
+    entry: &Path,
+    cache: &Path,
+    paths: &[PathBuf],
+) -> Command {
+    let mut command = chat::Server::command(installed.join("bin/python3"));
+    command
+        .args(["-I", "-B"])
+        .arg(entry)
+        .arg("serve-transcription")
+        .arg(cache.join("qwen"))
+        .args(paths)
+        .env("HF_HUB_OFFLINE", "1")
+        .env("HF_HUB_DISABLE_TELEMETRY", "1")
+        .env_remove("BOUBOU_LINK_KEY")
+        .env_remove("BOUBOU_DECISION_MODEL");
+    command
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(
+    dead_code,
+    reason = "Private transcription has no production consumer yet"
+)]
+fn start_transcription(
+    cache: &Path,
+    offline: bool,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<Server> {
+    crate::check_cancel(stopped)?;
+    let (installed, paths) =
+        prepare_selected(WHISPER_PROFILE, &Voices::default(), cache, offline, true)?;
+    crate::check_cancel(stopped)?;
+    let dir = release_dir()?;
+    let host = runner(&dir)?.host;
+    check_selection_host(&host, true)?;
+    let command = transcription_command(&installed, &dir.join(host.entry()), cache, &paths);
+    Server::start_transcription(command, Duration::from_secs(300), stopped)
+}
+
 /// The checklist's download chips: speech-to-text, language model, voice and runner.
 pub fn parts(id: &str, voices: &Voices, cache: &Path) -> Result<Vec<progress::Part>> {
     let dir = release_dir()?;
@@ -869,6 +911,8 @@ fn applies_to_any(file: &ModelFile, owner_ids: &[String]) -> bool {
 
 // Only this preset and these two revisions have an isolated Whisper receipt.
 // A pin change requires a new receipt; untagged files are not generally unnecessary.
+const WHISPER_PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
+
 fn selected_model_files<'a>(
     files: &'a [ModelFile],
     owner_ids: &[String],
@@ -881,7 +925,6 @@ fn selected_model_files<'a>(
             .collect());
     }
 
-    const PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
     const INVENTORY: [&str; 10] = [
         "hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/config.json",
         "hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb/weights.safetensors",
@@ -895,12 +938,12 @@ fn selected_model_files<'a>(
         "hub/models--openai--whisper-large-v3/snapshots/06f233fe06e710322aca913c1bc4249a0d71fce1/vocab.json",
     ];
     ensure!(
-        matches!(owner_ids, [id] if id == PROFILE),
+        matches!(owner_ids, [id] if id == WHISPER_PROFILE),
         "Unsupported Whisper-only profile"
     );
     let mut seen = [false; 10];
     let mut selected = Vec::new();
-    for file in files.iter().filter(|file| file.applies_to(PROFILE)) {
+    for file in files.iter().filter(|file| file.applies_to(WHISPER_PROFILE)) {
         let tags = file.components.as_ref().and_then(|v| v.as_array());
         if let Some(index) = INVENTORY
             .iter()
@@ -1389,6 +1432,52 @@ pub fn clone(cache: &Path, voices: &Path, setup: &Voices) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcription_command_preserves_prepared_paths_and_is_offline() {
+        let installed = Path::new("/installed runtime");
+        let entry = Path::new("/package/qwen/mac.py");
+        let cache = Path::new("/cache root");
+        let paths: Vec<PathBuf> = (0..10)
+            .map(|index| PathBuf::from(format!("hub/snapshot/file-{index}")))
+            .collect();
+        let command = transcription_command(installed, entry, cache, &paths);
+        let args: Vec<_> = command.get_args().collect();
+        let mut expected = vec![
+            installed.join("bin/python3").into_os_string(),
+            "-I".into(),
+            "-B".into(),
+            entry.as_os_str().to_owned(),
+            "serve-transcription".into(),
+            cache.join("qwen").into_os_string(),
+        ];
+        expected.extend(paths.iter().map(|path| path.as_os_str().to_owned()));
+        assert!(
+            args.ends_with(
+                &expected
+                    .iter()
+                    .map(|arg| arg.as_os_str())
+                    .collect::<Vec<_>>()
+            )
+        );
+        let envs: std::collections::HashMap<_, _> = command.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("HF_HUB_OFFLINE")),
+            Some(&Some(std::ffi::OsStr::new("1")))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("HF_HUB_DISABLE_TELEMETRY")),
+            Some(&Some(std::ffi::OsStr::new("1")))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("BOUBOU_LINK_KEY")),
+            Some(&None)
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("BOUBOU_DECISION_MODEL")),
+            Some(&None)
+        );
+    }
 
     #[test]
     fn a_file_missing_offline_names_one_step() -> Result<()> {
