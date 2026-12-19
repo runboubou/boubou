@@ -2509,6 +2509,31 @@ fn losing_the_runner_while_sending_a_reading_still_writes_the_subtitle() {
     assert!(!file.contains(&live.runner_key));
 }
 
+#[test]
+fn losing_the_runner_right_after_assistance_also_writes_the_newest_welcome() {
+    let examples = vectors("v2.json");
+    let mut game = v2_pending(&examples, vec![text_reply("Unfinished.")]);
+    game.step(0);
+    game.send(examples["offer"].clone());
+    game.ask("a");
+    game.runner.events.clear();
+    game.runner.lose();
+    game.runner.deliver(&mut game.link, game.now);
+
+    let root = TestMailbox::new();
+    let folder = root.folder("mod_storage/someone");
+    let path = folder.join("to_game.json");
+    let mut live = watching(vec![folder.clone()]);
+    live.mailbox = Some((folder, None));
+    live.link = game.link;
+    live.runner_failed(game.now);
+    let mail = read_host_mail(&path).unwrap();
+    let mut welcome = examples["loss"].clone();
+    (welcome["s"], welcome["boubou"]) = (json!(3), mail[0]["boubou"].clone());
+    let answer = json!({"v":2,"e":"k3h9x0qa","s":4,"t":"answer","id":"a","status":"failed","reason":"error"});
+    assert_eq!(mail, json!([welcome, answer]));
+}
+
 struct TestMailbox(PathBuf);
 
 impl TestMailbox {
@@ -3276,7 +3301,11 @@ fn runner_loss_delivers_numbered_terminal_mail_after_a_write_failure() {
     let mut answer = Game::new(talk(), vec![text_reply("41")]);
     answer.ask("a");
     answer.step(0);
-    for (mut game, kind) in [(failed_turn(), "say"), (answer, "answer")] {
+    for (mut game, kind, voice) in [
+        (failed_turn(), "say", true),
+        (answer, "answer", true),
+        (failed_turn(), "say", false),
+    ] {
         let contents = game.link.file(game.now);
         let epoch = game.link.epoch.as_ref().unwrap();
         assert!(!epoch.waiting.iter().any(terminal));
@@ -3300,12 +3329,17 @@ fn runner_loss_delivers_numbered_terminal_mail_after_a_write_failure() {
             write_notices(&live) == 1
         }));
         fs::remove_dir(&temporary).unwrap();
+        if !voice {
+            // The newer welcome has no number yet when the runner fails.
+            live.voice_lost();
+        }
         live.runner_failed(game.now);
         let file = fs::read_to_string(&path).unwrap();
         let mail: Vec<Value> = serde_json::from_str(&file).unwrap();
-        assert_eq!(mail.len(), 2);
-        assert_eq!(mail[0]["t"], "welcome");
-        assert_eq!(mail[1], original);
+        assert_eq!(mail.len(), 2, "{file}");
+        let welcome = mail.iter().find(|m| m["t"] == "welcome").unwrap();
+        assert_eq!(welcome["voice"], voice);
+        assert!(mail.contains(&original));
         assert!(!file.contains(&live.runner_key));
         drop(live);
         assert_eq!(fs::read_to_string(&path).unwrap(), file);

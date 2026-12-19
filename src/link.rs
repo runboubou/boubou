@@ -2459,10 +2459,8 @@ impl Game {
                     reason: Failure::Error,
                 }));
             }
-            if epoch.waiting.iter().any(terminal) {
-                // Admit messages under the usual pause, backlog and ordering rules.
-                let _ = epoch.file(now);
-            }
+            // Admit messages under the usual pause, backlog and ordering rules.
+            let _ = epoch.file(now);
         }
 
         let contents = if runner_failed.is_none()
@@ -2478,12 +2476,12 @@ impl Game {
             .iter()
             .any(|message| terminal(&message.body) && (dirty || message.s >= before))
         {
+            // The game also needs the newest welcome, such as one that withdraws a capability.
             let view: Vec<_> = epoch
                 .sent
                 .iter()
                 .filter(|message| {
-                    terminal(&message.body)
-                        || (message.s < before && matches!(message.body, Body::Welcome(_)))
+                    terminal(&message.body) || matches!(message.body, Body::Welcome(_))
                 })
                 .collect();
             ascii(&view) + "\n"
