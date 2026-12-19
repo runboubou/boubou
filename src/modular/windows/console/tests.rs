@@ -820,6 +820,20 @@ fn a_hold_ends_when_a_game_links_and_a_key_still_down_records_nothing() {
 }
 
 #[test]
+fn a_press_is_dropped_while_the_desktop_waits_for_a_game() {
+    // When the wait begins, the press has opened a hold, or is still queued.
+    for steps in [&[Floor::Free, Floor::Waiting][..], &[Floor::Waiting]] {
+        let base = Instant::now();
+        let guest = Visit::new(steps.iter().copied(), &[]);
+        // The key is still down when the wait is over.
+        let mut voice = hands(base, &[(0, 200)]);
+        let mut runner = Takes::default();
+        visited(guest, &mut instant(), &mut voice, &mut runner, base, ms(10)).unwrap();
+        assert!(runner.script.recordings.is_empty());
+    }
+}
+
+#[test]
 fn a_games_speech_is_bounded_and_a_dead_speaker_ends_the_run() {
     let run = |sink: &mut FakeSink, pcm: Option<Vec<i16>>| {
         let mut guest = Visit {
