@@ -117,6 +117,28 @@ fn a_denied_microphone_is_not_opened() {
 }
 
 #[test]
+fn a_denial_in_the_settings_is_named_once_and_hides_no_other_failure() {
+    let privacy = message(MicError::Denied);
+    // The microphone opened anyway, so it may be possible to talk.
+    let opened = warning(true, None).unwrap();
+    assert!(opened.contains("privacy settings"), "{opened}");
+    assert_ne!(opened, privacy);
+    // It did not, and that line already says so.
+    assert_eq!(warning(true, Some(privacy)), None);
+    for error in [
+        MicError::NoDevice,
+        MicError::Unsupported,
+        MicError::Storage,
+        MicError::Clock,
+        MicError::Failed,
+    ] {
+        assert_eq!(warning(true, Some(message(error))), Some(privacy));
+        assert_eq!(warning(false, Some(message(error))), None);
+    }
+    assert_eq!(warning(false, None), None);
+}
+
+#[test]
 fn a_refusal_by_windows_is_a_denial_in_any_display_language() {
     use cpal::{Error, ErrorKind};
     for text in [

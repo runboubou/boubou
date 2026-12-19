@@ -89,6 +89,22 @@ pub(in crate::windows) fn unless_denied<T>(
     }
 }
 
+/// The line that `boubou run` adds when the privacy settings deny the microphone. It
+/// opens the microphone anyway, because an old denial may stay behind in them (#579).
+/// `failure` is the line that says why talking is off, which may already say the same.
+pub(in crate::windows) fn warning(denied: bool, failure: Option<&str>) -> Option<&'static str> {
+    let privacy = message(MicError::Denied);
+    match failure {
+        _ if !denied => None,
+        None => Some(
+            "Windows privacy settings deny desktop apps the microphone. \
+             If BouBou cannot hear you, allow it there.",
+        ),
+        Some(line) if line == privacy => None,
+        Some(_) => Some(privacy),
+    }
+}
+
 /// What Windows returns for a microphone that its privacy settings deny.
 const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
 
