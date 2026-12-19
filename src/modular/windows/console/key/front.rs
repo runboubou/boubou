@@ -51,5 +51,8 @@ fn runs(programs: &[&str], path: &str) -> bool {
         .any(|program| program.eq_ignore_ascii_case(name))
 }
 
+#[cfg(windows)]
+pub(in crate::windows) mod win;
+
 #[cfg(test)]
 mod tests;
