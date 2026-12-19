@@ -592,6 +592,6 @@ fn a_second_press_before_the_first_packet_is_kept_too() {
 #[test]
 fn the_real_microphone_fits() {
     let (_link, keys) = link();
-    let voice = Lazy::new(keys, Microphone::open);
+    let voice = Lazy::new(keys, Microphone::open_unless_denied);
     assert!(!voice.busy() && !voice.stopped());
 }

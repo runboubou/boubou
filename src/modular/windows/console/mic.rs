@@ -145,6 +145,12 @@ pub(in crate::windows) struct Microphone<S = cpal::Stream> {
 
 #[cfg(windows)]
 impl Microphone {
+    /// `open` for the desktop app, which must not try a microphone that Windows
+    /// denies.
+    pub(in crate::windows) fn open_unless_denied() -> Result<Self, MicError> {
+        unless_denied(consent::denied(), Self::open)
+    }
+
     pub(in crate::windows) fn open() -> Result<Self, MicError> {
         let device = cpal::default_host()
             .default_input_device()
@@ -208,6 +214,9 @@ where
         None,
     )
 }
+
+#[cfg(windows)]
+pub(in crate::windows) mod consent;
 
 #[cfg(test)]
 mod tests;
