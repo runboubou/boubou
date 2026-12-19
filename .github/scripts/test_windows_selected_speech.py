@@ -11,7 +11,8 @@ import threading
 import unittest
 import wave
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 source = Path(__file__).with_name("check_windows_selected_speech.py")
 spec = importlib.util.spec_from_file_location("selected_speech_fixture", source)
@@ -37,35 +38,81 @@ class DiagnosticTest(unittest.TestCase):
         for error in (unexpected, os_error, exited, fixed):
             self.assertNotIn(secret, fixture.diagnostic(error))
 
-    def test_acl_diagnostics_and_child_only_unicode_path(self):
-        path = Path("C:/scratch/语音/api-key")
-        categories = {
-            10: "API key ACL query failed",
-            11: "API key DACL is not protected",
-            12: "API key DACL has the wrong ACE count",
-            13: "API key ACE has the wrong SID",
-            14: "API key ACE is not an explicit non-inheriting Allow",
-            15: "API key ACE has the wrong access mask",
-            99: "API key ACL check failed",
-        }
-        with patch.object(fixture.subprocess, "run") as run:
-            run.return_value.returncode = 0
-            fixture.check_acl(path)
-            kwargs = run.call_args.kwargs
-            self.assertEqual(kwargs["env"]["BOUBOU_TEST_KEY_PATH"], str(path))
-            self.assertNotIn("input", kwargs)
-            script = run.call_args.args[0][-1]
-            self.assertIn("GetAccessRules($true, $true", script)
-            self.assertIn("-band [int64]4294967295", script)
-            for code, message in categories.items():
-                with self.subTest(code=code):
-                    run.return_value.returncode = code
-                    with self.assertRaises(fixture.AclCheckFailed) as result:
-                        fixture.check_acl(path)
-                    rendered = fixture.diagnostic(fixture.StageFailure("cold key DACL", result.exception))
-                    self.assertIn(message, rendered)
-                    self.assertIn(f"returncode={code}", rendered)
-                    self.assertNotIn(str(path), rendered)
+    def test_acl_diagnostics_and_strict_ace_policy(self):
+        fixture.check_ace_policy(0, 0, 16, 0x001f01ff)
+        for ace_type, flags, size, mask in (
+            (1, 0, 16, 0x001f01ff), (0, 0x10, 16, 0x001f01ff),
+            (0, 1, 16, 0x001f01ff), (0, 0, 15, 0x001f01ff),
+            (0, 0, 16, 0x10000000), (0, 0, 16, 0x001f01fe),
+            (0, 0, 16, 0x801f01ff),
+        ):
+            with self.subTest(ace_type=ace_type, flags=flags, size=size, mask=mask):
+                with self.assertRaises(fixture.FixtureError):
+                    fixture.check_ace_policy(ace_type, flags, size, mask)
+        error = fixture.AclCheckFailed("API key ACL query failed", 5)
+        rendered = fixture.diagnostic(fixture.StageFailure("cold key DACL", error))
+        self.assertIn("API key ACL query failed", rendered)
+        self.assertIn("winerror=5", rendered)
+        self.assertNotIn("api-key", rendered)
+
+    def test_native_acl_query_uses_unicode_and_releases_handles(self):
+        def named(path, kind, requested, owner, group, dacl, sacl, descriptor):
+            self.assertEqual((path, kind, requested), ("C:\\语音\\api-key", 1, 4))
+            dacl._obj.value = 0x1234
+            descriptor._obj.value = 0x5678
+            return 0
+
+        def control(descriptor, flags, revision):
+            flags._obj.value = 0x1000
+            return 1
+
+        def acl_info(dacl, info, size, kind):
+            self.assertEqual(kind, 2)
+            info._obj.ace_count = 1
+            return 1
+
+        ace = fixture.AllowedAce(0, 0, 16, 0x001f01ff, 0)
+
+        def get_ace(dacl, index, result):
+            result._obj.value = fixture.ctypes.addressof(ace)
+            return 1
+
+        def open_token(process, access, result):
+            self.assertEqual(access, 8)
+            result._obj.value = 0x9876
+            return 1
+
+        def token_info(token, kind, buffer, length, size):
+            self.assertEqual(kind, 1)
+            size._obj.value = fixture.ctypes.sizeof(fixture.TokenUser)
+            if buffer is None:
+                return 0
+            user = fixture.ctypes.cast(buffer, fixture.ctypes.POINTER(fixture.TokenUser)).contents
+            user.sid = 0x4321
+            return 1
+
+        advapi = SimpleNamespace(
+            GetNamedSecurityInfoW=Mock(side_effect=named),
+            GetSecurityDescriptorControl=Mock(side_effect=control),
+            GetAclInformation=Mock(side_effect=acl_info),
+            GetAce=Mock(side_effect=get_ace),
+            EqualSid=Mock(return_value=1),
+            OpenProcessToken=Mock(side_effect=open_token),
+            GetTokenInformation=Mock(side_effect=token_info),
+        )
+        kernel = SimpleNamespace(GetCurrentProcess=Mock(return_value=0x5555),
+                                 CloseHandle=Mock(return_value=1),
+                                 LocalFree=Mock(return_value=None))
+        with patch.object(fixture.ctypes, "WinDLL", side_effect=[advapi, kernel, advapi, kernel], create=True), \
+             patch.object(fixture.ctypes, "get_last_error", return_value=122, create=True):
+            fixture.check_acl("C:\\语音\\api-key")
+            advapi.EqualSid.return_value = 0
+            with self.assertRaisesRegex(fixture.FixtureError, "wrong SID"):
+                fixture.check_acl("C:\\语音\\api-key")
+        self.assertEqual(kernel.CloseHandle.call_count, 2)
+        self.assertEqual(kernel.LocalFree.call_count, 2)
+        self.assertEqual(advapi.EqualSid.call_args.args[0].value,
+                         fixture.ctypes.addressof(ace) + fixture.AllowedAce.sid_start.offset)
 
     def test_nested_stages_and_cleanup_preserve_first_failure(self):
         with self.assertRaises(fixture.StageFailure) as result:

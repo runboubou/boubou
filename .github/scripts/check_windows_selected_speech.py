@@ -215,39 +215,103 @@ def exercise(port, key, *, stream):
 
 
 class AclCheckFailed(FixtureError):
-    def __init__(self, returncode):
-        messages = {
-            10: "API key ACL query failed",
-            11: "API key DACL is not protected",
-            12: "API key DACL has the wrong ACE count",
-            13: "API key ACE has the wrong SID",
-            14: "API key ACE is not an explicit non-inheriting Allow",
-            15: "API key ACE has the wrong access mask",
-        }
-        super().__init__(messages.get(returncode, "API key ACL check failed"))
-        self.returncode = returncode
+    def __init__(self, message, winerror=None):
+        super().__init__(message)
+        self.winerror = winerror
+
+
+class AclSizeInformation(ctypes.Structure):
+    _fields_ = [("ace_count", ctypes.c_uint32), ("bytes_in_use", ctypes.c_uint32),
+                ("bytes_free", ctypes.c_uint32)]
+
+
+class AllowedAce(ctypes.Structure):
+    _fields_ = [("ace_type", ctypes.c_uint8), ("flags", ctypes.c_uint8),
+                ("size", ctypes.c_uint16), ("mask", ctypes.c_uint32),
+                ("sid_start", ctypes.c_uint32)]
+
+
+class TokenUser(ctypes.Structure):
+    _fields_ = [("sid", ctypes.c_void_p), ("attributes", ctypes.c_uint32)]
+
+
+def check_ace_policy(ace_type, flags, size, mask):
+    require(ace_type == 0 and flags == 0 and size >= 16,
+            "API key ACE is not an explicit non-inheriting Allow")
+    require(mask == 0x001f01ff, "API key ACE has the wrong access mask")
 
 
 def check_acl(path):
-    script = r"""$ErrorActionPreference = 'Stop'
-try {
-    $acl = Get-Acl -LiteralPath $env:BOUBOU_TEST_KEY_PATH
-    $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
-    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    if (!$acl.AreAccessRulesProtected) { exit 11 }
-    if ($rules.Count -ne 1) { exit 12 }
-    if ($rules[0].IdentityReference.Value -ne $user) { exit 13 }
-    if ($rules[0].AccessControlType -ne 'Allow' -or $rules[0].IsInherited -or $rules[0].InheritanceFlags -ne 'None' -or $rules[0].PropagationFlags -ne 'None') { exit 14 }
-    $mask = [int64]($rules[0].FileSystemRights) -band [int64]4294967295
-    $full = [int64]([System.Security.AccessControl.FileSystemRights]::FullControl) -band [int64]4294967295
-    if ($mask -ne $full) { exit 15 }
-} catch { exit 10 }
-"""
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                            env=dict(os.environ, BOUBOU_TEST_KEY_PATH=str(path)),
-                            capture_output=True, timeout=15)
-    if result.returncode:
-        raise AclCheckFailed(result.returncode)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.c_void_p
+    dword = ctypes.c_uint32
+
+    def bind(library, name, args, result):
+        function = getattr(library, name)
+        function.argtypes, function.restype = args, result
+        return function
+
+    named = bind(advapi, "GetNamedSecurityInfoW",
+                 [ctypes.c_wchar_p, dword, dword, ctypes.POINTER(pointer), ctypes.POINTER(pointer),
+                  ctypes.POINTER(pointer), ctypes.POINTER(pointer), ctypes.POINTER(pointer)], dword)
+    control_info = bind(advapi, "GetSecurityDescriptorControl",
+                        [pointer, ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(dword)], ctypes.c_int)
+    acl_info = bind(advapi, "GetAclInformation", [pointer, pointer, dword, dword], ctypes.c_int)
+    get_ace = bind(advapi, "GetAce", [pointer, dword, ctypes.POINTER(pointer)], ctypes.c_int)
+    equal_sid = bind(advapi, "EqualSid", [pointer, pointer], ctypes.c_int)
+    open_token = bind(advapi, "OpenProcessToken", [pointer, dword, ctypes.POINTER(pointer)], ctypes.c_int)
+    token_info = bind(advapi, "GetTokenInformation",
+                      [pointer, dword, pointer, dword, ctypes.POINTER(dword)], ctypes.c_int)
+    current_process = bind(kernel, "GetCurrentProcess", [], pointer)
+    close_handle = bind(kernel, "CloseHandle", [pointer], ctypes.c_int)
+    local_free = bind(kernel, "LocalFree", [pointer], pointer)
+
+    def checked(value, message):
+        if not value:
+            raise AclCheckFailed(message, ctypes.get_last_error())
+
+    descriptor, dacl, token = pointer(), pointer(), pointer()
+    try:
+        # SE_FILE_OBJECT, DACL_SECURITY_INFORMATION; Windows owns the returned descriptor.
+        status = named(str(path), 1, 4, None, None, ctypes.byref(dacl), None, ctypes.byref(descriptor))
+        if status:
+            raise AclCheckFailed("API key ACL query failed", status)
+        require(descriptor.value is not None, "API key security descriptor is missing")
+        control, revision = ctypes.c_uint16(), dword()
+        checked(control_info(descriptor, ctypes.byref(control), ctypes.byref(revision)),
+                "API key DACL control query failed")
+        require(control.value & 0x1000, "API key DACL is not protected")
+        require(dacl.value is not None, "API key DACL is missing")
+        info = AclSizeInformation()
+        checked(acl_info(dacl, ctypes.byref(info), ctypes.sizeof(info), 2), "API key ACL information query failed")
+        require(info.ace_count == 1, "API key DACL has the wrong ACE count")
+        ace_pointer = pointer()
+        checked(get_ace(dacl, 0, ctypes.byref(ace_pointer)), "API key ACE query failed")
+        require(ace_pointer.value is not None, "API key ACE is missing")
+        ace = ctypes.cast(ace_pointer, ctypes.POINTER(AllowedAce)).contents
+        check_ace_policy(ace.ace_type, ace.flags, ace.size, ace.mask)
+
+        checked(open_token(current_process(), 8, ctypes.byref(token)), "API token open failed")
+        size = dword()
+        first = token_info(token, 1, None, 0, ctypes.byref(size))
+        error = ctypes.get_last_error()
+        if first or error != 122:
+            raise AclCheckFailed("API token size query failed", error)
+        require(ctypes.sizeof(TokenUser) <= size.value <= 65536, "API token size is invalid")
+        words = (size.value + ctypes.sizeof(ctypes.c_size_t) - 1) // ctypes.sizeof(ctypes.c_size_t)
+        buffer = (ctypes.c_size_t * words)()
+        checked(token_info(token, 1, ctypes.byref(buffer), size.value, ctypes.byref(size)),
+                "API token query failed")
+        user = ctypes.cast(buffer, ctypes.POINTER(TokenUser)).contents
+        require(user.sid is not None, "API token SID is missing")
+        sid = pointer(ace_pointer.value + AllowedAce.sid_start.offset)
+        require(equal_sid(sid, user.sid), "API key ACE has the wrong SID")
+    finally:
+        if token.value:
+            close_handle(token)
+        if descriptor.value:
+            local_free(descriptor)
 
 
 def wait_ready(process, lines, temp):
