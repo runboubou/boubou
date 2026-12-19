@@ -92,8 +92,8 @@ const ASKING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// Connections from one address that may wait for approval at once, over WS and WSS together.
 const ASKING_PER_ADDRESS: usize = 4;
 /// Connections that may wait for approval at once, so that robots waiting up to `ASKING`
-/// leave most of `MAX_REQUESTS` to other clients. Robots whose question is being answered
-/// no longer count, so up to `ASKING_PER_ADDRESS` more can briefly wait.
+/// leave at least half of `MAX_REQUESTS` to other clients. Each counts until it has its
+/// answer or leaves, also while the decision is being saved.
 const ASKING_IN_ALL: usize = MAX_REQUESTS / 2;
 /// How often to recheck a connection waiting for approval or for its turn to read aloud.
 const WAITING: Duration = Duration::from_millis(20);
@@ -416,6 +416,9 @@ struct Prompt {
     robot: Robot,
     /// The first request identifies this question even if a retry outlives it.
     id: ThreadId,
+    /// Set once it is answered. Its robots keep their places while the decision is saved, but
+    /// no one can join them.
+    settling: bool,
     waiting: Vec<Waiter>,
 }
 
@@ -435,8 +438,8 @@ impl Prompts {
     /// Adds a connection to the question about its robot. Returns false, adding nothing, if
     /// too many connections from its address or in all are already waiting.
     fn join(&self, robot: Robot, waiter: Waiter) -> bool {
-        // Only overlapping retries share an answer. Once the last caller has left,
-        // even the same address must get a new question.
+        // Only overlapping retries share an answer. Once it is given or the last caller
+        // has left, even the same address must get a new question.
         let mut prompts = self.pending();
         let waiting = |same: &dyn Fn(&Prompt) -> bool| -> usize {
             prompts
@@ -450,12 +453,16 @@ impl Prompts {
         {
             return false;
         }
-        if let Some(prompt) = prompts.iter_mut().find(|prompt| prompt.robot == robot) {
+        if let Some(prompt) = prompts
+            .iter_mut()
+            .find(|prompt| prompt.robot == robot && !prompt.settling)
+        {
             prompt.waiting.push(waiter);
         } else {
             prompts.push_back(Prompt {
                 robot,
                 id: thread::current().id(),
+                settling: false,
                 waiting: vec![waiter],
             });
         }
@@ -463,21 +470,37 @@ impl Prompts {
     }
 
     fn next(&self) -> Option<(ThreadId, Robot)> {
-        self.pending().front().map(|p| (p.id, p.robot))
+        self.pending()
+            .iter()
+            .find(|p| !p.settling)
+            .map(|p| (p.id, p.robot))
     }
 
-    fn finish(&self, id: ThreadId, robot: Robot) -> Vec<Waiter> {
+    /// Closes an answered question to later robots. Returns false if everyone it was for has
+    /// left. The others keep their places until [`Self::finish`].
+    fn begin(&self, ask: (ThreadId, Robot)) -> bool {
+        let mut prompts = self.pending();
+        let prompt = prompts.iter_mut().find(|p| (p.id, p.robot) == ask);
+        prompt.map(|p| p.settling = true).is_some()
+    }
+
+    /// Whether anyone still waits for the answer.
+    fn awaited(&self, ask: (ThreadId, Robot)) -> bool {
+        let prompts = self.0.lock().unwrap();
+        let prompt = prompts.iter().find(|p| (p.id, p.robot) == ask);
+        prompt.is_some_and(|p| p.waiting.iter().any(Waiter::live))
+    }
+
+    /// Sends the answer and frees the places under one lock, so that a robot never waits
+    /// uncounted and can ask again as soon as it has its answer.
+    fn finish(&self, ask: (ThreadId, Robot), approval: Option<Arc<Approval>>) {
         let mut prompts = self.0.lock().unwrap();
-        if prompts
-            .front()
-            .is_none_or(|p| (p.id, p.robot) != (id, robot))
-        {
-            return Vec::new();
+        let at = prompts.iter().position(|p| (p.id, p.robot) == ask);
+        if let Some(prompt) = at.and_then(|at| prompts.remove(at)) {
+            for waiter in prompt.waiting {
+                let _ = waiter.answer.send(approval.clone());
+            }
         }
-        let mut waiting = prompts.pop_front().unwrap().waiting;
-        drop(prompts);
-        waiting.retain(Waiter::live);
-        waiting
     }
 
     #[cfg(test)]
@@ -1291,19 +1314,19 @@ impl Door {
 
     fn settle(
         &self,
-        (id, robot): (ThreadId, Robot),
+        ask @ (_, robot): (ThreadId, Robot),
         stopped: &AtomicBool,
         decide: impl FnOnce() -> Result<Option<Decision>>,
     ) -> Result<()> {
         let known = self.approvals.lookup(robot);
         let answer = if known.is_none() { decide()? } else { None };
         // The last caller may have left or timed out while the key was being read.
-        let waiting = self.asks.finish(id, robot);
-        let answer = answer.filter(|_| !waiting.is_empty() && !stopped.load(Ordering::SeqCst));
+        let waiting = self.asks.begin(ask);
+        let answer = answer.filter(|_| waiting && !stopped.load(Ordering::SeqCst));
         let approval = if known.is_some() {
             known
         } else {
-            let live = || waiting.iter().any(Waiter::live) && !stopped.load(Ordering::SeqCst);
+            let live = || self.asks.awaited(ask) && !stopped.load(Ordering::SeqCst);
             let recorded = answer.map(|choice| self.approvals.record(robot, choice, live));
             let (mark, said) = match &recorded {
                 Some(Ok(approval)) => match approval.decision {
@@ -1320,9 +1343,9 @@ impl Door {
             eprintln!("{}", Ink::detect().event(mark, &format!("{robot} {said}.")));
             recorded.and_then(Result::ok)
         };
-        let approval = approval.filter(|a| a.allows() && !stopped.load(Ordering::SeqCst));
-        for waiter in waiting {
-            let _ = waiter.answer.send(approval.clone());
+        // Once Boubou stops, `stop_admission` tells them so instead.
+        if !stopped.load(Ordering::SeqCst) {
+            self.asks.finish(ask, approval.filter(|a| a.allows()));
         }
         Ok(())
     }
@@ -2949,7 +2972,7 @@ mod tests {
 
     /// Adds a connection that waits for `robot` until the returned flag is cleared, if
     /// there is room for it.
-    fn hold_question(door: &Door, robot: Robot) -> Option<Arc<AtomicBool>> {
+    fn hold_question(asks: &Prompts, robot: Robot) -> Option<Arc<AtomicBool>> {
         let (answer, _) = mpsc::channel();
         let connected = Arc::new(AtomicBool::new(true));
         let held = connected.clone();
@@ -2958,7 +2981,36 @@ mod tests {
             connected: Box::new(move || held.load(Ordering::SeqCst)),
             answer,
         };
-        door.asks.join(robot, waiter).then_some(connected)
+        asks.join(robot, waiter).then_some(connected)
+    }
+
+    /// Remembers the robot in `ask` while another process has the cache, so that the decision
+    /// is still being saved when `meanwhile` runs.
+    fn saving<T: Send>(
+        door: &Door,
+        cache: &Path,
+        ask: (ThreadId, Robot),
+        stopped: &AtomicBool,
+        meanwhile: impl FnOnce(&Prompts) -> T + Send,
+    ) -> T {
+        let lock = hold(&cache.join("serve")).unwrap();
+        let asks = &*door.asks;
+        thread::scope(|scope| {
+            let others = scope.spawn(move || {
+                // An answered question is no longer the next one. Its save waits for the lock.
+                let until = Instant::now() + Duration::from_secs(5);
+                while asks.next() == Some(ask) {
+                    assert!(Instant::now() < until, "The question was not answered");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                let result = meanwhile(asks);
+                drop(lock);
+                result
+            });
+            door.settle(ask, stopped, || Ok(Some(Decision::Remember)))
+                .unwrap();
+            others.join().unwrap()
+        })
     }
 
     /// Visits without the key while the person answers as `decide` says, when asked.
@@ -5029,13 +5081,13 @@ mod tests {
         // One address shares four places over WS and WSS.
         let mut held: Vec<_> = [WS, WS, WSS, WS]
             .into_iter()
-            .map(|robot| hold_question(&door, robot).unwrap())
+            .map(|robot| hold_question(&door.asks, robot).unwrap())
             .collect();
-        assert!(hold_question(&door, WSS).is_none());
+        assert!(hold_question(&door.asks, WSS).is_none());
         refused_at_once(false);
         assert_eq!(door.asks.pending().len(), 2);
         // Another address still gets its own question.
-        let other = hold_question(&door, OTHER).unwrap();
+        let other = hold_question(&door.asks, OTHER).unwrap();
         // A place left by a robot that gave up lets the next one be asked.
         held.pop().unwrap().store(false, Ordering::SeqCst);
         thread::scope(|scope| {
@@ -5058,14 +5110,115 @@ mod tests {
         let many: Vec<_> = (1..=16)
             .map(|n| {
                 let robot = Robot::realtime(Ipv4Addr::new(192, 168, 2, n), false);
-                hold_question(&door, robot).unwrap()
+                hold_question(&door.asks, robot).unwrap()
             })
             .collect();
-        assert!(hold_question(&door, OTHER).is_none());
+        assert!(hold_question(&door.asks, OTHER).is_none());
         refused_at_once(true);
         many[0].store(false, Ordering::SeqCst);
-        assert!(hold_question(&door, OTHER).is_some());
+        assert!(hold_question(&door.asks, OTHER).is_some());
         drop(many);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn robots_keep_their_places_while_their_approval_is_saved() {
+        let cache = cache();
+        let (door, _) = lan(&cache, offers(model_server()), false);
+        let stopped = AtomicBool::new(false);
+        let other = |n| Robot::realtime(Ipv4Addr::new(192, 168, 2, n), false);
+        // Four connections share the question to answer, and eleven robots wait behind it.
+        let held: Vec<_> = (0..3)
+            .map(|_| hold_question(&door.asks, WS).unwrap())
+            .collect();
+        let replies = queue_robot(&door, WS);
+        for n in 1..=11 {
+            hold_question(&door.asks, other(n)).unwrap();
+        }
+        let ask = question(&door);
+        saving(&door, &cache, ask, &stopped, |asks| {
+            // The address has used its four places, over WS and WSS together.
+            assert!(hold_question(asks, WSS).is_none());
+            // Another address gets the sixteenth place, and then there are none.
+            hold_question(asks, other(12)).unwrap();
+            assert!(hold_question(asks, other(13)).is_none());
+            // A robot that leaves frees its place, and so does one that times out.
+            held[0].store(false, Ordering::SeqCst);
+            hold_question(asks, WSS).unwrap();
+            assert!(hold_question(asks, WSS).is_none());
+            asks.0.lock().unwrap()[0].waiting[0].until = Instant::now();
+            hold_question(asks, WSS).unwrap();
+            assert!(hold_question(asks, WSS).is_none());
+        });
+        // The other two have their answer, so their places are free too.
+        let approval = replies.try_recv().unwrap().unwrap();
+        assert_eq!(approval.decision, Decision::Remember);
+        for _ in 0..2 {
+            hold_question(&door.asks, WSS).unwrap();
+        }
+        assert!(hold_question(&door.asks, WSS).is_none());
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_robot_that_comes_during_a_save_gets_a_question_of_its_own() {
+        let stopped = AtomicBool::new(false);
+        for (stays, saves) in [(true, true), (true, false), (false, true)] {
+            let cache = cache();
+            let (door, _) = lan(&cache, offers(model_server()), false);
+            if !saves {
+                fs::create_dir(cache.join("serve/grants.partial")).unwrap();
+            }
+            let first = hold_question(&door.asks, WS).unwrap();
+            let ask = question(&door);
+            let (late, own) = saving(&door, &cache, ask, &stopped, |asks| {
+                let (answer, late) = mpsc::channel();
+                let waiter = Waiter {
+                    until: Instant::now() + Duration::from_secs(5),
+                    connected: Box::new(|| true),
+                    answer,
+                };
+                assert!(asks.join(WS, waiter));
+                first.store(stays, Ordering::SeqCst);
+                // This also clears away the first question if its robot has left.
+                (late, asks.next().unwrap())
+            });
+            assert!(own.1 == WS && own.0 != ask.0);
+            assert!(late.try_recv().is_err(), "Shared an earlier answer");
+            // Only a saved decision covers it. Otherwise the person has to answer again.
+            let saved = stays && saves;
+            door.settle(own, &stopped, || {
+                assert!(!saved, "Asked twice");
+                Ok(Some(Decision::Deny))
+            })
+            .unwrap();
+            let approval = late.try_recv().unwrap();
+            assert_eq!(
+                approval.map(|a| a.decision),
+                saved.then_some(Decision::Remember)
+            );
+            assert!(door.asks.is_empty());
+            fs::remove_dir_all(cache).unwrap();
+        }
+    }
+
+    #[test]
+    fn stopping_boubou_during_a_save_does_not_deny_the_robot() {
+        let cache = cache();
+        let (door, _) = lan(&cache, offers(model_server()), false);
+        let replies = queue_robot(&door, WS);
+        let ask = question(&door);
+        let stopped = AtomicBool::new(false);
+        saving(&door, &cache, ask, &stopped, |_| {
+            stopped.store(true, Ordering::SeqCst)
+        });
+        // It hears nothing until the door has closed and can say so.
+        assert_eq!(replies.try_recv().err(), Some(mpsc::TryRecvError::Empty));
+        let guest = door.next_guest(&stopped, || panic!("Kept waiting"));
+        assert!(guest.unwrap().is_none());
+        let gone = Some(mpsc::TryRecvError::Disconnected);
+        assert_eq!(replies.try_recv().err(), gone);
+        assert!(!cache.join("serve/grants.json").exists());
         fs::remove_dir_all(cache).unwrap();
     }
 
