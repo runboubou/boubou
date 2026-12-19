@@ -173,7 +173,7 @@ def pcm_source(model, state, voice):
     return pcm, wait_for_idle
 
 
-def private_app(key, model, state, voice):
+def private_app(key, model, state, voice, *, voices=None):
     """Expose only the authenticated speech endpoint."""
     from fastapi import FastAPI
     from fastapi.responses import JSONResponse
@@ -189,7 +189,8 @@ def private_app(key, model, state, voice):
         return invalid(None, "The client left before the request was complete.")
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    voice.register_speech(app, {"default": None}, pcm, invalid=invalid, departed=departed,
+    voice.register_speech(app, {"default": None} if voices is None else voices, pcm,
+                          invalid=invalid, departed=departed,
                           wait_for_idle=wait_for_idle)
     return voice.runner_access(key)(app)
 

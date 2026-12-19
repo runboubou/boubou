@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Exercise the installed Windows speech-only CLI with real Pocket CPU audio."""
+
+import argparse
+import ctypes
+import hashlib
+import http.client
+import io
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import wave
+from pathlib import Path, PurePosixPath
+
+SOURCE = Path(__file__).resolve().parents[2] / "packaging" / "qwen" / "windows"
+sys.path.insert(0, str(SOURCE))
+import build_archive
+import pocket
+
+MAX_AUDIO = 12 * 1024 * 1024
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def copy_tree(source, target):
+    # Never follow a junction, symlink or another reparse point out of the input.
+    for root, dirs, files in os.walk(source, followlinks=False):
+        for path in [Path(root), *(Path(root) / name for name in dirs + files)]:
+            info = path.lstat()
+            require(not stat.S_ISLNK(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400,
+                    "input contains a reparse point")
+    shutil.copytree(source, target, symlinks=True)
+
+
+def inventory(directory):
+    require({p.name for p in directory.iterdir()} == set(pocket.FILES), "unexpected Pocket files")
+    result = {}
+    for name, (_, _, size, digest) in pocket.FILES.items():
+        path = directory / name
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400,
+                "Pocket input is not a regular file")
+        with path.open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        require(info.st_size == size and actual == digest, "Pocket file does not match pin")
+        result[name] = (info.st_size, info.st_mtime_ns, actual)
+    return result
+
+
+def unpack(pair, root):
+    index_bytes = (pair / "index.json").read_bytes()
+    index = json.loads(index_bytes)
+    require(index["version"] == 1 and index["profile"] == "speech", "unexpected index profile")
+    entries = index["entries"]
+    names = [entry["path"] for entry in entries]
+    require(len(names) == len(set(names)) and {n.split("/", 1)[0] for n in names} == {"py", "tts"},
+            "unexpected index components")
+    require("py/pythonw.exe" in names and {n for n in names if n.startswith("tts/")} ==
+            {"tts/" + name for name in pocket.FILES}, "unexpected speech index")
+    for entry in entries:
+        parts = entry["path"].split("/")
+        require(len(parts) >= 2 and all(part not in ("", ".", "..") and
+                re.fullmatch(r"[a-zA-Z0-9_+.() -]+", part) for part in parts), "unsafe index path")
+        if entry["path"].startswith("tts/"):
+            _, _, size, digest = pocket.FILES[parts[-1]]
+            require(entry["size"] == size and entry["sha256"] == digest, "wrong Pocket index pin")
+    archive_path = pair / "runner.tar.gz"
+    with archive_path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    require(archive_path.stat().st_size == index["size"] and digest == index["sha256"], "archive mismatch")
+    expected = {entry["path"]: entry for entry in entries}
+    root.mkdir()
+    seen = set()
+    with tarfile.open(archive_path, "r:gz") as archive:
+        for member in archive:
+            name = member.name
+            require(name in expected and name not in seen and member.isfile(), "unexpected archive member")
+            entry = expected[name]
+            require(member.size == entry["size"], "archive member size mismatch")
+            destination = root.joinpath(*PurePosixPath(name).parts)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(member) as source, destination.open("xb") as output:
+                digest = hashlib.sha256()
+                while chunk := source.read(1024 * 1024):
+                    digest.update(chunk)
+                    output.write(chunk)
+            require(digest.hexdigest() == entry["sha256"], "archive member digest mismatch")
+            seen.add(name)
+    require(seen == set(expected), "missing archive member")
+    return hashlib.sha256(index_bytes).hexdigest()
+
+
+def response(port, method, path, *, key=None, body=None):
+    headers = {"Connection": "close"}
+    if key is not None:
+        headers["Authorization"] = "Bearer " + key
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        result = conn.getresponse()
+        data = result.read(MAX_AUDIO + 1)
+        require(len(data) <= MAX_AUDIO, "response too large")
+        return result.status, result.getheader("Content-Type", "").split(";", 1)[0].lower(), data
+    finally:
+        conn.close()
+
+
+def json_response(port, method, path, expected, key=None):
+    status, _, data = response(port, method, path, key=key)
+    require(status == expected, "unexpected API status")
+    return json.loads(data)
+
+
+def exercise(port, key, *, stream):
+    json_response(port, "GET", "/v1/capabilities", 401)
+    cap = json_response(port, "GET", "/v1/capabilities", 200, key)
+    require(cap["components"] == {"stt": None, "llm": None, "tts": "pocket-tts:english_2026-10"}
+            and cap["speech"]["ready"] and cap["speech"]["default_voice"] == "alba"
+            and cap["transcription"] is None and cap["realtime"] is None, "unexpected capabilities")
+    voices = json_response(port, "GET", "/v1/audio/voices", 200, key)
+    require(voices["voices"] == [{"id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}], "unexpected voices")
+    error = json_response(port, "POST", "/v1/audio/transcriptions", 400, key)
+    require(error["error"]["code"] == "unsupported_profile", "transcription not disabled")
+    for path in ("/", "/docs", "/openapi.json"):
+        json_response(port, "GET", path, 404, key)
+    payload = json.dumps({"input": "Hello, dinner is ready.", "voice": "alba",
+                          "response_format": "pcm" if stream else "wav", "stream": stream}).encode()
+    status, kind, audio = response(port, "POST", "/v1/audio/speech", key=key, body=payload)
+    require(status == 200 and kind == ("audio/pcm" if stream else "audio/wav"), "speech request failed")
+    if stream:
+        frames = audio
+    else:
+        with wave.open(io.BytesIO(audio), "rb") as wav:
+            require(wav.getnchannels() == 1 and wav.getsampwidth() == 2 and wav.getframerate() == 24000
+                    and wav.getcomptype() == "NONE" and wav.getnframes() > 0, "unexpected WAV format")
+            frames = wav.readframes(wav.getnframes())
+    require(frames and len(frames) % 2 == 0 and any(abs(value[0]) > 32 for value in struct.iter_unpack("<h", frames)),
+            "speech audio is empty or silent")
+
+
+def check_acl(path):
+    script = r"""$p = [Console]::In.ReadLine()
+$acl = Get-Acl -LiteralPath $p -ErrorAction Stop
+$rules = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
+$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $user -or
+    $rules[0].AccessControlType -ne 'Allow' -or $rules[0].IsInherited -or
+    $rules[0].InheritanceFlags -ne 'None' -or $rules[0].PropagationFlags -ne 'None' -or
+    (($rules[0].FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -ne
+     [System.Security.AccessControl.FileSystemRights]::FullControl)) { exit 1 }
+"""
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            input=str(path) + "\n", text=True, capture_output=True, timeout=15)
+    require(result.returncode == 0, "API key ACL is not protected for the current user")
+
+
+def wait_ready(process, lines, temp):
+    deadline = time.monotonic() + 360
+    address = path = None
+    while time.monotonic() < deadline:
+        require(process.poll() is None, "service exited before readiness")
+        try:
+            line = lines.get(timeout=min(1, max(0.01, deadline - time.monotonic())))
+        except queue.Empty:
+            continue
+        if match := re.fullmatch(r"Ready: http://127\.0\.0\.1:([1-9][0-9]{0,4})", line):
+            require(address is None, "duplicate ready address")
+            address = int(match.group(1))
+            require(address <= 65535, "invalid ready port")
+        elif line.startswith("API key file: "):
+            require(path is None, "duplicate key path")
+            path = Path(line.removeprefix("API key file: "))
+            require(path.is_absolute() and path.name == "api-key" and path.parent.parent == temp,
+                    "unexpected key path")
+        else:
+            raise RuntimeError("unexpected service readiness output")
+        if address and path:
+            return address, path
+    raise RuntimeError("service readiness timed out")
+
+
+def allocated_console():
+    kernel = ctypes.windll.kernel32
+    processes = (ctypes.c_ulong * 1)()
+    if kernel.GetConsoleProcessList(processes, 1):
+        return False
+    require(kernel.AllocConsole() != 0, "cannot allocate test console")
+    return True
+
+
+def run_service(exe, root, index, pin, temp, *, offline):
+    args = [str(exe), "serve", "pocket-tts:english_2026-10", "--apis", "speech", "--headless",
+            "--local", "--require-key", "--runner", str(root), "--index", str(index), "--index-sha256", pin]
+    if offline:
+        args.append("--offline")
+    env = dict(os.environ, TEMP=str(temp), TMP=str(temp), CUDA_VISIBLE_DEVICES="-1")
+    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               text=True, encoding="utf-8", env=env,
+                               creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    lines = queue.Queue()
+    reader = threading.Thread(target=lambda: [lines.put(line.rstrip("\r\n")) for line in process.stdout], daemon=True)
+    reader.start()
+    graceful = False
+    try:
+        port, key_path = wait_ready(process, lines, temp)
+        check_acl(key_path)
+        data = key_path.read_bytes()
+        require(re.fullmatch(rb"[0-9a-f]{64}\n", data) is not None, "invalid API key file")
+        exercise(port, data[:-1].decode("ascii"), stream=offline)
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+        require(process.wait(timeout=30) == 0, "service did not stop cleanly")
+        graceful = True
+        require(not key_path.exists() and not key_path.parent.exists(), "worker files survived shutdown")
+        with socket.socket() as probe:
+            probe.settimeout(5)
+            require(probe.connect_ex(("127.0.0.1", port)) == 10061, "listener survived shutdown")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=15)
+        reader.join(timeout=5)
+        process.stdout.close()
+        require(not reader.is_alive(), "service output reader did not stop")
+    require(graceful, "service shutdown was not verified")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe", type=Path)
+    parser.add_argument("python", type=Path)
+    parser.add_argument("pocket", type=Path)
+    args = parser.parse_args()
+    require(sys.platform == "win32", "Windows is required")
+    require(all(p.is_absolute() for p in (args.exe, args.python, args.pocket)), "absolute inputs required")
+    require(args.exe.is_file() and args.python.is_dir() and args.pocket.is_dir(), "missing input")
+    drive = Path(tempfile.gettempdir()).anchor
+    get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
+    get_drive_type.argtypes = [ctypes.c_wchar_p]
+    get_drive_type.restype = ctypes.c_uint
+    require(drive and get_drive_type(drive) == 3, "a local fixed temporary volume is required")
+    allocated = allocated_console()
+    try:
+        with tempfile.TemporaryDirectory(prefix="boubou-selected-") as temporary:
+            work = Path(temporary)
+            stage = work / "stage"
+            stage.mkdir()
+            copy_tree(args.python, stage / "py")
+            copy_tree(args.pocket, stage / "tts")
+            inventory(stage / "tts")
+            pair = work / "pair"
+            build_archive.write_archive(stage, pair, profile="speech")
+            root = work / "Moved 语音"
+            pin = unpack(pair, root)
+            before = inventory(root / "tts")
+            temp = work / "temp"
+            temp.mkdir()
+            command = [str(args.exe), "serve", "pocket-tts:english_2026-10", "--apis", "speech", "--headless",
+                       "--local", "--require-key", "--runner", str(root), "--index", str(pair / "index.json"),
+                       "--index-sha256", "0" * 64]
+            missing_key = [arg for arg in command if arg != "--require-key"]
+            wrong_model = command.copy()
+            wrong_model[2] = "unsupported-model"
+            for invalid in (missing_key, wrong_model):
+                result = subprocess.run(invalid, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, timeout=60,
+                                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                require(result.returncode == 2 and b"Ready:" not in result.stdout,
+                        "invalid CLI selection was accepted")
+            bad = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=60, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+            require(bad.returncode != 0 and b"Ready:" not in bad.stdout, "invalid index was accepted")
+            for offline in (False, True):
+                run_service(args.exe, root, pair / "index.json", pin, temp, offline=offline)
+                require(inventory(root / "tts") == before, "Pocket inventory changed")
+                print("offline PCM and cleanup passed" if offline else "WAV and cleanup passed", flush=True)
+    finally:
+        if allocated:
+            ctypes.windll.kernel32.FreeConsole()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        print("Windows selected-speech acceptance failed", file=sys.stderr)
+        sys.exit(1)

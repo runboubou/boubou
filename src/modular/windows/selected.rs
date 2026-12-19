@@ -1,0 +1,138 @@
+//! Local, speech-only Windows service; the owner retains the worker job.
+
+use super::{console::interrupt, runner::Owner};
+use anyhow::{Result, bail, ensure};
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::Path,
+    sync::atomic::Ordering,
+    thread,
+    time::{Duration, Instant},
+};
+
+fn ready(address: SocketAddr, deadline: Instant) -> bool {
+    let attempt = deadline.min(Instant::now() + Duration::from_millis(300));
+    let remaining = attempt.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, remaining) else {
+        return false;
+    };
+    let request =
+        format!("GET /v1/capabilities HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+    let mut written = 0;
+    while written < request.len() {
+        let remaining = attempt.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || stream.set_write_timeout(Some(remaining)).is_err() {
+            return false;
+        }
+        match stream.write(&request.as_bytes()[written..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => written += n,
+        }
+    }
+    let mut line = [0u8; 128];
+    for i in 0..line.len() {
+        let remaining = attempt.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+            return false;
+        }
+        match stream.read(&mut line[i..i + 1]) {
+            Ok(1) if line[i] == b'\n' => {
+                return matches!(
+                    &line[..=i],
+                    b"HTTP/1.1 401 Unauthorized\r\n" | b"HTTP/1.0 401 Unauthorized\r\n"
+                );
+            }
+            Ok(1) => (),
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn readiness_requires_unauthenticated_capabilities_401() {
+        for (status, expected) in [
+            (b"HTTP/1.1 401 Unauthorized\r\n".as_slice(), true),
+            (b"HTTP/1.1 200 OK\r\n".as_slice(), false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let worker = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert_eq!(request, format!("GET /v1/capabilities HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes());
+                stream.write_all(status).unwrap();
+            });
+            assert_eq!(
+                ready(address, Instant::now() + Duration::from_secs(2)),
+                expected
+            );
+            worker.join().unwrap();
+        }
+    }
+}
+
+pub(crate) fn serve(root: &Path, index: &Path, pin: &str) -> Result<()> {
+    let stopped = interrupt::watch()?;
+    let mut owner = Owner::default();
+    owner.start_speech(root, index, pin, stopped.clone())?;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        if stopped.load(Ordering::Acquire) {
+            return owner.stop();
+        }
+        let address = owner.check()?.address;
+        ensure!(
+            Instant::now() < deadline,
+            "Timed out waiting for the speech service."
+        );
+        if ready(address, deadline) {
+            if stopped.load(Ordering::Acquire) {
+                return owner.stop();
+            }
+            owner.check()?;
+            let key_path = owner.write_speech_key()?;
+            if stopped.load(Ordering::Acquire) {
+                return owner.stop();
+            }
+            owner.check()?;
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "Ready: http://{address}")?;
+            writeln!(out, "API key file: {}", key_path.display())?;
+            out.flush()?;
+            break;
+        }
+        thread::sleep(
+            Duration::from_millis(75).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    loop {
+        if stopped.load(Ordering::Acquire) {
+            return owner.stop();
+        }
+        if let Err(error) = owner.check() {
+            if stopped.load(Ordering::Acquire) {
+                return owner.stop();
+            }
+            bail!(error);
+        }
+        thread::sleep(Duration::from_millis(75));
+    }
+}

@@ -40,6 +40,119 @@ fn valid(value: Value) -> bool {
     serde_json::from_value::<Index>(value).is_ok_and(|index| expected(&index).is_ok())
 }
 
+fn speech_index() -> Value {
+    let mut result = index();
+    result["profile"] = json!("speech");
+    let entries = result["entries"].as_array_mut().unwrap();
+    entries.retain(|entry| {
+        let path = entry["path"].as_str().unwrap();
+        path.starts_with("py/") || path.starts_with("tts/")
+    });
+    for entry in entries.iter_mut() {
+        if entry["path"] == "py/python.exe" {
+            entry["path"] = json!("py/pythonw.exe");
+        }
+    }
+    for (path, data) in [
+        ("tts/model.safetensors", b"model".as_slice()),
+        ("tts/tokenizer.json", b"tokenizer".as_slice()),
+    ] {
+        entries.push(json!({
+            "path": path, "size": data.len(), "sha256": hex(&Sha256::digest(data)),
+            "offset": 0, "compressed_size": 1u64 << 30, "compressed_sha256": "a".repeat(64),
+        }));
+    }
+    recalculate(&mut result);
+    result
+}
+
+fn recalculate(value: &mut Value) {
+    let entries = value["entries"].as_array_mut().unwrap();
+    entries.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    let (mut offset, mut installed) = (0u64, 0u64);
+    for entry in entries {
+        entry["offset"] = json!(offset);
+        offset += entry["compressed_size"].as_u64().unwrap();
+        installed += entry["size"].as_u64().unwrap();
+    }
+    value["size"] = json!(offset);
+    value["installed_size"] = json!(installed);
+}
+
+fn valid_speech(value: Value) -> bool {
+    serde_json::from_value::<Index>(value).is_ok_and(|index| speech_expected(&index).is_ok())
+}
+
+#[test]
+fn speech_index_requires_only_the_complete_pinned_component_shapes() {
+    let good = speech_index();
+    assert!(valid_speech(good.clone()));
+    assert!(!valid(good.clone()));
+    assert!(!valid_speech(index()));
+
+    for missing in [
+        "py/pythonw.exe",
+        "tts/model.safetensors",
+        "tts/alba.safetensors",
+        "tts/tokenizer.json",
+    ] {
+        let mut changed = good.clone();
+        changed["entries"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|entry| entry["path"] != missing);
+        recalculate(&mut changed);
+        assert!(!valid_speech(changed), "{missing}");
+    }
+    for extra in ["tts/extra", "tts/nested/extra", "stt/extra", "llm/extra"] {
+        let mut changed = good.clone();
+        let mut entry = changed["entries"][0].clone();
+        entry["path"] = json!(extra);
+        changed["entries"].as_array_mut().unwrap().push(entry);
+        recalculate(&mut changed);
+        assert!(!valid_speech(changed), "{extra}");
+    }
+    let mut changed = good;
+    changed["profile"] = json!("T1");
+    assert!(!valid_speech(changed));
+}
+
+#[test]
+fn speech_verification_pins_index_and_checks_installed_bytes() {
+    let f = Fixture::new();
+    let root = f.home.join("speech");
+    let value = speech_index();
+    for entry in value["entries"].as_array().unwrap() {
+        let name = entry["path"].as_str().unwrap();
+        let data = match name {
+            "py/Lib/.libs/script (dev)+.tmpl" => b"".as_slice(),
+            "py/pythonw.exe" => b"python",
+            "tts/alba.safetensors" => b"voice",
+            "tts/model.safetensors" => b"model",
+            "tts/tokenizer.json" => b"tokenizer",
+            _ => panic!("unexpected fixture path"),
+        };
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+    let bytes = serde_json::to_vec(&value).unwrap();
+    let path = f.home.join("speech-index.json");
+    fs::write(&path, &bytes).unwrap();
+    let pin = hex(&Sha256::digest(&bytes));
+    assert_eq!(speech_until(&root, &path, &pin, || Ok(())).unwrap(), 5);
+    assert!(runner(&root, &path, &pin).is_err());
+    assert!(speech_until(&root, &path, &"0".repeat(64), || Ok(())).is_err());
+    fs::write(root.join("tts/model.safetensors"), b"MODEL").unwrap();
+    assert!(speech_until(&root, &path, &pin, || Ok(())).is_err());
+    fs::write(root.join("tts/model.safetensors"), b"model").unwrap();
+    fs::remove_file(root.join("tts/tokenizer.json")).unwrap();
+    assert!(speech_until(&root, &path, &pin, || Ok(())).is_err());
+    fs::write(root.join("tts/tokenizer.json"), b"tokenizer").unwrap();
+    fs::write(root.join("tts/extra"), b"extra").unwrap();
+    assert!(speech_until(&root, &path, &pin, || Ok(())).is_err());
+}
+
 #[test]
 fn only_complete_v1_t1_objects_with_consistent_sizes_and_ranges() {
     assert!(valid(index()));

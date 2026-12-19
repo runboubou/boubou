@@ -91,13 +91,17 @@ fn safe_name(name: &str) -> bool {
 // None marks a directory, files carry the expected size and digest.
 type Tree<'a> = HashMap<&'a str, Option<(u64, &'a str)>>;
 
+fn expected(index: &Index) -> Result<Tree<'_>> {
+    expected_for(index, "T1", &["py", "llm", "model", "stt", "tts", "vad"])
+}
+
 // Check aliases at every level, including parents
 // spelled differently by two otherwise distinct file names.
-fn expected(index: &Index) -> Result<Tree<'_>> {
+fn expected_for<'a>(index: &'a Index, profile: &str, required: &[&str]) -> Result<Tree<'a>> {
     ensure!(
         index.extra.is_empty()
             && index.version == 1
-            && index.profile == "T1"
+            && index.profile == profile
             && digest(&index.sha256)
     );
     let mut tree = HashMap::new();
@@ -129,7 +133,7 @@ fn expected(index: &Index) -> Result<Tree<'_>> {
             .checked_add(entry.size)
             .context("Installed size overflow")?;
     }
-    ensure!(components == HashSet::from(["py", "llm", "model", "stt", "tts", "vad"]));
+    ensure!(components == required.iter().copied().collect());
     ensure!(offset == index.size && installed == index.installed_size);
     let mut unique = HashSet::new();
     ensure!(
@@ -413,6 +417,30 @@ pub(super) fn decision_until(
     Ok(package.files.len())
 }
 
+fn speech_expected(index: &Index) -> Result<Tree<'_>> {
+    let tree = expected_for(index, "speech", &["py", "tts"])?;
+    let required = [
+        "py/pythonw.exe",
+        "tts/model.safetensors",
+        "tts/alba.safetensors",
+        "tts/tokenizer.json",
+    ];
+    ensure!(
+        required
+            .iter()
+            .all(|path| matches!(tree.get(path), Some(Some(_))))
+    );
+    ensure!(
+        index
+            .entries
+            .iter()
+            .filter(|entry| entry.path.starts_with("tts/"))
+            .count()
+            == 3
+    );
+    Ok(tree)
+}
+
 pub(crate) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
     runner_until(root, index, pin, || Ok(()))
 }
@@ -422,6 +450,25 @@ pub(super) fn runner_until(
     index: &Path,
     pin: &str,
     check: impl Fn() -> Result<()>,
+) -> Result<usize> {
+    verify_until(root, index, pin, check, false)
+}
+
+pub(super) fn speech_until(
+    root: &Path,
+    index: &Path,
+    pin: &str,
+    check: impl Fn() -> Result<()>,
+) -> Result<usize> {
+    verify_until(root, index, pin, check, true)
+}
+
+fn verify_until(
+    root: &Path,
+    index: &Path,
+    pin: &str,
+    check: impl Fn() -> Result<()>,
+    speech: bool,
 ) -> Result<usize> {
     check()?;
     ensure!(
@@ -449,14 +496,20 @@ pub(super) fn runner_until(
     check()?;
     let index: Index =
         serde_json::from_slice(&bytes).context(Unverified("Cannot parse the T1 index."))?;
-    let tree = expected(&index).context(Unverified("Invalid T1 index."))?;
+    let tree = if speech {
+        speech_expected(&index).context(Unverified("Invalid speech index."))?
+    } else {
+        expected(&index).context(Unverified("Invalid T1 index."))?
+    };
     #[cfg(windows)]
     local(root).context(Unverified("Expected a local T1 runner."))?;
     let result = check_tree(root, tree, &check);
     check()?;
-    result.context(Unverified(
-        "The installed T1 runner does not match the index.",
-    ))?;
+    result.context(Unverified(if speech {
+        "The installed speech runner does not match the index."
+    } else {
+        "The installed T1 runner does not match the index."
+    }))?;
     Ok(index.entries.len())
 }
 

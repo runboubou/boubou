@@ -1,6 +1,9 @@
 """Prepare the private Windows speech pipeline before importing its backends."""
 
+import asyncio
 import hashlib
+import hmac
+import json
 import logging
 import os
 import stat
@@ -110,3 +113,177 @@ def prepare(*, pocket_dir=None, vad_dir=None):
     if vad_dir is not None:
         vad.install(silero, graph)
     return s2s_pipeline
+
+
+def speech_app(directory, key, *, voices=None):
+    """Build the private, speech-only CPU app from the three pinned Pocket files."""
+    directory = Path(directory).absolute()
+    prepare(pocket_dir=directory)
+    from pocket_tts import TTSModel
+    import boubou_pocket_api
+    import boubou_voice
+
+    model = TTSModel.load_model(language=pocket.LANGUAGE)
+    model.to("cpu")
+    if model.sample_rate != 24000 or model.has_voice_cloning is not False:
+        raise ValueError("Expected 24 kHz Pocket TTS without voice cloning")
+    state = model.get_state_for_audio_prompt(directory / "alba.safetensors")
+    if voices is None:
+        return boubou_pocket_api.private_app(key, model, state, boubou_voice)
+    return boubou_pocket_api.private_app(key, model, state, boubou_voice, voices=voices)
+
+
+SPEECH_MAX_WAITERS = 8
+SPEECH_QUEUE_TIMEOUT = 30
+SPEECH_MAX_BODY = 64 * 1024
+SPEECH_BODY_TIMEOUT = 15
+
+
+def public_speech_app(private, key, port):
+    """Expose the selected speech API on the owner's loopback listener."""
+    authority = f"127.0.0.1:{port}".encode("ascii")
+    seat = asyncio.Lock()
+    admitted = 0
+
+    async def reply(send, status, value):
+        body = json.dumps(value, separators=(",", ":")).encode("utf-8")
+        await send({"type": "http.response.start", "status": status, "headers": [
+            (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+            (b"cache-control", b"no-store"),
+        ]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def error(send, status, code, message):
+        await reply(send, status, {"error": {
+            "type": "server_error" if status >= 500 else "invalid_request_error",
+            "code": code, "param": None, "message": message,
+        }})
+
+    async def dispatch(scope, receive, send):
+        nonlocal admitted
+        if scope["type"] == "websocket":
+            return await send({"type": "websocket.close", "code": 1008})
+        if scope["type"] != "http":
+            return await private(scope, receive, send)
+
+        headers = scope["headers"]
+        values = lambda name: [v for k, v in headers if k.lower() == name]
+        hosts, origins = values(b"host"), values(b"origin")
+        if hosts != [authority] or len(origins) > 1 or (
+            origins and origins[0] != b"http://" + authority
+        ):
+            return await error(send, 403, "invalid_request", "Use the local service address.")
+        auth = values(b"authorization")
+        if len(auth) != 1 or not hmac.compare_digest(auth[0], b"Bearer " + key):
+            return await error(send, 401, "invalid_api_key", "Use the service API key.")
+        if values(b"boubou-runner-key"):
+            return await error(send, 400, "ambiguous_credentials", "Send the API key only once.")
+
+        path, method = scope["path"], scope["method"]
+        if (method, path) in (("POST", "/v1/audio/transcriptions"), ("GET", "/v1/realtime")):
+            return await error(send, 400, "unsupported_profile",
+                               "This service only supports speech.")
+        if (method, path) == ("GET", "/v1/models"):
+            return await reply(send, 200, {"object": "list", "data": [{"id": "boubou", "object": "model",
+                                                                        "owned_by": "boubou"}]})
+        if (method, path) == ("GET", "/v1/audio/voices"):
+            return await reply(send, 200, {"voices": [{
+                "id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}],
+            }]})
+        if (method, path) == ("GET", "/v1/capabilities"):
+            return await reply(send, 200, {
+                "object": "boubou.capabilities", "api_version": 1,
+                "state": "busy" if admitted else "idle", "profile": "modular",
+                "profile_id": "pocket-tts:english_2026-10", "model": "boubou",
+                "components": {"stt": None, "llm": None, "tts": "pocket-tts:english_2026-10"},
+                "queue": {"max_waiters": SPEECH_MAX_WAITERS,
+                          "max_wait_seconds": SPEECH_QUEUE_TIMEOUT},
+                "speech": {"ready": True, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
+                           "stream": True, "strict_voice": True, "voice_selection": False,
+                           "default_voice": "alba", "max_input_chars": 4096,
+                           "max_body_bytes": SPEECH_MAX_BODY},
+                "transcription": None, "realtime": None,
+            })
+        if (method, path) != ("POST", "/v1/audio/speech"):
+            return await error(send, 404, "not_found", "Check the API path and access key.")
+
+        if admitted >= 1 + SPEECH_MAX_WAITERS:
+            return await error(send, 503, "queue_full", "Wait for the current request to finish.")
+        admitted += 1
+        acquired = False
+        try:
+            try:
+                async with asyncio.timeout(SPEECH_QUEUE_TIMEOUT):
+                    await seat.acquire()
+                    acquired = True
+            except TimeoutError:
+                return await error(send, 503, "queue_timeout", "Wait for the current request to finish.")
+
+            body = bytearray()
+            try:
+                async with asyncio.timeout(SPEECH_BODY_TIMEOUT):
+                    while True:
+                        message = await receive()
+                        if message["type"] == "http.disconnect":
+                            return
+                        chunk = message.get("body", b"")
+                        if len(body) + len(chunk) > SPEECH_MAX_BODY:
+                            return await error(send, 413, "body_too_large", "Send at most 65536 bytes.")
+                        body.extend(chunk)
+                        if not message.get("more_body", False):
+                            break
+            except TimeoutError:
+                return await error(send, 408, "upload_timeout", "Finish the upload within 15 seconds.")
+
+            forwarded = dict(scope)
+            forwarded["headers"] = [(k, v) for k, v in headers if k.lower() != b"authorization"]
+            forwarded["headers"].append((b"boubou-runner-key", key))
+            first = True
+
+            async def replay():
+                nonlocal first
+                if first:
+                    first = False
+                    return {"type": "http.request", "body": bytes(body), "more_body": False}
+                return await receive()
+
+            return await private(forwarded, replay, send)
+        finally:
+            if acquired:
+                seat.release()
+            admitted -= 1
+
+    return dispatch
+
+
+def serve_speech(sock, stop, directory, key):
+    """Run the private speech app until its owner stops this process."""
+    if stop.is_set():
+        return
+    disabled = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        private = speech_app(directory, key, voices={"alba": None})
+        if stop.is_set():
+            return
+        app = public_speech_app(private, key, sock.getsockname()[1])
+        import uvicorn
+
+        class Server(uvicorn.Server):
+            async def on_tick(self, counter):
+                if stop.is_set():
+                    self.should_exit = True
+                return await super().on_tick(counter)
+
+        config = uvicorn.Config(
+            app, workers=1, ws="none", proxy_headers=False, forwarded_allow_ips=[],
+            log_config=None, access_log=False, server_header=False, timeout_graceful_shutdown=2,
+        )
+        server = Server(config)
+        server.run(sockets=[sock])
+        if not stop.is_set() and (not server.started or not server.should_exit):
+            raise RuntimeError
+    except (Exception, SystemExit):
+        raise RuntimeError("The Windows speech service failed") from None
+    finally:
+        logging.disable(disabled)

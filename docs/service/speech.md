@@ -30,6 +30,22 @@ On Linux, this speech-only mode uses Pocket on CPU and does not require an NVIDI
 
 After the first successful start, stop it and add `--offline` to restart using the prepared runtime and model files. Omitting `--apis speech` leaves the existing full-model behavior unchanged.
 
+## Windows installed speech runner
+
+On Windows x64, build the CLI with `cargo build --locked --target x86_64-pc-windows-msvc --bin boubou`.
+With an already installed speech runner and its trusted `index.json` SHA-256, run:
+
+```powershell
+boubou.exe serve pocket-tts:english_2026-10 --apis speech --headless --local --require-key `
+  --runner 'C:\path\to\runner' --index 'C:\path\to\index.json' --index-sha256 '<trusted-sha256>'
+```
+
+This mode uses only the installed files and does not download assets; `--offline` is also accepted.
+The ready lines give the loopback address and a temporary, current-user-only API key file.
+Read the key from that file for authenticated requests; do not print it. The file is removed when
+the service stops. The Windows voice ID is `alba`. This mode does not provide transcription,
+Realtime or a phone page. No public Windows download is claimed.
+
 ## Speech and transcription service
 
 On Apple Silicon or x86-64 Linux with glibc 2.39 or later, the same locked Pocket English preset can serve speech and file transcription together:

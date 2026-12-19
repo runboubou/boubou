@@ -39,7 +39,7 @@ static STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
 /// A flag that is set once the console asks this process to end.
 #[cfg(windows)]
-pub(super) fn watch() -> Result<Arc<AtomicBool>> {
+pub(in crate::windows) fn watch() -> Result<Arc<AtomicBool>> {
     let stop = STOP.get_or_init(Default::default).clone();
     // SAFETY: `handler` is a function of this program, valid until it ends.
     ensure!(

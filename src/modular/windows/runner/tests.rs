@@ -322,6 +322,13 @@ fn cancelled_start_does_not_read_an_index_or_claim_a_runner() {
         Arc::new(AtomicBool::new(true)),
     );
     assert_eq!(result.unwrap_err().to_string(), "T1 startup cancelled.");
+    let result = owner.start_speech(
+        Path::new("."),
+        Path::new("absent"),
+        "",
+        Arc::new(AtomicBool::new(true)),
+    );
+    assert_eq!(result.unwrap_err().to_string(), "T1 startup cancelled.");
     assert!(owner.check().is_err());
     owner.stop().unwrap();
 }
@@ -364,6 +371,18 @@ fn handoff_uses_the_selected_adapter_and_new_independent_keys() {
     assert!(record[111..] == [0xab; 628]);
     let standalone = Endpoint::new(address, false).unwrap();
     assert!(standalone.handoff(Adapter::new(1, 0).unwrap(), [0; 628])[79..111] == [0; 32]);
+}
+
+#[test]
+fn speech_handoff_contains_only_port_key_and_socket_share() {
+    let endpoint = Endpoint::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 0x1234)), false).unwrap();
+    let record = endpoint.speech_handoff([0xab; 628]);
+    assert_eq!(&record[..4], b"BBS1");
+    assert_eq!(&record[4..13], &[0; 9]);
+    assert_eq!(&record[13..15], &[0x34, 0x12]);
+    assert_eq!(&record[15..79], endpoint.runner_key.as_bytes());
+    assert_eq!(&record[79..111], &[0; 32]);
+    assert_eq!(&record[111..], &[0xab; 628]);
 }
 
 #[test]

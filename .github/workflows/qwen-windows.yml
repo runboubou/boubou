@@ -4,6 +4,15 @@ on:
   pull_request:
     paths:
       - 'packaging/qwen/voice.py'
+      - 'packaging/qwen/pocket_speech.py'
+      - '.github/scripts/check_windows_selected_speech.py'
+      - '.github/scripts/test_windows_selected_speech.py'
+      - 'src/bin/boubou/main.rs'
+      - 'src/modular/windows/selected.rs'
+      - 'src/modular/windows/runner.rs'
+      - 'src/modular/windows/runner/key_file.rs'
+      - 'src/modular/windows/runner/process.rs'
+      - 'src/modular/windows/verify.rs'
       - 'packaging/qwen/boubou_*.py'
       - 'packaging/qwen/test_actions.py'
       - 'packaging/qwen/windows/**'
@@ -44,6 +53,17 @@ jobs:
         run: '& "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B packaging/qwen/test_actions.py'
       - name: Stage the public English Pocket TTS files
         run: python -B packaging/qwen/windows/build_pocket.py "$env:RUNNER_TEMP\tts"
+      - name: Check installed speech-only CLI on Windows
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target x86_64-pc-windows-msvc
+          rustup default stable
+          cargo build --locked --target x86_64-pc-windows-msvc --bin boubou
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = (Resolve-Path "target/x86_64-pc-windows-msvc/debug/boubou.exe").Path
+          python -B .github/scripts/test_windows_selected_speech.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B .github/scripts/check_windows_selected_speech.py $exe "$env:RUNNER_TEMP\Moved 语音" "$env:RUNNER_TEMP\tts"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Stage Silero and Smart Turn for CPU speech detection
         run: python -B packaging/qwen/windows/build_vad.py "$env:RUNNER_TEMP\vad"
       - name: Read aloud and detect speech offline after relocation and restart

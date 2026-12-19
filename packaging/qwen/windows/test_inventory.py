@@ -207,6 +207,8 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(entries["llm/LICENSE-llama.cpp"]["source"], build_llama.LICENSE_URL)
         self.assertEqual(entries["py/deps.zip"]["packed"], {"h11-1-py3-none-any.whl": 1})
         self.assertEqual(entries["py/Lib/site-packages/boubou_voice.py"]["source"], "packaging/qwen/voice.py")
+        self.assertEqual(entries["py/Lib/site-packages/boubou_pocket_api.py"]["source"],
+                         "packaging/qwen/pocket_speech.py")
         for name in ("boubou_actions.py", "boubou_decision.py"):
             self.assertEqual(entries[f"py/Lib/site-packages/{name}"]["source"], f"packaging/qwen/{name}")
         self.assertEqual(entries["stt/tokenizer.model"]["owner"], "nano_parakeet-1-py3-none-any.whl")

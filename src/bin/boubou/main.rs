@@ -35,6 +35,26 @@ fn main() -> std::process::ExitCode {
     #[derive(Parser)]
     #[command(name = "boubou", bin_name = "boubou", version)]
     enum Cli {
+        /// Serve the installed Pocket speech profile locally.
+        Serve {
+            model: String,
+            #[arg(long)]
+            apis: String,
+            #[arg(long, required = true)]
+            headless: bool,
+            #[arg(long, required = true)]
+            local: bool,
+            #[arg(long, required = true)]
+            require_key: bool,
+            #[arg(long)]
+            runner: PathBuf,
+            #[arg(long)]
+            index: PathBuf,
+            #[arg(long)]
+            index_sha256: String,
+            #[arg(long)]
+            offline: bool,
+        },
         /// Check an unpacked Windows T1 runner offline.
         Verify {
             runner: PathBuf,
@@ -61,6 +81,33 @@ fn main() -> std::process::ExitCode {
     }
 
     let (runner, index, index_sha256, decision_model) = match Cli::try_parse() {
+        Ok(Cli::Serve {
+            model,
+            apis,
+            headless: _,
+            local: _,
+            require_key: _,
+            runner,
+            index,
+            index_sha256,
+            offline: _,
+        }) => {
+            if model != "pocket-tts:english_2026-10" || apis != "speech" {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Use the Pocket English profile with --apis speech."
+                );
+                return ExitCode::from(2);
+            }
+            return match windows::selected::serve(&runner, &index, &index_sha256) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) if error.is::<windows::runner::Cancelled>() => ExitCode::from(130),
+                Err(error) => {
+                    let _ = writeln!(std::io::stderr(), "boubou: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Ok(Cli::Verify {
             runner,
             index,
@@ -88,7 +135,7 @@ fn main() -> std::process::ExitCode {
             // Parser errors can include the argument that failed.
             let _ = writeln!(
                 std::io::stderr(),
-                "Usage: boubou verify <RUNNER> <INDEX> --index-sha256 <DIGEST> [--decision-model <DIR>]\n       boubou run <RUNNER> <INDEX> --index-sha256 <DIGEST> [--game-folder <FOLDER>]..."
+                "Usage: boubou verify <RUNNER> <INDEX> --index-sha256 <DIGEST> [--decision-model <DIR>]\n       boubou run <RUNNER> <INDEX> --index-sha256 <DIGEST> [--game-folder <FOLDER>]...\n       boubou serve pocket-tts:english_2026-10 --apis speech --headless --local --require-key --runner <DIR> --index <FILE> --index-sha256 <DIGEST> [--offline]"
             );
             return ExitCode::from(2);
         }
