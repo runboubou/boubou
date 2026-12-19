@@ -556,7 +556,7 @@ impl Drop for Backend {
 mod tests {
     use super::*;
     use crate::profiles::{DEFAULT, OMNI};
-    use std::{os::unix::fs::PermissionsExt, sync::atomic::Ordering};
+    use std::sync::atomic::Ordering;
 
     // Use a real child so the kernel must identify the launcher's exec'd peer.
     const SERVER: &str = r#"#!/usr/bin/env python3
@@ -618,9 +618,7 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
                     .as_nanos()
             ));
             fs::create_dir(&path).unwrap();
-            let server = path.join("server");
-            fs::write(&server, SERVER).unwrap();
-            fs::set_permissions(server, fs::Permissions::from_mode(0o700)).unwrap();
+            crate::test_support::write_program(&path.join("server"), SERVER);
             fs::write(path.join("mode"), mode).unwrap();
             Self(path)
         }
