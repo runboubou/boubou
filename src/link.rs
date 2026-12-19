@@ -471,17 +471,6 @@ impl Link {
         acted
     }
 
-    /// Starts on a file no game has written to lately, left by a game that has quit: the epoch
-    /// of its last hello stays closed.
-    pub fn start_closed(&mut self, contents: &str) {
-        self.inherited = None;
-        let hello = last_hello(&lines(contents));
-        self.started = hello.is_some();
-        if let Some(hello) = hello {
-            self.opened = hello.e;
-        }
-    }
-
     fn open(&mut self, message: Message, now: Instant, handled: u64) {
         self.close("a new epoch started");
         self.opened.clone_from(&message.e);
@@ -2590,10 +2579,9 @@ impl Game {
                 {
                     *seen = Some(stamp);
                     let contents = String::from_utf8_lossy(&contents);
-                    // A running game writes every second, even while paused.
-                    if !link.started && stamp.1.elapsed().is_ok_and(|age| age > SILENT) {
-                        link.start_closed(&contents);
-                    } else {
+                    // A running game writes every second, even while paused. Until one does, an
+                    // older file may be left by a game that quit. It opens nothing.
+                    if link.started || !stamp.1.elapsed().is_ok_and(|age| age > SILENT) {
                         link.read(&contents, now);
                         // Only a fresh status may start the desktop's runner, and a waiting game
                         // may have quit after this one. Unless the file's time shows it is fresh,

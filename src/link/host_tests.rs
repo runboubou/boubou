@@ -1103,6 +1103,66 @@ fn a_game_that_waited_for_the_runner_talks_on_the_same_epoch() {
     }
 }
 
+/// One left by a game that quit stays closed. One that only stood still goes on.
+#[test]
+fn an_old_file_opens_nothing_until_a_game_writes_to_it() {
+    for (left, next) in [
+        (
+            vec![hello("k3h9x0qa"), status("k3h9x0qa", 2, 1)],
+            "m4j0y1rb",
+        ),
+        // BouBou never answered this hello, so the game repeats it.
+        (vec![hello("k3h9x0qa")], "k3h9x0qa"),
+    ] {
+        let mailbox = Mailbox::new();
+        mailbox.app(&left);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(mailbox.0.join("to_boubou.txt"))
+            .and_then(|file| file.set_modified(SystemTime::now() - 2 * SILENT))
+            .unwrap();
+        let (mut game, mut host) = waiting(&mailbox);
+        for _ in 0..3 {
+            game.tick_with(&mut host, false).unwrap();
+            assert!(game.link.epoch.is_none());
+        }
+        mailbox.app(&[hello(next)]);
+        until(&mut game, &mut host, &mailbox, |m| {
+            m["t"] == "welcome" && m["e"] == next
+        });
+    }
+}
+
+/// A game linked by an earlier BouBou stood still, and now writes on in its old epoch.
+#[test]
+fn a_game_that_stood_still_and_writes_on_sees_only_a_new_boot() {
+    let mailbox = Mailbox::new();
+    let turn = |s: u64| {
+        json!({"v": 1, "e": "k3h9x0qa", "s": s, "t": "turn", "id": format!("g{s}"), "gen": s,
+            "input": "Old.", "state": {}, "offered": []})
+    };
+    mailbox.app(&[hello("k3h9x0qa"), status("k3h9x0qa", 2, 1), turn(3)]);
+    mailbox.date(-2 * SILENT.as_millis() as i64);
+    let (mut game, mut host) = waiting(&mailbox);
+    for _ in 0..3 {
+        game.tick_with(&mut host, false).unwrap();
+    }
+    assert!(mailbox.host().iter().all(|m| m["b"].is_null()));
+    mailbox.app(&[status("k3h9x0qa", 4, 1), turn(5)]);
+    until(&mut game, &mut host, &mailbox, |m| m["b"].is_string());
+    for _ in 0..5 {
+        game.tick_with(&mut host, false).unwrap();
+    }
+    assert!(game.link.session().is_none());
+    assert!(mailbox.host().iter().all(|m| m["t"] != "say"));
+    assert!(host.sent.is_empty() && host.played.is_empty());
+    // Only a new epoch opens a session.
+    mailbox.app(&[hello("m4j0y1rb")]);
+    until(&mut game, &mut host, &mailbox, |m| {
+        m["t"] == "welcome" && m["e"] == "m4j0y1rb"
+    });
+}
+
 #[test]
 fn only_the_latest_epoch_of_this_boot_stops_waiting() {
     let welcomed = |epoch: &'static str| {
