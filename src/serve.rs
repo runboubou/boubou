@@ -287,13 +287,14 @@ pub enum Service {
     Liquid(&'static str),
     Modular(Api),
     Transcription(Api),
+    Speech(Api),
 }
 
 impl Service {
     fn api(&self) -> Option<&Api> {
         match self {
             Self::Liquid(_) => None,
-            Self::Modular(api) | Self::Transcription(api) => Some(api),
+            Self::Modular(api) | Self::Transcription(api) | Self::Speech(api) => Some(api),
         }
     }
 
@@ -304,7 +305,7 @@ impl Service {
     fn id(&self) -> &'static str {
         match self {
             Self::Liquid(id) => id,
-            Self::Modular(api) | Self::Transcription(api) => api.profile.id,
+            Self::Modular(api) | Self::Transcription(api) | Self::Speech(api) => api.profile.id,
         }
     }
 }
@@ -386,6 +387,16 @@ impl Api {
                 "max_message_bytes": MAX_MESSAGE
             });
         }
+        result
+    }
+
+    fn speech_capabilities(&self, state: &str) -> serde_json::Value {
+        let mut result = self.capabilities(state);
+        result["components"] = serde_json::json!({
+            "stt": null, "llm": null, "tts": crate::modular::POCKET_SPEECH_PROFILE
+        });
+        result["transcription"] = serde_json::Value::Null;
+        result["realtime"] = serde_json::Value::Null;
         result
     }
 
@@ -964,7 +975,8 @@ impl Door {
     pub fn open(options: &Options, cache: &Path, service: Service) -> Result<Self> {
         // A service listens on loopback only unless asked, so it needs no certificate or names
         // lookup.
-        let headless = options.headless || matches!(service, Service::Transcription(_));
+        let headless =
+            options.headless || matches!(service, Service::Transcription(_) | Service::Speech(_));
         let network = if headless {
             let found = network_address().filter(|_| options.lan);
             ensure!(
@@ -1814,6 +1826,7 @@ enum Refusal {
         require_key: bool,
     },
     TranscriptionOnly,
+    SpeechOnly,
     Busy,
     QueueFull,
     QueueTimeout,
@@ -1899,6 +1912,11 @@ impl Refusal {
                 "400 Bad Request",
                 "unsupported_profile",
                 "This service only supports file transcription. Restart boubou serve without --apis transcription to use speech or Realtime.",
+            ),
+            Self::SpeechOnly => (
+                "400 Bad Request",
+                "unsupported_profile",
+                "This service only supports speech. Restart boubou serve without --apis speech to use transcription or Realtime.",
             ),
             Self::Busy => (
                 "409 Conflict",
@@ -2085,6 +2103,11 @@ fn answer(
         {
             return refuse(Refusal::TranscriptionOnly, &mut stream);
         }
+        if matches!(desk.service, Service::Speech(_))
+            && matches!(route, Route::Transcriptions | Route::Realtime)
+        {
+            return refuse(Refusal::SpeechOnly, &mut stream);
+        }
         if desk.service.private_voice()
             && matches!(route, Route::Voices | Route::Speech | Route::Realtime)
         {
@@ -2108,6 +2131,9 @@ fn answer(
                     Service::Transcription(api) => {
                         return json(&api.transcription_capabilities(state).to_string());
                     }
+                    Service::Speech(api) => {
+                        return json(&api.speech_capabilities(state).to_string());
+                    }
                     Service::Liquid(id) => id,
                 };
                 let snapshot = serde_json::json!({
@@ -2130,6 +2156,9 @@ fn answer(
                 Route::Voices,
                 Service::Modular(Api {
                     voices: Some(list), ..
+                })
+                | Service::Speech(Api {
+                    voices: Some(list), ..
                 }),
             ) => return json(list),
             (
@@ -2137,7 +2166,8 @@ fn answer(
                 Service::Modular(Api { voices: None, .. }),
             ) => unreachable!("Refused above"),
             (Route::Speech | Route::Transcriptions, Service::Modular(api))
-            | (Route::Transcriptions, Service::Transcription(api)) => {
+            | (Route::Transcriptions, Service::Transcription(api))
+            | (Route::Speech, Service::Speech(api)) => {
                 let end = if let Some(post) = upload::Post::new(api, path, &parsed) {
                     if post.too_large() {
                         return refuse(Refusal::BodyTooLarge, &mut stream);
@@ -2178,7 +2208,9 @@ fn answer(
                 };
             }
             (Route::Realtime, Service::Modular(api)) => api,
-            (_, Service::Transcription(_)) => unreachable!("Refused above"),
+            (_, Service::Transcription(_)) | (_, Service::Speech(_)) => {
+                unreachable!("Refused above")
+            }
         };
         // Only ask about a robot that can use this run's Realtime voice.
         let mut early = Vec::new();
@@ -3262,6 +3294,157 @@ mod tests {
             drop(reservation);
             fs::remove_dir_all(cache).unwrap();
         }
+    }
+
+    #[test]
+    fn speech_only_gateway_preserves_access_and_relays_speech() {
+        let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+        runner.set_nonblocking(true).unwrap();
+        let reservation = Arc::new(socket2::Socket::from(runner.try_clone().unwrap()));
+        let catalog = r#"{"voices":[{"id":"default","name":"Alba","languages":[{"code":"en","title":"English"}]}]}"#;
+        let mut api = offers(runner.local_addr().unwrap()).unwrap();
+        api.reservation = Arc::downgrade(&reservation);
+        api.voices = Some(catalog.into());
+        api.profile.id = crate::modular::POCKET_SPEECH_PROFILE;
+        let cache = cache();
+        let (door, links) =
+            Door::bind(0, &cache, None, Service::Speech(api), None, true, true).unwrap();
+        let link = &links.here;
+        let public_key = key(link);
+        let host = address(link);
+        let get = |path: &str| {
+            request(
+                link,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {public_key}\r\n\r\n"
+                ),
+            )
+        };
+        let json = |response: &str| -> serde_json::Value {
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        let capabilities = json(&get("/v1/capabilities"));
+        assert_eq!(
+            capabilities["components"],
+            serde_json::json!({"stt": null, "llm": null, "tts": crate::modular::POCKET_SPEECH_PROFILE})
+        );
+        assert_eq!(capabilities["transcription"], serde_json::Value::Null);
+        assert_eq!(capabilities["realtime"], serde_json::Value::Null);
+        assert_eq!(
+            capabilities["speech"],
+            serde_json::json!({
+                "ready": true, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
+                "stream": true, "strict_voice": true, "voice_selection": false,
+                "default_voice": "default", "max_input_chars": MAX_INPUT_CHARS,
+                "max_body_bytes": upload::MAX_SPEECH_BODY
+            })
+        );
+        assert_eq!(
+            capabilities["queue"],
+            serde_json::json!({"max_waiters": MAX_WAITING, "max_wait_seconds": QUEUE_WAIT.as_secs()})
+        );
+        assert_eq!(
+            json(&get("/v1/audio/voices")),
+            serde_json::from_str::<serde_json::Value>(catalog).unwrap()
+        );
+        assert_eq!(json(&get("/v1/models"))["data"][0]["id"], MODEL);
+        for (method, path, extra) in [
+            (
+                "POST",
+                "/v1/audio/transcriptions",
+                "Content-Length: invalid\r\n",
+            ),
+            ("GET", "/v1/realtime", UPGRADE),
+        ] {
+            let headers = if path == "/v1/realtime" {
+                extra.replace("localhost", host)
+            } else {
+                format!("Host: {host}\r\n{extra}")
+            };
+            for (credential, status, code) in [
+                ("wrong", 401, "invalid_api_key"),
+                (public_key, 400, "unsupported_profile"),
+            ] {
+                let response = request(
+                    link,
+                    &format!(
+                        "{method} {path} HTTP/1.1\r\n{headers}Authorization: Bearer {credential}\r\n\r\n"
+                    ),
+                );
+                api_refusal(&response, status, code);
+            }
+        }
+        let unauthorized = request(
+            link,
+            &format!(
+                "POST /v1/audio/speech HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer wrong\r\nContent-Length: 0\r\n\r\n"
+            ),
+        );
+        api_refusal(&unauthorized, 401, "invalid_api_key");
+        assert!(request(link, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404 "));
+        assert_eq!(runner.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        let (sent, received) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match runner.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("fake runner accept failed: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            sent.send(fixed_post(&stream)).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\npcm")
+                .unwrap();
+        });
+        let body = r#"{"input":"Hello.","voice":"default"}"#;
+        let response = request(
+            link,
+            &format!(
+                "POST /v1/audio/speech HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {public_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(response.ends_with("pcm"));
+        let upstream =
+            String::from_utf8(received.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+        assert!(upstream.contains(&format!("Boubou-Runner-Key: {RUNNER_KEY}\r\n")));
+        assert!(!upstream.contains(public_key));
+        assert!(!upstream.to_ascii_lowercase().contains("authorization:"));
+        assert!(upstream.ends_with(body));
+        worker.join().unwrap();
+        drop(door);
+        drop(reservation);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn speech_only_open_uses_headless_lifecycle_without_flag() {
+        let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        let options = Options {
+            port: 0,
+            local: false,
+            require_key: false,
+            self_signed: false,
+            headless: false,
+            lan: false,
+        };
+        let service = Service::Speech(offers(runner.local_addr().unwrap()).unwrap());
+        let door = Door::open(&options, &cache, service).unwrap();
+        assert!(door.headless);
+        assert!(!door.approvals_active);
+        drop(door);
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]

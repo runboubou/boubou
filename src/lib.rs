@@ -64,6 +64,7 @@ struct Cli {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum ServeApis {
     Transcription,
+    Speech,
 }
 
 #[derive(Subcommand)]
@@ -116,7 +117,8 @@ enum Action {
     Serve {
         #[arg(value_parser = profiles::value_parser())]
         model: profiles::Model,
-        /// Serve only the selected API instead of the full voice model.
+        /// Serve only transcription or speech on Apple Silicon, using the corresponding locked preset.
+        /// Speech uses pocket-tts:english_2026-10 with the default Alba voice.
         #[arg(long, value_enum)]
         apis: Option<ServeApis>,
         /// Use cached assets only. Never download or check for updates.
@@ -353,10 +355,7 @@ fn run() -> Result<()> {
         .context("Cannot find a cache directory. Set BOUBOU_HOME or --cache-dir.")?;
     // A built-in server has no reason to open or migrate anyone's recordings.
     let needs_library = match &cli.command {
-        Some(Action::Serve {
-            apis: Some(ServeApis::Transcription),
-            ..
-        }) => false,
+        Some(Action::Serve { apis: Some(_), .. }) => false,
         Some(Action::Serve { model, voice, .. }) => model.library_voice(voice.as_deref()),
         _ => true,
     };
@@ -674,16 +673,22 @@ fn run() -> Result<()> {
             decision_model,
             pipeline,
         } => {
-            if apis == Some(ServeApis::Transcription) {
+            if let Some(api) = apis {
                 let door = if offline { door.offline() } else { door };
-                return modular::serve_transcription(&cache, offline, &door, &*interrupted()?)
-                    .or_else(|error| {
-                        if error.is::<Cancelled>() {
-                            Ok(())
-                        } else {
-                            Err(error)
-                        }
-                    });
+                let stopped = interrupted()?;
+                let result = match api {
+                    ServeApis::Transcription => {
+                        modular::serve_transcription(&cache, offline, &door, &stopped)
+                    }
+                    ServeApis::Speech => modular::serve_speech(&cache, offline, &door, &stopped),
+                };
+                return result.or_else(|error| {
+                    if error.is::<Cancelled>() {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                });
             }
             let headless = door.headless();
             ensure!(
@@ -774,23 +779,26 @@ fn validate_serve_apis(cli: &Cli, apple_silicon: bool) -> Result<()> {
         !pipeline
             .iter()
             .any(|arg| arg == "--apis" || arg.starts_with("--apis=")),
-        "Put --apis transcription before pipeline options."
+        "Put --apis before pipeline options."
     );
-    if apis.is_none() {
+    let Some(api) = apis else {
         return Ok(());
-    }
+    };
+    let (name, profile) = match api {
+        ServeApis::Transcription => ("transcription", modular::WHISPER_PROFILE),
+        ServeApis::Speech => ("speech", modular::POCKET_SPEECH_PROFILE),
+    };
     ensure!(
         apple_silicon,
-        "--apis transcription requires a Mac with Apple silicon."
+        "--apis {name} requires a Mac with Apple silicon."
     );
     ensure!(
-        matches!(model, profiles::Model::Modular(id) if *id == modular::WHISPER_PROFILE),
-        "--apis transcription requires model {}.",
-        modular::WHISPER_PROFILE
+        matches!(model, profiles::Model::Modular(id) if *id == profile),
+        "--apis {name} requires model {profile}."
     );
     ensure!(
         voice.is_none() && language.is_none() && !decision_model && pipeline.is_empty(),
-        "--apis transcription cannot use --voice, --language, --decision-model, or pipeline options."
+        "--apis {name} cannot use --voice, --language, --decision-model, or pipeline options."
     );
     Ok(())
 }
@@ -1594,6 +1602,85 @@ mod tests {
                     .to_string()
                     .contains("before pipeline"),
                 "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn speech_api_cli_validation() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                ["boubou", "serve", profiles::DEFAULT.id]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let mut cli = parse(&["--apis", "speech"]).unwrap();
+        assert!(
+            validate_serve_apis(&cli, false)
+                .unwrap_err()
+                .to_string()
+                .contains("--apis speech")
+        );
+        assert!(
+            validate_serve_apis(&cli, true)
+                .unwrap_err()
+                .to_string()
+                .contains(modular::POCKET_SPEECH_PROFILE)
+        );
+        let Some(Action::Serve { model, .. }) = &mut cli.command else {
+            unreachable!()
+        };
+        *model = profiles::Model::Modular(modular::POCKET_SPEECH_PROFILE);
+        assert!(validate_serve_apis(&cli, true).is_ok());
+        if profiles::Model::all().any(|model| model.id() == modular::POCKET_SPEECH_PROFILE) {
+            let cli = Cli::try_parse_from([
+                "boubou",
+                "serve",
+                modular::POCKET_SPEECH_PROFILE,
+                "--apis",
+                "speech",
+            ])
+            .unwrap();
+            assert!(validate_serve_apis(&cli, true).is_ok());
+        }
+        for args in [
+            vec!["--voice", "alba"],
+            vec!["--language", "en"],
+            vec!["--decision-model"],
+            vec!["--stt", "whisper"],
+        ] {
+            let mut cli = parse(&[&["--apis", "speech"][..], &args].concat()).unwrap();
+            let Some(Action::Serve { model, .. }) = &mut cli.command else {
+                unreachable!()
+            };
+            *model = profiles::Model::Modular(modular::POCKET_SPEECH_PROFILE);
+            assert!(
+                validate_serve_apis(&cli, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cannot use"),
+                "{args:?}"
+            );
+        }
+        for args in [
+            vec!["--apis", "speech,transcription"],
+            vec!["--apis", "speech", "--apis", "speech"],
+            vec!["--apis", "unknown"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        for arg in ["--apis", "--apis=speech"] {
+            let args = if arg == "--apis" {
+                vec!["--stt", "whisper", arg, "speech"]
+            } else {
+                vec!["--stt", "whisper", arg]
+            };
+            assert!(
+                validate_serve_apis(&parse(&args).unwrap(), true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("before pipeline")
             );
         }
     }

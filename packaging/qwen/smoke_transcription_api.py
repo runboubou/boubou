@@ -152,8 +152,12 @@ def inventory(cache, expected):
     return actual
 
 
-def ready_port(line, cache):
-    match = READY.search(line)
+def ready_port(line, cache, profile=PROFILE):
+    pattern = READY if profile == PROFILE else re.compile(
+        rf"Ready\. Serving {re.escape(profile)} at http://([^/:\s]+):([0-9]+)/v1\. "
+        r"Apps read the API key from (.+)\."
+    )
+    match = pattern.search(line)
     require(match is not None, "invalid ready line")
     host, port, key_path = match.groups()
     try:
@@ -232,8 +236,8 @@ def exercise(port, key, wav):
 
 
 @contextlib.contextmanager
-def service(executable, cache, offline):
-    args = [str(executable), "--cache-dir", str(cache), "serve", PROFILE, "--apis", "transcription", "--headless", "--require-key", "--local", "--port", "0"]
+def service(executable, cache, offline, *, profile=PROFILE, api="transcription"):
+    args = [str(executable), "--cache-dir", str(cache), "serve", profile, "--apis", api, "--headless", "--require-key", "--local", "--port", "0"]
     if offline:
         args.append("--offline")
     env = os.environ.copy()
@@ -255,7 +259,7 @@ def service(executable, cache, offline):
                     line, pending = pending.split(b"\n", 1)
                     if b"Ready. Serving" in line:
                         try:
-                            events.put_nowait(ready_port(line.decode("utf-8", "replace"), cache))
+                            events.put_nowait(ready_port(line.decode("utf-8", "replace"), cache, profile))
                         except SmokeError:
                             events.put_nowait(None)
                 if len(pending) > 16384:

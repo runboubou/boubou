@@ -84,15 +84,25 @@ impl Channel {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum PrivateApi {
+    Transcription,
+    Speech,
+}
+
+#[derive(Clone, Copy)]
 enum LaunchMode {
     PositionalAddress,
-    Transcription,
+    Private(PrivateApi),
 }
 
 // A single deadline covers the connect, every partial write and the entire status line.
-fn transcription_ready(mut stream: TcpStream, key: &str, deadline: Instant) -> bool {
+fn private_ready(mut stream: TcpStream, key: &str, deadline: Instant, api: PrivateApi) -> bool {
+    let path = match api {
+        PrivateApi::Transcription => "/v1/audio/transcriptions",
+        PrivateApi::Speech => "/v1/audio/speech",
+    };
     let request = format!(
-        "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\n\
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\n\
          Content-Length: 0\r\nContent-Type: application/octet-stream\r\n\
          Connection: close\r\nBoubou-Runner-Key: {key}\r\n\r\n"
     );
@@ -200,15 +210,36 @@ exec "$@" </dev/null
     }
 
     pub(super) fn start_transcription(
+        command: Command,
+        patience: Duration,
+        stopped: &AtomicBool,
+    ) -> Result<Self> {
+        Self::start_private(command, patience, stopped, PrivateApi::Transcription)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "The speech launcher is not yet exposed by the public service."
+    )]
+    pub(super) fn start_speech(
+        command: Command,
+        patience: Duration,
+        stopped: &AtomicBool,
+    ) -> Result<Self> {
+        Self::start_private(command, patience, stopped, PrivateApi::Speech)
+    }
+
+    fn start_private(
         mut command: Command,
         patience: Duration,
         stopped: &AtomicBool,
+        api: PrivateApi,
     ) -> Result<Self> {
         let channel = Channel::new(&mut command)?;
         let (server, _) = Self::spawn(
             command,
             Some(channel),
-            LaunchMode::Transcription,
+            LaunchMode::Private(api),
             patience,
             stopped,
         )?;
@@ -327,7 +358,7 @@ exec "$@" </dev/null
             // The port opens once the models are loaded.
             let probe_deadline = match mode {
                 LaunchMode::PositionalAddress => Instant::now() + Duration::from_millis(200),
-                LaunchMode::Transcription => {
+                LaunchMode::Private(_) => {
                     ensure!(
                         Instant::now() < deadline,
                         "The modular voice runner did not become ready within {} seconds.{}",
@@ -339,22 +370,20 @@ exec "$@" </dev/null
             };
             let remaining = match mode {
                 LaunchMode::PositionalAddress => Duration::from_millis(200),
-                LaunchMode::Transcription => {
-                    probe_deadline.saturating_duration_since(Instant::now())
-                }
+                LaunchMode::Private(_) => probe_deadline.saturating_duration_since(Instant::now()),
             };
             if !remaining.is_zero()
                 && let Ok(stream) = TcpStream::connect_timeout(&address, remaining)
             {
                 let ready = match mode {
                     LaunchMode::PositionalAddress => true,
-                    LaunchMode::Transcription => {
+                    LaunchMode::Private(api) => {
                         let probe = stream.try_clone()?;
-                        transcription_ready(probe, &server.channel()?.key, probe_deadline)
+                        private_ready(probe, &server.channel()?.key, probe_deadline, api)
                     }
                 };
                 if ready {
-                    if matches!(mode, LaunchMode::Transcription) {
+                    if matches!(mode, LaunchMode::Private(_)) {
                         crate::check_cancel(stopped)?;
                         ensure!(
                             Instant::now() < deadline,
@@ -377,7 +406,7 @@ exec "$@" </dev/null
             );
             thread::sleep(match mode {
                 LaunchMode::PositionalAddress => Duration::from_millis(200),
-                LaunchMode::Transcription => deadline
+                LaunchMode::Private(_) => deadline
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(200)),
             });
@@ -748,11 +777,85 @@ mod tests {
             });
             let stream = TcpStream::connect(address).unwrap();
             assert_eq!(
-                transcription_ready(stream, "test-key", Instant::now() + Duration::from_secs(1)),
+                private_ready(
+                    stream,
+                    "test-key",
+                    Instant::now() + Duration::from_secs(1),
+                    PrivateApi::Transcription
+                ),
                 expected
             );
             peer.join().unwrap();
         }
+    }
+
+    #[test]
+    fn speech_probe_checks_path_key_and_refuses_wrong_status() {
+        for (status, expected) in [
+            ("HTTP/1.1 415 Unsupported Media Type\r\n", true),
+            ("HTTP/1.1 403 Forbidden\r\n", false),
+            ("HTTP/1.1 404 Not Found\r\n", false),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert_eq!(
+                    request,
+                    b"POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Type: application/octet-stream\r\nConnection: close\r\nBoubou-Runner-Key: test-key\r\n\r\n"
+                );
+                stream.write_all(status.as_bytes()).unwrap();
+            });
+            let stream = TcpStream::connect(address).unwrap();
+            assert_eq!(
+                private_ready(
+                    stream,
+                    "test-key",
+                    Instant::now() + Duration::from_secs(1),
+                    PrivateApi::Speech
+                ),
+                expected
+            );
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn speech_start_uses_inherited_channel_without_address_arguments() {
+        let mut command = Server::command("python3");
+        command.args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+import os, socket, sys, time
+assert len(sys.argv) == 1
+with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
+    key = pipe.read()
+listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
+listener.listen()
+with listener.accept()[0] as peer:
+    request = b""
+    while not request.endswith(b"\r\n\r\n"):
+        request += peer.recv(1)
+    assert request.startswith(b"POST /v1/audio/speech HTTP/1.1\r\n")
+    assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
+    peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
+time.sleep(10)
+"#,
+        ]);
+        let server =
+            Server::start_speech(command, Duration::from_secs(5), &AtomicBool::new(false)).unwrap();
+        drop(server);
     }
 
     #[test]
@@ -775,10 +878,11 @@ mod tests {
             });
             let stream = TcpStream::connect(address).unwrap();
             let began = Instant::now();
-            assert!(!transcription_ready(
+            assert!(!private_ready(
                 stream,
                 "test-key",
-                began + Duration::from_millis(120)
+                began + Duration::from_millis(120),
+                PrivateApi::Transcription,
             ));
             assert!(began.elapsed() < Duration::from_millis(600));
             peer.join().unwrap();

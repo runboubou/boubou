@@ -203,8 +203,12 @@ fn cold_and_warm_private_transcription() {
     let files = crate::modular::model_files(crate::modular::WHISPER_PROFILE, &dir)
         .expect("invalid model manifest");
     let owners = vec![crate::modular::WHISPER_PROFILE.to_owned()];
-    let selected = crate::modular::selected_model_files(&files, &owners, true)
-        .expect("invalid Whisper inventory");
+    let selected = crate::modular::selected_model_files(
+        &files,
+        &owners,
+        crate::modular::Preparation::WhisperOnly,
+    )
+    .expect("invalid Whisper inventory");
     let expected: BTreeSet<PathBuf> = selected.iter().map(|file| file.path.clone()).collect();
     assert_eq!(expected.len(), 10, "expected ten Whisper files");
 
