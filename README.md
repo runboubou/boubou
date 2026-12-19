@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://runboubou.com/download/"><img src="assets/install.svg" width="112" height="40" alt="Install BouBou" /></a>&nbsp;&nbsp;
-  <a href="https://discord.gg/SPz5v4Qf86"><img src="assets/discord.svg" width="128" height="40" alt="Join Discord" /></a>
+  <a href="https://discord.gg/boubou"><img src="assets/discord.svg" width="128" height="40" alt="Join Discord" /></a>
 </p>
 
 <p align="center">
