@@ -100,10 +100,10 @@ The desktop app can answer games with the same runner:
 .\target\x86_64-pc-windows-msvc\debug\boubou-desktop.exe --runner .\runner --index .\t1\index.json --index-sha256 $pin
 ```
 
-It starts the runner at once, out of sight, and stays in the notification
-area. A game that says hello while the runner loads is told to wait, then
-links. The app has no microphone or talk key yet, so the game's typed and tool
-turns are the whole conversation, and replies play on the default output.
+It stays in the notification area and starts the runner, out of sight, when a
+game says hello. The game is told to wait while the runner loads, then links.
+The app has no microphone or talk key yet, so the game's typed and tool turns
+are the whole conversation, and replies play on the default output.
 `--game-folder <FOLDER>` works as for `boubou run`.
 
 Only one BouBou per user answers games. A second launch of the app shows the
@@ -111,11 +111,11 @@ first. If `boubou run` already answers games when the app starts, the app
 starts no runner and does not take over later. A `boubou run` started after
 the app loads a second runner that answers no game.
 
-The app shows no errors yet. With options that are incomplete or wrong, it
-starts without a runner. If a game gets no answer, quit the app and run
-`boubou run` with the same arguments to see why. Quit stops the runner, which
-can take a few seconds after the icon goes. Start with Windows starts the app
-without a runner.
+If a game gets no answer, open the menu. It says whether the options are
+incomplete or wrong, another BouBou answers games, or this one stopped
+answering them, and what to do. `boubou run` with the same arguments shows
+the details. Quit stops the runner, which can take a few seconds after the
+icon goes. Start with Windows starts the app without a runner.
 
 ### Optional action decisions
 

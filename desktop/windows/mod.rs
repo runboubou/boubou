@@ -1,17 +1,19 @@
 //! The Windows owner. It claims this user's desktop lock before touching anything else, so a
 //! second launch only asks the first one to show itself. It turns Start with Windows on at the
 //! first launch, then waits in the notification area until Quit. Given a developer's runner, it
-//! also answers games with it until Quit.
+//! also answers games with it until Quit. When it can't, its menu says why.
 
 mod icon;
 mod startup;
 mod tray;
 
+use crate::windows::console::{self, Trouble};
 use clap::Parser;
 use std::{
     fs::{self, File, OpenOptions},
     io,
     os::windows::fs::OpenOptionsExt,
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
@@ -25,8 +27,14 @@ use std::{
 
 pub fn main() -> ExitCode {
     // No console: standard handles may be closed, so failures only set the exit code.
-    // Options that don't parse are ignored, so the app still starts as before.
-    let runner = Developer::try_parse().ok().and_then(Developer::into_runner);
+    // With options that don't parse the app still starts, and its menu says how to correct them.
+    let runner = match Developer::try_parse() {
+        Ok(developer) => developer.into_runner(),
+        Err(_) => {
+            tray::explain(Trouble::Options);
+            None
+        }
+    };
     let _owner = match data_folder().and_then(|folder| Owner::claim(&folder)) {
         Ok(Some(owner)) => owner,
         // Another BouBou already runs for this user: show it instead.
@@ -113,15 +121,20 @@ impl GameLink {
         let thread = thread::Builder::new()
             .name("game link".into())
             .spawn(move || {
-                // No console to report to. `boubou run` with the same runner shows why it fails.
-                let _ = crate::windows::console::serve(
-                    &runner.root,
-                    &runner.index,
-                    &runner.pin,
-                    runner.game_folders,
-                    flag,
-                    typed,
-                );
+                // Without the catch, a panic would leave the menu quiet and games unanswered.
+                let served = panic::catch_unwind(AssertUnwindSafe(|| {
+                    console::serve(
+                        &runner.root,
+                        &runner.index,
+                        &runner.pin,
+                        runner.game_folders,
+                        flag,
+                        typed,
+                    )
+                }));
+                if let Err(trouble) = served.unwrap_or(Err(Trouble::Failed)) {
+                    tray::explain(trouble);
+                }
             })?;
         Ok(Self {
             stop,

@@ -5,10 +5,11 @@ use super::{
     icon,
     startup::{self, Keys, Startup},
 };
+use crate::windows::console::Trouble;
 use std::{
     io, mem, ptr,
     sync::{
-        OnceLock,
+        Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
@@ -29,12 +30,12 @@ use windows_sys::Win32::{
             AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
             DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
             GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-            GetWindowThreadProcessId, HICON, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_GRAYED,
-            MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-            RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL, SetForegroundWindow,
-            TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-            TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL,
-            WNDCLASSEXW, WS_OVERLAPPED,
+            GetWindowThreadProcessId, HICON, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_DISABLED,
+            MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+            RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL,
+            SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
+            TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+            WM_ENDSESSION, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
         },
     },
 };
@@ -56,6 +57,8 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// While the menu is open, its loop still dispatches messages; a second request does nothing.
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// Why games get no answer. Any thread may set it, and the menu reads it each time it opens.
+static TROUBLE: Mutex<Option<Trouble>> = Mutex::new(None);
 
 /// What opened the menu decides where focus goes when it is dismissed.
 #[derive(Clone, Copy)]
@@ -64,6 +67,11 @@ enum From {
     Icon,
     /// A second launch, which hands focus back to the window the person was using.
     Launch,
+}
+
+/// From now on the menu says why games get no answer. Nothing opens by itself.
+pub(super) fn explain(trouble: Trouble) {
+    *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner) = Some(trouble);
 }
 
 /// Shows the icon and runs the message loop until Quit or the end of the session.
@@ -193,8 +201,8 @@ unsafe extern "system" fn procedure(
     }
 }
 
-/// The compact menu: the name, Start with Windows, then Quit. Escape or a click elsewhere
-/// dismisses it.
+/// The compact menu: the name, why games get no answer if they don't, Start with Windows, then
+/// Quit. Escape or a click elsewhere dismisses it.
 unsafe fn show_menu(window: HWND, at: POINT, from: From) {
     if MENU_OPEN.swap(true, Ordering::Relaxed) {
         return;
@@ -211,7 +219,12 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         if menu.is_null() {
             return;
         }
-        let name = wide("BouBou");
+        let trouble = *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
+        // The state goes in the column right of the tab, where other menus show shortcut keys.
+        let name = wide(match trouble {
+            Some(_) => "BouBou\tNeeds attention",
+            None => "BouBou",
+        });
         let quit = wide("Quit BouBou");
         let start = wide("Start with Windows");
         // Read each time, so a change in Windows Startup apps shows at once.
@@ -223,6 +236,12 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             0
         };
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, name.as_ptr());
+        if let Some(trouble) = trouble {
+            for line in [trouble.cause(), trouble.advice()] {
+                // Nothing to choose, but not grayed, so it stays easy to read.
+                AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, wide(line).as_ptr());
+            }
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(
             menu,
