@@ -120,19 +120,23 @@ def inventory(directory):
 
 
 def unpack(pair, root, *, profile="speech"):
-    require(profile in ("speech", "transcription"), "unexpected index profile")
+    require(profile in ("speech", "transcription", "speech-transcription"), "unexpected index profile")
     index_bytes = (pair / "index.json").read_bytes()
     index = json.loads(index_bytes)
     require(index["version"] == 1 and index["profile"] == profile, "unexpected index profile")
     entries = index["entries"]
     names = [entry["path"] for entry in entries]
-    component = "tts" if profile == "speech" else "stt"
-    require(len(names) == len(set(names)) and {n.split("/", 1)[0] for n in names} == {"py", component},
+    components = {"speech": {"py", "tts"}, "transcription": {"py", "stt"},
+                  "speech-transcription": {"py", "tts", "stt"}}[profile]
+    require(len(names) == len(set(names)) and {n.split("/", 1)[0] for n in names} == components,
             "unexpected index components")
-    selected = ({"tts/" + name for name in pocket.FILES} if profile == "speech" else
-                {"stt/manifest.json", "stt/model.safetensors", "stt/tokenizer.model"})
-    require("py/pythonw.exe" in names and {n for n in names if n.startswith(component + "/")} == selected,
-            "unexpected speech index" if profile == "speech" else "unexpected transcription index")
+    if "tts" in components:
+        require("py/pythonw.exe" in names and {n for n in names if n.startswith("tts/")} ==
+                {"tts/" + name for name in pocket.FILES}, "unexpected speech index")
+    if "stt" in components:
+        require("py/pythonw.exe" in names and {n for n in names if n.startswith("stt/")} ==
+                {"stt/manifest.json", "stt/model.safetensors", "stt/tokenizer.model"},
+                "unexpected transcription index")
     for entry in entries:
         parts = entry["path"].split("/")
         require(len(parts) >= 2 and all(part not in ("", ".", "..") and
