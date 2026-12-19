@@ -1,16 +1,18 @@
 # Speech-only service
 
-On an Apple Silicon Mac, the locked `pocket-tts:english_2026-10` preset can serve English speech with the Alba voice without preparing STT or LLM model files:
+On an Apple Silicon Mac or x86-64 Linux with glibc 2.39 or newer, the locked `pocket-tts:english_2026-10` preset can serve English speech with the Alba voice without preparing STT or LLM model files:
 
 ```sh
 boubou serve pocket-tts:english_2026-10 --apis speech --headless --local --require-key
 ```
 
-Wait for `Ready.` The line gives the loopback API address and owner-only key file path; it does not print the key. In Bash, use those values below (the defaults are shown). The key is read directly into the request header, not printed:
+Wait for `Ready.` The line gives the loopback API address and owner-only key file path; it does not print the key. In Bash, use those values below (the default address is shown). The key is read directly into the request header, not printed:
 
 ```bash
 API='http://127.0.0.1:2682/v1'
-KEY_FILE="$HOME/Library/Caches/boubou/serve/key"
+# macOS: "$HOME/Library/Caches/boubou/serve/key"
+# Linux: "${XDG_CACHE_HOME:-$HOME/.cache}/boubou/serve/key"
+KEY_FILE='/path/from/ready/line'
 
 curl -fsS -H @<(printf 'Authorization: Bearer '; cat "$KEY_FILE"; printf '\n') \
   "$API/capabilities"
@@ -23,6 +25,8 @@ curl -fsS -H @<(printf 'Authorization: Bearer '; cat "$KEY_FILE"; printf '\n') \
 ```
 
 The `default` voice ID selects Alba. Capabilities report Pocket TTS and null for the unloaded STT and LLM; file transcription and Realtime are unavailable. The service listens on loopback by default; see [running Boubou as a service](../service.md) for network access and authentication policy.
+
+On Linux, this speech-only mode uses Pocket on CPU and does not require an NVIDIA driver; the full Linux service still requires one. The shared Linux runtime archive is downloaded on first preparation, but speech-only does not download STT or LLM weights. Transcription-only and combined API modes remain Apple Silicon-only.
 
 After the first successful start, stop it and add `--offline` to restart using the prepared runtime and model files. Omitting `--apis speech` leaves the existing full-model behavior unchanged.
 

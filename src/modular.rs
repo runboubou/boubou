@@ -60,6 +60,13 @@ impl Host {
             Self::Cuda { .. } => "cuda.py",
         }
     }
+
+    fn speech_entry(&self) -> &'static str {
+        match self {
+            Self::Mac { .. } => self.entry(),
+            Self::Cuda { .. } => "pocket_speech.py",
+        }
+    }
 }
 
 impl Runner {
@@ -145,6 +152,32 @@ fn glibc_version() -> Result<(u32, u32, u32)> {
 
 // Runs before any download, so an unsupported computer does not fetch gigabytes first.
 fn check_host(runner: &Runner) -> Result<()> {
+    check_host_for(runner, Preparation::Full)
+}
+
+fn check_linux_requirements(
+    min_glibc: &str,
+    min_nvidia_driver: &str,
+    preparation: Preparation,
+    installed_glibc: (u32, u32, u32),
+    driver: impl FnOnce() -> Result<String>,
+) -> Result<()> {
+    ensure!(
+        installed_glibc >= version(min_glibc)?,
+        "This modular runtime requires glibc {min_glibc} or later, for example Ubuntu 24.04."
+    );
+    if preparation != Preparation::PocketSpeech {
+        let text = driver()?;
+        let driver = nvidia_driver(&text).context("Cannot read the NVIDIA driver version")?;
+        ensure!(
+            version(driver)? >= version(min_nvidia_driver)?,
+            "The modular runtime requires NVIDIA driver {min_nvidia_driver} or later, but {driver} is loaded. Update the driver and retry."
+        );
+    }
+    Ok(())
+}
+
+fn check_host_for(runner: &Runner, preparation: Preparation) -> Result<()> {
     match &runner.host {
         Host::Mac { min_macos } => {
             ensure!(
@@ -160,21 +193,27 @@ fn check_host(runner: &Runner) -> Result<()> {
             min_nvidia_driver,
             min_glibc,
         } => {
-            ensure!(
-                cfg!(all(target_os = "linux", target_arch = "x86_64")),
-                "This modular runtime requires x86-64 Linux with an NVIDIA GPU."
-            );
-            ensure!(
-                glibc_version()? >= version(min_glibc)?,
-                "This modular runtime requires glibc {min_glibc} or later, for example Ubuntu 24.04."
-            );
-            let text = fs::read_to_string("/proc/driver/nvidia/version")
-                .context("The modular runtime on Linux requires an NVIDIA GPU, and no NVIDIA driver is loaded.")?;
-            let driver = nvidia_driver(&text).context("Cannot read the NVIDIA driver version")?;
-            ensure!(
-                version(driver)? >= version(min_nvidia_driver)?,
-                "The modular runtime requires NVIDIA driver {min_nvidia_driver} or later, but {driver} is loaded. Update the driver and retry."
-            );
+            if preparation == Preparation::PocketSpeech {
+                ensure!(
+                    cfg!(all(target_os = "linux", target_arch = "x86_64")),
+                    "Pocket speech requires x86-64 Linux."
+                );
+            } else {
+                ensure!(
+                    cfg!(all(target_os = "linux", target_arch = "x86_64")),
+                    "This modular runtime requires x86-64 Linux with an NVIDIA GPU."
+                );
+            }
+            check_linux_requirements(
+                min_glibc,
+                min_nvidia_driver,
+                preparation,
+                glibc_version()?,
+                || {
+                    fs::read_to_string("/proc/driver/nvidia/version")
+                        .context("The modular runtime on Linux requires an NVIDIA GPU, and no NVIDIA driver is loaded.")
+                },
+            )?;
         }
     }
     Ok(())
@@ -218,13 +257,6 @@ fn verified_models(
 enum Preparation {
     Full,
     WhisperOnly,
-    #[cfg_attr(
-        not(any(all(target_os = "macos", target_arch = "aarch64"), test)),
-        allow(
-            dead_code,
-            reason = "The Pocket launcher is available only on Apple Silicon."
-        )
-    )]
     PocketSpeech,
     SpeechTranscription,
 }
@@ -301,9 +333,7 @@ fn check_selection_host(host: &Host, preparation: Preparation) -> Result<()> {
             Preparation::WhisperOnly => {
                 anyhow::bail!("Whisper-only preparation requires the macOS modular runtime.")
             }
-            Preparation::PocketSpeech => {
-                anyhow::bail!("Pocket speech preparation requires the macOS modular runtime.")
-            }
+            Preparation::PocketSpeech => {}
             Preparation::SpeechTranscription => {
                 anyhow::bail!(
                     "Speech and transcription preparation requires the macOS modular runtime."
@@ -328,7 +358,7 @@ fn prepare_selected(
     let dir = release_dir()?;
     let runner = runner(&dir)?;
     check_selection_host(&runner.host, preparation)?;
-    check_host(&runner)?;
+    check_host_for(&runner, preparation)?;
     let root = cache.join("qwen");
     integrity::safe_destination(cache, Path::new("qwen/install.lock"))?;
     let _lock = assets::preparation_lock(&root)?;
@@ -347,14 +377,16 @@ fn prepare_selected(
         }
         Ok(())
     };
-    if preparation != Preparation::SpeechTranscription {
+    let select_before_runtime = preparation == Preparation::SpeechTranscription
+        || (preparation == Preparation::PocketSpeech && matches!(runner.host, Host::Cuda { .. }));
+    if !select_before_runtime {
         prefetch_runtime()?;
     }
     let files = model_files(id, &dir)?;
     let owner_ids = owners(id, voices);
     let selected = selected_model_files(&files, &owner_ids, preparation)?;
-    // Reject an invalid combined receipt before runtime or model prefetch.
-    if preparation == Preparation::SpeechTranscription {
+    // Reject invalid combined and Linux speech receipts before runtime or model prefetch.
+    if select_before_runtime {
         prefetch_runtime()?;
     }
     prefetch_models(&selected, &root, offline)?;
@@ -397,7 +429,11 @@ fn transcription_command(
     )
 }
 
-#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    test
+))]
 fn private_command(
     installed: &Path,
     entry: &Path,
@@ -445,7 +481,11 @@ fn start_transcription(
     Server::start_transcription(command, Duration::from_secs(300), stopped)
 }
 
-#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    test
+))]
 fn start_speech(
     cache: &Path,
     offline: bool,
@@ -465,7 +505,7 @@ fn start_speech(
     check_selection_host(&host, Preparation::PocketSpeech)?;
     let command = private_command(
         &installed,
-        &dir.join(host.entry()),
+        &dir.join(host.speech_entry()),
         cache,
         &paths,
         chat::PrivateApi::Speech,
@@ -594,12 +634,19 @@ pub(crate) fn serve_speech_transcription(
     anyhow::bail!("--apis speech,transcription requires a Mac with Apple silicon.")
 }
 
-#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    test
+))]
 fn speech_catalog() -> String {
     json!({"voices": [{"id": "default", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}]}).to_string()
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 pub(crate) fn serve_speech(
     cache: &Path,
     offline: bool,
@@ -622,14 +669,17 @@ pub(crate) fn serve_speech(
     result
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+)))]
 pub(crate) fn serve_speech(
     _cache: &Path,
     _offline: bool,
     _options: &crate::serve::Options,
     _stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
-    anyhow::bail!("--apis speech requires a Mac with Apple silicon.")
+    anyhow::bail!("--apis speech requires Apple Silicon or x86-64 Linux.")
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2116,6 +2166,106 @@ except (TimeoutError, OSError):
     }
 
     #[test]
+    fn linux_speech_uses_private_entry_and_exact_pinned_assets() {
+        let host = Host::Cuda {
+            min_nvidia_driver: "580.65.06".into(),
+            min_glibc: "2.39".into(),
+        };
+        let mac = Host::Mac {
+            min_macos: "15".into(),
+        };
+        assert_eq!(host.speech_entry(), "pocket_speech.py");
+        assert_eq!(host.entry(), "cuda.py");
+        assert_eq!(mac.speech_entry(), "mac.py");
+        let installed = Path::new("/installed");
+        let entry = Path::new("/package/qwen").join(host.speech_entry());
+        let cache = Path::new("/cache");
+        let paths: Vec<_> = POCKET_SPEECH_INVENTORY.iter().map(PathBuf::from).collect();
+        let command = private_command(installed, &entry, cache, &paths, chat::PrivateApi::Speech);
+        let args: Vec<_> = command.get_args().collect();
+        let mut expected = vec![
+            installed.join("bin/python3").into_os_string(),
+            "-I".into(),
+            "-B".into(),
+            entry.into_os_string(),
+            "serve-speech".into(),
+            cache.join("qwen").into_os_string(),
+        ];
+        expected.extend(paths.iter().map(|path| path.as_os_str().to_owned()));
+        assert!(
+            args.ends_with(
+                &expected
+                    .iter()
+                    .map(|arg| arg.as_os_str())
+                    .collect::<Vec<_>>()
+            )
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux_speech_checks_the_actual_host_and_glibc() -> Result<()> {
+        let mut runner: Runner = serde_json::from_value(json!({
+            "size": 1, "sha256": "a".repeat(64), "tree_sha256": "a".repeat(64),
+            "min_nvidia_driver": "580.65.06", "min_glibc": "0"
+        }))?;
+        check_host_for(&runner, Preparation::PocketSpeech)?;
+        let Host::Cuda { min_glibc, .. } = &mut runner.host else {
+            unreachable!()
+        };
+        *min_glibc = "9999.0".into();
+        assert!(
+            check_host_for(&runner, Preparation::PocketSpeech)
+                .unwrap_err()
+                .to_string()
+                .contains("glibc 9999.0")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn linux_cpu_speech_requires_glibc_but_only_full_requires_driver() -> Result<()> {
+        check_linux_requirements(
+            "2.39",
+            "580.65.06",
+            Preparation::PocketSpeech,
+            (2, 39, 0),
+            || panic!("CPU-only speech must not inspect the NVIDIA driver"),
+        )?;
+        let error = check_linux_requirements(
+            "2.39",
+            "580.65.06",
+            Preparation::PocketSpeech,
+            (2, 38, 0),
+            || panic!("glibc must be checked first"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("glibc 2.39"));
+        for preparation in [
+            Preparation::Full,
+            Preparation::WhisperOnly,
+            Preparation::SpeechTranscription,
+        ] {
+            let error =
+                check_linux_requirements("2.39", "580.65.06", preparation, (2, 39, 0), || {
+                    anyhow::bail!("no NVIDIA driver")
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains("no NVIDIA driver"));
+            assert!(
+                check_linux_requirements("2.39", "580.65.06", preparation, (2, 39, 0), || {
+                    Ok("NVRM version: 575.57.08".into())
+                })
+                .is_err()
+            );
+            check_linux_requirements("2.39", "580.65.06", preparation, (2, 39, 0), || {
+                Ok("NVRM version: 580.65.06".into())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn speech_command_preserves_prepared_paths_and_is_offline() {
         let installed = Path::new("/installed runtime");
         let entry = Path::new("/package/qwen/mac.py");
@@ -3242,7 +3392,7 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
         check_selection_host(&mac, Preparation::Full)?;
         check_selection_host(&cuda, Preparation::Full)?;
         assert!(check_selection_host(&cuda, Preparation::WhisperOnly).is_err());
-        assert!(check_selection_host(&cuda, Preparation::PocketSpeech).is_err());
+        check_selection_host(&cuda, Preparation::PocketSpeech)?;
         assert!(check_selection_host(&cuda, Preparation::SpeechTranscription).is_err());
         Ok(())
     }

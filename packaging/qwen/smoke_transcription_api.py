@@ -54,22 +54,24 @@ def read_json(path):
         return json.load(file)
 
 
-def package(executable):
+def package(executable, *, platform="darwin-arm64"):
+    require(platform in ("darwin-arm64", "linux-x64"), "unsupported candidate platform")
     # npm's .bin/boubou points to boubou/cli.cjs; Node resolves the platform
     # package from its own node_modules or the containing node_modules.
     launcher = executable.resolve(strict=True)
     require(regular(launcher) and launcher.name == "cli.cjs", "expected the installed npm launcher")
     own = read_json(launcher.parent / "package.json")
-    require(own.get("name") == "boubou", "invalid launcher package")
+    require(own.get("name") == "boubou" and isinstance(own.get("version"), str) and own["version"], "invalid launcher package")
+    name = f"boubou-{platform}"
     for node_modules in (launcher.parent / "node_modules", launcher.parent.parent):
-        native = node_modules / "boubou-darwin-arm64"
+        native = node_modules / name
         if not (native / "package.json").is_file():
             continue
         metadata = read_json(native / "package.json")
-        require(metadata.get("name") == "boubou-darwin-arm64" and metadata.get("version") == own.get("version"), "platform package does not match launcher")
+        require(metadata.get("name") == name and metadata.get("version") == own["version"], "platform package does not match launcher")
         require(regular(native / "boubou"), "missing packaged native executable")
         return native / "qwen"
-    raise SmokeError("missing candidate Apple Silicon platform package")
+    raise SmokeError(f"missing candidate {platform} platform package")
 
 
 def selected_models(manifest, *, receipts=False):
@@ -116,7 +118,8 @@ def walk(root):
     return files, directories
 
 
-def cold_cache(cache, runtime):
+def cold_cache(cache, runtime, *, platform="darwin-arm64"):
+    require(platform in ("darwin-arm64", "linux-x64"), "unsupported candidate platform")
     require(cache.is_absolute() and cache.is_dir() and not cache.is_symlink(), "cache must be an existing absolute real directory")
     resolved = cache.resolve(strict=True)
     defaults = [Path.home() / "Library/Caches/boubou", Path.home() / ".cache/boubou"]
@@ -125,7 +128,12 @@ def cold_cache(cache, runtime):
     require(resolved != Path(resolved.anchor) and all(resolved != path.resolve() for path in defaults), "use an isolated cache, not the default cache")
     digest = runtime.get("sha256")
     size = runtime.get("size")
-    require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) and isinstance(size, int) and size > 0 and "min_macos" in runtime, "invalid Apple Silicon runner manifest")
+    require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) and type(size) is int and size > 0, "invalid runner manifest")
+    if platform == "darwin-arm64":
+        require("min_macos" in runtime and "min_glibc" not in runtime, "invalid Apple Silicon runner manifest")
+    else:
+        glibc = runtime.get("min_glibc")
+        require(isinstance(glibc, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", glibc) and "min_macos" not in runtime, "invalid Linux runner manifest")
     files, directories = walk(resolved)
     archive = f"qwen/runtimes/{digest}/runner.tar.gz"
     allowed_dirs = {"qwen", "qwen/runtimes", f"qwen/runtimes/{digest}"}
