@@ -1,6 +1,8 @@
 """Regression checks for the parts of the Windows desktop check that need no Windows."""
 import ctypes
+import errno
 import json
+import os
 from pathlib import Path
 import subprocess  # Before the stubs: finding msvcrt makes it expect Windows.
 import sys
@@ -41,3 +43,23 @@ class RetryTests(unittest.TestCase):
             # The file can change between two reads, so each poll reads it once.
             with patch.object(game, "answer", side_effect=["first", None]):
                 self.assertFalse(game.welcomed_again())
+
+
+class WriterLockTests(unittest.TestCase):
+    def test_only_a_held_lock_is_a_conflict(self):
+        denied = PermissionError(errno.EACCES, "Permission denied")
+        with tempfile.TemporaryDirectory() as data, patch.dict(os.environ, LOCALAPPDATA=data):
+            with patch.object(desktop.msvcrt, "locking", side_effect=denied), \
+                    self.assertRaises(BlockingIOError), desktop.another_boubou():
+                self.fail("The lock is held")
+            with patch.object(desktop.msvcrt, "locking", side_effect=OSError(errno.EBADF, "Bad")), \
+                    self.assertRaises(OSError) as raised, desktop.another_boubou():
+                self.fail("The lock cannot be tried")
+            self.assertNotIsInstance(raised.exception, BlockingIOError)
+            with patch("builtins.open", side_effect=denied), \
+                    self.assertRaises(PermissionError), desktop.another_boubou():
+                self.fail("The lock file cannot be opened")
+            # A failed release must not look like a held lock, or it would hide a free one.
+            with patch.object(desktop.msvcrt, "locking", side_effect=[None, denied]), \
+                    self.assertRaises(PermissionError), desktop.another_boubou():
+                raise AssertionError("The lock was free")

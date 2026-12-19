@@ -269,7 +269,11 @@ def another_boubou():
     folder = Path(os.environ["LOCALAPPDATA"], "boubou")
     folder.mkdir(exist_ok=True)
     with open(folder / "link.lock", "ab") as lock:
-        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except PermissionError as error:
+            # Opening the file can fail the same way, so a held lock gets its own error.
+            raise BlockingIOError("The mailbox writer lock is held") from error
         try:
             yield
         finally:
@@ -339,7 +343,7 @@ def check_troubles(exe, data, env):
     try:
         with another_boubou():
             raise AssertionError("The app must hold the mailbox writer lock while it answers")
-    except OSError:
+    except BlockingIOError:
         pass
     quiet(exe, env, owner, "after a retry that works")
     # A malformed digest says nothing about the files, so the menu blames none.
