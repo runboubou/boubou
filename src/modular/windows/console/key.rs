@@ -1,6 +1,7 @@
 //! The talk key (#181 §3.6): level samples of Right Ctrl become press, release
-//! and lost edges with conservative times, handed to the console in order. The
-//! Windows thread that reads the key supplies the samples.
+//! and lost edges with conservative times, handed to the console in order. A
+//! Windows key thread supplies the samples: `win` polls the key for `boubou
+//! run`, and `raw` follows raw keyboard input for the desktop app.
 
 use super::held::Edge;
 use std::sync::Arc;
@@ -236,6 +237,7 @@ impl Drop for Keys {
     }
 }
 
+pub(in crate::windows) mod raw;
 #[cfg(windows)]
 pub(in crate::windows) mod win;
 

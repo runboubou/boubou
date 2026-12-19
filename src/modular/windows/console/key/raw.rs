@@ -1,0 +1,185 @@
+//! Right Ctrl from raw keyboard input, for the desktop app (#181 §3.6). Raw
+//! input is on only while the caller allows it, such as while the linked game
+//! is in front. Right Ctrl is matched by its scan code and E0 prefix; every
+//! other key is dropped unread, and nothing is logged.
+
+use super::Sample;
+use std::time::Instant;
+
+/// Ctrl's scan code. Right Ctrl has the E0 prefix; Left Ctrl, and the Left
+/// Ctrl that AltGr sends, do not.
+const CONTROL: u16 = 0x1D;
+/// The code a keyboard sends once keystrokes were lost
+/// (`KEYBOARD_OVERRUN_MAKE_CODE`).
+const OVERRUN: u16 = 0xFF;
+/// `RI_KEY_BREAK`: the key went up.
+const BREAK: u16 = 1;
+/// `RI_KEY_E0`: the scan code had the E0 prefix.
+const E0: u16 = 2;
+/// `RI_KEY_E1`: the scan code had the E1 prefix, as Pause has.
+const E1: u16 = 4;
+/// Reads in a row that find the key up, with no report left, before its release
+/// counts as missed. The key state can run a little ahead of the reports.
+const MISSED_RELEASE: u8 = 3;
+
+/// What one keyboard report says about Right Ctrl.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::windows) enum Report {
+    Down,
+    Up,
+    /// Keystrokes may be missing, as after an overrun or a keyboard change.
+    Unknown,
+}
+
+/// Reads a report's scan code and flags. `None` for every key but Right Ctrl.
+pub(in crate::windows) fn decode(code: u16, flags: u16) -> Option<Report> {
+    if code == OVERRUN {
+        Some(Report::Unknown)
+    } else if code == CONTROL && flags & (E0 | E1) == E0 {
+        Some(if flags & BREAK == 0 {
+            Report::Down
+        } else {
+            Report::Up
+        })
+    } else {
+        None
+    }
+}
+
+/// This process's raw keyboard input.
+pub(in crate::windows) trait Keyboard {
+    /// Starts taking raw keyboard input, also while another app is in front.
+    /// False if Windows refuses.
+    fn start(&mut self) -> bool;
+    /// Stops taking raw keyboard input. False if Windows refuses, and it
+    /// stays on.
+    fn stop(&mut self) -> bool;
+    /// Right Ctrl is down, as Windows last saw it.
+    fn held(&self) -> bool;
+    /// The next Right Ctrl report taken in, oldest first.
+    fn take(&mut self) -> Option<Report>;
+}
+
+/// Follows Right Ctrl through raw keyboard reports, for `key::watch`.
+pub(in crate::windows) struct Reader<K> {
+    keyboard: K,
+    /// Raw input is on.
+    on: bool,
+    /// `down` has followed every report since a start. A pause ends this, even
+    /// if raw input could not be turned off.
+    following: bool,
+    down: bool,
+    /// The key state has agreed that the key is down since `down` last became
+    /// true. Until it does, it cannot say that a release was missed.
+    seen_down: bool,
+    /// Reads in a row that found a key believed down to be up.
+    up_reads: u8,
+}
+
+impl<K: Keyboard> Reader<K> {
+    pub(in crate::windows) fn new(keyboard: K) -> Self {
+        Self {
+            keyboard,
+            on: false,
+            following: false,
+            down: false,
+            seen_down: false,
+            up_reads: 0,
+        }
+    }
+
+    /// One read of the key. `allowed` is asked before the read and after it,
+    /// and raw input is on only while it holds. The read that starts raw input
+    /// counts from the next read, so a key already down needs a fresh press.
+    pub(in crate::windows) fn read(&mut self, allowed: &mut impl FnMut() -> bool) -> Sample {
+        let before = Instant::now();
+        let mut known = false;
+        if !allowed() {
+            self.following = false;
+            // A refused stop is tried again at the next read.
+            if self.on {
+                self.on = !self.keyboard.stop();
+            }
+            // Reports left from before say nothing about later reads.
+            self.drain();
+        } else if !self.following {
+            self.drain();
+            if self.keyboard.start() {
+                self.on = true;
+                self.following = true;
+                self.follow_key_state();
+            }
+        } else {
+            known = self.apply();
+        }
+        let eligible = known && allowed();
+        Sample {
+            eligible,
+            down: self.down,
+            before,
+            after: Instant::now(),
+        }
+    }
+
+    /// Applies reports up to the first change of level, so each change gets a
+    /// read of its own and a release never merges with the next press. False
+    /// if keystrokes may be missing, as also when the key state says a key
+    /// believed down is up: the reports left are dropped and the level comes
+    /// from the key state.
+    fn apply(&mut self) -> bool {
+        while let Some(report) = self.keyboard.take() {
+            let down = match report {
+                Report::Down => true,
+                Report::Up => false,
+                Report::Unknown => {
+                    self.drain();
+                    self.follow_key_state();
+                    return false;
+                }
+            };
+            if down != self.down {
+                self.down = down;
+                self.seen_down = down && self.keyboard.held();
+                self.up_reads = 0;
+                return true;
+            }
+        }
+        self.check_release()
+    }
+
+    /// Takes the level from the key state.
+    fn follow_key_state(&mut self) {
+        self.down = self.keyboard.held();
+        self.seen_down = self.down;
+        self.up_reads = 0;
+    }
+
+    /// False once a release went unreported, such as one another app's hook
+    /// swallowed. A key state that never showed this hold says nothing about
+    /// it.
+    fn check_release(&mut self) -> bool {
+        let held = self.down && self.keyboard.held();
+        self.seen_down |= held;
+        if held || !self.down || !self.seen_down {
+            self.up_reads = 0;
+            return true;
+        }
+        self.up_reads += 1;
+        if self.up_reads < MISSED_RELEASE {
+            return true;
+        }
+        self.down = false;
+        self.up_reads = 0;
+        false
+    }
+
+    fn drain(&mut self) {
+        while self.keyboard.take().is_some() {}
+    }
+}
+
+#[cfg(windows)]
+pub(in crate::windows) mod win;
+
+#[cfg(test)]
+mod tests;

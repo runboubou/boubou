@@ -1,6 +1,6 @@
 //! Reads Right Ctrl for `boubou run`. The developer console polls the key
-//! state while its window has focus. The player app is meant to take raw
-//! keyboard input instead (§3.6).
+//! state while its window has focus. The desktop app takes raw keyboard input
+//! instead, in `raw` (§3.6).
 
 use super::{Link, Sample, watch};
 use std::io;
