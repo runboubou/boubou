@@ -528,3 +528,70 @@ fn a_hole_where_the_closing_packet_belongs_loses_the_hold() {
         Outcome::Discarded(take.press, Some(CaptureError::InputUnavailable))
     );
 }
+
+/// A hold whose press opened the stream.
+fn begin_and_open(start: u64) -> Take {
+    let mut take = begin(start);
+    take.feeder.opened_by_press = true;
+    take
+}
+
+#[test]
+fn a_press_that_opened_the_stream_starts_at_its_first_packet() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 520, 1_500, false);
+    let mut take = begin_and_open(300);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(take.poll(1_450), Some(pcm(8_320, 14_080)));
+
+    // A stream that was open before the press has lost that audio.
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 520, 1_500, false);
+    let mut take = begin(300);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(
+        take.hold.poll(take.base + ms(1_450)),
+        Outcome::Discarded(take.press, Some(CaptureError::InputUnavailable))
+    );
+}
+
+#[test]
+fn only_the_first_packet_kept_may_start_after_the_press() {
+    // An xrun and a malformed packet before it do not count.
+    let capture = Capture::new(RATE, 1).unwrap();
+    capture.gap();
+    capture.write(&[0.5_f32, f32::NAN], stamp(at(500_000_000), 2));
+    record(&capture, 520, 1_500, false);
+    let mut take = begin_and_open(300);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(take.poll(1_450), Some(pcm(8_320, 14_080)));
+
+    let lost = |capture: &Capture, start: u64| {
+        let mut take = begin_and_open(start);
+        take.release(1_400);
+        take.feed(capture, Upto::Any, 1_450);
+        assert_eq!(
+            take.hold.poll(take.base + ms(1_450)),
+            Outcome::Discarded(take.press, Some(CaptureError::InputUnavailable))
+        );
+    };
+    // A hole right after it.
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 520, 540, false);
+    capture.gap();
+    record(&capture, 540, 1_500, false);
+    lost(&capture, 300);
+    // A hole where a later hold starts.
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 1_000, false);
+    capture.gap();
+    record(&capture, 1_020, 1_500, false);
+    lost(&capture, 1_010);
+    // The ring no longer holds the hold's start.
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 3_000, false);
+    lost(&capture, 500);
+}

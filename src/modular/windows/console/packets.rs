@@ -84,6 +84,8 @@ struct Ring {
     head: usize,
     rate: u32,
     channels: usize,
+    /// The first packet kept since the stream opened.
+    first: Option<u64>,
 }
 
 impl Ring {
@@ -101,6 +103,7 @@ impl Ring {
             head: 0,
             rate,
             channels: usize::from(channels),
+            first: None,
         })
     }
 
@@ -122,6 +125,7 @@ impl Ring {
         {
             return;
         }
+        self.first.get_or_insert(seq);
         while self.used + frames > self.samples.len() || self.slots.len() == SLOTS {
             let oldest = self.slots.pop_front().expect("a full ring holds packets");
             self.used -= oldest.frames;
@@ -186,6 +190,9 @@ pub(in crate::windows) struct Feeder {
     press: Option<Press>,
     /// The last packet taken for this press.
     last: Option<u64>,
+    /// A press opened the stream, so a hold may begin before the first packet.
+    /// Its audio then starts with that packet.
+    pub(in crate::windows) opened_by_press: bool,
 }
 
 impl Feeder {
@@ -196,6 +203,7 @@ impl Feeder {
             scratch,
             press: None,
             last: None,
+            opened_by_press: false,
         })
     }
 
@@ -246,6 +254,9 @@ impl Feeder {
             // Audio before this packet reaches the hold only if it starts after
             // the hold does. Then the packet before it must be the last one taken.
             let follows = self.last.and_then(|last| last.checked_add(1)) == Some(slot.seq);
+            // Nothing was captured before the stream's first packet, so a press
+            // that opened the stream misses nothing there.
+            let opens = self.opened_by_press && ring.first == Some(slot.seq);
             if let Upto::Gate(gate) = upto
                 && finish > gate
             {
@@ -257,7 +268,7 @@ impl Feeder {
             }
             drop(ring);
             self.last = Some(slot.seq);
-            if !follows && slot.stamp.capture > start {
+            if !follows && !opens && slot.stamp.capture > start {
                 hold.input_lost(press);
                 return false;
             }
