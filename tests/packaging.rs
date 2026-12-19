@@ -5,13 +5,40 @@ use std::{
     fs,
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
-    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
-    path::PathBuf,
+    os::unix::process::ExitStatusExt,
+    path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Write a program that a test then runs.
+///
+/// A child process writes the file, so the test process never holds it open
+/// for writing. A program that another test thread starts at that moment would
+/// inherit such a handle, and running the file would fail with "Text file
+/// busy" until that program had started. The library's unit tests have the
+/// same helper in `src/test_support.rs`.
+fn write_program(path: &Path, text: &str) {
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    assert!(
+        writer.wait().unwrap().success(),
+        "Could not write {}",
+        path.display()
+    );
+}
 
 struct Package(PathBuf);
 
@@ -98,12 +125,10 @@ impl Package {
         let bin = self.0.join("bin");
         fs::create_dir_all(&bin).unwrap();
         let tags = serde_json::json!({"latest": env!("CARGO_PKG_VERSION")});
-        fs::write(
-            bin.join("npm"),
-            format!("#!/bin/sh\nprintf 'checked\\n' >> \"$0.calls\"\nprintf '%s\\n' '{tags}'\n"),
-        )
-        .unwrap();
-        fs::set_permissions(bin.join("npm"), fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(
+            &bin.join("npm"),
+            &format!("#!/bin/sh\nprintf 'checked\\n' >> \"$0.calls\"\nprintf '%s\\n' '{tags}'\n"),
+        );
         command
             .env(
                 "PATH",
@@ -123,8 +148,7 @@ impl Package {
         let path = self.native().join("boubou");
         // Writing through the link would overwrite the built binary.
         fs::remove_file(&path).unwrap();
-        fs::write(&path, text).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&path, text);
     }
 }
 
@@ -221,12 +245,10 @@ impl Prompt {
         // The menu's library row runs `open`; this stand-in records the address instead.
         let bin = package.0.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        fs::write(
-            bin.join("open"),
+        write_program(
+            &bin.join("open"),
             "#!/bin/sh\nprintf %s \"$1\" > \"$0.address\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(bin.join("open"), fs::Permissions::from_mode(0o755)).unwrap();
+        );
         command
             .args([
                 "--cache-dir",
