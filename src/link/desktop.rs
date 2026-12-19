@@ -70,6 +70,15 @@ impl DesktopGroup {
             self.games[*index].runner_failed(now);
         }
     }
+
+    /// Ends the games after their last messages. A blocked file gets up to `patience` in total,
+    /// since the last write of a game that ends retries only briefly.
+    pub(crate) fn finish(mut self, patience: Duration) {
+        let deadline = Instant::now() + patience;
+        for game in &mut self.games {
+            game.writer.wait_delivered(deadline);
+        }
+    }
 }
 
 impl Game {

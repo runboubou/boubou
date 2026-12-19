@@ -1,6 +1,10 @@
 //! One mailbox conversation on a scripted host, on every platform.
 use super::*;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{Receiver, Sender, channel},
+};
 
 /// Confirms each session, and answers each request with one line of speech.
 #[derive(Default)]
@@ -1017,6 +1021,100 @@ fn desktop_group_keeps_owner_and_hands_over_after_it_leaves() {
         assert_eq!(host.restarts, [true, false, true]);
         assert!(!b.host().iter().any(|message| message["t"] == "say"));
         assert!(!host.shown.concat().contains("Old reply."));
+    }
+}
+
+/// Quits the desktop app while `attempt` still has to write the final reply. Its first argument is
+/// whether the player has quit. The game must have the reply by the time the runner may stop.
+fn quit_with_a_reply(
+    version: u64,
+    patience: Duration,
+    mut attempt: impl FnMut(bool, &Path, &str, &dyn Fn() -> bool) -> std::io::Result<bool>
+    + Send
+    + 'static,
+) {
+    let mailbox = Mailbox::new();
+    let (mut game, mut host, stage) = staged(&mailbox, version);
+    assert!(stage.replace());
+    stage.record();
+    let quit = Arc::new(AtomicBool::new(false));
+    let quitting = quit.clone();
+    game.writer = Writer::start(move |folder, contents, current| {
+        attempt(quitting.load(Ordering::Acquire), folder, contents, current)
+    })
+    .unwrap();
+    game.writer.select(&mailbox.0);
+    let ack = ready(&mailbox).unwrap();
+    app(&mailbox, version, [status("k3h9x0qa", 3, ack), turn(4)]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let replied = |game: &Game| {
+        let epoch = game.link.epoch.as_ref().unwrap();
+        epoch.sent.iter().any(|message| terminal(&message.body))
+    };
+    while !replied(&game) {
+        assert!(Instant::now() < deadline);
+        game.tick_with(&mut host, false).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The second folder has no game, so there is nothing to wait for.
+    let folders = vec![mailbox.0.clone(), mailbox.0.join("unused")];
+    let mut group = desktop::DesktopGroup::new(folders).unwrap();
+    let mut game = Some(game);
+    group
+        .poll(|slot, _| {
+            if let Some(game) = game.take() {
+                *slot = game;
+            }
+            Ok(None::<()>)
+        })
+        .unwrap();
+
+    let (done, finished) = channel();
+    quit.store(true, Ordering::Release);
+    std::thread::spawn(move || {
+        group.finish(patience);
+        done.send(()).unwrap();
+    });
+    finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mail = mailbox.host();
+    assert!(
+        mail.iter()
+            .any(|m| m["final"] == true && m["text"] == "Hello."),
+        "version {version}: {mail:?}"
+    );
+}
+
+#[test]
+fn quitting_waits_until_a_blocked_file_takes_the_reply() {
+    for version in [1, 2] {
+        let mut tries = 0;
+        let patience = Duration::from_secs(60);
+        quit_with_a_reply(version, patience, move |quit, folder, contents, current| {
+            // A folder in the staging file's place blocks every try until the third after Quit.
+            tries += usize::from(quit);
+            let block = folder.join("to_game.json.tmp");
+            let _ = if tries < 3 {
+                fs::create_dir(block)
+            } else {
+                fs::remove_dir(block)
+            };
+            writer::attempt(folder, contents, current)
+        });
+    }
+}
+
+#[test]
+fn quitting_ends_a_try_that_never_finishes_and_writes_the_reply() {
+    for version in [1, 2] {
+        let patience = Duration::from_millis(50);
+        quit_with_a_reply(version, patience, |_, folder, contents, current| {
+            writer::attempt(folder, contents, &|| {
+                while current() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                false
+            })
+        });
     }
 }
 
