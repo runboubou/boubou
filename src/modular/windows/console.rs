@@ -381,7 +381,6 @@ pub(crate) fn serve(
 
     let mut game = game::Games::Desktop {
         group: link::desktop::DesktopGroup::new(link::folders(game_folders))?,
-        voice: false,
         lease: None,
         stop: stop.clone(),
     };
@@ -465,7 +464,6 @@ pub(crate) fn serve(
             Err(PlaybackError::OutputUnavailable) => None,
             Err(error) => return Err(playback(error).into()),
         };
-        game.hand_over(&mut owner, false)?;
         let result = converse(
             &mut game,
             &mut owner,

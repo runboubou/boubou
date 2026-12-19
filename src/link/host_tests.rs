@@ -226,7 +226,7 @@ fn group_tick(group: &mut desktop::DesktopGroup, host: &mut Scripted, expire: bo
                     ..Scripted::default()
                 };
                 game.tick_with(&mut waiting, false)?;
-                game.activate_desktop(epoch, "test-runner-key", false);
+                game.activate_desktop(epoch, "test-runner-key", |_| false);
             }
             if expire && let Some(epoch) = &mut game.link.epoch {
                 epoch.heard = Instant::now() - SILENT - Duration::from_secs(1);
@@ -473,7 +473,7 @@ fn staged(mailbox: &Mailbox, version: u64) -> (Game, Scripted, Stage) {
     app(mailbox, version, [status("k3h9x0qa", 2, 1)]);
     game.tick_with(&mut host, false).unwrap();
     host.loading = false;
-    game.activate_desktop("k3h9x0qa", "test-runner-key", true);
+    game.activate_desktop("k3h9x0qa", "test-runner-key", |_| true);
     game.tick_with(&mut host, false).unwrap();
     let epoch = game.link.epoch.as_ref().unwrap();
     assert!(epoch.provisional_welcome.is_some());
@@ -680,7 +680,7 @@ fn a_microphone_lost_before_the_session_opens_brings_no_early_welcome() {
         app(&mailbox, version, [status("k3h9x0qa", 2, 1)]);
         game.tick_with(&mut host, false).unwrap();
         host.loading = false;
-        game.activate_desktop("k3h9x0qa", "test-runner-key", true);
+        game.activate_desktop("k3h9x0qa", "test-runner-key", |_| true);
         game.voice_lost();
         // The runner has not confirmed the session yet.
         assert!(game.link.epoch.as_ref().unwrap().waiting.is_empty());
@@ -1497,7 +1497,7 @@ fn connected(mailbox: &Mailbox, voice: bool) -> (Game, Scripted, u64) {
     mailbox.app(&[status("k3h9x0qa", 2, 1)]);
     game.tick_with(&mut host, false).unwrap();
     host.loading = false;
-    game.activate_desktop("k3h9x0qa", "test-runner-key", voice);
+    game.activate_desktop("k3h9x0qa", "test-runner-key", |_| voice);
     let ready = until(&mut game, &mut host, mailbox, |m| m["text"] == true);
     let s = ready["s"].as_u64().unwrap();
     mailbox.app(&[status("k3h9x0qa", 3, s)]);
@@ -1508,6 +1508,44 @@ fn connected(mailbox: &Mailbox, voice: bool) -> (Game, Scripted, u64) {
         std::thread::sleep(Duration::from_millis(5));
     }
     (game, host, s)
+}
+
+#[test]
+fn every_conversation_asks_anew_whether_its_game_gets_voice() {
+    for version in [1, 2] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host) = waiting(&mailbox);
+        // The microphone stops between two saves. Then another game uses the same folder.
+        for (epoch, name, voice) in [
+            ("k3h9x0qa", "projectzomboid", true),
+            ("m4j0y1rb", "projectzomboid", false),
+            ("p8d2w6mf", "example", true),
+        ] {
+            let mut first = hello(epoch);
+            first["game"] = json!(name);
+            app(&mailbox, version, [first]);
+            game.tick_with(&mut host, false).unwrap();
+            app(&mailbox, version, [status(epoch, 2, 1)]);
+            // Nothing is read until the last welcome's delivery is recorded.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while game.reserved() != Some(epoch) || !game.eligible() {
+                assert!(Instant::now() < deadline);
+                game.tick_with(&mut host, false).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            host.loading = false;
+            let mut asked = Vec::new();
+            game.activate_desktop(epoch, "test-runner-key", |game| {
+                asked.push(game.to_owned());
+                voice
+            });
+            assert_eq!(asked, [name]);
+            let welcome = until(&mut game, &mut host, &mailbox, |m| {
+                m["e"] == epoch && m["text"] == true
+            });
+            assert_eq!(welcome["voice"], voice, "version {version}, {epoch}");
+        }
+    }
 }
 
 #[test]
@@ -1531,7 +1569,7 @@ fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
 
         // The session is being set up.
         host.loading = false;
-        game.activate_desktop("k3h9x0qa", "test-runner-key", true);
+        game.activate_desktop("k3h9x0qa", "test-runner-key", |_| true);
         game.tick_with(&mut host, false).unwrap();
         assert!(game.linked() && game.configuring());
         assert_eq!(game.talk_until(), None);
@@ -1638,7 +1676,7 @@ fn held_speech_is_not_taken_from_a_game_linked_before_this_start() {
     mailbox.app(&[hello("k3h9x0qa"), status("k3h9x0qa", 7, 3)]);
     game.tick_with(&mut host, false).unwrap();
     host.loading = false;
-    game.activate_desktop("k3h9x0qa", "test-runner-key", true);
+    game.activate_desktop("k3h9x0qa", "test-runner-key", |_| true);
     mailbox.app(&[status("k3h9x0qa", 8, 3)]);
     game.tick_with(&mut host, false).unwrap();
     assert!(!game.linked());
