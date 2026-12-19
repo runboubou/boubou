@@ -1,5 +1,5 @@
 //! Repair the selected, pinned decision package outside the base T1 tree.
-use super::{matches_file, open, open_file};
+use super::{NoSpace, matches_file, open, open_file};
 use crate::windows::decision::{self, Package};
 use anyhow::{Context, Result, ensure};
 use reqwest::{
@@ -48,7 +48,7 @@ fn fetch(
     file: &decision::File,
     part: &mut File,
     mut validator: File,
-    check: &dyn Fn() -> Result<()>,
+    observe: &dyn Fn(u64) -> Result<()>,
 ) -> Result<()> {
     let mut bytes = Vec::new();
     Read::by_ref(&mut validator)
@@ -73,10 +73,10 @@ fn fetch(
     // bytes from two revisions. A 200 already contains the complete object.
     if offset > 0 && response.headers().get(ETAG) != resume {
         drop(response);
-        check()?;
+        observe(offset)?;
         (response, offset) = stream::open(client.get(url), &file.path, file.size, 0)?;
     }
-    check()?;
+    observe(offset)?;
     if offset == 0 {
         part.set_len(0)?;
         validator.rewind()?;
@@ -87,7 +87,7 @@ fn fetch(
         validator.sync_all()?;
     }
     part.seek(SeekFrom::Start(offset))?;
-    stream::write(response, part, &file.path, file.size, offset, |_| check())
+    stream::write(response, part, &file.path, file.size, offset, observe)
 }
 
 pub(super) fn install(
@@ -129,18 +129,16 @@ pub(super) fn install(
     lock.try_lock()
         .context("Another transfer is still stopping.")?;
 
-    let mut needed = 0;
-    let mut verified = 0;
-    progress(verified, total);
+    // What an earlier job left behind counts as received.
+    let mut received = 0;
     for item in &pending {
         check()?;
         let length = work_file(&staging.join(&item.path))?.metadata()?.len();
-        needed += item.size.saturating_sub(length);
+        received += length.min(item.size);
     }
-    ensure!(
-        fs2::available_space(root)? >= needed,
-        "Not enough space for action assistance."
-    );
+    let lacking = (total - received).saturating_sub(fs2::available_space(root)?);
+    ensure!(lacking == 0, NoSpace(lacking));
+    progress(received, total);
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600));
@@ -152,6 +150,8 @@ pub(super) fn install(
         let source = staging.join(&item.path);
         let target = root.join(&item.path);
         let mut part = work_file(&source)?;
+        // The transfer itself reports the bytes of this file.
+        received -= part.metadata()?.len().min(item.size);
         let mut valid = |part: &mut File| {
             part.rewind()?;
             matches_file(
@@ -170,7 +170,11 @@ pub(super) fn install(
                 item,
                 &mut part,
                 validator,
-                check,
+                &|bytes| {
+                    check()?;
+                    progress(received + bytes, total);
+                    Ok(())
+                },
             )?;
             ensure!(
                 valid(&mut part)?,
@@ -188,8 +192,7 @@ pub(super) fn install(
             fs::rename(&target, staging.join(format!("{}.bad", item.path)))?;
         }
         fs::rename(&source, target)?;
-        verified += item.size;
-        progress(verified, total);
+        received += item.size;
     }
     Ok(())
 }

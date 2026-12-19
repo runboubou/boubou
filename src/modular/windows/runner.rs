@@ -317,7 +317,7 @@ impl Owner {
         self.exchange(|session, _| session.connection.read())
     }
 
-    /// Run the returned job on the setup worker. Progress reports verified
+    /// Run the returned job on the setup worker. Progress reports received
     /// bytes and the repair total. Link still owns the request and idle check.
     pub(crate) fn prepare_decision<P: Fn(u64, u64) + Send>(
         &mut self,
