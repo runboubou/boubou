@@ -134,6 +134,7 @@ impl Game {
 
     /// Opens the conversation of a game that was told to wait. `voice` says whether to offer held
     /// speech to the game with this name. Each conversation asks anew, since the answer can change.
+    /// A game that asks for assistance starts without it, until the host has verified the files.
     #[cfg(any(windows, test))]
     pub(crate) fn activate_desktop(
         &mut self,
@@ -157,6 +158,9 @@ impl Game {
         }
         self.runner_key = key.to_owned();
         current.guarded_promotion = true;
+        if current.version == 2 && current.hello.decision_model == Some(DecisionRequest::Enabled) {
+            current.decision_gate = DecisionGate::WaitingForFiles;
+        }
         let voice = voice(&current.hello.game);
         current.promote(&Ready::t1(voice), &mut self.link.out, Instant::now());
     }
@@ -201,7 +205,7 @@ impl Game {
 
     /// None until this client acknowledges a live, usable conversation. Tools
     /// may legitimately be empty until we confirm the requested strategy.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn assistance(&self) -> Option<bool> {
         self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
@@ -213,7 +217,7 @@ impl Game {
     }
 
     /// Revoke permission immediately, even while an older load is completing.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn withdraw_assistance(&mut self) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
@@ -234,7 +238,7 @@ impl Game {
 
     /// Keep the same conversation. A decision receipt can change the next
     /// request, never a held input, an in-flight reply or a pending effect.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn configure_assistance(&mut self, enable: bool) -> bool {
         if !self.linked() || (enable && self.assistance() != Some(false)) {
             return false;
@@ -261,7 +265,7 @@ impl Game {
         true
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn assistance_pending(&self) -> bool {
         self.link
             .epoch

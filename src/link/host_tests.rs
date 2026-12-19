@@ -1672,6 +1672,73 @@ fn connected(mailbox: &Mailbox, voice: bool) -> (Game, Scripted, u64) {
     (game, host, s)
 }
 
+/// Only an app that asks for assistance waits for the files. It chats meanwhile, without actions.
+#[test]
+fn a_desktop_game_is_not_enabled_before_the_host_allows_it() {
+    for (version, request, native) in [
+        (1, Some("enabled"), true),
+        (2, None, true),
+        (2, Some("enabled"), false),
+    ] {
+        let mailbox = Mailbox::new();
+        let mut first = hello("k3h9x0qa");
+        first["tools"] = json!([{"name": "wait", "description": "Wait here.",
+            "parameters": {"type": "object"}}]);
+        if let Some(request) = request {
+            first["decision_model"] = json!(request);
+        }
+        let (mut game, mut host, stage) = staged_by(&mailbox, version, first, |game, host| {
+            host.decides = true;
+            game.activate_desktop("k3h9x0qa", "test-runner-key", |_| true);
+        });
+        assert!(stage.replace());
+        stage.record();
+        let chat = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+        let s = chat["s"].as_u64().unwrap();
+        let mut turn = turn(4);
+        turn["offered"] = json!(["wait"]);
+        app(&mailbox, version, [status("k3h9x0qa", 3, s), turn]);
+        answered_once(&mut game, &mut host, &mailbox, 4);
+        let sent = json!(host.sent).to_string();
+        assert_eq!(sent.contains("Wait here."), native);
+        assert!(!sent.contains("decision_model"));
+        // Fresh, so that a slow machine does not count as a pause.
+        let mut fresh = status("k3h9x0qa", 5, s);
+        fresh["gen"] = json!(1);
+        app(&mailbox, version, [fresh]);
+        game.tick_with(&mut host, false).unwrap();
+        assert_eq!(game.assistance(), (!native).then_some(false));
+        assert_eq!(game.configure_assistance(true), !native);
+        if native {
+            continue;
+        }
+
+        assert!(game.assistance_pending());
+        assert_eq!(chat["decision_model"], "unavailable");
+        let ready = until(&mut game, &mut host, &mailbox, |m| {
+            m["decision_model"] == "enabled"
+        });
+        assert_eq!((&ready["e"], &ready["b"]), (&chat["e"], &chat["b"]));
+        assert_eq!(game.assistance(), None, "no acknowledgement yet");
+        let mut seen = status("k3h9x0qa", 6, ready["s"].as_u64().unwrap());
+        seen["gen"] = json!(1);
+        app(&mailbox, version, [seen]);
+        game.tick_with(&mut host, false).unwrap();
+        assert_eq!(game.assistance(), Some(true));
+
+        // The player turns it off.
+        game.withdraw_assistance();
+        until(&mut game, &mut host, &mailbox, |m| {
+            m["decision_model"] == "unavailable"
+        });
+        assert!(game.configure_assistance(false));
+        game.tick_with(&mut host, false).unwrap();
+        assert!(!game.assistance_pending());
+        let last = host.sent.last().unwrap();
+        assert_eq!(last["session"]["decision_model"], "disabled");
+    }
+}
+
 #[test]
 fn every_conversation_asks_anew_whether_its_game_gets_voice() {
     for version in [1, 2] {
