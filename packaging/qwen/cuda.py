@@ -374,9 +374,71 @@ def arguments(model_id, cache, manifest, work):
 
 run = partial(voice.run, prepare=arguments)
 
+
+def serve_transcription(cache, relative):
+    """Serve the verified Parakeet asset on the inherited private listener."""
+    import signal
+    import stat
+    import tempfile
+    from unittest.mock import patch
+
+    model_id = "nvidia/parakeet-tdt-0.6b-v3"
+    filename = "parakeet-tdt-0.6b-v3.nemo"
+    expected = ("hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/"
+                "541d1f99c6b0c3cd0b11a95167540bb8edefd82b/" + filename)
+    listener, key = voice.private_channel()
+    with listener:
+        previous = signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
+        try:
+            if relative != expected:
+                raise ValueError("Invalid Parakeet file path")
+            root = Path(cache).resolve(strict=True)
+            source = (root / relative).resolve(strict=True)
+            if not source.is_relative_to(root):
+                raise ValueError("Parakeet file escapes cache")
+            with os.fdopen(os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as weights:
+                if not stat.S_ISREG(os.fstat(weights.fileno()).st_mode):
+                    raise ValueError("Parakeet file is not regular")
+                import nano_parakeet
+                import torch
+                import uvicorn
+
+                def local_file(*, repo_id, filename):
+                    if repo_id != model_id or filename != "parakeet-tdt-0.6b-v3.nemo":
+                        raise ValueError("Unexpected Parakeet asset")
+                    return weights
+
+                torch.set_num_threads(2)
+                with tempfile.TemporaryDirectory(prefix="boubou-parakeet-", dir=root) as work:
+                    previous_tempdir = tempfile.tempdir
+                    try:
+                        tempfile.tempdir = work
+                        with patch.object(nano_parakeet, "hf_hub_download", side_effect=local_file):
+                            model = nano_parakeet.from_pretrained(model_id, device="cpu")
+                    finally:
+                        tempfile.tempdir = previous_tempdir
+
+            def recognize(samples):
+                return model.transcribe(samples).strip(), None
+
+            app = voice._private_transcription_app(key, recognize)
+            uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def main(args):
+    if args and args[0] == "serve-transcription":
+        if len(args) != 3:
+            raise ValueError("Expected cache and one Parakeet file")
+        serve_transcription(args[1], args[2])
+    else:
+        run("serve", *args)
+
+
 if __name__ == "__main__":
     # Boubou owns the microphone and speakers; the pipeline serves the Realtime API on loopback.
     try:
-        run("serve", *sys.argv[1:])
+        main(sys.argv[1:])
     except ModelError as error:
         sys.exit(str(error))

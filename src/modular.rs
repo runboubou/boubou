@@ -166,7 +166,10 @@ fn check_linux_requirements(
         installed_glibc >= version(min_glibc)?,
         "This modular runtime requires glibc {min_glibc} or later, for example Ubuntu 24.04."
     );
-    if preparation != Preparation::PocketSpeech {
+    if !matches!(
+        preparation,
+        Preparation::PocketSpeech | Preparation::ParakeetOnly
+    ) {
         let text = driver()?;
         let driver = nvidia_driver(&text).context("Cannot read the NVIDIA driver version")?;
         ensure!(
@@ -193,10 +196,13 @@ fn check_host_for(runner: &Runner, preparation: Preparation) -> Result<()> {
             min_nvidia_driver,
             min_glibc,
         } => {
-            if preparation == Preparation::PocketSpeech {
+            if matches!(
+                preparation,
+                Preparation::PocketSpeech | Preparation::ParakeetOnly
+            ) {
                 ensure!(
                     cfg!(all(target_os = "linux", target_arch = "x86_64")),
-                    "Pocket speech requires x86-64 Linux."
+                    "This CPU-only modular runtime requires x86-64 Linux."
                 );
             } else {
                 ensure!(
@@ -258,6 +264,7 @@ enum Preparation {
     Full,
     WhisperOnly,
     PocketSpeech,
+    ParakeetOnly,
     SpeechTranscription,
 }
 
@@ -327,13 +334,19 @@ fn tree_matches(installed: &Path, tree: &str) -> Result<bool> {
 }
 
 fn check_selection_host(host: &Host, preparation: Preparation) -> Result<()> {
+    if preparation == Preparation::ParakeetOnly {
+        ensure!(
+            matches!(host, Host::Cuda { .. }),
+            "Parakeet-only preparation requires the Linux modular runtime."
+        );
+    }
     if !matches!(host, Host::Mac { .. }) {
         match preparation {
             Preparation::Full => {}
             Preparation::WhisperOnly => {
                 anyhow::bail!("Whisper-only preparation requires the macOS modular runtime.")
             }
-            Preparation::PocketSpeech => {}
+            Preparation::PocketSpeech | Preparation::ParakeetOnly => {}
             Preparation::SpeechTranscription => {
                 anyhow::bail!(
                     "Speech and transcription preparation requires the macOS modular runtime."
@@ -378,7 +391,10 @@ fn prepare_selected(
         Ok(())
     };
     let select_before_runtime = preparation == Preparation::SpeechTranscription
-        || (preparation == Preparation::PocketSpeech && matches!(runner.host, Host::Cuda { .. }));
+        || (matches!(
+            preparation,
+            Preparation::PocketSpeech | Preparation::ParakeetOnly
+        ) && matches!(runner.host, Host::Cuda { .. }));
     if !select_before_runtime {
         prefetch_runtime()?;
     }
@@ -413,7 +429,11 @@ fn prepare_selected(
     Ok((installed, paths))
 }
 
-#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    test
+))]
 fn transcription_command(
     installed: &Path,
     entry: &Path,
@@ -459,26 +479,40 @@ fn private_command(
     command
 }
 
-#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    test
+))]
 fn start_transcription(
     cache: &Path,
     offline: bool,
     stopped: &std::sync::atomic::AtomicBool,
-) -> Result<Server> {
-    crate::check_cancel(stopped)?;
-    let (installed, paths) = prepare_selected(
-        WHISPER_PROFILE,
-        &Voices::default(),
-        cache,
-        offline,
-        Preparation::WhisperOnly,
-    )?;
+) -> Result<(Server, crate::serve::TranscriptionBackend)> {
     crate::check_cancel(stopped)?;
     let dir = release_dir()?;
     let host = runner(&dir)?.host;
-    check_selection_host(&host, Preparation::WhisperOnly)?;
+    let (profile, preparation, backend) = match host {
+        Host::Mac { .. } => (
+            WHISPER_PROFILE,
+            Preparation::WhisperOnly,
+            crate::serve::TranscriptionBackend::Whisper,
+        ),
+        Host::Cuda { .. } => (
+            POCKET_SPEECH_PROFILE,
+            Preparation::ParakeetOnly,
+            crate::serve::TranscriptionBackend::Parakeet,
+        ),
+    };
+    check_selection_host(&host, preparation)?;
+    let (installed, paths) =
+        prepare_selected(profile, &Voices::default(), cache, offline, preparation)?;
+    crate::check_cancel(stopped)?;
     let command = transcription_command(&installed, &dir.join(host.entry()), cache, &paths);
-    Server::start_transcription(command, Duration::from_secs(300), stopped)
+    Ok((
+        Server::start_transcription(command, Duration::from_secs(300), stopped)?,
+        backend,
+    ))
 }
 
 #[cfg(any(
@@ -682,37 +716,50 @@ pub(crate) fn serve_speech(
     anyhow::bail!("--apis speech requires Apple Silicon or x86-64 Linux.")
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 pub(crate) fn serve_transcription(
     cache: &Path,
     offline: bool,
     options: &crate::serve::Options,
     stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
-    let mut server = start_transcription(cache, offline, stopped)?;
+    let (mut server, backend) = start_transcription(cache, offline, stopped)?;
     let api = server.api(
         None,
         crate::serve::Profile {
-            id: WHISPER_PROFILE,
+            id: match backend {
+                crate::serve::TranscriptionBackend::Whisper => WHISPER_PROFILE,
+                crate::serve::TranscriptionBackend::Parakeet => POCKET_SPEECH_PROFILE,
+            },
             tools: false,
             decision_model: false,
         },
     )?;
-    let door = crate::serve::Door::open(options, cache, crate::serve::Service::Transcription(api))?;
+    let door = crate::serve::Door::open(
+        options,
+        cache,
+        crate::serve::Service::Transcription(api, backend),
+    )?;
     let result = door.wait(stopped, || server.check()).map(|_| ());
     drop(door);
     crate::check_cancel(stopped)?;
     result
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+)))]
 pub(crate) fn serve_transcription(
     _cache: &Path,
     _offline: bool,
     _options: &crate::serve::Options,
     _stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
-    anyhow::bail!("--apis transcription requires a Mac with Apple silicon.")
+    anyhow::bail!("--apis transcription requires Apple Silicon or x86-64 Linux.")
 }
 
 /// The checklist's download chips: speech-to-text, language model, voice and runner.
@@ -1262,6 +1309,7 @@ fn applies_to_any(file: &ModelFile, owner_ids: &[String]) -> bool {
 // A pin change requires a new receipt; untagged files are not generally unnecessary.
 pub(crate) const WHISPER_PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
 pub(crate) const POCKET_SPEECH_PROFILE: &str = "pocket-tts:english_2026-10";
+const PARAKEET_ASSET: &str = "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo";
 
 const POCKET_SPEECH_INVENTORY: [&str; 3] = [
     "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_2026-10/model.safetensors",
@@ -1301,6 +1349,42 @@ fn selected_model_files<'a>(
         );
         speech.extend(transcription);
         return Ok(speech);
+    }
+
+    if preparation == Preparation::ParakeetOnly {
+        ensure!(
+            matches!(owner_ids, [id] if id == POCKET_SPEECH_PROFILE),
+            "Unsupported Parakeet profile"
+        );
+        let mut selected = None;
+        for file in files
+            .iter()
+            .filter(|file| file.applies_to(POCKET_SPEECH_PROFILE))
+        {
+            let tags = file.components.as_ref().and_then(|v| v.as_array());
+            if file.path.as_os_str() == std::ffi::OsStr::new(PARAKEET_ASSET) {
+                ensure!(
+                    tags.is_some_and(|tags| matches!(tags.as_slice(), [tag] if tag == "stt")),
+                    "Invalid Parakeet component tags"
+                );
+                ensure!(selected.replace(file).is_none(), "Duplicate Parakeet asset");
+            } else if file.path.as_os_str()
+                == std::ffi::OsStr::new(
+                    "hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/README.md",
+                )
+            {
+                ensure!(
+                    tags.is_some_and(|tags| matches!(tags.as_slice(), [tag] if tag == "stt")),
+                    "Invalid Parakeet component tags"
+                );
+            } else {
+                ensure!(
+                    !tags.is_some_and(|tags| tags.iter().any(|tag| tag == "stt")),
+                    "Unexpected Parakeet asset"
+                );
+            }
+        }
+        return Ok(vec![selected.context("Missing Parakeet asset")?]);
     }
 
     if preparation == Preparation::PocketSpeech {
@@ -2262,6 +2346,103 @@ except (TimeoutError, OSError):
                 Ok("NVRM version: 580.65.06".into())
             })?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parakeet_selection_and_cpu_requirements() -> Result<()> {
+        let owners = vec![POCKET_SPEECH_PROFILE.to_owned()];
+        let asset = json!({"path": PARAKEET_ASSET, "url": "https://example.invalid/model",
+            "size": 1, "sha256": "a".repeat(64), "profiles": owners, "components": ["stt"]});
+        let readme = json!({"path": PARAKEET_ASSET.replace("parakeet-tdt-0.6b-v3.nemo", "README.md"),
+            "url": "", "size": 1, "sha256": "a".repeat(64), "profiles": owners, "components": ["stt"]});
+        let parse = |values: Vec<serde_json::Value>| -> Result<Vec<ModelFile>> {
+            Ok(serde_json::from_value(json!(values))?)
+        };
+        let files = parse(vec![asset.clone(), readme.clone()])?;
+        let selected = selected_model_files(&files, &owners, Preparation::ParakeetOnly)?;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].path, Path::new(PARAKEET_ASSET));
+        for values in [vec![readme.clone()], vec![asset.clone(), asset.clone()]] {
+            assert!(
+                selected_model_files(&parse(values)?, &owners, Preparation::ParakeetOnly).is_err()
+            );
+        }
+        let mut changed = asset.clone();
+        changed["path"] = json!(PARAKEET_ASSET.replace("541d1f99", "00000000"));
+        assert!(
+            selected_model_files(&parse(vec![changed])?, &owners, Preparation::ParakeetOnly)
+                .is_err()
+        );
+        let mut changed = asset.clone();
+        changed["profiles"] = json!(["other"]);
+        assert!(
+            selected_model_files(&parse(vec![changed])?, &owners, Preparation::ParakeetOnly)
+                .is_err()
+        );
+        for tags in [json!(null), json!("stt"), json!(["stt", "tts"])] {
+            let mut changed = asset.clone();
+            changed["components"] = tags;
+            assert!(
+                selected_model_files(&parse(vec![changed])?, &owners, Preparation::ParakeetOnly)
+                    .is_err()
+            );
+        }
+        assert!(
+            selected_model_files(&files, &["other".into()], Preparation::ParakeetOnly).is_err()
+        );
+        check_linux_requirements(
+            "2.39",
+            "580.65.06",
+            Preparation::ParakeetOnly,
+            (2, 39, 0),
+            || panic!("driver must not be checked"),
+        )?;
+        assert!(
+            check_linux_requirements(
+                "2.39",
+                "580.65.06",
+                Preparation::ParakeetOnly,
+                (2, 38, 0),
+                || panic!("driver must not be checked")
+            )
+            .is_err()
+        );
+        let mac = Host::Mac {
+            min_macos: "15".into(),
+        };
+        let linux = Host::Cuda {
+            min_nvidia_driver: "580.65.06".into(),
+            min_glibc: "2.39".into(),
+        };
+        assert!(check_selection_host(&mac, Preparation::ParakeetOnly).is_err());
+        check_selection_host(&linux, Preparation::ParakeetOnly)?;
+        let command = transcription_command(
+            Path::new("/installed"),
+            &Path::new("/package").join(linux.entry()),
+            Path::new("/cache"),
+            &[PathBuf::from(PARAKEET_ASSET)],
+        );
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.ends_with(&[
+            "/installed/bin/python3".into(),
+            "-I".into(),
+            "-B".into(),
+            "/package/cuda.py".into(),
+            "serve-transcription".into(),
+            "/cache/qwen".into(),
+            PARAKEET_ASSET.into()
+        ]));
+        let stopped = std::sync::atomic::AtomicBool::new(true);
+        assert!(
+            start_transcription(Path::new("/unused"), true, &stopped)
+                .err()
+                .unwrap()
+                .is::<crate::Cancelled>()
+        );
         Ok(())
     }
 

@@ -561,7 +561,7 @@ fn discovery_and_lists_match_their_schemas() {
         0,
         &cache,
         None,
-        Service::Transcription(transcription),
+        Service::Transcription(transcription, TranscriptionBackend::Whisper),
         None,
         true,
         true,
@@ -609,6 +609,43 @@ fn discovery_and_lists_match_their_schemas() {
         )
         .unwrap_or_else(|error| panic!("{error}"));
     }
+    drop(door);
+    fs::remove_dir_all(cache).unwrap();
+
+    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let reservation = Arc::new(socket2::Socket::from(runner.try_clone().unwrap()));
+    let mut transcription = offers(runner.local_addr().unwrap()).unwrap();
+    transcription.reservation = Arc::downgrade(&reservation);
+    transcription.voices = None;
+    transcription.profile.id = crate::modular::POCKET_SPEECH_PROFILE;
+    let cache = super::cache();
+    let (door, links) = Door::bind(
+        0,
+        &cache,
+        None,
+        Service::Transcription(transcription, TranscriptionBackend::Parakeet),
+        None,
+        true,
+        true,
+    )
+    .unwrap();
+    let key = super::key(&links.here);
+    let response = request(
+        &links.here,
+        &format!("GET /v1/capabilities HTTP/1.1\r\nAuthorization: Bearer {key}\r\n\r\n"),
+    );
+    let capabilities = body(&response);
+    assert_eq!(
+        capabilities["profile_id"],
+        crate::modular::POCKET_SPEECH_PROFILE
+    );
+    assert_eq!(capabilities["components"]["stt"], "parakeet-tdt-0.6b-v3");
+    assert!(capabilities["components"]["llm"].is_null());
+    assert!(capabilities["components"]["tts"].is_null());
+    assert!(capabilities["speech"].is_null());
+    assert!(capabilities["realtime"].is_null());
+    assert_eq!(capabilities["transcription"]["ready"], true);
+    check("Capabilities", &capabilities);
     drop(door);
     fs::remove_dir_all(cache).unwrap();
     // The door lists the catalog it is given. The catalogs serve gives it come from here.

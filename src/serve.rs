@@ -282,11 +282,17 @@ impl Drop for Turn<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum TranscriptionBackend {
+    Whisper,
+    Parakeet,
+}
+
 /// Liquid exposes only its catalog ID. Modular profiles also serve voice requests.
 pub enum Service {
     Liquid(&'static str),
     Modular(Api),
-    Transcription(Api),
+    Transcription(Api, TranscriptionBackend),
     Speech(Api),
     SpeechTranscription { speech: Api, transcription: Api },
 }
@@ -295,7 +301,7 @@ impl Service {
     fn api(&self) -> Option<&Api> {
         match self {
             Self::Liquid(_) => None,
-            Self::Modular(api) | Self::Transcription(api) | Self::Speech(api) => Some(api),
+            Self::Modular(api) | Self::Transcription(api, _) | Self::Speech(api) => Some(api),
             Self::SpeechTranscription { speech, .. } => Some(speech),
         }
     }
@@ -307,7 +313,7 @@ impl Service {
     fn id(&self) -> &'static str {
         match self {
             Self::Liquid(id) => id,
-            Self::Modular(api) | Self::Transcription(api) | Self::Speech(api) => api.profile.id,
+            Self::Modular(api) | Self::Transcription(api, _) | Self::Speech(api) => api.profile.id,
             Self::SpeechTranscription { speech, .. } => speech.profile.id,
         }
     }
@@ -403,10 +409,18 @@ impl Api {
         result
     }
 
-    fn transcription_capabilities(&self, state: &str) -> serde_json::Value {
+    fn transcription_capabilities(
+        &self,
+        state: &str,
+        backend: TranscriptionBackend,
+    ) -> serde_json::Value {
         let mut result = self.capabilities_for(state, true);
+        let stt = match backend {
+            TranscriptionBackend::Whisper => "whisper-large-v3-turbo",
+            TranscriptionBackend::Parakeet => "parakeet-tdt-0.6b-v3",
+        };
         result["components"] = serde_json::json!({
-            "stt": "whisper-large-v3-turbo", "llm": null, "tts": null
+            "stt": stt, "llm": null, "tts": null
         });
         result["speech"] = serde_json::Value::Null;
         result["realtime"] = serde_json::Value::Null;
@@ -415,7 +429,8 @@ impl Api {
 
     fn combined_capabilities(&self, transcription: &Api, state: &str) -> serde_json::Value {
         let mut result = self.speech_capabilities(state);
-        let whisper = transcription.transcription_capabilities(state);
+        let whisper =
+            transcription.transcription_capabilities(state, TranscriptionBackend::Whisper);
         result["components"]["stt"] = whisper["components"]["stt"].clone();
         result["transcription"] = whisper["transcription"].clone();
         if result["speech"]["ready"] != true || result["transcription"]["ready"] != true {
@@ -992,7 +1007,7 @@ impl Door {
         let headless = options.headless
             || matches!(
                 service,
-                Service::Transcription(_)
+                Service::Transcription(_, _)
                     | Service::Speech(_)
                     | Service::SpeechTranscription { .. }
             );
@@ -2123,7 +2138,7 @@ fn answer(
             };
             return refuse(reason, &mut stream);
         }
-        if matches!(desk.service, Service::Transcription(_))
+        if matches!(desk.service, Service::Transcription(_, _))
             && matches!(route, Route::Voices | Route::Speech | Route::Realtime)
         {
             return refuse(Refusal::TranscriptionOnly, &mut stream);
@@ -2158,8 +2173,8 @@ fn answer(
                 };
                 let id = match service {
                     Service::Modular(api) => return json(&api.capabilities(state).to_string()),
-                    Service::Transcription(api) => {
-                        return json(&api.transcription_capabilities(state).to_string());
+                    Service::Transcription(api, backend) => {
+                        return json(&api.transcription_capabilities(state, *backend).to_string());
                     }
                     Service::Speech(api) => {
                         return json(&api.speech_capabilities(state).to_string());
@@ -2213,7 +2228,7 @@ fn answer(
                 Service::Modular(Api { voices: None, .. }),
             ) => unreachable!("Refused above"),
             (Route::Speech | Route::Transcriptions, Service::Modular(api))
-            | (Route::Transcriptions, Service::Transcription(api))
+            | (Route::Transcriptions, Service::Transcription(api, _))
             | (Route::Speech, Service::Speech(api))
             | (Route::Speech, Service::SpeechTranscription { speech: api, .. })
             | (
@@ -2262,7 +2277,7 @@ fn answer(
                 };
             }
             (Route::Realtime, Service::Modular(api)) => api,
-            (_, Service::Transcription(_))
+            (_, Service::Transcription(_, _))
             | (_, Service::Speech(_))
             | (_, Service::SpeechTranscription { .. }) => {
                 unreachable!("Refused above or voice catalog missing")
@@ -3214,7 +3229,7 @@ mod tests {
                 0,
                 &cache,
                 None,
-                Service::Transcription(api),
+                Service::Transcription(api, TranscriptionBackend::Whisper),
                 None,
                 true,
                 true,
@@ -3711,7 +3726,10 @@ mod tests {
             headless: false,
             lan: false,
         };
-        let service = Service::Transcription(offers(runner.local_addr().unwrap()).unwrap());
+        let service = Service::Transcription(
+            offers(runner.local_addr().unwrap()).unwrap(),
+            TranscriptionBackend::Whisper,
+        );
         let door = Door::open(&options, &cache, service).unwrap();
         assert!(door.headless);
         assert!(!door.approvals_active);
