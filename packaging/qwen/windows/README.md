@@ -116,8 +116,7 @@ If a game gets no answer, open the menu. It says whether the options are
 incomplete or wrong, another BouBou answers games, or this one stopped
 answering them, and what to do. **Try again** starts over without restarting
 the app and repeats nothing from before. A running game links again by itself.
-One that stands still while its window is in the background may need its save
-loaded again. Wrong options need a new launch. `boubou run` with the same
+Wrong options need a new launch. `boubou run` with the same
 arguments shows the details. Quit stops the runner, which can take a few
 seconds after the icon goes. Start with Windows starts the app without a
 runner.

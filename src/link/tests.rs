@@ -5174,8 +5174,6 @@ fn only_identifiable_activity_of_the_startup_greeting_counts() {
     let unreadable = json!({"v":1,"e":"k3h9x0qa","s":"21","t":"cancel","gen":1});
     let snapshot = format!("{other}\n{unreadable}\n{hello}\n{hello}\n");
     let mut link = Link::new("q5n1c8vy".into(), talk());
-    // An old file without a greeting leaves the start rule available.
-    link.start_closed(&format!("{other}\n"));
     assert!(link.read("bad wire\n", now).is_empty());
     assert!(link.read(&format!("{snapshot}{{"), now).is_empty());
     assert_eq!(link.read(&snapshot, now), [1]);
@@ -5328,13 +5326,9 @@ fn a_spoken_answer_the_player_moved_on_from_is_cancelled() {
 }
 
 #[test]
-fn a_file_left_by_a_game_that_quit_opens_no_epoch() {
+fn rereading_an_older_hello_repeats_nothing() {
     let mut game = Game::new(talk(), vec![]);
     game.link = Link::new("q5n1c8vy".into(), talk());
-    game.link.start_closed(&game.file);
-    game.step(0);
-    assert!(game.link.session().is_none());
-    assert_eq!(game.link.file(game.now), "[]\n");
     // The game starts again with a new epoch.
     let mut hello = vectors("valid.json")[0].clone();
     hello["e"] = json!("p8d2w6mf");
