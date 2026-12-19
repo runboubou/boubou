@@ -2595,6 +2595,18 @@ impl Game {
                         link.start_closed(&contents);
                     } else {
                         link.read(&contents, now);
+                        // Only a fresh status may start the desktop's runner, and a waiting game
+                        // may have quit after this one. Unless the file's time shows it is fresh,
+                        // date it no later than the last heartbeat, so that one left unread through
+                        // a gap is stale. While BouBou keeps looking, a game whose file time is
+                        // wrong still gets the runner.
+                        if !stamp.1.elapsed().is_ok_and(|age| age <= STALE)
+                            && let Some(epoch) = &mut link.epoch
+                            && !epoch.talking
+                            && let Some(status) = &mut epoch.game
+                        {
+                            status.at = status.at.min(self.beat - HEARTBEAT);
+                        }
                     }
                 }
             }
