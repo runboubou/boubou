@@ -37,11 +37,12 @@ fn only_the_games_own_program_counts() {
 #[test]
 fn a_game_without_a_known_program_gets_no_held_speech() {
     let (grant, now) = granted(GAME);
-    assert!(grant.allows(now, || Some(PROGRAM)));
+    assert!(known(GAME) && grant.allows(now, || Some(PROGRAM)));
     for game in ["example", "", "ProjectZomboid", "projectzomboid2"] {
         // It also ends what the game before it had.
         grant.set(Some((GAME, now + SECOND)));
         grant.set(Some((game, now + SECOND)));
+        assert!(!known(game), "{game}");
         assert!(!grant.allows(now, || Some(PROGRAM)), "{game}");
     }
 }
@@ -55,6 +56,18 @@ fn held_speech_lapses_at_its_deadline_unless_a_newer_one_replaces_it() {
     assert!(!allows(until) && !allows(until + SECOND));
     grant.set(Some((GAME, until + SECOND)));
     assert!(allows(until) && !allows(until + SECOND));
+}
+
+#[test]
+fn a_withdrawn_grant_is_not_extended() {
+    let (grant, now) = granted(GAME);
+    let until = now + SECOND;
+    let allows = |at| grant.allows(at, || Some(PROGRAM));
+    grant.extend(until + SECOND);
+    assert!(allows(until) && !allows(until + SECOND));
+    grant.set(None);
+    grant.extend(until + SECOND);
+    assert!(!allows(now));
 }
 
 #[test]

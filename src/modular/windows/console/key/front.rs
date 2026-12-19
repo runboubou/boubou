@@ -20,11 +20,15 @@ impl Grant {
     /// Replaces the last grant with a game and the time until which it takes
     /// held speech. `None`, or a game with no known program, withdraws it.
     pub(in crate::windows) fn set(&self, talk: Option<(&str, Instant)>) {
-        let talk = talk.and_then(|(game, until)| {
-            let (_, programs) = GAMES.iter().find(|(known, _)| *known == game)?;
-            Some((*programs, until))
-        });
+        let talk = talk.and_then(|(game, until)| Some((programs(game)?, until)));
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = talk;
+    }
+
+    /// Moves the end of the last grant, unless it was withdrawn.
+    pub(in crate::windows) fn extend(&self, end: Instant) {
+        if let Some((_, until)) = &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            *until = end;
+        }
     }
 
     /// Whether the talk key counts at `now`. `front` reads the path of the
@@ -40,6 +44,17 @@ impl Grant {
             now < until && front().is_some_and(|path| runs(programs, path))
         })
     }
+}
+
+/// The programs that count as `game`, if any are known.
+fn programs(game: &str) -> Option<&'static [&'static str]> {
+    let (_, programs) = GAMES.iter().find(|(known, _)| *known == game)?;
+    Some(programs)
+}
+
+/// Whether the talk key can ever count for `game`.
+pub(in crate::windows) fn known(game: &str) -> bool {
+    programs(game).is_some()
 }
 
 /// Whether the program at `path` is one of `programs`. Windows ignores case in
