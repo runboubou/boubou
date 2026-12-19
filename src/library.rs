@@ -1360,10 +1360,23 @@ mod tests {
             &shell,
             "#!/bin/sh\nprintf '%s|' \"$@\" > \"$0.args\"\n",
         );
-        let ran = std::process::Command::new(folder.join("mother.command"))
-            .env("SHELL", &shell)
-            .status()
-            .unwrap();
+        // `launchers` wrote the launcher in this process, so a program that another test
+        // thread starts at that moment can still hold it open for writing, and running
+        // it fails as busy until that program has started. Try again briefly while it is.
+        let mut launcher = std::process::Command::new(folder.join("mother.command"));
+        launcher.env("SHELL", &shell);
+        let mut tries = 0;
+        let ran = loop {
+            match launcher.status() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 =>
+                {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => break result.unwrap(),
+            }
+        };
         assert!(ran.success());
         let flag = format!(" --voices-dir {}", quote(folder));
         let talk = format!("boubou run {} --voice mother{flag}", model());
