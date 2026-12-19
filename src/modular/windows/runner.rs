@@ -1,6 +1,7 @@
 //! Own one verified T1 process tree and its private Realtime session.
 //! Neither a successful handoff nor a live process means the service is ready.
 
+mod key_file;
 mod process;
 mod socket;
 
@@ -68,6 +69,15 @@ impl Endpoint {
         if let Some(link) = &self.link_key {
             bytes[79..111].copy_from_slice(link.as_bytes());
         }
+        bytes[111..].copy_from_slice(&share);
+        bytes
+    }
+
+    fn speech_handoff(&self, share: [u8; 628]) -> [u8; 739] {
+        let mut bytes = [0; 739];
+        bytes[..4].copy_from_slice(b"BBS1");
+        bytes[13..15].copy_from_slice(&self.address.port().to_le_bytes());
+        bytes[15..79].copy_from_slice(self.runner_key.as_bytes());
         bytes[111..].copy_from_slice(&share);
         bytes
     }
@@ -155,7 +165,31 @@ impl Owner {
                 link || verify::decision_until(dir, &super::decision::package(), check).is_ok()
             })
             .and_then(|dir| verify::DecisionTarget::new(dir).ok());
-        check()?;
+        self.start_verified(&root, decision, link, cancelled, || select().map(Some))
+    }
+
+    pub(crate) fn start_speech(
+        &mut self,
+        root: &Path,
+        index: &Path,
+        pin: &str,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<()> {
+        ensure!(self.running.is_none(), "The T1 runner is already started.");
+        let root = absolute(root)?;
+        verify::speech_until(&root, &absolute(index)?, pin, || check_startup(&cancelled))?;
+        self.start_verified(&root, None, false, cancelled, || Ok(None))
+    }
+
+    fn start_verified(
+        &mut self,
+        root: &Path,
+        decision: Option<verify::DecisionTarget>,
+        link: bool,
+        cancelled: Arc<AtomicBool>,
+        select: impl FnOnce() -> Result<Option<Adapter>>,
+    ) -> Result<()> {
+        check_startup(&cancelled)?;
         let socket = Reservation::new()?;
         let endpoint = Endpoint::new(socket.address()?, link)?;
         let job = Arc::new(Job::new()?);
@@ -164,7 +198,7 @@ impl Owner {
             "A previous T1 job has not retired."
         );
         self.running =
-            match Running::launch(&job, &root, decision, socket, endpoint, cancelled, select) {
+            match Running::launch(&job, root, decision, socket, endpoint, cancelled, select) {
                 Ok(running) => Some(running),
                 Err(error) => {
                     retire(&job)?;
@@ -243,6 +277,13 @@ impl Owner {
             return Err(self.abandon(error));
         }
         Ok(&self.running.as_ref().unwrap().endpoint)
+    }
+
+    pub(crate) fn write_speech_key(&mut self) -> Result<PathBuf> {
+        self.check()?;
+        let running = self.running.as_ref().unwrap();
+        ensure!(running.speech, "No speech runner.");
+        key_file::write(&running.work_dir, &running.endpoint.runner_key)
     }
 
     pub(crate) fn read(&mut self) -> Result<Option<Value>> {
@@ -416,6 +457,8 @@ struct Running {
     endpoint: Endpoint,
     decision: Option<verify::DecisionTarget>,
     session: Option<Configured>,
+    work_dir: PathBuf,
+    speech: bool,
 }
 
 impl Running {
@@ -426,14 +469,19 @@ impl Running {
         socket: Reservation,
         endpoint: Endpoint,
         cancelled: Arc<AtomicBool>,
-        select: impl FnOnce() -> Result<Adapter>,
+        select: impl FnOnce() -> Result<Option<Adapter>>,
     ) -> Result<Self> {
         check_startup(&cancelled)?;
         let adapter = select()?;
         check_startup(&cancelled)?;
         let (process, pid, mut control) =
             job.spawn(root, decision.as_ref().map(verify::DecisionTarget::root))?;
-        let record = endpoint.handoff(adapter, socket.duplicate(pid)?);
+        let share = socket.duplicate(pid)?;
+        let speech = adapter.is_none();
+        let record = match adapter {
+            Some(adapter) => endpoint.handoff(adapter, share),
+            None => endpoint.speech_handoff(share),
+        };
         check_startup(&cancelled)?;
         ensure!(
             control.write(&record)? == record.len(),
@@ -459,6 +507,8 @@ impl Running {
             endpoint,
             decision,
             session: None,
+            work_dir: job.work_dir().to_owned(),
+            speech,
         })
     }
 

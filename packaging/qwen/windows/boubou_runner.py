@@ -40,7 +40,9 @@ def _receive(handle):
             raise ValueError
         data.extend(chunk)
     version, luid, node, port, key, link, share = HANDOFF.unpack(data)
-    if (version != b"BBR1" or not luid or node >= 32 or not port
+    realtime = version == b"BBR1" and luid != 0 and node < 32
+    speech = version == b"BBS1" and luid == 0 and node == 0 and link == bytes(32)
+    if (not (realtime or speech) or not port
             or not re.fullmatch(b"[0-9a-f]{64}", key)
             or link != bytes(32) and not re.fullmatch(b"[0-9a-f]{32}", link)):
         raise ValueError
@@ -58,6 +60,25 @@ def _owner_open(handle):
     return True
 
 
+def _speech_reservation(sock):
+    """Require the assigned, bound loopback TCP socket before loading speech."""
+    try:
+        host, port = sock.getsockname()
+        if (sock.family != socket.AF_INET or sock.type != socket.SOCK_STREAM
+                or sock.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
+                or sock.proto not in (0, socket.IPPROTO_TCP) or host != "127.0.0.1" or not port
+                or sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+            raise ValueError
+        try:
+            sock.getpeername()
+        except OSError:
+            pass
+        else:
+            raise ValueError
+    except (OSError, ValueError):
+        raise ValueError("Invalid Windows speech socket") from None
+
+
 def _run(handle):
     luid, node, port, key, link, share = _receive(handle)
     with socket.fromshare(share) as sock:
@@ -68,11 +89,16 @@ def _run(handle):
         # CPython 3.11's win32_ver() otherwise runs cmd /c ver on speech
         # imports. Use its sys.getwindowsversion().platform_version fallback.
         platform._syscmd_ver = lambda system="": (system, "", "")
-        import boubou_realtime
+        speech_only = luid == 0
+        if speech_only:
+            _speech_reservation(sock)
+        else:
+            import boubou_realtime
 
         if not _owner_open(handle):
             # Report a bad reservation even when the owner stopped before serve().
-            boubou_realtime.check_reservation(sock)
+            if not speech_only:
+                boubou_realtime.check_reservation(sock)
             return
         stop, finished = Event(), Event()
 
@@ -87,11 +113,16 @@ def _run(handle):
         with ThreadPoolExecutor(1) as pool:
             monitor = pool.submit(watch)
             try:
-                boubou_realtime.serve(
-                    sock, stop, server_dir=root / "llm", model_dir=root / "model",
-                    parakeet_dir=root / "stt", pocket_dir=root / "tts", vad_dir=root / "vad",
-                    luid=luid, node=node, runner_key=key, link_key=link,
-                )
+                if speech_only:
+                    import boubou_speech
+
+                    boubou_speech.serve_speech(sock, stop, root / "tts", key)
+                else:
+                    boubou_realtime.serve(
+                        sock, stop, server_dir=root / "llm", model_dir=root / "model",
+                        parakeet_dir=root / "stt", pocket_dir=root / "tts", vad_dir=root / "vad",
+                        luid=luid, node=node, runner_key=key, link_key=link,
+                    )
             finally:
                 finished.set()
             monitor.result()

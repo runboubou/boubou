@@ -20,10 +20,11 @@ import build_vad
 from parakeet import is_reparse_point
 
 COMPONENTS = {"py", "llm", "model", "stt", "tts", "vad"}
+SPEECH_COMPONENTS = {"py", "tts"}
 DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]")
 
 
-def staged_files(root):
+def staged_files(root, components=COMPONENTS):
     """Check each directory before descending. Junctions can look like directories."""
     info = root.lstat()
     if not stat.S_ISDIR(info.st_mode) or is_reparse_point(info):
@@ -35,7 +36,7 @@ def staged_files(root):
         for path in directory.iterdir():
             name = path.name
             relative = path.relative_to(root).as_posix()
-            if directory == root and name not in COMPONENTS:
+            if directory == root and name not in components:
                 raise ValueError(f"Unexpected component: {name}")
             # The pinned alphabet excludes streams and short-name aliases. COM1  .md is still a device.
             key = name.upper()
@@ -53,8 +54,9 @@ def staged_files(root):
                 files.append((relative, info))
             else:
                 raise ValueError(f"Unexpected runner entry: {relative}")
-    if {name.partition("/")[0] for name, _ in files} != COMPONENTS:
-        raise ValueError("Missing or empty T1 component")
+    if {name.partition("/")[0] for name, _ in files} != components:
+        raise ValueError("Missing or empty T1 component" if components == COMPONENTS
+                         else "Missing or empty speech component")
     return sorted(files)
 
 
@@ -109,9 +111,17 @@ def write_member(stream, archive, source, name, size, last):
     }
 
 
-def write_archive(root, output):
+def write_archive(root, output, *, profile="T1"):
     """Write the pair to a new scratch directory beside the staged runner."""
-    files = staged_files(root)
+    if profile not in ("T1", "speech"):
+        raise ValueError("Unsupported runner profile")
+    files = staged_files(root, COMPONENTS if profile == "T1" else SPEECH_COMPONENTS)
+    if profile == "speech":
+        paths = {name for name, _ in files}
+        if ("py/pythonw.exe" not in paths
+                or {path for path in paths if path.startswith("tts/")}
+                != {f"tts/{name}" for name in build_pocket.pocket.FILES}):
+            raise ValueError("Expected the speech interpreter and three Pocket files")
     output.mkdir()
     archive = hashlib.sha256()
     entries = []
@@ -126,7 +136,7 @@ def write_archive(root, output):
                 entries.append(write_member(stream, archive, source, name, info.st_size, i == len(files) - 1))
                 check_staged_file(name, info, os.fstat(source.fileno()))
         index = {
-            "version": 1, "profile": "T1", "size": stream.tell(), "sha256": archive.hexdigest(),
+            "version": 1, "profile": profile, "size": stream.tell(), "sha256": archive.hexdigest(),
             "installed_size": sum(info.st_size for _, info in files), "entries": entries,
         }
     with (output / "index.json").open("x", encoding="utf-8", newline="\n") as stream:

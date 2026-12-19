@@ -103,6 +103,10 @@ impl Job {
         })
     }
 
+    pub(super) fn work_dir(&self) -> &Path {
+        &self.work.0
+    }
+
     pub(super) fn spawn(
         &self,
         root: &Path,

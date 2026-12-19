@@ -10,7 +10,7 @@ mod desktop_trouble;
 #[cfg(windows)]
 pub(in crate::windows) mod game;
 pub(in crate::windows) mod held;
-mod interrupt;
+pub(in crate::windows) mod interrupt;
 pub(in crate::windows) mod key;
 pub(in crate::windows) mod lazy;
 pub(in crate::windows) mod live;

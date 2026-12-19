@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import build_archive
+import build_speech_archive
 
 FILES = {
     "py/python.exe": b"python",
@@ -225,6 +226,79 @@ class ArchiveTest(unittest.TestCase):
             ):
                 self.pack()
             self.assertFalse(self.output.exists())
+
+
+class SpeechArchiveTest(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(TemporaryDirectory()))
+        self.root = self.work / "runner"
+        self.output = self.work / "pair"
+        self.files = {
+            "py/pythonw.exe": b"python",
+            "py/Lib/site-packages/helper.py": b"helper",
+            "tts/alba.safetensors": b"alba",
+            "tts/model.safetensors": b"model",
+            "tts/tokenizer.json": b"tokenizer",
+        }
+        for name, data in self.files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+    def test_speech_archive_has_only_selected_files_and_consistent_index(self):
+        build_archive.write_archive(self.root, self.output, profile="speech")
+        data = (self.output / "runner.tar.gz").read_bytes()
+        index = json.loads((self.output / "index.json").read_bytes())
+        self.assertEqual((index["version"], index["profile"]), (1, "speech"))
+        self.assertEqual((index["size"], index["sha256"]), (len(data), sha256(data)))
+        self.assertEqual(index["installed_size"], sum(map(len, self.files.values())))
+        self.assertEqual([entry["path"] for entry in index["entries"]], sorted(self.files))
+        with tarfile.open(self.output / "runner.tar.gz") as archive:
+            self.assertEqual({item.name: archive.extractfile(item).read() for item in archive}, self.files)
+
+    def test_rejects_forbidden_missing_and_extra_files_before_output(self):
+        for name in ("tts/tokenizer.json", "py/pythonw.exe"):
+            path = self.root / name
+            content = path.read_bytes()
+            path.unlink()
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                build_archive.write_archive(self.root, self.output, profile="speech")
+            self.assertFalse(self.output.exists())
+            path.write_bytes(content)
+        for name in ("tts/extra", "tts/nested/extra", "stt/model"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"unexpected")
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                build_archive.write_archive(self.root, self.output, profile="speech")
+            self.assertFalse(self.output.exists())
+            path.unlink()
+            if name in ("tts/nested/extra", "stt/model"):
+                path.parent.rmdir()
+        with self.assertRaises(ValueError):
+            build_archive.write_archive(self.root, self.output, profile="other")
+        self.assertFalse(self.output.exists())
+
+    def test_builder_stages_only_python_and_pocket_and_publishes_atomically(self):
+        def stage(path):
+            for name, data in self.files.items():
+                if name.startswith(path.name + "/"):
+                    target = path.parent / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+
+        with (patch("build_runtime.build", side_effect=stage) as runtime,
+              patch("build_pocket.build", side_effect=stage) as pocket,
+              patch("socket.socket.connect", side_effect=AssertionError)):
+            build_speech_archive.build(self.output)
+            runtime.assert_called_once()
+            pocket.assert_called_once()
+        self.assertEqual({item.name for item in self.output.iterdir()}, {"runner.tar.gz", "index.json"})
+        self.assertEqual(json.loads((self.output / "index.json").read_bytes())["profile"], "speech")
+        with tarfile.open(self.output / "runner.tar.gz") as archive:
+            self.assertEqual(archive.getnames(), sorted(self.files))
+        with self.assertRaises(FileExistsError):
+            build_speech_archive.build(self.output)
 
 
 class ArchiveBuildTest(unittest.TestCase):

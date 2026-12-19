@@ -1,0 +1,336 @@
+"""Exercise the Windows speech-only app factory without model dependencies."""
+
+import asyncio
+import logging
+import json
+import sys
+import unittest
+from threading import Event
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import ANY, Mock, call, patch
+
+import boubou_speech
+import pocket
+
+
+class SpeechAppTest(unittest.TestCase):
+    def test_prepares_and_loads_only_the_cpu_alba_model(self):
+        events = Mock()
+        model = Mock(sample_rate=24000, has_voice_cloning=False)
+        state, app, voice = object(), object(), object()
+        model.get_state_for_audio_prompt.return_value = state
+        events.load_model.return_value = model
+        events.private_app.return_value = app
+        modules = {
+            "pocket_tts": SimpleNamespace(TTSModel=SimpleNamespace(load_model=events.load_model)),
+            "boubou_pocket_api": SimpleNamespace(private_app=events.private_app),
+            "boubou_voice": voice,
+        }
+        directory = Path("relative-tts").absolute()
+        key = b"synthetic-key"
+        with patch.object(boubou_speech, "prepare", events.prepare), patch.dict(sys.modules, modules):
+            self.assertIs(boubou_speech.speech_app("relative-tts", key), app)
+        with patch.object(boubou_speech, "prepare"), patch.dict(sys.modules, modules):
+            boubou_speech.speech_app("relative-tts", key, voices={"alba": None})
+        events.private_app.assert_called_with(key, model, state, voice, voices={"alba": None})
+        events.reset_mock()
+        with patch.object(boubou_speech, "prepare", events.prepare), patch.dict(sys.modules, modules):
+            boubou_speech.speech_app("relative-tts", key)
+        self.assertEqual(events.mock_calls, [
+            call.prepare(pocket_dir=directory),
+            call.load_model(language=pocket.LANGUAGE),
+            call.load_model().to("cpu"),
+            call.load_model().get_state_for_audio_prompt(directory / "alba.safetensors"),
+            call.private_app(key, model, state, voice),
+        ])
+        self.assertEqual(model.to.call_count, 1)
+        self.assertEqual(model.get_state_for_audio_prompt.call_count, 1)
+        model.get_state_for_audio_prompt.assert_called_with(directory / "alba.safetensors")
+
+    def test_rejects_bad_sample_rate_and_cloning_before_state_or_app(self):
+        for rate, cloning in ((16000, False), (24000, True), (24000, None)):
+            with self.subTest(rate=rate, cloning=cloning):
+                model = Mock(sample_rate=rate, has_voice_cloning=cloning)
+                factory = Mock(return_value=model)
+                private_app = Mock()
+                modules = {
+                    "pocket_tts": SimpleNamespace(TTSModel=SimpleNamespace(load_model=factory)),
+                    "boubou_pocket_api": SimpleNamespace(private_app=private_app),
+                    "boubou_voice": object(),
+                }
+                with patch.object(boubou_speech, "prepare"), patch.dict(sys.modules, modules):
+                    with self.assertRaisesRegex(ValueError, "Expected 24 kHz Pocket TTS without voice cloning"):
+                        boubou_speech.speech_app("relative-tts", b"synthetic-key")
+                model.to.assert_called_once_with("cpu")
+                model.get_state_for_audio_prompt.assert_not_called()
+                private_app.assert_not_called()
+
+
+class PublicSpeechTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.calls = []
+
+        async def private(scope, receive, send):
+            self.calls.append((scope, await receive()))
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"audio"})
+
+        self.app = boubou_speech.public_speech_app(private, b"synthetic-key", 12345)
+
+    async def request(self, path, *, method="GET", headers=(), body=b""):
+        sent = []
+        reads = []
+
+        async def receive():
+            reads.append(True)
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        await self.app({"type": "http", "path": path, "method": method,
+                        "headers": [(b"host", b"127.0.0.1:12345"), *headers]}, receive, send)
+        return sent, reads
+
+    async def test_access_host_origin_and_disabled_routes(self):
+        good = [(b"authorization", b"Bearer synthetic-key")]
+        for headers in ([], [(b"authorization", b"Bearer wrong")],
+                        good * 2, good + [(b"host", b"127.0.0.1:12345")],
+                        good + [(b"origin", b"https://example.invalid")]):
+            response, reads = await self.request("/v1/audio/transcriptions", method="POST", headers=headers)
+            self.assertIn(response[0]["status"], (401, 403))
+            self.assertFalse(reads)
+        for method, path in (("POST", "/v1/audio/transcriptions"), ("GET", "/v1/realtime")):
+            response, reads = await self.request(path, method=method, headers=good)
+            self.assertEqual(response[0]["status"], 400)
+            self.assertEqual(json.loads(response[1]["body"])["error"]["code"], "unsupported_profile")
+            self.assertFalse(reads)
+        self.assertFalse(self.calls)
+
+    async def test_discovery_and_speech_only_delegation(self):
+        good = [(b"authorization", b"Bearer synthetic-key")]
+        response, _ = await self.request("/v1/capabilities", headers=good)
+        capability = json.loads(response[1]["body"])
+        self.assertEqual(capability["speech"]["default_voice"], "alba")
+        self.assertIsNone(capability["components"]["stt"])
+        self.assertIsNone(capability["realtime"])
+        response, _ = await self.request("/v1/audio/voices", headers=good)
+        self.assertEqual(json.loads(response[1]["body"])["voices"][0]["id"], "alba")
+        response, _ = await self.request("/v1/audio/speech", method="POST", headers=good, body=b"{}")
+        self.assertEqual(response[0]["status"], 200)
+        scope, body = self.calls.pop()
+        self.assertNotIn((b"authorization", b"Bearer synthetic-key"), scope["headers"])
+        self.assertIn((b"boubou-runner-key", b"synthetic-key"), scope["headers"])
+        self.assertEqual(body["body"], b"{}")
+        for method, path in (("GET", "/"), ("GET", "/v1/audio/speech"), ("POST", "/v1/models")):
+            response, _ = await self.request(path, method=method, headers=good)
+            self.assertEqual(response[0]["status"], 404)
+        response, reads = await self.request("/v1/audio/speech", method="POST",
+                                             headers=good + [(b"boubou-runner-key", b"fake")])
+        self.assertEqual(response[0]["status"], 400)
+        self.assertFalse(reads)
+        self.assertFalse(self.calls)
+
+    async def test_speech_requests_are_serialized(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        calls = []
+
+        async def private(scope, receive, send):
+            calls.append(await receive())
+            entered.set()
+            await release.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"audio"})
+
+        self.app = boubou_speech.public_speech_app(private, b"synthetic-key", 12345)
+        good = [(b"authorization", b"Bearer synthetic-key")]
+        first = asyncio.create_task(self.request("/v1/audio/speech", method="POST", headers=good))
+        await entered.wait()
+        second = asyncio.create_task(self.request("/v1/audio/speech", method="POST", headers=good))
+        await asyncio.sleep(0)
+        self.assertEqual(len(calls), 1)
+        response, _ = await self.request("/v1/capabilities", headers=good)
+        self.assertEqual(json.loads(response[1]["body"])["state"], "busy")
+        release.set()
+        await asyncio.gather(first, second)
+        self.assertEqual(len(calls), 2)
+
+    async def test_burst_limits_admission_and_cancellation_releases_it(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        scope = {"type": "http", "path": "/v1/audio/speech", "method": "POST",
+                 "headers": [(b"host", b"127.0.0.1:12345"),
+                             (b"authorization", b"Bearer synthetic-key")]}
+
+        async def receive():
+            started.set()
+            await release.wait()
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        responses = [[] for _ in range(10)]
+
+        async def request(index):
+            async def send(message):
+                responses[index].append(message)
+            await self.app(scope, receive, send)
+
+        tasks = [asyncio.create_task(request(i)) for i in range(10)]
+        try:
+            await started.wait()
+            await tasks[9]
+            self.assertEqual(responses[9][0]["status"], 503)
+            self.assertEqual(json.loads(responses[9][1]["body"])["error"]["code"], "queue_full")
+            good = [(b"authorization", b"Bearer synthetic-key")]
+            status, _ = await self.request("/v1/capabilities", headers=good)
+            self.assertEqual(json.loads(status[1]["body"])["state"], "busy")
+            tasks[1].cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await tasks[1]
+            release.set()
+            await asyncio.gather(tasks[0], *tasks[2:9])
+            self.assertTrue(all(responses[i][0]["status"] == 200 for i in [0, *range(2, 9)]))
+            status, _ = await self.request("/v1/capabilities", headers=good)
+            self.assertEqual(json.loads(status[1]["body"])["state"], "idle")
+        finally:
+            release.set()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_body_deadline_and_queue_timeout_release_admission(self):
+        started = asyncio.Event()
+        blocked = asyncio.Event()
+        scope = {"type": "http", "path": "/v1/audio/speech", "method": "POST",
+                 "headers": [(b"host", b"127.0.0.1:12345"),
+                             (b"authorization", b"Bearer synthetic-key")]}
+        sent = []
+
+        async def receive():
+            started.set()
+            await blocked.wait()
+
+        async def send(message):
+            sent.append(message)
+
+        with patch.object(boubou_speech, "SPEECH_BODY_TIMEOUT", 0.1), \
+             patch.object(boubou_speech, "SPEECH_QUEUE_TIMEOUT", 0.01):
+            first = asyncio.create_task(self.app(scope, receive, send))
+            await started.wait()
+            queued, _ = await self.request("/v1/audio/speech", method="POST",
+                                           headers=[(b"authorization", b"Bearer synthetic-key")])
+            self.assertEqual(queued[0]["status"], 503)
+            self.assertEqual(json.loads(queued[1]["body"])["error"]["code"], "queue_timeout")
+            await first
+        self.assertEqual(sent[0]["status"], 408)
+        self.assertEqual(json.loads(sent[1]["body"])["error"]["code"], "upload_timeout")
+        response, _ = await self.request("/v1/audio/speech", method="POST",
+                                         headers=[(b"authorization", b"Bearer synthetic-key")], body=b"{}")
+        self.assertEqual(response[0]["status"], 200)
+
+    async def test_body_deadline_covers_trickled_chunks(self):
+        scope = {"type": "http", "path": "/v1/audio/speech", "method": "POST",
+                 "headers": [(b"host", b"127.0.0.1:12345"),
+                             (b"authorization", b"Bearer synthetic-key")]}
+        sent = []
+
+        async def receive():
+            await asyncio.sleep(0.01)
+            return {"type": "http.request", "body": b"x", "more_body": True}
+
+        async def send(message):
+            sent.append(message)
+
+        with patch.object(boubou_speech, "SPEECH_BODY_TIMEOUT", 0.03):
+            await self.app(scope, receive, send)
+        self.assertEqual(sent[0]["status"], 408)
+        self.assertFalse(self.calls)
+
+    async def test_body_limit_and_websocket_closed(self):
+        good = [(b"authorization", b"Bearer synthetic-key")]
+        response, _ = await self.request("/v1/audio/speech", method="POST", headers=good, body=b"x" * 65537)
+        self.assertEqual(response[0]["status"], 413)
+        self.assertFalse(self.calls)
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        await self.app({"type": "websocket"}, None, send)
+        self.assertEqual(sent[0]["type"], "websocket.close")
+        observed = []
+
+        async def lifespan(scope, receive, send):
+            observed.append(scope["type"])
+
+        app = boubou_speech.public_speech_app(lifespan, b"synthetic-key", 12345)
+        await app({"type": "lifespan"}, None, send)
+        self.assertEqual(observed, ["lifespan"])
+
+
+class SpeechServerTest(unittest.TestCase):
+    def test_owner_stop_and_unexpected_exit(self):
+        sock, app, directory, key = Mock(), object(), Path("tts"), b"synthetic-key"
+        sock.getsockname.return_value = ("127.0.0.1", 12345)
+
+        for case in ("stop_before", "stop_during_load", "owner_stop", "unexpected", "never_started"):
+            with self.subTest(case=case):
+                stop = Event()
+                if case == "stop_before":
+                    stop.set()
+
+                def load(*args, **kwargs):
+                    if case == "stop_during_load":
+                        stop.set()
+                    return app
+
+                make_app = Mock(side_effect=load)
+                config = Mock(return_value=object())
+                servers = []
+
+                class Server:
+                    def __init__(self, value):
+                        self.started = False
+                        self.should_exit = False
+                        self.sockets = None
+                        servers.append(self)
+
+                    async def on_tick(self, counter):
+                        return self.should_exit
+
+                    def run(self, *, sockets):
+                        self.sockets = sockets
+                        self.started = case != "never_started"
+                        if case == "owner_stop":
+                            stop.set()
+                            self.tick = asyncio.run(self.on_tick(0))
+
+                module = SimpleNamespace(Server=Server, Config=config)
+                old_disabled = logging.root.manager.disable
+                with patch.object(boubou_speech, "speech_app", make_app), patch.dict(sys.modules, {"uvicorn": module}):
+                    if case in ("unexpected", "never_started"):
+                        with self.assertRaisesRegex(RuntimeError, "^The Windows speech service failed$"):
+                            boubou_speech.serve_speech(sock, stop, directory, key)
+                    else:
+                        boubou_speech.serve_speech(sock, stop, directory, key)
+                self.assertEqual(logging.root.manager.disable, old_disabled)
+                if case == "stop_before":
+                    make_app.assert_not_called()
+                else:
+                    make_app.assert_called_once_with(directory, key, voices={"alba": None})
+                if case in ("stop_before", "stop_during_load"):
+                    config.assert_not_called()
+                else:
+                    self.assertEqual(servers[0].sockets, [sock])
+                    config.assert_called_once_with(
+                        ANY, workers=1, ws="none", proxy_headers=False, forwarded_allow_ips=[],
+                        log_config=None, access_log=False, server_header=False, timeout_graceful_shutdown=2,
+                    )
+                if case == "owner_stop":
+                    self.assertTrue(servers[0].tick)
+
+
+if __name__ == "__main__":
+    unittest.main()

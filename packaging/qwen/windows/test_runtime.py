@@ -193,6 +193,8 @@ class RuntimeBuildTest(unittest.TestCase):
                          (build_runtime.HERE / "boubou_runner.py").read_bytes())
         self.assertEqual((site / "boubou_voice.py").read_bytes(),
                          (Path(__file__).resolve().parents[1] / "voice.py").read_bytes())
+        self.assertEqual((site / "boubou_pocket_api.py").read_bytes(),
+                         (Path(__file__).resolve().parents[1] / "pocket_speech.py").read_bytes())
 
     def test_interrupted_publication_cleans_up_both_outputs(self):
         self.mock_inputs()
