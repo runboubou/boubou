@@ -5,7 +5,7 @@
 //! does not open, or stops, turns held speech off, and a notice says so once.
 
 use super::super::capture::hold::Hold;
-use super::super::turn::{Holds, Output, Runner, Sink, Talk};
+use super::super::turn::{Holds, Output, Runner, Sink, Talk, playback};
 use super::held::{Held, Voice};
 use super::key::Keys;
 use super::live::Live;
@@ -114,6 +114,8 @@ where
         if let Some((keys, open)) = self.cold.take_if(|(keys, _)| keys.pressed(now)) {
             // Before the open, which can take long while the player already talks.
             cut = talk.press(runner, sink)?;
+            // A game silences its reply only on the next pass, which the open delays.
+            sink.clear().map_err(playback)?;
             told = true;
             match connect(keys, open) {
                 Ok(warm) => self.warm = Some(warm),
