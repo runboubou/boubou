@@ -256,6 +256,10 @@ impl Talk for Game {
     fn release(&mut self) {
         self.unspoken();
     }
+
+    fn talk_until(&self) -> Option<(&str, Instant)> {
+        Self::talk_until(self)
+    }
 }
 
 impl<S: Sink> Guest<Owner, S> for Game {
