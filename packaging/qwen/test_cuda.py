@@ -275,7 +275,9 @@ class Handler(BaseHTTPRequestHandler):
         with record.open("a") as log:
             print(json.dumps([self.path, dict(self.headers), body]), file=log)
         if self.path == "/v1/responses/input_tokens":
-            if record.name == "count-error":
+            # Like the pinned model's template, refuse a conversation without a user message.
+            asked = isinstance(body["input"], str) or any(item.get("role") == "user" for item in body["input"])
+            if record.name == "count-error" or not asked:
                 return self.reply({"error": {"message": "PRIVATE"}}, 500)
             # One token per code point of the canonical body, never per UTF-8 byte.
             tokens = len(json.dumps(body, ensure_ascii=False, sort_keys=True))
@@ -593,7 +595,7 @@ class Context(Fixture):
                 self.assertEqual(model.client.context_tokens(), context)
                 model.cleanup()
 
-    def connect(self, mode="context", load=None):
+    def connect(self, mode="context", load=None, instructions=None):
         from queue import Queue
         from threading import Event
         from unittest.mock import AsyncMock, Mock
@@ -605,7 +607,7 @@ class Context(Fixture):
 
         self.record = self.dir / mode
         prompts, generated, sentences = Queue(), Queue(), Queue()
-        self.service = RealtimeService(text_prompt_queue=prompts)
+        self.service = RealtimeService(text_prompt_queue=prompts, default_instructions=instructions)
         self.session = self.service.register()
         self.state = self.service._state(self.session)
         scope = CancelScope()
@@ -738,6 +740,49 @@ class Context(Fixture):
                 "parameters": {"type": "object", "properties": {}}}
         self.refuse("session.update", "session", session={"type": "realtime", "tools": [tool]})
         self.assertEqual(config.session.model_dump(), before)
+
+    def test_an_oversized_first_update_leaves_the_session_usable(self):
+        self.connect(instructions=cuda.voice.PROMPT)
+        config = self.state.runtime_config
+        before = config.session.model_dump()
+        long = "a" * 10000
+        tool = {"type": "function", "name": "lookup", "description": long,
+                "parameters": {"type": "object", "properties": {}}}
+        for change in ({"instructions": long}, {"tools": [tool]}, {"tools": [tool], "tool_choice": "required"}):
+            with self.subTest(change=list(change)):
+                self.refuse("session.update", "session", session={"type": "realtime", **change})
+                self.assertEqual(config.session.model_dump(), before)
+        # A small message still gets a reply. The blank message was only counted.
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hi"))
+        self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
+        self.assertFalse(self.reply().error)
+        system, message = self.posts("/v1/responses")[-1]["input"]
+        self.assertIn(cuda.voice.PROMPT, system["content"][0]["text"])
+        self.assertEqual(message["content"][0]["text"], "Hi")
+
+    def test_updates_before_the_first_message_are_counted(self):
+        self.connect(instructions=cuda.voice.PROMPT)
+        tool = {"type": "function", "name": "lookup", "description": "Find a word.",
+                "parameters": {"type": "object", "properties": {}}}
+        with self.assertNoLogs(level="WARNING"):  # A failed count would apply them with a warning.
+            for change in ({"instructions": "Be brief."}, {"tools": [tool]}, {"tool_choice": "required"}):
+                self.accept("session.update", "session.updated", session={"type": "realtime", **change})
+        self.assertEqual(len(self.posts("/v1/responses/input_tokens")), 3)
+        self.assertEqual(self.state.runtime_config.chat.to_responses_api_chat(), [])
+
+    def test_a_history_without_a_user_message_is_counted(self):
+        self.connect(instructions=cuda.voice.PROMPT)
+        with self.assertNoLogs(level="WARNING"):
+            for item in ({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hello"}]},
+                         {"type": "function_call", "id": "fc1", "call_id": "call1", "name": "lookup", "arguments": "{}"},
+                         {"type": "function_call_output", "id": "fo1", "call_id": "call1", "output": "Done."}):
+                self.accept("conversation.item.create", "conversation.item.created", item=item)
+            self.refuse("session.update", "session", session={"type": "realtime", "instructions": "a" * 10000})
+            # This reply gets the call and its result as user messages, so the count adds no blank one.
+            self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+        count = self.posts("/v1/responses/input_tokens")[-1]
+        self.reply()
+        self.assertEqual(count["input"], self.posts("/v1/responses")[-1]["input"])
 
     def test_a_refused_decision_model_update_does_not_load_the_model(self):
         from unittest.mock import Mock

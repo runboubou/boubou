@@ -667,10 +667,13 @@ def preview(model, chat, config, response, isolated):
     tools, choice = effective(session, fields)
     if isolated or (choice == "auto" and getattr(session, "decision_model", "disabled") == "enabled"):
         tools, choice = [], "none"
-    # The next reply always has an input item. Count a blank one so an empty chat still counts
-    # the instructions and tools.
-    items = model._serialize(chat) or [{"type": "message", "role": "user",
-                                        "content": [{"type": "input_text", "text": ""}]}]
+    items = model._serialize(chat)
+    if choice == "none":
+        items = _app_data(items)
+    # The model's template refuses a request without a user message, as in a new session. Count a
+    # blank one in its place. It stays in this copy.
+    if not any(item.get("role") == "user" for item in items):
+        items.append({"type": "message", "role": "user", "content": [{"type": "input_text", "text": ""}]})
     request = {"model": model.model_name, "extra_body": model._extra_body}
     if choice == "required":
         suffix, schema = plan(tools, choice)
@@ -678,7 +681,7 @@ def preview(model, chat, config, response, isolated):
         request.update(input=_instruct(items, suffix), extra_body=extra, **model._reasoning_kwargs())
         return request, limit(config, response)
     if choice == "none":
-        request.update(input=_app_data(items), **model._build_optional_kwargs([], "none"))
+        request.update(input=items, **model._build_optional_kwargs([], "none"))
     else:
         request.update(input=items, **model._build_optional_kwargs(list(fields.get("tools", session.tools)), choice))
     requested = getattr(response, "max_output_tokens", None) or getattr(session, "max_output_tokens", None)
