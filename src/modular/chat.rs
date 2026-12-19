@@ -27,6 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 mod connection;
+#[cfg(test)]
+mod whisper_acceptance;
 
 use connection::{Connection, audio_append, audio_boundary};
 
@@ -81,6 +83,62 @@ impl Channel {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LaunchMode {
+    PositionalAddress,
+    Transcription,
+}
+
+// A single deadline covers the connect, every partial write and the entire status line.
+fn transcription_ready(mut stream: TcpStream, key: &str, deadline: Instant) -> bool {
+    let request = format!(
+        "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Length: 0\r\nContent-Type: application/octet-stream\r\n\
+         Connection: close\r\nBoubou-Runner-Key: {key}\r\n\r\n"
+    );
+    let mut remaining = request.as_bytes();
+    while !remaining.is_empty() {
+        let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return false;
+        };
+        if stream.set_write_timeout(Some(left)).is_err() {
+            return false;
+        }
+        match stream.write(remaining) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => remaining = &remaining[n..],
+        }
+    }
+
+    let mut line = [0; 128];
+    for i in 0..line.len() {
+        let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return false;
+        };
+        if stream.set_read_timeout(Some(left)).is_err()
+            || stream.read_exact(&mut line[i..=i]).is_err()
+        {
+            return false;
+        }
+        if line[i] == b'\n' {
+            let line = &line[..=i];
+            return Instant::now() < deadline
+                && (line.starts_with(b"HTTP/1.0 415 ")
+                    || line.starts_with(b"HTTP/1.1 415 ")
+                    || line == b"HTTP/1.0 415\r\n"
+                    || line == b"HTTP/1.1 415\r\n")
+                && line.ends_with(b"\r\n");
+        }
+    }
+    false
+}
+
 /// Capture diagnostics only until the runner starts accepting conversations.
 pub(crate) struct Server {
     pub(super) address: SocketAddr,
@@ -124,7 +182,13 @@ exec "$@" </dev/null
         stopped: &AtomicBool,
     ) -> Result<(Self, Session)> {
         let channel = Channel::new(&mut command)?;
-        let (server, stream) = Self::spawn(command, Some(channel), patience, stopped)?;
+        let (server, stream) = Self::spawn(
+            command,
+            Some(channel),
+            LaunchMode::PositionalAddress,
+            patience,
+            stopped,
+        )?;
         let session = Session::connect(
             stream,
             server.address,
@@ -133,6 +197,22 @@ exec "$@" </dev/null
             stopped,
         )?;
         Ok((server, session))
+    }
+
+    pub(super) fn start_transcription(
+        mut command: Command,
+        patience: Duration,
+        stopped: &AtomicBool,
+    ) -> Result<Self> {
+        let channel = Channel::new(&mut command)?;
+        let (server, _) = Self::spawn(
+            command,
+            Some(channel),
+            LaunchMode::Transcription,
+            patience,
+            stopped,
+        )?;
+        Ok(server)
     }
 
     fn channel(&self) -> Result<&Channel> {
@@ -147,13 +227,20 @@ exec "$@" </dev/null
         patience: Duration,
         stopped: &AtomicBool,
     ) -> Result<(Self, TcpStream)> {
-        Self::spawn(command, None, patience, stopped)
+        Self::spawn(
+            command,
+            None,
+            LaunchMode::PositionalAddress,
+            patience,
+            stopped,
+        )
     }
 
     /// Starts the runner and waits until it listens, which it does once its models are loaded.
     fn spawn(
         mut command: Command,
         channel: Option<Channel>,
+        mode: LaunchMode,
         patience: Duration,
         stopped: &AtomicBool,
     ) -> Result<(Self, TcpStream)> {
@@ -166,8 +253,10 @@ exec "$@" </dev/null
                 .context("Missing voice address")?,
             None => TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?,
         };
+        if matches!(mode, LaunchMode::PositionalAddress) {
+            command.args(["--host", "127.0.0.1", "--port", &address.port().to_string()]);
+        }
         let mut child = command
-            .args(["--host", "127.0.0.1", "--port", &address.port().to_string()])
             .env("PYTHONUNBUFFERED", "1")
             .process_group(0)
             .stdin(Stdio::piped())
@@ -221,11 +310,49 @@ exec "$@" </dev/null
             crate::check_cancel(stopped)?;
             server.check()?;
             // The port opens once the models are loaded.
-            if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
-                // Keep draining both pipes, but never collect speech or print it on a later failure.
-                server.output.lock().expect("runner output lock").take();
-                progress.status("Models loaded");
-                return Ok((server, stream));
+            let probe_deadline = match mode {
+                LaunchMode::PositionalAddress => Instant::now() + Duration::from_millis(200),
+                LaunchMode::Transcription => {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "The modular voice runner did not become ready within {} seconds.{}",
+                        patience.as_secs(),
+                        server.output()
+                    );
+                    deadline.min(Instant::now() + Duration::from_millis(200))
+                }
+            };
+            let remaining = match mode {
+                LaunchMode::PositionalAddress => Duration::from_millis(200),
+                LaunchMode::Transcription => {
+                    probe_deadline.saturating_duration_since(Instant::now())
+                }
+            };
+            if !remaining.is_zero()
+                && let Ok(stream) = TcpStream::connect_timeout(&address, remaining)
+            {
+                let ready = match mode {
+                    LaunchMode::PositionalAddress => true,
+                    LaunchMode::Transcription => {
+                        let probe = stream.try_clone()?;
+                        transcription_ready(probe, &server.channel()?.key, probe_deadline)
+                    }
+                };
+                if ready {
+                    if matches!(mode, LaunchMode::Transcription) {
+                        crate::check_cancel(stopped)?;
+                        ensure!(
+                            Instant::now() < deadline,
+                            "The modular voice runner did not become ready within {} seconds.{}",
+                            patience.as_secs(),
+                            server.output()
+                        );
+                    }
+                    // Keep draining both pipes, but never collect speech or print it on a later failure.
+                    server.output.lock().expect("runner output lock").take();
+                    progress.status("Models loaded");
+                    return Ok((server, stream));
+                }
             }
             ensure!(
                 Instant::now() < deadline,
@@ -233,7 +360,12 @@ exec "$@" </dev/null
                 patience.as_secs(),
                 server.output()
             );
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(match mode {
+                LaunchMode::PositionalAddress => Duration::from_millis(200),
+                LaunchMode::Transcription => deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(200)),
+            });
         }
     }
 
@@ -579,6 +711,169 @@ mod tests {
     use tungstenite::{Message, WebSocket};
 
     #[test]
+    fn transcription_probe_accepts_only_authenticated_media_refusal() {
+        for (status, expected) in [
+            ("HTTP/1.1 415 Unsupported Media Type\r\n", true),
+            ("HTTP/1.0 415 Unsupported Media Type\r\n", true),
+            ("HTTP/1.1 403 Forbidden\r\n", false),
+            ("HTTP/1.1 4150 Wrong\r\n", false),
+            ("HTTP/2 415 Wrong\r\n", false),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert_eq!(
+                    request,
+                    b"POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Type: application/octet-stream\r\nConnection: close\r\nBoubou-Runner-Key: test-key\r\n\r\n"
+                );
+                stream.write_all(status.as_bytes()).unwrap();
+            });
+            let stream = TcpStream::connect(address).unwrap();
+            assert_eq!(
+                transcription_ready(stream, "test-key", Instant::now() + Duration::from_secs(1)),
+                expected
+            );
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn transcription_probe_limits_stalled_and_trickled_status_lines() {
+        for trickle in [false, true] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                if trickle {
+                    for byte in b"HTTP/1.1 415 Unsupported Media Type\r\n" {
+                        if stream.write_all(&[*byte]).is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(30));
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(300));
+                }
+            });
+            let stream = TcpStream::connect(address).unwrap();
+            let began = Instant::now();
+            assert!(!transcription_ready(
+                stream,
+                "test-key",
+                began + Duration::from_millis(120)
+            ));
+            assert!(began.elapsed() < Duration::from_millis(600));
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn transcription_start_uses_inherited_channel_without_address_arguments() {
+        let mut command = Server::command("python3");
+        command.args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+import os, socket, sys, time
+assert len(sys.argv) == 1
+with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
+    key = pipe.read()
+listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
+listener.listen()
+with listener.accept()[0] as peer:
+    request = b""
+    while not request.endswith(b"\r\n\r\n"):
+        request += peer.recv(1)
+    assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
+    peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
+time.sleep(10)
+"#,
+        ]);
+        let server =
+            Server::start_transcription(command, Duration::from_secs(5), &AtomicBool::new(false))
+                .unwrap();
+        drop(server);
+    }
+
+    #[test]
+    fn transcription_start_rejects_tcp_and_wrong_status_until_deadline() {
+        let mut command = Server::command("python3");
+        command.args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+import os, socket
+os.close(int(os.environ.pop("BOUBOU_RUNNER_FD")))
+listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
+listener.listen()
+while True:
+    with listener.accept()[0] as peer:
+        request = b""
+        while not request.endswith(b"\r\n\r\n"):
+            part = peer.recv(256)
+            if not part:
+                break
+            request += part
+        peer.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+"#,
+        ]);
+        let began = Instant::now();
+        let error = Server::start_transcription(
+            command,
+            Duration::from_millis(600),
+            &AtomicBool::new(false),
+        )
+        .err()
+        .expect("wrong status must not be ready");
+        assert!(error.to_string().contains("did not become ready"));
+        assert!(!error.to_string().contains("HTTP/"));
+        assert!(began.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn transcription_start_honors_cancellation_while_probe_stalls() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let signal = stopped.clone();
+        let cancel = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            signal.store(true, Ordering::SeqCst);
+        });
+        let mut command = Server::command("python3");
+        command.args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+import os, socket, time
+os.close(int(os.environ.pop("BOUBOU_RUNNER_FD")))
+listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
+listener.listen()
+with listener.accept()[0]:
+    time.sleep(10)
+"#,
+        ]);
+        let began = Instant::now();
+        let error = Server::start_transcription(command, Duration::from_secs(5), &stopped)
+            .err()
+            .expect("cancelled startup must fail");
+        cancel.join().unwrap();
+        assert!(error.is::<crate::Cancelled>());
+        assert!(began.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
     fn opening_a_game_session_drains_more_than_one_microphone_queue() {
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
         let result = handoff(&rx, || {
@@ -685,9 +980,14 @@ time.sleep(20)
                 &mode,
             ]);
             let channel = Channel::new(&mut command).unwrap();
-            let (_server, _probe) =
-                Server::spawn(command, Some(channel), TIMEOUT * 2, &AtomicBool::new(false))
-                    .unwrap();
+            let (_server, _probe) = Server::spawn(
+                command,
+                Some(channel),
+                LaunchMode::PositionalAddress,
+                TIMEOUT * 2,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
             let _ready = TcpStream::connect(std::env::var(OBSERVER).unwrap()).unwrap();
             // Release the parent explicitly when testing orderly shutdown or interruption of it.
             std::io::stdin().read_exact(&mut [0]).unwrap();
@@ -1307,8 +1607,14 @@ with listener.accept()[0] as probe, probe.makefile("rb") as request:
             assert!(channel.key != previous);
             previous.clone_from(&channel.key);
             let stopped = AtomicBool::new(false);
-            let (server, stream) =
-                Server::spawn(command, Some(channel), Duration::from_secs(10), &stopped).unwrap();
+            let (server, stream) = Server::spawn(
+                command,
+                Some(channel),
+                LaunchMode::PositionalAddress,
+                Duration::from_secs(10),
+                &stopped,
+            )
+            .unwrap();
             let error = Session::connect(
                 stream,
                 server.address,
