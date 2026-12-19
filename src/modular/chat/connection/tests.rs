@@ -652,3 +652,38 @@ fn recorded_audio_exhausts_one_deadline_despite_continuous_short_writes() {
     assert_eq!(checks.get(), 6);
     assert_eq!(socket.get_ref().stream.bytes.len(), 50);
 }
+
+#[test]
+fn recorded_audio_frames_share_one_deadline() {
+    use std::cell::Cell;
+
+    // Each frame is written in one 20 ms write, well within the 35 ms
+    // deadline, but the two append frames together outlast it. The boundary
+    // must not be sent, which fails if each frame got a deadline of its own.
+    let started = Instant::now();
+    TEST_NOW.set(Some(started));
+    let checks = Cell::new(0);
+    let mut socket = write_socket(|bytes| {
+        TEST_NOW.set(TEST_NOW.get().map(|now| now + Duration::from_millis(20)));
+        Ok(bytes.len())
+    });
+    let result = write_audio(
+        &mut socket,
+        &[1; 8_001],
+        started + Duration::from_millis(35),
+        &|| {
+            checks.set(checks.get() + 1);
+            Ok(true)
+        },
+    );
+    TEST_NOW.set(None);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Private audio write timed out"
+    );
+    // Before each append frame, then the check that finds the deadline spent.
+    assert_eq!(checks.get(), 3);
+    let (_, sizes, boundary) = decode_audio(&socket.get_ref().stream.bytes);
+    assert_eq!(sizes, vec![8_000, 1]);
+    assert!(!boundary);
+}
