@@ -42,6 +42,13 @@ impl Live {
             told: false,
         })
     }
+
+    /// A press opened the microphone, so the hold of that press starts at the
+    /// first captured packet instead of being lost for want of earlier audio.
+    pub(in crate::windows) fn opened_by_press(mut self) -> Self {
+        self.feeder.opened_by_press = true;
+        self
+    }
 }
 
 impl Hands for Live {

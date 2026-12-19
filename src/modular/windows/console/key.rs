@@ -225,6 +225,19 @@ impl Keys {
         }
     }
 
+    /// Whether the key has gone down by `now`. The press stays for `edge`. The
+    /// ends of earlier presses, which nobody held, are dropped.
+    pub(in crate::windows) fn pressed(&mut self, now: Instant) -> bool {
+        while let Some(edge) = self.edge(now) {
+            if matches!(edge, Edge::Press(_)) {
+                // `edge` has just emptied `pending`.
+                self.pending = Some(edge);
+                return true;
+            }
+        }
+        false
+    }
+
     /// How far key times are known, as of the edges returned so far.
     pub(in crate::windows) fn through(&self) -> Through {
         self.through

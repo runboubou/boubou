@@ -8,6 +8,7 @@ pub(in crate::windows) mod game;
 pub(in crate::windows) mod held;
 mod interrupt;
 pub(in crate::windows) mod key;
+pub(in crate::windows) mod lazy;
 pub(in crate::windows) mod live;
 pub(in crate::windows) mod mic;
 pub(in crate::windows) mod packets;

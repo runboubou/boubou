@@ -431,3 +431,32 @@ fn a_key_thread_gone_while_down_is_lost_once() {
     assert!(keys.edge(base).is_none());
     assert!(keys.edge(base).is_none());
 }
+
+#[test]
+fn a_waiting_press_is_seen_without_being_taken() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    assert!(!keys.pressed(base));
+    for key in [
+        Key::Edge(Edge::Release(base)),
+        Key::Edge(Edge::Lost),
+        Key::Edge(Edge::Press(base + us(100))),
+        Key::Through(base + us(200)),
+        Key::Edge(Edge::Release(base + us(300))),
+    ] {
+        assert!(link.send(key));
+    }
+    // The ends of earlier presses are dropped, and the press waits for its time.
+    assert!(!keys.pressed(base + us(99)));
+    // Looking twice changes nothing, and reads nothing past the press.
+    assert!(keys.pressed(base + us(100)));
+    assert!(keys.pressed(base + us(100)));
+    assert!(matches!(keys.edge(base + us(250)), Some(Edge::Press(at)) if at == base + us(100)));
+    assert_eq!(keys.through(), Through::Until(base + us(100)));
+    assert!(keys.edge(base + us(250)).is_none());
+    assert_eq!(keys.through(), Through::Until(base + us(200)));
+    assert!(matches!(keys.edge(base + us(300)), Some(Edge::Release(at)) if at == base + us(300)));
+    // A key thread gone with the key up is no press.
+    drop(link);
+    assert!(!keys.pressed(base + us(400)));
+}

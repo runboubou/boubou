@@ -1059,3 +1059,30 @@ fn a_game_that_takes_speech_keeps_the_hold_and_a_notice_still_prints() {
     assert_eq!(voice.0, 0);
     assert_eq!(out, b"The microphone stopped.\n");
 }
+
+#[test]
+fn a_microphone_that_does_not_open_leaves_typing_working() {
+    let base = Instant::now();
+    let (link, keys) = key::link();
+    assert!(link.send(key::Key::Edge(Edge::Press(base))));
+    let refused = || Err::<mic::Microphone<()>, _>(mic::MicError::NoDevice);
+    let mut voice = lazy::Lazy::new(keys, refused);
+    let mut runner = Script::default();
+    runner.events.extend(reply("a", &["Hi."], &[]));
+    let mut out = Vec::new();
+    converse(
+        &mut None::<Visit>,
+        &mut runner,
+        &mut instant(),
+        &mut voice,
+        &typed(&["Hello."]),
+        &mut out,
+        || base,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "No microphone found. Typing still works.\nHi.\n"
+    );
+    assert_eq!(runner.sent, request("Hello."));
+}

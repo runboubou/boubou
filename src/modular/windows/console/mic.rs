@@ -3,15 +3,16 @@
 //! capture ring, which downmixes it to mono. Capture without automatic format
 //! conversion is all cpal offers, so only rates the converter takes are used.
 
+use super::clock::Anchor;
+use super::packets::Capture;
 use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfig};
+use std::sync::Arc;
 #[cfg(windows)]
 use {
     super::super::capture::hold::next_identity,
-    super::clock::{Anchor, DEVICE_SLACK},
-    super::packets::Capture,
+    super::clock::DEVICE_SLACK,
     cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
     cpal::{FromSample, InputCallbackInfo, SizedSample},
-    std::sync::Arc,
     std::time::Instant,
 };
 
@@ -97,11 +98,10 @@ fn reaction(kind: cpal::ErrorKind) -> Reaction {
     }
 }
 
-/// An open microphone.
-#[cfg(windows)]
-pub(in crate::windows) struct Microphone {
+/// An open microphone. Tests put a fake in place of the stream.
+pub(in crate::windows) struct Microphone<S = cpal::Stream> {
     /// Captures until dropped.
-    pub(in crate::windows) stream: cpal::Stream,
+    pub(in crate::windows) stream: S,
     pub(in crate::windows) capture: Arc<Capture>,
     pub(in crate::windows) anchor: Anchor,
     pub(in crate::windows) rate: u32,
