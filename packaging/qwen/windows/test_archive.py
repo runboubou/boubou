@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import build_archive
 import build_speech_archive
+import build_speech_transcription_archive
 import build_transcription_archive
 
 FILES = {
@@ -302,6 +303,89 @@ class TranscriptionArchiveTest(unittest.TestCase):
             self.assertEqual(archive.getnames(), sorted(self.files))
         with self.assertRaises(FileExistsError):
             build_transcription_archive.build(source, self.output)
+
+
+class SpeechTranscriptionArchiveTest(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(TemporaryDirectory()))
+        self.root = self.work / "runner"
+        self.output = self.work / "pair"
+        self.files = {
+            "py/pythonw.exe": b"python",
+            "py/Lib/site-packages/helper.py": b"helper",
+            "stt/manifest.json": b"manifest",
+            "stt/model.safetensors": b"stt-model",
+            "stt/tokenizer.model": b"stt-tokenizer",
+            "tts/alba.safetensors": b"alba",
+            "tts/model.safetensors": b"tts-model",
+            "tts/tokenizer.json": b"tts-tokenizer",
+        }
+        for name, data in self.files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+    def test_combined_archive_round_trip(self):
+        build_archive.write_archive(self.root, self.output, profile="speech-transcription")
+        data = (self.output / "runner.tar.gz").read_bytes()
+        index = json.loads((self.output / "index.json").read_bytes())
+        self.assertEqual((index["version"], index["profile"]), (1, "speech-transcription"))
+        self.assertEqual((index["size"], index["sha256"]), (len(data), sha256(data)))
+        self.assertEqual(index["installed_size"], sum(map(len, self.files.values())))
+        self.assertEqual([entry["path"] for entry in index["entries"]], sorted(self.files))
+        with tarfile.open(self.output / "runner.tar.gz") as archive:
+            self.assertEqual({item.name: archive.extractfile(item).read() for item in archive}, self.files)
+
+    def test_combined_refuses_missing_extra_and_wrong_profile(self):
+        for name in self.files:
+            if name == "py/Lib/site-packages/helper.py":
+                continue
+            path = self.root / name
+            content = path.read_bytes()
+            path.unlink()
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                build_archive.write_archive(self.root, self.output, profile="speech-transcription")
+            self.assertFalse(self.output.exists())
+            path.write_bytes(content)
+        for name in ("stt/extra", "tts/extra", "llm/server"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"extra")
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                build_archive.write_archive(self.root, self.output, profile="speech-transcription")
+            self.assertFalse(self.output.exists())
+            path.unlink()
+            if name == "llm/server":
+                path.parent.rmdir()
+        for profile in ("speech", "transcription", "other"):
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
+                build_archive.write_archive(self.root, self.output, profile=profile)
+            self.assertFalse(self.output.exists())
+
+    def test_builder_uses_local_nemo_and_only_selected_components(self):
+        def stage(path):
+            for name, data in self.files.items():
+                if name.startswith(path.name + "/"):
+                    target = path.parent / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+
+        source = self.work / "source.nemo"
+        with (patch("build_runtime.build", side_effect=stage) as runtime,
+              patch("build_pocket.build", side_effect=stage) as pocket,
+              patch("build_parakeet.build", side_effect=lambda nemo, dest: stage(dest)) as parakeet,
+              patch("socket.socket.connect", side_effect=AssertionError)):
+            build_speech_transcription_archive.build(source, self.output)
+        runtime.assert_called_once()
+        pocket.assert_called_once()
+        self.assertEqual(parakeet.call_args.args[0], source)
+        self.assertEqual(parakeet.call_args.args[1].name, "stt")
+        self.assertEqual({item.name for item in self.output.iterdir()}, {"runner.tar.gz", "index.json"})
+        self.assertEqual(json.loads((self.output / "index.json").read_bytes())["profile"], "speech-transcription")
+        with tarfile.open(self.output / "runner.tar.gz") as archive:
+            self.assertEqual(archive.getnames(), sorted(self.files))
+        with self.assertRaises(FileExistsError):
+            build_speech_transcription_archive.build(source, self.output)
 
 
 class SpeechArchiveTest(unittest.TestCase):

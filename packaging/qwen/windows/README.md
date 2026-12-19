@@ -61,6 +61,37 @@ already prepared files and does not download at startup; `--offline` is also
 accepted. It serves file transcription without speech, Realtime or a phone
 page. No public Windows download is claimed.
 
+## Build and serve speech with transcription
+
+On a build machine with the [Parakeet conversion dependencies](#convert-parakeet),
+use the locally downloaded pinned NeMo source and a new output directory. The
+builder checks the source, bootstraps the pinned private runtime and stages Pocket:
+
+```sh
+python3.11 -B packaging/qwen/windows/build_speech_transcription_archive.py \
+  parakeet-tdt-0.6b-v3.nemo speech-transcription
+```
+
+The archive contains only `py/`, three Pocket `tts/` files and three Parakeet
+`stt/` files. Obtain the exact index SHA-256 separately from the trusted build
+machine. On Windows, check that digest and the archive digest before extracting
+to a new local directory with Python's data filter:
+
+```powershell
+$pin = Read-Host "Trusted index SHA-256"
+if ((Get-FileHash .\speech-transcription\index.json -Algorithm SHA256).Hash -ne $pin) { throw "Index digest mismatch" }
+$index = Get-Content .\speech-transcription\index.json -Raw | ConvertFrom-Json
+if ((Get-FileHash .\speech-transcription\runner.tar.gz -Algorithm SHA256).Hash -ne $index.sha256) { throw "Archive digest mismatch" }
+python -c "import tarfile; a=tarfile.open('speech-transcription/runner.tar.gz'); a.extractall('runner-speech-transcription', filter='data'); a.close()"
+.\target\x86_64-pc-windows-msvc\debug\boubou.exe serve pocket-tts:english_2026-10 --apis "speech,transcription" --headless --local --require-key `
+  --runner .\runner-speech-transcription --index .\speech-transcription\index.json --index-sha256 $pin
+```
+
+The installed service does not download at startup. After stopping it, the
+reverse order also works with `--apis "transcription,speech" --offline` and the
+same remaining arguments. Realtime and the phone page are unavailable. Signed
+installers and public Windows releases are not covered by this lab archive.
+
 ## Verify an installed T1 runner on Windows
 
 From the repository root in PowerShell, use Rust 1.91 or later with the x64

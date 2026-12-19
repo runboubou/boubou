@@ -9,6 +9,8 @@ on:
       - '.github/scripts/test_windows_selected_speech.py'
       - '.github/scripts/check_windows_selected_transcription.py'
       - '.github/scripts/test_windows_selected_transcription.py'
+      - '.github/scripts/check_windows_selected_combined.py'
+      - '.github/scripts/test_windows_selected_combined.py'
       - 'src/bin/boubou/main.rs'
       - 'src/modular/windows/selected.rs'
       - 'src/modular/windows/runner.rs'
@@ -32,7 +34,7 @@ concurrency:
 jobs:
   runtime:
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,6 +93,15 @@ jobs:
           } finally {
             if (Test-Path -LiteralPath "$source") { Remove-Item -LiteralPath "$source" -Force }
           }
+      - name: Check installed combined speech and transcription CLI on Windows
+        timeout-minutes: 20
+        run: |
+          $runtime = "$env:RUNNER_TEMP\Moved 语音"
+          $exe = (Resolve-Path "target/x86_64-pc-windows-msvc/debug/boubou.exe").Path
+          python -B .github/scripts/test_windows_selected_combined.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B .github/scripts/check_windows_selected_combined.py "$exe" "$runtime" "$env:RUNNER_TEMP\tts" "$env:RUNNER_TEMP\selected-stt"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Stage Silero and Smart Turn for CPU speech detection
         run: python -B packaging/qwen/windows/build_vad.py "$env:RUNNER_TEMP\vad"
       - name: Read aloud and detect speech offline after relocation and restart

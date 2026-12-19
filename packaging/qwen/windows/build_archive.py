@@ -22,6 +22,7 @@ from parakeet import is_reparse_point
 COMPONENTS = {"py", "llm", "model", "stt", "tts", "vad"}
 SPEECH_COMPONENTS = {"py", "tts"}
 TRANSCRIPTION_COMPONENTS = {"py", "stt"}
+SPEECH_TRANSCRIPTION_COMPONENTS = {"py", "stt", "tts"}
 DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]")
 
 
@@ -57,7 +58,8 @@ def staged_files(root, components=COMPONENTS):
                 raise ValueError(f"Unexpected runner entry: {relative}")
     if {name.partition("/")[0] for name, _ in files} != components:
         label = ("T1" if components == COMPONENTS else
-                 "speech" if components == SPEECH_COMPONENTS else "transcription")
+                 "speech" if components == SPEECH_COMPONENTS else
+                 "transcription" if components == TRANSCRIPTION_COMPONENTS else "speech-transcription")
         raise ValueError(f"Missing or empty {label} component")
     return sorted(files)
 
@@ -115,17 +117,18 @@ def write_member(stream, archive, source, name, size, last):
 
 def write_archive(root, output, *, profile="T1"):
     """Write the pair to a new scratch directory beside the staged runner."""
-    profiles = {"T1": COMPONENTS, "speech": SPEECH_COMPONENTS, "transcription": TRANSCRIPTION_COMPONENTS}
+    profiles = {"T1": COMPONENTS, "speech": SPEECH_COMPONENTS, "transcription": TRANSCRIPTION_COMPONENTS,
+                "speech-transcription": SPEECH_TRANSCRIPTION_COMPONENTS}
     if profile not in profiles:
         raise ValueError("Unsupported runner profile")
     files = staged_files(root, profiles[profile])
-    if profile == "speech":
+    if profile in ("speech", "speech-transcription"):
         paths = {name for name, _ in files}
         if ("py/pythonw.exe" not in paths
                 or {path for path in paths if path.startswith("tts/")}
                 != {f"tts/{name}" for name in build_pocket.pocket.FILES}):
             raise ValueError("Expected the speech interpreter and three Pocket files")
-    if profile == "transcription":
+    if profile in ("transcription", "speech-transcription"):
         paths = {name for name, _ in files}
         if ("py/pythonw.exe" not in paths
                 or {path for path in paths if path.startswith("stt/")}

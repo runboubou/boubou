@@ -72,6 +72,7 @@ pub(crate) fn serve(root: &Path, index: &Path, pin: &str, mode: SelectedMode) ->
             match mode {
                 SelectedMode::Speech => "speech",
                 SelectedMode::Transcription => "transcription",
+                SelectedMode::SpeechTranscription => "speech and transcription",
             }
         );
         if ready(address, deadline) {

@@ -84,6 +84,73 @@ fn valid_speech(value: Value) -> bool {
 }
 
 #[test]
+fn combined_index_requires_exact_selected_components_and_files() {
+    assert!(
+        speech_transcription_until(Path::new("."), Path::new("absent"), "", || anyhow::bail!(
+            "cancelled"
+        ))
+        .is_err()
+    );
+    let mut good = speech_index();
+    good["profile"] = json!("speech-transcription");
+    let entries = good["entries"].as_array_mut().unwrap();
+    for path in [
+        "stt/manifest.json",
+        "stt/model.safetensors",
+        "stt/tokenizer.model",
+    ] {
+        let mut entry = entries[0].clone();
+        entry["path"] = json!(path);
+        entries.push(entry);
+    }
+    recalculate(&mut good);
+    let valid_combined = |value: Value| {
+        serde_json::from_value::<Index>(value)
+            .is_ok_and(|index| speech_transcription_expected(&index).is_ok())
+    };
+    assert!(valid_combined(good.clone()));
+    assert!(!valid_speech(good.clone()));
+    for missing in [
+        "py/pythonw.exe",
+        "stt/manifest.json",
+        "stt/model.safetensors",
+        "stt/tokenizer.model",
+        "tts/model.safetensors",
+        "tts/alba.safetensors",
+        "tts/tokenizer.json",
+    ] {
+        let mut changed = good.clone();
+        changed["entries"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|entry| entry["path"] != missing);
+        recalculate(&mut changed);
+        assert!(!valid_combined(changed), "{missing}");
+    }
+    for extra in [
+        "stt/extra",
+        "stt/nested/extra",
+        "tts/extra",
+        "tts/nested/extra",
+        "llm/extra",
+    ] {
+        let mut changed = good.clone();
+        let mut entry = changed["entries"][0].clone();
+        entry["path"] = json!(extra);
+        changed["entries"].as_array_mut().unwrap().push(entry);
+        recalculate(&mut changed);
+        assert!(!valid_combined(changed), "{extra}");
+    }
+    let mut duplicate = good.clone();
+    let entry = duplicate["entries"][0].clone();
+    duplicate["entries"].as_array_mut().unwrap().push(entry);
+    recalculate(&mut duplicate);
+    assert!(!valid_combined(duplicate));
+    good["profile"] = json!("speech");
+    assert!(!valid_combined(good));
+}
+
+#[test]
 fn transcription_index_requires_exact_stt_files_and_profile() {
     assert!(
         transcription_until(Path::new("."), Path::new("absent"), "", || anyhow::bail!(

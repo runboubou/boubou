@@ -165,15 +165,20 @@ SPEECH_BODY_TIMEOUT = 15
 
 def public_speech_app(private, key, port):
     """Expose the selected speech API on the owner's loopback listener."""
-    return _public_selected_app(private, key, port)
+    return _public_selected_app(private, None, key, port)
 
 
 def public_transcription_app(private, key, port):
     """Expose the selected transcription API on the owner's loopback listener."""
-    return _public_selected_app(private, key, port, transcription=True)
+    return _public_selected_app(None, private, key, port)
 
 
-def _public_selected_app(private, key, port, *, transcription=False):
+def public_speech_transcription_app(speech, transcription, key, port):
+    """Expose both selected APIs through one admission queue."""
+    return _public_selected_app(speech, transcription, key, port)
+
+
+def _public_selected_app(speech, transcription, key, port):
     authority = f"127.0.0.1:{port}".encode("ascii")
     seat = asyncio.Lock()
     admitted = 0
@@ -197,7 +202,8 @@ def _public_selected_app(private, key, port, *, transcription=False):
         if scope["type"] == "websocket":
             return await send({"type": "websocket.close", "code": 1008})
         if scope["type"] != "http":
-            return await private(scope, receive, send)
+            # Neither private factory installs a custom lifespan handler.
+            return await (speech if speech is not None else transcription)(scope, receive, send)
 
         headers = scope["headers"]
         values = lambda name: [v for k, v in headers if k.lower() == name]
@@ -213,13 +219,14 @@ def _public_selected_app(private, key, port, *, transcription=False):
             return await error(send, 400, "ambiguous_credentials", "Send the API key only once.")
 
         path, method = scope["path"], scope["method"]
-        disabled = (("GET", "/v1/audio/voices"), ("POST", "/v1/audio/speech"),
-                    ("GET", "/v1/realtime")) if transcription else (
-                        ("POST", "/v1/audio/transcriptions"), ("GET", "/v1/realtime"))
-        if (method, path) in disabled:
-            return await error(send, 400, "unsupported_profile",
-                               "This service only supports transcription." if transcription
-                               else "This service only supports speech.")
+        disabled = ((speech is None and (method, path) in (
+                         ("GET", "/v1/audio/voices"), ("POST", "/v1/audio/speech")))
+                    or (transcription is None and (method, path) == ("POST", "/v1/audio/transcriptions"))
+                    or (method, path) == ("GET", "/v1/realtime"))
+        if disabled:
+            label = ("speech and transcription" if speech is not None and transcription is not None
+                     else "transcription" if transcription is not None else "speech")
+            return await error(send, 400, "unsupported_profile", f"This service only supports {label}.")
         if (method, path) == ("GET", "/v1/models"):
             return await reply(send, 200, {"object": "list", "data": [{"id": "boubou", "object": "model",
                                                                         "owned_by": "boubou"}]})
@@ -228,8 +235,8 @@ def _public_selected_app(private, key, port, *, transcription=False):
                 "id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}],
             }]})
         if (method, path) == ("GET", "/v1/capabilities"):
-            if transcription:
-                return await reply(send, 200, {
+            if transcription is not None:
+                result = {
                     "object": "boubou.capabilities", "api_version": 1,
                     "state": "busy" if admitted else "idle", "profile": "modular",
                     "profile_id": "pocket-tts:english_2026-10", "model": "boubou",
@@ -243,7 +250,16 @@ def _public_selected_app(private, key, port, *, transcription=False):
                         "language_hint": False, "max_file_bytes": 25 * 1024 * 1024,
                         "max_body_bytes": TRANSCRIPTION_MAX_BODY, "max_seconds": 600,
                     },
-                })
+                }
+                if speech is not None:
+                    result["components"]["tts"] = "pocket-tts:english_2026-10"
+                    result["speech"] = {
+                        "ready": True, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
+                        "stream": True, "strict_voice": True, "voice_selection": False,
+                        "default_voice": "alba", "max_input_chars": 4096,
+                        "max_body_bytes": SPEECH_MAX_BODY,
+                    }
+                return await reply(send, 200, result)
             return await reply(send, 200, {
                 "object": "boubou.capabilities", "api_version": 1,
                 "state": "busy" if admitted else "idle", "profile": "modular",
@@ -257,8 +273,13 @@ def _public_selected_app(private, key, port, *, transcription=False):
                            "max_body_bytes": SPEECH_MAX_BODY},
                 "transcription": None, "realtime": None,
             })
-        selected_path = "/v1/audio/transcriptions" if transcription else "/v1/audio/speech"
-        if (method, path) != ("POST", selected_path):
+        if (method, path) == ("POST", "/v1/audio/speech") and speech is not None:
+            private = speech
+            is_transcription = False
+        elif (method, path) == ("POST", "/v1/audio/transcriptions") and transcription is not None:
+            private = transcription
+            is_transcription = True
+        else:
             return await error(send, 404, "not_found", "Check the API path and access key.")
 
         if admitted >= 1 + SPEECH_MAX_WAITERS:
@@ -280,10 +301,10 @@ def _public_selected_app(private, key, port, *, transcription=False):
                         message = await receive()
                         if message["type"] == "http.disconnect":
                             return
-                        if transcription and message["type"] != "http.request":
+                        if is_transcription and message["type"] != "http.request":
                             return await error(send, 400, "invalid_request", "Send a complete upload.")
                         chunk = message.get("body", b"")
-                        limit = TRANSCRIPTION_MAX_BODY if transcription else SPEECH_MAX_BODY
+                        limit = TRANSCRIPTION_MAX_BODY if is_transcription else SPEECH_MAX_BODY
                         if len(body) + len(chunk) > limit:
                             return await error(send, 413, "body_too_large", f"Send at most {limit} bytes.")
                         body.extend(chunk)
@@ -323,6 +344,21 @@ def serve_transcription(sock, stop, directory, key):
     """Run the private transcription app until its owner stops this process."""
     _serve_selected(sock, stop, key, lambda: transcription_app(directory, key),
                     public_transcription_app, "transcription")
+
+
+def serve_speech_transcription(sock, stop, pocket_directory, parakeet_directory, key):
+    """Load both models before serving their shared selected API."""
+    def make_private():
+        transcription = transcription_app(parakeet_directory, key)
+        if stop.is_set():
+            return None
+        speech = speech_app(pocket_directory, key, voices={"alba": None})
+        return speech, transcription
+
+    def make_public(apps, key, port):
+        return public_speech_transcription_app(*apps, key, port)
+
+    _serve_selected(sock, stop, key, make_private, make_public, "speech and transcription")
 
 
 def _serve_selected(sock, stop, key, make_private, make_public, service_label):
