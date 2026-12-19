@@ -7,6 +7,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 struct Scripted {
     /// There is no conversation yet.
     loading: bool,
+    /// Takes requests without answering them.
+    hangs: bool,
     restarts: Vec<bool>,
     sent: Vec<Value>,
     events: VecDeque<Value>,
@@ -37,7 +39,7 @@ impl Host for Scripted {
             "conversation.item.create" => self
                 .events
                 .push_back(json!({"type": "conversation.item.created", "item": event["item"]})),
-            "response.create" => {
+            "response.create" if !self.hangs => {
                 let response = |status| json!({"id": "reply", "status": status, "metadata": event["response"]["metadata"]});
                 let part = |kind, delta| json!({"type": kind, "response_id": "reply", "item_id": "said", "output_index": 0, "content_index": 0, "delta": delta});
                 self.events.extend([
@@ -834,6 +836,88 @@ fn desktop_group_keeps_owner_and_hands_over_after_it_leaves() {
         assert!(!b.host().iter().any(|message| message["t"] == "say"));
         assert!(!host.shown.concat().contains("Old reply."));
     }
+}
+
+/// A retry in the desktop app drops the failed group and starts another on the same files.
+#[test]
+fn a_desktop_retry_repeats_nothing_from_before_the_failure() {
+    let mailbox = Mailbox::new();
+    let turn = |epoch: &str, s: u64, input: &str| {
+        json!({"v": 1, "e": epoch, "s": s, "t": "turn", "id": format!("g{s}"), "gen": s,
+            "input": input, "state": {}, "offered": []})
+    };
+    let boot = |mail: &[Value]| mail.iter().find_map(|m| m["b"].as_str().map(str::to_owned));
+    let tick_until = |group: &mut desktop::DesktopGroup,
+                      host: &mut Scripted,
+                      done: &dyn Fn(&Scripted, &[Value]) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(host, &mailbox.host()) {
+            assert!(Instant::now() < deadline, "{:?}", mailbox.host());
+            group_tick(group, host, false).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let link = |group: &mut desktop::DesktopGroup, host: &mut Scripted, epoch: &str| {
+        for (line, key) in [(hello(epoch), "error"), (status(epoch, 2, 0), "text")] {
+            mailbox.app(&[line]);
+            tick_until(group, host, &|_, mail| {
+                mail.iter()
+                    .any(|m| m["t"] == "welcome" && m["e"] == epoch && !m[key].is_null())
+            });
+        }
+    };
+
+    // The runner stops in the middle of a reply.
+    let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()]).unwrap();
+    let mut host = Scripted {
+        hangs: true,
+        ..Scripted::default()
+    };
+    link(&mut group, &mut host, "k3h9x0qa");
+    mailbox.app(&[turn("k3h9x0qa", 3, "Before.")]);
+    tick_until(&mut group, &mut host, &|host, _| {
+        host.sent.iter().any(|m| m["type"] == "response.create")
+    });
+    group
+        .poll(|game, _| {
+            game.runner_failed(Instant::now());
+            Ok(None::<()>)
+        })
+        .unwrap();
+    drop(group);
+    let old = boot(&mailbox.host());
+    assert!(old.is_some());
+    // The game cannot know yet, so it keeps going.
+    mailbox.app(&[status("k3h9x0qa", 4, 1), turn("k3h9x0qa", 5, "Between.")]);
+
+    // All that the next attempt does with that epoch is to show the game a new boot.
+    let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()]).unwrap();
+    let mut host = Scripted::default();
+    tick_until(&mut group, &mut host, &|_, mail| boot(mail) != old);
+    mailbox.app(&[status("k3h9x0qa", 6, 1), turn("k3h9x0qa", 7, "Between.")]);
+    for _ in 0..5 {
+        group_tick(&mut group, &mut host, false).unwrap();
+    }
+    assert!(
+        mailbox
+            .host()
+            .iter()
+            .all(|m| m["t"] == "welcome" || m["t"] == "status")
+    );
+    assert_eq!(group.selected_lease(), None);
+    assert!(host.restarts.is_empty() && host.sent.is_empty());
+
+    // So the game starts over, and only its new turn is answered.
+    fs::write(mailbox.0.join("to_boubou.txt"), "").unwrap();
+    link(&mut group, &mut host, "m4j0y1rb");
+    mailbox.app(&[turn("m4j0y1rb", 3, "After.")]);
+    tick_until(&mut group, &mut host, &|_, mail| {
+        mail.iter().any(|m| m["final"] == true)
+    });
+    assert_eq!(host.restarts, [true]);
+    let sent = json!(host.sent).to_string();
+    assert!(sent.contains("After.") && !sent.contains("Before.") && !sent.contains("Between."));
+    assert_eq!(sent.matches("response.create").count(), 1);
 }
 
 #[test]

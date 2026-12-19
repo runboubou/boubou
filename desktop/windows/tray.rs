@@ -58,7 +58,8 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// While the menu is open, its loop still dispatches messages; a second request does nothing.
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// Why games get no answer. Any thread may set it, and the menu reads it each time it opens.
-static TROUBLE: Mutex<Option<Trouble>> = Mutex::new(None);
+/// Clearing it starts the next attempt.
+pub(super) static TROUBLE: Mutex<Option<Trouble>> = Mutex::new(None);
 
 /// What opened the menu decides where focus goes when it is dismissed.
 #[derive(Clone, Copy)]

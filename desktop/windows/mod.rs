@@ -3,6 +3,7 @@
 //! first launch, then waits in the notification area until Quit. Given a developer's runner, it
 //! also answers games with it until Quit. When it can't, its menu says why.
 
+mod attempts;
 mod icon;
 mod startup;
 mod tray;
@@ -13,13 +14,12 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     os::windows::fs::OpenOptionsExt,
-    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Sender},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -108,8 +108,6 @@ const QUIT_WAIT: Duration = Duration::from_secs(20);
 /// Answers games on its own thread, so the menu stays responsive while the runner loads.
 struct GameLink {
     stop: Arc<AtomicBool>,
-    /// Sends no lines. Dropping it ends a conversation that has no reply to cancel.
-    typing: Sender<io::Result<String>>,
     thread: JoinHandle<()>,
 }
 
@@ -117,36 +115,28 @@ impl GameLink {
     fn start(runner: Runner) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let (typing, typed) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("game link".into())
             .spawn(move || {
-                // Without the catch, a panic would leave the menu quiet and games unanswered.
-                let served = panic::catch_unwind(AssertUnwindSafe(|| {
+                attempts::run(&tray::TROUBLE, &flag, Trouble::Failed, || {
+                    // The desktop types no lines. `flag` alone ends the host.
+                    let (_typing, typed) = mpsc::channel();
                     console::serve(
                         &runner.root,
                         &runner.index,
                         &runner.pin,
-                        runner.game_folders,
-                        flag,
+                        runner.game_folders.clone(),
+                        flag.clone(),
                         typed,
                     )
-                }));
-                if let Err(trouble) = served.unwrap_or(Err(Trouble::Failed)) {
-                    tray::explain(trouble);
-                }
+                });
             })?;
-        Ok(Self {
-            stop,
-            typing,
-            thread,
-        })
+        Ok(Self { stop, thread })
     }
 
     /// Stops the runner, after the game's last messages are out, waiting at most `QUIT_WAIT`.
     fn stop(self) {
         self.stop.store(true, Ordering::Release);
-        drop(self.typing);
         let deadline = Instant::now() + QUIT_WAIT;
         while !self.thread.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(50));
