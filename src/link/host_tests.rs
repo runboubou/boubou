@@ -15,6 +15,8 @@ struct Scripted {
     hangs: bool,
     /// Gives the link no events yet.
     withheld: bool,
+    /// Has a decision model to enable.
+    decides: bool,
     restarts: Vec<bool>,
     sent: Vec<Value>,
     events: VecDeque<Value>,
@@ -39,8 +41,11 @@ impl Host for Scripted {
             "session.update" => {
                 let mut session = event["session"].clone();
                 session["id"] = json!("session");
-                self.events
-                    .push_back(json!({"type": "session.updated", "session": session}));
+                let mut receipt = json!({"type": "session.updated", "session": session});
+                if self.decides && session.get("decision_model").is_some() {
+                    receipt["decision_model_confirmed"] = json!(true);
+                }
+                self.events.push_back(receipt);
             }
             "conversation.item.create" => self
                 .events
@@ -451,6 +456,18 @@ impl Stage {
 
 /// A desktop game whose ready welcome, which offers voice, is staged.
 fn staged(mailbox: &Mailbox, version: u64) -> (Game, Scripted, Stage) {
+    staged_by(mailbox, version, hello("k3h9x0qa"), |game, _| {
+        game.activate_desktop("k3h9x0qa", "test-runner-key", |_| true);
+    })
+}
+
+/// The same after `activate` has opened the conversation for this hello.
+fn staged_by(
+    mailbox: &Mailbox,
+    version: u64,
+    hello: Value,
+    activate: impl FnOnce(&mut Game, &mut Scripted),
+) -> (Game, Scripted, Stage) {
     let (mut game, mut host) = waiting(mailbox);
     let (step, steps) = channel::<()>();
     let (tried, replaced) = channel();
@@ -472,12 +489,12 @@ fn staged(mailbox: &Mailbox, version: u64) -> (Game, Scripted, Stage) {
         result
     })
     .unwrap();
-    app(mailbox, version, [hello("k3h9x0qa")]);
+    app(mailbox, version, [hello]);
     until(&mut game, &mut host, mailbox, |m| m["t"] == "welcome");
     app(mailbox, version, [status("k3h9x0qa", 2, 1)]);
     game.tick_with(&mut host, false).unwrap();
     host.loading = false;
-    game.activate_desktop("k3h9x0qa", "test-runner-key", |_| true);
+    activate(&mut game, &mut host);
     game.tick_with(&mut host, false).unwrap();
     let epoch = game.link.epoch.as_ref().unwrap();
     assert!(epoch.provisional_welcome.is_some());
@@ -727,6 +744,53 @@ fn the_first_turn_is_answered_once_if_the_microphone_stops_while_the_welcome_lan
         let mut answer = status("k3h9x0qa", 5, newer["s"].as_u64().unwrap());
         answer["gen"] = json!(1);
         app(&mailbox, version, [answer]);
+        answered_once(&mut game, &mut host, &mailbox, 5);
+    }
+}
+
+#[test]
+fn a_decision_model_withdrawn_while_the_ready_welcome_lands_is_reported() {
+    for (landed, recorded) in [(false, false), (true, false), (true, true)] {
+        let mailbox = Mailbox::new();
+        let mut asking = hello("k3h9x0qa");
+        asking["decision_model"] = json!("enabled");
+        let (mut game, mut host, stage) = staged_by(&mailbox, 2, asking, |game, host| {
+            host.decides = true;
+            game.activate(Ready::t1(true));
+            game.link.epoch.as_mut().unwrap().guarded_promotion = true;
+            // The model is asked for once the session is open.
+            game.tick_with(host, false).unwrap();
+        });
+        if landed {
+            assert!(stage.replace());
+            let mail = mailbox.host();
+            assert!(mail.iter().any(|m| m["decision_model"] == "enabled"));
+        }
+        if recorded {
+            stage.record();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while game.configuring() {
+                game.tick_with(&mut host, false).unwrap();
+                assert!(Instant::now() < deadline);
+            }
+        }
+        host.events.push_back(json!({"type": "session.updated",
+            "session": {"id": "session", "decision_model": "disabled"}}));
+        game.tick_with(&mut host, false).unwrap();
+        if !landed {
+            assert!(!stage.replace());
+        }
+        if !recorded {
+            stage.record();
+        }
+        // Fresh, so that a slow machine does not hold the next welcome back.
+        app(&mailbox, 2, [status("k3h9x0qa", 3, 1)]);
+        let newest = until(&mut game, &mut host, &mailbox, |m| {
+            m["decision_model"] == "unavailable"
+        });
+        // The chat goes on.
+        let ack = newest["s"].as_u64().unwrap();
+        app(&mailbox, 2, [status("k3h9x0qa", 4, ack), turn(5)]);
         answered_once(&mut game, &mut host, &mailbox, 5);
     }
 }
