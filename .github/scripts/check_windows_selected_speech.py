@@ -214,20 +214,40 @@ def exercise(port, key, *, stream):
                 "speech audio is empty or silent")
 
 
+class AclCheckFailed(FixtureError):
+    def __init__(self, returncode):
+        messages = {
+            10: "API key ACL query failed",
+            11: "API key DACL is not protected",
+            12: "API key DACL has the wrong ACE count",
+            13: "API key ACE has the wrong SID",
+            14: "API key ACE is not an explicit non-inheriting Allow",
+            15: "API key ACE has the wrong access mask",
+        }
+        super().__init__(messages.get(returncode, "API key ACL check failed"))
+        self.returncode = returncode
+
+
 def check_acl(path):
-    script = r"""$p = [Console]::In.ReadLine()
-$acl = Get-Acl -LiteralPath $p -ErrorAction Stop
-$rules = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
-$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $user -or
-    $rules[0].AccessControlType -ne 'Allow' -or $rules[0].IsInherited -or
-    $rules[0].InheritanceFlags -ne 'None' -or $rules[0].PropagationFlags -ne 'None' -or
-    (($rules[0].FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -ne
-     [System.Security.AccessControl.FileSystemRights]::FullControl)) { exit 1 }
+    script = r"""$ErrorActionPreference = 'Stop'
+try {
+    $acl = Get-Acl -LiteralPath $env:BOUBOU_TEST_KEY_PATH
+    $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if (!$acl.AreAccessRulesProtected) { exit 11 }
+    if ($rules.Count -ne 1) { exit 12 }
+    if ($rules[0].IdentityReference.Value -ne $user) { exit 13 }
+    if ($rules[0].AccessControlType -ne 'Allow' -or $rules[0].IsInherited -or $rules[0].InheritanceFlags -ne 'None' -or $rules[0].PropagationFlags -ne 'None') { exit 14 }
+    $mask = [int64]($rules[0].FileSystemRights) -band [int64]4294967295
+    $full = [int64]([System.Security.AccessControl.FileSystemRights]::FullControl) -band [int64]4294967295
+    if ($mask -ne $full) { exit 15 }
+} catch { exit 10 }
 """
     result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                            input=str(path) + "\n", text=True, capture_output=True, timeout=15)
-    require(result.returncode == 0, "API key ACL is not protected for the current user")
+                            env=dict(os.environ, BOUBOU_TEST_KEY_PATH=str(path)),
+                            capture_output=True, timeout=15)
+    if result.returncode:
+        raise AclCheckFailed(result.returncode)
 
 
 def wait_ready(process, lines, temp):

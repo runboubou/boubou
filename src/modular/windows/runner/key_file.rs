@@ -84,7 +84,7 @@ pub(super) fn write(dir: &Path, key: &str) -> Result<PathBuf> {
         }
         std::slice::from_raw_parts(p, n)
     };
-    let mut sddl: Vec<u16> = "D:P(A;;GA;;;".encode_utf16().collect();
+    let mut sddl: Vec<u16> = "D:P(A;;FA;;;".encode_utf16().collect();
     sddl.extend_from_slice(sid_text);
     sddl.extend(")".encode_utf16());
     sddl.push(0);

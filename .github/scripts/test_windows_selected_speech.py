@@ -37,6 +37,36 @@ class DiagnosticTest(unittest.TestCase):
         for error in (unexpected, os_error, exited, fixed):
             self.assertNotIn(secret, fixture.diagnostic(error))
 
+    def test_acl_diagnostics_and_child_only_unicode_path(self):
+        path = Path("C:/scratch/语音/api-key")
+        categories = {
+            10: "API key ACL query failed",
+            11: "API key DACL is not protected",
+            12: "API key DACL has the wrong ACE count",
+            13: "API key ACE has the wrong SID",
+            14: "API key ACE is not an explicit non-inheriting Allow",
+            15: "API key ACE has the wrong access mask",
+            99: "API key ACL check failed",
+        }
+        with patch.object(fixture.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            fixture.check_acl(path)
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs["env"]["BOUBOU_TEST_KEY_PATH"], str(path))
+            self.assertNotIn("input", kwargs)
+            script = run.call_args.args[0][-1]
+            self.assertIn("GetAccessRules($true, $true", script)
+            self.assertIn("-band [int64]4294967295", script)
+            for code, message in categories.items():
+                with self.subTest(code=code):
+                    run.return_value.returncode = code
+                    with self.assertRaises(fixture.AclCheckFailed) as result:
+                        fixture.check_acl(path)
+                    rendered = fixture.diagnostic(fixture.StageFailure("cold key DACL", result.exception))
+                    self.assertIn(message, rendered)
+                    self.assertIn(f"returncode={code}", rendered)
+                    self.assertNotIn(str(path), rendered)
+
     def test_nested_stages_and_cleanup_preserve_first_failure(self):
         with self.assertRaises(fixture.StageFailure) as result:
             with fixture.stage("outer"):
