@@ -2583,6 +2583,10 @@ impl Game {
                 // Retry a failed read on the next tick.
                 if *seen != Some(stamp)
                     && let Ok(contents) = fs::read(&path)
+                    // These lines may answer a ready welcome whose delivery is not recorded yet,
+                    // and a first turn handled now would be dropped as too early. Leave them for
+                    // the next tick. Ask after the read, since the welcome can land during it.
+                    && !resolve_promotion_ticket(link)
                 {
                     *seen = Some(stamp);
                     let contents = String::from_utf8_lossy(&contents);
@@ -2690,12 +2694,14 @@ fn terminal(body: &Body) -> bool {
     matches!(body, Body::Answer(_) | Body::Say(Say { done: true, .. }))
 }
 
-fn resolve_promotion_ticket(link: &mut Link) {
+/// Settles a ready welcome once the writer reports its outcome. Returns whether the game may
+/// already see one that the writer has not reported yet.
+fn resolve_promotion_ticket(link: &mut Link) -> bool {
     let Some(epoch) = &mut link.epoch else {
-        return;
+        return false;
     };
     let Some(ticket) = &epoch.promotion_ticket else {
-        return;
+        return false;
     };
     let receipt = ticket.status();
     if matches!(
@@ -2705,6 +2711,7 @@ fn resolve_promotion_ticket(link: &mut Link) {
         epoch.promotion_ticket = None;
         epoch.resolve_promotion(receipt);
     }
+    receipt == writer::Receipt::Admitted
 }
 
 fn publish_current(writer: &Writer, link: &mut Link, now: Instant) {

@@ -1,5 +1,6 @@
 //! One mailbox conversation on a scripted host, on every platform.
 use super::*;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// Confirms each session, and answers each request with one line of speech.
 #[derive(Default)]
@@ -406,6 +407,250 @@ fn desktop_guarded_promotion_retires_paused_stage_and_delivers_fresh_welcome() {
         let sent = serde_json::to_string(&host.sent).unwrap();
         assert!(sent.contains("After ready"));
         assert!(!sent.contains("Before ready"));
+    }
+}
+
+/// Stops the writer at the first ready welcome, before it replaces the file and again before it
+/// records the outcome.
+struct Stage {
+    step: Sender<()>,
+    replaced: Receiver<bool>,
+}
+
+impl Stage {
+    /// Lets the writer try. Returns whether the game can read the welcome now.
+    fn replace(&self) -> bool {
+        self.step.send(()).unwrap();
+        self.replaced.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    fn record(&self) {
+        self.step.send(()).unwrap();
+    }
+}
+
+/// A desktop game whose ready welcome is staged.
+fn staged(mailbox: &Mailbox, version: u64) -> (Game, Scripted, Stage) {
+    let (mut game, mut host) = waiting(mailbox);
+    let (step, steps) = channel::<()>();
+    let (tried, replaced) = channel();
+    let (holding, held) = channel();
+    let mut first = true;
+    game.writer = Writer::start(move |folder, contents, current| {
+        if !first || !contents.contains("\"text\":true") {
+            return writer::attempt(folder, contents, current);
+        }
+        first = false;
+        holding.send(()).unwrap();
+        let wait = || steps.recv_timeout(Duration::from_secs(5)).unwrap();
+        let result = writer::attempt(folder, contents, &|| {
+            wait();
+            current()
+        });
+        tried.send(matches!(result, Ok(true))).unwrap();
+        wait();
+        result
+    })
+    .unwrap();
+    app(mailbox, version, [hello("k3h9x0qa")]);
+    until(&mut game, &mut host, mailbox, |m| m["t"] == "welcome");
+    app(mailbox, version, [status("k3h9x0qa", 2, 1)]);
+    game.tick_with(&mut host, false).unwrap();
+    host.loading = false;
+    game.activate_desktop("k3h9x0qa", "test-runner-key", false);
+    game.tick_with(&mut host, false).unwrap();
+    let epoch = game.link.epoch.as_ref().unwrap();
+    assert!(epoch.provisional_welcome.is_some());
+    // Earlier writes are over now, so the file stays as it is until the first step.
+    held.recv_timeout(Duration::from_secs(5)).unwrap();
+    (game, host, Stage { step, replaced })
+}
+
+fn app<const N: usize>(mailbox: &Mailbox, version: u64, mut lines: [Value; N]) {
+    for line in &mut lines {
+        line["v"] = json!(version);
+    }
+    mailbox.app(&lines);
+}
+
+/// The `s` of the ready welcome the game can read.
+fn ready(mailbox: &Mailbox) -> Option<u64> {
+    let mail = mailbox.host();
+    mail.iter().find(|m| m["text"] == true)?["s"].as_u64()
+}
+
+/// The first turn, with its own state.
+fn turn(s: u64) -> Value {
+    json!({"e": "k3h9x0qa", "s": s, "t": "turn", "id": "g1", "gen": 1, "input": "Hi.",
+        "state": {"health": 92}, "offered": []})
+}
+
+/// Runs the loop until the game's `s` is acknowledged. The runner must get the turn and its state
+/// once, and the game one reply.
+fn answered_once(game: &mut Game, host: &mut Scripted, mailbox: &Mailbox, s: u64) {
+    let say = until(game, host, mailbox, |m| {
+        m["t"] == "say" && m["final"] == true
+    });
+    assert_eq!(
+        (&say["turn"], &say["text"]),
+        (&json!("g1"), &json!("Hello."))
+    );
+    until(game, host, mailbox, |m| m["t"] == "status" && m["ack"] == s);
+    for _ in 0..5 {
+        game.tick_with(host, false).unwrap();
+    }
+    let sent = |kind: &'static str| host.sent.iter().filter(move |event| event["type"] == kind);
+    let inputs: Vec<_> = sent("conversation.item.create")
+        .map(|event| event["item"]["content"][0]["text"].as_str().unwrap())
+        .collect();
+    let state = format!("{STATE_MARK} {{\"health\":92}}");
+    assert_eq!(inputs, [state.as_str(), "Hi."]);
+    assert_eq!(sent("response.create").count(), 1);
+    assert_eq!(host.played, [1, -2]);
+    assert_eq!(ready(mailbox), None);
+}
+
+#[test]
+fn the_first_turn_is_answered_once_before_or_after_the_ready_welcome_is_recorded() {
+    for version in [1, 2] {
+        for (recorded, turn_first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mailbox = Mailbox::new();
+            let (mut game, mut host, stage) = staged(&mailbox, version);
+            assert!(stage.replace());
+            let ack = ready(&mailbox).unwrap();
+            if recorded {
+                stage.record();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while game.configuring() {
+                    game.tick_with(&mut host, false).unwrap();
+                    assert!(Instant::now() < deadline);
+                }
+            }
+            let lines = if turn_first {
+                // A turn goes before any status with the generation it raises.
+                let mut after = status("k3h9x0qa", 4, ack);
+                after["gen"] = json!(1);
+                [turn(3), after]
+            } else {
+                [status("k3h9x0qa", 3, ack), turn(4)]
+            };
+            app(&mailbox, version, lines);
+            game.tick_with(&mut host, false).unwrap();
+            if !recorded {
+                stage.record();
+            }
+            answered_once(&mut game, &mut host, &mailbox, 4);
+        }
+    }
+}
+
+/// The welcome can also land, and be answered, while BouBou reads the game's file. A pipe in the
+/// file's place keeps that read open.
+#[cfg(unix)]
+#[test]
+fn the_first_turn_is_answered_once_if_the_ready_welcome_lands_during_the_read() {
+    use std::{
+        io::Write,
+        os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    };
+
+    for version in [1, 2] {
+        for recorded in [false, true] {
+            let mailbox = Mailbox::new();
+            let (mut game, mut host, stage) = staged(&mailbox, version);
+            let path = mailbox.0.join("to_boubou.txt");
+            let before = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: the path is terminated and outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let stage = std::thread::scope(|scope| {
+                let answer = scope.spawn(|| {
+                    // Without waiting, the pipe opens only once BouBou is reading it.
+                    let mut options = fs::OpenOptions::new();
+                    options.write(true).custom_flags(libc::O_NONBLOCK);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut pipe = loop {
+                        match options.open(&path) {
+                            Ok(pipe) => break pipe,
+                            Err(error) => assert!(Instant::now() < deadline, "{error}"),
+                        }
+                        std::thread::yield_now();
+                    };
+                    assert!(stage.replace());
+                    let ack = ready(&mailbox).unwrap();
+                    if recorded {
+                        stage.record();
+                        // Usually enough for the receipt. The turn counts once either way.
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    // The next read finds an ordinary file with the same lines.
+                    fs::remove_file(&path).unwrap();
+                    fs::write(&path, &before).unwrap();
+                    app(&mailbox, version, [status("k3h9x0qa", 3, ack), turn(4)]);
+                    pipe.write_all(&fs::read(&path).unwrap()).unwrap();
+                    stage
+                });
+                game.tick_with(&mut host, false).unwrap();
+                answer.join().unwrap()
+            });
+            if !recorded {
+                stage.record();
+            }
+            answered_once(&mut game, &mut host, &mailbox, 4);
+        }
+    }
+}
+
+#[test]
+fn a_ready_welcome_that_is_never_recorded_does_not_hold_the_game() {
+    for version in [1, 2] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host, stage) = staged(&mailbox, version);
+        assert!(stage.replace());
+        let ack = ready(&mailbox).unwrap();
+        app(&mailbox, version, [status("k3h9x0qa", 3, ack), turn(4)]);
+        game.tick_with(&mut host, false).unwrap();
+        game.link.epoch.as_mut().unwrap().heard = Instant::now() - SILENT - HEARTBEAT;
+        game.tick_with(&mut host, false).unwrap();
+        assert!(game.link.epoch.is_none() && !game.linked());
+        // The game heard nothing either, so it starts over while the writer is still stuck.
+        app(&mailbox, version, [hello("m4j0y1rb")]);
+        game.tick_with(&mut host, false).unwrap();
+        assert_eq!(game.link.epoch.as_ref().unwrap().e, "m4j0y1rb");
+        stage.record();
+        let welcome = until(&mut game, &mut host, &mailbox, |m| m["e"] == "m4j0y1rb");
+        assert_eq!(welcome["error"]["code"], "not_ready");
+        assert!(!json!(host.sent).to_string().contains("Hi."));
+    }
+}
+
+#[test]
+fn a_turn_sent_before_a_ready_welcome_that_failed_to_land_is_still_too_early() {
+    for version in [1, 2] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host, stage) = staged(&mailbox, version);
+        // A folder in the file's place makes the replacement fail.
+        let path = mailbox.0.join("to_game.json");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(!stage.replace());
+        let mut early = turn(3);
+        early["input"] = json!("Too early.");
+        app(&mailbox, version, [early]);
+        game.tick_with(&mut host, false).unwrap();
+        stage.record();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while game.link.epoch.as_ref().unwrap().handled < 3 {
+            game.tick_with(&mut host, false).unwrap();
+            assert!(Instant::now() < deadline);
+        }
+        // The writer keeps trying the same line.
+        fs::remove_dir(&path).unwrap();
+        until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+        let ack = ready(&mailbox).unwrap();
+        app(&mailbox, version, [status("k3h9x0qa", 4, ack), turn(5)]);
+        answered_once(&mut game, &mut host, &mailbox, 5);
     }
 }
 
