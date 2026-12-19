@@ -106,6 +106,15 @@ impl Mailbox {
         }
     }
 
+    /// Dates the game's last write this many milliseconds from now.
+    fn date(&self, ms: i64) {
+        let (now, offset) = (SystemTime::now(), Duration::from_millis(ms.unsigned_abs()));
+        let time = if ms < 0 { now - offset } else { now + offset };
+        let path = self.0.join("to_boubou.txt");
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
     fn host(&self) -> Vec<Value> {
         let file = fs::read(self.0.join("to_game.json")).unwrap_or_default();
         serde_json::from_slice(&file).unwrap_or_default()
@@ -745,6 +754,117 @@ fn desktop_lease_rejects_a_new_refused_epoch() {
     a.app(&[refused]);
     poll(&mut group, &mut waiting);
     assert_eq!(group.selected_lease(), None);
+}
+
+/// As if BouBou had last looked at this mailbox so much earlier.
+fn away(game: &mut Game, ms: u64) {
+    let time = Duration::from_millis(ms);
+    game.beat -= time;
+    if let Some(epoch) = &mut game.link.epoch {
+        epoch.heard -= time;
+        if let Some(status) = &mut epoch.game {
+            status.at -= time;
+        }
+    }
+}
+
+#[test]
+fn a_waiting_game_that_went_quiet_during_the_handoff_does_not_start_the_runner() {
+    for version in [1, 2] {
+        // In milliseconds: how long BouBou does not look, and the time on the status that B
+        // writes meanwhile.
+        for (gap, unread, starts) in [
+            (5_400, Some(-5_300), false),
+            (2_600, Some(-2_500), false),
+            (2_600, None, false),
+            (5_400, Some(0), true),
+            // The clock was set back. Nothing shows how old the status is.
+            (5_400, Some(3_600_000), false),
+        ] {
+            let (a, b) = (Mailbox::new(), Mailbox::new());
+            let mut group = desktop::DesktopGroup::new(vec![a.0.clone(), b.0.clone()]).unwrap();
+            let mut host = Scripted::default();
+            let mut look = |group: &mut _, expire| group_tick(group, &mut host, expire).unwrap();
+            for (mailbox, epoch) in [(&a, "k3h9x0qa"), (&b, "k3h9x0qb")] {
+                app(mailbox, version, [hello(epoch)]);
+                look(&mut group, false);
+                app(mailbox, version, [status(epoch, 2, 0)]);
+                look(&mut group, false);
+            }
+            // A leaves. BouBou stops its runner and looks at no mailbox meanwhile.
+            look(&mut group, true);
+            assert_eq!(group.selected_lease(), None);
+            group
+                .poll(|game, _| {
+                    away(game, gap);
+                    Ok(None::<()>)
+                })
+                .unwrap();
+            if let Some(ms) = unread {
+                app(&b, version, [status("k3h9x0qb", 3, 0)]);
+                b.date(ms);
+            }
+
+            look(&mut group, false);
+            let folder = b.0.canonicalize().unwrap();
+            let lease = Some((folder.as_path(), true));
+            let case = format!("v{version}, unread {unread:?}");
+            assert_eq!(group.selected_lease(), lease.filter(|_| starts), "{case}");
+            if starts {
+                continue;
+            }
+            // B was only slow.
+            for (s, paused) in [(4, true), (5, false)] {
+                let mut fresh = status("k3h9x0qb", s, 0);
+                fresh["paused"] = json!(paused);
+                app(&b, version, [fresh]);
+                look(&mut group, false);
+                assert_eq!(group.selected_lease(), lease.filter(|_| !paused), "{case}");
+            }
+        }
+    }
+}
+
+/// The clock of a network folder can be wrong.
+#[test]
+fn a_waiting_game_whose_file_time_is_always_wrong_still_gets_the_runner() {
+    for version in [1, 2] {
+        for ms in [-3_600_000, 3_600_000] {
+            let mailbox = Mailbox::new();
+            let (mut game, mut host) = waiting(&mailbox);
+            app(&mailbox, version, [hello("k3h9x0qa")]);
+            game.tick_with(&mut host, false).unwrap();
+            app(&mailbox, version, [status("k3h9x0qa", 2, 0)]);
+            mailbox.date(ms);
+            game.tick_with(&mut host, false).unwrap();
+            assert!(game.eligible(), "v{version}, {ms}");
+
+            // Reading the file again does not make an old status fresh.
+            away(&mut game, 3_000);
+            game.tick_with(&mut host, false).unwrap();
+            mailbox.date(ms / 2);
+            game.tick_with(&mut host, false).unwrap();
+            assert!(!game.eligible(), "v{version}, {ms}");
+        }
+    }
+}
+
+#[test]
+fn a_linked_game_is_answered_after_a_gap_even_if_its_file_looks_old() {
+    for version in [1, 2] {
+        let mailbox = Mailbox::new();
+        let mut host = Scripted::default();
+        let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+        app(&mailbox, version, [hello("k3h9x0qa")]);
+        let welcome = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+        let ack = welcome["s"].as_u64().unwrap();
+        // BouBou does not look for ten seconds, as when the computer sleeps.
+        app(&mailbox, version, [status("k3h9x0qa", 2, ack), turn(3)]);
+        mailbox.date(-3_600_000);
+        away(&mut game, 10_000);
+        answered_once(&mut game, &mut host, &mailbox, 3);
+        assert_eq!(host.restarts, [true]);
+    }
 }
 
 #[test]
