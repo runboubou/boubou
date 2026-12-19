@@ -1258,27 +1258,25 @@ impl Epoch {
         let Some(message) = self.provisional_welcome.take() else {
             return;
         };
+        // A newer welcome takes this one's place.
+        let newer = self
+            .waiting
+            .iter()
+            .any(|body| matches!(body, Body::Welcome(_)));
         match receipt {
             writer::Receipt::Delivered => {
                 self.sent
                     .retain(|sent| !matches!(sent.body, Body::Welcome(_)));
                 let s = message.s;
-                if self.game.as_ref().is_none_or(|game| game.ack < s) {
+                if !newer && self.game.as_ref().is_none_or(|game| game.ack < s) {
                     self.sent.push(message);
                 }
                 self.awaiting_state = self.talking.then_some(s);
-                self.promoting = self
-                    .waiting
-                    .iter()
-                    .any(|body| matches!(body, Body::Welcome(welcome) if welcome.error.is_none()));
+                // The game can answer it from now on, and a newer one needs no guard.
+                self.promoting = false;
             }
             writer::Receipt::Retired => {
-                if self.promoting
-                    && !self
-                        .waiting
-                        .iter()
-                        .any(|body| matches!(body, Body::Welcome(_)))
-                {
+                if self.promoting && !newer {
                     self.waiting.push_front(message.body);
                 }
             }
@@ -2402,7 +2400,9 @@ impl Game {
             .waiting
             .iter()
             .any(|body| matches!(body, Body::Welcome(welcome) if welcome.error.is_none()));
-        if epoch.talking && (held || !epoch.configuring()) {
+        // So would one that the writer already has.
+        let staged = epoch.provisional_welcome.is_some();
+        if epoch.talking && (held || staged || !epoch.configuring()) {
             epoch.queue(Body::Welcome(epoch.welcome.clone()));
         }
     }

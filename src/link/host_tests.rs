@@ -440,7 +440,7 @@ impl Stage {
     }
 }
 
-/// A desktop game whose ready welcome is staged.
+/// A desktop game whose ready welcome, which offers voice, is staged.
 fn staged(mailbox: &Mailbox, version: u64) -> (Game, Scripted, Stage) {
     let (mut game, mut host) = waiting(mailbox);
     let (step, steps) = channel::<()>();
@@ -468,7 +468,7 @@ fn staged(mailbox: &Mailbox, version: u64) -> (Game, Scripted, Stage) {
     app(mailbox, version, [status("k3h9x0qa", 2, 1)]);
     game.tick_with(&mut host, false).unwrap();
     host.loading = false;
-    game.activate_desktop("k3h9x0qa", "test-runner-key", false);
+    game.activate_desktop("k3h9x0qa", "test-runner-key", true);
     game.tick_with(&mut host, false).unwrap();
     let epoch = game.link.epoch.as_ref().unwrap();
     assert!(epoch.provisional_welcome.is_some());
@@ -661,6 +661,63 @@ fn a_turn_sent_before_a_ready_welcome_that_failed_to_land_is_still_too_early() {
         until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
         let ack = ready(&mailbox).unwrap();
         app(&mailbox, version, [status("k3h9x0qa", 4, ack), turn(5)]);
+        answered_once(&mut game, &mut host, &mailbox, 5);
+    }
+}
+
+#[test]
+fn a_microphone_lost_before_the_session_opens_brings_no_early_welcome() {
+    for version in [1, 2] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host) = waiting(&mailbox);
+        app(&mailbox, version, [hello("k3h9x0qa")]);
+        game.tick_with(&mut host, false).unwrap();
+        app(&mailbox, version, [status("k3h9x0qa", 2, 1)]);
+        game.tick_with(&mut host, false).unwrap();
+        host.loading = false;
+        game.activate_desktop("k3h9x0qa", "test-runner-key", true);
+        game.voice_lost();
+        // The runner has not confirmed the session yet.
+        assert!(game.link.epoch.as_ref().unwrap().waiting.is_empty());
+        // Fresh, so that a slow machine does not hold the welcome back.
+        app(&mailbox, version, [status("k3h9x0qa", 3, 1)]);
+        let welcome = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+        assert_eq!(welcome["voice"], false);
+    }
+}
+
+#[test]
+fn a_lost_microphone_takes_back_a_ready_welcome_that_has_not_landed() {
+    for version in [1, 2] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host, stage) = staged(&mailbox, version);
+        game.voice_lost();
+        game.tick_with(&mut host, false).unwrap();
+        assert!(!stage.replace());
+        stage.record();
+        // Fresh, so that a slow machine does not hold the next welcome back.
+        app(&mailbox, version, [status("k3h9x0qa", 3, 1)]);
+        let welcome = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+        assert_eq!(welcome["voice"], false);
+    }
+}
+
+#[test]
+fn the_first_turn_is_answered_once_if_the_microphone_stops_while_the_welcome_lands() {
+    for version in [1, 2] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host, stage) = staged(&mailbox, version);
+        assert!(stage.replace());
+        let first = ready(&mailbox).unwrap();
+        // The game answers the welcome that offers voice before BouBou can correct it.
+        game.voice_lost();
+        app(&mailbox, version, [status("k3h9x0qa", 3, first), turn(4)]);
+        game.tick_with(&mut host, false).unwrap();
+        stage.record();
+        let newer = until(&mut game, &mut host, &mailbox, |m| m["voice"] == false);
+        let mut answer = status("k3h9x0qa", 5, newer["s"].as_u64().unwrap());
+        answer["gen"] = json!(1);
+        app(&mailbox, version, [answer]);
         answered_once(&mut game, &mut host, &mailbox, 5);
     }
 }
