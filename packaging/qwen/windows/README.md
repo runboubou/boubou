@@ -154,6 +154,7 @@ happens:
 - You quit BouBou.
 - The runner, the sound output or the microphone stops.
 - Windows changes the default microphone.
+- Windows no longer lets BouBou read the key.
 - The game has sent BouBou nothing for five seconds, for example while it loads
   a save or after you close it.
 
@@ -167,6 +168,7 @@ Typing always works. BouBou turns voice off and tells the game in these cases:
 - Windows denies the microphone.
 - BouBou finds no working microphone at the first press.
 - The microphone stops, or Windows changes the default one.
+- Windows does not let BouBou read the key.
 
 While the game is connected, the app's menu says why and what to do. If Windows
 may be blocking the microphone, **Open Microphone settings** opens

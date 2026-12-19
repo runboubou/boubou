@@ -231,7 +231,7 @@ fn watch_polls_at_the_gate_period_and_stops_with_the_console() {
             }
             let down = script.get(reads).copied().unwrap_or(false);
             reads += 1;
-            sample(base, POLL * reads as u32, true, down)
+            Some(sample(base, POLL * reads as u32, true, down))
         },
         |period| sleeps.push(period),
         &link,
@@ -282,12 +282,12 @@ fn watch_measures_the_gap_from_the_read_before() {
             }
             let (at, down) = script.get(reads).copied().unwrap_or((300, false));
             reads += 1;
-            Sample {
+            Some(Sample {
                 eligible: true,
                 down,
                 before: base + Duration::from_millis(at),
                 after: base + Duration::from_millis(at + 10),
-            }
+            })
         },
         |_| {},
         &link,
@@ -314,7 +314,7 @@ fn watch_stops_when_a_send_fails() {
         || {
             reads += 1;
             assert!(reads < 10, "watch kept reading");
-            sample(base, POLL * reads, true, reads > 1)
+            Some(sample(base, POLL * reads, true, reads > 1))
         },
         |_| {},
         &broken,

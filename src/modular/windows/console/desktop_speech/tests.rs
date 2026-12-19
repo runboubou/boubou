@@ -1,5 +1,6 @@
 use super::super::super::turn::{FakeSink, Runner, Script, queue::Queue};
 use super::super::clock::{Anchor, DEVICE_SLACK};
+use super::super::key::raw::{self, Reader, Report};
 use super::super::key::{Gate, POLL, Sample, watch};
 use super::super::packets::Capture;
 use super::super::{Console, Floor, Guest, converse};
@@ -36,7 +37,7 @@ fn says(menu: Menu) -> Option<VoiceOff> {
 }
 
 /// Waits for what another thread does within moments.
-fn soon(done: impl Fn() -> bool) {
+fn soon(mut done: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(10);
     while !done() {
         assert!(Instant::now() < end, "it never happened");
@@ -128,6 +129,8 @@ struct Rig {
     menu: Menu,
     keyboard: Rc<RefCell<Keyboard>>,
     opens: Rc<Cell<usize>>,
+    /// The key thread can no longer read the key.
+    unreadable: Arc<AtomicBool>,
     capture: Arc<Capture>,
     speech: Speech<()>,
     game: Linked,
@@ -151,6 +154,8 @@ fn rig(
         front: front.to_vec(),
     }));
     let opens = Rc::new(Cell::new(0));
+    let unreadable = Arc::new(AtomicBool::new(false));
+    let failed = Arc::clone(&unreadable);
     let capture = Arc::new(Capture::new(RATE, 1).unwrap());
     let (keys, opened, ring) = (
         Rc::clone(&keyboard),
@@ -171,8 +176,9 @@ fn rig(
                 before: base,
                 after: base,
             };
+            let read = move || (!failed.load(Ordering::SeqCst)).then(&idle);
             Ok(thread::spawn(move || {
-                watch(idle, |_| thread::sleep(ms(1)), &link);
+                watch(read, |_| thread::sleep(ms(1)), &link);
             }))
         },
         move || {
@@ -186,6 +192,7 @@ fn rig(
         menu,
         keyboard,
         opens,
+        unreadable,
         capture,
         speech,
         game: Linked::default(),
@@ -488,6 +495,102 @@ fn the_menu_says_that_the_microphone_stopped() {
 }
 
 #[test]
+fn the_microphone_closes_once_the_key_can_no_longer_be_read() {
+    let mut rig = pressed(&[(100, 200)], &ALWAYS, 110);
+    assert!(rig.speech.offers(GAME));
+    rig.tick(210);
+    // An open microphone holds its audio too.
+    assert_eq!(Arc::strong_count(&rig.capture), 2);
+    rig.unreadable.store(true, Ordering::SeqCst);
+    soon(|| rig.speech.stopped());
+    // The game is told, and takes no held speech any more.
+    rig.game.until = None;
+    rig.tick(220);
+    assert_eq!(Arc::strong_count(&rig.capture), 1);
+    assert_eq!(says(rig.menu), Some(VoiceOff::Failed));
+    assert!(rig.speech.stopped() && rig.over());
+}
+
+/// Raw keyboard input that Windows refuses `refusals` times. Once it is on, Right Ctrl goes
+/// down and up.
+#[derive(Default)]
+struct Raw {
+    refusals: usize,
+    on: bool,
+    down: bool,
+}
+
+impl raw::Keyboard for Raw {
+    fn start(&mut self) -> bool {
+        self.on = self.refusals == 0;
+        self.refusals = self.refusals.saturating_sub(1);
+        self.on
+    }
+
+    fn stop(&mut self) -> bool {
+        self.on = false;
+        true
+    }
+
+    fn held(&self) -> bool {
+        self.down
+    }
+
+    fn take(&mut self) -> Option<Report> {
+        self.down = self.on && !self.down;
+        let report = if self.down { Report::Down } else { Report::Up };
+        self.on.then_some(report)
+    }
+}
+
+#[test]
+fn voice_turns_off_only_if_windows_keeps_refusing_the_key() {
+    let menu = menu();
+    // The last session follows one that Windows refused.
+    for (refusals, off) in [(1, None), (usize::MAX, Some(VoiceOff::Failed)), (0, None)] {
+        let thread = |link, grant: Arc<Grant>| {
+            let mut reader = Reader::new(Raw {
+                refusals,
+                ..Raw::default()
+            });
+            let mut allowed = move || grant.allows(Instant::now(), || Some(PROGRAM));
+            Ok(thread::spawn(move || {
+                watch(
+                    || reader.read(&mut allowed),
+                    |_| thread::sleep(ms(1)),
+                    &link,
+                );
+            }))
+        };
+        // A press that gets through opens the microphone.
+        let opened = Rc::new(Cell::new(false));
+        let opens = Rc::clone(&opened);
+        let open = move || {
+            opens.set(true);
+            let capture = Arc::new(Capture::new(RATE, 1).unwrap());
+            Ok(microphone((), capture, Instant::now()))
+        };
+        let mut speech = Speech::new(menu, false, thread, open);
+        assert!(speech.offers(GAME));
+        let mut game = Linked {
+            until: Some(Instant::now() + ms(60_000)),
+            open: false,
+        };
+        let (mut runner, mut sink) = (Script::default(), FakeSink::default());
+        soon(|| {
+            let now = Instant::now();
+            let pass = speech.tick(&mut game, &mut runner, &mut sink, now);
+            pass.unwrap();
+            opened.get() || speech.stopped()
+        });
+        assert_eq!(opened.get(), off.is_none());
+        speech.discard(Instant::now());
+        assert_eq!(says(menu), off);
+        assert_eq!(speech.offers(GAME), off.is_none());
+    }
+}
+
+#[test]
 fn only_a_game_that_would_get_voice_puts_a_reason_in_the_menu() {
     let menu = menu();
     let mut speech = denied(menu);
@@ -579,7 +682,7 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
             Ok(thread::spawn(move || {
                 // Down at every other read, so it always has something to send.
                 let mut down = false;
-                let read = || {
+                let mut read = || {
                     down = !down;
                     let now = Instant::now();
                     Sample {
@@ -589,7 +692,7 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
                         after: now,
                     }
                 };
-                watch(read, |_| thread::sleep(ms(1)), &link);
+                watch(|| Some(read()), |_| thread::sleep(ms(1)), &link);
                 // Long enough to show whether anyone waits for it.
                 thread::sleep(ms(20));
                 keys.reading.store(false, Ordering::SeqCst);

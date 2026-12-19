@@ -26,7 +26,7 @@ type Open<S> = Box<dyn FnOnce() -> Result<Microphone<S>, MicError>>;
 pub(super) struct Speech<S = cpal::Stream> {
     /// Whether the talk key counts. The key thread asks it at every read.
     grant: Arc<Grant>,
-    /// `None` only while this is dropped.
+    /// `None` after a `discard` that found the key thread ended, and while this is dropped.
     voice: Option<Lazy<Open<S>, S>>,
     /// The key thread, or why there is none.
     thread: Result<JoinHandle<()>, VoiceOff>,
@@ -127,6 +127,11 @@ impl<S> Voice for Speech<S> {
     fn discard(&mut self, now: Instant) {
         self.grant.set(None);
         self.voice.discard(now);
+        // Without the key thread, nothing can use an open microphone. One that failed
+        // keeps its own reason.
+        if self.thread.as_ref().is_ok_and(JoinHandle::is_finished) {
+            self.voice.take_if(|voice| voice.off().is_none());
+        }
         self.tell();
     }
 

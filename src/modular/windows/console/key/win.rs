@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, Get
 pub(in crate::windows) fn spawn(link: Link) -> io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("talk key".into())
-        .spawn(move || watch(read, thread::sleep, &link))
+        .spawn(move || watch(|| Some(read()), thread::sleep, &link))
 }
 
 /// One read of the key. Focus is checked on both sides, so a key read while

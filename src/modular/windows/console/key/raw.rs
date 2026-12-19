@@ -21,6 +21,9 @@ const E1: u16 = 4;
 /// Reads in a row that find the key up, with no report left, before its release
 /// counts as missed. The key state can run a little ahead of the reports.
 const MISSED_RELEASE: u8 = 3;
+/// Refused starts in a row that make the key count as unreadable. They take
+/// about a second at `BLOCKED_POLL`.
+const REFUSED_STARTS: u8 = 20;
 
 /// What one keyboard report says about Right Ctrl.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +71,8 @@ pub(in crate::windows) struct Reader<K> {
     /// `down` has followed every report since a start. A pause ends this, even
     /// if raw input could not be turned off.
     following: bool,
+    /// Starts refused since the last read that was not allowed.
+    refused: u8,
     down: bool,
     /// The key state has agreed that the key is down since `down` last became
     /// true. Until it does, it cannot say that a release was missed.
@@ -82,6 +87,7 @@ impl<K: Keyboard> Reader<K> {
             keyboard,
             on: false,
             following: false,
+            refused: 0,
             down: false,
             seen_down: false,
             up_reads: 0,
@@ -91,11 +97,16 @@ impl<K: Keyboard> Reader<K> {
     /// One read of the key. `allowed` is asked before the read and after it,
     /// and raw input is on only while it holds. The read that starts raw input
     /// counts from the next read, so a key already down needs a fresh press.
-    pub(in crate::windows) fn read(&mut self, allowed: &mut impl FnMut() -> bool) -> Sample {
+    /// `None` once Windows has refused `REFUSED_STARTS` times in a row.
+    pub(in crate::windows) fn read(
+        &mut self,
+        allowed: &mut impl FnMut() -> bool,
+    ) -> Option<Sample> {
         let before = Instant::now();
         let mut known = false;
         if !allowed() {
             self.following = false;
+            self.refused = 0;
             // A refused stop is tried again at the next read.
             if self.on {
                 self.on = !self.keyboard.stop();
@@ -108,17 +119,22 @@ impl<K: Keyboard> Reader<K> {
                 self.on = true;
                 self.following = true;
                 self.follow_key_state();
+            } else {
+                self.refused += 1;
+                if self.refused >= REFUSED_STARTS {
+                    return None;
+                }
             }
         } else {
             known = self.apply();
         }
         let eligible = known && allowed();
-        Sample {
+        Some(Sample {
             eligible,
             down: self.down,
             before,
             after: Instant::now(),
-        }
+        })
     }
 
     /// Applies reports up to the first change of level, so each change gets a
