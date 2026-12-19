@@ -21,6 +21,8 @@ mod quality;
 mod realtime;
 mod serve;
 mod talk;
+#[cfg(test)]
+mod test_support;
 mod trace;
 mod tui;
 mod update;
