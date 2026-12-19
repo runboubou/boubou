@@ -33,7 +33,7 @@ pub(in crate::windows) trait Hands {
     fn feed(&mut self, hold: &mut Hold, press: Press, now: Instant);
     /// A line for the player, reported once.
     fn notice(&mut self) -> Option<&'static str>;
-    /// The microphone has stopped for good. Only a restart opens it again.
+    /// The microphone has stopped for good. Only a new session opens one again.
     fn stopped(&self) -> bool {
         false
     }

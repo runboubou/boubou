@@ -1,5 +1,5 @@
-//! The game link in `boubou run`. A linked game takes the runner for typed, spoken and
-//! tool turns, and its replies play on the console's speaker.
+//! The game link in `boubou run` and the desktop app. A linked game takes the runner for
+//! typed, spoken and tool turns, and its replies play on the console's speaker.
 
 use super::super::runner::{Cancelled, Owner};
 use super::super::turn::{Runner, Sink, Talk, queue::Queue};
@@ -15,7 +15,6 @@ pub(in crate::windows) enum Games {
     Single(Box<Game>),
     Desktop {
         group: DesktopGroup,
-        voice: bool,
         lease: Option<std::path::PathBuf>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
@@ -38,12 +37,9 @@ impl Games {
 
     pub(in crate::windows) fn hand_over(&mut self, runner: &mut Owner, voice: bool) -> Result<()> {
         match self {
-            Self::None => Ok(()),
+            // The desktop app asks `Voice::offers` for each conversation instead.
+            Self::None | Self::Desktop { .. } => Ok(()),
             Self::Single(game) => hand_over(game.as_mut(), runner, voice),
-            Self::Desktop { voice: enabled, .. } => {
-                *enabled = voice;
-                Ok(())
-            }
         }
     }
 
@@ -77,12 +73,7 @@ impl<S: Sink> Guest<Owner, S> for Games {
             Self::Single(game) => {
                 <Game as Guest<Owner, S>>::tick(game.as_mut(), runner, sink, queue, voice, console)
             }
-            Self::Desktop {
-                group,
-                voice: enabled,
-                lease,
-                stop,
-            } => {
+            Self::Desktop { group, lease, stop } => {
                 if stop.load(std::sync::atomic::Ordering::Acquire) {
                     return Ok(Floor::Release);
                 }
@@ -102,7 +93,7 @@ impl<S: Sink> Guest<Owner, S> for Games {
                             .link_key
                             .as_deref()
                             .context("The T1 runner was started without a game link.")?;
-                        game.activate_desktop(epoch, key, *enabled);
+                        game.activate_desktop(epoch, key, |app| voice.offers(app));
                     }
                     Ok(Some(tick_game(
                         game, runner, sink, queue, voice, console, true,

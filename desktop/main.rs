@@ -12,8 +12,8 @@ mod app;
 #[path = "windows/attempts.rs"]
 mod attempts;
 
-/// The Windows host that `boubou run` drives. The tray app will run the same conversation and
-/// game link (#466); it uses none of this yet.
+/// The Windows host that `boubou run` drives. The tray app answers games with the same
+/// conversation and game link (#466), and uses only part of it.
 #[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/modular/windows/mod.rs"]

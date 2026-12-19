@@ -1,7 +1,7 @@
 //! Hand microphone packets from cpal's audio thread to the console's hold
-//! (#181 §3.6). The stream stays warm while `boubou run` is open. A hold takes
-//! only the packets between its edges, in order, and never audio past a key
-//! time not yet applied.
+//! (#181 §3.6). Once open, the stream stays warm until `boubou run` or the
+//! desktop app's runner session ends. A hold takes only the packets between its
+//! edges, in order, and never audio past a key time not yet applied.
 
 use super::super::capture::{
     hold::{Hold, Press},

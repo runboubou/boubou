@@ -21,7 +21,8 @@ pub(in crate::windows) const MAX_GAP: Duration = Duration::from_millis(100);
 /// One read of the key.
 #[derive(Clone, Copy)]
 pub(in crate::windows) struct Sample {
-    /// The console has focus, so the key is meant for it.
+    /// The console or, for the desktop app, the linked game has focus, so the key
+    /// is meant for BouBou.
     pub eligible: bool,
     pub down: bool,
     /// Just before the read.

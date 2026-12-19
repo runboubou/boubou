@@ -123,8 +123,15 @@ impl Game {
         }
     }
 
+    /// Opens the conversation of a game that was told to wait. `voice` says whether to offer held
+    /// speech to the game with this name. Each conversation asks anew, since the answer can change.
     #[cfg(any(windows, test))]
-    pub(crate) fn activate_desktop(&mut self, epoch: &str, key: &str, voice: bool) {
+    pub(crate) fn activate_desktop(
+        &mut self,
+        epoch: &str,
+        key: &str,
+        voice: impl FnOnce(&str) -> bool,
+    ) {
         if self.reserved() != Some(epoch) || !self.eligible() {
             return;
         }
@@ -141,6 +148,7 @@ impl Game {
         }
         self.runner_key = key.to_owned();
         current.guarded_promotion = true;
+        let voice = voice(&current.hello.game);
         current.promote(&Ready::t1(voice), &mut self.link.out, Instant::now());
     }
 
