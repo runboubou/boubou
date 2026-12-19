@@ -364,6 +364,64 @@ fn pins_the_exact_index_bytes_before_reading_the_installation() {
 }
 
 #[test]
+fn each_refusal_of_the_files_has_its_text_and_their_type() {
+    let f = Fixture::new();
+    let other = f.home.join("other.json");
+    let refused = |root: &Path, index: &Path, pin: &str, text: &str| {
+        let error = runner(root, index, pin).unwrap_err();
+        assert_eq!(error.to_string(), text);
+        assert!(error.is::<Unverified>(), "{text}");
+    };
+    // A folder is no index.
+    refused(&f.root, &f.root, &f.pin, "Cannot open the T1 index.");
+    // Address zero of this process cannot be read.
+    #[cfg(target_os = "linux")]
+    refused(
+        &f.root,
+        Path::new("/proc/self/mem"),
+        &f.pin,
+        "Cannot read the T1 index.",
+    );
+    // Closed at once, because Windows refuses a file that another handle may still write.
+    File::create(&other)
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    refused(&f.root, &other, &f.pin, "The T1 index exceeds 32 MiB.");
+    refused(
+        &f.root,
+        &f.index,
+        &"0".repeat(64),
+        "The T1 index does not match the trusted digest.",
+    );
+    let mut unknown = index();
+    unknown["version"] = json!(2);
+    for (bytes, text) in [
+        ("{}".to_owned(), "Cannot parse the T1 index."),
+        (unknown.to_string(), "Invalid T1 index."),
+    ] {
+        fs::write(&other, &bytes).unwrap();
+        refused(&f.root, &other, &hex(&Sha256::digest(&bytes)), text);
+    }
+    refused(
+        &f.home,
+        &f.index,
+        &f.pin,
+        "The installed T1 runner does not match the index.",
+    );
+    #[cfg(windows)]
+    {
+        let share = Path::new(r"\\server\share");
+        refused(&f.root, share, &f.pin, "Expected a local T1 index.");
+        refused(share, &f.index, &f.pin, "Expected a local T1 runner.");
+    }
+    // A malformed digest is wrong in the start options, not in the files.
+    let error = runner(&f.root, &f.index, "0").unwrap_err();
+    assert_eq!(error.to_string(), "Expected a SHA-256 index digest.");
+    assert!(!error.is::<Unverified>());
+}
+
+#[test]
 fn rejects_changed_missing_additional_and_aliased_files() {
     let f = Fixture::new();
     let exe = f.root.join("py/python.exe");

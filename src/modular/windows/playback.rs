@@ -31,6 +31,23 @@ pub(in crate::windows) enum PlaybackError {
     OutputLost,
 }
 
+impl std::fmt::Display for PlaybackError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::QueueFull => "The reply overflowed the 30-second playback queue.",
+            Self::Storage => "Cannot reserve memory for reply playback.",
+            Self::OutputUnavailable => {
+                "No Windows audio output is available. Check the output device and restart."
+            }
+            Self::OutputLost => {
+                "The Windows audio output was lost. Check the output device and restart."
+            }
+        })
+    }
+}
+
+impl std::error::Error for PlaybackError {}
+
 /// Owns its storage up front, so neither the device callback nor the session
 /// allocates while holding the lock.
 struct Queue(VecDeque<i16>);

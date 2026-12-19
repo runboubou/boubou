@@ -177,16 +177,7 @@ pub(in crate::windows) fn request(text: &str) -> [Value; 2] {
 }
 
 pub(in crate::windows) fn playback(error: PlaybackError) -> anyhow::Error {
-    anyhow!(match error {
-        PlaybackError::QueueFull => "The reply overflowed the 30-second playback queue.",
-        PlaybackError::Storage => "Cannot reserve memory for reply playback.",
-        PlaybackError::OutputUnavailable => {
-            "No Windows audio output is available. Check the output device and restart."
-        }
-        PlaybackError::OutputLost => {
-            "The Windows audio output was lost. Check the output device and restart."
-        }
-    })
+    anyhow!(error)
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
