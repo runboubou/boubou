@@ -1035,7 +1035,10 @@ impl Epoch {
             self.queue(Body::Welcome(self.welcome.clone()));
             return;
         }
-        if !self.configuring() && !receipt.as_ref().is_some_and(|r| r.kind == Write::Decision) {
+        // An update without a request counts during setup too.
+        if (receipt.is_none() || !self.configuring())
+            && !receipt.as_ref().is_some_and(|r| r.kind == Write::Decision)
+        {
             // A live session can withdraw a capability, never grant it unsolicited.
             if self.welcome.decision_model == Some(DecisionStatus::Enabled)
                 && (receipt.is_some() || self.runner_session.is_some())
