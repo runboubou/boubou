@@ -50,6 +50,7 @@ const ICON_EVENT: u32 = WM_APP + 1;
 const REVEAL: u32 = WM_APP + 2;
 const QUIT: usize = 1;
 const START_WITH_WINDOWS: usize = 2;
+const TRY_AGAIN: usize = 3;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -58,7 +59,8 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// While the menu is open, its loop still dispatches messages; a second request does nothing.
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// Why games get no answer. Any thread may set it, and the menu reads it each time it opens.
-static TROUBLE: Mutex<Option<Trouble>> = Mutex::new(None);
+/// Clearing it starts the next attempt.
+pub(super) static TROUBLE: Mutex<Option<Trouble>> = Mutex::new(None);
 
 /// What opened the menu decides where focus goes when it is dismissed.
 #[derive(Clone, Copy)]
@@ -241,6 +243,9 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
                 // Nothing to choose, but not grayed, so it stays easy to read.
                 AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, wide(line).as_ptr());
             }
+            if trouble.can_retry() {
+                AppendMenuW(menu, MF_STRING, TRY_AGAIN, wide("Try again").as_ptr());
+            }
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(
@@ -265,14 +270,18 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         );
         PostMessageW(window, WM_NULL, 0, 0);
         DestroyMenu(menu);
-        match chosen as usize {
+        let chosen = chosen as usize;
+        if chosen == TRY_AGAIN {
+            *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        match chosen {
             QUIT => {
                 PostMessageW(window, WM_CLOSE, 0, 0);
             }
             START_WITH_WINDOWS => toggle_startup(window, &keys, startup),
             // A click elsewhere already moved the foreground where the person wanted it. After
-            // Escape, BouBou still has it: give it back to the window a second launch came
-            // from, or to the icon.
+            // Escape or Try again, BouBou still has it: give it back to the window a second
+            // launch came from, or to the icon.
             _ if GetForegroundWindow() != window => {}
             _ => match from {
                 From::Launch if !previous.is_null() && previous != window => {

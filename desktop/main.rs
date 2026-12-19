@@ -7,6 +7,11 @@
 #[path = "windows/mod.rs"]
 mod app;
 
+/// The part of the tray app that needs no Windows, for its tests on other platforms.
+#[cfg(all(test, not(windows)))]
+#[path = "windows/attempts.rs"]
+mod attempts;
+
 /// The Windows host that `boubou run` drives. The tray app will run the same conversation and
 /// game link (#466); it uses none of this yet.
 #[cfg(windows)]

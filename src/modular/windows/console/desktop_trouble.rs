@@ -24,9 +24,14 @@ impl Trouble {
     pub(crate) fn advice(self) -> &'static str {
         match self {
             Self::Options => "Use --runner, --index and --index-sha256 together.",
-            Self::Occupied => "Quit the other copy, then restart this one.",
-            Self::Failed => "Quit BouBou, then start it again.",
+            Self::Occupied => "Quit the other copy, then try again.",
+            Self::Failed => "Try again, or quit BouBou and start it again.",
         }
+    }
+
+    /// Whether the menu offers **Try again**. Only a new launch can correct the start options.
+    pub(crate) fn can_retry(self) -> bool {
+        self != Self::Options
     }
 }
 
@@ -51,6 +56,12 @@ mod tests {
                 assert!(!line.contains(['\t', '\n', '&']), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn only_wrong_options_need_a_new_launch() {
+        assert!(!Trouble::Options.can_retry());
+        assert!(Trouble::Occupied.can_retry() && Trouble::Failed.can_retry());
     }
 
     #[test]
