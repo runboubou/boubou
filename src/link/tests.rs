@@ -5190,13 +5190,18 @@ fn only_identifiable_activity_of_the_startup_greeting_counts() {
 
 #[test]
 fn the_shipped_mailboxes_are_under_home_and_given_game_folders_follow() {
-    let given = std::env::temp_dir().join("game");
-    let folders = folders(vec![given.clone()]);
     let home = dirs::home_dir().unwrap();
-    let shipped = folders.iter().take_while(|f| f.starts_with(&home)).count();
-    let rest = &folders[shipped..];
-    assert!(shipped > 0 && !rest.is_empty());
-    assert!(rest.iter().all(|f| f.starts_with(&given) && f != &given));
+    assert_eq!(
+        folders(vec!["one".into(), "two".into()]),
+        [
+            home.join("Zomboid/mod_storage/someone"),
+            home.join("Zomboid/Lua/Someone"),
+            "one/mod_storage/someone".into(),
+            "one/Lua/Someone".into(),
+            "two/mod_storage/someone".into(),
+            "two/Lua/Someone".into(),
+        ]
+    );
 }
 
 #[test]
