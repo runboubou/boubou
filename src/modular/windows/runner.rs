@@ -46,6 +46,7 @@ impl Adapter {
 pub(crate) enum SelectedMode {
     Speech,
     Transcription,
+    SpeechTranscription,
 }
 
 enum Launch {
@@ -89,6 +90,7 @@ impl Endpoint {
         bytes[..4].copy_from_slice(match mode {
             SelectedMode::Speech => b"BBS1",
             SelectedMode::Transcription => b"BBT1",
+            SelectedMode::SpeechTranscription => b"BBC1",
         });
         bytes[13..15].copy_from_slice(&self.address.port().to_le_bytes());
         bytes[15..79].copy_from_slice(self.runner_key.as_bytes());
@@ -199,6 +201,9 @@ impl Owner {
         match mode {
             SelectedMode::Speech => verify::speech_until(&root, &index, pin, check)?,
             SelectedMode::Transcription => verify::transcription_until(&root, &index, pin, check)?,
+            SelectedMode::SpeechTranscription => {
+                verify::speech_transcription_until(&root, &index, pin, check)?
+            }
         };
         self.start_verified(&root, None, false, cancelled, || Ok(Launch::Selected(mode)))
     }

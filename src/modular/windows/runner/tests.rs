@@ -387,6 +387,9 @@ fn speech_handoff_contains_only_port_key_and_socket_share() {
     let transcription = endpoint.selected_handoff(SelectedMode::Transcription, [0xab; 628]);
     assert_eq!(&transcription[..4], b"BBT1");
     assert_eq!(&transcription[4..], &record[4..]);
+    let combined = endpoint.selected_handoff(SelectedMode::SpeechTranscription, [0xab; 628]);
+    assert_eq!(&combined[..4], b"BBC1");
+    assert_eq!(&combined[4..], &record[4..]);
 }
 
 #[test]

@@ -41,7 +41,7 @@ def _receive(handle):
         data.extend(chunk)
     version, luid, node, port, key, link, share = HANDOFF.unpack(data)
     realtime = version == b"BBR1" and luid != 0 and node < 32
-    selected = version in (b"BBS1", b"BBT1") and luid == 0 and node == 0 and link == bytes(32)
+    selected = version in (b"BBS1", b"BBT1", b"BBC1") and luid == 0 and node == 0 and link == bytes(32)
     if (not (realtime or selected) or not port
             or not re.fullmatch(b"[0-9a-f]{64}", key)
             or link != bytes(32) and not re.fullmatch(b"[0-9a-f]{32}", link)):
@@ -89,7 +89,7 @@ def _run(handle):
         # CPython 3.11's win32_ver() otherwise runs cmd /c ver on speech
         # imports. Use its sys.getwindowsversion().platform_version fallback.
         platform._syscmd_ver = lambda system="": (system, "", "")
-        speech_only = version in (b"BBS1", b"BBT1")
+        speech_only = version in (b"BBS1", b"BBT1", b"BBC1")
         if speech_only:
             _speech_reservation(sock)
         else:
@@ -118,8 +118,10 @@ def _run(handle):
 
                     if version == b"BBS1":
                         boubou_speech.serve_speech(sock, stop, root / "tts", key)
-                    else:
+                    elif version == b"BBT1":
                         boubou_speech.serve_transcription(sock, stop, root / "stt", key)
+                    else:
+                        boubou_speech.serve_speech_transcription(sock, stop, root / "tts", root / "stt", key)
                 else:
                     boubou_realtime.serve(
                         sock, stop, server_dir=root / "llm", model_dir=root / "model",

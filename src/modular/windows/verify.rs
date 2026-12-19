@@ -465,11 +465,41 @@ fn transcription_expected(index: &Index) -> Result<Tree<'_>> {
     Ok(tree)
 }
 
+fn speech_transcription_expected(index: &Index) -> Result<Tree<'_>> {
+    let tree = expected_for(index, "speech-transcription", &["py", "stt", "tts"])?;
+    let required = [
+        "py/pythonw.exe",
+        "stt/manifest.json",
+        "stt/model.safetensors",
+        "stt/tokenizer.model",
+        "tts/model.safetensors",
+        "tts/alba.safetensors",
+        "tts/tokenizer.json",
+    ];
+    ensure!(
+        required
+            .iter()
+            .all(|path| matches!(tree.get(path), Some(Some(_))))
+    );
+    for prefix in ["stt/", "tts/"] {
+        ensure!(
+            index
+                .entries
+                .iter()
+                .filter(|entry| entry.path.starts_with(prefix))
+                .count()
+                == 3
+        );
+    }
+    Ok(tree)
+}
+
 #[derive(Clone, Copy)]
 enum IndexProfile {
     T1,
     Speech,
     Transcription,
+    SpeechTranscription,
 }
 
 pub(crate) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
@@ -501,6 +531,15 @@ pub(super) fn transcription_until(
     check: impl Fn() -> Result<()>,
 ) -> Result<usize> {
     verify_until(root, index, pin, check, IndexProfile::Transcription)
+}
+
+pub(super) fn speech_transcription_until(
+    root: &Path,
+    index: &Path,
+    pin: &str,
+    check: impl Fn() -> Result<()>,
+) -> Result<usize> {
+    verify_until(root, index, pin, check, IndexProfile::SpeechTranscription)
 }
 
 fn verify_until(
@@ -544,6 +583,8 @@ fn verify_until(
         IndexProfile::Transcription => {
             transcription_expected(&index).context(Unverified("Invalid transcription index."))?
         }
+        IndexProfile::SpeechTranscription => speech_transcription_expected(&index)
+            .context(Unverified("Invalid speech-transcription index."))?,
     };
     #[cfg(windows)]
     local(root).context(Unverified("Expected a local T1 runner."))?;
@@ -554,6 +595,9 @@ fn verify_until(
         IndexProfile::Speech => "The installed speech runner does not match the index.",
         IndexProfile::Transcription => {
             "The installed transcription runner does not match the index."
+        }
+        IndexProfile::SpeechTranscription => {
+            "The installed speech-transcription runner does not match the index."
         }
     }))?;
     Ok(index.entries.len())

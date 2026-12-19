@@ -340,6 +340,120 @@ class PublicTranscriptionTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.calls)
 
 
+class PublicCombinedTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.calls = []
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+        async def speech(scope, receive, send):
+            self.calls.append(("speech", scope, await receive()))
+            self.entered.set()
+            await self.release.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"speech"})
+
+        async def transcription(scope, receive, send):
+            self.calls.append(("transcription", scope, await receive()))
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"transcription"})
+
+        self.app = boubou_speech.public_speech_transcription_app(speech, transcription, b"synthetic-key", 12345)
+
+    request = PublicSpeechTest.request
+
+    async def test_combined_discovery_admission_and_route_specific_limits(self):
+        good = [(b"authorization", b"Bearer synthetic-key")]
+        response, reads = await self.request("/v1/audio/transcriptions", method="POST")
+        self.assertEqual(response[0]["status"], 401)
+        self.assertFalse(reads)
+        response, _ = await self.request("/v1/capabilities", headers=good)
+        cap = json.loads(response[1]["body"])
+        self.assertEqual(cap["components"], {"stt": "parakeet-tdt-0.6b-v3", "llm": None,
+                                             "tts": "pocket-tts:english_2026-10"})
+        self.assertTrue(cap["speech"]["ready"] and cap["transcription"]["ready"])
+        self.assertIsNone(cap["realtime"])
+        response, _ = await self.request("/v1/models", headers=good)
+        self.assertEqual(json.loads(response[1]["body"])["data"][0]["id"], "boubou")
+        response, _ = await self.request("/v1/audio/voices", headers=good)
+        self.assertEqual(json.loads(response[1]["body"])["voices"][0]["id"], "alba")
+        response, _ = await self.request("/v1/realtime", headers=good)
+        self.assertEqual(json.loads(response[1]["body"])["error"]["code"], "unsupported_profile")
+        for path, limit in (("/v1/audio/speech", "SPEECH_MAX_BODY"),
+                            ("/v1/audio/transcriptions", "TRANSCRIPTION_MAX_BODY")):
+            with patch.object(boubou_speech, limit, 3):
+                response, _ = await self.request(path, method="POST", headers=good, body=b"four")
+            self.assertEqual(response[0]["status"], 413)
+            self.assertEqual(json.loads(response[1]["body"])["error"]["message"], "Send at most 3 bytes.")
+        self.assertFalse(self.calls)
+        self.release.set()
+        for path, expected in (("/v1/audio/speech", "speech"),
+                               ("/v1/audio/transcriptions", "transcription")):
+            response, _ = await self.request(path, method="POST", headers=good, body=b"data")
+            self.assertEqual(response[0]["status"], 200)
+            name, scope, body = self.calls.pop()
+            self.assertEqual(name, expected)
+            self.assertIn((b"boubou-runner-key", b"synthetic-key"), scope["headers"])
+            self.assertNotIn((b"authorization", b"Bearer synthetic-key"), scope["headers"])
+            self.assertEqual(body["body"], b"data")
+
+    async def test_speech_and_transcription_share_one_seat(self):
+        good = [(b"authorization", b"Bearer synthetic-key")]
+        first = asyncio.create_task(self.request("/v1/audio/speech", method="POST", headers=good))
+        await self.entered.wait()
+        second = asyncio.create_task(self.request("/v1/audio/transcriptions", method="POST", headers=good))
+        try:
+            await asyncio.sleep(0)
+            self.assertEqual([call[0] for call in self.calls], ["speech"])
+            response, _ = await self.request("/v1/capabilities", headers=good)
+            self.assertEqual(json.loads(response[1]["body"])["state"], "busy")
+        finally:
+            self.release.set()
+            await asyncio.gather(first, second)
+        self.assertEqual([call[0] for call in self.calls], ["speech", "transcription"])
+
+
+class CombinedServerTest(unittest.TestCase):
+    def test_loads_transcription_first_and_stops_before_speech(self):
+        stop = Event()
+        order = []
+
+        def load_transcription(directory, key):
+            order.append(("transcription", directory, key))
+            stop.set()
+            return object()
+
+        with patch.object(boubou_speech, "transcription_app", side_effect=load_transcription), \
+             patch.object(boubou_speech, "speech_app") as speech:
+            boubou_speech.serve_speech_transcription(Mock(), stop, Path("tts"), Path("stt"), b"key")
+        self.assertEqual(order, [("transcription", Path("stt"), b"key")])
+        speech.assert_not_called()
+
+    def test_both_factories_complete_before_public_wrapper(self):
+        stop = Event()
+        events = Mock()
+        speech, transcription = object(), object()
+        events.transcription.return_value = transcription
+        events.speech.return_value = speech
+
+        def serve(sock, stopped, key, make_private, make_public, label):
+            apps = make_private()
+            self.assertEqual(apps, (speech, transcription))
+            self.assertEqual(label, "speech and transcription")
+            make_public(apps, key, 12345)
+
+        with patch.object(boubou_speech, "transcription_app", events.transcription), \
+             patch.object(boubou_speech, "speech_app", events.speech), \
+             patch.object(boubou_speech, "public_speech_transcription_app", events.public), \
+             patch.object(boubou_speech, "_serve_selected", side_effect=serve):
+            boubou_speech.serve_speech_transcription(Mock(), stop, Path("tts"), Path("stt"), b"key")
+        self.assertEqual(events.mock_calls, [
+            call.transcription(Path("stt"), b"key"),
+            call.speech(Path("tts"), b"key", voices={"alba": None}),
+            call.public(speech, transcription, b"key", 12345),
+        ])
+
+
 class SpeechServerTest(unittest.TestCase):
     def test_owner_stop_and_unexpected_exit(self):
         sock, app, directory, key = Mock(), object(), Path("tts"), b"synthetic-key"
