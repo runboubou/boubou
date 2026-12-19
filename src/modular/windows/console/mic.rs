@@ -33,8 +33,10 @@ pub(in crate::windows) enum MicError {
     Storage,
     /// The stream clock could not be anchored to `Instant`.
     Clock,
-    /// WASAPI refused the device or the stream. Microphone privacy settings
-    /// usually do not show up here: a denied app gets a stream of silence.
+    /// Windows keeps the microphone from desktop apps, so it was not opened.
+    Denied,
+    /// WASAPI refused the device or the stream. A microphone that Windows denies
+    /// also ends here when it is opened anyway, or it delivers only silence.
     Failed,
 }
 
@@ -48,10 +50,42 @@ pub(in crate::windows) fn message(error: MicError) -> &'static str {
         }
         MicError::Storage => "Cannot reserve memory for the microphone. Typing still works.",
         MicError::Clock => "The microphone's clock cannot be read. Typing still works.",
+        MicError::Denied => {
+            "To talk, allow desktop apps to use your microphone in Windows \
+             privacy settings. Typing still works."
+        }
         MicError::Failed => {
             "The microphone did not open. Check that it is connected and that no \
              other app has exclusive use of it. Typing still works."
         }
+    }
+}
+
+/// What the group policy `LetAppsAccessMicrophone` forces. Any other value leaves
+/// the choice to the person.
+const FORCE_ALLOW: u32 = 1;
+const FORCE_DENY: u32 = 2;
+
+/// Whether Windows keeps the microphone from desktop apps. They need every switch
+/// in Windows Settings on, and the policy outranks the switches. Only an explicit
+/// denial counts, so a setting that is missing or unknown denies nothing.
+fn denies(policy: Option<u32>, switches: &[Option<String>]) -> bool {
+    match policy {
+        Some(FORCE_DENY) => true,
+        Some(FORCE_ALLOW) => false,
+        _ => switches.iter().flatten().any(|switch| switch == "Deny"),
+    }
+}
+
+/// Runs `open` unless Windows keeps the microphone from desktop apps.
+pub(in crate::windows) fn unless_denied<T>(
+    denied: bool,
+    open: impl FnOnce() -> Result<T, MicError>,
+) -> Result<T, MicError> {
+    if denied {
+        Err(MicError::Denied)
+    } else {
+        open()
     }
 }
 
