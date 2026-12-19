@@ -19,6 +19,39 @@ fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 
 
+class DiagnosticTest(unittest.TestCase):
+    def test_only_fixed_checks_and_numeric_details_are_reported(self):
+        secret = "C:\\private\\secret-token"
+        unexpected = fixture.StageFailure("cold readiness", RuntimeError(secret))
+        self.assertEqual(fixture.diagnostic(unexpected),
+                         "Windows selected-speech acceptance failed at cold readiness: RuntimeError")
+        os_error = OSError(13, secret)
+        self.assertEqual(fixture.diagnostic(fixture.StageFailure("unpack", os_error)),
+                         "Windows selected-speech acceptance failed at unpack: PermissionError errno=13")
+        exited = fixture.StageFailure("cold readiness", fixture.ServiceExited(2))
+        self.assertEqual(fixture.diagnostic(exited),
+                         "Windows selected-speech acceptance failed at cold readiness: "
+                         "service exited before readiness returncode=2")
+        fixed = fixture.StageFailure("archive", fixture.FixtureError("archive mismatch"))
+        self.assertIn("archive mismatch", fixture.diagnostic(fixed))
+        for error in (unexpected, os_error, exited, fixed):
+            self.assertNotIn(secret, fixture.diagnostic(error))
+
+    def test_nested_stages_and_cleanup_preserve_first_failure(self):
+        with self.assertRaises(fixture.StageFailure) as result:
+            with fixture.stage("outer"):
+                with fixture.stage("inner"):
+                    raise RuntimeError("private contents")
+        self.assertEqual(result.exception.label, "inner")
+        temporary = unittest.mock.Mock()
+        temporary.name = "/safe/scratch"
+        temporary.cleanup.side_effect = OSError("cleanup details")
+        with patch.object(fixture.tempfile, "TemporaryDirectory", return_value=temporary):
+            with self.assertRaisesRegex(ValueError, "original"):
+                with fixture.task_directory():
+                    raise ValueError("original")
+
+
 class ArchiveTest(unittest.TestCase):
     def test_speech_archive_round_trip_and_index_refusal(self):
         data = {"model.safetensors": b"model", "alba.safetensors": b"alba", "tokenizer.json": b"token"}

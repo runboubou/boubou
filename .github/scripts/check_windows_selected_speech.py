@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import wave
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 SOURCE = Path(__file__).resolve().parents[2] / "packaging" / "qwen" / "windows"
@@ -32,9 +33,64 @@ import pocket
 MAX_AUDIO = 12 * 1024 * 1024
 
 
+class FixtureError(RuntimeError):
+    """A fixed check message authored by this fixture."""
+
+
+class ServiceExited(FixtureError):
+    def __init__(self, returncode):
+        super().__init__("service exited before readiness")
+        self.returncode = returncode
+
+
+class StageFailure(Exception):
+    def __init__(self, label, error):
+        self.label = label
+        self.error = error
+
+
+@contextmanager
+def stage(label):
+    print(f"Stage: {label}", flush=True)
+    try:
+        yield
+    except StageFailure:
+        raise
+    except Exception as error:
+        raise StageFailure(label, error) from None
+
+
+def diagnostic(error):
+    label = error.label if isinstance(error, StageFailure) else "setup"
+    error = error.error if isinstance(error, StageFailure) else error
+    name = type(error).__name__
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", name):
+        name = "Exception"
+    detail = str(error) if isinstance(error, FixtureError) else name
+    for field in ("winerror", "errno", "returncode"):
+        value = getattr(error, field, None)
+        if type(value) is int:
+            detail += f" {field}={value}"
+    return f"Windows selected-speech acceptance failed at {label}: {detail}"
+
+
 def require(condition, message):
     if not condition:
-        raise RuntimeError(message)
+        raise FixtureError(message)
+
+
+@contextmanager
+def task_directory():
+    temporary = tempfile.TemporaryDirectory(prefix="boubou-selected-")
+    try:
+        yield Path(temporary.name)
+    finally:
+        failed = sys.exc_info()[0] is not None
+        try:
+            temporary.cleanup()
+        except Exception:
+            if not failed:
+                raise
 
 
 def copy_tree(source, target):
@@ -129,30 +185,33 @@ def json_response(port, method, path, expected, key=None):
 
 
 def exercise(port, key, *, stream):
-    json_response(port, "GET", "/v1/capabilities", 401)
-    cap = json_response(port, "GET", "/v1/capabilities", 200, key)
-    require(cap["components"] == {"stt": None, "llm": None, "tts": "pocket-tts:english_2026-10"}
-            and cap["speech"]["ready"] and cap["speech"]["default_voice"] == "alba"
-            and cap["transcription"] is None and cap["realtime"] is None, "unexpected capabilities")
-    voices = json_response(port, "GET", "/v1/audio/voices", 200, key)
-    require(voices["voices"] == [{"id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}], "unexpected voices")
-    error = json_response(port, "POST", "/v1/audio/transcriptions", 400, key)
-    require(error["error"]["code"] == "unsupported_profile", "transcription not disabled")
-    for path in ("/", "/docs", "/openapi.json"):
-        json_response(port, "GET", path, 404, key)
-    payload = json.dumps({"input": "Hello, dinner is ready.", "voice": "alba",
-                          "response_format": "pcm" if stream else "wav", "stream": stream}).encode()
-    status, kind, audio = response(port, "POST", "/v1/audio/speech", key=key, body=payload)
-    require(status == 200 and kind == ("audio/pcm" if stream else "audio/wav"), "speech request failed")
-    if stream:
-        frames = audio
-    else:
-        with wave.open(io.BytesIO(audio), "rb") as wav:
-            require(wav.getnchannels() == 1 and wav.getsampwidth() == 2 and wav.getframerate() == 24000
-                    and wav.getcomptype() == "NONE" and wav.getnframes() > 0, "unexpected WAV format")
-            frames = wav.readframes(wav.getnframes())
-    require(frames and len(frames) % 2 == 0 and any(abs(value[0]) > 32 for value in struct.iter_unpack("<h", frames)),
-            "speech audio is empty or silent")
+    phase = "offline" if stream else "cold"
+    with stage(f"{phase} authenticated capabilities"):
+        json_response(port, "GET", "/v1/capabilities", 401)
+        cap = json_response(port, "GET", "/v1/capabilities", 200, key)
+        require(cap["components"] == {"stt": None, "llm": None, "tts": "pocket-tts:english_2026-10"}
+                and cap["speech"]["ready"] and cap["speech"]["default_voice"] == "alba"
+                and cap["transcription"] is None and cap["realtime"] is None, "unexpected capabilities")
+        voices = json_response(port, "GET", "/v1/audio/voices", 200, key)
+        require(voices["voices"] == [{"id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}], "unexpected voices")
+        error = json_response(port, "POST", "/v1/audio/transcriptions", 400, key)
+        require(error["error"]["code"] == "unsupported_profile", "transcription not disabled")
+        for path in ("/", "/docs", "/openapi.json"):
+            json_response(port, "GET", path, 404, key)
+    with stage(f"{phase} authenticated synthesis"):
+        payload = json.dumps({"input": "Hello, dinner is ready.", "voice": "alba",
+                              "response_format": "pcm" if stream else "wav", "stream": stream}).encode()
+        status, kind, audio = response(port, "POST", "/v1/audio/speech", key=key, body=payload)
+        require(status == 200 and kind == ("audio/pcm" if stream else "audio/wav"), "speech request failed")
+        if stream:
+            frames = audio
+        else:
+            with wave.open(io.BytesIO(audio), "rb") as wav:
+                require(wav.getnchannels() == 1 and wav.getsampwidth() == 2 and wav.getframerate() == 24000
+                        and wav.getcomptype() == "NONE" and wav.getnframes() > 0, "unexpected WAV format")
+                frames = wav.readframes(wav.getnframes())
+        require(frames and len(frames) % 2 == 0 and any(abs(value[0]) > 32 for value in struct.iter_unpack("<h", frames)),
+                "speech audio is empty or silent")
 
 
 def check_acl(path):
@@ -175,7 +234,9 @@ def wait_ready(process, lines, temp):
     deadline = time.monotonic() + 360
     address = path = None
     while time.monotonic() < deadline:
-        require(process.poll() is None, "service exited before readiness")
+        status = process.poll()
+        if status is not None:
+            raise ServiceExited(status)
         try:
             line = lines.get(timeout=min(1, max(0.01, deadline - time.monotonic())))
         except queue.Empty:
@@ -190,10 +251,10 @@ def wait_ready(process, lines, temp):
             require(path.is_absolute() and path.name == "api-key" and path.parent.parent == temp,
                     "unexpected key path")
         else:
-            raise RuntimeError("unexpected service readiness output")
+            raise FixtureError("unexpected service readiness output")
         if address and path:
             return address, path
-    raise RuntimeError("service readiness timed out")
+    raise FixtureError("service readiness timed out")
 
 
 def allocated_console():
@@ -206,38 +267,51 @@ def allocated_console():
 
 
 def run_service(exe, root, index, pin, temp, *, offline):
+    phase = "offline" if offline else "cold"
     args = [str(exe), "serve", "pocket-tts:english_2026-10", "--apis", "speech", "--headless",
             "--local", "--require-key", "--runner", str(root), "--index", str(index), "--index-sha256", pin]
     if offline:
         args.append("--offline")
     env = dict(os.environ, TEMP=str(temp), TMP=str(temp), CUDA_VISIBLE_DEVICES="-1")
-    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               text=True, encoding="utf-8", env=env,
-                               creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    with stage(f"{phase} launch"):
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   text=True, encoding="utf-8", env=env,
+                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
     lines = queue.Queue()
     reader = threading.Thread(target=lambda: [lines.put(line.rstrip("\r\n")) for line in process.stdout], daemon=True)
-    reader.start()
     graceful = False
     try:
-        port, key_path = wait_ready(process, lines, temp)
-        check_acl(key_path)
-        data = key_path.read_bytes()
-        require(re.fullmatch(rb"[0-9a-f]{64}\n", data) is not None, "invalid API key file")
+        with stage(f"{phase} readiness"):
+            reader.start()
+            port, key_path = wait_ready(process, lines, temp)
+        with stage(f"{phase} key DACL"):
+            check_acl(key_path)
+            data = key_path.read_bytes()
+            require(re.fullmatch(rb"[0-9a-f]{64}\n", data) is not None, "invalid API key file")
         exercise(port, data[:-1].decode("ascii"), stream=offline)
-        process.send_signal(signal.CTRL_BREAK_EVENT)
-        require(process.wait(timeout=30) == 0, "service did not stop cleanly")
-        graceful = True
-        require(not key_path.exists() and not key_path.parent.exists(), "worker files survived shutdown")
-        with socket.socket() as probe:
-            probe.settimeout(5)
-            require(probe.connect_ex(("127.0.0.1", port)) == 10061, "listener survived shutdown")
+        with stage(f"{phase} Ctrl+Break"):
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+            require(process.wait(timeout=30) == 0, "service did not stop cleanly")
+            graceful = True
+        with stage(f"{phase} key and work cleanup"):
+            require(not key_path.exists() and not key_path.parent.exists(), "worker files survived shutdown")
+        with stage(f"{phase} listener cleanup"):
+            with socket.socket() as probe:
+                probe.settimeout(5)
+                require(probe.connect_ex(("127.0.0.1", port)) == 10061, "listener survived shutdown")
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=15)
-        reader.join(timeout=5)
-        process.stdout.close()
-        require(not reader.is_alive(), "service output reader did not stop")
+        failed = sys.exc_info()[0] is not None
+        try:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=15)
+            if reader.ident is not None:
+                reader.join(timeout=5)
+            require(not reader.is_alive(), "service output reader did not stop")
+            process.stdout.close()
+        except Exception:
+            if not failed:
+                raise
     require(graceful, "service shutdown was not verified")
 
 
@@ -255,49 +329,60 @@ def main():
     get_drive_type.argtypes = [ctypes.c_wchar_p]
     get_drive_type.restype = ctypes.c_uint
     require(drive and get_drive_type(drive) == 3, "a local fixed temporary volume is required")
-    allocated = allocated_console()
+    with stage("console"):
+        allocated = allocated_console()
     try:
-        with tempfile.TemporaryDirectory(prefix="boubou-selected-") as temporary:
-            work = Path(temporary)
-            stage = work / "stage"
-            stage.mkdir()
-            copy_tree(args.python, stage / "py")
-            copy_tree(args.pocket, stage / "tts")
-            inventory(stage / "tts")
-            pair = work / "pair"
-            build_archive.write_archive(stage, pair, profile="speech")
-            root = work / "Moved 语音"
-            pin = unpack(pair, root)
-            before = inventory(root / "tts")
-            temp = work / "temp"
-            temp.mkdir()
+        with task_directory() as work:
+            with stage("stage inputs"):
+                staged = work / "stage"
+                staged.mkdir()
+                copy_tree(args.python, staged / "py")
+                copy_tree(args.pocket, staged / "tts")
+                inventory(staged / "tts")
+            with stage("archive"):
+                pair = work / "pair"
+                build_archive.write_archive(staged, pair, profile="speech")
+            with stage("unpack"):
+                root = work / "Moved 语音"
+                pin = unpack(pair, root)
+                before = inventory(root / "tts")
+                temp = work / "temp"
+                temp.mkdir()
             command = [str(args.exe), "serve", "pocket-tts:english_2026-10", "--apis", "speech", "--headless",
                        "--local", "--require-key", "--runner", str(root), "--index", str(pair / "index.json"),
                        "--index-sha256", "0" * 64]
             missing_key = [arg for arg in command if arg != "--require-key"]
             wrong_model = command.copy()
             wrong_model[2] = "unsupported-model"
-            for invalid in (missing_key, wrong_model):
-                result = subprocess.run(invalid, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, timeout=60,
-                                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-                require(result.returncode == 2 and b"Ready:" not in result.stdout,
-                        "invalid CLI selection was accepted")
-            bad = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 timeout=60, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-            require(bad.returncode != 0 and b"Ready:" not in bad.stdout, "invalid index was accepted")
+            for label, invalid in (("CLI missing key", missing_key), ("CLI wrong model", wrong_model)):
+                with stage(label):
+                    result = subprocess.run(invalid, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, timeout=60,
+                                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                    require(result.returncode == 2 and b"Ready:" not in result.stdout,
+                            "invalid CLI selection was accepted")
+            with stage("CLI bad index pin"):
+                bad = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     timeout=60, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                require(bad.returncode != 0 and b"Ready:" not in bad.stdout, "invalid index was accepted")
             for offline in (False, True):
                 run_service(args.exe, root, pair / "index.json", pin, temp, offline=offline)
-                require(inventory(root / "tts") == before, "Pocket inventory changed")
+                with stage("offline inventory" if offline else "cold inventory"):
+                    require(inventory(root / "tts") == before, "Pocket inventory changed")
                 print("offline PCM and cleanup passed" if offline else "WAV and cleanup passed", flush=True)
     finally:
-        if allocated:
-            ctypes.windll.kernel32.FreeConsole()
+        failed = sys.exc_info()[0] is not None
+        try:
+            if allocated:
+                ctypes.windll.kernel32.FreeConsole()
+        except Exception:
+            if not failed:
+                raise
 
 
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
-        print("Windows selected-speech acceptance failed", file=sys.stderr)
+    except Exception as error:
+        print(diagnostic(error), file=sys.stderr)
         sys.exit(1)
