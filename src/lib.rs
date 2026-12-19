@@ -61,6 +61,11 @@ struct Cli {
     command: Option<Action>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ServeApis {
+    Transcription,
+}
+
 #[derive(Subcommand)]
 enum Action {
     /// List supported model IDs.
@@ -111,6 +116,9 @@ enum Action {
     Serve {
         #[arg(value_parser = profiles::value_parser())]
         model: profiles::Model,
+        /// Serve only the selected API instead of the full voice model.
+        #[arg(long, value_enum)]
+        apis: Option<ServeApis>,
         /// Use cached assets only. Never download or check for updates.
         #[arg(long)]
         offline: bool,
@@ -324,6 +332,10 @@ impl Conversation for Realtime {
 
 fn run() -> Result<()> {
     let cli = Cli::from_arg_matches(&command_line().get_matches()).unwrap_or_else(|e| e.exit());
+    validate_serve_apis(
+        &cli,
+        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+    )?;
     // Opening the library can move old recordings out of the cache.
     if let Some(Action::Voices {
         inspect: Some(name),
@@ -341,6 +353,10 @@ fn run() -> Result<()> {
         .context("Cannot find a cache directory. Set BOUBOU_HOME or --cache-dir.")?;
     // A built-in server has no reason to open or migrate anyone's recordings.
     let needs_library = match &cli.command {
+        Some(Action::Serve {
+            apis: Some(ServeApis::Transcription),
+            ..
+        }) => false,
         Some(Action::Serve { model, voice, .. }) => model.library_voice(voice.as_deref()),
         _ => true,
     };
@@ -414,7 +430,8 @@ fn run() -> Result<()> {
         );
     }
     // The commands that may download anyway also look for a newer Boubou. A service never updates.
-    let service = matches!(&command, Action::Serve { door, .. } if door.headless());
+    let service =
+        matches!(&command, Action::Serve { door, apis, .. } if door.headless() || apis.is_some());
     if !guided
         && !service
         && matches!(
@@ -649,6 +666,7 @@ fn run() -> Result<()> {
         }
         Action::Serve {
             model,
+            apis,
             offline,
             door,
             voice,
@@ -656,6 +674,17 @@ fn run() -> Result<()> {
             decision_model,
             pipeline,
         } => {
+            if apis == Some(ServeApis::Transcription) {
+                let door = if offline { door.offline() } else { door };
+                return modular::serve_transcription(&cache, offline, &door, &*interrupted()?)
+                    .or_else(|error| {
+                        if error.is::<Cancelled>() {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        }
+                    });
+            }
             let headless = door.headless();
             ensure!(
                 headless || io::stdin().is_terminal(),
@@ -726,6 +755,44 @@ fn run() -> Result<()> {
         return result.map_err(onboarding::explain_failure);
     }
     result
+}
+
+fn validate_serve_apis(cli: &Cli, apple_silicon: bool) -> Result<()> {
+    let Some(Action::Serve {
+        model,
+        apis,
+        voice,
+        language,
+        decision_model,
+        pipeline,
+        ..
+    }) = &cli.command
+    else {
+        return Ok(());
+    };
+    ensure!(
+        !pipeline
+            .iter()
+            .any(|arg| arg == "--apis" || arg.starts_with("--apis=")),
+        "Put --apis transcription before pipeline options."
+    );
+    if apis.is_none() {
+        return Ok(());
+    }
+    ensure!(
+        apple_silicon,
+        "--apis transcription requires a Mac with Apple silicon."
+    );
+    ensure!(
+        matches!(model, profiles::Model::Modular(id) if *id == modular::WHISPER_PROFILE),
+        "--apis transcription requires model {}.",
+        modular::WHISPER_PROFILE
+    );
+    ensure!(
+        voice.is_none() && language.is_none() && !decision_model && pipeline.is_empty(),
+        "--apis transcription cannot use --voice, --language, --decision-model, or pipeline options."
+    );
+    Ok(())
 }
 
 /// Loads a Liquid model and lends its conversation to `converse`.
@@ -1439,6 +1506,94 @@ mod tests {
             assert!(
                 offline && door.headless() && pipeline.is_empty(),
                 "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transcription_api_cli_validation() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                ["boubou", "serve", profiles::DEFAULT.id]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let mut cli = parse(&[]).unwrap();
+        assert!(validate_serve_apis(&cli, false).is_ok());
+        assert!(
+            validate_serve_apis(
+                &parse(&["--stt", "whisper", "--language", "auto"]).unwrap(),
+                false
+            )
+            .is_ok()
+        );
+        for args in [
+            vec!["--apis", "invalid"],
+            vec!["--apis", "transcription,speech"],
+            vec!["--apis", "transcription", "--apis", "transcription"],
+            vec!["--apis"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        cli = parse(&["--apis=transcription"]).unwrap();
+        assert!(
+            validate_serve_apis(&cli, false)
+                .unwrap_err()
+                .to_string()
+                .contains("Apple silicon")
+        );
+        assert!(
+            validate_serve_apis(&cli, true)
+                .unwrap_err()
+                .to_string()
+                .contains(modular::WHISPER_PROFILE)
+        );
+        let Some(Action::Serve { model, .. }) = &mut cli.command else {
+            unreachable!()
+        };
+        *model = profiles::Model::Modular(modular::WHISPER_PROFILE);
+        assert!(validate_serve_apis(&cli, true).is_ok());
+        if profiles::Model::all().any(|model| model.id() == modular::WHISPER_PROFILE) {
+            let cli = Cli::try_parse_from([
+                "boubou",
+                "serve",
+                modular::WHISPER_PROFILE,
+                "--apis",
+                "transcription",
+            ])
+            .unwrap();
+            assert!(validate_serve_apis(&cli, true).is_ok());
+        }
+        for args in [
+            vec!["--voice", "aiden"],
+            vec!["--language", "en"],
+            vec!["--decision-model"],
+            vec!["--stt", "whisper"],
+        ] {
+            let mut cli = parse(&[&["--apis", "transcription"][..], &args].concat()).unwrap();
+            let Some(Action::Serve { model, .. }) = &mut cli.command else {
+                unreachable!()
+            };
+            *model = profiles::Model::Modular(modular::WHISPER_PROFILE);
+            assert!(
+                validate_serve_apis(&cli, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cannot use"),
+                "{args:?}"
+            );
+        }
+        for args in [
+            vec!["--stt", "whisper", "--apis", "transcription"],
+            vec!["--stt", "whisper", "--apis=transcription"],
+        ] {
+            assert!(
+                validate_serve_apis(&parse(&args).unwrap(), true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("before pipeline"),
+                "{args:?}"
             );
         }
     }

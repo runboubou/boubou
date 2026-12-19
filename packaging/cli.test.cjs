@@ -164,6 +164,23 @@ test("offline and disabled checks reuse the newest completed version without npm
   assert.deepEqual(await f.calls(), []);
 });
 
+test("serve API selection skips automatic updates even for invalid or trailing values", async (t) => {
+  const f = await fixture(t);
+  for (const args of [
+    ["serve", "model", "--apis", "transcription"],
+    ["serve", "model", "--apis=invalid"],
+    ["--voices-dir", "folder", "--cache-dir", f.cache, "serve", "model", "--stt", "x", "--apis"],
+  ]) {
+    assert.deepEqual(result(await f.run(args)).args, args);
+    assert.deepEqual(await f.calls(), []);
+  }
+  await packageAt(path.join(f.cache, "npm", "versions", "0.1.0-beta.11", "node_modules", "boubou"), "0.1.0-beta.11");
+  const cached = result(await f.run(["serve", "model", "--apis=invalid"]));
+  assert.equal(cached.version, "0.1.0-beta.11");
+  assert.equal(cached.noCheck, "1");
+  assert.deepEqual(await f.calls(), []);
+});
+
 test("inspecting a voice skips npm and leaves the cache untouched", async (t) => {
   const f = await fixture(t);
   const folder = path.join(f.root, "voice library");

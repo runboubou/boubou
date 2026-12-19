@@ -1,0 +1,21 @@
+# Transcription-only service
+
+On an Apple Silicon Mac, the locked `qwen3-tts:0.6b-customvoice-whisper` preset can serve file transcription without loading the language model or speech synthesizer:
+
+```sh
+boubou serve qwen3-tts:0.6b-customvoice-whisper --apis transcription --headless --require-key
+```
+
+Wait for `Ready.` The line gives the API address and owner-only key file path; it does not print the key. In Bash, use those values below (the defaults are shown). The key is read directly into the request header, not printed:
+
+```bash
+API='http://127.0.0.1:2682/v1'
+KEY_FILE="$HOME/Library/Caches/boubou/serve/key"
+
+curl -fsS -H @<(printf 'Authorization: Bearer '; cat "$KEY_FILE"; printf '\n') \
+  "$API/capabilities"
+curl -fsS -H @<(printf 'Authorization: Bearer '; cat "$KEY_FILE"; printf '\n') \
+  -F 'file=@recording.wav' "$API/audio/transcriptions"
+```
+
+Capabilities report Whisper as STT and null for the unloaded LLM and TTS. Speech and Realtime are unavailable. After the first successful start, stop it and add `--offline` to restart using the cached runtime and model files. Omitting `--apis transcription` leaves the existing full-model behavior unchanged. See [running Boubou as a service](../service.md) for service-manager setup.
