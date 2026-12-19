@@ -11,6 +11,50 @@ fn spec() -> Value {
     serde_json::from_str(SPEC).expect("docs/openapi.json is JSON")
 }
 
+/// An operation as the description keys it: the lowercase method and the path after `/v1`.
+type Operation = (&'static str, &'static str);
+const CAPABILITIES: Operation = ("get", "/capabilities");
+const MODELS: Operation = ("get", "/models");
+const VOICES: Operation = ("get", "/audio/voices");
+const SPEECH: Operation = ("post", "/audio/speech");
+const TRANSCRIPTIONS: Operation = ("post", "/audio/transcriptions");
+const REALTIME: Operation = ("get", "/realtime");
+
+/// The operations that can send a refusal. The gateway checks the head, method, upgrade,
+/// access and shutdown on every route; uploads, the queue and the seat come later.
+fn operations(refusal: &Refusal) -> &'static [Operation] {
+    const ALL: &[Operation] = &[
+        CAPABILITIES,
+        MODELS,
+        VOICES,
+        SPEECH,
+        TRANSCRIPTIONS,
+        REALTIME,
+    ];
+    match refusal {
+        // A path without `/v1` belongs to no operation.
+        Refusal::NoPrefix => &[],
+        Refusal::LongHead
+        | Refusal::Method(_)
+        | Refusal::Upgrade
+        | Refusal::TlsRequired
+        | Refusal::KeyInUrl
+        | Refusal::InvalidKey
+        | Refusal::AmbiguousCredentials
+        | Refusal::ShuttingDown => ALL,
+        // Liquid hides Realtime from a robot waiting for approval.
+        Refusal::NotFound | Refusal::DeviceDenied => &[REALTIME],
+        Refusal::UnsupportedProfile { .. } => &[VOICES, SPEECH, TRANSCRIPTIONS, REALTIME],
+        Refusal::TranscriptionOnly | Refusal::VoiceAccessDenied => &[VOICES, SPEECH, REALTIME],
+        Refusal::Framing
+        | Refusal::BodyTooLarge
+        | Refusal::UploadTimeout
+        | Refusal::QueueFull
+        | Refusal::QueueTimeout => &[SPEECH, TRANSCRIPTIONS],
+        Refusal::Busy | Refusal::RunnerUnavailable => &[SPEECH, TRANSCRIPTIONS, REALTIME],
+    }
+}
+
 /// Every refusal the gateway can send. A new variant fails to compile in the match below,
 /// next to the list it also belongs in.
 fn refusals() -> Vec<Refusal> {
@@ -76,12 +120,12 @@ fn sent(refusal: Refusal) -> (u16, String) {
     (status, body["error"]["code"].as_str().unwrap().to_owned())
 }
 
-/// Each documented status and the codes it lists, across every operation. A response lists
-/// its codes twice, for readers and for its schema, and the two must agree.
-fn documented(spec: &Value) -> Vec<(u16, String)> {
-    let mut pairs = Vec::new();
+/// Each documented method, path, status and code. A response lists its codes twice, for
+/// readers and for its schema, and the two must agree.
+fn documented(spec: &Value) -> Vec<(String, String, u16, String)> {
+    let mut documented = Vec::new();
     for (path, item) in spec["paths"].as_object().unwrap() {
-        for operation in item.as_object().unwrap().values() {
+        for (method, operation) in item.as_object().unwrap() {
             let Some(responses) = operation["responses"].as_object() else {
                 continue;
             };
@@ -99,23 +143,51 @@ fn documented(spec: &Value) -> Vec<(u16, String)> {
                 assert_eq!(
                     set(&listed.clone().into()),
                     set(enumerated),
-                    "{path} {status}"
+                    "{method} {path} {status}"
                 );
                 for code in listed {
+                    let code = code.as_str().unwrap().to_owned();
                     let status = status.parse().unwrap();
-                    pairs.push((status, code.as_str().unwrap().to_owned()));
+                    documented.push((method.clone(), path.clone(), status, code));
                 }
             }
         }
     }
-    pairs
+    documented
 }
 
-/// The status and code of each error the voice runner builds with `invalid(...)`.
-fn runner_errors() -> Vec<(u16, String)> {
+/// The operation, status and code of each error the voice runner builds with `invalid(...)`.
+fn runner_errors() -> Vec<(Operation, u16, String)> {
     let mut errors = Vec::new();
-    let calls = RUNNER.split("invalid(").skip(1);
-    for call in calls.filter(|call| !call.starts_with("param,")) {
+    // Each part of the runner, in file order, answers these operations. The reading helpers
+    // before `with_speech` serve both routes.
+    let parts: [(&str, &[Operation]); 4] = [
+        ("def register_transcriptions(", &[TRANSCRIPTIONS]),
+        ("def read_aloud(", &[SPEECH, TRANSCRIPTIONS]),
+        ("def with_speech(", &[SPEECH]),
+        ("_transcription_decoder(invalid", &[TRANSCRIPTIONS]),
+    ];
+    let mut starts = Vec::new();
+    let mut from = 0;
+    for (anchor, operations) in parts {
+        let start = from
+            + RUNNER[from..]
+                .find(anchor)
+                .unwrap_or_else(|| panic!("The runner no longer has {anchor} in this order"));
+        starts.push((start, operations));
+        from = start + anchor.len();
+    }
+    for (at, _) in RUNNER.match_indices("invalid(") {
+        let call = &RUNNER[at + "invalid(".len()..];
+        if call.starts_with("param,") {
+            continue;
+        }
+        let operations = starts
+            .iter()
+            .rev()
+            .find(|(start, _)| *start <= at)
+            .unwrap_or_else(|| panic!("No route owns the runner error at byte {at}"))
+            .1;
         // Split the arguments at top-level commas, skipping over strings and brackets.
         let (mut arguments, mut current, mut depth, mut quote) =
             (Vec::new(), String::new(), 0, None);
@@ -148,7 +220,9 @@ fn runner_errors() -> Vec<(u16, String)> {
         let status = arguments
             .get(3)
             .map_or(400, |status| status.trim().parse().unwrap());
-        errors.push((status, code.to_owned()));
+        for &operation in operations {
+            errors.push((operation, status, code.to_owned()));
+        }
     }
     assert!(
         errors.len() > 30,
@@ -195,26 +269,35 @@ fn every_refusal_and_error_code_is_described_and_none_is_invented() {
         .map(|code| code.as_str().unwrap())
         .collect();
     let documented = documented(&spec);
+    // Each operation documents what it can send, not what another operation sends.
+    let documents = |(method, path): Operation, status: u16, code: &str| {
+        documented
+            .iter()
+            .any(|(m, p, s, c)| m == method && p == path && *s == status && c == code)
+    };
     for refusal in refusals() {
+        let operations = operations(&refusal);
         let (status, code) = sent(refusal);
         assert!(codes.contains(&code.as_str()), "ErrorCode lacks {code}");
-        assert!(
-            documented.contains(&(status, code.clone())),
-            "No operation documents {status} {code}"
-        );
+        for &operation in operations {
+            assert!(
+                documents(operation, status, &code),
+                "{operation:?} does not document {status} {code}"
+            );
+        }
     }
     let mut sent_codes: Vec<String> = refusals().into_iter().map(|r| sent(r).1).collect();
-    for (status, code) in runner_errors() {
+    for (operation, status, code) in runner_errors() {
         assert!(
-            documented.contains(&(status, code.clone())),
-            "No operation documents the runner's {status} {code}"
+            documents(operation, status, &code),
+            "{operation:?} does not document the runner's {status} {code}"
         );
         sent_codes.push(code);
     }
-    for (status, code) in &documented {
+    for (method, path, status, code) in &documented {
         assert!(
             sent_codes.contains(code),
-            "{status} lists {code}, which nothing sends"
+            "{method} {path} {status} lists {code}, which nothing sends"
         );
     }
     // The enum names exactly what the gateway and the voice runner can send.
