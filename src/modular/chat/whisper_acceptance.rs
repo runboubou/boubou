@@ -240,7 +240,7 @@ fn cold_and_warm_private_transcription() {
 
     let stopped = AtomicBool::new(false);
     println!("cold launch");
-    let server = crate::modular::start_transcription(&cache, false, &stopped)
+    let (server, _) = crate::modular::start_transcription(&cache, false, &stopped)
         .unwrap_or_else(|error| panic!("cold launch failed: {}", launch_error(&error)));
     assert_eq!(inventory(&cache), expected, "cold inventory mismatch");
     println!("verified model files: {}", expected.len());
@@ -259,7 +259,7 @@ fn cold_and_warm_private_transcription() {
     );
 
     println!("warm offline launch");
-    let server = crate::modular::start_transcription(&cache, true, &stopped)
+    let (server, _) = crate::modular::start_transcription(&cache, true, &stopped)
         .unwrap_or_else(|error| panic!("warm launch failed: {}", launch_error(&error)));
     assert_eq!(
         inventory(&cache),

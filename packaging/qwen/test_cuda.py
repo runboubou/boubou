@@ -16,6 +16,100 @@ import cuda
 import lock_models
 
 
+class PrivateTranscription(unittest.TestCase):
+    path = ("hub/models--nvidia--parakeet-tdt-0.6b-v3/snapshots/"
+            "541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo")
+
+    def test_dispatch_requires_exact_arguments_and_preserves_full_mode(self):
+        with patch.object(cuda, "serve_transcription") as private, patch.object(cuda, "run") as full:
+            cuda.main(["serve-transcription", "/cache", self.path])
+            private.assert_called_once_with("/cache", self.path)
+            full.assert_not_called()
+            for args in (["serve-transcription"], ["serve-transcription", "/cache"],
+                         ["serve-transcription", "/cache", self.path, "extra"]):
+                with self.assertRaises(ValueError):
+                    cuda.main(args)
+            cuda.main(["ordinary", "--flag"])
+            full.assert_called_once_with("serve", "ordinary", "--flag")
+
+    def test_private_loader_uses_only_opened_asset_and_restores_state(self):
+        from unittest.mock import MagicMock
+
+        with tempfile.TemporaryDirectory() as cache:
+            source = Path(cache) / self.path
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"verified fixture")
+            listener = MagicMock()
+            listener.__enter__.return_value = listener
+            nano = MagicMock()
+            original = nano.hf_hub_download
+            torch = MagicMock()
+            server = MagicMock()
+            uvicorn = SimpleNamespace(Config=MagicMock(return_value="config"),
+                                      Server=MagicMock(return_value=server))
+            temp_before = tempfile.tempdir
+
+            def load(model_id, *, device):
+                self.assertEqual((model_id, device), ("nvidia/parakeet-tdt-0.6b-v3", "cpu"))
+                self.assertEqual(Path(tempfile.tempdir).parent, Path(cache))
+                stream = nano.hf_hub_download(repo_id=model_id, filename=source.name)
+                self.assertEqual(stream.read(), b"verified fixture")
+                for repo, name in (("other", source.name), (model_id, "other.nemo")):
+                    with self.assertRaises(ValueError):
+                        nano.hf_hub_download(repo_id=repo, filename=name)
+                return SimpleNamespace(transcribe=lambda samples: " heard ")
+
+            nano.from_pretrained.side_effect = load
+            with patch.dict(sys.modules, {"nano_parakeet": nano, "torch": torch, "uvicorn": uvicorn}), \
+                    patch.object(cuda.voice, "private_channel", return_value=(listener, "private-key")), \
+                    patch.object(cuda.voice, "_private_transcription_app", side_effect=lambda key, recognize: (key, recognize)):
+                cuda.serve_transcription(cache, self.path)
+            torch.set_num_threads.assert_called_once_with(2)
+            self.assertIs(nano.hf_hub_download, original)
+            self.assertIs(tempfile.tempdir, temp_before)
+            self.assertEqual(list(Path(cache).glob("boubou-parakeet-*")), [])
+            listener.__exit__.assert_called_once()
+            app = uvicorn.Config.call_args.args[0]
+            self.assertEqual(app[1]("samples"), ("heard", None))
+            server.run.assert_called_once_with(sockets=[listener])
+
+    def test_invalid_paths_and_failed_loading_close_listener_and_clean_temp(self):
+        from unittest.mock import MagicMock
+
+        with tempfile.TemporaryDirectory() as cache, tempfile.TemporaryDirectory() as outside:
+            listener = MagicMock()
+            listener.__enter__.return_value = listener
+            source = Path(cache) / self.path
+            source.parent.mkdir(parents=True)
+            outside_file = Path(outside) / "model.nemo"
+            outside_file.write_bytes(b"fixture")
+            source.symlink_to(outside_file)
+            with patch.object(cuda.voice, "private_channel", return_value=(listener, "key")):
+                for relative in ("/outside", self.path.replace("541d1f99", "00000000"), self.path):
+                    with self.assertRaises(ValueError):
+                        cuda.serve_transcription(cache, relative)
+                self.assertEqual(listener.__exit__.call_count, 3)
+                source.unlink()
+                source.mkdir()
+                with self.assertRaises((ValueError, IsADirectoryError)):
+                    cuda.serve_transcription(cache, self.path)
+                self.assertEqual(listener.__exit__.call_count, 4)
+                source.rmdir()
+                source.write_bytes(b"fixture")
+                nano = MagicMock()
+                nano.from_pretrained.side_effect = RuntimeError("load failed")
+                torch = MagicMock()
+                original = nano.hf_hub_download
+                temp_before = tempfile.tempdir
+                with patch.dict(sys.modules, {"nano_parakeet": nano, "torch": torch, "uvicorn": MagicMock()}):
+                    with self.assertRaisesRegex(RuntimeError, "load failed"):
+                        cuda.serve_transcription(cache, self.path)
+                self.assertIs(nano.hf_hub_download, original)
+                self.assertIs(tempfile.tempdir, temp_before)
+                self.assertEqual(list(Path(cache).glob("boubou-parakeet-*")), [])
+                self.assertEqual(listener.__exit__.call_count, 5)
+
+
 class ModelMetadata(unittest.TestCase):
     def test_mac_whisper_components_preserve_records_and_clone_owners(self):
         control = {"path": "other/voice", "url": "voice-url", "size": 1, "sha256": "voice-hash",

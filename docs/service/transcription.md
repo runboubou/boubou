@@ -19,3 +19,13 @@ curl -fsS -H @<(printf 'Authorization: Bearer '; cat "$KEY_FILE"; printf '\n') \
 ```
 
 Capabilities report Whisper as STT and null for the unloaded LLM and TTS. Speech and Realtime are unavailable. After the first successful start, stop it and add `--offline` to restart using the cached runtime and model files. Omitting `--apis transcription` leaves the existing full-model behavior unchanged. See [running Boubou as a service](../service.md) for service-manager setup.
+
+## x86-64 Linux
+
+On x86-64 Linux with glibc 2.39 or later, the transcription-only selection uses Parakeet on the CPU and does not require NVIDIA:
+
+```sh
+boubou serve pocket-tts:english_2026-10 --apis transcription --headless --require-key
+```
+
+The first start downloads the existing published Linux runtime if it is not already cached and the single pinned Parakeet model file (about 2.5 GB). The runtime is reused, not republished. No speech or language-model weights are needed. A direct CPU reference on one host peaked at approximately 5.2 GiB RSS; memory and startup time vary by host. Use the ready address and owner-only key file as above. After preparation, add `--offline` for a cached restart.

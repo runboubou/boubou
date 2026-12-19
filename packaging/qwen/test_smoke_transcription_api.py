@@ -3,6 +3,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import smoke_transcription_api as smoke
 
@@ -36,6 +37,75 @@ class ModelOwners(unittest.TestCase):
         records[1]["profile"] = None
         records[2]["profile"] = smoke.PROFILE
         self.assertEqual(len(smoke.selected_models(records)), 10)
+
+
+class LinuxParakeet(unittest.TestCase):
+    def record(self):
+        return {"path": smoke.PARAKEET, "profiles": [smoke.LINUX_PROFILE],
+                "components": ["stt"], "size": smoke.PARAKEET_SIZE,
+                "sha256": smoke.PARAKEET_SHA256}
+
+    def test_selects_only_exact_pinned_owned_receipt(self):
+        record = self.record()
+        unrelated = [
+            {**record, "path": smoke.PARAKEET.replace("parakeet-tdt-0.6b-v3.nemo", "README.md")},
+            {**record, "path": "hub/tts", "components": ["tts"]},
+            {**record, "path": "hub/llm", "components": ["llm"]},
+        ]
+        self.assertEqual(smoke.linux_selected_models([record, *unrelated]),
+                         {smoke.PARAKEET: (smoke.PARAKEET_SIZE, smoke.PARAKEET_SHA256)})
+        for records in (
+            [],
+            [record, record],
+            [{**record, "path": smoke.PARAKEET.replace("541d1f99", "00000000")}],
+            [{**record, "profiles": ["other"]}],
+            [{**record, "profiles": []}],
+            [{**record, "components": ["stt", "tts"]}],
+            [{**record, "components": None}],
+            [{**record, "size": 1}],
+            [{**record, "sha256": "a" * 64}],
+        ):
+            with self.subTest(records=records), self.assertRaises(smoke.SmokeError):
+                smoke.linux_selected_models(records)
+
+    def test_inventory_checks_exact_files_identity_and_digest(self):
+        with TemporaryDirectory() as directory:
+            cache = Path(directory)
+            path = cache / "qwen" / smoke.PARAKEET
+            path.parent.mkdir(parents=True)
+            data = b"synthetic model"
+            path.write_bytes(data)
+            expected = {smoke.PARAKEET: (len(data), hashlib.sha256(data).hexdigest())}
+            first = smoke.inventory(cache, expected, receipts=True)
+            self.assertEqual(smoke.inventory(cache, expected, receipts=True), first)
+            path.write_bytes(b"x" * len(data))
+            with self.assertRaises(smoke.SmokeError):
+                smoke.inventory(cache, expected, receipts=True)
+            path.write_bytes(data)
+            (path.parent / "extra").write_bytes(b"extra")
+            with self.assertRaises(smoke.SmokeError):
+                smoke.inventory(cache, expected, receipts=True)
+
+    def test_linux_exercise_requires_parakeet_capability(self):
+        capability = {"profile_id": smoke.LINUX_PROFILE,
+                      "components": {"stt": "parakeet-tdt-0.6b-v3", "llm": None, "tts": None},
+                      "speech": None, "realtime": None, "transcription": {"ready": True}}
+        def response(port, method, path, status, *args, **kwargs):
+            if status == 401:
+                return {}
+            if path == "/v1/capabilities":
+                return capability
+            if path == "/v1/models":
+                return {"data": [{"id": "boubou"}]}
+            return {"error": {"code": "unsupported_profile"}}
+        with patch.object(smoke, "json_response", side_effect=response), \
+                patch.object(smoke, "http", return_value=(404, b"")), \
+                patch.object(smoke, "transcribe") as transcribe:
+            smoke.exercise(1, "key", b"wav", profile=smoke.LINUX_PROFILE, stt="parakeet-tdt-0.6b-v3")
+            transcribe.assert_called_once_with(1, "key", b"wav")
+            capability["components"]["stt"] = "whisper-large-v3-turbo"
+            with self.assertRaises(smoke.SmokeError):
+                smoke.exercise(1, "key", b"wav", profile=smoke.LINUX_PROFILE, stt="parakeet-tdt-0.6b-v3")
 
 
 class CandidatePlatform(unittest.TestCase):
