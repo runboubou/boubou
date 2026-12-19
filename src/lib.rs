@@ -121,7 +121,7 @@ enum Action {
     Serve {
         #[arg(value_parser = profiles::value_parser())]
         model: profiles::Model,
-        /// Serve speech or transcription on Apple Silicon or x86-64 Linux; both together on Apple Silicon.
+        /// Serve speech, transcription or both on Apple Silicon or x86-64 Linux.
         /// Linux uses pocket-tts:english_2026-10; Apple Silicon transcription uses the Whisper preset.
         #[arg(long, value_enum)]
         apis: Option<ServeApis>,
@@ -804,17 +804,10 @@ fn validate_serve_apis(cli: &Cli, apple_silicon: bool, linux_x86_64: bool) -> Re
         ServeApis::Speech => ("speech", modular::POCKET_SPEECH_PROFILE),
         ServeApis::SpeechTranscription => ("speech,transcription", modular::POCKET_SPEECH_PROFILE),
     };
-    if *api != ServeApis::SpeechTranscription {
-        ensure!(
-            apple_silicon || linux_x86_64,
-            "--apis {name} requires Apple Silicon or x86-64 Linux."
-        );
-    } else {
-        ensure!(
-            apple_silicon,
-            "--apis {name} requires a Mac with Apple silicon."
-        );
-    }
+    ensure!(
+        apple_silicon || linux_x86_64,
+        "--apis {name} requires Apple Silicon or x86-64 Linux."
+    );
     ensure!(
         matches!(model, profiles::Model::Modular(id) if *id == profile),
         "--apis {name} requires model {profile}."
@@ -1750,13 +1743,19 @@ mod tests {
                 super::validate_serve_apis(&parse("transcription", option), false, true).is_err()
             );
         }
-        let cli = parse("speech,transcription", &[]);
-        assert!(
-            super::validate_serve_apis(&cli, false, true)
-                .unwrap_err()
-                .to_string()
-                .contains("Apple silicon")
-        );
+        for api in ["speech,transcription", "transcription,speech"] {
+            let cli = parse(api, &[]);
+            assert!(super::validate_serve_apis(&cli, false, true).is_ok());
+            assert!(super::validate_serve_apis(&cli, false, false).is_err());
+            for option in [
+                &["--voice", "alba"][..],
+                &["--language", "en"],
+                &["--decision-model"],
+                &["--stt", "whisper"],
+            ] {
+                assert!(super::validate_serve_apis(&parse(api, option), false, true).is_err());
+            }
+        }
         let mut wrong_profile = parse("speech", &[]);
         let Some(Action::Serve { model, .. }) = &mut wrong_profile.command else {
             unreachable!()
@@ -1817,6 +1816,7 @@ mod tests {
             assert_eq!(*apis, Some(ServeApis::SpeechTranscription));
             *model = profiles::Model::Modular(modular::POCKET_SPEECH_PROFILE);
             assert!(validate_serve_apis(&cli, true).is_ok());
+            assert!(super::validate_serve_apis(&cli, false, true).is_ok());
         }
         for args in [
             vec![
