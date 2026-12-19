@@ -385,7 +385,8 @@ impl DecisionTarget {
             if offline || verified.is_ok() {
                 verified?;
             } else {
-                prepare::install(&root, package, &check, progress, super::decision::url)?;
+                let url = super::decision::url;
+                prepare::install(&root, package, &check, progress, url, prepare::STALL)?;
                 decision_until(&root, package, check)?;
             }
             active()?.store(true, Ordering::Release);

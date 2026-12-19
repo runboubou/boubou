@@ -1,8 +1,12 @@
 use super::*;
 use serde_json::{Value, json};
 use std::{
+    cell::{Cell, RefCell},
+    io::{self, BufRead, BufReader, ErrorKind, Write},
+    net::{TcpListener, TcpStream},
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 
 const FILES: [(&str, &[u8]); 7] = [
@@ -482,11 +486,23 @@ fn decision_package_is_pinned_and_separate_from_the_base_installation() {
     assert!(f.verify().is_err());
 }
 
+/// Answers one request. Returns it in lower case with its connection, which ends when dropped.
+fn answer(listener: &TcpListener, response: &str) -> (String, TcpStream) {
+    let (mut stream, _) = listener.accept().unwrap();
+    let request = BufReader::new(&stream)
+        .lines()
+        .map(Result::unwrap)
+        .take_while(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    let (status, rest) = response.split_once("\r\n").unwrap();
+    write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\n{rest}").unwrap();
+    (request, stream)
+}
+
 #[test]
 fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-
     for changed in [false, true] {
         let f = Fixture::new();
         let root = f.home.join("Action");
@@ -494,34 +510,30 @@ fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
         let package = install_fixture(&root);
         let notice = root.join("NOTICE");
         fs::write(&notice, b"BROKEN")?;
-        // An earlier job has received this file but not installed it.
+        // An earlier job has received this file, but it is damaged.
         let staging = f.home.join("Action.download");
         fs::create_dir(&staging)?;
         fs::rename(root.join("LICENSE"), staging.join("LICENSE"))?;
+        fs::write(staging.join("LICENSE"), b"DAMAGED")?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         let server = std::thread::spawn(move || {
             let reply = |range, response: &str| {
-                let (mut stream, _) = listener.accept().unwrap();
-                let request = BufReader::new(&stream)
-                    .lines()
-                    .map(Result::unwrap)
-                    .take_while(|line| !line.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .to_ascii_lowercase();
+                let (request, _) = answer(&listener, response);
                 assert!(request.starts_with("get /notice "));
                 assert_eq!(request.contains("range: bytes=3-"), range);
                 assert_eq!(request.contains("if-range: \"a\""), range);
-                // The fixture accepts a new socket for every response, including
-                // the full retry after an inconsistent partial response.
-                let (status, rest) = response.split_once("\r\n").unwrap();
-                write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\n{rest}").unwrap();
             };
+            // Both files share five new tries. The sixth failure ends the first job.
+            answer(&listener, "500 -\r\nContent-Length: 0\r\n\r\n");
+            answer(&listener, "200 OK\r\nContent-Length: 7\r\n\r\nLICENSE");
             reply(
                 false,
                 "200 OK\r\nContent-Length: 6\r\nETag: \"a\"\r\n\r\nNOT",
             );
+            for status in [502, 503, 504, 429] {
+                reply(true, &format!("{status} -\r\nContent-Length: 0\r\n\r\n"));
+            }
             if changed {
                 reply(
                     true,
@@ -538,7 +550,7 @@ fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
                 );
             }
         });
-        let seen = std::cell::RefCell::new(Vec::new());
+        let seen = RefCell::new(Vec::new());
         let repair = || {
             prepare::install(
                 &root,
@@ -549,9 +561,11 @@ fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
                     assert!(!seen.borrow().is_empty(), "no report before the request");
                     format!("http://{address}/{name}")
                 },
+                prepare::STALL,
             )
         };
-        assert!(repair().is_err());
+        let error = repair().unwrap_err().to_string();
+        assert!(error.ends_with("HTTP 429 Too Many Requests"), "{error}");
         let progress = seen.take();
         assert_eq!((progress[0], progress.last()), ((7, 13), Some(&(10, 13))));
         assert_eq!(fs::read(&notice)?, b"BROKEN");
@@ -572,6 +586,94 @@ fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
 }
 
 #[test]
+fn a_silent_download_is_tried_again() -> Result<()> {
+    let f = Fixture::new();
+    let root = f.home.join("Action");
+    fs::create_dir(&root)?;
+    let package = install_fixture(&root);
+    fs::remove_file(root.join("NOTICE"))?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let server = std::thread::spawn(move || {
+        let (_, mut silent) = answer(&listener, "200 OK\r\nContent-Length: 6\r\n\r\nNOT");
+        // Only the client ends this connection. The long limit is for one that never does.
+        silent
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let waits = silent
+            .read(&mut [0])
+            .is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
+        assert!(!waits, "the client did not give up");
+        answer(&listener, "200 OK\r\nContent-Length: 6\r\n\r\nNOTICE");
+    });
+    prepare::install(
+        &root,
+        &package,
+        &|| Ok(()),
+        &|_, _| {},
+        |_, name| format!("http://{address}/{name}"),
+        Duration::from_secs(2),
+    )?;
+    server.join().unwrap();
+    decision_until(&root, &package, || Ok(()))?;
+    Ok(())
+}
+
+#[test]
+fn a_transfer_that_cannot_recover_is_not_tried_again() -> Result<()> {
+    let wrong = "200 OK\r\nContent-Length: 6\r\n\r\nWRONG!";
+    let cut = "200 OK\r\nContent-Length: 6\r\n\r\nNOT";
+    // One check after the request fails: the first, inside the transfer, like a full drive, or
+    // the tenth, during the wait, like a cancelled job.
+    for (response, failing, expected) in [
+        (
+            wrong,
+            None,
+            "The downloaded decision file failed verification.",
+        ),
+        (cut, Some(1), "no storage space"),
+        (cut, Some(10), "no storage space"),
+    ] {
+        let f = Fixture::new();
+        let root = f.home.join("Action");
+        fs::create_dir(&root)?;
+        let package = install_fixture(&root);
+        fs::remove_file(root.join("NOTICE"))?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        // Any further request would be refused.
+        let server = std::thread::spawn(move || drop(answer(&listener, response)));
+        let (requests, checks) = (Cell::new(0), Cell::new(0));
+        let error = prepare::install(
+            &root,
+            &package,
+            &|| {
+                if requests.get() > 0 {
+                    checks.set(checks.get() + 1);
+                }
+                ensure!(
+                    Some(checks.get()) != failing,
+                    io::Error::from(ErrorKind::StorageFull)
+                );
+                Ok(())
+            },
+            &|_, _| {},
+            |_, name| {
+                requests.set(requests.get() + 1);
+                format!("http://{address}/{name}")
+            },
+            prepare::STALL,
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(requests.get(), 1);
+        assert!(!root.join("NOTICE").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_full_drive_is_reported_with_the_missing_space_before_any_request() -> Result<()> {
     let f = Fixture::new();
     let root = f.home.join("Action");
@@ -585,6 +687,7 @@ fn a_full_drive_is_reported_with_the_missing_space_before_any_request() -> Resul
         &|| Ok(()),
         &|_, _| panic!("reported progress"),
         |_, _| panic!("sent a request"),
+        prepare::STALL,
     )
     .unwrap_err();
     let free = size - error.downcast_ref::<NoSpace>().unwrap().0;
