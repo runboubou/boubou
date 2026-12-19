@@ -1,0 +1,235 @@
+"""Exercise direct Pocket stream ownership without loading model dependencies."""
+
+import asyncio
+import queue
+import runpy
+import struct
+import threading
+import unittest
+from pathlib import Path
+from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pocket_speech
+
+voice = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("voice.py"))))
+
+
+class Audio:
+    ndim = 1
+
+    def __init__(self, value=0.5):
+        self.value = value
+
+    def isfinite(self):
+        return self
+
+    def all(self):
+        return self
+
+    def item(self):
+        return True
+
+    def numel(self):
+        return 1
+
+    def clamp(self, low, high):
+        return Audio(max(low, min(high, self.value)))
+
+    def __mul__(self, scale):
+        return Audio(self.value * scale)
+
+    def short(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return self
+
+    def astype(self, dtype, copy=False):
+        assert dtype == "<i2" and not copy
+        return self
+
+    def tobytes(self):
+        return struct.pack("<h", int(self.value))
+
+
+class Model:
+    def __init__(self):
+        self.allow_producer = threading.Event()
+        self.producer_started = threading.Event()
+        self.producer_done = threading.Event()
+        self.calls = []
+
+    def _decode_audio_worker(self, latents, results):
+        while True:
+            item = latents.get()
+            if item is None:
+                results.put(None)
+                return
+            results.put(item)
+
+    def _autoregressive_generation(self, latents, stop):
+        self.producer_started.set()
+        latents.put(Audio())
+        self.allow_producer.wait()
+        self.calls.append(stop.is_set())
+        latents.put(None)
+        self.producer_done.set()
+
+    def _generate(self, *, latents_queue, stop):
+        threading.Thread(target=self._autoregressive_generation, args=(latents_queue, stop), daemon=True).start()
+
+    def generate_audio_stream(self, state, text, *, stop):
+        if text == "error":
+            raise ValueError("private error")
+        latents, results = Queue(), Queue()
+        decoder = threading.Thread(target=self._decode_audio_worker, args=(latents, results), daemon=True)
+        decoder.start()
+        self._generate(latents_queue=latents, stop=stop)
+        while (item := results.get()) is not None:
+            yield item
+        decoder.join()
+
+
+class PocketStream(unittest.IsolatedAsyncioTestCase):
+    async def test_pcm_and_first_error(self):
+        model = Model()
+        model.allow_producer.set()
+        pcm, wait_for_idle = pocket_speech.pcm_source(model, None, voice)
+        self.assertEqual([x async for x in pcm("hello", None)], [struct.pack("<h", 16383)])
+        with self.assertRaisesRegex(RuntimeError, "The reading failed"):
+            await anext(pcm("error", None))
+        self.assertEqual([x async for x in pcm("next", None)], [struct.pack("<h", 16383)])
+
+    async def test_disconnect_holds_lease_until_worker_exits_and_next_stop_is_fresh(self):
+        model = Model()
+        pcm, wait_for_idle = pocket_speech.pcm_source(model, None, voice)
+        reading = pcm("first", None)
+        self.assertEqual(await anext(reading), struct.pack("<h", 16383))
+        await reading.aclose()
+        with self.assertRaises(voice.Unsettled):
+            await anext(pcm("second", None))
+        model.allow_producer.set()
+        self.assertTrue(await asyncio.to_thread(model.producer_done.wait, 1))
+        await asyncio.to_thread(wait_for_idle)
+        result = [x async for x in pcm("second", None)]
+        self.assertEqual(result, [struct.pack("<h", 16383)])
+        self.assertEqual(model.calls, [True, False])
+
+    async def test_cancel_before_first_audio_keeps_lease_until_cleanup(self):
+        class Slow(Model):
+            def _autoregressive_generation(self, latents, stop):
+                self.producer_started.set()
+                self.allow_producer.wait()
+                self.calls.append(stop.is_set())
+                latents.put(None)
+                self.producer_done.set()
+
+        model = Slow()
+        pcm, wait_for_idle = pocket_speech.pcm_source(model, None, voice)
+        task = asyncio.create_task(anext(pcm("first", None)))
+        self.assertTrue(await asyncio.to_thread(model.producer_started.wait, 1))
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        with self.assertRaises(voice.Unsettled):
+            await anext(pcm("second", None))
+        model.allow_producer.set()
+        self.assertTrue(await asyncio.to_thread(model.producer_done.wait, 1))
+        self.assertEqual(model.calls, [True])
+
+    async def test_idle_timeout_is_stalled(self):
+        class Slow(Model):
+            def _autoregressive_generation(self, latents, stop):
+                self.allow_producer.wait()
+                latents.put(None)
+
+        model = Slow()
+        pcm, wait_for_idle = pocket_speech.pcm_source(model, None, voice)
+        with patch.object(voice, "INFERENCE_IDLE", 0.02):
+            with self.assertRaises(voice.Stalled):
+                await anext(pcm("first", None))
+        model.allow_producer.set()
+
+    async def test_sequential_success_and_error_release_before_terminal_returns(self):
+        for first in ("hello", "error"):
+            with self.subTest(first=first):
+                model = Model()
+                model.allow_producer.set()
+                published, unblock = threading.Event(), threading.Event()
+                base = queue.Queue
+                gate = threading.Lock()
+                paused = False
+
+                class PausedTerminalQueue(base):
+                    def __init__(self, maxsize=0):
+                        super().__init__(maxsize)
+                        self.capture_terminal = maxsize == 8
+
+                    def put(self, value, *args, **kwargs):
+                        nonlocal paused
+                        super().put(value, *args, **kwargs)
+                        with gate:
+                            pause = self.capture_terminal and not isinstance(value, bytes) and not paused
+                            if pause:
+                                paused = True
+                        if pause:
+                            published.set()
+                            unblock.wait(5)
+
+                try:
+                    with patch.object(queue, "Queue", PausedTerminalQueue):
+                        pcm, _ = pocket_speech.pcm_source(model, None, voice)
+                        if first == "error":
+                            with self.assertRaisesRegex(RuntimeError, "The reading failed"):
+                                await anext(pcm(first, None))
+                        else:
+                            self.assertEqual([x async for x in pcm(first, None)], [struct.pack("<h", 16383)])
+                        self.assertTrue(await asyncio.to_thread(published.wait, 1))
+                        self.assertEqual([x async for x in pcm("next", None)], [struct.pack("<h", 16383)])
+                finally:
+                    unblock.set()
+
+    async def test_idle_wait_returns_immediately_or_at_bounded_deadline(self):
+        model = Model()
+        pcm, wait_for_idle = pocket_speech.pcm_source(model, None, voice)
+        with patch("time.sleep") as sleep:
+            wait_for_idle()
+            sleep.assert_not_called()
+        reading = pcm("first", None)
+        self.assertEqual(await anext(reading), struct.pack("<h", 16383))
+        now = [0.0]
+        sleeps = []
+
+        def advance(duration):
+            sleeps.append(duration)
+            now[0] += duration
+
+        with patch.object(voice, "IDLE_PATIENCE", 0.12), \
+             patch("time.monotonic", side_effect=lambda: now[0]), \
+             patch("time.sleep", side_effect=advance):
+            wait_for_idle()
+        self.assertAlmostEqual(now[0], 0.12)
+        self.assertTrue(sleeps and all(0 < duration <= 0.05 for duration in sleeps))
+        with self.assertRaises(voice.Unsettled):
+            await anext(pcm("second", None))
+        await reading.aclose()
+        model.allow_producer.set()
+        await asyncio.to_thread(wait_for_idle)
+
+    async def test_thread_start_failure_releases_lease(self):
+        model = Model()
+        model.allow_producer.set()
+        pcm, wait_for_idle = pocket_speech.pcm_source(model, None, voice)
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("private")):
+            with self.assertRaises(RuntimeError):
+                await anext(pcm("first", None))
+        self.assertEqual([x async for x in pcm("second", None)], [struct.pack("<h", 16383)])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -46,6 +46,7 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
         Refusal::NotFound | Refusal::DeviceDenied => &[REALTIME],
         Refusal::UnsupportedProfile { .. } => &[VOICES, SPEECH, TRANSCRIPTIONS, REALTIME],
         Refusal::TranscriptionOnly | Refusal::VoiceAccessDenied => &[VOICES, SPEECH, REALTIME],
+        Refusal::SpeechOnly => &[TRANSCRIPTIONS, REALTIME],
         Refusal::Framing
         | Refusal::BodyTooLarge
         | Refusal::UploadTimeout
@@ -73,6 +74,7 @@ fn refusals() -> Vec<Refusal> {
         Refusal::AmbiguousCredentials,
         Refusal::UnsupportedProfile { require_key: false },
         Refusal::TranscriptionOnly,
+        Refusal::SpeechOnly,
         Refusal::Busy,
         Refusal::QueueFull,
         Refusal::QueueTimeout,
@@ -97,6 +99,7 @@ fn refusals() -> Vec<Refusal> {
             | Refusal::AmbiguousCredentials
             | Refusal::UnsupportedProfile { .. }
             | Refusal::TranscriptionOnly
+            | Refusal::SpeechOnly
             | Refusal::Busy
             | Refusal::QueueFull
             | Refusal::QueueTimeout
@@ -161,8 +164,9 @@ fn runner_errors() -> Vec<(Operation, u16, String)> {
     let mut errors = Vec::new();
     // Each part of the runner, in file order, answers these operations. The reading helpers
     // before `with_speech` serve both routes.
-    let parts: [(&str, &[Operation]); 4] = [
+    let parts: [(&str, &[Operation]); 5] = [
         ("def register_transcriptions(", &[TRANSCRIPTIONS]),
+        ("def register_speech(", &[SPEECH]),
         ("def read_aloud(", &[SPEECH, TRANSCRIPTIONS]),
         ("def with_speech(", &[SPEECH]),
         ("_transcription_decoder(invalid", &[TRANSCRIPTIONS]),
@@ -465,6 +469,26 @@ fn discovery_and_lists_match_their_schemas() {
     api.voices = None;
     api.profile.id = "custom";
     check("Capabilities", &api.capabilities("idle"));
+    let mut speech = offers("127.0.0.1:1".parse().unwrap()).unwrap();
+    speech.profile.id = crate::modular::POCKET_SPEECH_PROFILE;
+    speech.voices = Some(crate::modular::voices(speech.profile.id, None));
+    for (state, ready) in [("idle", true), ("unavailable", false)] {
+        if !ready {
+            speech.reservation = Weak::new();
+        }
+        let capabilities = speech.speech_capabilities("idle");
+        assert_eq!(capabilities["state"], state);
+        assert_eq!(capabilities["speech"]["ready"], ready);
+        assert!(capabilities["components"]["stt"].is_null());
+        assert!(capabilities["components"]["llm"].is_null());
+        assert_eq!(
+            capabilities["components"]["tts"],
+            crate::modular::POCKET_SPEECH_PROFILE
+        );
+        assert!(capabilities["transcription"].is_null());
+        assert!(capabilities["realtime"].is_null());
+        check("Capabilities", &capabilities);
+    }
     // Liquid's snapshot and both model lists come from the door itself.
     let (_door, link) = local();
     let key = key(&link);

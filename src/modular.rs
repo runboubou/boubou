@@ -214,16 +214,30 @@ fn verified_models(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preparation {
+    Full,
+    WhisperOnly,
+    #[cfg_attr(
+        not(any(all(target_os = "macos", target_arch = "aarch64"), test)),
+        allow(
+            dead_code,
+            reason = "The Pocket launcher is available only on Apple Silicon."
+        )
+    )]
+    PocketSpeech,
+}
+
 fn verified_model_paths(
     owners: &[String],
     root: &Path,
     files: &[ModelFile],
     selected: &[&ModelFile],
     offline: bool,
-    whisper_only: bool,
+    preparation: Preparation,
 ) -> Result<Vec<PathBuf>> {
     verified_models(owners, root, files, selected, offline)?;
-    Ok(if whisper_only {
+    Ok(if preparation != Preparation::Full {
         selected.iter().map(|file| file.path.clone()).collect()
     } else {
         Vec::new()
@@ -259,16 +273,23 @@ fn tree_matches(installed: &Path, tree: &str) -> Result<bool> {
     Ok(integrity::tree_digest(installed)?.as_deref() == Some(tree))
 }
 
-fn check_selection_host(host: &Host, whisper_only: bool) -> Result<()> {
-    ensure!(
-        !whisper_only || matches!(host, Host::Mac { .. }),
-        "Whisper-only preparation requires the macOS modular runtime."
-    );
+fn check_selection_host(host: &Host, preparation: Preparation) -> Result<()> {
+    if !matches!(host, Host::Mac { .. }) {
+        match preparation {
+            Preparation::Full => {}
+            Preparation::WhisperOnly => {
+                anyhow::bail!("Whisper-only preparation requires the macOS modular runtime.")
+            }
+            Preparation::PocketSpeech => {
+                anyhow::bail!("Pocket speech preparation requires the macOS modular runtime.")
+            }
+        }
+    }
     Ok(())
 }
 
 pub fn prepare(id: &str, voices: &Voices, cache: &Path, offline: bool) -> Result<PathBuf> {
-    Ok(prepare_selected(id, voices, cache, offline, false)?.0)
+    Ok(prepare_selected(id, voices, cache, offline, Preparation::Full)?.0)
 }
 
 fn prepare_selected(
@@ -276,11 +297,11 @@ fn prepare_selected(
     voices: &Voices,
     cache: &Path,
     offline: bool,
-    whisper_only: bool,
+    preparation: Preparation,
 ) -> Result<(PathBuf, Vec<PathBuf>)> {
     let dir = release_dir()?;
     let runner = runner(&dir)?;
-    check_selection_host(&runner.host, whisper_only)?;
+    check_selection_host(&runner.host, preparation)?;
     check_host(&runner)?;
     let root = cache.join("qwen");
     integrity::safe_destination(cache, Path::new("qwen/install.lock"))?;
@@ -299,7 +320,7 @@ fn prepare_selected(
     }
     let files = model_files(id, &dir)?;
     let owner_ids = owners(id, voices);
-    let selected = selected_model_files(&files, &owner_ids, whisper_only)?;
+    let selected = selected_model_files(&files, &owner_ids, preparation)?;
     prefetch_models(&selected, &root, offline)?;
     progress::step(Step::Verify);
     // A bundled archive comes with the package, so only a download can repair it.
@@ -310,7 +331,7 @@ fn prepare_selected(
     } else {
         Some(archive(&runner, &dir, &engine, offline)?)
     };
-    let paths = verified_model_paths(&owner_ids, &root, &files, &selected, offline, whisper_only)?;
+    let paths = verified_model_paths(&owner_ids, &root, &files, &selected, offline, preparation)?;
     progress::step(Step::Start);
     let Some(archive) = archive else {
         return Ok((installed, paths));
@@ -331,11 +352,32 @@ fn transcription_command(
     cache: &Path,
     paths: &[PathBuf],
 ) -> Command {
+    private_command(
+        installed,
+        entry,
+        cache,
+        paths,
+        chat::PrivateApi::Transcription,
+    )
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+fn private_command(
+    installed: &Path,
+    entry: &Path,
+    cache: &Path,
+    paths: &[PathBuf],
+    api: chat::PrivateApi,
+) -> Command {
+    let verb = match api {
+        chat::PrivateApi::Transcription => "serve-transcription",
+        chat::PrivateApi::Speech => "serve-speech",
+    };
     let mut command = chat::Server::command(installed.join("bin/python3"));
     command
         .args(["-I", "-B"])
         .arg(entry)
-        .arg("serve-transcription")
+        .arg(verb)
         .arg(cache.join("qwen"))
         .args(paths)
         .env("HF_HUB_OFFLINE", "1")
@@ -352,14 +394,85 @@ fn start_transcription(
     stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<Server> {
     crate::check_cancel(stopped)?;
-    let (installed, paths) =
-        prepare_selected(WHISPER_PROFILE, &Voices::default(), cache, offline, true)?;
+    let (installed, paths) = prepare_selected(
+        WHISPER_PROFILE,
+        &Voices::default(),
+        cache,
+        offline,
+        Preparation::WhisperOnly,
+    )?;
     crate::check_cancel(stopped)?;
     let dir = release_dir()?;
     let host = runner(&dir)?.host;
-    check_selection_host(&host, true)?;
+    check_selection_host(&host, Preparation::WhisperOnly)?;
     let command = transcription_command(&installed, &dir.join(host.entry()), cache, &paths);
     Server::start_transcription(command, Duration::from_secs(300), stopped)
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+fn start_speech(
+    cache: &Path,
+    offline: bool,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<Server> {
+    crate::check_cancel(stopped)?;
+    let (installed, paths) = prepare_selected(
+        POCKET_SPEECH_PROFILE,
+        &Voices::default(),
+        cache,
+        offline,
+        Preparation::PocketSpeech,
+    )?;
+    crate::check_cancel(stopped)?;
+    let dir = release_dir()?;
+    let host = runner(&dir)?.host;
+    check_selection_host(&host, Preparation::PocketSpeech)?;
+    let command = private_command(
+        &installed,
+        &dir.join(host.entry()),
+        cache,
+        &paths,
+        chat::PrivateApi::Speech,
+    );
+    Server::start_speech(command, Duration::from_secs(300), stopped)
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+fn speech_catalog() -> String {
+    json!({"voices": [{"id": "default", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}]}).to_string()
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn serve_speech(
+    cache: &Path,
+    offline: bool,
+    options: &crate::serve::Options,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let mut server = start_speech(cache, offline, stopped)?;
+    let api = server.api(
+        Some(speech_catalog()),
+        crate::serve::Profile {
+            id: POCKET_SPEECH_PROFILE,
+            tools: false,
+            decision_model: false,
+        },
+    )?;
+    let door = crate::serve::Door::open(options, cache, crate::serve::Service::Speech(api))?;
+    let result = door.wait(stopped, || server.check()).map(|_| ());
+    drop(door);
+    crate::check_cancel(stopped)?;
+    result
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) fn serve_speech(
+    _cache: &Path,
+    _offline: bool,
+    _options: &crate::serve::Options,
+    _stopped: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    anyhow::bail!("--apis speech requires a Mac with Apple silicon.")
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -941,17 +1054,60 @@ fn applies_to_any(file: &ModelFile, owner_ids: &[String]) -> bool {
 // Only this preset and these two revisions have an isolated Whisper receipt.
 // A pin change requires a new receipt; untagged files are not generally unnecessary.
 pub(crate) const WHISPER_PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
+pub(crate) const POCKET_SPEECH_PROFILE: &str = "pocket-tts:english_2026-10";
 
 fn selected_model_files<'a>(
     files: &'a [ModelFile],
     owner_ids: &[String],
-    whisper_only: bool,
+    preparation: Preparation,
 ) -> Result<Vec<&'a ModelFile>> {
-    if !whisper_only {
+    if preparation == Preparation::Full {
         return Ok(files
             .iter()
             .filter(|file| applies_to_any(file, owner_ids))
             .collect());
+    }
+
+    if preparation == Preparation::PocketSpeech {
+        const INVENTORY: [&str; 3] = [
+            "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_2026-10/model.safetensors",
+            "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_2026-10/embeddings/alba.safetensors",
+            "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/00eac05ed3d16bdc3f6b5d598874019c34a89214/languages/english_2026-09/tokenizer.json",
+        ];
+        ensure!(
+            matches!(owner_ids, [id] if id == POCKET_SPEECH_PROFILE),
+            "Unsupported Pocket speech profile"
+        );
+        let mut seen = [false; 3];
+        let mut selected = Vec::new();
+        for file in files
+            .iter()
+            .filter(|file| file.applies_to(POCKET_SPEECH_PROFILE))
+        {
+            let tags = file.components.as_ref().and_then(|v| v.as_array());
+            if let Some(index) = INVENTORY
+                .iter()
+                .position(|path| file.path.as_os_str() == std::ffi::OsStr::new(path))
+            {
+                ensure!(
+                    tags.is_some_and(|tags| matches!(tags.as_slice(), [tag] if tag == "tts")),
+                    "Invalid Pocket speech component tags"
+                );
+                ensure!(!seen[index], "Duplicate Pocket speech asset");
+                seen[index] = true;
+                selected.push(file);
+            } else {
+                ensure!(
+                    !tags.is_some_and(|tags| tags.iter().any(|tag| tag == "tts")),
+                    "Unexpected Pocket speech asset"
+                );
+            }
+        }
+        ensure!(
+            seen.into_iter().all(|found| found),
+            "Incomplete Pocket speech inventory"
+        );
+        return Ok(selected);
     }
 
     const INVENTORY: [&str; 10] = [
@@ -1506,6 +1662,62 @@ mod tests {
             envs.get(std::ffi::OsStr::new("BOUBOU_DECISION_MODEL")),
             Some(&None)
         );
+    }
+
+    #[test]
+    fn speech_catalog_contains_only_default_alba() {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&speech_catalog()).unwrap(),
+            json!({"voices": [{"id": "default", "name": "Alba", "languages": [{"code": "en", "title": "English"}]}]})
+        );
+    }
+
+    #[test]
+    fn speech_start_checks_cancellation_before_preparation() {
+        let stopped = std::sync::atomic::AtomicBool::new(true);
+        let error = start_speech(Path::new("/unused"), true, &stopped)
+            .err()
+            .expect("cancelled startup must fail");
+        assert!(error.is::<crate::Cancelled>());
+    }
+
+    #[test]
+    fn speech_command_preserves_prepared_paths_and_is_offline() {
+        let installed = Path::new("/installed runtime");
+        let entry = Path::new("/package/qwen/mac.py");
+        let cache = Path::new("/cache root");
+        let paths: Vec<PathBuf> = (0..3)
+            .map(|index| PathBuf::from(format!("hub/snapshot/file-{index}")))
+            .collect();
+        let command = private_command(installed, entry, cache, &paths, chat::PrivateApi::Speech);
+        let args: Vec<_> = command.get_args().collect();
+        let mut expected = vec![
+            installed.join("bin/python3").into_os_string(),
+            "-I".into(),
+            "-B".into(),
+            entry.as_os_str().to_owned(),
+            "serve-speech".into(),
+            cache.join("qwen").into_os_string(),
+        ];
+        expected.extend(paths.iter().map(|path| path.as_os_str().to_owned()));
+        assert!(
+            args.ends_with(
+                &expected
+                    .iter()
+                    .map(|arg| arg.as_os_str())
+                    .collect::<Vec<_>>()
+            )
+        );
+        let envs: std::collections::HashMap<_, _> = command.get_envs().collect();
+        for name in ["HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY"] {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(name)),
+                Some(&Some(std::ffi::OsStr::new("1")))
+            );
+        }
+        for name in ["BOUBOU_LINK_KEY", "BOUBOU_DECISION_MODEL"] {
+            assert_eq!(envs.get(std::ffi::OsStr::new(name)), Some(&None));
+        }
     }
 
     #[test]
@@ -2137,6 +2349,145 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
         result
     }
 
+    fn pocket_speech_manifest_fixture() -> Vec<serde_json::Value> {
+        let root = "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots";
+        let latest = "a7056f505a4a8ca72d8b5fb1440071d6f1a35739";
+        let tokenizer = "00eac05ed3d16bdc3f6b5d598874019c34a89214";
+        let paths = [
+            format!("{root}/{latest}/languages/english_2026-10/model.safetensors"),
+            format!("{root}/{latest}/languages/english_2026-10/embeddings/alba.safetensors"),
+            format!("{root}/{tokenizer}/languages/english_2026-09/tokenizer.json"),
+        ];
+        let mut records: Vec<_> = paths.into_iter().map(|path| json!({
+            "path": path, "url": "https://example.invalid/file", "size": 1, "sha256": "fake",
+            "profiles": [POCKET_SPEECH_PROFILE], "components": ["tts"]
+        })).collect();
+        for (path, components) in [
+            ("license", json!(null)),
+            ("stt", json!(["stt"])),
+            ("llm", json!(["llm"])),
+        ] {
+            records.push(json!({
+                "path": format!("{root}/{latest}/{path}"), "url": "https://example.invalid/file", "size": 1, "sha256": "fake",
+                "profiles": [POCKET_SPEECH_PROFILE], "components": components
+            }));
+        }
+        records
+    }
+
+    #[test]
+    fn pocket_speech_selection_is_exact_and_fail_closed() -> Result<()> {
+        let records = pocket_speech_manifest_fixture();
+        let owners = vec![POCKET_SPEECH_PROFILE.to_owned()];
+        let parse = |values: &[serde_json::Value]| -> Result<Vec<ModelFile>> {
+            Ok(serde_json::from_value(json!(values))?)
+        };
+        let files = parse(&records)?;
+        let selected = selected_model_files(&files, &owners, Preparation::PocketSpeech)?;
+        assert_eq!(selected.len(), 3);
+        assert!(
+            selected
+                .iter()
+                .zip(&files[..3])
+                .all(|(a, b)| std::ptr::eq(*a, b))
+        );
+        let full = selected_model_files(&files, &owners, Preparation::Full)?;
+        assert_eq!(full.len(), records.len());
+
+        for bad in [
+            vec![],
+            vec!["other".into()],
+            vec![owners[0].clone(), "other".into()],
+        ] {
+            assert!(selected_model_files(&files, &bad, Preparation::PocketSpeech).is_err());
+        }
+        let rejects = |values: &[serde_json::Value]| -> Result<()> {
+            assert!(
+                selected_model_files(&parse(values)?, &owners, Preparation::PocketSpeech).is_err()
+            );
+            Ok(())
+        };
+        let mut changed = records.clone();
+        changed.remove(0);
+        rejects(&changed)?;
+        let mut changed = records.clone();
+        changed[0]["profiles"] = json!(["other"]);
+        rejects(&changed)?;
+        for tags in [
+            json!(null),
+            json!("tts"),
+            json!(["tts", "stt"]),
+            json!(["stt"]),
+        ] {
+            let mut changed = records.clone();
+            changed[0]["components"] = tags;
+            rejects(&changed)?;
+        }
+        let mut changed = records.clone();
+        changed[0].as_object_mut().unwrap().remove("components");
+        rejects(&changed)?;
+        let mut changed = records.clone();
+        changed.push(changed[0].clone());
+        rejects(&changed)?;
+        let mut changed = records.clone();
+        changed.push(json!({
+            "path": "hub/other/unexpected", "url": "", "size": 0, "sha256": "",
+            "profiles": [POCKET_SPEECH_PROFILE], "components": ["tts"]
+        }));
+        rejects(&changed)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pocket_speech_verified_paths_reject_missing_and_corrupt_assets() -> Result<()> {
+        let dir = env::temp_dir().join(format!("boubou-pocket-verified-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let root = dir.join("qwen");
+        let result = (|| -> Result<()> {
+            let mut records = pocket_speech_manifest_fixture();
+            let digest = assets::sha256(&b"a"[..], None)?;
+            for record in &mut records {
+                record["sha256"] = json!(digest);
+            }
+            let files: Vec<ModelFile> = serde_json::from_value(json!(records))?;
+            let owners = vec![POCKET_SPEECH_PROFILE.to_owned()];
+            let selected = selected_model_files(&files, &owners, Preparation::PocketSpeech)?;
+            for file in &selected {
+                let path = root.join(&file.path);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(path, b"a")?;
+            }
+            prefetch_models(&selected, &root, true)?;
+            let verify = || {
+                verified_model_paths(
+                    &owners,
+                    &root,
+                    &files,
+                    &selected,
+                    true,
+                    Preparation::PocketSpeech,
+                )
+            };
+            let paths = verify()?;
+            assert_eq!(paths.len(), 3);
+            assert_eq!(
+                paths,
+                selected
+                    .iter()
+                    .map(|file| file.path.clone())
+                    .collect::<Vec<_>>()
+            );
+            fs::write(root.join(&paths[0]), b"b")?;
+            assert!(verify().is_err());
+            fs::write(root.join(&paths[0]), b"a")?;
+            fs::remove_file(root.join(&paths[1]))?;
+            assert!(verify().is_err());
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
+    }
+
     fn whisper_manifest_fixture() -> Vec<serde_json::Value> {
         let owners = ["qwen3-tts:0.6b-customvoice-whisper", "qwen3-tts:clone"];
         let repos: [(&str, &str, &[&str]); 2] = [
@@ -2198,7 +2549,7 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
             .iter()
             .filter(|f| f.components.as_ref() == Some(&json!(["stt"])))
             .collect();
-        let selected = selected_model_files(&files, &owners, true)?;
+        let selected = selected_model_files(&files, &owners, Preparation::WhisperOnly)?;
         assert_eq!(selected.len(), 10);
         assert!(
             selected
@@ -2212,7 +2563,7 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
             vec!["other".to_owned()],
             vec![owner.clone(), "other".to_owned()],
         ] {
-            assert!(selected_model_files(&files, &bad_owners, true).is_err());
+            assert!(selected_model_files(&files, &bad_owners, Preparation::WhisperOnly).is_err());
         }
 
         let mut legacy = records.clone();
@@ -2229,12 +2580,14 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
         }
         legacy[4].as_object_mut().unwrap().remove("components");
         let legacy = parse(&legacy)?;
-        let all = selected_model_files(&legacy, &owners, false)?;
+        let all = selected_model_files(&legacy, &owners, Preparation::Full)?;
         assert_eq!(all.len(), legacy.len());
         assert!(all.iter().zip(&legacy).all(|(a, b)| std::ptr::eq(*a, b)));
 
         let rejects = |values: &[serde_json::Value]| -> Result<()> {
-            assert!(selected_model_files(&parse(values)?, &owners, true).is_err());
+            assert!(
+                selected_model_files(&parse(values)?, &owners, Preparation::WhisperOnly).is_err()
+            );
             Ok(())
         };
         let mut changed = records.clone();
@@ -2311,10 +2664,12 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
             min_nvidia_driver: "1".into(),
             min_glibc: "1".into(),
         };
-        check_selection_host(&mac, true)?;
-        check_selection_host(&mac, false)?;
-        check_selection_host(&cuda, false)?;
-        assert!(check_selection_host(&cuda, true).is_err());
+        check_selection_host(&mac, Preparation::WhisperOnly)?;
+        check_selection_host(&mac, Preparation::PocketSpeech)?;
+        check_selection_host(&mac, Preparation::Full)?;
+        check_selection_host(&cuda, Preparation::Full)?;
+        assert!(check_selection_host(&cuda, Preparation::WhisperOnly).is_err());
+        assert!(check_selection_host(&cuda, Preparation::PocketSpeech).is_err());
         Ok(())
     }
 
@@ -2331,7 +2686,7 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
             }
             let files: Vec<ModelFile> = serde_json::from_value(json!(records))?;
             let owners = vec!["qwen3-tts:0.6b-customvoice-whisper".to_owned()];
-            let selected = selected_model_files(&files, &owners, true)?;
+            let selected = selected_model_files(&files, &owners, Preparation::WhisperOnly)?;
             for file in &selected {
                 let path = root.join(&file.path);
                 fs::create_dir_all(path.parent().unwrap())?;
@@ -2339,7 +2694,14 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
             }
 
             prefetch_models(&selected, &root, true)?;
-            let paths = verified_model_paths(&owners, &root, &files, &selected, true, true)?;
+            let paths = verified_model_paths(
+                &owners,
+                &root,
+                &files,
+                &selected,
+                true,
+                Preparation::WhisperOnly,
+            )?;
             let expected: Vec<_> = selected.iter().map(|file| file.path.clone()).collect();
             assert_eq!(paths, expected);
             assert_eq!(paths.len(), 10);
@@ -2350,10 +2712,21 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
                 assert!(!root.join(&file.path).exists());
             }
             assert!(
-                verified_model_paths(&owners, &root, &files, &selected, true, false)?.is_empty()
+                verified_model_paths(&owners, &root, &files, &selected, true, Preparation::Full)?
+                    .is_empty()
             );
             fs::write(root.join(&paths[0]), b"b")?;
-            assert!(verified_model_paths(&owners, &root, &files, &selected, true, true).is_err());
+            assert!(
+                verified_model_paths(
+                    &owners,
+                    &root,
+                    &files,
+                    &selected,
+                    true,
+                    Preparation::WhisperOnly
+                )
+                .is_err()
+            );
             Ok(())
         })();
         fs::remove_dir_all(dir)?;

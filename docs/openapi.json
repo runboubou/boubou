@@ -2856,11 +2856,12 @@
         ],
         "properties": {
           "stt": {
-            "type": "string"
+            "type": ["string", "null"],
+            "description": "Null when the speech recognizer is unloaded in speech-only mode."
           },
           "llm": {
             "type": ["string", "null"],
-            "description": "Null when the language model is unloaded in transcription-only mode."
+            "description": "Null when the language model is unloaded in transcription-only or speech-only mode."
           },
           "tts": {
             "type": ["string", "null"],

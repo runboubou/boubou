@@ -1601,6 +1601,167 @@ def _private_transcription_app(key, recognize):
     return runner_access(key)(app)
 
 
+def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle):
+    import asyncio
+    import math
+    import struct
+    from contextlib import aclosing
+
+    from fastapi import Request
+    from fastapi.responses import StreamingResponse
+    from starlette.requests import ClientDisconnect
+
+    default = next(iter(voices))
+    # A reading takes at most this many Unicode code points.
+    MAX_INPUT_CHARS = 4096
+
+    def unsettled():
+        return invalid(None, f"The voice was still finishing earlier work after a {IDLE_PATIENCE}-second wait. "
+                       "Try again later.", "runner_unavailable", 503)
+
+    def wav_header(size):
+        # A live WAV has no final length yet. Readers play it through the end of the HTTP body.
+        riff, data = (0xffffffff, 0xffffffff) if size is None else (36 + size, size)
+        return struct.pack("<4sI8sIHHIIHH4sI", b"RIFF", riff, b"WAVEfmt ", 16, 1, 1,
+                           24000, 48000, 2, 16, b"data", data)
+
+    class Speech(StreamingResponse):
+        def __init__(self, chunks, wanted, stream):
+            super().__init__(chunks, media_type=f"audio/{wanted}")
+            self.streaming = stream
+
+        # Starlette cancels this task on disconnect, even before the first sound.
+        # Wait for audio before committing a 200, and close the generator on a failed send.
+        async def stream_response(self, send):
+            async with aclosing(self.body_iterator) as chunks:
+                error, first = None, b""
+                try:
+                    if self.streaming:
+                        first = await anext(chunks, b"")
+                    else:
+                        first = b"".join([part async for part in chunks])
+                except Unsettled:
+                    error = unsettled()
+                except Stalled:
+                    error = invalid(None, f"The voice made no progress for {INFERENCE_IDLE} seconds. "
+                                    "Ask the owner to check the voice model.", "runner_timeout", 504)
+                except Exception:
+                    pass
+                if not first:
+                    error = error or invalid(None, "The reading failed. Check the voice model before trying "
+                                             "again.", "inference_failed", 500)
+                    await send({"type": "http.response.start", "status": error.status_code,
+                                "headers": error.raw_headers})
+                    return await send({"type": "http.response.body", "body": error.body})
+                if self.media_type == "audio/wav":
+                    first = wav_header(None if self.streaming else len(first)) + first
+                if not self.streaming:
+                    self.headers["content-length"] = str(len(first))
+
+                async def body():
+                    yield first
+                    try:
+                        async for part in chunks:
+                            yield part
+                    except Exception:
+                        # Let the server close the connection without a final chunk.
+                        raise RuntimeError("The reading failed.") from None
+
+                self.body_iterator = body()
+                await super().stream_response(send)
+
+    @app.post("/v1/audio/speech")
+    async def speech(request: Request):
+        media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if not re.fullmatch(r"application/(?:[^/,\s]+\+)?json", media):
+            return invalid(None, "Send speech with Content-Type: application/json.", "unsupported_media_type", 415)
+        # A dict would silently discard repeated controls. Only the outer
+        # object selects a voice, whatever fields SDK metadata may contain.
+        # json.loads would also detect UTF-16 and UTF-32.
+        def finite(value):
+            if isinstance(value, float):
+                return math.isfinite(value)
+            if isinstance(value, tuple):
+                return all(finite(item) for _, item in value)
+            return not isinstance(value, list) or all(map(finite, value))
+
+        try:
+            body = (await request.body()).decode("utf-8")
+            pairs = json.loads(body, object_pairs_hook=tuple)
+        except ClientDisconnect:
+            return departed()
+        except (ValueError, RecursionError):
+            pairs = None
+        if not isinstance(pairs, tuple):
+            return invalid(None, "Send a JSON object encoded as UTF-8.")
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                return invalid(key, f"Send {key} only once.")
+            # NaN, Infinity and numbers like 1e999 that overflow to infinity.
+            if not finite(value):
+                return invalid(key, f"Send only finite numbers in {key}.")
+            fields[key] = value
+        text = fields.get("input")
+        if text is None and "input" not in fields:
+            return invalid("input", "Put the text to read in input.", "invalid_input")
+        if not isinstance(text, str):
+            return invalid("input", "Put the text to read in input as a string.")
+        if not text.strip():
+            return invalid("input", "Put the text to read in input.", "invalid_input")
+        if len(text) > MAX_INPUT_CHARS:
+            return invalid("input", f"Send at most {MAX_INPUT_CHARS} characters in input.",
+                           "input_too_long", 413)
+        if any("\ud800" <= c <= "\udfff" for c in text):
+            return invalid("input", "Send input as valid Unicode text.", "invalid_input")
+        wanted = fields.get("response_format", "wav")
+        if not isinstance(wanted, str):
+            return invalid("response_format", "Set response_format to wav or pcm.")
+        if wanted not in ("wav", "pcm"):
+            return invalid("response_format", "Set response_format to wav or pcm.", "invalid_format")
+        stream = fields.get("stream", False)
+        if not isinstance(stream, bool):
+            return invalid("stream", "Set stream to true or false.")
+        if not isinstance(fields.get("model", ""), str):
+            return invalid("model", "Set model to boubou or omit it.")
+        # These controls would change the reading, so refuse them instead of ignoring them.
+        speed, instructions = fields.get("speed", 1), fields.get("instructions", "")
+        if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+            return invalid("speed", "Set speed to 1 or omit it.")
+        if speed != 1:
+            return invalid("speed", "Only speed 1 is supported.", "unsupported_parameter")
+        if not isinstance(instructions, str):
+            return invalid("instructions", "Omit instructions.")
+        if instructions.strip():
+            return invalid("instructions", "Speech instructions are not supported.", "unsupported_parameter")
+        stream_format = fields.get("stream_format", "audio")
+        if not isinstance(stream_format, str):
+            return invalid("stream_format", "Omit stream_format or set it to audio.")
+        if stream_format != "audio":
+            return invalid("stream_format", "Use stream: true for audio streaming.", "unsupported_parameter")
+
+        name, strict = fields.get("voice", ""), fields.get("strict_voice", False)
+        if not isinstance(name, str):
+            return invalid("voice", "Set voice to a listed ID string.")
+        if not isinstance(strict, bool):
+            return invalid("strict_voice", "Set strict_voice to true or false.")
+        selected = name.lower() if name.isascii() else ""
+        if selected not in voices:
+            if strict:
+                return invalid("voice", "Choose a listed voice.", "voice_not_found")
+            # Keep the startup language as well as its speaker on fallback.
+            selected, speaker = default, None
+        elif selected == "default":
+            # This ID denotes the configured voice, even for an external model.
+            speaker = None
+        else:
+            speaker = voices[selected]
+        await asyncio.to_thread(wait_for_idle)
+        response = Speech(pcm(text, speaker), wanted, stream)
+        response.headers["Boubou-Voice"] = selected
+        return response
+
+
 def read_aloud():
     """Add OpenAI's requests for speech from text, POST /v1/audio/speech, and for text from
     speech, POST /v1/audio/transcriptions, to the pipeline's server.
@@ -1611,21 +1772,16 @@ def read_aloud():
     """
     import asyncio
     import logging
-    import math
     import queue
-    import struct
     import threading
     import time
-    from contextlib import aclosing
     from itertools import count
 
     import numpy as np
     import soundfile
     import soxr
-    from fastapi import Request
-    from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+    from fastapi.responses import JSONResponse, PlainTextResponse
     from nltk import sent_tokenize
-    from starlette.requests import ClientDisconnect
     from speech_to_speech.api.openai_realtime import server
     from speech_to_speech.pipeline.console import console
     from speech_to_speech.pipeline.events import ResponseFailedEvent
@@ -1642,9 +1798,6 @@ def read_aloud():
     # gateway or public catalog and exercises only the startup speaker.
     catalog = os.environ.pop("BOUBOU_PUBLIC_VOICES", None)
     voices = {v["id"]: v["name"] for v in json.loads(catalog)["voices"]} if catalog else {"default": None}
-    default = next(iter(voices))
-    # A reading takes at most this many Unicode code points.
-    MAX_INPUT_CHARS = 4096
     # A transcription takes one file part of at most 25 MiB that decodes to at most 600 seconds.
     MAX_FILE_BYTES = 25 * 1024 * 1024
 
@@ -1678,12 +1831,6 @@ def read_aloud():
         # Anything a route did not answer itself. Starlette logs the exception after this reply.
         return invalid(None, "The voice runner failed. Ask the owner to check the voice model before trying again.",
                        "inference_failed", 500)
-
-    def wav_header(size):
-        # A live WAV has no final length yet. Readers play it through the end of the HTTP body.
-        riff, data = (0xffffffff, 0xffffffff) if size is None else (36 + size, size)
-        return struct.pack("<4sI8sIHHIIHH4sI", b"RIFF", riff, b"WAVEfmt ", 16, 1, 1,
-                           24000, 48000, 2, 16, b"data", data)
 
     def with_speech(pool, **options):
         from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
@@ -1824,141 +1971,8 @@ def read_aloud():
                     scope.reset()
                 turn.release()
 
-        class Speech(StreamingResponse):
-            def __init__(self, chunks, wanted, stream):
-                super().__init__(chunks, media_type=f"audio/{wanted}")
-                self.streaming = stream
-
-            # Starlette cancels this task on disconnect, even before the first sound.
-            # Wait for audio before committing a 200, and close the generator on a failed send.
-            async def stream_response(self, send):
-                async with aclosing(self.body_iterator) as chunks:
-                    error, first = None, b""
-                    try:
-                        if self.streaming:
-                            first = await anext(chunks, b"")
-                        else:
-                            first = b"".join([part async for part in chunks])
-                    except Unsettled:
-                        error = unsettled()
-                    except Stalled:
-                        error = invalid(None, f"The voice made no progress for {INFERENCE_IDLE} seconds. "
-                                        "Ask the owner to check the voice model.", "runner_timeout", 504)
-                    except Exception:
-                        pass
-                    if not first:
-                        error = error or invalid(None, "The reading failed. Check the voice model before trying "
-                                                 "again.", "inference_failed", 500)
-                        await send({"type": "http.response.start", "status": error.status_code,
-                                    "headers": error.raw_headers})
-                        return await send({"type": "http.response.body", "body": error.body})
-                    if self.media_type == "audio/wav":
-                        first = wav_header(None if self.streaming else len(first)) + first
-                    if not self.streaming:
-                        self.headers["content-length"] = str(len(first))
-
-                    async def body():
-                        yield first
-                        try:
-                            async for part in chunks:
-                                yield part
-                        except Exception:
-                            # Let the server close the connection without a final chunk.
-                            raise RuntimeError("The reading failed.") from None
-
-                    self.body_iterator = body()
-                    await super().stream_response(send)
-
-        @app.post("/v1/audio/speech")
-        async def speech(request: Request):
-            media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-            if not re.fullmatch(r"application/(?:[^/,\s]+\+)?json", media):
-                return invalid(None, "Send speech with Content-Type: application/json.", "unsupported_media_type", 415)
-            # A dict would silently discard repeated controls. Only the outer
-            # object selects a voice, whatever fields SDK metadata may contain.
-            # json.loads would also detect UTF-16 and UTF-32.
-            def finite(value):
-                if isinstance(value, float):
-                    return math.isfinite(value)
-                if isinstance(value, tuple):
-                    return all(finite(item) for _, item in value)
-                return not isinstance(value, list) or all(map(finite, value))
-
-            try:
-                body = (await request.body()).decode("utf-8")
-                pairs = json.loads(body, object_pairs_hook=tuple)
-            except ClientDisconnect:
-                return departed()
-            except (ValueError, RecursionError):
-                pairs = None
-            if not isinstance(pairs, tuple):
-                return invalid(None, "Send a JSON object encoded as UTF-8.")
-            fields = {}
-            for key, value in pairs:
-                if key in fields:
-                    return invalid(key, f"Send {key} only once.")
-                # NaN, Infinity and numbers like 1e999 that overflow to infinity.
-                if not finite(value):
-                    return invalid(key, f"Send only finite numbers in {key}.")
-                fields[key] = value
-            text = fields.get("input")
-            if text is None and "input" not in fields:
-                return invalid("input", "Put the text to read in input.", "invalid_input")
-            if not isinstance(text, str):
-                return invalid("input", "Put the text to read in input as a string.")
-            if not text.strip():
-                return invalid("input", "Put the text to read in input.", "invalid_input")
-            if len(text) > MAX_INPUT_CHARS:
-                return invalid("input", f"Send at most {MAX_INPUT_CHARS} characters in input.",
-                               "input_too_long", 413)
-            if any("\ud800" <= c <= "\udfff" for c in text):
-                return invalid("input", "Send input as valid Unicode text.", "invalid_input")
-            wanted = fields.get("response_format", "wav")
-            if not isinstance(wanted, str):
-                return invalid("response_format", "Set response_format to wav or pcm.")
-            if wanted not in ("wav", "pcm"):
-                return invalid("response_format", "Set response_format to wav or pcm.", "invalid_format")
-            stream = fields.get("stream", False)
-            if not isinstance(stream, bool):
-                return invalid("stream", "Set stream to true or false.")
-            if not isinstance(fields.get("model", ""), str):
-                return invalid("model", "Set model to boubou or omit it.")
-            # These controls would change the reading, so refuse them instead of ignoring them.
-            speed, instructions = fields.get("speed", 1), fields.get("instructions", "")
-            if isinstance(speed, bool) or not isinstance(speed, (int, float)):
-                return invalid("speed", "Set speed to 1 or omit it.")
-            if speed != 1:
-                return invalid("speed", "Only speed 1 is supported.", "unsupported_parameter")
-            if not isinstance(instructions, str):
-                return invalid("instructions", "Omit instructions.")
-            if instructions.strip():
-                return invalid("instructions", "Speech instructions are not supported.", "unsupported_parameter")
-            stream_format = fields.get("stream_format", "audio")
-            if not isinstance(stream_format, str):
-                return invalid("stream_format", "Omit stream_format or set it to audio.")
-            if stream_format != "audio":
-                return invalid("stream_format", "Use stream: true for audio streaming.", "unsupported_parameter")
-
-            name, strict = fields.get("voice", ""), fields.get("strict_voice", False)
-            if not isinstance(name, str):
-                return invalid("voice", "Set voice to a listed ID string.")
-            if not isinstance(strict, bool):
-                return invalid("strict_voice", "Set strict_voice to true or false.")
-            selected = name.lower() if name.isascii() else ""
-            if selected not in voices:
-                if strict:
-                    return invalid("voice", "Choose a listed voice.", "voice_not_found")
-                # Keep the startup language as well as its speaker on fallback.
-                selected, speaker = default, None
-            elif selected == "default":
-                # This ID denotes the configured voice, even for an external model.
-                speaker = None
-            else:
-                speaker = voices[selected]
-            await asyncio.to_thread(wait_for_idle, unit)
-            response = Speech(pcm(text, speaker), wanted, stream)
-            response.headers["Boubou-Voice"] = selected
-            return response
+        register_speech(app, voices, pcm, invalid=invalid, departed=departed,
+                        wait_for_idle=lambda: wait_for_idle(unit))
 
         decode = _transcription_decoder(invalid, soundfile, soxr, np)
 

@@ -321,6 +321,31 @@ def _serve_transcription(cache, *paths):
         uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
 
 
+def _serve_speech(cache, weights, alba, tokenizer):
+    """Serve the caller's verified Pocket files on the inherited socket."""
+    import signal
+    from contextlib import contextmanager
+    from tempfile import TemporaryDirectory
+
+    @contextmanager
+    def clean_on_term():
+        previous = signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    listener, key = voice.private_channel()
+    with listener, clean_on_term(), TemporaryDirectory(prefix="boubou-speech-") as work:
+        os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", XDG_CACHE_HOME=f"{work}/cache")
+        pocket = voice.local_module("pocket_speech")
+        model, state = pocket.load(cache, (weights, alba, tokenizer))
+        import uvicorn
+
+        app = pocket.private_app(key, model, state, voice)
+        uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
+
+
 def clone(profile, cache, manifest, *extra):
     """Serve the page that clones a voice: from a recording of a sentence the page shows, or from a
     clip whose words Whisper writes down, which `profile` holds. The Base weights that BOUBOU_CLONER
@@ -643,5 +668,7 @@ if __name__ == "__main__":
         clone(*sys.argv[2:])
     elif sys.argv[1] == "serve-transcription":
         _serve_transcription(*sys.argv[2:])
+    elif sys.argv[1] == "serve-speech":
+        _serve_speech(*sys.argv[2:])
     else:
         run("serve", *sys.argv[1:])
