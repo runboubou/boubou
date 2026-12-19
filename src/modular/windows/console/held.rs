@@ -66,8 +66,10 @@ pub(in crate::windows) trait Voice {
         sink: &mut impl Sink,
         now: Instant,
     ) -> Result<Option<Output>>;
-    /// A line for the player, reported once.
-    fn notice(&mut self) -> Option<&'static str>;
+    /// A line for the console, reported once. The desktop app has none.
+    fn notice(&mut self) -> Option<&'static str> {
+        None
+    }
     /// A game took the runner, or the session was replaced. Drops every edge so far
     /// and the open hold with its audio. A key still down needs a fresh press.
     fn discard(&mut self, now: Instant);
@@ -76,7 +78,7 @@ pub(in crate::windows) trait Voice {
         false
     }
     /// Whether to offer held speech to `game`. Only the desktop app asks.
-    fn offers(&self, _game: &str) -> bool {
+    fn offers(&mut self, _game: &str) -> bool {
         false
     }
 }
@@ -108,8 +110,8 @@ impl<V: Voice> Voice for Option<V> {
         self.as_ref().is_some_and(V::stopped)
     }
 
-    fn offers(&self, game: &str) -> bool {
-        self.as_ref().is_some_and(|voice| voice.offers(game))
+    fn offers(&mut self, game: &str) -> bool {
+        self.as_mut().is_some_and(|voice| voice.offers(game))
     }
 
     fn discard(&mut self, now: Instant) {

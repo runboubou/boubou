@@ -5,7 +5,7 @@ use super::{
     icon,
     startup::{self, Keys, Startup},
 };
-use crate::windows::console::Trouble;
+use crate::windows::console::{Trouble, VoiceOff};
 use std::{
     io, mem, ptr,
     sync::{
@@ -61,6 +61,8 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// Why games get no answer. Any thread may set it, and the menu reads it each time it opens.
 /// Clearing it starts the next attempt.
 pub(super) static TROUBLE: Mutex<Option<Trouble>> = Mutex::new(None);
+/// Why the connected game has no voice. The game link sets and clears it, and goes on meanwhile.
+pub(super) static VOICE_OFF: Mutex<Option<VoiceOff>> = Mutex::new(None);
 
 /// What opened the menu decides where focus goes when it is dismissed.
 #[derive(Clone, Copy)]

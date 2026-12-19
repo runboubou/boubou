@@ -20,7 +20,7 @@ pub(in crate::windows) mod packets;
 use super::turn::{Conversation, Holds, Output, STALL, Sink, playback, queue::Queue};
 use anyhow::{Result, bail, ensure};
 #[cfg(windows)]
-pub(crate) use desktop_trouble::Trouble;
+pub(crate) use desktop_trouble::{Trouble, VoiceOff};
 use held::Voice;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -357,6 +357,7 @@ pub(crate) fn run(
 /// which closes with the runner session (#181 §3.6). Replies play on the output device when there
 /// is one. Ends when `stop` is set or the sender of `typed`, which sends no lines, is dropped.
 /// Otherwise the error says why games get no answer, as when another BouBou already answers them.
+/// Meanwhile `voice_off` says why the connected game has no voice.
 #[cfg(windows)]
 #[allow(dead_code)] // Called only by the desktop app.
 pub(crate) fn serve(
@@ -366,6 +367,7 @@ pub(crate) fn serve(
     game_folders: Vec<std::path::PathBuf>,
     stop: std::sync::Arc<AtomicBool>,
     typed: Receiver<io::Result<String>>,
+    voice_off: &'static std::sync::Mutex<Option<VoiceOff>>,
 ) -> Result<(), Trouble> {
     use crate::shared::owner::MailboxWriter;
 
@@ -465,7 +467,7 @@ pub(crate) fn serve(
             Err(PlaybackError::OutputUnavailable) => None,
             Err(error) => return Err(playback(error).into()),
         };
-        let mut speech = desktop_speech::Speech::start();
+        let mut speech = desktop_speech::Speech::start(voice_off);
         let result = converse(
             &mut game,
             &mut owner,

@@ -213,7 +213,6 @@ fn no_microphone_opens_before_a_press() {
     rig.tick(99);
     assert_eq!(rig.mic.opens.get(), 0);
     assert!(!rig.voice.busy() && !rig.voice.stopped());
-    assert_eq!(rig.voice.notice(), None);
     rig.tick(100);
     assert_eq!(rig.mic.opens.get(), 1);
 }
@@ -408,7 +407,7 @@ fn input_lost_while_the_microphone_opens_drops_the_hold() {
 }
 
 #[test]
-fn a_microphone_that_does_not_open_says_so_once() {
+fn a_microphone_that_does_not_open_says_why() {
     let mut rig = rig(|_, _| Err(MicError::NoDevice));
     rig.reply();
     rig.press(100);
@@ -416,14 +415,10 @@ fn a_microphone_that_does_not_open_says_so_once() {
     assert_eq!(rig.tick(100), Some(Output::Interrupted));
     assert!(rig.mic.cut_first.get());
     assert!(rig.voice.stopped() && !rig.voice.busy());
-    assert_eq!(
-        rig.voice.notice(),
-        Some("No microphone found. Typing still works.")
-    );
-    // The key thread is let go, and nothing opens or speaks up again.
+    // The key thread is let go, and nothing opens again.
     assert!(!rig.link.send(Key::Edge(Edge::Press(rig.at(300)))));
     assert_eq!(rig.tick(300), None);
-    assert_eq!(rig.voice.notice(), None);
+    assert_eq!(rig.voice.off(), Some(VoiceOff::Missing));
     assert_eq!(rig.mic.opens.get(), 1);
     assert_eq!(rig.runner.sent, [json!({"type":"response.cancel"})]);
     // Nothing is left held: a later typed turn's reply plays.
@@ -471,7 +466,7 @@ fn the_limit_counts_from_the_press_that_opened_the_microphone() {
 }
 
 #[test]
-fn a_microphone_that_stops_is_closed_and_says_so_once() {
+fn a_microphone_that_stops_is_closed_and_says_why() {
     let mut rig = plain();
     rig.press(100);
     rig.tick(100);
@@ -479,20 +474,15 @@ fn a_microphone_that_stops_is_closed_and_says_so_once() {
     rig.through(390);
     rig.tick(400);
     assert!(rig.voice.busy() && !rig.voice.stopped());
-    assert_eq!(rig.voice.notice(), None);
     rig.mic.capture().fail();
     // The hold needs audio past the failure.
     rig.through(410);
     rig.tick(410);
     assert!(rig.mic.closed.get() && rig.voice.stopped() && !rig.voice.busy());
     assert!(rig.runner.recordings.is_empty());
-    assert_eq!(
-        rig.voice.notice(),
-        Some("The microphone stopped or the default one changed. Typing still works.")
-    );
     assert!(!rig.link.send(Key::Edge(Edge::Release(rig.at(420)))));
     rig.tick(420);
-    assert_eq!(rig.voice.notice(), None);
+    assert_eq!(rig.voice.off(), Some(VoiceOff::Stopped));
     assert_eq!(rig.mic.opens.get(), 1);
 
     // One that stops between holds is closed without a press.
@@ -502,7 +492,8 @@ fn a_microphone_that_stops_is_closed_and_says_so_once() {
     rig.tick(120);
     rig.mic.capture().fail();
     rig.tick(130);
-    assert!(rig.mic.closed.get() && rig.voice.notice().is_some());
+    assert!(rig.mic.closed.get());
+    assert_eq!(rig.voice.off(), Some(VoiceOff::Stopped));
 }
 
 #[test]
@@ -516,7 +507,7 @@ fn a_stopped_microphone_is_closed_only_after_the_open_press() {
     rig.tick(606);
     rig.mic.capture().fail();
     rig.tick(612);
-    assert!(rig.voice.busy() && !rig.mic.closed.get());
+    assert!(rig.voice.stopped() && rig.voice.busy() && !rig.mic.closed.get());
     rig.release(600);
     rig.tick(620);
     assert_eq!(rig.runner.recordings, [audio(1_760..9_583)]);
@@ -547,13 +538,9 @@ fn a_microphone_that_stops_while_presses_are_discarded_is_closed_too() {
     // A game has the floor, so the open press goes with its hold.
     rig.voice.discard(rig.base + ms(120));
     assert!(rig.mic.closed.get() && rig.voice.stopped() && !rig.voice.busy());
-    assert_eq!(
-        rig.voice.notice(),
-        Some("The microphone stopped or the default one changed. Typing still works.")
-    );
     rig.voice.discard(rig.base + ms(130));
     rig.tick(140);
-    assert_eq!(rig.voice.notice(), None);
+    assert_eq!(rig.voice.off(), Some(VoiceOff::Stopped));
 }
 
 #[test]

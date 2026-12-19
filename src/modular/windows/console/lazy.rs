@@ -2,18 +2,17 @@
 //! first held (#181 §3.6). The first accepted press opens the microphone and is
 //! also its first hold, which starts at the first captured packet. The
 //! microphone then stays open for later holds until this is dropped. One that
-//! does not open, or stops, turns held speech off, and a notice says so once.
+//! does not open, or stops, turns held speech off, and `off` says why.
 
 use super::super::capture::hold::Hold;
 use super::super::turn::{Holds, Output, Runner, Sink, Talk, playback};
+use super::desktop_trouble::VoiceOff;
 use super::held::{Held, Voice};
 use super::key::Keys;
 use super::live::Live;
-use super::mic::{MicError, Microphone, hold_config, message};
+use super::mic::{MicError, Microphone, hold_config};
 use anyhow::Result;
 use std::time::Instant;
-
-const STOPPED: &str = "The microphone stopped or the default one changed. Typing still works.";
 
 /// Held speech is off once neither `cold` nor `warm` is left.
 pub(in crate::windows) struct Lazy<O, S> {
@@ -21,8 +20,8 @@ pub(in crate::windows) struct Lazy<O, S> {
     cold: Option<(Keys, O)>,
     /// After it: the stream, which captures until dropped, and its holds.
     warm: Option<(S, Held<Live>)>,
-    /// Why held speech is off, until the player has been told.
-    notice: Option<&'static str>,
+    /// Why neither is left.
+    off: Option<VoiceOff>,
 }
 
 impl<O, S> Lazy<O, S>
@@ -35,11 +34,19 @@ where
         Self {
             cold: Some((keys, open)),
             warm: None,
-            notice: None,
+            off: None,
         }
     }
 
-    /// Closes a microphone that has stopped, and keeps the notice for it.
+    /// Why held speech is off, or `None` while it can work.
+    pub(in crate::windows) fn off(&self) -> Option<VoiceOff> {
+        match &self.warm {
+            Some((_, held)) => held.stopped().then_some(VoiceOff::Stopped),
+            None => self.off,
+        }
+    }
+
+    /// Closes a microphone that has stopped.
     fn close_stopped(&mut self) {
         // Not while a press is open: its release must still reach `talk`.
         if let Some((_, held)) = &self.warm
@@ -47,7 +54,7 @@ where
             && !held.busy()
         {
             self.warm = None;
-            self.notice = Some(STOPPED);
+            self.off = Some(VoiceOff::Stopped);
         }
     }
 }
@@ -120,7 +127,7 @@ where
             match connect(keys, open) {
                 Ok(warm) => self.warm = Some(warm),
                 Err(error) => {
-                    self.notice = Some(message(error));
+                    self.off = Some(error.into());
                     // The keys are gone, so no release will come.
                     talk.release();
                 }
@@ -135,10 +142,6 @@ where
         Ok(output.or(cut.then_some(Output::Interrupted)))
     }
 
-    fn notice(&mut self) -> Option<&'static str> {
-        self.notice.take()
-    }
-
     fn discard(&mut self, now: Instant) {
         // A press that nobody could take must not open the microphone later.
         if let Some((keys, _)) = &mut self.cold {
@@ -151,10 +154,7 @@ where
     }
 
     fn stopped(&self) -> bool {
-        match &self.warm {
-            Some((_, held)) => held.stopped(),
-            None => self.cold.is_none(),
-        }
+        self.off().is_some()
     }
 }
 

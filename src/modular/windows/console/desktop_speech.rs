@@ -1,7 +1,9 @@
 //! Held speech for one runner session of the desktop app (#181 §3.6): the talk key
-//! thread, its permission and the microphone. Dropping it takes all three down.
+//! thread, its permission and the microphone. Dropping it takes all three down. Until then it
+//! tells the menu why a game that would get voice has none.
 
 use super::super::turn::{Holds, Output, Sink, Talk};
+use super::desktop_trouble::VoiceOff;
 use super::held::Voice;
 use super::key::front::{Grant, known};
 use super::key::{self, Link};
@@ -9,7 +11,8 @@ use super::lazy::Lazy;
 use super::mic::{MicError, Microphone};
 use anyhow::Result;
 use std::io;
-use std::sync::Arc;
+use std::mem;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -25,16 +28,21 @@ pub(super) struct Speech<S = cpal::Stream> {
     grant: Arc<Grant>,
     /// `None` only while this is dropped.
     voice: Option<Lazy<Open<S>, S>>,
-    /// `None` if Windows denies the microphone or the thread did not start.
-    thread: Option<JoinHandle<()>>,
+    /// The key thread, or why there is none.
+    thread: Result<JoinHandle<()>, VoiceOff>,
+    /// The game of this conversation would get voice if it worked.
+    known: bool,
+    /// What the menu says about voice.
+    menu: &'static Mutex<Option<VoiceOff>>,
 }
 
 #[cfg(windows)]
 impl Speech {
     /// Starts the key thread. The first accepted press opens the microphone. A process
     /// has one key thread at a time, so drop the last `Speech` first.
-    pub(super) fn start() -> Self {
+    pub(super) fn start(menu: &'static Mutex<Option<VoiceOff>>) -> Self {
         Self::new(
+            menu,
             super::mic::consent::denied(),
             |link, grant| key::raw::win::spawn(link, key::front::win::allowed(grant)),
             Microphone::open_unless_denied,
@@ -46,6 +54,7 @@ impl<S> Speech<S> {
     /// `spawn` starts the key thread, which must end once its `Link` finds the console
     /// gone. `open` runs at most once, at the first accepted press.
     fn new(
+        menu: &'static Mutex<Option<VoiceOff>>,
         denied: bool,
         spawn: impl FnOnce(Link, Arc<Grant>) -> io::Result<JoinHandle<()>>,
         open: impl FnOnce() -> Result<Microphone<S>, MicError> + 'static,
@@ -53,9 +62,9 @@ impl<S> Speech<S> {
         let grant = Arc::new(Grant::default());
         let (link, keys) = key::link();
         let thread = if denied {
-            None
+            Err(VoiceOff::Denied)
         } else {
-            spawn(link, Arc::clone(&grant)).ok()
+            spawn(link, Arc::clone(&grant)).map_err(|_| VoiceOff::Failed)
         };
         let opening = Arc::clone(&grant);
         let open: Open<S> = Box::new(move || {
@@ -66,7 +75,26 @@ impl<S> Speech<S> {
             grant,
             voice: Some(Lazy::new(keys, open)),
             thread,
+            known: false,
+            menu,
         }
+    }
+
+    /// Why voice is off, or `None` while it can work.
+    fn off(&self) -> Option<VoiceOff> {
+        // The microphone first: without it, the key thread ends as well.
+        let microphone = self.voice.as_ref().and_then(Lazy::off);
+        microphone.or_else(|| match &self.thread {
+            Ok(thread) => thread.is_finished().then_some(VoiceOff::Failed),
+            Err(why) => Some(*why),
+        })
+    }
+
+    /// Tells the menu why voice is off. For a game that would get none anyway, nothing is broken,
+    /// so the menu stays quiet.
+    fn tell(&self) {
+        let why = self.off().filter(|_| self.known);
+        *self.menu.lock().unwrap_or_else(PoisonError::into_inner) = why;
     }
 }
 
@@ -91,33 +119,37 @@ impl<S> Voice for Speech<S> {
             return Ok(None);
         };
         self.grant.set(Some(talk_until));
-        self.voice.tick(talk, runner, sink, now)
-    }
-
-    fn notice(&mut self) -> Option<&'static str> {
-        self.voice.notice()
+        let output = self.voice.tick(talk, runner, sink, now)?;
+        self.tell();
+        Ok(output)
     }
 
     fn discard(&mut self, now: Instant) {
         self.grant.set(None);
         self.voice.discard(now);
+        self.tell();
     }
 
     fn stopped(&self) -> bool {
-        self.thread.as_ref().is_none_or(JoinHandle::is_finished) || self.voice.stopped()
+        self.off().is_some()
     }
 
-    fn offers(&self, game: &str) -> bool {
-        !self.stopped() && known(game)
+    fn offers(&mut self, game: &str) -> bool {
+        self.known = known(game);
+        self.tell();
+        self.known && !self.stopped()
     }
 }
 
 impl<S> Drop for Speech<S> {
     fn drop(&mut self) {
+        // The game is gone, and so is the reason.
+        self.known = false;
+        self.tell();
         self.grant.set(None);
         // Closes the microphone, then lets go of the key thread.
         self.voice = None;
-        if let Some(thread) = self.thread.take() {
+        if let Ok(thread) = mem::replace(&mut self.thread, Err(VoiceOff::Failed)) {
             let _ = thread.join();
         }
     }
