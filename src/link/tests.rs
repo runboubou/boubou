@@ -2732,15 +2732,18 @@ fn guarded_promotion_keeps_newer_welcome_across_old_receipt() {
         epoch.resolve_promotion(writer::Receipt::Admitted);
         assert!(epoch.provisional_welcome.is_some());
         epoch.resolve_promotion(old_result);
-        assert!(epoch.promoting);
+        // Once the game can read a ready welcome, its turns count and a newer one needs no guard.
+        let delivered = old_result == writer::Receipt::Delivered;
+        assert_eq!(epoch.promoting, !delivered);
         assert!(!epoch.take_ready_status(now));
         assert!(matches!(epoch.waiting.front(), Some(Body::Welcome(w)) if w == &newer));
-        assert_eq!(
-            epoch.sent.iter().any(|message| message.s == first),
-            old_result == writer::Receipt::Delivered
-        );
-        let next: Vec<Value> =
-            serde_json::from_str(&epoch.stage_promotion(now).unwrap().0).unwrap();
+        assert!(epoch.sent.iter().all(|message| message.s != first));
+        let line = if delivered {
+            epoch.file(now)
+        } else {
+            epoch.stage_promotion(now).unwrap().0
+        };
+        let next: Vec<Value> = serde_json::from_str(&line).unwrap();
         assert_eq!(next[0]["s"], first + 1);
         assert_eq!(next[0]["voice"], false);
         epoch.game.as_mut().unwrap().ack = first;
@@ -2749,7 +2752,10 @@ fn guarded_promotion_keeps_newer_welcome_across_old_receipt() {
         epoch.resolve_promotion(writer::Receipt::Delivered);
         assert!(!epoch.promoting);
         assert_eq!(epoch.awaiting_state, Some(first + 1));
-        assert!(epoch.sent.iter().all(|message| message.s != first + 1));
+        assert_eq!(
+            epoch.sent.iter().any(|message| message.s == first + 1),
+            delivered
+        );
     }
 }
 
