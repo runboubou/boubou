@@ -5205,6 +5205,30 @@ fn the_shipped_mailboxes_are_under_home_and_given_game_folders_follow() {
 }
 
 #[test]
+fn a_shipped_folder_has_its_own_mailboxes_and_a_given_one_has_them_all() {
+    let shipped = r#"[
+        {"folder": "~/Orchard", "mailboxes": ["shared", "basket"]},
+        {"folder": "~/Harbor", "mailboxes": ["anchor", "shared"]}
+    ]"#;
+    let places = |home| places(shipped, home, vec!["given".into()]);
+    let given = ["given/shared", "given/basket", "given/anchor"].map(PathBuf::from);
+    let all = places(Some("/home".into()));
+    assert_eq!(
+        all[..4],
+        [
+            "/home/Orchard/shared",
+            "/home/Orchard/basket",
+            "/home/Harbor/anchor",
+            "/home/Harbor/shared",
+        ]
+        .map(PathBuf::from)
+    );
+    assert_eq!(all[4..], given);
+    // Without a home folder, the given ones still have every path.
+    assert_eq!(places(None), given);
+}
+
+#[test]
 fn a_speech_turn_cancels_the_reply_and_answers_with_what_was_heard() {
     let reply = |tools, text, calls| Reply { tools, text, calls };
     let replies = vec![

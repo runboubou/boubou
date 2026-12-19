@@ -1,1 +1,3 @@
-{"folders": ["~/Zomboid"], "mailboxes": ["mod_storage/someone", "Lua/Someone"]}
+[
+  {"folder": "~/Zomboid", "mailboxes": ["mod_storage/someone", "Lua/Someone"]}
+]
