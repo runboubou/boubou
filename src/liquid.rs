@@ -562,10 +562,11 @@ mod tests {
         }
         #[cfg(unix)]
         fn assets(&self) -> Assets {
-            use std::os::unix::fs::PermissionsExt;
             let script = self.0.join("server");
             // An owned HTTP process verifies termination even when generation emits no callbacks.
-            fs::write(&script, r##"#!/usr/bin/env python3
+            crate::test_support::write_program(
+                &script,
+                r##"#!/usr/bin/env python3
 import http.server, json, pathlib, sys, time, os
 root = pathlib.Path(__file__).parent
 port = int(sys.argv[sys.argv.index('--port') + 1])
@@ -599,8 +600,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(('%x\r\n'%len(frame)).encode()+frame+b'\r\n')
         self.wfile.write(b'0\r\n\r\n'); self.wfile.flush()
 http.server.HTTPServer(('127.0.0.1',port),Handler).serve_forever()
-"##).unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+"##,
+            );
             Assets {
                 profile: &LFM25,
                 server: script,
