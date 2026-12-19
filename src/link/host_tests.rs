@@ -9,6 +9,8 @@ struct Scripted {
     loading: bool,
     /// Takes requests without answering them.
     hangs: bool,
+    /// Gives the link no events yet.
+    withheld: bool,
     restarts: Vec<bool>,
     sent: Vec<Value>,
     events: VecDeque<Value>,
@@ -59,6 +61,9 @@ impl Host for Scripted {
     }
 
     fn read(&mut self) -> Result<Option<Value>> {
+        if self.withheld {
+            return Ok(None);
+        }
         Ok(self.events.pop_front())
     }
 
@@ -1157,6 +1162,64 @@ fn a_game_that_waited_for_the_runner_talks_on_the_same_epoch() {
         assert_eq!(host.restarts, [true]);
         assert!(!json!(host.sent).to_string().contains("Too early."));
         assert_eq!(host.shown.concat().matches("Linked with").count(), 1);
+    }
+}
+
+/// The models have already loaded, so only the v2 session is left to set up. The welcome that ends
+/// this setup does not wait for a game that is paused or late with its status.
+#[test]
+fn session_setup_ends_during_a_pause_and_resuming_repeats_nothing() {
+    for paused in [true, false] {
+        let mailbox = Mailbox::new();
+        let mut host = Scripted {
+            withheld: true,
+            ..Scripted::default()
+        };
+        let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+        app(&mailbox, 2, [hello("k3h9x0qa")]);
+        let wait = until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
+        assert_eq!(wait["error"]["code"], "not_ready");
+        // No heartbeat from here on, so any status from BouBou is its immediate one.
+        game.beat += Duration::from_secs(60);
+
+        let mut latest = status("k3h9x0qa", 2, 1);
+        latest["paused"] = json!(paused);
+        app(&mailbox, 2, [latest]);
+        game.tick_with(&mut host, false).unwrap();
+        if !paused {
+            // The next status is overdue, but the link is still open.
+            let epoch = game.link.epoch.as_mut().unwrap();
+            epoch.game.as_mut().unwrap().at = Instant::now() - STALE - Duration::from_millis(1);
+        }
+        assert!(game.configuring() && game.reserved().is_some() && !game.eligible());
+        // The runner confirms the session only now.
+        host.withheld = false;
+        let ready = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+        assert_eq!((&ready["e"], &ready["b"]), (&wait["e"], &wait["b"]));
+        assert!(ready["s"].as_u64() > wait["s"].as_u64());
+        assert_eq!(ready["decision_model"], "disabled");
+
+        // The game, now paused in both cases, acknowledges it and sends its first turn.
+        let ack = ready["s"].as_u64().unwrap();
+        let mut seen = status("k3h9x0qa", 3, ack);
+        seen["paused"] = json!(true);
+        app(&mailbox, 2, [seen, turn(4)]);
+        for _ in 0..3 {
+            game.tick_with(&mut host, false).unwrap();
+        }
+        assert!(game.link.epoch.as_ref().unwrap().sent.is_empty());
+
+        // BouBou's immediate status and the reply wait until it resumes.
+        let mut resumed = status("k3h9x0qa", 5, ack);
+        resumed["gen"] = json!(1);
+        app(&mailbox, 2, [resumed]);
+        game.tick_with(&mut host, false).unwrap();
+        // Keep it fresh, so that a slow machine does not hold the reply back.
+        game.link.epoch.as_mut().unwrap().game.as_mut().unwrap().at += SILENT;
+        answered_once(&mut game, &mut host, &mailbox, 5);
+        assert_eq!(host.restarts, [true]);
+        let updates = host.sent.iter().filter(|e| e["type"] == "session.update");
+        assert_eq!(updates.count(), 1);
     }
 }
 
