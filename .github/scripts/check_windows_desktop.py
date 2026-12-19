@@ -269,7 +269,11 @@ def another_boubou():
     folder = Path(os.environ["LOCALAPPDATA"], "boubou")
     folder.mkdir(exist_ok=True)
     with open(folder / "link.lock", "ab") as lock:
-        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except PermissionError as error:
+            # Opening the file can fail the same way, so a held lock gets its own error.
+            raise BlockingIOError("The mailbox writer lock is held") from error
         try:
             yield
         finally:
@@ -306,6 +310,11 @@ class Game:
         return next((message["b"] for message in messages
                      if message["t"] == "welcome" and message["e"] == self.epoch), None)
 
+    def welcomed_again(self):
+        """Whether a new boot of BouBou welcomes this epoch too."""
+        boot = self.answer()
+        return bool(boot) and boot != self.boot
+
 
 def check_troubles(exe, data, env):
     """What keeps games unanswered shows in the menu, which can try again and still quits."""
@@ -334,7 +343,7 @@ def check_troubles(exe, data, env):
     try:
         with another_boubou():
             raise AssertionError("The app must hold the mailbox writer lock while it answers")
-    except OSError:
+    except BlockingIOError:
         pass
     quiet(exe, env, owner, "after a retry that works")
     # A malformed digest says nothing about the files, so the menu blames none.
@@ -352,7 +361,8 @@ def check_troubles(exe, data, env):
     # The game goes on in its old epoch. The next attempt only asks it to start a new one.
     game.play()
     try_again(exe, env, owner, game)
-    wait(lambda: game.answer() != game.boot, "the next attempt to read the mailbox")
+    # BouBou withdraws this welcome after five seconds, so look for it first.
+    wait(game.welcomed_again, "the next attempt to welcome the game again")
     game.play()
     quiet(exe, env, owner, "until the game starts over")
     Game(mailbox, "p8d2w6mf").play()
