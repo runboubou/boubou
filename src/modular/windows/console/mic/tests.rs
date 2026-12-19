@@ -65,12 +65,55 @@ fn every_failure_says_that_typing_still_works() {
         MicError::Unsupported,
         MicError::Storage,
         MicError::Clock,
+        MicError::Denied,
         MicError::Failed,
     ] {
         let line = message(error);
         assert!(line.ends_with(". Typing still works."), "{line}");
         assert!(!line.contains("  ") && !line.contains('\n'), "{line}");
     }
+}
+
+fn switches(values: [Option<&str>; 3]) -> [Option<String>; 3] {
+    values.map(|value| value.map(String::from))
+}
+
+#[test]
+fn only_a_switch_that_says_deny_denies() {
+    for at in 0..3 {
+        let mut values = [Some("Allow"); 3];
+        values[at] = Some("Deny");
+        assert!(denies(None, &switches(values)), "switch {at}");
+        // The others do not have to be there.
+        let mut values = [None; 3];
+        values[at] = Some("Deny");
+        assert!(denies(None, &switches(values)), "switch {at}");
+        for other in [None, Some(""), Some("Prompt"), Some("deny"), Some("Denied")] {
+            values[at] = other;
+            assert!(!denies(None, &switches(values)), "{other:?}");
+        }
+    }
+}
+
+#[test]
+fn the_group_policy_outranks_the_switches() {
+    let (on, off) = (switches([Some("Allow"); 3]), switches([Some("Deny"); 3]));
+    assert!(denies(Some(2), &on));
+    assert!(!denies(Some(1), &off));
+    // "User in control", and numbers that mean nothing.
+    for policy in [0, 3, u32::MAX] {
+        assert!(!denies(Some(policy), &on), "{policy}");
+        assert!(denies(Some(policy), &off), "{policy}");
+    }
+}
+
+#[test]
+fn a_denied_microphone_is_not_opened() {
+    let denied = unless_denied::<()>(true, || panic!("opened"));
+    assert_eq!(denied, Err(MicError::Denied));
+    assert_eq!(unless_denied(false, || Ok("open")), Ok("open"));
+    let failed = unless_denied::<()>(false, || Err(MicError::NoDevice));
+    assert_eq!(failed, Err(MicError::NoDevice));
 }
 
 #[test]

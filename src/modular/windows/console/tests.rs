@@ -1060,13 +1060,12 @@ fn a_game_that_takes_speech_keeps_the_hold_and_a_notice_still_prints() {
     assert_eq!(out, b"The microphone stopped.\n");
 }
 
-#[test]
-fn a_microphone_that_does_not_open_leaves_typing_working() {
+/// What the console prints when the talk key goes down, then "Hello." is typed.
+fn press_then_type(open: impl FnOnce() -> Result<mic::Microphone<()>, mic::MicError>) -> String {
     let base = Instant::now();
     let (link, keys) = key::link();
     assert!(link.send(key::Key::Edge(Edge::Press(base))));
-    let refused = || Err::<mic::Microphone<()>, _>(mic::MicError::NoDevice);
-    let mut voice = lazy::Lazy::new(keys, refused);
+    let mut voice = lazy::Lazy::new(keys, open);
     let mut runner = Script::default();
     runner.events.extend(reply("a", &["Hi."], &[]));
     let mut out = Vec::new();
@@ -1080,9 +1079,24 @@ fn a_microphone_that_does_not_open_leaves_typing_working() {
         || base,
     )
     .unwrap();
+    assert_eq!(runner.sent, request("Hello."));
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn a_microphone_that_does_not_open_leaves_typing_working() {
     assert_eq!(
-        String::from_utf8(out).unwrap(),
+        press_then_type(|| Err(mic::MicError::NoDevice)),
         "No microphone found. Typing still works.\nHi.\n"
     );
-    assert_eq!(runner.sent, request("Hello."));
+}
+
+#[test]
+fn a_denied_microphone_is_not_opened_and_leaves_typing_working() {
+    let printed = press_then_type(|| mic::unless_denied(true, || panic!("opened")));
+    assert_eq!(
+        printed,
+        "To talk, allow desktop apps to use your microphone in Windows privacy settings. \
+         Typing still works.\nHi.\n"
+    );
 }
