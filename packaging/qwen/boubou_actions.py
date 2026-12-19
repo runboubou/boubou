@@ -533,6 +533,27 @@ def _context(data):
     return "[context, not said by the user] " + json.dumps(data, ensure_ascii=False)
 
 
+def _instruct(items, suffix):
+    """Append private rules to the system message, adding one if needed."""
+    system = ""
+    if items[0].get("role") == "system":
+        system = "\n".join(part["text"] for part in items[0]["content"])
+        items = items[1:]
+    return [{"role": "system", "type": "message",
+             "content": [{"type": "input_text", "text": system + suffix}]}, *items]
+
+
+def _app_data(items):
+    """Qwen can copy a historical tool delimiter even without tools. Keep the call and result
+    as app data in this prompt only. Never alter live history."""
+    for i, item in enumerate(items):
+        if item.get("type") in ("function_call", "function_call_output"):
+            data = {k: item[k] for k in ("name", "arguments", "call_id", "output") if k in item}
+            items[i] = {"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": _context(data)}]}
+    return items
+
+
 def _decision_input(items):
     """Keep dialogue and outcomes. Old invocations can prime a different call on the next turn."""
     messages = []
@@ -561,19 +582,11 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
 
     cap = limit(turn.runtime_config, turn.response)
 
-    def instruct(items, suffix):
-        system = ""
-        if items[0].get("role") == "system":
-            system = "\n".join(part["text"] for part in items[0]["content"])
-            items = items[1:]
-        return [{"role": "system", "type": "message",
-                 "content": [{"type": "input_text", "text": system + suffix}]}, *items]
-
     def private_request(items, _options):
         suffix, schema = plan(tools, choice)
         if choice == "assisted":
             items = _decision_input(items)
-        items = instruct(items, suffix)
+        items = _instruct(items, suffix)
         return model.client.responses.create(
             model=model.model_name, input=items, stream=True, max_output_tokens=cap,
             temperature=0, timeout=model.request_timeout,
@@ -626,18 +639,7 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
             yield event
 
     if choice == "none" and "serialize_fn" not in kwargs:
-        def speech_input(chat):
-            items = model._serialize(chat)
-            # Qwen can copy a historical tool delimiter even without tools. Keep the
-            # call and result as app data in this prompt only. Never alter live history.
-            for i, item in enumerate(items):
-                if item.get("type") in ("function_call", "function_call_output"):
-                    data = {k: item[k] for k in ("name", "arguments", "call_id", "output") if k in item}
-                    text = _context(data)
-                    items[i] = {"type": "message", "role": "user",
-                                "content": [{"type": "input_text", "text": text}]}
-            return items
-        kwargs["serialize_fn"] = speech_input
+        kwargs["serialize_fn"] = lambda chat: _app_data(model._serialize(chat))
     if choice in ("assisted", "required"):
         if "request_fn" in kwargs or not model.stream:
             raise ValueError("Action choices require the local streaming Responses backend")
@@ -647,6 +649,40 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
         if not getattr(model, "checks_call_stream", False):
             kwargs["event_iterator_fn"] = native_events
     return (yield from generate(chat, original, turn, options, **kwargs))
+
+
+# Reply tokens to keep free when neither the response nor the session sets a number,
+# the same default as a forced call's cap and the runner's audio replies.
+REPLY_TOKENS = 256
+
+
+def preview(model, chat, config, response, isolated):
+    """The request responses() would send for chat, without its generation settings, and the reply
+    tokens to keep free.
+    The decision model picks its prompt only when a reply starts, and plain speech is always one
+    outcome. Count that tool-free request rather than refuse a turn the runner could answer."""
+    session = config.session
+    fields = {key: getattr(response, key) for key in ("tools", "tool_choice")
+              if getattr(response, key, None) is not None}
+    tools, choice = effective(session, fields)
+    if isolated or (choice == "auto" and getattr(session, "decision_model", "disabled") == "enabled"):
+        tools, choice = [], "none"
+    # The next reply always has an input item. Count a blank one so an empty chat still counts
+    # the instructions and tools.
+    items = model._serialize(chat) or [{"type": "message", "role": "user",
+                                        "content": [{"type": "input_text", "text": ""}]}]
+    request = {"model": model.model_name, "extra_body": model._extra_body}
+    if choice == "required":
+        suffix, schema = plan(tools, choice)
+        extra = {**(model._extra_body or {}), "json_schema": schema}
+        request.update(input=_instruct(items, suffix), extra_body=extra, **model._reasoning_kwargs())
+        return request, limit(config, response)
+    if choice == "none":
+        request.update(input=_app_data(items), **model._build_optional_kwargs([], "none"))
+    else:
+        request.update(input=items, **model._build_optional_kwargs(list(fields.get("tools", session.tools)), choice))
+    requested = getattr(response, "max_output_tokens", None) or getattr(session, "max_output_tokens", None)
+    return request, requested if type(requested) is int and requested > 0 else REPLY_TOKENS
 
 
 def mlx_keys(tokenizer, tools, choice):
