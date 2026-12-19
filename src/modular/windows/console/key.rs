@@ -147,16 +147,16 @@ pub(in crate::windows) fn link() -> (Link, Keys) {
 }
 
 /// The key thread's loop: reads, steps the gate and sleeps for its period, until
-/// the console is gone.
+/// the console is gone or the key can no longer be read.
 pub(in crate::windows) fn watch(
-    mut read: impl FnMut() -> Sample,
+    mut read: impl FnMut() -> Option<Sample>,
     mut sleep: impl FnMut(Duration),
     link: &Link,
 ) {
     let mut gate = Gate::new();
     let mut previous = None;
     while !link.gone.load(Ordering::Relaxed) {
-        let sample = read();
+        let Some(sample) = read() else { return };
         if !gate.step(sample, previous, &mut |key| link.send(key)) {
             return;
         }

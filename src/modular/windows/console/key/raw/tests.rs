@@ -88,7 +88,7 @@ impl Run {
     }
 
     fn read_with(&mut self, allowed: &mut impl FnMut() -> bool) -> Sample {
-        let read = self.reader.read(allowed);
+        let read = self.reader.read(allowed).unwrap();
         assert!(read.before <= read.after);
         self.at += POLL;
         let sample = Sample {
@@ -166,6 +166,20 @@ fn a_refused_start_reads_nothing_and_tries_again() {
     assert!(!run.read(true).eligible);
     assert!(run.read(true).eligible);
     assert_eq!(run.keyboard().starts, 3);
+}
+
+#[test]
+fn a_start_refused_too_often_in_a_row_ends_the_reading() {
+    let mut run = Run::new();
+    run.keyboard().refuse = true;
+    // Leaving the game starts the count over.
+    for allowed in [true, false, true] {
+        for _ in 1..REFUSED_STARTS {
+            run.read(allowed);
+        }
+    }
+    assert!(run.reader.read(&mut || true).is_none());
+    assert_eq!(run.keyboard().starts, 2 * usize::from(REFUSED_STARTS) - 1);
 }
 
 #[test]
@@ -443,11 +457,11 @@ fn watch_follows_the_reader_until_the_console_lets_go() {
             reader.keyboard.queue.extend(report);
             reads += 1;
             let at = base + POLL * reads as u32;
-            Sample {
+            Some(Sample {
                 before: at,
                 after: at + Duration::from_micros(10),
-                ..reader.read(&mut || true)
-            }
+                ..reader.read(&mut || true)?
+            })
         },
         |_| {},
         &link,

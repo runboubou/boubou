@@ -45,9 +45,9 @@ thread_local! {
 
 /// Starts the desktop app's key thread. It takes raw keyboard input only while
 /// `allowed`, which the caller makes true only while the linked game is in
-/// front and may take held speech, and ends once the console drops its `Keys`.
-/// A process has one raw keyboard target, so join the previous key thread
-/// before starting another.
+/// front and may take held speech, and ends once the console drops its `Keys` or
+/// Windows keeps refusing that input. A process has one raw keyboard target, so
+/// join the previous key thread before starting another.
 pub(in crate::windows) fn spawn(
     link: Link,
     allowed: impl FnMut() -> bool + Send + 'static,
