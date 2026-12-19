@@ -25,3 +25,20 @@ curl -fsS -H @<(printf 'Authorization: Bearer '; cat "$KEY_FILE"; printf '\n') \
 The `default` voice ID selects Alba. Capabilities report Pocket TTS and null for the unloaded STT and LLM; file transcription and Realtime are unavailable. The service listens on loopback by default; see [running Boubou as a service](../service.md) for network access and authentication policy.
 
 After the first successful start, stop it and add `--offline` to restart using the prepared runtime and model files. Omitting `--apis speech` leaves the existing full-model behavior unchanged.
+
+## Speech and transcription service
+
+On Apple Silicon, the same locked Pocket English preset can serve speech and Whisper large-v3 turbo file transcription together:
+
+```sh
+boubou serve pocket-tts:english_2026-10 --apis speech,transcription --headless --local --require-key
+```
+
+`--apis transcription,speech` selects the same mode. This service prepares only three Pocket and ten Whisper model files; it does not load a language model or provide Realtime or a phone page. The authenticated loopback service shares one queue for `POST /v1/audio/speech` and `POST /v1/audio/transcriptions`, and lists the default Alba voice at `GET /v1/audio/voices`. Using the ready address and key file as above, send a WAV for transcription with:
+
+```bash
+curl -fsS -H @<(printf 'Authorization: Bearer '; cat "$KEY_FILE"; printf '\n') \
+  -F 'file=@recording.wav' "$API/audio/transcriptions"
+```
+
+Discovery reports `profile_id` as `pocket-tts:english_2026-10`, the Pocket TTS and Whisper STT components, and null for `llm` and `realtime`. After access admission, a valid Realtime upgrade receives `400 unsupported_profile`. Once prepared, add `--offline` to restart with the same cached files. Omitting `--apis` preserves the full-profile service behavior; no other API combinations are supported.

@@ -226,6 +226,7 @@ enum Preparation {
         )
     )]
     PocketSpeech,
+    SpeechTranscription,
 }
 
 fn verified_model_paths(
@@ -236,7 +237,27 @@ fn verified_model_paths(
     offline: bool,
     preparation: Preparation,
 ) -> Result<Vec<PathBuf>> {
-    verified_models(owners, root, files, selected, offline)?;
+    if preparation == Preparation::SpeechTranscription {
+        ensure!(
+            matches!(owners, [id] if id == POCKET_SPEECH_PROFILE),
+            "Unsupported speech and transcription profile"
+        );
+        ensure!(
+            selected.len() == POCKET_SPEECH_ASSET_COUNT + 10,
+            "Incomplete speech and transcription inventory"
+        );
+        let (speech, transcription) = selected.split_at(POCKET_SPEECH_ASSET_COUNT);
+        verified_models(owners, root, files, speech, offline)?;
+        verified_models(
+            &[WHISPER_PROFILE.to_owned()],
+            root,
+            files,
+            transcription,
+            offline,
+        )?;
+    } else {
+        verified_models(owners, root, files, selected, offline)?;
+    }
     Ok(if preparation != Preparation::Full {
         selected.iter().map(|file| file.path.clone()).collect()
     } else {
@@ -283,6 +304,11 @@ fn check_selection_host(host: &Host, preparation: Preparation) -> Result<()> {
             Preparation::PocketSpeech => {
                 anyhow::bail!("Pocket speech preparation requires the macOS modular runtime.")
             }
+            Preparation::SpeechTranscription => {
+                anyhow::bail!(
+                    "Speech and transcription preparation requires the macOS modular runtime."
+                )
+            }
         }
     }
     Ok(())
@@ -312,15 +338,25 @@ fn prepare_selected(
     let mut current = tree_matches(&installed, &runner.tree_sha256)?;
     // Download everything first, then verify everything, so startup reads as two clear steps.
     progress::step(Step::Download);
-    if !current {
-        current = incremental::install(&runner, &root, &installed, offline);
-    }
-    if !current && runner.url.is_some() {
-        assets::prefetch(&runner.archive(), &engine, offline)?;
+    let mut prefetch_runtime = || -> Result<()> {
+        if !current {
+            current = incremental::install(&runner, &root, &installed, offline);
+        }
+        if !current && runner.url.is_some() {
+            assets::prefetch(&runner.archive(), &engine, offline)?;
+        }
+        Ok(())
+    };
+    if preparation != Preparation::SpeechTranscription {
+        prefetch_runtime()?;
     }
     let files = model_files(id, &dir)?;
     let owner_ids = owners(id, voices);
     let selected = selected_model_files(&files, &owner_ids, preparation)?;
+    // Reject an invalid combined receipt before runtime or model prefetch.
+    if preparation == Preparation::SpeechTranscription {
+        prefetch_runtime()?;
+    }
     prefetch_models(&selected, &root, offline)?;
     progress::step(Step::Verify);
     // A bundled archive comes with the package, so only a download can repair it.
@@ -435,6 +471,127 @@ fn start_speech(
         chat::PrivateApi::Speech,
     );
     Server::start_speech(command, Duration::from_secs(300), stopped)
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+fn combined_commands(
+    installed: &Path,
+    entry: &Path,
+    cache: &Path,
+    paths: &[PathBuf],
+) -> Result<(Command, Command)> {
+    ensure!(
+        paths.len() == POCKET_SPEECH_ASSET_COUNT + 10,
+        "Incomplete speech and transcription inventory"
+    );
+    let (speech, transcription) = paths.split_at(POCKET_SPEECH_ASSET_COUNT);
+    Ok((
+        private_command(installed, entry, cache, speech, chat::PrivateApi::Speech),
+        private_command(
+            installed,
+            entry,
+            cache,
+            transcription,
+            chat::PrivateApi::Transcription,
+        ),
+    ))
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+fn start_private_pair(
+    speech: Command,
+    transcription: Command,
+    patience: Duration,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<(Server, Server)> {
+    crate::check_cancel(stopped)?;
+    let mut speech = Server::start_speech(speech, patience, stopped)?;
+    crate::check_cancel(stopped)?;
+    let mut transcription =
+        Server::start_transcription_while(transcription, patience, stopped, || speech.check())?;
+    crate::check_cancel(stopped)?;
+    speech.check()?;
+    transcription.check()?;
+    Ok((speech, transcription))
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+fn start_speech_transcription(
+    cache: &Path,
+    offline: bool,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<(Server, Server)> {
+    crate::check_cancel(stopped)?;
+    let (installed, paths) = prepare_selected(
+        POCKET_SPEECH_PROFILE,
+        &Voices::default(),
+        cache,
+        offline,
+        Preparation::SpeechTranscription,
+    )?;
+    crate::check_cancel(stopped)?;
+    let dir = release_dir()?;
+    let host = runner(&dir)?.host;
+    check_selection_host(&host, Preparation::SpeechTranscription)?;
+    let (speech, transcription) =
+        combined_commands(&installed, &dir.join(host.entry()), cache, &paths)?;
+    start_private_pair(speech, transcription, Duration::from_secs(300), stopped)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn serve_speech_transcription(
+    cache: &Path,
+    offline: bool,
+    options: &crate::serve::Options,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let (mut speech, mut transcription) = start_speech_transcription(cache, offline, stopped)?;
+    let speech_api = speech.api(
+        Some(speech_catalog()),
+        crate::serve::Profile {
+            id: POCKET_SPEECH_PROFILE,
+            tools: false,
+            decision_model: false,
+        },
+    )?;
+    let transcription_api = transcription.api(
+        None,
+        crate::serve::Profile {
+            id: WHISPER_PROFILE,
+            tools: false,
+            decision_model: false,
+        },
+    )?;
+    crate::check_cancel(stopped)?;
+    speech.check()?;
+    transcription.check()?;
+    let door = crate::serve::Door::open(
+        options,
+        cache,
+        crate::serve::Service::SpeechTranscription {
+            speech: speech_api,
+            transcription: transcription_api,
+        },
+    )?;
+    let result = door
+        .wait(stopped, || {
+            speech.check()?;
+            transcription.check()
+        })
+        .map(|_| ());
+    drop(door);
+    crate::check_cancel(stopped)?;
+    result
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) fn serve_speech_transcription(
+    _cache: &Path,
+    _offline: bool,
+    _options: &crate::serve::Options,
+    _stopped: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    anyhow::bail!("--apis speech,transcription requires a Mac with Apple silicon.")
 }
 
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
@@ -1056,6 +1213,13 @@ fn applies_to_any(file: &ModelFile, owner_ids: &[String]) -> bool {
 pub(crate) const WHISPER_PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
 pub(crate) const POCKET_SPEECH_PROFILE: &str = "pocket-tts:english_2026-10";
 
+const POCKET_SPEECH_INVENTORY: [&str; 3] = [
+    "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_2026-10/model.safetensors",
+    "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_2026-10/embeddings/alba.safetensors",
+    "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/00eac05ed3d16bdc3f6b5d598874019c34a89214/languages/english_2026-09/tokenizer.json",
+];
+const POCKET_SPEECH_ASSET_COUNT: usize = POCKET_SPEECH_INVENTORY.len();
+
 fn selected_model_files<'a>(
     files: &'a [ModelFile],
     owner_ids: &[String],
@@ -1068,24 +1232,40 @@ fn selected_model_files<'a>(
             .collect());
     }
 
+    if preparation == Preparation::SpeechTranscription {
+        ensure!(
+            matches!(owner_ids, [id] if id == POCKET_SPEECH_PROFILE),
+            "Unsupported speech and transcription profile"
+        );
+        let mut speech = selected_model_files(files, owner_ids, Preparation::PocketSpeech)?;
+        let transcription = selected_model_files(
+            files,
+            &[WHISPER_PROFILE.to_owned()],
+            Preparation::WhisperOnly,
+        )?;
+        ensure!(
+            speech
+                .iter()
+                .all(|s| transcription.iter().all(|t| s.path != t.path)),
+            "Overlapping speech and transcription assets"
+        );
+        speech.extend(transcription);
+        return Ok(speech);
+    }
+
     if preparation == Preparation::PocketSpeech {
-        const INVENTORY: [&str; 3] = [
-            "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_2026-10/model.safetensors",
-            "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_2026-10/embeddings/alba.safetensors",
-            "hub/models--kyutai--pocket-tts-without-voice-cloning/snapshots/00eac05ed3d16bdc3f6b5d598874019c34a89214/languages/english_2026-09/tokenizer.json",
-        ];
         ensure!(
             matches!(owner_ids, [id] if id == POCKET_SPEECH_PROFILE),
             "Unsupported Pocket speech profile"
         );
-        let mut seen = [false; 3];
+        let mut seen = [false; POCKET_SPEECH_ASSET_COUNT];
         let mut selected = Vec::new();
         for file in files
             .iter()
             .filter(|file| file.applies_to(POCKET_SPEECH_PROFILE))
         {
             let tags = file.components.as_ref().and_then(|v| v.as_array());
-            if let Some(index) = INVENTORY
+            if let Some(index) = POCKET_SPEECH_INVENTORY
                 .iter()
                 .position(|path| file.path.as_os_str() == std::ffi::OsStr::new(path))
             {
@@ -1662,6 +1842,260 @@ mod tests {
             envs.get(std::ffi::OsStr::new("BOUBOU_DECISION_MODEL")),
             Some(&None)
         );
+    }
+
+    #[test]
+    fn speech_transcription_commands_partition_verified_paths() -> Result<()> {
+        let installed = Path::new("/installed runtime");
+        let entry = Path::new("/package/qwen/mac.py");
+        let cache = Path::new("/cache root");
+        let paths: Vec<PathBuf> = (0..13)
+            .map(|i| PathBuf::from(format!("hub/file-{i}")))
+            .collect();
+        let (speech, transcription) = combined_commands(installed, entry, cache, &paths)?;
+        for (command, verb, selected) in [
+            (speech, "serve-speech", &paths[..3]),
+            (transcription, "serve-transcription", &paths[3..]),
+        ] {
+            let args: Vec<_> = command.get_args().collect();
+            let mut expected = vec![
+                installed.join("bin/python3").into_os_string(),
+                "-I".into(),
+                "-B".into(),
+                entry.as_os_str().to_owned(),
+                verb.into(),
+                cache.join("qwen").into_os_string(),
+            ];
+            expected.extend(selected.iter().map(|path| path.as_os_str().to_owned()));
+            assert!(
+                args.ends_with(
+                    &expected
+                        .iter()
+                        .map(|arg| arg.as_os_str())
+                        .collect::<Vec<_>>()
+                )
+            );
+            assert_eq!(args.len(), expected.len() + 3);
+        }
+        assert!(combined_commands(installed, entry, cache, &paths[..12]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn speech_transcription_pair_starts_and_stops_both_private_listeners() -> Result<()> {
+        use std::net::TcpStream;
+        use std::sync::atomic::AtomicBool;
+        let command = |path: &str| {
+            let mut command = Server::command("python3");
+            command.args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+import os, socket, sys, time
+with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
+    key = pipe.read()
+listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
+listener.listen()
+with listener.accept()[0] as peer:
+    request = b""
+    while not request.endswith(b"\r\n\r\n"):
+        request += peer.recv(1)
+    assert request.startswith(("POST " + sys.argv[1] + " HTTP/1.1\r\n").encode())
+    assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
+    peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
+time.sleep(30)
+"#,
+                path,
+            ]);
+            command
+        };
+        let (mut speech, mut transcription) = start_private_pair(
+            command("/v1/audio/speech"),
+            command("/v1/audio/transcriptions"),
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+        )?;
+        speech.check()?;
+        transcription.check()?;
+        let speech_address = speech.address;
+        let transcription_address = transcription.address;
+        assert_ne!(speech_address, transcription_address);
+        drop(speech);
+        drop(transcription);
+        for address in [speech_address, transcription_address] {
+            assert!(TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn speech_transcription_second_failure_releases_first_listener() -> Result<()> {
+        use std::net::TcpStream;
+        use std::sync::atomic::AtomicBool;
+        let dir = env::temp_dir().join(format!("boubou-pair-start-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let address = dir.join("listener");
+            let mut speech = Server::command("python3");
+            speech
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    r#"
+import os, socket, sys, time
+with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
+    key = pipe.read()
+listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
+listener.listen()
+with open(sys.argv[1], "w") as out:
+    out.write(str(listener.getsockname()[1]))
+with listener.accept()[0] as peer:
+    request = b""
+    while not request.endswith(b"\r\n\r\n"):
+        request += peer.recv(1)
+    assert request.startswith(b"POST /v1/audio/speech HTTP/1.1\r\n")
+    assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
+    peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
+time.sleep(30)
+"#,
+                ])
+                .arg(&address);
+            let mut transcription = Server::command("python3");
+            transcription.args(["-I", "-B", "-c", "raise SystemExit(1)"]);
+            assert!(
+                start_private_pair(
+                    speech,
+                    transcription,
+                    Duration::from_secs(5),
+                    &AtomicBool::new(false)
+                )
+                .is_err()
+            );
+            let port: u16 = fs::read_to_string(&address)?.parse()?;
+            assert!(
+                TcpStream::connect_timeout(
+                    &([127, 0, 0, 1], port).into(),
+                    Duration::from_millis(200)
+                )
+                .is_err()
+            );
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn speech_transcription_aborts_second_start_when_speech_exits() -> Result<()> {
+        use std::net::TcpStream;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        let dir = env::temp_dir().join(format!("boubou-pair-peer-exit-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let speech_port = dir.join("speech-port");
+            let transcription_port = dir.join("transcription-port");
+            let mut speech = Server::command("python3");
+            speech
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    r#"
+import os, socket, sys, time
+with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
+    key = pipe.read()
+listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
+listener.listen()
+with open(sys.argv[1], "w") as out:
+    out.write(str(listener.getsockname()[1]))
+listener.settimeout(4)
+with listener.accept()[0] as peer:
+    peer.settimeout(4)
+    request = b""
+    while not request.endswith(b"\r\n\r\n"):
+        part = peer.recv(256)
+        if not part:
+            raise SystemExit(2)
+        request += part
+    assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
+    peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
+deadline = time.monotonic() + 6
+while not os.path.exists(sys.argv[2]) and time.monotonic() < deadline:
+    time.sleep(0.01)
+if not os.path.exists(sys.argv[2]):
+    raise SystemExit(3)
+"#,
+                ])
+                .arg(&speech_port)
+                .arg(&transcription_port);
+            let mut transcription = Server::command("python3");
+            transcription
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    r#"
+import os, socket, sys, time
+os.close(int(os.environ.pop("BOUBOU_RUNNER_FD")))
+listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
+listener.listen()
+with open(sys.argv[1] + ".tmp", "w") as out:
+    out.write(str(listener.getsockname()[1]))
+os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+listener.settimeout(6)
+try:
+    with listener.accept()[0] as peer:
+        peer.settimeout(1)
+        request = b""
+        while not request.endswith(b"\r\n\r\n"):
+            part = peer.recv(256)
+            if not part:
+                break
+            request += part
+        time.sleep(6)
+except (TimeoutError, OSError):
+    pass
+"#,
+                ])
+                .arg(&transcription_port);
+            let began = Instant::now();
+            let error = start_private_pair(
+                speech,
+                transcription,
+                Duration::from_secs(8),
+                &AtomicBool::new(false),
+            )
+            .err()
+            .expect("speech exit must abort second startup");
+            assert!(error.to_string().contains("runner stopped"));
+            assert!(began.elapsed() < Duration::from_secs(4));
+            for path in [&speech_port, &transcription_port] {
+                let port: u16 = fs::read_to_string(path)?.parse()?;
+                assert!(
+                    TcpStream::connect_timeout(
+                        &([127, 0, 0, 1], port).into(),
+                        Duration::from_millis(200)
+                    )
+                    .is_err()
+                );
+            }
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn speech_transcription_start_checks_cancellation_before_preparation() {
+        let stopped = std::sync::atomic::AtomicBool::new(true);
+        let error = start_speech_transcription(Path::new("/unused"), true, &stopped)
+            .err()
+            .expect("cancelled startup must fail");
+        assert!(error.is::<crate::Cancelled>());
     }
 
     #[test]
@@ -2537,6 +2971,144 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
     }
 
     #[test]
+    fn speech_transcription_selection_and_offline_verification() -> Result<()> {
+        let dir = env::temp_dir().join(format!("boubou-combined-verified-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let root = dir.join("qwen");
+        let result = (|| -> Result<()> {
+            let mut records = pocket_speech_manifest_fixture();
+            records.extend(whisper_manifest_fixture());
+            let digest = assets::sha256(&b"a"[..], None)?;
+            for record in &mut records {
+                record["sha256"] = json!(digest);
+            }
+            let parse = |values: &[serde_json::Value]| -> Result<Vec<ModelFile>> {
+                Ok(serde_json::from_value(json!(values))?)
+            };
+            let files = parse(&records)?;
+            let owners = vec![POCKET_SPEECH_PROFILE.to_owned()];
+            let whisper_owners = vec![WHISPER_PROFILE.to_owned()];
+            let pocket = selected_model_files(&files, &owners, Preparation::PocketSpeech)?;
+            let whisper = selected_model_files(&files, &whisper_owners, Preparation::WhisperOnly)?;
+            let combined = selected_model_files(&files, &owners, Preparation::SpeechTranscription)?;
+            assert_eq!(pocket.len(), 3);
+            assert_eq!(whisper.len(), 10);
+            assert_eq!(combined.len(), 13);
+            assert!(
+                combined[..3]
+                    .iter()
+                    .zip(&pocket)
+                    .all(|(a, b)| std::ptr::eq(*a, *b))
+            );
+            assert!(
+                combined[3..]
+                    .iter()
+                    .zip(&whisper)
+                    .all(|(a, b)| std::ptr::eq(*a, *b))
+            );
+            assert!(
+                pocket
+                    .iter()
+                    .all(|a| whisper.iter().all(|b| a.path != b.path))
+            );
+            for bad in [
+                vec![],
+                vec![WHISPER_PROFILE.to_owned()],
+                vec![owners[0].clone(), "other".into()],
+            ] {
+                assert!(
+                    selected_model_files(&files, &bad, Preparation::SpeechTranscription).is_err()
+                );
+            }
+            for index in [0, pocket_speech_manifest_fixture().len()] {
+                let mut missing = records.clone();
+                missing.remove(index);
+                assert!(
+                    selected_model_files(
+                        &parse(&missing)?,
+                        &owners,
+                        Preparation::SpeechTranscription
+                    )
+                    .is_err()
+                );
+                let mut wrong_tag = records.clone();
+                wrong_tag[index]["components"] = json!(["llm"]);
+                assert!(
+                    selected_model_files(
+                        &parse(&wrong_tag)?,
+                        &owners,
+                        Preparation::SpeechTranscription
+                    )
+                    .is_err()
+                );
+                let mut duplicate = records.clone();
+                duplicate.push(duplicate[index].clone());
+                assert!(
+                    selected_model_files(
+                        &parse(&duplicate)?,
+                        &owners,
+                        Preparation::SpeechTranscription
+                    )
+                    .is_err()
+                );
+            }
+            for (owner, component) in [(POCKET_SPEECH_PROFILE, "tts"), (WHISPER_PROFILE, "stt")] {
+                let mut extra = records.clone();
+                extra.push(json!({
+                    "path": format!("hub/extra/{component}"), "url": "", "size": 0, "sha256": "",
+                    "profiles": [owner], "components": [component]
+                }));
+                assert!(
+                    selected_model_files(
+                        &parse(&extra)?,
+                        &owners,
+                        Preparation::SpeechTranscription
+                    )
+                    .is_err()
+                );
+            }
+            for file in &combined {
+                let path = root.join(&file.path);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(path, b"a")?;
+            }
+            prefetch_models(&combined, &root, true)?;
+            let verify = || {
+                verified_model_paths(
+                    &owners,
+                    &root,
+                    &files,
+                    &combined,
+                    true,
+                    Preparation::SpeechTranscription,
+                )
+            };
+            let paths = verify()?;
+            assert_eq!(
+                paths,
+                combined.iter().map(|f| f.path.clone()).collect::<Vec<_>>()
+            );
+            for file in files
+                .iter()
+                .filter(|file| !combined.iter().any(|f| std::ptr::eq(*f, *file)))
+            {
+                assert!(!root.join(&file.path).exists());
+            }
+            for index in [0, 3] {
+                fs::write(root.join(&paths[index]), b"b")?;
+                assert!(verify().is_err());
+                fs::write(root.join(&paths[index]), b"a")?;
+                fs::remove_file(root.join(&paths[index]))?;
+                assert!(verify().is_err());
+                fs::write(root.join(&paths[index]), b"a")?;
+            }
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
     fn whisper_inventory_selection_is_pin_bounded_and_fail_closed() -> Result<()> {
         let owner = "qwen3-tts:0.6b-customvoice-whisper".to_owned();
         let owners = vec![owner.clone()];
@@ -2666,10 +3238,12 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
         };
         check_selection_host(&mac, Preparation::WhisperOnly)?;
         check_selection_host(&mac, Preparation::PocketSpeech)?;
+        check_selection_host(&mac, Preparation::SpeechTranscription)?;
         check_selection_host(&mac, Preparation::Full)?;
         check_selection_host(&cuda, Preparation::Full)?;
         assert!(check_selection_host(&cuda, Preparation::WhisperOnly).is_err());
         assert!(check_selection_host(&cuda, Preparation::PocketSpeech).is_err());
+        assert!(check_selection_host(&cuda, Preparation::SpeechTranscription).is_err());
         Ok(())
     }
 
