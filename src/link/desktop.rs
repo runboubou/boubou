@@ -157,7 +157,7 @@ impl Game {
         epoch.welcome.voice = Some(false);
     }
 
-    #[cfg(target_os = "macos")]
+    /// The app that has answered this conversation's welcome, while it is live and not paused.
     pub(crate) fn connected_app(&self) -> Option<&str> {
         let epoch = self.link.epoch.as_ref()?;
         (self.linked()
@@ -169,6 +169,17 @@ impl Game {
                 .iter()
                 .any(|body| matches!(body, Body::Welcome(_))))
         .then_some(&epoch.hello.game)
+    }
+
+    /// The app whose held speech may be taken, and until when: two seconds after its latest
+    /// status was read. Without a newer status that time passes by itself, so another thread can
+    /// keep the answer. `None` if the app's welcome offers no voice.
+    #[cfg(any(windows, test))]
+    pub(crate) fn talk_until(&self) -> Option<(&str, Instant)> {
+        let app = self.connected_app()?;
+        let epoch = self.link.epoch.as_ref()?;
+        let status = epoch.game.as_ref()?;
+        (epoch.welcome.voice == Some(true)).then_some((app, status.at + STALE))
     }
 
     /// None until this client acknowledges a live, usable conversation. Tools

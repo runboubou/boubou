@@ -848,3 +848,160 @@ fn a_lost_microphone_is_withdrawn_from_a_welcome_that_waits_for_a_paused_game() 
         assert!(!host.shown.concat().contains("to talk to the game"));
     }
 }
+
+/// A desktop game that has answered its ready welcome. Also returns the welcome's `s`. The
+/// game's next message is its fourth.
+fn connected(mailbox: &Mailbox, voice: bool) -> (Game, Scripted, u64) {
+    let (mut game, mut host) = waiting(mailbox);
+    mailbox.app(&[hello("k3h9x0qa")]);
+    game.tick_with(&mut host, false).unwrap();
+    mailbox.app(&[status("k3h9x0qa", 2, 1)]);
+    game.tick_with(&mut host, false).unwrap();
+    host.loading = false;
+    game.activate_desktop("k3h9x0qa", "test-runner-key", voice);
+    let ready = until(&mut game, &mut host, mailbox, |m| m["text"] == true);
+    let s = ready["s"].as_u64().unwrap();
+    mailbox.app(&[status("k3h9x0qa", 3, s)]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while game.connected_app().is_none() {
+        game.tick_with(&mut host, false).unwrap();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (game, host, s)
+}
+
+#[test]
+fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
+    for version in [1, 2] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host) = waiting(&mailbox);
+        let app = |mut line: Value| {
+            line["v"] = json!(version);
+            mailbox.app(&[line]);
+        };
+        app(hello("k3h9x0qa"));
+        game.tick_with(&mut host, false).unwrap();
+        assert_eq!(game.talk_until(), None);
+        // The game is live, but has been told to wait.
+        app(status("k3h9x0qa", 2, 1));
+        game.tick_with(&mut host, false).unwrap();
+        assert!(game.eligible());
+        assert_eq!(game.connected_app(), None);
+        assert_eq!(game.talk_until(), None);
+
+        // The session is being set up.
+        host.loading = false;
+        game.activate_desktop("k3h9x0qa", "test-runner-key", true);
+        game.tick_with(&mut host, false).unwrap();
+        assert!(game.linked() && game.configuring());
+        assert_eq!(game.talk_until(), None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while game.configuring() {
+            game.tick_with(&mut host, false).unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // The game can read the ready welcome, but its latest status does not answer it.
+        let ready = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+        let s = ready["s"].as_u64().unwrap();
+        app(status("k3h9x0qa", 3, s - 1));
+        game.tick_with(&mut host, false).unwrap();
+        assert!(game.linked() && game.eligible() && !game.configuring());
+        assert_eq!(game.talk_until(), None);
+
+        app(status("k3h9x0qa", 4, s));
+        game.tick_with(&mut host, false).unwrap();
+        let epoch = game.link.epoch.as_ref().unwrap();
+        let end = epoch.game.as_ref().unwrap().at + STALE;
+        assert_eq!(game.talk_until(), Some(("example", end)));
+    }
+}
+
+#[test]
+fn held_speech_lasts_until_the_latest_status_goes_stale_or_pauses() {
+    let mailbox = Mailbox::new();
+    let (mut game, mut host, s) = connected(&mailbox, true);
+    let (_, first) = game.talk_until().unwrap();
+    // A pass that reads no new status moves nothing.
+    game.tick_with(&mut host, false).unwrap();
+    assert_eq!(game.talk_until(), Some(("example", first)));
+    mailbox.app(&[status("k3h9x0qa", 4, s)]);
+    game.tick_with(&mut host, false).unwrap();
+    assert!(game.talk_until().unwrap().1 > first);
+
+    let mut paused = status("k3h9x0qa", 5, s);
+    paused["paused"] = json!(true);
+    mailbox.app(&[paused]);
+    game.tick_with(&mut host, false).unwrap();
+    assert!(game.linked());
+    assert_eq!(game.talk_until(), None);
+    mailbox.app(&[status("k3h9x0qa", 6, s)]);
+    game.tick_with(&mut host, false).unwrap();
+    assert!(game.talk_until().is_some());
+
+    // The next status is overdue, but the link is still open.
+    let epoch = game.link.epoch.as_mut().unwrap();
+    epoch.game.as_mut().unwrap().at = Instant::now() - STALE - Duration::from_millis(1);
+    assert!(game.linked());
+    assert_eq!(game.talk_until(), None);
+}
+
+#[test]
+fn held_speech_needs_a_welcome_that_offers_voice() {
+    let mailbox = Mailbox::new();
+    let (game, _host, _) = connected(&mailbox, false);
+    assert_eq!(game.connected_app(), Some("example"));
+    assert_eq!(game.talk_until(), None);
+
+    // The microphone stops during a conversation.
+    let mailbox = Mailbox::new();
+    let (mut game, mut host, _) = connected(&mailbox, true);
+    assert!(game.talk_until().is_some());
+    game.voice_lost();
+    assert_eq!(game.talk_until(), None);
+    let later = until(&mut game, &mut host, &mailbox, |m| m["voice"] == false);
+    mailbox.app(&[status("k3h9x0qa", 4, later["s"].as_u64().unwrap())]);
+    game.tick_with(&mut host, false).unwrap();
+    assert_eq!(game.connected_app(), Some("example"));
+    assert_eq!(game.talk_until(), None);
+}
+
+#[test]
+fn held_speech_ends_with_the_connection_and_with_the_save() {
+    // The game goes silent.
+    let mailbox = Mailbox::new();
+    let (mut game, mut host, _) = connected(&mailbox, true);
+    assert!(game.talk_until().is_some());
+    game.link.epoch.as_mut().unwrap().heard = Instant::now() - SILENT - Duration::from_secs(1);
+    game.tick_with(&mut host, false).unwrap();
+    assert!(!game.linked());
+    assert_eq!(game.talk_until(), None);
+
+    // Another save has to be welcomed first, however live it is.
+    let mailbox = Mailbox::new();
+    let (mut game, mut host, _) = connected(&mailbox, true);
+    mailbox.app(&[hello("m4j0y1rb")]);
+    game.tick_with(&mut host, false).unwrap();
+    assert_eq!(game.talk_until(), None);
+    mailbox.app(&[status("m4j0y1rb", 2, 1)]);
+    game.tick_with(&mut host, false).unwrap();
+    assert!(game.eligible());
+    assert_eq!(game.talk_until(), None);
+}
+
+#[test]
+fn held_speech_is_not_taken_from_a_game_linked_before_this_start() {
+    let mailbox = Mailbox::new();
+    let (mut game, mut host) = waiting(&mailbox);
+    // Its first lines already answer an earlier BouBou.
+    mailbox.app(&[hello("k3h9x0qa"), status("k3h9x0qa", 7, 3)]);
+    game.tick_with(&mut host, false).unwrap();
+    host.loading = false;
+    game.activate_desktop("k3h9x0qa", "test-runner-key", true);
+    mailbox.app(&[status("k3h9x0qa", 8, 3)]);
+    game.tick_with(&mut host, false).unwrap();
+    assert!(!game.linked());
+    assert_eq!(game.talk_until(), None);
+}
