@@ -628,7 +628,7 @@ async def check_tool_followups(results, order, *, followup=None):
 
 
 def check_provider(voice):
-    """Stop after prompt preparation, at the MLX lock and during a provider retry."""
+    """Stop after prompt preparation, at the MLX lock and during a provider retry. Speak first on MLX."""
     from contextlib import contextmanager
     from httpx import ReadError
     from openai.types.responses import ResponseOutputMessage
@@ -654,6 +654,7 @@ def check_provider(voice):
                 yield output
                 if isinstance(output, EndOfResponse):
                     assert list(speaker.process(output)) == [AUDIO_RESPONSE_DONE]
+                    assert not config.chat.buffer  # Nothing added to a prompt reaches the history.
 
         return model, run
 
@@ -709,10 +710,16 @@ def check_provider(voice):
     class MLX(language_model.LanguageModelHandler):
         def _load_model(self, *args):
             self.model, self.gen_kwargs = object(), dict(max_new_tokens=8)
-            self.tokenizer = SimpleNamespace(apply_chat_template=lambda *a, **k: [1], encode=lambda s: [1])
+            self.tokenizer = SimpleNamespace(apply_chat_template=template, encode=lambda s: [1])
 
         def warmup(self):
             pass
+
+    def template(messages, **options):
+        # Like the pinned models' template, refuse a conversation without a user message.
+        assert any(message["role"] == "user" for message in messages)
+        sent.append(messages)
+        return [1]
 
     @contextmanager
     def lock(**options):
@@ -724,7 +731,7 @@ def check_provider(voice):
         started.set()
         yield "Hello."
 
-    started = Event()
+    started, sent = Event(), []
     model, run = wire(MLX, backend="mlx")
     with (patch.object(language_model, "MLXLockContext", lock, create=True),
           patch.object(language_model, "mlx_stream_generate", tokens, create=True),
@@ -735,6 +742,23 @@ def check_provider(voice):
             assert started.is_set() == (not interrupt)
             if not interrupt:
                 assert parts[0].text == "Hello."
+        # The assistant can speak first. A blank message at the end replaces a missing user message.
+        hello = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hello."}]}
+        call = {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"}
+        result = {"type": "function_call_output", "call_id": "c1", "output": "Done."}
+        for items, last in (([], ""), ([hello], ""), ([call, result], ""), ([notes], "West wing.")):
+            *parts, end = run(conversation="none", input=items)
+            assert parts[0].text == "Hello." and not end.error
+            assert sent[-1][-1] == {"role": "user", "content": last}
+            assert [message["role"] for message in sent[-1]].count("user") == 1
+        # An earlier user message is enough.
+        *_, end = run(conversation="none", input=[notes, hello])
+        assert [m["content"] for m in sent[-1] if m["role"] == "user"] == ["West wing."]
+        # The fakes cannot finish a forced call. Its prompt is still recorded.
+        lookup = {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+        sent.clear()
+        *_, end = run(tools=[lookup], tool_choice="required")
+        assert end.error and [messages[-1]["content"] for messages in sent] == [""]
 
 
 async def check_interruptions(outcome):
