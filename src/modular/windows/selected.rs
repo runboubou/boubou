@@ -53,42 +53,6 @@ fn ready(address: SocketAddr, deadline: Instant) -> bool {
     false
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::TcpListener;
-
-    #[test]
-    fn readiness_requires_unauthenticated_capabilities_401() {
-        for (status, expected) in [
-            (b"HTTP/1.1 401 Unauthorized\r\n".as_slice(), true),
-            (b"HTTP/1.1 200 OK\r\n".as_slice(), false),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let worker = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                let mut request = Vec::new();
-                let mut byte = [0];
-                while !request.ends_with(b"\r\n\r\n") {
-                    stream.read_exact(&mut byte).unwrap();
-                    request.push(byte[0]);
-                }
-                assert_eq!(request, format!("GET /v1/capabilities HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes());
-                stream.write_all(status).unwrap();
-            });
-            assert_eq!(
-                ready(address, Instant::now() + Duration::from_secs(2)),
-                expected
-            );
-            worker.join().unwrap();
-        }
-    }
-}
-
 pub(crate) fn serve(root: &Path, index: &Path, pin: &str) -> Result<()> {
     let stopped = interrupt::watch()?;
     let mut owner = Owner::default();
@@ -134,5 +98,41 @@ pub(crate) fn serve(root: &Path, index: &Path, pin: &str) -> Result<()> {
             bail!(error);
         }
         thread::sleep(Duration::from_millis(75));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn readiness_requires_unauthenticated_capabilities_401() {
+        for (status, expected) in [
+            (b"HTTP/1.1 401 Unauthorized\r\n".as_slice(), true),
+            (b"HTTP/1.1 200 OK\r\n".as_slice(), false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let worker = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert_eq!(request, format!("GET /v1/capabilities HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes());
+                stream.write_all(status).unwrap();
+            });
+            assert_eq!(
+                ready(address, Instant::now() + Duration::from_secs(2)),
+                expected
+            );
+            worker.join().unwrap();
+        }
     }
 }
