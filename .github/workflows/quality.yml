@@ -83,3 +83,29 @@ jobs:
         run: |
           cargo test --locked --all-targets --all-features
           cargo test --locked -p boubou-names
+
+  # The Linux voice runner with its pinned Python packages and a scripted model server.
+  linux-realtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      # Only what the tests import, without torch and CUDA. If one is missing, the tests fail and name it.
+      - name: Pinned packages
+        run: |
+          printf '^%s==\n' annotated-doc annotated-types anyio certifi click defusedxml distro fastapi h11 httpcore \
+            httpx idna jiter nltk numpy openai opentelemetry-api pillow pydantic pydantic-core regex requests rich \
+            scipy sniffio speech-to-speech starlette typing-extensions typing-inspection urllib3 uvicorn |
+            grep -f - packaging/qwen/requirements-linux.lock > "$RUNNER_TEMP/requirements.txt"
+          python -m pip install --isolated --only-binary=:all: --require-hashes --no-deps -r "$RUNNER_TEMP/requirements.txt"
+      - name: Runner tests
+        run: |
+          set -o pipefail
+          python -I -B packaging/qwen/test_cuda.py -v 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          # Python 3.11 also succeeds when it runs no test.
+          grep -q '^Ran [1-9]' "$RUNNER_TEMP/tests.log"
