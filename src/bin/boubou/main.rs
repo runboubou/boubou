@@ -92,14 +92,21 @@ fn main() -> std::process::ExitCode {
             index_sha256,
             offline: _,
         }) => {
-            if model != "pocket-tts:english_2026-10" || apis != "speech" {
+            if model != "pocket-tts:english_2026-10"
+                || !matches!(apis.as_str(), "speech" | "transcription")
+            {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "Use the Pocket English profile with --apis speech."
+                    "Use the Pocket English profile with --apis speech or transcription."
                 );
                 return ExitCode::from(2);
             }
-            return match windows::selected::serve(&runner, &index, &index_sha256) {
+            let mode = if apis == "speech" {
+                windows::runner::SelectedMode::Speech
+            } else {
+                windows::runner::SelectedMode::Transcription
+            };
+            return match windows::selected::serve(&runner, &index, &index_sha256, mode) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) if error.is::<windows::runner::Cancelled>() => ExitCode::from(130),
                 Err(error) => {

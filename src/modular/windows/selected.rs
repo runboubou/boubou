@@ -1,6 +1,9 @@
-//! Local, speech-only Windows service; the owner retains the worker job.
+//! Local selected Windows service; the owner retains the worker job.
 
-use super::{console::interrupt, runner::Owner};
+use super::{
+    console::interrupt,
+    runner::{Owner, SelectedMode},
+};
 use anyhow::{Result, bail, ensure};
 use std::{
     io::{Read, Write},
@@ -53,10 +56,10 @@ fn ready(address: SocketAddr, deadline: Instant) -> bool {
     false
 }
 
-pub(crate) fn serve(root: &Path, index: &Path, pin: &str) -> Result<()> {
+pub(crate) fn serve(root: &Path, index: &Path, pin: &str, mode: SelectedMode) -> Result<()> {
     let stopped = interrupt::watch()?;
     let mut owner = Owner::default();
-    owner.start_speech(root, index, pin, stopped.clone())?;
+    owner.start_selected(root, index, pin, stopped.clone(), mode)?;
     let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         if stopped.load(Ordering::Acquire) {
@@ -65,7 +68,11 @@ pub(crate) fn serve(root: &Path, index: &Path, pin: &str) -> Result<()> {
         let address = owner.check()?.address;
         ensure!(
             Instant::now() < deadline,
-            "Timed out waiting for the speech service."
+            "Timed out waiting for the {} service.",
+            match mode {
+                SelectedMode::Speech => "speech",
+                SelectedMode::Transcription => "transcription",
+            }
         );
         if ready(address, deadline) {
             if stopped.load(Ordering::Acquire) {

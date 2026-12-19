@@ -80,6 +80,14 @@ def _missing(name):
     raise LookupError(f"Missing bundled NLTK data: {name}")
 
 
+def _prepare_torch(root):
+    # Even under -I, CPU torch adds user Python and NVIDIA tools directories to the DLL search path.
+    os.environ.update(PYTHONUSERBASE=str(root), NVTOOLSEXT_PATH=str(root))
+    sysconfig.get_config_vars()["userbase"] = str(root)  # May already be cached.
+    os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
+                      TORCHINDUCTOR_CACHE_DIR=_compiler_cache().name)
+
+
 def prepare(*, pocket_dir=None, vad_dir=None):
     if pocket_dir is not None:
         pocket_dir = pocket.verify(pocket_dir)
@@ -89,11 +97,8 @@ def prepare(*, pocket_dir=None, vad_dir=None):
     data = root / "nltk_data"
     check_data(data)
     check_redist(root)
-    # Even under -I, CPU torch adds user Python and NVIDIA tools directories to the DLL search path.
-    os.environ.update(PYTHONUSERBASE=str(root), NVTOOLSEXT_PATH=str(root))
-    sysconfig.get_config_vars()["userbase"] = str(root)  # May already be cached.
-    os.environ.update(NLTK_DATA=str(data), HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
-                      TORCHINDUCTOR_CACHE_DIR=_compiler_cache().name)
+    _prepare_torch(root)
+    os.environ["NLTK_DATA"] = str(data)
     # The SDK reads OPENAI_LOG at import. A debug root logger can also
     # expose model inputs and private HTTP details through inherited levels.
     os.environ.pop("OPENAI_LOG", None)
@@ -133,14 +138,42 @@ def speech_app(directory, key, *, voices=None):
     return boubou_pocket_api.private_app(key, model, state, boubou_voice, voices=voices)
 
 
+def transcription_app(directory, key):
+    """Build the private CPU transcription app from the installed Parakeet files."""
+    root = Path(sys.executable).parent
+    check_redist(root)
+    _prepare_torch(root)
+    import torch
+    import parakeet
+    import boubou_voice
+
+    torch.set_num_threads(2)
+    model = parakeet.load_model(Path(directory).absolute())
+
+    def recognize(samples):
+        return model.transcribe(samples).strip(), None
+
+    return boubou_voice._private_transcription_app(key, recognize)
+
+
 SPEECH_MAX_WAITERS = 8
 SPEECH_QUEUE_TIMEOUT = 30
 SPEECH_MAX_BODY = 64 * 1024
+TRANSCRIPTION_MAX_BODY = 26 * 1024 * 1024
 SPEECH_BODY_TIMEOUT = 15
 
 
 def public_speech_app(private, key, port):
     """Expose the selected speech API on the owner's loopback listener."""
+    return _public_selected_app(private, key, port)
+
+
+def public_transcription_app(private, key, port):
+    """Expose the selected transcription API on the owner's loopback listener."""
+    return _public_selected_app(private, key, port, transcription=True)
+
+
+def _public_selected_app(private, key, port, *, transcription=False):
     authority = f"127.0.0.1:{port}".encode("ascii")
     seat = asyncio.Lock()
     admitted = 0
@@ -180,9 +213,13 @@ def public_speech_app(private, key, port):
             return await error(send, 400, "ambiguous_credentials", "Send the API key only once.")
 
         path, method = scope["path"], scope["method"]
-        if (method, path) in (("POST", "/v1/audio/transcriptions"), ("GET", "/v1/realtime")):
+        disabled = (("GET", "/v1/audio/voices"), ("POST", "/v1/audio/speech"),
+                    ("GET", "/v1/realtime")) if transcription else (
+                        ("POST", "/v1/audio/transcriptions"), ("GET", "/v1/realtime"))
+        if (method, path) in disabled:
             return await error(send, 400, "unsupported_profile",
-                               "This service only supports speech.")
+                               "This service only supports transcription." if transcription
+                               else "This service only supports speech.")
         if (method, path) == ("GET", "/v1/models"):
             return await reply(send, 200, {"object": "list", "data": [{"id": "boubou", "object": "model",
                                                                         "owned_by": "boubou"}]})
@@ -191,6 +228,22 @@ def public_speech_app(private, key, port):
                 "id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}],
             }]})
         if (method, path) == ("GET", "/v1/capabilities"):
+            if transcription:
+                return await reply(send, 200, {
+                    "object": "boubou.capabilities", "api_version": 1,
+                    "state": "busy" if admitted else "idle", "profile": "modular",
+                    "profile_id": "pocket-tts:english_2026-10", "model": "boubou",
+                    "components": {"stt": "parakeet-tdt-0.6b-v3", "llm": None, "tts": None},
+                    "queue": {"max_waiters": SPEECH_MAX_WAITERS,
+                              "max_wait_seconds": SPEECH_QUEUE_TIMEOUT},
+                    "speech": None, "realtime": None,
+                    "transcription": {
+                        "ready": True, "input_formats": ["wav", "flac", "ogg", "mp3"],
+                        "formats": ["json", "text", "verbose_json"], "stream": False,
+                        "language_hint": False, "max_file_bytes": 25 * 1024 * 1024,
+                        "max_body_bytes": TRANSCRIPTION_MAX_BODY, "max_seconds": 600,
+                    },
+                })
             return await reply(send, 200, {
                 "object": "boubou.capabilities", "api_version": 1,
                 "state": "busy" if admitted else "idle", "profile": "modular",
@@ -204,7 +257,8 @@ def public_speech_app(private, key, port):
                            "max_body_bytes": SPEECH_MAX_BODY},
                 "transcription": None, "realtime": None,
             })
-        if (method, path) != ("POST", "/v1/audio/speech"):
+        selected_path = "/v1/audio/transcriptions" if transcription else "/v1/audio/speech"
+        if (method, path) != ("POST", selected_path):
             return await error(send, 404, "not_found", "Check the API path and access key.")
 
         if admitted >= 1 + SPEECH_MAX_WAITERS:
@@ -226,9 +280,12 @@ def public_speech_app(private, key, port):
                         message = await receive()
                         if message["type"] == "http.disconnect":
                             return
+                        if transcription and message["type"] != "http.request":
+                            return await error(send, 400, "invalid_request", "Send a complete upload.")
                         chunk = message.get("body", b"")
-                        if len(body) + len(chunk) > SPEECH_MAX_BODY:
-                            return await error(send, 413, "body_too_large", "Send at most 65536 bytes.")
+                        limit = TRANSCRIPTION_MAX_BODY if transcription else SPEECH_MAX_BODY
+                        if len(body) + len(chunk) > limit:
+                            return await error(send, 413, "body_too_large", f"Send at most {limit} bytes.")
                         body.extend(chunk)
                         if not message.get("more_body", False):
                             break
@@ -258,15 +315,26 @@ def public_speech_app(private, key, port):
 
 def serve_speech(sock, stop, directory, key):
     """Run the private speech app until its owner stops this process."""
+    _serve_selected(sock, stop, key, lambda: speech_app(directory, key, voices={"alba": None}),
+                    public_speech_app, "speech")
+
+
+def serve_transcription(sock, stop, directory, key):
+    """Run the private transcription app until its owner stops this process."""
+    _serve_selected(sock, stop, key, lambda: transcription_app(directory, key),
+                    public_transcription_app, "transcription")
+
+
+def _serve_selected(sock, stop, key, make_private, make_public, service_label):
     if stop.is_set():
         return
     disabled = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
-        private = speech_app(directory, key, voices={"alba": None})
+        private = make_private()
         if stop.is_set():
             return
-        app = public_speech_app(private, key, sock.getsockname()[1])
+        app = make_public(private, key, sock.getsockname()[1])
         import uvicorn
 
         class Server(uvicorn.Server):
@@ -284,6 +352,6 @@ def serve_speech(sock, stop, directory, key):
         if not stop.is_set() and (not server.started or not server.should_exit):
             raise RuntimeError
     except (Exception, SystemExit):
-        raise RuntimeError("The Windows speech service failed") from None
+        raise RuntimeError(f"The Windows {service_label} service failed") from None
     finally:
         logging.disable(disabled)

@@ -37,7 +37,7 @@ class HandoffTest(unittest.TestCase):
         data = record()
         self.api.PeekNamedPipe.side_effect = [(1, 0), (0, 0), (738, 0)]
         self.api.ReadFile.side_effect = [(data[:1], 0), (data[1:], 0)]
-        self.assertEqual(boubou_runner._receive(42), (LUID, 31, 1, KEY, LINK.decode(), bytes(628)))
+        self.assertEqual(boubou_runner._receive(42), (b"BBR1", LUID, 31, 1, KEY, LINK.decode(), bytes(628)))
 
     def test_short_reads_do_not_reset_the_deadline(self):
         self.api.PeekNamedPipe.return_value = (1, 0)
@@ -67,6 +67,10 @@ class HandoffTest(unittest.TestCase):
     def test_speech_handoff_is_distinct_from_realtime(self):
         for data, accepted in (
             (record(version=b"BBS1", luid=0, node=0, link=bytes(32)), True),
+            (record(version=b"BBT1", luid=0, node=0, link=bytes(32)), True),
+            (record(version=b"BBT1", luid=1, node=0, link=bytes(32)), False),
+            (record(version=b"BBT1", luid=0, node=1, link=bytes(32)), False),
+            (record(version=b"BBT1", luid=0, node=0, link=LINK), False),
             (record(version=b"BBS1", luid=1, node=0, link=bytes(32)), False),
             (record(version=b"BBS1", luid=0, node=1, link=bytes(32)), False),
             (record(version=b"BBS1", luid=0, node=0, link=LINK), False),
@@ -81,8 +85,9 @@ class HandoffTest(unittest.TestCase):
                 self.api.ReadFile.return_value = (data, 0)
                 if accepted:
                     result = boubou_runner._receive(42)
-                    self.assertEqual(len(result), 6)
-                    self.assertEqual(result[0], LUID if data.startswith(b"BBR1") else 0)
+                    self.assertEqual(len(result), 7)
+                    self.assertEqual(result[0], data[:4])
+                    self.assertEqual(result[1], LUID if data.startswith(b"BBR1") else 0)
                 else:
                     with self.assertRaises(ValueError):
                         boubou_runner._receive(42)
@@ -100,7 +105,7 @@ class HandoffTest(unittest.TestCase):
         speech = Mock(serve_speech=serve)
         with (patch.object(socket, "SO_EXCLUSIVEADDRUSE", 0x7FFF, create=True),
               patch.object(socket, "fromshare", return_value=sock, create=True),
-              patch.object(boubou_runner, "_receive", return_value=(0, 0, 1234, KEY, None, bytes(628))),
+              patch.object(boubou_runner, "_receive", return_value=(b"BBS1", 0, 0, 1234, KEY, None, bytes(628))),
               patch.object(boubou_runner, "_owner_open", return_value=True),
               patch.dict(sys.modules, {"boubou_speech": speech, "boubou_realtime": None}),
               patch.object(platform, "_syscmd_ver", platform._syscmd_ver)):
@@ -113,12 +118,35 @@ class HandoffTest(unittest.TestCase):
         serve.reset_mock()
         with (patch.object(socket, "SO_EXCLUSIVEADDRUSE", 0x7FFF, create=True),
               patch.object(socket, "fromshare", return_value=sock, create=True),
-              patch.object(boubou_runner, "_receive", return_value=(0, 0, 1234, KEY, None, bytes(628))),
+              patch.object(boubou_runner, "_receive", return_value=(b"BBS1", 0, 0, 1234, KEY, None, bytes(628))),
               patch.object(boubou_runner, "_owner_open", return_value=False),
               patch.dict(sys.modules, {"boubou_speech": None, "boubou_realtime": None}),
               patch.object(platform, "_syscmd_ver", platform._syscmd_ver)):
             boubou_runner._run(42)
         serve.assert_not_called()
+
+    def test_transcription_dispatch_uses_stt_without_realtime(self):
+        sock = MagicMock()
+        sock.__enter__.return_value = sock
+        sock.family, sock.type, sock.proto = socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP
+        sock.getsockname.return_value = ("127.0.0.1", 1234)
+        sock.getpeername.side_effect = OSError
+        sock.getsockopt.side_effect = lambda level, option: (
+            socket.SOCK_STREAM if option == socket.SO_TYPE else 0 if option == socket.SO_ACCEPTCONN else 1
+        )
+        serve = Mock()
+        with (patch.object(socket, "SO_EXCLUSIVEADDRUSE", 0x7FFF, create=True),
+              patch.object(socket, "fromshare", return_value=sock, create=True),
+              patch.object(boubou_runner, "_receive",
+                           return_value=(b"BBT1", 0, 0, 1234, KEY, None, bytes(628))),
+              patch.object(boubou_runner, "_owner_open", return_value=True),
+              patch.dict(sys.modules, {"boubou_speech": Mock(serve_transcription=serve),
+                                       "boubou_realtime": None}),
+              patch.object(platform, "_syscmd_ver", platform._syscmd_ver)):
+            boubou_runner._run(42)
+        serve.assert_called_once()
+        self.assertIs(serve.call_args.args[0], sock)
+        self.assertEqual(serve.call_args.args[2:], (Path(sys.executable).parent.parent / "stt", KEY))
 
     def test_speech_reservation_rejects_nonloopback_listening_or_connected_socket(self):
         with socket.socket() as sock:

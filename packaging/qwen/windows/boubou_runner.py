@@ -41,12 +41,12 @@ def _receive(handle):
         data.extend(chunk)
     version, luid, node, port, key, link, share = HANDOFF.unpack(data)
     realtime = version == b"BBR1" and luid != 0 and node < 32
-    speech = version == b"BBS1" and luid == 0 and node == 0 and link == bytes(32)
-    if (not (realtime or speech) or not port
+    selected = version in (b"BBS1", b"BBT1") and luid == 0 and node == 0 and link == bytes(32)
+    if (not (realtime or selected) or not port
             or not re.fullmatch(b"[0-9a-f]{64}", key)
             or link != bytes(32) and not re.fullmatch(b"[0-9a-f]{32}", link)):
         raise ValueError
-    return luid, node, port, key, None if link == bytes(32) else link.decode("ascii"), share
+    return version, luid, node, port, key, None if link == bytes(32) else link.decode("ascii"), share
 
 
 def _owner_open(handle):
@@ -80,7 +80,7 @@ def _speech_reservation(sock):
 
 
 def _run(handle):
-    luid, node, port, key, link, share = _receive(handle)
+    version, luid, node, port, key, link, share = _receive(handle)
     with socket.fromshare(share) as sock:
         sock.set_inheritable(False)
         if sock.getsockname()[1] != port or not sock.getsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE):
@@ -89,7 +89,7 @@ def _run(handle):
         # CPython 3.11's win32_ver() otherwise runs cmd /c ver on speech
         # imports. Use its sys.getwindowsversion().platform_version fallback.
         platform._syscmd_ver = lambda system="": (system, "", "")
-        speech_only = luid == 0
+        speech_only = version in (b"BBS1", b"BBT1")
         if speech_only:
             _speech_reservation(sock)
         else:
@@ -116,7 +116,10 @@ def _run(handle):
                 if speech_only:
                     import boubou_speech
 
-                    boubou_speech.serve_speech(sock, stop, root / "tts", key)
+                    if version == b"BBS1":
+                        boubou_speech.serve_speech(sock, stop, root / "tts", key)
+                    else:
+                        boubou_speech.serve_transcription(sock, stop, root / "stt", key)
                 else:
                     boubou_realtime.serve(
                         sock, stop, server_dir=root / "llm", model_dir=root / "model",
