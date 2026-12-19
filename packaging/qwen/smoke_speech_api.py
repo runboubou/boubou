@@ -52,7 +52,7 @@ def inventory(cache, expected):
     require(root.is_dir() and not root.is_symlink() and not root.parent.is_symlink(), "model cache is missing or unsafe")
     files, _ = shared.walk(root)
     files = {f"hub/{path}": info for path, info in files.items()}
-    require(set(files) == set(expected), "model inventory differs from the three pinned Pocket files")
+    require(set(files) == set(expected), "model inventory differs from the expected pinned files")
     result = {}
     for path, (size, digest) in expected.items():
         info = files[path]

@@ -47,6 +47,7 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
         Refusal::UnsupportedProfile { .. } => &[VOICES, SPEECH, TRANSCRIPTIONS, REALTIME],
         Refusal::TranscriptionOnly | Refusal::VoiceAccessDenied => &[VOICES, SPEECH, REALTIME],
         Refusal::SpeechOnly => &[TRANSCRIPTIONS, REALTIME],
+        Refusal::SpeechTranscriptionOnly => &[REALTIME],
         Refusal::Framing
         | Refusal::BodyTooLarge
         | Refusal::UploadTimeout
@@ -75,6 +76,7 @@ fn refusals() -> Vec<Refusal> {
         Refusal::UnsupportedProfile { require_key: false },
         Refusal::TranscriptionOnly,
         Refusal::SpeechOnly,
+        Refusal::SpeechTranscriptionOnly,
         Refusal::Busy,
         Refusal::QueueFull,
         Refusal::QueueTimeout,
@@ -100,6 +102,7 @@ fn refusals() -> Vec<Refusal> {
             | Refusal::UnsupportedProfile { .. }
             | Refusal::TranscriptionOnly
             | Refusal::SpeechOnly
+            | Refusal::SpeechTranscriptionOnly
             | Refusal::Busy
             | Refusal::QueueFull
             | Refusal::QueueTimeout
@@ -486,6 +489,45 @@ fn discovery_and_lists_match_their_schemas() {
             crate::modular::POCKET_SPEECH_PROFILE
         );
         assert!(capabilities["transcription"].is_null());
+        assert!(capabilities["realtime"].is_null());
+        check("Capabilities", &capabilities);
+    }
+    let mut speech = offers("127.0.0.1:1".parse().unwrap()).unwrap();
+    speech.profile.id = crate::modular::POCKET_SPEECH_PROFILE;
+    speech.voices = Some(crate::modular::voices(speech.profile.id, None));
+    let mut transcription = offers("127.0.0.1:2".parse().unwrap()).unwrap();
+    transcription.profile.id = crate::modular::WHISPER_PROFILE;
+    for (speech_ready, transcription_ready) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let mut s = offers(speech.address).unwrap();
+        s.profile.id = speech.profile.id;
+        s.voices = speech.voices.clone();
+        let mut t = offers(transcription.address).unwrap();
+        t.profile.id = transcription.profile.id;
+        if !speech_ready {
+            s.reservation = Weak::new();
+        }
+        if !transcription_ready {
+            t.reservation = Weak::new();
+        }
+        let capabilities = s.combined_capabilities(&t, "idle");
+        assert_eq!(
+            capabilities["state"],
+            if speech_ready && transcription_ready {
+                "idle"
+            } else {
+                "unavailable"
+            }
+        );
+        assert_eq!(capabilities["speech"]["ready"], speech_ready);
+        assert_eq!(capabilities["transcription"]["ready"], transcription_ready);
+        assert_eq!(capabilities["components"]["stt"], "whisper-large-v3-turbo");
+        assert_eq!(
+            capabilities["components"]["tts"],
+            crate::modular::POCKET_SPEECH_PROFILE
+        );
+        assert!(capabilities["components"]["llm"].is_null());
         assert!(capabilities["realtime"].is_null());
         check("Capabilities", &capabilities);
     }

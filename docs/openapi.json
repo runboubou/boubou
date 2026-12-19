@@ -2861,7 +2861,7 @@
           },
           "llm": {
             "type": ["string", "null"],
-            "description": "Null when the language model is unloaded in transcription-only or speech-only mode."
+            "description": "Null when the language model is unloaded in transcription-only, speech-only, or combined speech and transcription mode."
           },
           "tts": {
             "type": ["string", "null"],

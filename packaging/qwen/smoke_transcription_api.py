@@ -72,7 +72,7 @@ def package(executable):
     raise SmokeError("missing candidate Apple Silicon platform package")
 
 
-def selected_models(manifest):
+def selected_models(manifest, *, receipts=False):
     require(isinstance(manifest, list), "invalid model manifest")
     selected = {}
     for item in manifest:
@@ -91,7 +91,7 @@ def selected_models(manifest):
         parts = PurePosixPath(path)
         require(not parts.is_absolute() and parts.parts and parts.parts[0] == "hub" and all(part not in ("", ".", "..") for part in path.split("/")), "unsafe model path")
         require(path not in selected and isinstance(item.get("size"), int) and item["size"] > 0 and re.fullmatch(r"[0-9a-f]{64}", item.get("sha256", "")), "invalid or duplicate model record")
-        selected[path] = item["size"]
+        selected[path] = (item["size"], item["sha256"]) if receipts else item["size"]
     require(len(selected) == 10, "manifest must select exactly ten STT files")
     return selected
 
@@ -228,6 +228,10 @@ def exercise(port, key, wav):
         require((error.get("error") or {}).get("code") == "unsupported_profile", "disabled route returned the wrong error")
     status, _ = http(port, "GET", "/")
     require(status == 404, "phone page is unexpectedly available")
+    transcribe(port, key, wav)
+
+
+def transcribe(port, key, wav):
     boundary = b"boubou-synthetic-test"
     payload = (b"--" + boundary + b'\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\nContent-Type: audio/wav\r\n\r\n' + wav + b"\r\n--" + boundary + b"--\r\n")
     result = json_response(port, "POST", "/v1/audio/transcriptions", 200, key, payload, {"Content-Type": "multipart/form-data; boundary=boubou-synthetic-test"})

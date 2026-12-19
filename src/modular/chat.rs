@@ -198,6 +198,7 @@ exec "$@" </dev/null
             LaunchMode::PositionalAddress,
             patience,
             stopped,
+            || Ok(()),
         )?;
         let session = Session::connect(
             stream,
@@ -214,7 +215,29 @@ exec "$@" </dev/null
         patience: Duration,
         stopped: &AtomicBool,
     ) -> Result<Self> {
-        Self::start_private(command, patience, stopped, PrivateApi::Transcription)
+        Self::start_private(
+            command,
+            patience,
+            stopped,
+            PrivateApi::Transcription,
+            || Ok(()),
+        )
+    }
+
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+    pub(super) fn start_transcription_while(
+        command: Command,
+        patience: Duration,
+        stopped: &AtomicBool,
+        health: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        Self::start_private(
+            command,
+            patience,
+            stopped,
+            PrivateApi::Transcription,
+            health,
+        )
     }
 
     #[allow(
@@ -226,7 +249,7 @@ exec "$@" </dev/null
         patience: Duration,
         stopped: &AtomicBool,
     ) -> Result<Self> {
-        Self::start_private(command, patience, stopped, PrivateApi::Speech)
+        Self::start_private(command, patience, stopped, PrivateApi::Speech, || Ok(()))
     }
 
     fn start_private(
@@ -234,6 +257,7 @@ exec "$@" </dev/null
         patience: Duration,
         stopped: &AtomicBool,
         api: PrivateApi,
+        health: impl FnMut() -> Result<()>,
     ) -> Result<Self> {
         let channel = Channel::new(&mut command)?;
         let (server, _) = Self::spawn(
@@ -242,6 +266,7 @@ exec "$@" </dev/null
             LaunchMode::Private(api),
             patience,
             stopped,
+            health,
         )?;
         Ok(server)
     }
@@ -279,6 +304,7 @@ exec "$@" </dev/null
             LaunchMode::PositionalAddress,
             patience,
             stopped,
+            || Ok(()),
         )
     }
 
@@ -289,6 +315,7 @@ exec "$@" </dev/null
         mode: LaunchMode,
         patience: Duration,
         stopped: &AtomicBool,
+        mut health: impl FnMut() -> Result<()>,
     ) -> Result<(Self, TcpStream)> {
         let progress = crate::progress::Progress::new("Starting the local voice engine", None);
         let address = match &channel {
@@ -354,6 +381,7 @@ exec "$@" </dev/null
         ));
         loop {
             crate::check_cancel(stopped)?;
+            health()?;
             server.check()?;
             // The port opens once the models are loaded.
             let probe_deadline = match mode {
@@ -385,6 +413,7 @@ exec "$@" </dev/null
                 if ready {
                     if matches!(mode, LaunchMode::Private(_)) {
                         crate::check_cancel(stopped)?;
+                        health()?;
                         ensure!(
                             Instant::now() < deadline,
                             "The modular voice runner did not become ready within {} seconds.{}",
@@ -1098,6 +1127,7 @@ time.sleep(20)
                 LaunchMode::PositionalAddress,
                 TIMEOUT * 2,
                 &AtomicBool::new(false),
+                || Ok(()),
             )
             .unwrap();
             let _ready = TcpStream::connect(std::env::var(OBSERVER).unwrap()).unwrap();
@@ -1725,6 +1755,7 @@ with listener.accept()[0] as probe, probe.makefile("rb") as request:
                 LaunchMode::PositionalAddress,
                 Duration::from_secs(10),
                 &stopped,
+                || Ok(()),
             )
             .unwrap();
             let error = Session::connect(

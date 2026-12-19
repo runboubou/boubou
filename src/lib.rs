@@ -65,6 +65,8 @@ struct Cli {
 enum ServeApis {
     Transcription,
     Speech,
+    #[value(name = "speech,transcription", alias = "transcription,speech")]
+    SpeechTranscription,
 }
 
 #[derive(Subcommand)]
@@ -117,8 +119,8 @@ enum Action {
     Serve {
         #[arg(value_parser = profiles::value_parser())]
         model: profiles::Model,
-        /// Serve only transcription or speech on Apple Silicon, using the corresponding locked preset.
-        /// Speech uses pocket-tts:english_2026-10 with the default Alba voice.
+        /// Serve only speech, transcription, or both on Apple Silicon with the locked preset.
+        /// Speech and the combined mode use pocket-tts:english_2026-10 with the default Alba voice.
         #[arg(long, value_enum)]
         apis: Option<ServeApis>,
         /// Use cached assets only. Never download or check for updates.
@@ -681,6 +683,9 @@ fn run() -> Result<()> {
                         modular::serve_transcription(&cache, offline, &door, &stopped)
                     }
                     ServeApis::Speech => modular::serve_speech(&cache, offline, &door, &stopped),
+                    ServeApis::SpeechTranscription => {
+                        modular::serve_speech_transcription(&cache, offline, &door, &stopped)
+                    }
                 };
                 return result.or_else(|error| {
                     if error.is::<Cancelled>() {
@@ -787,6 +792,7 @@ fn validate_serve_apis(cli: &Cli, apple_silicon: bool) -> Result<()> {
     let (name, profile) = match api {
         ServeApis::Transcription => ("transcription", modular::WHISPER_PROFILE),
         ServeApis::Speech => ("speech", modular::POCKET_SPEECH_PROFILE),
+        ServeApis::SpeechTranscription => ("speech,transcription", modular::POCKET_SPEECH_PROFILE),
     };
     ensure!(
         apple_silicon,
@@ -1538,7 +1544,6 @@ mod tests {
         );
         for args in [
             vec!["--apis", "invalid"],
-            vec!["--apis", "transcription,speech"],
             vec!["--apis", "transcription", "--apis", "transcription"],
             vec!["--apis"],
         ] {
@@ -1664,7 +1669,6 @@ mod tests {
             );
         }
         for args in [
-            vec!["--apis", "speech,transcription"],
             vec!["--apis", "speech", "--apis", "speech"],
             vec!["--apis", "unknown"],
         ] {
@@ -1676,6 +1680,89 @@ mod tests {
             } else {
                 vec!["--stt", "whisper", arg]
             };
+            assert!(
+                validate_serve_apis(&parse(&args).unwrap(), true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("before pipeline")
+            );
+        }
+    }
+
+    #[test]
+    fn speech_transcription_api_cli_validation() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                ["boubou", "serve", profiles::DEFAULT.id]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        for args in [
+            vec!["--apis", "speech,transcription"],
+            vec!["--apis", "transcription,speech"],
+            vec!["--apis=speech,transcription"],
+            vec!["--apis=transcription,speech"],
+        ] {
+            let mut cli = parse(&args).unwrap();
+            assert!(
+                validate_serve_apis(&cli, false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--apis speech,transcription")
+            );
+            assert!(
+                validate_serve_apis(&cli, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(modular::POCKET_SPEECH_PROFILE)
+            );
+            let Some(Action::Serve { model, apis, .. }) = &mut cli.command else {
+                unreachable!()
+            };
+            assert_eq!(*apis, Some(ServeApis::SpeechTranscription));
+            *model = profiles::Model::Modular(modular::POCKET_SPEECH_PROFILE);
+            assert!(validate_serve_apis(&cli, true).is_ok());
+        }
+        for args in [
+            vec![
+                "--apis",
+                "speech,transcription",
+                "--apis",
+                "speech,transcription",
+            ],
+            vec!["--apis", ""],
+            vec!["--apis", "speech,speech"],
+            vec!["--apis", "transcription,transcription"],
+            vec!["--apis", "speech,transcription,realtime"],
+            vec!["--apis", "speech,,transcription"],
+            vec!["--apis", "realtime,speech"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        for args in [
+            vec!["--voice", "alba"],
+            vec!["--language", "en"],
+            vec!["--decision-model"],
+            vec!["--stt", "whisper"],
+        ] {
+            let mut cli =
+                parse(&[&["--apis", "transcription,speech"][..], &args].concat()).unwrap();
+            let Some(Action::Serve { model, .. }) = &mut cli.command else {
+                unreachable!()
+            };
+            *model = profiles::Model::Modular(modular::POCKET_SPEECH_PROFILE);
+            assert!(
+                validate_serve_apis(&cli, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--apis speech,transcription cannot use")
+            );
+        }
+        for args in [
+            vec!["--stt", "whisper", "--apis", "speech,transcription"],
+            vec!["--stt", "whisper", "--apis=transcription,speech"],
+        ] {
             assert!(
                 validate_serve_apis(&parse(&args).unwrap(), true)
                     .unwrap_err()
