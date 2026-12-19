@@ -441,6 +441,37 @@ fn speech_expected(index: &Index) -> Result<Tree<'_>> {
     Ok(tree)
 }
 
+fn transcription_expected(index: &Index) -> Result<Tree<'_>> {
+    let tree = expected_for(index, "transcription", &["py", "stt"])?;
+    let required = [
+        "py/pythonw.exe",
+        "stt/manifest.json",
+        "stt/model.safetensors",
+        "stt/tokenizer.model",
+    ];
+    ensure!(
+        required
+            .iter()
+            .all(|path| matches!(tree.get(path), Some(Some(_))))
+    );
+    ensure!(
+        index
+            .entries
+            .iter()
+            .filter(|entry| entry.path.starts_with("stt/"))
+            .count()
+            == 3
+    );
+    Ok(tree)
+}
+
+#[derive(Clone, Copy)]
+enum IndexProfile {
+    T1,
+    Speech,
+    Transcription,
+}
+
 pub(crate) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
     runner_until(root, index, pin, || Ok(()))
 }
@@ -451,7 +482,7 @@ pub(super) fn runner_until(
     pin: &str,
     check: impl Fn() -> Result<()>,
 ) -> Result<usize> {
-    verify_until(root, index, pin, check, false)
+    verify_until(root, index, pin, check, IndexProfile::T1)
 }
 
 pub(super) fn speech_until(
@@ -460,7 +491,16 @@ pub(super) fn speech_until(
     pin: &str,
     check: impl Fn() -> Result<()>,
 ) -> Result<usize> {
-    verify_until(root, index, pin, check, true)
+    verify_until(root, index, pin, check, IndexProfile::Speech)
+}
+
+pub(super) fn transcription_until(
+    root: &Path,
+    index: &Path,
+    pin: &str,
+    check: impl Fn() -> Result<()>,
+) -> Result<usize> {
+    verify_until(root, index, pin, check, IndexProfile::Transcription)
 }
 
 fn verify_until(
@@ -468,7 +508,7 @@ fn verify_until(
     index: &Path,
     pin: &str,
     check: impl Fn() -> Result<()>,
-    speech: bool,
+    profile: IndexProfile,
 ) -> Result<usize> {
     check()?;
     ensure!(
@@ -496,19 +536,25 @@ fn verify_until(
     check()?;
     let index: Index =
         serde_json::from_slice(&bytes).context(Unverified("Cannot parse the T1 index."))?;
-    let tree = if speech {
-        speech_expected(&index).context(Unverified("Invalid speech index."))?
-    } else {
-        expected(&index).context(Unverified("Invalid T1 index."))?
+    let tree = match profile {
+        IndexProfile::T1 => expected(&index).context(Unverified("Invalid T1 index."))?,
+        IndexProfile::Speech => {
+            speech_expected(&index).context(Unverified("Invalid speech index."))?
+        }
+        IndexProfile::Transcription => {
+            transcription_expected(&index).context(Unverified("Invalid transcription index."))?
+        }
     };
     #[cfg(windows)]
     local(root).context(Unverified("Expected a local T1 runner."))?;
     let result = check_tree(root, tree, &check);
     check()?;
-    result.context(Unverified(if speech {
-        "The installed speech runner does not match the index."
-    } else {
-        "The installed T1 runner does not match the index."
+    result.context(Unverified(match profile {
+        IndexProfile::T1 => "The installed T1 runner does not match the index.",
+        IndexProfile::Speech => "The installed speech runner does not match the index.",
+        IndexProfile::Transcription => {
+            "The installed transcription runner does not match the index."
+        }
     }))?;
     Ok(index.entries.len())
 }

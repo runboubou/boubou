@@ -42,6 +42,17 @@ impl Adapter {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SelectedMode {
+    Speech,
+    Transcription,
+}
+
+enum Launch {
+    Realtime(Adapter),
+    Selected(SelectedMode),
+}
+
 // Borrow credentials for this launch only. Never include these in diagnostics.
 pub(crate) struct Endpoint {
     pub(crate) address: SocketAddr,
@@ -73,9 +84,12 @@ impl Endpoint {
         bytes
     }
 
-    fn speech_handoff(&self, share: [u8; 628]) -> [u8; 739] {
+    fn selected_handoff(&self, mode: SelectedMode, share: [u8; 628]) -> [u8; 739] {
         let mut bytes = [0; 739];
-        bytes[..4].copy_from_slice(b"BBS1");
+        bytes[..4].copy_from_slice(match mode {
+            SelectedMode::Speech => b"BBS1",
+            SelectedMode::Transcription => b"BBT1",
+        });
         bytes[13..15].copy_from_slice(&self.address.port().to_le_bytes());
         bytes[15..79].copy_from_slice(self.runner_key.as_bytes());
         bytes[111..].copy_from_slice(&share);
@@ -165,20 +179,28 @@ impl Owner {
                 link || verify::decision_until(dir, &super::decision::package(), check).is_ok()
             })
             .and_then(|dir| verify::DecisionTarget::new(dir).ok());
-        self.start_verified(&root, decision, link, cancelled, || select().map(Some))
+        self.start_verified(&root, decision, link, cancelled, || {
+            select().map(Launch::Realtime)
+        })
     }
 
-    pub(crate) fn start_speech(
+    pub(crate) fn start_selected(
         &mut self,
         root: &Path,
         index: &Path,
         pin: &str,
         cancelled: Arc<AtomicBool>,
+        mode: SelectedMode,
     ) -> Result<()> {
         ensure!(self.running.is_none(), "The T1 runner is already started.");
         let root = absolute(root)?;
-        verify::speech_until(&root, &absolute(index)?, pin, || check_startup(&cancelled))?;
-        self.start_verified(&root, None, false, cancelled, || Ok(None))
+        let index = absolute(index)?;
+        let check = || check_startup(&cancelled);
+        match mode {
+            SelectedMode::Speech => verify::speech_until(&root, &index, pin, check)?,
+            SelectedMode::Transcription => verify::transcription_until(&root, &index, pin, check)?,
+        };
+        self.start_verified(&root, None, false, cancelled, || Ok(Launch::Selected(mode)))
     }
 
     fn start_verified(
@@ -187,7 +209,7 @@ impl Owner {
         decision: Option<verify::DecisionTarget>,
         link: bool,
         cancelled: Arc<AtomicBool>,
-        select: impl FnOnce() -> Result<Option<Adapter>>,
+        select: impl FnOnce() -> Result<Launch>,
     ) -> Result<()> {
         check_startup(&cancelled)?;
         let socket = Reservation::new()?;
@@ -469,18 +491,18 @@ impl Running {
         socket: Reservation,
         endpoint: Endpoint,
         cancelled: Arc<AtomicBool>,
-        select: impl FnOnce() -> Result<Option<Adapter>>,
+        select: impl FnOnce() -> Result<Launch>,
     ) -> Result<Self> {
         check_startup(&cancelled)?;
-        let adapter = select()?;
+        let launch = select()?;
         check_startup(&cancelled)?;
         let (process, pid, mut control) =
             job.spawn(root, decision.as_ref().map(verify::DecisionTarget::root))?;
         let share = socket.duplicate(pid)?;
-        let speech = adapter.is_none();
-        let record = match adapter {
-            Some(adapter) => endpoint.handoff(adapter, share),
-            None => endpoint.speech_handoff(share),
+        let speech = matches!(launch, Launch::Selected(_));
+        let record = match launch {
+            Launch::Realtime(adapter) => endpoint.handoff(adapter, share),
+            Launch::Selected(mode) => endpoint.selected_handoff(mode, share),
         };
         check_startup(&cancelled)?;
         ensure!(

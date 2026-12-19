@@ -84,6 +84,60 @@ fn valid_speech(value: Value) -> bool {
 }
 
 #[test]
+fn transcription_index_requires_exact_stt_files_and_profile() {
+    assert!(
+        transcription_until(Path::new("."), Path::new("absent"), "", || anyhow::bail!(
+            "cancelled"
+        ))
+        .is_err()
+    );
+    let mut good = speech_index();
+    good["profile"] = json!("transcription");
+    let entries = good["entries"].as_array_mut().unwrap();
+    entries.retain(|entry| !entry["path"].as_str().unwrap().starts_with("tts/"));
+    for path in [
+        "stt/manifest.json",
+        "stt/model.safetensors",
+        "stt/tokenizer.model",
+    ] {
+        let mut entry = entries[0].clone();
+        entry["path"] = json!(path);
+        entries.push(entry);
+    }
+    recalculate(&mut good);
+    let valid_transcription = |value: Value| {
+        serde_json::from_value::<Index>(value)
+            .is_ok_and(|index| transcription_expected(&index).is_ok())
+    };
+    assert!(valid_transcription(good.clone()));
+    assert!(!valid_speech(good.clone()));
+    for missing in [
+        "py/pythonw.exe",
+        "stt/manifest.json",
+        "stt/model.safetensors",
+        "stt/tokenizer.model",
+    ] {
+        let mut changed = good.clone();
+        changed["entries"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|entry| entry["path"] != missing);
+        recalculate(&mut changed);
+        assert!(!valid_transcription(changed), "{missing}");
+    }
+    for extra in ["stt/extra", "stt/nested/extra", "tts/extra", "llm/extra"] {
+        let mut changed = good.clone();
+        let mut entry = changed["entries"][0].clone();
+        entry["path"] = json!(extra);
+        changed["entries"].as_array_mut().unwrap().push(entry);
+        recalculate(&mut changed);
+        assert!(!valid_transcription(changed), "{extra}");
+    }
+    good["profile"] = json!("speech");
+    assert!(!valid_transcription(good));
+}
+
+#[test]
 fn speech_index_requires_only_the_complete_pinned_component_shapes() {
     let good = speech_index();
     assert!(valid_speech(good.clone()));

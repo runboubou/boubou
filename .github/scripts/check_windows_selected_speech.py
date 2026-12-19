@@ -28,6 +28,7 @@ from pathlib import Path, PurePosixPath
 SOURCE = Path(__file__).resolve().parents[2] / "packaging" / "qwen" / "windows"
 sys.path.insert(0, str(SOURCE))
 import build_archive
+import parakeet
 import pocket
 
 MAX_AUDIO = 12 * 1024 * 1024
@@ -118,16 +119,20 @@ def inventory(directory):
     return result
 
 
-def unpack(pair, root):
+def unpack(pair, root, *, profile="speech"):
+    require(profile in ("speech", "transcription"), "unexpected index profile")
     index_bytes = (pair / "index.json").read_bytes()
     index = json.loads(index_bytes)
-    require(index["version"] == 1 and index["profile"] == "speech", "unexpected index profile")
+    require(index["version"] == 1 and index["profile"] == profile, "unexpected index profile")
     entries = index["entries"]
     names = [entry["path"] for entry in entries]
-    require(len(names) == len(set(names)) and {n.split("/", 1)[0] for n in names} == {"py", "tts"},
+    component = "tts" if profile == "speech" else "stt"
+    require(len(names) == len(set(names)) and {n.split("/", 1)[0] for n in names} == {"py", component},
             "unexpected index components")
-    require("py/pythonw.exe" in names and {n for n in names if n.startswith("tts/")} ==
-            {"tts/" + name for name in pocket.FILES}, "unexpected speech index")
+    selected = ({"tts/" + name for name in pocket.FILES} if profile == "speech" else
+                {"stt/manifest.json", "stt/model.safetensors", "stt/tokenizer.model"})
+    require("py/pythonw.exe" in names and {n for n in names if n.startswith(component + "/")} == selected,
+            "unexpected speech index" if profile == "speech" else "unexpected transcription index")
     for entry in entries:
         parts = entry["path"].split("/")
         require(len(parts) >= 2 and all(part not in ("", ".", "..") and
@@ -135,6 +140,8 @@ def unpack(pair, root):
         if entry["path"].startswith("tts/"):
             _, _, size, digest = pocket.FILES[parts[-1]]
             require(entry["size"] == size and entry["sha256"] == digest, "wrong Pocket index pin")
+        elif entry["path"].startswith("stt/") and parts[-1] in parakeet.SHA256:
+            require(entry["sha256"] == parakeet.SHA256[parts[-1]], "wrong Parakeet index pin")
     archive_path = pair / "runner.tar.gz"
     with archive_path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -161,12 +168,12 @@ def unpack(pair, root):
     return hashlib.sha256(index_bytes).hexdigest()
 
 
-def response(port, method, path, *, key=None, body=None):
+def response(port, method, path, *, key=None, body=None, content_type="application/json"):
     headers = {"Connection": "close"}
     if key is not None:
         headers["Authorization"] = "Bearer " + key
     if body is not None:
-        headers["Content-Type"] = "application/json"
+        headers["Content-Type"] = content_type
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
     try:
         conn.request(method, path, body=body, headers=headers)
@@ -212,6 +219,7 @@ def exercise(port, key, *, stream):
                 frames = wav.readframes(wav.getnframes())
         require(frames and len(frames) % 2 == 0 and any(abs(value[0]) > 32 for value in struct.iter_unpack("<h", frames)),
                 "speech audio is empty or silent")
+        return None if stream else audio
 
 
 class AclCheckFailed(FixtureError):
@@ -350,9 +358,9 @@ def allocated_console():
     return True
 
 
-def run_service(exe, root, index, pin, temp, *, offline):
+def run_service(exe, root, index, pin, temp, *, offline, apis="speech", callback=exercise):
     phase = "offline" if offline else "cold"
-    args = [str(exe), "serve", "pocket-tts:english_2026-10", "--apis", "speech", "--headless",
+    args = [str(exe), "serve", "pocket-tts:english_2026-10", "--apis", apis, "--headless",
             "--local", "--require-key", "--runner", str(root), "--index", str(index), "--index-sha256", pin]
     if offline:
         args.append("--offline")
@@ -372,7 +380,7 @@ def run_service(exe, root, index, pin, temp, *, offline):
             check_acl(key_path)
             data = key_path.read_bytes()
             require(re.fullmatch(rb"[0-9a-f]{64}\n", data) is not None, "invalid API key file")
-        exercise(port, data[:-1].decode("ascii"), stream=offline)
+        result = callback(port, data[:-1].decode("ascii"), stream=offline)
         with stage(f"{phase} Ctrl+Break"):
             process.send_signal(signal.CTRL_BREAK_EVENT)
             require(process.wait(timeout=30) == 0, "service did not stop cleanly")
@@ -397,6 +405,7 @@ def run_service(exe, root, index, pin, temp, *, offline):
             if not failed:
                 raise
     require(graceful, "service shutdown was not verified")
+    return result
 
 
 def main():
@@ -404,6 +413,7 @@ def main():
     parser.add_argument("exe", type=Path)
     parser.add_argument("python", type=Path)
     parser.add_argument("pocket", type=Path)
+    parser.add_argument("--save-wav", type=Path, help="New file for the synthetic cold WAV")
     args = parser.parse_args()
     require(sys.platform == "win32", "Windows is required")
     require(all(p.is_absolute() for p in (args.exe, args.python, args.pocket)), "absolute inputs required")
@@ -450,7 +460,11 @@ def main():
                                      timeout=60, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
                 require(bad.returncode != 0 and b"Ready:" not in bad.stdout, "invalid index was accepted")
             for offline in (False, True):
-                run_service(args.exe, root, pair / "index.json", pin, temp, offline=offline)
+                audio = run_service(args.exe, root, pair / "index.json", pin, temp, offline=offline)
+                if not offline and args.save_wav is not None:
+                    with stage("save synthetic WAV"):
+                        with args.save_wav.open("xb") as output:
+                            output.write(audio)
                 with stage("offline inventory" if offline else "cold inventory"):
                     require(inventory(root / "tts") == before, "Pocket inventory changed")
                 print("offline PCM and cleanup passed" if offline else "WAV and cleanup passed", flush=True)

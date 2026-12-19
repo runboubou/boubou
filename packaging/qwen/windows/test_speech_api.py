@@ -67,6 +67,33 @@ class SpeechAppTest(unittest.TestCase):
                 private_app.assert_not_called()
 
 
+class TranscriptionAppTest(unittest.TestCase):
+    def test_loads_cpu_model_and_passes_recognizer(self):
+        model = Mock()
+        model.transcribe.return_value = " recognized "
+        factory = Mock(return_value=object())
+        threads = Mock()
+        loader = Mock(return_value=model)
+        modules = {
+            "torch": SimpleNamespace(set_num_threads=threads),
+            "parakeet": SimpleNamespace(load_model=loader),
+            "boubou_voice": SimpleNamespace(_private_transcription_app=factory),
+        }
+        with patch.object(boubou_speech, "check_redist") as redist, \
+             patch.object(boubou_speech, "_prepare_torch") as setup, patch.dict(sys.modules, modules):
+            result = boubou_speech.transcription_app("stt", b"key")
+        redist.assert_called_once_with(Path(sys.executable).parent)
+        setup.assert_called_once_with(Path(sys.executable).parent)
+        threads.assert_called_once_with(2)
+        loader.assert_called_once_with(Path("stt").absolute())
+        self.assertIs(result, factory.return_value)
+        key, recognize = factory.call_args.args
+        self.assertEqual(key, b"key")
+        samples = object()
+        self.assertEqual(recognize(samples), ("recognized", None))
+        model.transcribe.assert_called_once_with(samples)
+
+
 class PublicSpeechTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.calls = []
@@ -268,6 +295,49 @@ class PublicSpeechTest(unittest.IsolatedAsyncioTestCase):
         app = boubou_speech.public_speech_app(lifespan, b"synthetic-key", 12345)
         await app({"type": "lifespan"}, None, send)
         self.assertEqual(observed, ["lifespan"])
+
+
+class PublicTranscriptionTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.calls = []
+
+        async def private(scope, receive, send):
+            self.calls.append((scope, await receive()))
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"recognized"})
+
+        self.app = boubou_speech.public_transcription_app(private, b"synthetic-key", 12345)
+
+    request = PublicSpeechTest.request
+
+    async def test_transcription_admission_discovery_and_limits(self):
+        good = [(b"authorization", b"Bearer synthetic-key")]
+        path = "/v1/audio/transcriptions"
+        response, reads = await self.request(path, method="POST")
+        self.assertEqual(response[0]["status"], 401)
+        self.assertFalse(reads)
+        response, _ = await self.request("/v1/capabilities", headers=good)
+        result = json.loads(response[1]["body"])
+        self.assertEqual(result["components"], {"stt": "parakeet-tdt-0.6b-v3", "llm": None, "tts": None})
+        self.assertEqual(result["transcription"]["max_body_bytes"], 26 * 1024 * 1024)
+        self.assertIsNone(result["speech"])
+        self.assertIsNone(result["realtime"])
+        for method, disabled in (("GET", "/v1/audio/voices"), ("POST", "/v1/audio/speech"),
+                                 ("GET", "/v1/realtime")):
+            response, reads = await self.request(disabled, method=method, headers=good)
+            self.assertEqual(response[0]["status"], 400)
+            self.assertEqual(json.loads(response[1]["body"])["error"]["code"], "unsupported_profile")
+            self.assertFalse(reads)
+        response, _ = await self.request(path, method="POST", headers=good, body=b"multipart")
+        self.assertEqual(response[0]["status"], 200)
+        scope, body = self.calls.pop()
+        self.assertIn((b"boubou-runner-key", b"synthetic-key"), scope["headers"])
+        self.assertNotIn((b"authorization", b"Bearer synthetic-key"), scope["headers"])
+        self.assertEqual(body["body"], b"multipart")
+        with patch.object(boubou_speech, "TRANSCRIPTION_MAX_BODY", 3):
+            response, _ = await self.request(path, method="POST", headers=good, body=b"four")
+        self.assertEqual(response[0]["status"], 413)
+        self.assertFalse(self.calls)
 
 
 class SpeechServerTest(unittest.TestCase):

@@ -30,6 +30,37 @@ member's zero-based byte `offset`, `compressed_size` and `compressed_sha256`.
 Each member contains a single regular file with its tar headers and padding.
 The final member also contains the two tar end blocks.
 
+## Build and serve transcription only
+
+On a build machine, use 64-bit Python 3.11 and the
+[Parakeet conversion dependencies](#convert-parakeet). Download the pinned
+[NeMo source](#convert-parakeet) first. The builder checks its SHA-256 and
+bootstraps the pinned private Python runtime; choose a new output directory
+with enough space for staging and the archive.
+
+```sh
+python3.11 -B packaging/qwen/windows/build_transcription_archive.py \
+  parakeet-tdt-0.6b-v3.nemo transcription
+```
+
+The archive contains only `py/` and `stt/`: the private runtime and the
+Parakeet manifest, model and tokenizer. Obtain the exact `index.json` SHA-256
+from the trusted build machine. On Windows, extract the archive to a new
+local directory with Python's safe data filter, then use that separately
+obtained digest:
+
+```powershell
+python -c "import tarfile; a=tarfile.open('transcription/runner.tar.gz'); a.extractall('runner-transcription', filter='data'); a.close()"
+$pin = Read-Host "Trusted index SHA-256"
+.\target\x86_64-pc-windows-msvc\debug\boubou.exe serve pocket-tts:english_2026-10 --apis transcription --headless --local --require-key `
+  --runner .\runner-transcription --index .\transcription\index.json --index-sha256 $pin
+```
+
+Build the CLI as described below. This installed-only service reads its
+already prepared files and does not download at startup; `--offline` is also
+accepted. It serves file transcription without speech, Realtime or a phone
+page. No public Windows download is claimed.
+
 ## Verify an installed T1 runner on Windows
 
 From the repository root in PowerShell, use Rust 1.91 or later with the x64
