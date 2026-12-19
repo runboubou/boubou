@@ -1,0 +1,77 @@
+use super::*;
+use std::time::Duration;
+
+const GAME: &str = "projectzomboid";
+const PROGRAM: &str =
+    r"C:\Program Files (x86)\Steam\steamapps\common\ProjectZomboid\ProjectZomboid64.exe";
+const SECOND: Duration = Duration::from_secs(1);
+
+/// A grant for `game` that lasts one second from the time returned.
+fn granted(game: &str) -> (Grant, Instant) {
+    let (grant, now) = (Grant::default(), Instant::now());
+    grant.set(Some((game, now + SECOND)));
+    (grant, now)
+}
+
+#[test]
+fn only_the_games_own_program_counts() {
+    let (grant, now) = granted(GAME);
+    for path in [PROGRAM, r"D:\Games\PZ\projectzomboid64.EXE"] {
+        assert!(grant.allows(now, || Some(path)), "{path}");
+    }
+    for path in [
+        "",
+        r"C:\Windows\explorer.exe",
+        r"C:\Program Files\Java\bin\java.exe",
+        r"C:\Games\PZ\ProjectZomboid32.exe",
+        r"C:\Games\PZ\NotProjectZomboid64.exe",
+        r"C:\Games\PZ\ProjectZomboid64.exe.bak",
+        r"C:\Games\ProjectZomboid64.exe\other.exe",
+    ] {
+        assert!(!grant.allows(now, || Some(path)), "{path}");
+    }
+    // Windows could not read the program in front.
+    assert!(!grant.allows(now, || None));
+}
+
+#[test]
+fn a_game_without_a_known_program_gets_no_held_speech() {
+    let (grant, now) = granted(GAME);
+    assert!(grant.allows(now, || Some(PROGRAM)));
+    for game in ["example", "", "ProjectZomboid", "projectzomboid2"] {
+        // It also ends what the game before it had.
+        grant.set(Some((GAME, now + SECOND)));
+        grant.set(Some((game, now + SECOND)));
+        assert!(!grant.allows(now, || Some(PROGRAM)), "{game}");
+    }
+}
+
+#[test]
+fn held_speech_lapses_at_its_deadline_unless_a_newer_one_replaces_it() {
+    let (grant, now) = granted(GAME);
+    let until = now + SECOND;
+    let allows = |at| grant.allows(at, || Some(PROGRAM));
+    assert!(allows(now) && allows(until - Duration::from_millis(1)));
+    assert!(!allows(until) && !allows(until + SECOND));
+    grant.set(Some((GAME, until + SECOND)));
+    assert!(allows(until) && !allows(until + SECOND));
+}
+
+#[test]
+fn held_speech_stops_at_once_when_withdrawn() {
+    let (grant, now) = granted(GAME);
+    assert!(grant.allows(now, || Some(PROGRAM)));
+    grant.set(None);
+    assert!(!grant.allows(now, || Some(PROGRAM)));
+}
+
+#[test]
+fn the_program_in_front_is_read_only_while_a_grant_lasts() {
+    let front = || -> Option<&'static str> { panic!("read the program in front") };
+    let now = Instant::now();
+    assert!(!Grant::default().allows(now, front));
+    let (grant, now) = granted(GAME);
+    assert!(!grant.allows(now + SECOND, front));
+    grant.set(None);
+    assert!(!grant.allows(now, front));
+}
