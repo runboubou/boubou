@@ -221,6 +221,21 @@ exec "$@" </dev/null
             .context("Missing private voice channel")
     }
 
+    pub(super) fn api(
+        &self,
+        voices: Option<String>,
+        profile: crate::serve::Profile,
+    ) -> Result<crate::serve::Api> {
+        let channel = self.channel()?;
+        Ok(crate::serve::Api {
+            address: self.address,
+            reservation: Arc::downgrade(&channel.socket),
+            runner_key: channel.key.clone(),
+            voices,
+            profile,
+        })
+    }
+
     /// The separate clone editor still binds its own port.
     pub(super) fn launch(
         command: Command,
@@ -667,14 +682,7 @@ pub(super) fn from_browser(
     cache: &std::path::Path,
     stopped: &AtomicBool,
 ) -> Result<()> {
-    let channel = server.channel()?;
-    let api = crate::serve::Api {
-        address: server.address,
-        reservation: Arc::downgrade(&channel.socket),
-        runner_key: channel.key.clone(),
-        voices,
-        profile,
-    };
+    let api = server.api(voices, profile)?;
     let door = crate::serve::Door::open(door, cache, crate::serve::Service::Modular(api))?;
     while let Some(guest) = door.wait(stopped, || server.check())? {
         let mut session = match server.session(false, stopped) {

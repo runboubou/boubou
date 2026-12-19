@@ -2859,10 +2859,12 @@
             "type": "string"
           },
           "llm": {
-            "type": "string"
+            "type": ["string", "null"],
+            "description": "Null when the language model is unloaded in transcription-only mode."
           },
           "tts": {
-            "type": "string"
+            "type": ["string", "null"],
+            "description": "Null when the speech synthesizer is unloaded in transcription-only mode."
           }
         },
         "additionalProperties": false

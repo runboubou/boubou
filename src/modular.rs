@@ -324,7 +324,7 @@ fn prepare_selected(
     Ok((installed, paths))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
 fn transcription_command(
     installed: &Path,
     entry: &Path,
@@ -345,11 +345,7 @@ fn transcription_command(
     command
 }
 
-#[cfg(any(target_os = "macos", test))]
-#[allow(
-    dead_code,
-    reason = "Private transcription has no production consumer yet"
-)]
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
 fn start_transcription(
     cache: &Path,
     offline: bool,
@@ -364,6 +360,39 @@ fn start_transcription(
     check_selection_host(&host, true)?;
     let command = transcription_command(&installed, &dir.join(host.entry()), cache, &paths);
     Server::start_transcription(command, Duration::from_secs(300), stopped)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn serve_transcription(
+    cache: &Path,
+    offline: bool,
+    options: &crate::serve::Options,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let mut server = start_transcription(cache, offline, stopped)?;
+    let api = server.api(
+        None,
+        crate::serve::Profile {
+            id: WHISPER_PROFILE,
+            tools: false,
+            decision_model: false,
+        },
+    )?;
+    let door = crate::serve::Door::open(options, cache, crate::serve::Service::Transcription(api))?;
+    let result = door.wait(stopped, || server.check()).map(|_| ());
+    drop(door);
+    crate::check_cancel(stopped)?;
+    result
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) fn serve_transcription(
+    _cache: &Path,
+    _offline: bool,
+    _options: &crate::serve::Options,
+    _stopped: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    anyhow::bail!("--apis transcription requires a Mac with Apple silicon.")
 }
 
 /// The checklist's download chips: speech-to-text, language model, voice and runner.
@@ -911,7 +940,7 @@ fn applies_to_any(file: &ModelFile, owner_ids: &[String]) -> bool {
 
 // Only this preset and these two revisions have an isolated Whisper receipt.
 // A pin change requires a new receipt; untagged files are not generally unnecessary.
-const WHISPER_PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
+pub(crate) const WHISPER_PROFILE: &str = "qwen3-tts:0.6b-customvoice-whisper";
 
 fn selected_model_files<'a>(
     files: &'a [ModelFile],

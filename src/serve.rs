@@ -286,24 +286,25 @@ impl Drop for Turn<'_> {
 pub enum Service {
     Liquid(&'static str),
     Modular(Api),
+    Transcription(Api),
 }
 
 impl Service {
     fn api(&self) -> Option<&Api> {
         match self {
             Self::Liquid(_) => None,
-            Self::Modular(api) => Some(api),
+            Self::Modular(api) | Self::Transcription(api) => Some(api),
         }
     }
 
     fn private_voice(&self) -> bool {
-        self.api().is_some_and(|api| api.voices.is_none())
+        matches!(self, Self::Modular(api) if api.voices.is_none())
     }
 
     fn id(&self) -> &'static str {
         match self {
             Self::Liquid(id) => id,
-            Self::Modular(api) => api.profile.id,
+            Self::Modular(api) | Self::Transcription(api) => api.profile.id,
         }
     }
 }
@@ -332,6 +333,10 @@ impl Api {
 
     /// No model probes or file I/O on discovery. A private voice hides both playback routes.
     fn capabilities(&self, state: &str) -> serde_json::Value {
+        self.capabilities_for(state, false)
+    }
+
+    fn capabilities_for(&self, state: &str, transcription_only: bool) -> serde_json::Value {
         use serde_json::json;
         let ready = self.runner_reserved();
         let state = if ready { state } else { "unavailable" };
@@ -364,7 +369,7 @@ impl Api {
             "queue": {"max_waiters": MAX_WAITING, "max_wait_seconds": QUEUE_WAIT.as_secs()},
             "speech": null, "realtime": null
         });
-        if let Some(list) = &self.voices {
+        if !transcription_only && let Some(list) = &self.voices {
             let catalog =
                 serde_json::from_str::<serde_json::Value>(list).expect("generated voice catalog");
             let first = &catalog["voices"][0]["id"];
@@ -381,6 +386,16 @@ impl Api {
                 "max_message_bytes": MAX_MESSAGE
             });
         }
+        result
+    }
+
+    fn transcription_capabilities(&self, state: &str) -> serde_json::Value {
+        let mut result = self.capabilities_for(state, true);
+        result["components"] = serde_json::json!({
+            "stt": "whisper-large-v3-turbo", "llm": null, "tts": null
+        });
+        result["speech"] = serde_json::Value::Null;
+        result["realtime"] = serde_json::Value::Null;
         result
     }
 
@@ -949,7 +964,8 @@ impl Door {
     pub fn open(options: &Options, cache: &Path, service: Service) -> Result<Self> {
         // A service listens on loopback only unless asked, so it needs no certificate or names
         // lookup.
-        let network = if options.headless {
+        let headless = options.headless || matches!(service, Service::Transcription(_));
+        let network = if headless {
             let found = network_address().filter(|_| options.lan);
             ensure!(
                 found.is_some() || !options.lan,
@@ -968,9 +984,9 @@ impl Door {
             service,
             (!options.self_signed).then_some(names::SERVICE),
             options.require_key,
-            options.headless,
+            headless,
         )?;
-        if options.headless {
+        if headless {
             let note = links.ready(profile, network, cache);
             // End a startup checklist drawn on a terminal, so it does not draw over this.
             if !progress::finish(&note) {
@@ -1797,6 +1813,7 @@ enum Refusal {
     UnsupportedProfile {
         require_key: bool,
     },
+    TranscriptionOnly,
     Busy,
     QueueFull,
     QueueTimeout,
@@ -1877,6 +1894,11 @@ impl Refusal {
                 } else {
                     "This model has no voice API. Try boubou serve kokoro:82m --local."
                 },
+            ),
+            Self::TranscriptionOnly => (
+                "400 Bad Request",
+                "unsupported_profile",
+                "This service only supports file transcription. Restart boubou serve without --apis transcription to use speech or Realtime.",
             ),
             Self::Busy => (
                 "409 Conflict",
@@ -2058,6 +2080,11 @@ fn answer(
             };
             return refuse(reason, &mut stream);
         }
+        if matches!(desk.service, Service::Transcription(_))
+            && matches!(route, Route::Voices | Route::Speech | Route::Realtime)
+        {
+            return refuse(Refusal::TranscriptionOnly, &mut stream);
+        }
         if desk.service.private_voice()
             && matches!(route, Route::Voices | Route::Speech | Route::Realtime)
         {
@@ -2078,6 +2105,9 @@ fn answer(
                 };
                 let id = match service {
                     Service::Modular(api) => return json(&api.capabilities(state).to_string()),
+                    Service::Transcription(api) => {
+                        return json(&api.transcription_capabilities(state).to_string());
+                    }
                     Service::Liquid(id) => id,
                 };
                 let snapshot = serde_json::json!({
@@ -2106,7 +2136,8 @@ fn answer(
                 Route::Voices | Route::Speech | Route::Realtime,
                 Service::Modular(Api { voices: None, .. }),
             ) => unreachable!("Refused above"),
-            (Route::Speech | Route::Transcriptions, Service::Modular(api)) => {
+            (Route::Speech | Route::Transcriptions, Service::Modular(api))
+            | (Route::Transcriptions, Service::Transcription(api)) => {
                 let end = if let Some(post) = upload::Post::new(api, path, &parsed) {
                     if post.too_large() {
                         return refuse(Refusal::BodyTooLarge, &mut stream);
@@ -2147,6 +2178,7 @@ fn answer(
                 };
             }
             (Route::Realtime, Service::Modular(api)) => api,
+            (_, Service::Transcription(_)) => unreachable!("Refused above"),
         };
         // Only ask about a robot that can use this run's Realtime voice.
         let mut early = Vec::new();
@@ -3077,6 +3109,186 @@ mod tests {
             let error = crate::Cli::try_parse_from(line.split_whitespace()).err();
             assert!(error.is_some(), "{flags}");
         }
+    }
+
+    #[test]
+    fn transcription_only_gateway_preserves_access_and_relays_uploads() {
+        for has_voices in [false, true] {
+            let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+            runner.set_nonblocking(true).unwrap();
+            let reservation = Arc::new(socket2::Socket::from(runner.try_clone().unwrap()));
+            let mut api = offers(runner.local_addr().unwrap()).unwrap();
+            api.reservation = Arc::downgrade(&reservation);
+            api.voices = has_voices.then(|| VOICES.to_owned());
+            api.profile.id = "qwen3-tts:0.6b-customvoice-whisper";
+            let cache = cache();
+            let (door, links) = Door::bind(
+                0,
+                &cache,
+                None,
+                Service::Transcription(api),
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+            let link = &links.here;
+            let public_key = key(link);
+            let host = address(link);
+            let get = |path: &str| {
+                request(
+                    link,
+                    &format!(
+                        "GET {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {public_key}\r\n\r\n"
+                    ),
+                )
+            };
+            let json = |response: &str| -> serde_json::Value {
+                assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+            };
+            assert_eq!(
+                json(&get("/v1/capabilities")),
+                serde_json::json!({
+                    "object": "boubou.capabilities", "api_version": 1, "state": "idle",
+                    "profile": "modular", "profile_id": "qwen3-tts:0.6b-customvoice-whisper",
+                    "model": MODEL,
+                    "components": {"stt": "whisper-large-v3-turbo", "llm": null, "tts": null},
+                    "transcription": {
+                        "ready": true, "input_formats": ["wav", "flac", "ogg", "mp3"],
+                        "formats": ["json", "text", "verbose_json"], "stream": false,
+                        "language_hint": false, "max_file_bytes": MAX_FILE_BYTES,
+                        "max_body_bytes": upload::MAX_TRANSCRIPTION_BODY, "max_seconds": MAX_SECONDS
+                    },
+                    "queue": {"max_waiters": MAX_WAITING, "max_wait_seconds": QUEUE_WAIT.as_secs()},
+                    "speech": null, "realtime": null
+                })
+            );
+            assert_eq!(
+                json(&get("/v1/models")),
+                serde_json::json!({"object": "list", "data": [
+                    {"id": MODEL, "object": "model", "created": 0, "owned_by": "boubou"}
+                ]})
+            );
+
+            let desk = door.desk.upgrade().unwrap();
+            let seat = desk.seat(true).unwrap();
+            for (method, path, extra) in [
+                ("GET", "/v1/audio/voices", ""),
+                ("POST", "/v1/audio/speech", "Content-Length: invalid\r\n"),
+                ("GET", "/v1/realtime", UPGRADE),
+            ] {
+                let headers = if path == "/v1/realtime" {
+                    extra.replace("localhost", host)
+                } else {
+                    format!("Host: {host}\r\n{extra}")
+                };
+                for (credential, status, code) in [
+                    ("wrong", 401, "invalid_api_key"),
+                    (public_key, 400, "unsupported_profile"),
+                ] {
+                    let response = request(
+                        link,
+                        &format!(
+                            "{method} {path} HTTP/1.1\r\n{headers}Authorization: Bearer {credential}\r\n\r\n"
+                        ),
+                    );
+                    api_refusal(&response, status, code);
+                    if status == 400 {
+                        assert!(
+                            response.contains("only supports file transcription"),
+                            "{response}"
+                        );
+                    }
+                }
+            }
+            let malformed = request(
+                link,
+                &format!(
+                    "GET /v1/realtime HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer wrong\r\n\r\n"
+                ),
+            );
+            api_refusal(&malformed, 400, "invalid_request");
+            let unauthorized = request(
+                link,
+                &format!(
+                    "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer wrong\r\nContent-Length: 0\r\n\r\n"
+                ),
+            );
+            api_refusal(&unauthorized, 401, "invalid_api_key");
+            assert!(request(link, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404 "));
+            let talk = format!("GET /talk?key={public_key} HTTP/1.1\r\n{UPGRADE}\r\n");
+            assert!(request(link, &talk).starts_with("HTTP/1.1 404 "));
+            assert_eq!(runner.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            drop(seat);
+            drop(desk);
+
+            let (sent, received) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match runner.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("fake runner accept failed: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                sent.send(fixed_post(&stream)).unwrap();
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"text\":\"ok\"}").unwrap();
+            });
+            let body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nabc\r\n--b--\r\n";
+            let response = request(
+                link,
+                &format!(
+                    "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {public_key}\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert_eq!(json(&response), serde_json::json!({"text": "ok"}));
+            let upstream =
+                String::from_utf8(received.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+            assert!(upstream.contains(&format!("Boubou-Runner-Key: {RUNNER_KEY}\r\n")));
+            assert!(!upstream.contains(public_key));
+            assert!(!upstream.to_ascii_lowercase().contains("authorization:"));
+            assert!(upstream.ends_with(body));
+            worker.join().unwrap();
+            drop(door);
+            drop(reservation);
+            fs::remove_dir_all(cache).unwrap();
+        }
+    }
+
+    #[test]
+    fn transcription_only_open_uses_headless_lifecycle_without_flag() {
+        let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        let options = Options {
+            port: 0,
+            local: false,
+            require_key: false,
+            self_signed: false,
+            headless: false,
+            lan: false,
+        };
+        let service = Service::Transcription(offers(runner.local_addr().unwrap()).unwrap());
+        let door = Door::open(&options, &cache, service).unwrap();
+        assert!(door.headless);
+        assert!(!door.approvals_active);
+        let stopped = AtomicBool::new(false);
+        let result = door.wait(&stopped, || {
+            stopped.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(result.unwrap().is_none());
+        assert!(cache.join("serve/key").is_file());
+        drop(door);
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]

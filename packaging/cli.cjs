@@ -9,6 +9,10 @@ const platform = `${process.platform}-${process.arch}`;
 // Each computer's binary comes in its own package, which npm installs beside this one.
 const native = { "darwin-arm64": "boubou-darwin-arm64", "linux-x64": "boubou-linux-x64" }[platform];
 const args = process.argv.slice(2);
+const without = (argv, option) => argv.filter((arg, i) => arg !== option && argv[i - 1] !== option && !arg.startsWith(option + "="));
+const commandArgs = without(args, "--cache-dir");
+const voiceArgs = without(commandArgs, "--voices-dir");
+const serveApis = voiceArgs[0] === "serve" && voiceArgs.some((arg) => arg === "--apis" || arg.startsWith("--apis="));
 let activeChild;
 let shutdownSignal;
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
@@ -135,12 +139,9 @@ async function selectPackage() {
   }
   // A previously updated launcher owns all future checks, including fixes to this updater.
   if (selected.directory !== __dirname) return { ...selected, checked: false };
-  const without = (argv, option) => argv.filter((arg, i) => arg !== option && argv[i - 1] !== option && !arg.startsWith(option + "="));
-  const commandArgs = without(args, "--cache-dir");
-  const voiceArgs = without(commandArgs, "--voices-dir");
   const inspecting = voiceArgs[0] === "voices" && voiceArgs.some((arg) => arg === "--inspect" || arg.startsWith("--inspect="));
   // A service never updates, even when nobody is there to be asked.
-  const service = commandArgs[0] === "serve" && commandArgs.includes("--headless");
+  const service = serveApis || (commandArgs[0] === "serve" && commandArgs.includes("--headless"));
   if (process.env.BOUBOU_NO_UPDATE_CHECK || process.env.npm_config_offline === "true" || args.includes("--offline") || commandArgs[0] === "doctor" || inspecting || service) return selected;
   // Ask npm at most once an hour, whatever its answer, so most starts never wait for the network.
   const checked = join(versions, "..", "checked");
@@ -203,7 +204,7 @@ async function main() {
     replaced ? [join(selected.directory, "cli.cjs"), ...args] : args,
     { stdio: "inherit", env: { ...env,
       BOUBOU_UPDATE_CHECKED: selected.checked === false ? "0" : "1",
-      ...(!replaced && { BOUBOU_NO_UPDATE_CHECK: "1" }),
+      ...((!replaced || serveApis) && { BOUBOU_NO_UPDATE_CHECK: "1" }),
     } });
   activeChild.once("error", (error) => {
     console.error(`Could not start boubou: ${error.message}`);

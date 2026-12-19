@@ -28,6 +28,7 @@ fn refusals() -> Vec<Refusal> {
         Refusal::InvalidKey,
         Refusal::AmbiguousCredentials,
         Refusal::UnsupportedProfile { require_key: false },
+        Refusal::TranscriptionOnly,
         Refusal::Busy,
         Refusal::QueueFull,
         Refusal::QueueTimeout,
@@ -51,6 +52,7 @@ fn refusals() -> Vec<Refusal> {
             | Refusal::InvalidKey
             | Refusal::AmbiguousCredentials
             | Refusal::UnsupportedProfile { .. }
+            | Refusal::TranscriptionOnly
             | Refusal::Busy
             | Refusal::QueueFull
             | Refusal::QueueTimeout
@@ -394,6 +396,67 @@ fn discovery_and_lists_match_their_schemas() {
         body(&request(&links.here, &text))
     };
     check("ModelList", &ask("/v1/models"));
+    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let reservation = Arc::new(socket2::Socket::from(runner.try_clone().unwrap()));
+    let mut transcription = offers(runner.local_addr().unwrap()).unwrap();
+    transcription.reservation = Arc::downgrade(&reservation);
+    transcription.voices = None;
+    transcription.profile.id = crate::modular::WHISPER_PROFILE;
+    let cache = super::cache();
+    let (door, links) = Door::bind(
+        0,
+        &cache,
+        None,
+        Service::Transcription(transcription),
+        None,
+        true,
+        true,
+    )
+    .unwrap();
+    let key = super::key(&links.here);
+    let response = request(
+        &links.here,
+        &format!("GET /v1/capabilities HTTP/1.1\r\nAuthorization: Bearer {key}\r\n\r\n"),
+    );
+    let capabilities = body(&response);
+    assert_eq!(capabilities["components"]["stt"], "whisper-large-v3-turbo");
+    assert!(capabilities["components"]["llm"].is_null());
+    assert!(capabilities["components"]["tts"].is_null());
+    check("Capabilities", &capabilities);
+    for (path, method, headers) in [
+        ("/audio/voices", "get", ""),
+        ("/audio/speech", "post", "Content-Length: 0\r\n"),
+        ("/realtime", "get", UPGRADE),
+    ] {
+        let response = request(
+            &links.here,
+            &format!(
+                "{} /v1{path} HTTP/1.1\r\n{headers}Authorization: Bearer {key}\r\n\r\n",
+                method.to_ascii_uppercase()
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        let error: Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(error["error"]["code"], "unsupported_profile");
+        let documented = &spec["paths"][path][method]["responses"]["400"];
+        assert!(
+            documented["x-boubou-codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|code| code == "unsupported_profile")
+        );
+        conforms(
+            &spec,
+            &documented["content"]["application/json"]["schema"],
+            &error,
+            path,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    }
+    drop(door);
+    fs::remove_dir_all(cache).unwrap();
     // The door lists the catalog it is given. The catalogs serve gives it come from here.
     let ryan = ("Ryan".to_owned(), "de");
     for (id, voice) in [
