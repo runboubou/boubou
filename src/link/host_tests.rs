@@ -1121,10 +1121,20 @@ fn an_old_file_opens_nothing_until_a_game_writes_to_it() {
             .open(mailbox.0.join("to_boubou.txt"))
             .and_then(|file| file.set_modified(SystemTime::now() - 2 * SILENT))
             .unwrap();
+        let left_for_game = mailbox.0.join("to_game.json");
+        fs::write(&left_for_game, "[{}]\n").unwrap();
         let (mut game, mut host) = waiting(&mailbox);
         for _ in 0..3 {
             game.tick_with(&mut host, false).unwrap();
             assert!(game.link.epoch.is_none());
+        }
+        // What an earlier BouBou left for the game is cleared.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read(&left_for_game).unwrap() != b"[]\n" {
+            assert!(Instant::now() < deadline);
+            game.tick_with(&mut host, false).unwrap();
+            assert!(game.link.epoch.is_none());
+            std::thread::sleep(Duration::from_millis(5));
         }
         mailbox.app(&[hello(next)]);
         until(&mut game, &mut host, &mailbox, |m| {
