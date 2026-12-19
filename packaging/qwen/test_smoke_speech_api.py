@@ -14,6 +14,17 @@ import smoke_transcription_api as shared
 
 
 class SpeechSmoke(unittest.TestCase):
+    def test_host_platform_selection_is_exact(self):
+        for system, machine, expected in [("darwin", "arm64", "darwin-arm64"), ("linux", "x86_64", "linux-x64")]:
+            with self.subTest(system=system, machine=machine), \
+                 patch.object(smoke.sys, "platform", system), patch.object(smoke.platform, "machine", return_value=machine):
+                self.assertEqual(smoke.candidate_platform(), expected)
+        for system, machine in [("linux", "aarch64"), ("darwin", "x86_64"), ("win32", "x86_64")]:
+            with self.subTest(system=system, machine=machine), \
+                 patch.object(smoke.sys, "platform", system), patch.object(smoke.platform, "machine", return_value=machine):
+                with self.assertRaises(smoke.SmokeError):
+                    smoke.candidate_platform()
+
     def records(self):
         digest = hashlib.sha256(b"a").hexdigest()
         return [{"path": path, "size": 1, "sha256": digest, "profiles": [smoke.PROFILE],

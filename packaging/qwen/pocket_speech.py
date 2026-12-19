@@ -192,3 +192,52 @@ def private_app(key, model, state, voice):
     voice.register_speech(app, {"default": None}, pcm, invalid=invalid, departed=departed,
                           wait_for_idle=wait_for_idle)
     return voice.runner_access(key)(app)
+
+
+def _local_voice():
+    """Load the adjacent packaged voice helper without consulting the import path."""
+    import importlib.util
+
+    directory = Path(__file__).resolve().parent
+    source = directory / "voice.py"
+    if source.resolve().parent != directory or not source.is_file():
+        raise RuntimeError("Cannot load the packaged voice helper.")
+    spec = importlib.util.spec_from_file_location("voice", source)
+    voice = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(voice)
+    return voice
+
+
+def main(args):
+    """Serve the three verified files over the inherited private channel."""
+    if len(args) != 5 or args[0] != "serve-speech":
+        raise SystemExit("Expected serve-speech <cache> <weights> <alba> <tokenizer>.")
+
+    import signal
+    import sys
+    from contextlib import contextmanager
+    from tempfile import TemporaryDirectory
+
+    @contextmanager
+    def clean_on_term():
+        previous = signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    voice = _local_voice()
+    listener, key = voice.private_channel()
+    with listener, clean_on_term(), TemporaryDirectory(prefix="boubou-speech-") as work:
+        os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", XDG_CACHE_HOME=f"{work}/cache")
+        model, state = load(args[1], tuple(args[2:]))
+        import uvicorn
+
+        app = private_app(key, model, state, voice)
+        uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
+
+
+if __name__ == "__main__":
+    import sys
+
+    main(sys.argv[1:])

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the installed Apple Silicon public Pocket speech service."""
+"""Exercise the installed Apple Silicon or Linux x86-64 public Pocket speech service."""
 
 import argparse
 import hashlib
@@ -128,16 +128,22 @@ def exercise(port, key, *, stream):
     speech(port, key, stream=stream)
 
 
+def candidate_platform():
+    host = (sys.platform, platform.machine())
+    require(host in (("darwin", "arm64"), ("linux", "x86_64")), "Apple Silicon macOS or x86-64 Linux is required")
+    return "darwin-arm64" if host[0] == "darwin" else "linux-x64"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--boubou", required=True, type=Path)
     parser.add_argument("--cache", required=True, type=Path)
     args = parser.parse_args()
-    require(sys.platform == "darwin" and platform.machine() == "arm64", "Apple Silicon macOS is required")
+    target = candidate_platform()
     require(args.boubou.is_absolute(), "executable must be an absolute path")
-    qwen = shared.package(args.boubou)
+    qwen = shared.package(args.boubou, platform=target)
     expected = selected_models(shared.read_json(qwen / "models.json"))
-    cache = shared.cold_cache(args.cache, shared.read_json(qwen / "runtime.json"))
+    cache = shared.cold_cache(args.cache, shared.read_json(qwen / "runtime.json"), platform=target)
     print("cold speech launch", flush=True)
     with shared.service(args.boubou, cache, False, profile=PROFILE, api="speech") as (port, key):
         initial = inventory(cache, expected)
