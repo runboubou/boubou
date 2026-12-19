@@ -511,7 +511,7 @@ fn discovery_and_lists_match_their_schemas() {
         if !transcription_ready {
             t.reservation = Weak::new();
         }
-        let capabilities = s.combined_capabilities(&t, "idle");
+        let capabilities = s.combined_capabilities(&t, "idle", TranscriptionBackend::Whisper);
         assert_eq!(
             capabilities["state"],
             if speech_ready && transcription_ready {
@@ -527,6 +527,13 @@ fn discovery_and_lists_match_their_schemas() {
             capabilities["components"]["tts"],
             crate::modular::POCKET_SPEECH_PROFILE
         );
+        assert!(capabilities["components"]["llm"].is_null());
+        assert!(capabilities["realtime"].is_null());
+        check("Capabilities", &capabilities);
+        let capabilities = s.combined_capabilities(&t, "idle", TranscriptionBackend::Parakeet);
+        assert_eq!(capabilities["components"]["stt"], "parakeet-tdt-0.6b-v3");
+        assert_eq!(capabilities["speech"]["ready"], speech_ready);
+        assert_eq!(capabilities["transcription"]["ready"], transcription_ready);
         assert!(capabilities["components"]["llm"].is_null());
         assert!(capabilities["realtime"].is_null());
         check("Capabilities", &capabilities);

@@ -294,7 +294,11 @@ pub enum Service {
     Modular(Api),
     Transcription(Api, TranscriptionBackend),
     Speech(Api),
-    SpeechTranscription { speech: Api, transcription: Api },
+    SpeechTranscription {
+        speech: Api,
+        transcription: Api,
+        backend: TranscriptionBackend,
+    },
 }
 
 impl Service {
@@ -427,12 +431,16 @@ impl Api {
         result
     }
 
-    fn combined_capabilities(&self, transcription: &Api, state: &str) -> serde_json::Value {
+    fn combined_capabilities(
+        &self,
+        transcription: &Api,
+        state: &str,
+        backend: TranscriptionBackend,
+    ) -> serde_json::Value {
         let mut result = self.speech_capabilities(state);
-        let whisper =
-            transcription.transcription_capabilities(state, TranscriptionBackend::Whisper);
-        result["components"]["stt"] = whisper["components"]["stt"].clone();
-        result["transcription"] = whisper["transcription"].clone();
+        let transcription = transcription.transcription_capabilities(state, backend);
+        result["components"]["stt"] = transcription["components"]["stt"].clone();
+        result["transcription"] = transcription["transcription"].clone();
         if result["speech"]["ready"] != true || result["transcription"]["ready"] != true {
             result["state"] = "unavailable".into();
         }
@@ -2182,10 +2190,11 @@ fn answer(
                     Service::SpeechTranscription {
                         speech,
                         transcription,
+                        backend,
                     } => {
                         return json(
                             &speech
-                                .combined_capabilities(transcription, state)
+                                .combined_capabilities(transcription, state, *backend)
                                 .to_string(),
                         );
                     }
@@ -3499,6 +3508,57 @@ mod tests {
     }
 
     #[test]
+    fn linux_combined_public_discovery_advertises_parakeet() {
+        let speech_runner = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stt_runner = TcpListener::bind("127.0.0.1:0").unwrap();
+        let speech_reservation =
+            Arc::new(socket2::Socket::from(speech_runner.try_clone().unwrap()));
+        let stt_reservation = Arc::new(socket2::Socket::from(stt_runner.try_clone().unwrap()));
+        let mut speech = offers(speech_runner.local_addr().unwrap()).unwrap();
+        speech.reservation = Arc::downgrade(&speech_reservation);
+        speech.profile.id = crate::modular::POCKET_SPEECH_PROFILE;
+        speech.voices = Some(crate::modular::voices(speech.profile.id, None));
+        let mut transcription = offers(stt_runner.local_addr().unwrap()).unwrap();
+        transcription.reservation = Arc::downgrade(&stt_reservation);
+        transcription.profile.id = crate::modular::POCKET_SPEECH_PROFILE;
+        let cache = cache();
+        let (door, links) = Door::bind(
+            0,
+            &cache,
+            None,
+            Service::SpeechTranscription {
+                speech,
+                transcription,
+                backend: TranscriptionBackend::Parakeet,
+            },
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        let link = &links.here;
+        let public_key = key(link);
+        let response = request(
+            link,
+            &format!("GET /v1/capabilities HTTP/1.1\r\nAuthorization: Bearer {public_key}\r\n\r\n"),
+        );
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        let result: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(result["components"]["stt"], "parakeet-tdt-0.6b-v3");
+        assert_eq!(
+            result["components"]["tts"],
+            crate::modular::POCKET_SPEECH_PROFILE
+        );
+        assert!(result["components"]["llm"].is_null());
+        assert_eq!(result["speech"]["ready"], true);
+        assert_eq!(result["transcription"]["ready"], true);
+        assert!(result["realtime"].is_null());
+        drop(door);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
     fn speech_transcription_gateway_routes_to_distinct_private_runners() {
         let speech_runner = TcpListener::bind("127.0.0.1:0").unwrap();
         let transcription_runner = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3517,6 +3577,7 @@ mod tests {
             Service::SpeechTranscription {
                 speech: offers(speech_runner.local_addr().unwrap()).unwrap(),
                 transcription: offers(transcription_runner.local_addr().unwrap()).unwrap(),
+                backend: TranscriptionBackend::Whisper,
             },
         )
         .unwrap();
@@ -3548,6 +3609,7 @@ mod tests {
             Service::SpeechTranscription {
                 speech,
                 transcription,
+                backend: TranscriptionBackend::Whisper,
             },
             None,
             true,
