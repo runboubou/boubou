@@ -3,6 +3,8 @@
 mod clock;
 #[cfg(any(windows, test))]
 mod desktop_lifecycle;
+#[cfg(any(windows, test))]
+mod desktop_trouble;
 #[cfg(windows)]
 pub(in crate::windows) mod game;
 pub(in crate::windows) mod held;
@@ -14,6 +16,8 @@ pub(in crate::windows) mod packets;
 
 use super::turn::{Conversation, Holds, Output, STALL, Sink, playback, queue::Queue};
 use anyhow::{Result, bail, ensure};
+#[cfg(windows)]
+pub(crate) use desktop_trouble::Trouble;
 use held::Voice;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -337,12 +341,12 @@ pub(crate) fn run(
     )
 }
 
-/// Answers games for this user from the desktop app, with no console. Returns at once when
-/// another BouBou already answers them. The runner starts at once, and a game that says hello
-/// while it loads is told to wait. There is no microphone or talk key (#181 §3.6), so the game's
-/// typed and tool turns are the whole conversation, and replies play on the output device when
-/// there is one. Ends when `stop` is set or the sender of `typed`, which sends no lines, is
-/// dropped.
+/// Answers games for this user from the desktop app, with no console. The runner starts for a
+/// live game, and a game that says hello while it loads is told to wait. There is no microphone
+/// or talk key (#181 §3.6), so the game's typed and tool turns are the whole conversation, and
+/// replies play on the output device when there is one. Ends when `stop` is set or the sender of
+/// `typed`, which sends no lines, is dropped. Otherwise the error says why games get no answer,
+/// as when another BouBou already answers them.
 #[cfg(windows)]
 #[allow(dead_code)] // Called only by the desktop app.
 pub(crate) fn serve(
@@ -352,12 +356,12 @@ pub(crate) fn serve(
     game_folders: Vec<std::path::PathBuf>,
     stop: std::sync::Arc<AtomicBool>,
     typed: Receiver<io::Result<String>>,
-) -> Result<()> {
+) -> Result<(), Trouble> {
     use crate::shared::owner::MailboxWriter;
 
     // Held until the game's last message is out.
     let Some(_writer) = MailboxWriter::claim()? else {
-        return Ok(());
+        return Err(Trouble::Occupied);
     };
     use super::{
         playback::{PlaybackError, Speaker},
@@ -437,7 +441,7 @@ pub(crate) fn serve(
                 && !error.is::<Cancelled>()
             {
                 game.runner_failed(Instant::now());
-                return Err(error);
+                return Err(error.into());
             }
             continue;
         }
@@ -445,12 +449,12 @@ pub(crate) fn serve(
             if !error.is::<Cancelled>() {
                 game.runner_failed(Instant::now());
             }
-            return Err(error);
+            return Err(error.into());
         }
         let mut speaker = match Speaker::open() {
             Ok(speaker) => Some(speaker),
             Err(PlaybackError::OutputUnavailable) => None,
-            Err(error) => return Err(playback(error)),
+            Err(error) => return Err(playback(error).into()),
         };
         game.hand_over(&mut owner, false)?;
         let result = converse(
