@@ -1,6 +1,6 @@
 """Run the Windows desktop owner: one per user, no console, one icon that survives an Explorer
 restart, Start with Windows on only at the first launch, a second launch that opens its menu, and
-it quits when asked. When games get no answer, the menu says why."""
+it quits when asked. When games get no answer, the menu says why and can try again."""
 
 import ctypes
 import json
@@ -23,12 +23,21 @@ OFFERED = "StartWithWindowsOffered"
 WM_CLOSE = 0x0010
 WM_KEYDOWN = 0x0100
 MN_GETHMENU = 0x01E1
+VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
+VK_DOWN = 0x28
 MENU_CLASS = "#32768"
+MF_HILITE = 0x0080
 MF_BYPOSITION = 0x0400
 IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 
 QUIET = ["BouBou", "", "Start with Windows", "", "Quit BouBou"]
+WRONG_OPTIONS = ["Some start options are missing or wrong.",
+                 "Use --runner, --index and --index-sha256 together."]
+OCCUPIED = ["Another BouBou is answering games.", "Quit the other copy, then try again.",
+            "Try again"]
+FAILED = ["BouBou stopped answering games.", "Try again, or quit BouBou and start it again.",
+          "Try again"]
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
@@ -42,6 +51,8 @@ user32.GetMenuItemCount.restype = ctypes.c_int
 user32.GetMenuStringW.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.LPWSTR, ctypes.c_int,
                                   wintypes.UINT]
 user32.GetMenuStringW.restype = ctypes.c_int
+user32.GetMenuState.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+user32.GetMenuState.restype = wintypes.UINT
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
@@ -177,26 +188,65 @@ def rows(menu):
     return texts
 
 
+def highlighted(menu):
+    """The position of the row that Enter would choose, if any."""
+    handle = user32.SendMessageW(menu, MN_GETHMENU, 0, 0)
+    for position in range(user32.GetMenuItemCount(handle)):
+        if user32.GetMenuState(handle, position, MF_BYPOSITION) & MF_HILITE:
+            return position
+    return None
+
+
+def press(menu, key, done, what):
+    user32.PostMessageW(menu, WM_KEYDOWN, key, 0)
+    wait(done, what)
+
+
 def dismiss(owner, menu):
-    user32.PostMessageW(menu, WM_KEYDOWN, VK_ESCAPE, 0)
-    wait(lambda: not menu_of(owner.pid), "Escape to dismiss the menu")
+    press(menu, VK_ESCAPE, lambda: not menu_of(owner.pid), "Escape to dismiss the menu")
 
 
-def opened(exe, env, owner):
-    """What the owner's menu says when a second launch opens it."""
+def open_menu(exe, env, owner):
+    """Open the owner's menu with a second launch."""
     if menu_of(owner.pid):
         raise AssertionError("The menu must stay closed until someone asks for it")
     if start(exe, env).wait(timeout=20) != 0:
         raise AssertionError("A second launch must exit successfully")
-    menu = wait(lambda: menu_of(owner.pid), "the menu a second launch opens")
+    return wait(lambda: menu_of(owner.pid), "the menu a second launch opens")
+
+
+def opened(exe, env, owner):
+    """What the owner's menu says."""
+    menu = open_menu(exe, env, owner)
     said = rows(menu)
     dismiss(owner, menu)
     return said
 
 
-def explained(exe, env, owner, cause, advice):
+def try_again(exe, env, owner, game=None):
+    """Choose Try again as the keyboard does: Down until it is highlighted, then Enter. A running
+    `game` reports right before Enter, as a real one does every second, so the next attempt finds
+    its status fresh however long the menu took."""
+    menu = open_menu(exe, env, owner)
+    said = rows(menu)
+    for _ in said:
+        if (at := highlighted(menu)) == said.index("Try again"):
+            if game:
+                game.play()
+            press(menu, VK_RETURN, lambda: not menu_of(owner.pid), "Enter to choose Try again")
+            return
+        press(menu, VK_DOWN, lambda: highlighted(menu) != at, "Down to move the highlight")
+    raise AssertionError(f"Down must reach Try again in {said}")
+
+
+def quiet(exe, env, owner, when):
+    if (said := opened(exe, env, owner)) != QUIET:
+        raise AssertionError(f"The menu must stay quiet {when}, not say {said}")
+
+
+def explained(exe, env, owner, trouble):
     """Wait until the owner's menu says why games get no answer, and nothing else."""
-    expected = ["BouBou\tNeeds attention", cause, advice, *QUIET[1:]]
+    expected = ["BouBou\tNeeds attention", *trouble, *QUIET[1:]]
     deadline = time.monotonic() + 20
     while (said := opened(exe, env, owner)) != expected:
         if time.monotonic() > deadline:
@@ -217,24 +267,41 @@ def another_boubou():
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def play(mailbox):
-    """Say hello as a game does, then report a running game once BouBou has answered."""
-    def say(**message):
-        with open(mailbox / "to_boubou.txt", "a", encoding="utf-8", newline="\n") as lines:
-            lines.write(json.dumps({"v": 1, "e": "k3h9x0qa", **message}) + "\n")
+class Game:
+    """A game in one epoch of its mailbox."""
 
-    say(s=1, t="hello", game="example", game_version="1", mod_version="1", save="save-1",
-        name="Mara", instructions="Speak briefly.", tools=[], voices={},
-        fallback={"no_answer": ["What?"], "refused": ["No."]})
-    wait((mailbox / "to_game.json").exists, "BouBou to answer the game")
-    say(s=2, t="status", ack=0, gen=0, paused=False, state={}, offered=[])
+    def __init__(self, mailbox, epoch):
+        """Say hello, and wait until BouBou answers."""
+        self.mailbox, self.epoch, self.said = mailbox, epoch, 0
+        (mailbox / "to_boubou.txt").write_bytes(b"")
+        self.say(t="hello", game="example", game_version="1", mod_version="1", save="save-1",
+                 name="Mara", instructions="Speak briefly.", tools=[], voices={},
+                 fallback={"no_answer": ["What?"], "refused": ["No."]})
+        self.boot = wait(self.answer, "BouBou to answer the game")
+
+    def say(self, **message):
+        self.said += 1
+        with open(self.mailbox / "to_boubou.txt", "a", encoding="utf-8", newline="\n") as lines:
+            lines.write(json.dumps({"v": 1, "e": self.epoch, "s": self.said, **message}) + "\n")
+
+    def play(self):
+        """Report a running game, which is when BouBou starts its runner."""
+        self.say(t="status", ack=0, gen=0, paused=False, state={}, offered=[])
+
+    def answer(self):
+        """The boot of the BouBou that welcomes this epoch, if one does."""
+        try:
+            messages = json.loads((self.mailbox / "to_game.json").read_bytes())
+        except (OSError, ValueError):
+            return None  # Missing, or being replaced.
+        return next((message["b"] for message in messages
+                     if message["t"] == "welcome" and message["e"] == self.epoch), None)
 
 
 def check_troubles(exe, data, env):
-    """What keeps games unanswered shows in the menu, which still quits."""
+    """What keeps games unanswered shows in the menu, which can try again and still quits."""
     owner, window = launch(exe, env, "--runner", data / "private")
-    explained(exe, env, owner, "Some start options are missing or wrong.",
-              "Use --runner, --index and --index-sha256 together.")
+    explained(exe, env, owner, WRONG_OPTIONS)
     close(owner, window)
 
     index, game = data / "private.json", data / "private-game"
@@ -245,17 +312,32 @@ def check_troubles(exe, data, env):
                "--game-folder", game]
     with another_boubou():
         owner, window = launch(exe, env, *options)
-        explained(exe, env, owner, "Another BouBou is answering games.",
-                  "Quit the other copy, then restart this one.")
-        close(owner, window)
+        explained(exe, env, owner, OCCUPIED)
+    # With the other copy gone, another attempt takes the lock and answers games.
+    try_again(exe, env, owner)
+    Game(mailbox, "k3h9x0qa")
+    try:
+        with another_boubou():
+            raise AssertionError("The app must hold the mailbox writer lock while it answers")
+    except OSError:
+        pass
+    quiet(exe, env, owner, "after a retry that works")
+    close(owner, window)
 
     # The app looks at its runner only for a game, so a wrong digest stays quiet until then.
     owner, window = launch(exe, env, *options)
-    if (said := opened(exe, env, owner)) != QUIET:
-        raise AssertionError(f"The menu must stay quiet until a game connects, not say {said}")
-    play(mailbox)
-    explained(exe, env, owner, "BouBou stopped answering games.",
-              "Quit BouBou, then start it again.")
+    quiet(exe, env, owner, "until a game connects")
+    game = Game(mailbox, "m4j0y1rb")
+    game.play()
+    explained(exe, env, owner, FAILED)
+    # The game goes on in its old epoch. The next attempt only asks it to start a new one.
+    game.play()
+    try_again(exe, env, owner, game)
+    wait(lambda: game.answer() != game.boot, "the next attempt to read the mailbox")
+    game.play()
+    quiet(exe, env, owner, "until the game starts over")
+    Game(mailbox, "p8d2w6mf").play()
+    explained(exe, env, owner, FAILED)
     close(owner, window)
 
 
@@ -337,8 +419,8 @@ def main():
         restore(RUN, "BouBou", saved[0])
         restore(OWN, OFFERED, saved[1])
     print("The desktop owner started once per user, turned Start with Windows on once, kept its"
-          " icon, showed its menu to a second launch, said why games got no answer and quit when"
-          " closed.")
+          " icon, showed its menu to a second launch, said why games got no answer, tried again"
+          " when asked and quit when closed.")
 
 
 if __name__ == "__main__":

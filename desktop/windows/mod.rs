@@ -1,7 +1,8 @@
 //! The Windows owner. It claims this user's desktop lock before touching anything else, so a
 //! second launch only asks the first one to show itself. It turns Start with Windows on at the
 //! first launch, then waits in the notification area until Quit. Given a developer's runner, it
-//! also answers games with it until Quit. When it can't, its menu says why.
+//! also answers games with it until Quit. When it can't, its menu says why, and the person can
+//! try again from there.
 
 mod attempts;
 mod icon;

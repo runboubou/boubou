@@ -108,14 +108,19 @@ are the whole conversation, and replies play on the default output.
 
 Only one BouBou per user answers games. A second launch of the app shows the
 first. If `boubou run` already answers games when the app starts, the app
-starts no runner and does not take over later. A `boubou run` started after
-the app loads a second runner that answers no game.
+starts no runner. To take over, quit `boubou run`, then choose **Try again** in
+the app's menu. A `boubou run` started after the app loads a second runner that
+answers no game.
 
 If a game gets no answer, open the menu. It says whether the options are
 incomplete or wrong, another BouBou answers games, or this one stopped
-answering them, and what to do. `boubou run` with the same arguments shows
-the details. Quit stops the runner, which can take a few seconds after the
-icon goes. Start with Windows starts the app without a runner.
+answering them, and what to do. **Try again** starts over without restarting
+the app and repeats nothing from before. A running game links again by itself.
+One that stands still while its window is in the background may need its save
+loaded again. Wrong options need a new launch. `boubou run` with the same
+arguments shows the details. Quit stops the runner, which can take a few
+seconds after the icon goes. Start with Windows starts the app without a
+runner.
 
 ### Optional action decisions
 
