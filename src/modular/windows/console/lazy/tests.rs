@@ -1,0 +1,597 @@
+use super::super::super::playback::PlaybackError;
+use super::super::super::turn::{Conversation, FakeSink, Script};
+use super::super::clock::{Anchor, DEVICE_SLACK};
+use super::super::held::Edge;
+use super::super::key::{Gate, Key, Link, POLL, Sample, link};
+use super::super::packets::Capture;
+use super::*;
+use cpal::{InputStreamTimestamp, StreamInstant};
+use serde_json::json;
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+const SOURCE: u64 = 5;
+const RATE: u32 = 16_000;
+
+fn ms(value: u64) -> Duration {
+    Duration::from_millis(value)
+}
+
+/// The microphone's samples in `range`: nonzero, as speech would be, and unique
+/// within 30,000, so a recording shows where it starts.
+fn audio(range: Range<usize>) -> Vec<i16> {
+    range.map(|i| (i % 30_000) as i16 + 1).collect()
+}
+
+/// The microphone as the test sees it.
+#[derive(Default)]
+struct Fake {
+    opens: Cell<usize>,
+    closed: Cell<bool>,
+    /// Playback has been cleared.
+    cleared: Cell<bool>,
+    /// It already had been when the microphone began to open.
+    cut_first: Cell<bool>,
+    /// Where the clocks are anchored, in milliseconds since `base`.
+    anchored: Cell<u64>,
+    capture: RefCell<Option<Arc<Capture>>>,
+}
+
+impl Fake {
+    fn capture(&self) -> Arc<Capture> {
+        Arc::clone(self.capture.borrow().as_ref().unwrap())
+    }
+}
+
+/// A stream that says when it closes.
+struct Stream(Rc<Fake>);
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.0.closed.set(true);
+    }
+}
+
+/// A speaker that says when it is cleared.
+struct Speaker(FakeSink, Rc<Fake>);
+
+impl Sink for Speaker {
+    fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
+        self.0.enqueue(pcm)
+    }
+
+    fn clear(&mut self) -> Result<(), PlaybackError> {
+        self.1.cleared.set(true);
+        self.0.clear()
+    }
+
+    fn pending_samples(&self) -> Result<usize, PlaybackError> {
+        self.0.pending_samples()
+    }
+
+    fn check(&self) -> Result<(), PlaybackError> {
+        self.0.check()
+    }
+}
+
+type Open = Box<dyn FnOnce() -> Result<Microphone<Stream>, MicError>>;
+
+/// The voice, with the key thread and the microphone played by the test. Times
+/// are milliseconds since `base`, which is also where stream time starts.
+struct Rig {
+    base: Instant,
+    link: Rc<Link>,
+    mic: Rc<Fake>,
+    voice: Lazy<Open, Stream>,
+    talk: Conversation,
+    runner: Script,
+    sink: Speaker,
+}
+
+/// `opening` runs while the microphone opens. It can send what the key thread
+/// sends meanwhile, or refuse the microphone.
+fn rig(opening: impl FnOnce(&Link, Instant) -> Result<(), MicError> + 'static) -> Rig {
+    let base = Instant::now();
+    let (link, keys) = link();
+    let (link, mic) = (Rc::new(link), Rc::new(Fake::default()));
+    let (thread, fake) = (Rc::clone(&link), Rc::clone(&mic));
+    let open: Open = Box::new(move || {
+        fake.opens.set(fake.opens.get() + 1);
+        fake.cut_first.set(fake.cleared.get());
+        opening(&thread, base)?;
+        let capture = Arc::new(Capture::new(RATE, 1).unwrap());
+        *fake.capture.borrow_mut() = Some(Arc::clone(&capture));
+        let at = fake.anchored.get();
+        let (instant, stream) = (base + ms(at), StreamInstant::from_millis(at));
+        let anchor = Anchor::sample(|| (instant, stream, instant), 1, DEVICE_SLACK);
+        Ok(Microphone {
+            stream: Stream(fake),
+            capture,
+            anchor: anchor.unwrap(),
+            rate: RATE,
+            source: SOURCE,
+        })
+    });
+    Rig {
+        base,
+        link,
+        mic: Rc::clone(&mic),
+        voice: Lazy::new(keys, open),
+        talk: Conversation::new(base),
+        runner: Script::default(),
+        sink: Speaker(
+            FakeSink {
+                instant: true,
+                ..FakeSink::default()
+            },
+            Rc::clone(&mic),
+        ),
+    }
+}
+
+fn plain() -> Rig {
+    rig(|_, _| Ok(()))
+}
+
+impl Rig {
+    fn at(&self, at: u64) -> Instant {
+        self.base + ms(at)
+    }
+
+    fn send(&self, key: Key) {
+        assert!(self.link.send(key));
+    }
+
+    fn press(&self, at: u64) {
+        self.send(Key::Edge(Edge::Press(self.at(at))));
+    }
+
+    fn release(&self, at: u64) {
+        self.send(Key::Edge(Edge::Release(self.at(at))));
+    }
+
+    fn through(&self, at: u64) {
+        self.send(Key::Through(self.at(at)));
+    }
+
+    /// Delivers the audio captured from `from` to `to` in 10-millisecond packets.
+    fn record(&self, from: u64, to: u64) {
+        let capture = self.mic.capture();
+        for at in (from..to).step_by(10) {
+            let first = at as usize * 16;
+            let stamp = InputStreamTimestamp {
+                capture: StreamInstant::from_millis(at),
+                callback: StreamInstant::from_millis(at + 10),
+            };
+            capture.write(&audio(first..first + 160), stamp);
+        }
+    }
+
+    fn tick(&mut self, at: u64) -> Option<Output> {
+        let now = self.at(at);
+        self.voice
+            .tick(&mut self.talk, &mut self.runner, &mut self.sink, now)
+            .unwrap()
+    }
+
+    /// One hold on the open microphone, whose audio was already captured.
+    fn hold(&mut self, press: u64, release: u64) {
+        self.press(press);
+        self.tick(press);
+        self.release(release);
+        self.tick(release + 10);
+    }
+
+    /// The runner starts a reply.
+    fn reply(&mut self) {
+        let created = json!({"type":"response.created","response":{"id":"a"}});
+        self.runner.events.push_back(Ok(created));
+        self.poll();
+    }
+
+    /// The console reads one runner event.
+    fn poll(&mut self) {
+        self.talk
+            .poll(&mut self.runner, &mut self.sink, self.base)
+            .unwrap();
+    }
+}
+
+#[test]
+fn no_microphone_opens_before_a_press() {
+    let mut rig = plain();
+    rig.tick(0);
+    // The ends of a press that nobody held.
+    rig.release(10);
+    rig.send(Key::Edge(Edge::Lost));
+    rig.tick(20);
+    // A press counts from its own time.
+    rig.press(100);
+    rig.tick(99);
+    assert_eq!(rig.mic.opens.get(), 0);
+    assert!(!rig.voice.busy() && !rig.voice.stopped());
+    assert_eq!(rig.voice.notice(), None);
+    rig.tick(100);
+    assert_eq!(rig.mic.opens.get(), 1);
+}
+
+#[test]
+fn the_press_that_opens_the_microphone_also_cuts_the_reply() {
+    let mut rig = plain();
+    rig.reply();
+    rig.press(100);
+    assert_eq!(rig.tick(100), Some(Output::Interrupted));
+    assert!(rig.mic.cut_first.get());
+    assert!(rig.voice.busy());
+    assert_eq!(rig.tick(110), None);
+    assert_eq!(rig.runner.sent, [json!({"type":"response.cancel"})]);
+    assert_eq!(rig.mic.opens.get(), 1);
+}
+
+/// Counts the presses that reach the talker.
+#[derive(Default)]
+struct Listener {
+    presses: usize,
+}
+
+impl Talk for Listener {
+    fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
+        self.presses += 1;
+        Ok(false)
+    }
+
+    fn take_sent(&mut self, _: Instant) {}
+
+    fn release(&mut self) {}
+}
+
+#[test]
+fn each_press_reaches_the_talker_once() {
+    let mut rig = plain();
+    let mut talk = Listener::default();
+    let tick = |rig: &mut Rig, talk: &mut Listener, at| {
+        let now = rig.at(at);
+        rig.voice
+            .tick(talk, &mut rig.runner, &mut rig.sink, now)
+            .unwrap()
+    };
+    // The opening press, its release and the next press all wait in one tick.
+    rig.press(100);
+    rig.release(150);
+    rig.press(200);
+    tick(&mut rig, &mut talk, 210);
+    assert_eq!(talk.presses, 2);
+    rig.release(300);
+    tick(&mut rig, &mut talk, 310);
+    rig.press(400);
+    tick(&mut rig, &mut talk, 400);
+    assert_eq!(talk.presses, 3);
+}
+
+#[test]
+fn the_first_hold_starts_at_the_first_packet() {
+    let mut rig = plain();
+    rig.press(100);
+    rig.tick(100);
+    // The first packet comes 420 ms after the press.
+    rig.record(520, 910);
+    rig.release(900);
+    rig.tick(910);
+    // The clock's inset trims 17 samples before the release, and none at the start.
+    assert_eq!(rig.runner.recordings, [audio(8_320..14_383)]);
+    assert!(!rig.voice.busy());
+}
+
+#[test]
+fn the_first_hold_maps_back_from_a_clock_read_after_the_press() {
+    let mut rig = plain();
+    // As live: the clocks are read once the microphone is open.
+    rig.mic.anchored.set(500);
+    rig.press(100);
+    rig.tick(100);
+    rig.record(520, 910);
+    rig.release(900);
+    rig.tick(910);
+    assert_eq!(rig.runner.recordings, [audio(8_320..14_383)]);
+}
+
+#[test]
+fn a_slow_open_does_not_lose_the_hold() {
+    // The key thread goes on reading the key while the microphone takes 800 ms.
+    let mut rig = rig(|link, base| {
+        let mut at = base + ms(100);
+        let mut gate = Gate::Down {
+            press: at,
+            last_before: at,
+        };
+        while at < base + ms(900) {
+            let previous = Some(at);
+            at += POLL;
+            let sample = Sample {
+                eligible: true,
+                down: true,
+                before: at,
+                after: at,
+            };
+            assert!(gate.step(sample, previous, &mut |key| link.send(key)));
+        }
+        Ok(())
+    });
+    rig.press(100);
+    rig.tick(100);
+    assert!(rig.voice.busy());
+    rig.record(920, 1_410);
+    rig.release(1_400);
+    rig.tick(1_410);
+    assert_eq!(rig.runner.recordings, [audio(14_720..22_383)]);
+}
+
+#[test]
+fn a_release_before_the_first_packet_sends_nothing() {
+    for heard in [true, false] {
+        // The key goes up while the microphone opens.
+        let mut rig = rig(|link, base| {
+            assert!(link.send(Key::Edge(Edge::Release(base + ms(500)))));
+            Ok(())
+        });
+        rig.press(100);
+        rig.tick(100);
+        assert!(rig.voice.busy());
+        if heard {
+            rig.record(520, 540);
+        }
+        rig.tick(540);
+        // Without any audio, the hold waits 100 ms for it.
+        assert_eq!(rig.voice.busy(), !heard);
+        rig.tick(600);
+        assert!(!rig.voice.busy() && !rig.voice.stopped());
+        assert!(rig.runner.recordings.is_empty());
+        assert!(rig.runner.expected.as_ref().unwrap().revoked());
+    }
+}
+
+#[test]
+fn a_tap_opens_the_microphone_but_sends_nothing() {
+    let mut rig = plain();
+    // A tap that one read of the key saw ends where it began.
+    rig.press(100);
+    rig.release(100);
+    rig.tick(120);
+    assert_eq!(rig.mic.opens.get(), 1);
+    assert!(!rig.voice.busy() && !rig.mic.closed.get());
+    rig.record(150, 910);
+    rig.hold(600, 900);
+    assert_eq!(rig.runner.recordings, [audio(9_617..14_383)]);
+    assert_eq!(rig.mic.opens.get(), 1);
+}
+
+#[test]
+fn input_lost_while_the_microphone_opens_drops_the_hold() {
+    let mut rig = rig(|link, _| {
+        assert!(link.send(Key::Edge(Edge::Lost)));
+        Ok(())
+    });
+    rig.press(100);
+    rig.tick(100);
+    assert_eq!(rig.mic.opens.get(), 1);
+    assert!(!rig.voice.busy() && !rig.voice.stopped());
+    // The microphone stays open, and a fresh press records.
+    rig.record(520, 1_210);
+    rig.hold(800, 1_200);
+    assert_eq!(rig.runner.recordings, [audio(12_817..19_183)]);
+    assert_eq!(rig.mic.opens.get(), 1);
+}
+
+#[test]
+fn a_microphone_that_does_not_open_says_so_once() {
+    let mut rig = rig(|_, _| Err(MicError::NoDevice));
+    rig.reply();
+    rig.press(100);
+    // The reply was cut before the open was tried.
+    assert_eq!(rig.tick(100), Some(Output::Interrupted));
+    assert!(rig.mic.cut_first.get());
+    assert!(rig.voice.stopped() && !rig.voice.busy());
+    assert_eq!(
+        rig.voice.notice(),
+        Some("No microphone found. Typing still works.")
+    );
+    // The key thread is let go, and nothing opens or speaks up again.
+    assert!(!rig.link.send(Key::Edge(Edge::Press(rig.at(300)))));
+    assert_eq!(rig.tick(300), None);
+    assert_eq!(rig.voice.notice(), None);
+    assert_eq!(rig.mic.opens.get(), 1);
+    assert_eq!(rig.runner.sent, [json!({"type":"response.cancel"})]);
+    // Nothing is left held: a later typed turn's reply plays.
+    let done = json!({"type":"response.done","response":{"id":"a","status":"cancelled"}});
+    rig.runner.events.push_back(Ok(done));
+    rig.poll();
+    rig.talk
+        .say(&mut rig.runner, &rig.sink, "hello", rig.base)
+        .unwrap();
+    let created = json!({"type":"response.created","response":{"id":"b"}});
+    let delta = json!({"type":"response.output_audio.delta","response_id":"b","delta":"AQACAA=="});
+    rig.runner.events.extend([Ok(created), Ok(delta)]);
+    rig.poll();
+    rig.poll();
+    assert_eq!(rig.sink.0.played, [1, 2]);
+    let cancel = json!({"type":"response.cancel"});
+    assert_eq!(rig.runner.sent.iter().filter(|e| **e == cancel).count(), 1);
+}
+
+#[test]
+fn the_limit_counts_from_the_press_that_opened_the_microphone() {
+    let mut rig = plain();
+    rig.press(100);
+    rig.tick(100);
+    rig.record(520, 1_000);
+    for at in (1_000..31_000).step_by(1_000) {
+        rig.through(at);
+        rig.tick(at);
+        assert!(rig.voice.busy());
+        rig.record(at, at + 1_000);
+    }
+    rig.through(30_110);
+    rig.tick(30_110);
+    // From the first packet to 30 seconds after the press, less the inset.
+    assert!(rig.runner.recordings == [audio(8_320..481_583)]);
+    assert!(!rig.voice.busy());
+    // The key is still down. Only its release arms it again.
+    rig.through(30_500);
+    rig.tick(30_500);
+    assert_eq!(rig.runner.recordings.len(), 1);
+    rig.release(30_600);
+    rig.tick(30_600);
+    rig.hold(30_700, 30_900);
+    assert_eq!(rig.runner.recordings[1..], [audio(491_217..494_383)]);
+}
+
+#[test]
+fn a_microphone_that_stops_is_closed_and_says_so_once() {
+    let mut rig = plain();
+    rig.press(100);
+    rig.tick(100);
+    rig.record(110, 400);
+    rig.through(390);
+    rig.tick(400);
+    assert!(rig.voice.busy() && !rig.voice.stopped());
+    assert_eq!(rig.voice.notice(), None);
+    rig.mic.capture().fail();
+    // The hold needs audio past the failure.
+    rig.through(410);
+    rig.tick(410);
+    assert!(rig.mic.closed.get() && rig.voice.stopped() && !rig.voice.busy());
+    assert!(rig.runner.recordings.is_empty());
+    assert_eq!(
+        rig.voice.notice(),
+        Some("The microphone stopped or the default one changed. Typing still works.")
+    );
+    assert!(!rig.link.send(Key::Edge(Edge::Release(rig.at(420)))));
+    rig.tick(420);
+    assert_eq!(rig.voice.notice(), None);
+    assert_eq!(rig.mic.opens.get(), 1);
+
+    // One that stops between holds is closed without a press.
+    let mut rig = plain();
+    rig.press(100);
+    rig.release(100);
+    rig.tick(120);
+    rig.mic.capture().fail();
+    rig.tick(130);
+    assert!(rig.mic.closed.get() && rig.voice.notice().is_some());
+}
+
+#[test]
+fn a_stopped_microphone_is_closed_only_after_the_open_press() {
+    // It stopped after the release, which is still on its way.
+    let mut rig = plain();
+    rig.press(100);
+    rig.tick(100);
+    rig.record(110, 610);
+    rig.through(595);
+    rig.tick(606);
+    rig.mic.capture().fail();
+    rig.tick(612);
+    assert!(rig.voice.busy() && !rig.mic.closed.get());
+    rig.release(600);
+    rig.tick(620);
+    assert_eq!(rig.runner.recordings, [audio(1_760..9_583)]);
+    assert!(rig.mic.closed.get() && rig.voice.stopped());
+
+    // A press seen with the failure gets no hold. Its release lets replies play.
+    let mut rig = plain();
+    rig.press(100);
+    rig.release(100);
+    rig.tick(120);
+    rig.mic.capture().fail();
+    rig.press(200);
+    rig.tick(200);
+    assert!(rig.voice.busy() && !rig.mic.closed.get());
+    rig.release(300);
+    rig.tick(300);
+    assert!(!rig.voice.busy() && rig.mic.closed.get());
+    rig.reply();
+    assert!(rig.runner.sent.is_empty());
+}
+
+#[test]
+fn a_microphone_that_stops_while_presses_are_discarded_is_closed_too() {
+    let mut rig = plain();
+    rig.press(100);
+    rig.tick(100);
+    rig.mic.capture().fail();
+    // A game has the floor, so the open press goes with its hold.
+    rig.voice.discard(rig.base + ms(120));
+    assert!(rig.mic.closed.get() && rig.voice.stopped() && !rig.voice.busy());
+    assert_eq!(
+        rig.voice.notice(),
+        Some("The microphone stopped or the default one changed. Typing still works.")
+    );
+    rig.voice.discard(rig.base + ms(130));
+    rig.tick(140);
+    assert_eq!(rig.voice.notice(), None);
+}
+
+#[test]
+fn later_holds_use_the_open_microphone() {
+    let mut rig = plain();
+    rig.press(100);
+    rig.tick(100);
+    rig.record(110, 1_000);
+    rig.release(400);
+    rig.tick(410);
+    rig.hold(600, 900);
+    // The second hold starts at its press, inside the clock's inset.
+    let holds = [audio(1_760..6_383), audio(9_617..14_383)];
+    assert_eq!(rig.runner.recordings, holds);
+    // Audio missing inside a later hold still loses it.
+    rig.record(1_000, 1_200);
+    rig.mic.capture().gap();
+    rig.record(1_200, 1_500);
+    rig.hold(1_100, 1_400);
+    assert!(!rig.voice.busy());
+    assert_eq!(rig.runner.recordings.len(), 2);
+    assert_eq!(rig.mic.opens.get(), 1);
+}
+
+#[test]
+fn a_discarded_press_opens_nothing() {
+    let mut rig = plain();
+    rig.press(100);
+    rig.voice.discard(rig.base + ms(120));
+    rig.tick(130);
+    rig.release(200);
+    rig.tick(200);
+    assert_eq!(rig.mic.opens.get(), 0);
+    rig.press(300);
+    rig.tick(300);
+    assert!(rig.voice.busy());
+    assert_eq!(rig.mic.opens.get(), 1);
+    // Once open, the microphone outlives a discarded hold.
+    rig.voice.discard(rig.base + ms(320));
+    assert!(!rig.voice.busy() && !rig.mic.closed.get());
+}
+
+#[test]
+fn a_second_press_before_the_first_packet_is_kept_too() {
+    let mut rig = plain();
+    rig.press(100);
+    rig.tick(100);
+    rig.release(150);
+    rig.press(200);
+    rig.tick(210);
+    rig.record(520, 910);
+    rig.release(900);
+    rig.tick(910);
+    assert_eq!(rig.runner.recordings, [audio(8_320..14_383)]);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_real_microphone_fits() {
+    let (_link, keys) = link();
+    let voice = Lazy::new(keys, Microphone::open);
+    assert!(!voice.busy() && !voice.stopped());
+}
