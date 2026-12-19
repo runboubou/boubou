@@ -1,0 +1,543 @@
+use super::super::super::turn::{FakeSink, Runner, Script, queue::Queue};
+use super::super::clock::{Anchor, DEVICE_SLACK};
+use super::super::key::{Gate, POLL, Sample, watch};
+use super::super::packets::Capture;
+use super::super::{Console, Floor, Guest, converse};
+use super::*;
+use anyhow::bail;
+use cpal::{InputStreamTimestamp, StreamInstant};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::io::Write;
+use std::panic::catch_unwind;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, mpsc};
+use std::thread;
+
+const GAME: &str = "projectzomboid";
+const PROGRAM: &str = r"C:\Games\PZ\ProjectZomboid64.exe";
+const RATE: u32 = 16_000;
+const ALWAYS: [(u64, u64); 1] = [(0, u64::MAX)];
+
+fn ms(value: u64) -> Duration {
+    Duration::from_millis(value)
+}
+
+/// The linked game.
+#[derive(Default)]
+struct Linked {
+    /// Until when its latest status lets the player talk.
+    until: Option<Instant>,
+    /// It has been told of a press, and not yet that the press is over.
+    open: bool,
+}
+
+impl Talk for Linked {
+    fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
+        self.open = true;
+        Ok(false)
+    }
+
+    fn take_sent(&mut self, _: Instant) {}
+
+    fn release(&mut self) {
+        self.open = false;
+    }
+
+    fn talk_until(&self) -> Option<(&str, Instant)> {
+        Some((GAME, self.until?))
+    }
+}
+
+fn during(spans: &[(u64, u64)], at: u64) -> bool {
+    spans.iter().any(|&(from, to)| (from..to).contains(&at))
+}
+
+/// Right Ctrl and the window in front, read as the key thread reads them. Times are
+/// milliseconds since `base`.
+struct Keyboard {
+    base: Instant,
+    /// What the key thread was started with.
+    started: Option<(Arc<Link>, Arc<Grant>)>,
+    gate: Gate,
+    /// The last read.
+    at: u64,
+    /// When the key is down.
+    down: Vec<(u64, u64)>,
+    /// When the game is in front.
+    front: Vec<(u64, u64)>,
+}
+
+impl Keyboard {
+    fn read_until(&mut self, end: u64) {
+        let (link, grant) = self.started.as_ref().unwrap();
+        let period = POLL.as_millis() as u64;
+        while self.at + period <= end {
+            let previous = self.base + ms(self.at);
+            self.at += period;
+            let now = self.base + ms(self.at);
+            let front = || during(&self.front, self.at).then_some(PROGRAM);
+            let sample = Sample {
+                eligible: grant.allows(now, front),
+                down: during(&self.down, self.at),
+                before: now,
+                after: now,
+            };
+            let send = &mut |key| link.send(key);
+            assert!(self.gate.step(sample, Some(previous), send));
+        }
+    }
+}
+
+fn microphone<S>(stream: S, capture: Arc<Capture>, base: Instant) -> Microphone<S> {
+    let anchor = Anchor::sample(|| (base, StreamInstant::ZERO, base), 1, DEVICE_SLACK);
+    Microphone {
+        stream,
+        capture,
+        anchor: anchor.unwrap(),
+        rate: RATE,
+        source: 5,
+    }
+}
+
+/// The piece, with the key thread and the microphone played by the test. Stream time starts at
+/// `base` too.
+struct Rig {
+    base: Instant,
+    keyboard: Rc<RefCell<Keyboard>>,
+    opens: Rc<Cell<usize>>,
+    capture: Arc<Capture>,
+    speech: Speech<()>,
+    game: Linked,
+    runner: Script,
+    sink: FakeSink,
+}
+
+/// `opening` runs while the microphone opens.
+fn rig(
+    down: &[(u64, u64)],
+    front: &[(u64, u64)],
+    opening: impl FnOnce(&mut Keyboard) -> Result<(), MicError> + 'static,
+) -> Rig {
+    let base = Instant::now();
+    let keyboard = Rc::new(RefCell::new(Keyboard {
+        base,
+        started: None,
+        gate: Gate::new(),
+        at: 0,
+        down: down.to_vec(),
+        front: front.to_vec(),
+    }));
+    let opens = Rc::new(Cell::new(0));
+    let capture = Arc::new(Capture::new(RATE, 1).unwrap());
+    let (keys, opened, ring) = (
+        Rc::clone(&keyboard),
+        Rc::clone(&opens),
+        Arc::clone(&capture),
+    );
+    let speech = Speech::new(
+        false,
+        |link, grant| {
+            let link = Arc::new(link);
+            keyboard.borrow_mut().started = Some((Arc::clone(&link), grant));
+            // The test reads the key. The thread only ends when the real one would.
+            let idle = move || Sample {
+                eligible: false,
+                down: false,
+                before: base,
+                after: base,
+            };
+            Ok(thread::spawn(move || {
+                watch(idle, |_| thread::sleep(ms(1)), &link);
+            }))
+        },
+        move || {
+            opened.set(opened.get() + 1);
+            opening(&mut keys.borrow_mut())?;
+            Ok(microphone((), ring, base))
+        },
+    );
+    Rig {
+        base,
+        keyboard,
+        opens,
+        capture,
+        speech,
+        game: Linked::default(),
+        runner: Script::default(),
+        sink: FakeSink::default(),
+    }
+}
+
+/// The player presses the key at 100 in a game whose last status came at 0. The microphone is
+/// open at `ready`, and the key is read all the while.
+fn pressed(down: &[(u64, u64)], front: &[(u64, u64)], ready: u64) -> Rig {
+    let mut rig = rig(down, front, move |keyboard| {
+        keyboard.read_until(ready);
+        Ok(())
+    });
+    rig.status(0);
+    rig.tick(0);
+    rig.tick(110);
+    assert_eq!(rig.opens.get(), 1);
+    rig
+}
+
+impl Rig {
+    /// The link reads a status at `at`, which lets the player talk for two seconds.
+    fn status(&mut self, at: u64) {
+        self.game.until = Some(self.base + ms(at + 2_000));
+    }
+
+    /// One pass of the console at `at`, after every read of the key until then.
+    fn tick(&mut self, at: u64) {
+        self.keyboard.borrow_mut().read_until(at);
+        let now = self.base + ms(at);
+        self.speech
+            .tick(&mut self.game, &mut self.runner, &mut self.sink, now)
+            .unwrap();
+    }
+
+    /// Delivers the audio captured from `from` to `to` in 10-millisecond packets.
+    fn record(&self, from: u64, to: u64) {
+        for at in (from..to).step_by(10) {
+            let stamp = InputStreamTimestamp {
+                capture: StreamInstant::from_millis(at),
+                callback: StreamInstant::from_millis(at + 10),
+            };
+            self.capture.write(&[1_000_i16; 160], stamp);
+        }
+    }
+
+    /// No hold is open, and the game knows.
+    fn over(&self) -> bool {
+        !self.speech.busy() && !self.game.open
+    }
+
+    fn sent(&self) -> usize {
+        self.runner.recordings.len()
+    }
+}
+
+#[test]
+fn only_a_press_in_the_linked_game_opens_the_microphone() {
+    let down = [(100, 200), (300, 400), (500, 600)];
+    let mut rig = rig(&down, &[(0, 250), (450, 900)], |_| Ok(()));
+    // Pressed before the game takes held speech, and still down when it does.
+    rig.tick(0);
+    rig.tick(150);
+    rig.status(160);
+    rig.tick(160);
+    rig.tick(210);
+    // Pressed in another window.
+    rig.tick(410);
+    assert_eq!(rig.opens.get(), 0);
+    rig.tick(510);
+    assert_eq!(rig.opens.get(), 1);
+}
+
+#[test]
+fn a_slow_microphone_keeps_the_first_hold() {
+    // It takes three seconds, and the status before it counts for two.
+    let mut rig = pressed(&[(100, 3_600)], &ALWAYS, 3_100);
+    assert!(rig.speech.busy() && rig.game.open);
+    // The key is read a few times more before this pass, the first with a newer status.
+    rig.status(3_120);
+    rig.tick(3_120);
+    assert!(rig.speech.busy() && rig.game.open);
+    rig.record(3_120, 3_610);
+    rig.tick(3_610);
+    assert_eq!(rig.sent(), 1);
+    assert!(rig.over());
+}
+
+#[test]
+fn leaving_the_game_while_the_microphone_opens_ends_the_hold() {
+    // The player is back before the microphone is open, with the key still down.
+    let front = [(0, 1_000), (2_000, 9_000)];
+    let mut rig = pressed(&[(100, 3_600), (3_700, 4_100)], &front, 3_100);
+    assert!(rig.over());
+    rig.status(3_120);
+    rig.tick(3_120);
+    rig.record(3_100, 3_610);
+    rig.tick(3_610);
+    assert_eq!(rig.sent(), 0);
+    // A fresh press talks.
+    rig.record(3_610, 4_110);
+    rig.tick(3_710);
+    rig.tick(4_110);
+    assert_eq!(rig.sent(), 1);
+}
+
+#[test]
+fn a_pause_seen_after_the_microphone_opened_sends_nothing() {
+    let mut rig = pressed(&[(100, 3_600), (3_700, 4_100)], &ALWAYS, 3_100);
+    assert!(rig.speech.busy() && rig.game.open);
+    rig.record(3_100, 3_610);
+    // The key has just gone up, and this pass reads that the game is paused.
+    rig.game.until = None;
+    rig.tick(3_610);
+    assert!(rig.over());
+    rig.status(3_620);
+    rig.tick(3_620);
+    assert_eq!(rig.sent(), 0);
+    // A fresh press talks.
+    rig.record(3_610, 4_110);
+    rig.tick(3_710);
+    rig.tick(4_110);
+    assert_eq!(rig.sent(), 1);
+}
+
+#[test]
+fn a_microphone_that_takes_too_long_loses_the_hold() {
+    let rig = pressed(&[(100, 90_000)], &ALWAYS, 60_000);
+    assert!(rig.over());
+}
+
+/// A game link that takes `steps` in turn and runs the voice on `Speech`. The second part of a
+/// step is whether the game lets the player talk.
+struct Steps {
+    steps: VecDeque<(Floor, bool)>,
+    grant: Arc<Grant>,
+    /// Whether the talk key counted before each step.
+    counted: Vec<bool>,
+}
+
+impl<R: Holds, S: Sink> Guest<R, S> for Steps {
+    fn tick(
+        &mut self,
+        runner: &mut R,
+        sink: &mut S,
+        _: &mut Queue,
+        voice: &mut impl Voice,
+        _: &mut Console<'_, impl Write>,
+    ) -> Result<Floor> {
+        let now = Instant::now();
+        self.counted.push(self.grant.allows(now, || Some(PROGRAM)));
+        let (floor, talks) = self.steps.pop_front().unwrap();
+        if matches!(floor, Floor::Speech) {
+            let mut game = Linked {
+                until: talks.then_some(now + ms(60_000)),
+                open: false,
+            };
+            voice.tick(&mut game, runner, sink, now)?;
+        }
+        Ok(floor)
+    }
+}
+
+#[test]
+fn the_talk_key_counts_only_while_the_game_takes_held_speech() {
+    let mut rig = rig(&[], &ALWAYS, |_| Ok(()));
+    let (_, grant) = rig.keyboard.borrow().started.clone().unwrap();
+    let talks = (Floor::Speech, true);
+    let steps = [
+        talks,
+        // Linked, but paused or silent, or it has not read that voice is available.
+        (Floor::Speech, false),
+        talks,
+        // It has just linked, or its session is being set up.
+        (Floor::Game, true),
+        talks,
+        // It is no longer linked.
+        (Floor::Waiting, true),
+        talks,
+        (Floor::Back, true),
+        talks,
+        // Another game is selected, or BouBou quits.
+        (Floor::Release, true),
+    ];
+    let mut link = Steps {
+        steps: steps.into(),
+        grant: Arc::clone(&grant),
+        counted: Vec::new(),
+    };
+    let (_lines, typed) = mpsc::channel();
+    converse(
+        &mut link,
+        &mut rig.runner,
+        &mut rig.sink,
+        &mut rig.speech,
+        &typed,
+        &mut io::sink(),
+        Instant::now,
+    )
+    .unwrap();
+    let (t, f) = (true, false);
+    assert_eq!(link.counted, [f, t, f, t, f, t, f, t, f, t]);
+    assert!(!grant.allows(Instant::now(), || Some(PROGRAM)));
+}
+
+#[test]
+fn voice_is_offered_only_where_it_can_work() {
+    let mut rig = rig(&[(100, 200)], &ALWAYS, |_| Err(MicError::NoDevice));
+    assert!(rig.speech.offers(GAME) && !rig.speech.offers("example"));
+    // The microphone does not open.
+    rig.status(0);
+    rig.tick(0);
+    rig.tick(110);
+    assert!(rig.speech.stopped() && !rig.speech.offers(GAME));
+    let notice = Some("No microphone found. Typing still works.");
+    assert_eq!(rig.speech.notice(), notice);
+
+    let unopened = || -> Result<Microphone<()>, MicError> { panic!("opened the microphone") };
+    // Windows denies the microphone, so not even the key is read.
+    let speech = Speech::new(true, |_, _| panic!("started the key thread"), unopened);
+    assert!(speech.stopped() && !speech.offers(GAME));
+
+    let refused = |_, _| Err(io::Error::other("no window"));
+    let speech = Speech::new(false, refused, unopened);
+    assert!(speech.stopped() && !speech.offers(GAME));
+
+    // The key thread ends while the game is linked.
+    let (stay, left) = mpsc::channel::<()>();
+    let thread = |_, _| {
+        Ok(thread::spawn(move || {
+            let _ = left.recv();
+        }))
+    };
+    let speech = Speech::new(false, thread, unopened);
+    // Dropped before `speech`, which waits for the thread, if an assertion fails.
+    let stay = stay;
+    assert!(!speech.stopped() && speech.offers(GAME));
+    drop(stay);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !speech.stopped() {
+        assert!(Instant::now() < end, "the key thread's end went unnoticed");
+        thread::sleep(ms(1));
+    }
+    assert!(!speech.offers(GAME));
+}
+
+/// What one session has running, as its key thread and its microphone see it.
+#[derive(Default)]
+struct Session {
+    grant: OnceLock<Arc<Grant>>,
+    reading: AtomicBool,
+    capturing: AtomicBool,
+    /// The talk key no longer counted when the microphone began to close.
+    withdrawn_first: AtomicBool,
+}
+
+impl Session {
+    fn counts(&self) -> bool {
+        let grant = self.grant.get().unwrap();
+        grant.allows(Instant::now(), || Some(PROGRAM))
+    }
+}
+
+/// A stream whose own thread delivers packets until it is dropped, as cpal's does.
+struct Stream {
+    session: Arc<Session>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Stream {
+    fn new(session: Arc<Session>, capture: Arc<Capture>) -> Self {
+        session.capturing.store(true, Ordering::SeqCst);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let stamp = InputStreamTimestamp {
+            capture: StreamInstant::ZERO,
+            callback: StreamInstant::ZERO,
+        };
+        let thread = thread::spawn(move || {
+            while !stopped.load(Ordering::SeqCst) {
+                capture.write(&[1_000_i16; 160], stamp);
+                thread::sleep(ms(1));
+            }
+        });
+        Self {
+            session,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let withdrawn = !self.session.counts();
+        let first = &self.session.withdrawn_first;
+        first.store(withdrawn, Ordering::SeqCst);
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.thread.take().unwrap().join();
+        self.session.capturing.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Talks until the microphone is open, and then ends the session as `end` does.
+fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
+    let (keys, microphones) = (Arc::clone(session), Arc::clone(session));
+    let mut speech = Speech::new(
+        false,
+        move |link, grant| {
+            assert!(keys.grant.set(grant).is_ok());
+            keys.reading.store(true, Ordering::SeqCst);
+            Ok(thread::spawn(move || {
+                // Down at every other read, so it always has something to send.
+                let mut down = false;
+                let read = || {
+                    down = !down;
+                    let now = Instant::now();
+                    Sample {
+                        eligible: keys.counts(),
+                        down,
+                        before: now,
+                        after: now,
+                    }
+                };
+                watch(read, |_| thread::sleep(ms(1)), &link);
+                // Long enough to show whether anyone waits for it.
+                thread::sleep(ms(20));
+                keys.reading.store(false, Ordering::SeqCst);
+            }))
+        },
+        move || {
+            let capture = Arc::new(Capture::new(RATE, 1).unwrap());
+            let stream = Stream::new(microphones, Arc::clone(&capture));
+            Ok(microphone(stream, capture, Instant::now()))
+        },
+    );
+    let (mut runner, mut sink) = (Script::default(), FakeSink::default());
+    let until = Instant::now() + ms(60_000);
+    let mut game = Linked {
+        until: Some(until),
+        open: false,
+    };
+    while !session.capturing.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "the microphone never opened");
+        speech.tick(&mut game, &mut runner, &mut sink, Instant::now())?;
+        thread::sleep(ms(1));
+    }
+    end()
+}
+
+#[test]
+fn every_end_withdraws_the_key_closes_the_microphone_and_waits_for_the_key_thread() {
+    let ends: [fn() -> Result<()>; 3] = [
+        || Ok(()),
+        || bail!("The T1 runner stopped."),
+        || panic!("a bug"),
+    ];
+    for end in ends {
+        let session = Arc::default();
+        let _ = catch_unwind(|| talk(&session, end));
+        assert!(session.withdrawn_first.load(Ordering::SeqCst) && !session.counts());
+        assert!(!session.capturing.load(Ordering::SeqCst));
+        // So the next session can start its own.
+        assert!(!session.reading.load(Ordering::SeqCst));
+    }
+}
+
+/// As when the game connects again.
+#[cfg(windows)]
+#[test]
+fn two_sessions_in_turn_start_the_real_key_thread() {
+    for _ in 0..2 {
+        let speech = Speech::start();
+        assert_eq!(speech.offers(GAME), !super::super::mic::consent::denied());
+    }
+}

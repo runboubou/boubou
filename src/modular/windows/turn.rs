@@ -142,6 +142,11 @@ pub(in crate::windows) trait Talk {
     fn take_sent(&mut self, now: Instant);
     /// The press is over, with or without a recording. Can come twice for one press.
     fn release(&mut self);
+    /// The game that takes held speech now, and until when without a newer status. `None`
+    /// keeps the talk key off. Only the desktop app asks.
+    fn talk_until(&self) -> Option<(&str, Instant)> {
+        None
+    }
 }
 
 impl Talk for Conversation {

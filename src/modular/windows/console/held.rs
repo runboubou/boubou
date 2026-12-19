@@ -71,8 +71,12 @@ pub(in crate::windows) trait Voice {
     /// A game took the runner, or the session was replaced. Drops every edge so far
     /// and the open hold with its audio. A key still down needs a fresh press.
     fn discard(&mut self, now: Instant);
-    /// The microphone has stopped for good, so held speech cannot work until a restart.
+    /// Held speech cannot work any more, as when the microphone has stopped for good.
     fn stopped(&self) -> bool {
+        false
+    }
+    /// Whether to offer held speech to `game`. Only the desktop app asks.
+    fn offers(&self, _game: &str) -> bool {
         false
     }
 }
@@ -102,6 +106,10 @@ impl<V: Voice> Voice for Option<V> {
 
     fn stopped(&self) -> bool {
         self.as_ref().is_some_and(V::stopped)
+    }
+
+    fn offers(&self, game: &str) -> bool {
+        self.as_ref().is_some_and(|voice| voice.offers(game))
     }
 
     fn discard(&mut self, now: Instant) {

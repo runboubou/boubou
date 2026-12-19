@@ -3,6 +3,7 @@
 mod clock;
 #[cfg(any(windows, test))]
 mod desktop_lifecycle;
+mod desktop_speech;
 #[cfg(any(windows, test))]
 mod desktop_trouble;
 #[cfg(windows)]
