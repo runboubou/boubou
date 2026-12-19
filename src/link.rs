@@ -2400,7 +2400,9 @@ impl Game {
             .waiting
             .iter()
             .any(|body| matches!(body, Body::Welcome(welcome) if welcome.error.is_none()));
-        if epoch.talking && (held || !epoch.configuring()) {
+        // So would one that the writer already has.
+        let staged = epoch.provisional_welcome.is_some();
+        if epoch.talking && (held || staged || !epoch.configuring()) {
             epoch.queue(Body::Welcome(epoch.welcome.clone()));
         }
     }
