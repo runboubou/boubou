@@ -554,6 +554,17 @@ def _app_data(items):
     return items
 
 
+def _prompt(model, chat, choice):
+    """The input of chat's next request. The model's template refuses it without a user message, as when
+    the assistant speaks first. Add a blank one to this prompt only. Never alter live history."""
+    items = model._serialize(chat)
+    if choice == "none":
+        items = _app_data(items)
+    if not any(item.get("role") == "user" for item in items):
+        items.append({"type": "message", "role": "user", "content": [{"type": "input_text", "text": ""}]})
+    return items
+
+
 def _decision_input(items):
     """Keep dialogue and outcomes. Old invocations can prime a different call on the next turn."""
     messages = []
@@ -638,8 +649,8 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
                     yield from pending
             yield event
 
-    if choice == "none" and "serialize_fn" not in kwargs:
-        kwargs["serialize_fn"] = lambda chat: _app_data(model._serialize(chat))
+    if "serialize_fn" not in kwargs:
+        kwargs["serialize_fn"] = lambda chat: _prompt(model, chat, choice)
     if choice in ("assisted", "required"):
         if "request_fn" in kwargs or not model.stream:
             raise ValueError("Action choices require the local streaming Responses backend")
@@ -667,13 +678,7 @@ def preview(model, chat, config, response, isolated):
     tools, choice = effective(session, fields)
     if isolated or (choice == "auto" and getattr(session, "decision_model", "disabled") == "enabled"):
         tools, choice = [], "none"
-    items = model._serialize(chat)
-    if choice == "none":
-        items = _app_data(items)
-    # The model's template refuses a request without a user message, as in a new session. Count a
-    # blank one in its place. It stays in this copy.
-    if not any(item.get("role") == "user" for item in items):
-        items.append({"type": "message", "role": "user", "content": [{"type": "input_text", "text": ""}]})
+    items = _prompt(model, chat, choice)
     request = {"model": model.model_name, "extra_body": model._extra_body}
     if choice == "required":
         suffix, schema = plan(tools, choice)

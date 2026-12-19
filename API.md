@@ -227,6 +227,10 @@ After `unsupported_parameter`, remove the voice fields and retry on the same con
 
 Separate [HTTP readings](#audio-posts) and the [local game link](docs/link.md#realtime-mapping) keep their own voice choices.
 
+## Letting the assistant speak first
+
+On Linux, a `response.create` works before the first user message, for example with `instructions` that ask for a greeting. The same goes for a reply outside the conversation with an empty `input`. The Windows runner builds its requests with the same code, but this has not been tried there yet. On macOS such a reply still fails.
+
 ## Realtime tool choice
 
 Offer only functions the user may request. Use distinct names of 1–64 ASCII letters, digits, underscores or hyphens. Give each function an object parameter schema, including an empty one for a function with no arguments. The packaged models validate completed calls locally. Schema references must resolve inside the submitted schema.
