@@ -33,10 +33,10 @@ pub(in crate::windows) enum MicError {
     Storage,
     /// The stream clock could not be anchored to `Instant`.
     Clock,
-    /// Windows keeps the microphone from desktop apps, so it was not opened.
+    /// Windows keeps the microphone from desktop apps. Its settings say so, or it
+    /// refused to open the microphone. One that opens anyway may deliver only silence.
     Denied,
-    /// WASAPI refused the device or the stream. A microphone that Windows denies
-    /// also ends here when it is opened anyway, or it delivers only silence.
+    /// WASAPI refused the device or the stream for another reason.
     Failed,
 }
 
@@ -86,6 +86,20 @@ pub(in crate::windows) fn unless_denied<T>(
         Err(MicError::Denied)
     } else {
         open()
+    }
+}
+
+/// What Windows returns for a microphone that its privacy settings deny.
+const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
+
+/// Why cpal did not open the microphone. cpal 0.18.2 reports a refusal by Windows as a
+/// general error, with the code only in its text, after words in the display language.
+fn refusal(error: cpal::Error) -> MicError {
+    let code = format!("(os error {E_ACCESSDENIED})");
+    if error.kind() == cpal::ErrorKind::PermissionDenied || error.to_string().contains(&code) {
+        MicError::Denied
+    } else {
+        MicError::Failed
     }
 }
 
@@ -155,9 +169,7 @@ impl Microphone {
         let device = cpal::default_host()
             .default_input_device()
             .ok_or(MicError::NoDevice)?;
-        let config = device
-            .default_input_config()
-            .map_err(|_| MicError::Failed)?;
+        let config = device.default_input_config().map_err(refusal)?;
         if !supported(&config) {
             return Err(MicError::Unsupported);
         }
@@ -174,7 +186,7 @@ impl Microphone {
             SampleFormat::F64 => build::<f64>(&device, &config, &capture),
             _ => return Err(MicError::Unsupported),
         }
-        .map_err(|_| MicError::Failed)?;
+        .map_err(refusal)?;
         stream.play().map_err(|_| MicError::Failed)?;
         let anchor = Anchor::sample(
             || (Instant::now(), stream.now(), Instant::now()),

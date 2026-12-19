@@ -117,6 +117,53 @@ fn a_denied_microphone_is_not_opened() {
 }
 
 #[test]
+fn a_refusal_by_windows_is_a_denial_in_any_display_language() {
+    use cpal::{Error, ErrorKind};
+    for text in [
+        "Failed to initialize audio client: Access is denied. (os error -2147024891)",
+        "Failed to initialize audio client: Zugriff verweigert (os error -2147024891)",
+    ] {
+        let error = Error::with_message(ErrorKind::BackendError, text);
+        assert_eq!(refusal(error), MicError::Denied, "{text}");
+    }
+    // The kind that cpal documents for it, which WASAPI errors do not get yet.
+    assert_eq!(
+        refusal(ErrorKind::PermissionDenied.into()),
+        MicError::Denied
+    );
+}
+
+#[test]
+fn every_other_failure_to_open_keeps_its_message() {
+    use cpal::ErrorKind::*;
+    for (kind, code) in [
+        // Another app has exclusive use of the microphone.
+        (DeviceBusy, 0x8889_000A_u32),
+        (DeviceNotAvailable, 0x8889_0004),
+        // General errors, like a refusal: E_FAIL and E_OUTOFMEMORY.
+        (BackendError, 0x8000_4005),
+        (BackendError, 0x8007_000E),
+        // Access to something else, such as the audio thread.
+        (ResourceExhausted, 5),
+    ] {
+        let text = std::io::Error::from_raw_os_error(code as i32).to_string();
+        let error = cpal::Error::with_message(kind, text);
+        assert_eq!(refusal(error), MicError::Failed, "{code:#x}");
+    }
+}
+
+/// cpal keeps the code only in its text, so an upgrade could lose it.
+#[cfg(windows)]
+#[test]
+fn cpal_still_passes_on_the_code_of_a_refusal() {
+    use ::windows::core::{Error, HRESULT};
+    use windows_sys::Win32::Foundation::{E_ACCESSDENIED, E_FAIL};
+    let opened = |code| refusal(Error::from_hresult(HRESULT(code)).into());
+    assert_eq!(opened(E_ACCESSDENIED), MicError::Denied);
+    assert_eq!(opened(E_FAIL), MicError::Failed);
+}
+
+#[test]
 fn only_dropped_audio_and_refused_priority_keep_the_stream() {
     use cpal::ErrorKind::*;
     assert_eq!(reaction(Xrun), Reaction::Gap);
