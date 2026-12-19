@@ -1,4 +1,5 @@
-//! Conversation with the private T1 runner from a console (`boubou run`).
+//! Conversation with the private T1 runner, from a console (`boubou run`) or for the games
+//! that the desktop app answers.
 
 mod clock;
 #[cfg(any(windows, test))]
@@ -351,11 +352,11 @@ pub(crate) fn run(
 }
 
 /// Answers games for this user from the desktop app, with no console. The runner starts for a
-/// live game, and a game that says hello while it loads is told to wait. There is no microphone
-/// or talk key (#181 §3.6), so the game's typed and tool turns are the whole conversation, and
-/// replies play on the output device when there is one. Ends when `stop` is set or the sender of
-/// `typed`, which sends no lines, is dropped. Otherwise the error says why games get no answer,
-/// as when another BouBou already answers them.
+/// live game, and a game that says hello while it loads is told to wait. The player types in the
+/// game or, if it was offered voice, holds Right Ctrl in it. The first press opens the microphone,
+/// which closes with the runner session (#181 §3.6). Replies play on the output device when there
+/// is one. Ends when `stop` is set or the sender of `typed`, which sends no lines, is dropped.
+/// Otherwise the error says why games get no answer, as when another BouBou already answers them.
 #[cfg(windows)]
 #[allow(dead_code)] // Called only by the desktop app.
 pub(crate) fn serve(
@@ -464,15 +465,18 @@ pub(crate) fn serve(
             Err(PlaybackError::OutputUnavailable) => None,
             Err(error) => return Err(playback(error).into()),
         };
+        let mut speech = desktop_speech::Speech::start();
         let result = converse(
             &mut game,
             &mut owner,
             &mut speaker,
-            &mut None::<held::Held<live::Live>>,
+            &mut speech,
             &typed,
             &mut out,
             Instant::now,
         );
+        // First, so the microphone does not stay open while the runner stops.
+        drop(speech);
         if let Err(error) = &result
             && !error.is::<Cancelled>()
         {

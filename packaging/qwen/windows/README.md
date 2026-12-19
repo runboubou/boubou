@@ -104,9 +104,41 @@ The desktop app can answer games with the same runner:
 
 It stays in the notification area and starts the runner, out of sight, when a
 game says hello. The game is told to wait while the runner loads, then links.
-The app has no microphone or talk key yet, so the game's typed and tool turns
-are the whole conversation, and replies play on the default output.
-`--game-folder <FOLDER>` works as for `boubou run`.
+Replies play on the default output. `--game-folder <FOLDER>` works as for
+`boubou run`.
+
+Type in the game, or hold Right Ctrl there to speak and release it when done.
+The 30-second limit, the sample rates and the note on shortcuts above apply
+here too. If you switch to another window before you release the key, BouBou
+drops what you said. Pausing or loading another save does the same, but the
+game can take a second to tell BouBou. Voice works only in Project Zomboid
+running as `ProjectZomboid64.exe`. Started from a `.bat` file, the game runs as
+`java.exe`, and the key does nothing.
+
+The microphone stays closed until you first press the key in the game. It then
+stays open, even while the game is paused or you use another window, and
+Windows shows its microphone icon throughout. It closes when any of these
+happens:
+
+- You quit BouBou.
+- The runner, the sound output or the microphone stops.
+- Windows changes the default microphone.
+- The game has sent BouBou nothing for five seconds, for example while it loads
+  a save or after you close it.
+
+When a hold ends, its audio goes to the runner on this PC. All other sound
+passes through a two-second buffer in memory and is dropped. BouBou saves no
+recording. The recognized words go to the game, and into a
+[report](../../../docs/link.md#local-reports) if you ask for one.
+
+Typing always works. BouBou turns voice off and tells the game in these cases:
+
+- Windows denies the microphone.
+- BouBou finds no working microphone at the first press.
+- The microphone stops, or Windows changes the default one.
+
+The app does not say why yet, but `boubou run` does. Once that is fixed,
+restart the game or BouBou to speak again.
 
 Only one BouBou per user answers games. A second launch of the app shows the
 first. If `boubou run` already answers games when the app starts, the app
