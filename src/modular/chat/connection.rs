@@ -14,6 +14,21 @@ use tungstenite::{Error, HandshakeError, Message, WebSocket, client::IntoClientR
 const POLL: Duration = Duration::from_millis(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[cfg(test)]
+thread_local! {
+    /// A clock that a test stops and advances itself. Unset, it reads the real clock.
+    static TEST_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The clock that write deadlines are measured against, so a test can control it.
+fn now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = TEST_NOW.get() {
+        return now;
+    }
+    Instant::now()
+}
+
 pub(crate) struct Connection(WebSocket<Wire>);
 
 impl Connection {
@@ -301,7 +316,7 @@ fn transport(phase: &'static str, error: impl Into<anyhow::Error>) -> anyhow::Er
 }
 
 fn poll_until(deadline: Instant) -> Instant {
-    deadline.min(Instant::now() + POLL)
+    deadline.min(now() + POLL)
 }
 
 #[cfg(any(windows, test))]
@@ -312,7 +327,7 @@ fn check_audio(
 ) -> Result<bool> {
     let current = current()?;
     ensure!(!attempted || current, "Private audio write revoked");
-    ensure!(Instant::now() < deadline, "Private audio write timed out");
+    ensure!(now() < deadline, "Private audio write timed out");
     Ok(current)
 }
 
@@ -347,7 +362,7 @@ fn write_audio(
             match result {
                 Ok(()) => break,
                 Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+                    thread::sleep(POLL.min(deadline.saturating_duration_since(now())));
                 }
                 Err(_) => bail!("Cannot deliver private audio"),
             }
@@ -377,10 +392,7 @@ impl<S: Read> Read for Wire<S> {
 impl<S: Write> Write for Wire<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         #[cfg(any(windows, test))]
-        if self
-            .write_until
-            .is_some_and(|until| Instant::now() >= until)
-        {
+        if self.write_until.is_some_and(|until| now() >= until) {
             return Err(ErrorKind::WouldBlock.into());
         }
         self.stream.write(buf)

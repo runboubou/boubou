@@ -622,30 +622,33 @@ fn recorded_audio_detects_partial_batch_and_boundary_failures() {
 fn recorded_audio_exhausts_one_deadline_despite_continuous_short_writes() {
     use std::cell::Cell;
 
-    // Every write makes progress. After the third liveness check, one slow
-    // write outlives the absolute deadline, so the outcome does not depend on
-    // how long the scheduler takes to resume short sleeps.
+    // The test owns the clock, so a descheduled test thread cannot spend the
+    // deadline. Each one-byte write takes 1 ms: every 10 ms poll window makes
+    // progress, yet all windows share one absolute 50 ms deadline.
     let started = Instant::now();
-    let budget = Duration::from_secs(1);
-    let deadline = started + budget;
+    TEST_NOW.set(Some(started));
     let checks = Cell::new(0);
     let mut socket = write_socket(|_| {
-        let wait = if checks.get() < 3 {
-            Duration::from_millis(1)
-        } else {
-            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1)
-        };
-        thread::sleep(wait);
+        TEST_NOW.set(TEST_NOW.get().map(|now| now + Duration::from_millis(1)));
         Ok(1)
     });
-    let error = write_audio(&mut socket, &[1; 8_001], deadline, &|| {
-        checks.set(checks.get() + 1);
-        Ok(true)
-    })
-    .unwrap_err();
-    assert_eq!(error.to_string(), "Private audio write timed out");
-    assert!(started.elapsed() < budget + Duration::from_secs(1));
-    assert_eq!(checks.get(), 4);
-    assert!(!socket.get_ref().stream.bytes.is_empty());
-    assert!(socket.get_ref().stream.bytes.len() < 8_000);
+    let result = write_audio(
+        &mut socket,
+        &[1; 8_001],
+        started + Duration::from_millis(50),
+        &|| {
+            checks.set(checks.get() + 1);
+            // Bound the loop: with the clock stopped, a missed deadline would spin forever.
+            ensure!(checks.get() <= 100, "The deadline was never spent");
+            Ok(true)
+        },
+    );
+    TEST_NOW.set(None);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Private audio write timed out"
+    );
+    // Five windows of ten bytes each, then the check that finds the deadline spent.
+    assert_eq!(checks.get(), 6);
+    assert_eq!(socket.get_ref().stream.bytes.len(), 50);
 }
