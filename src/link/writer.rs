@@ -255,6 +255,17 @@ impl Writer {
         retired
     }
 
+    /// Waits at most until `deadline` for the worker to deliver the latest snapshot.
+    #[cfg(any(windows, test))]
+    pub(super) fn wait_delivered(&mut self, deadline: Instant) {
+        let (lock, changed) = &*self.shared;
+        let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = deadline.saturating_duration_since(Instant::now());
+        drop(changed.wait_timeout_while(state, left, |state| {
+            state.wanted.is_some() && !state.delivered
+        }));
+    }
+
     /// Join the worker while keeping the latest snapshot available for final delivery.
     pub(super) fn stop(&mut self) {
         let Some(worker) = self.worker.take() else {

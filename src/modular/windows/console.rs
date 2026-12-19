@@ -485,15 +485,20 @@ pub(crate) fn serve(
             game.runner_failed(Instant::now());
         }
         drop(speaker);
+        if stop.load(Ordering::Acquire) {
+            // An orderly stop can take seconds, so the games' last messages go out first.
+            if let game::Games::Desktop { group, .. } = game {
+                group.finish(Duration::from_secs(2));
+            }
+            result.and(owner.stop())?;
+            return Ok(());
+        }
         lifecycle.release(attempt);
         let stopped = owner.stop();
         if stopped.is_ok() {
             lifecycle.stopped(attempt);
         }
         result.and(stopped)?;
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
-        }
     }
 }
 
