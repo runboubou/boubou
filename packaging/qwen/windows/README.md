@@ -68,9 +68,11 @@ when done. Pressing it stops the current reply. Recording ends by itself
 after 30 seconds. The default microphone must run at 16000, 44100, 48000 or
 96000 Hz. It opens once the runner is ready and stays open until the command
 ends. Audio is sent only for a held key. If the microphone cannot open, the
-command says so and takes typed lines only. In Windows Terminal, the key also
-works while another tab of the same window is selected. Shortcuts with Right
-Ctrl count as talking, so use the left one for those.
+command says so and takes typed lines only. It also says when the Windows
+privacy settings deny desktop apps the microphone, but still tries to open it.
+In Windows Terminal, the key also works while another tab of the same window is
+selected. Shortcuts with Right Ctrl count as talking, so use the left one for
+those.
 
 A game can take the conversation over through its [mailbox](../../../docs/link.md).
 The command watches the usual game folders and every `--game-folder <FOLDER>`.

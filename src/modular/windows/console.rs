@@ -306,7 +306,12 @@ pub(crate) fn run(
         &mut io::stdout(),
         |status| {
             // Opened last, so nothing is captured while the models load.
-            let (stream, voice) = match talk_key() {
+            let opened = talk_key();
+            let failure = opened.as_ref().err().copied();
+            if let Some(line) = mic::warning(mic::consent::denied(), failure) {
+                let _ = writeln!(status, "{line}");
+            }
+            let (stream, voice) = match opened {
                 Ok((stream, voice)) => {
                     let _ = writeln!(
                         status,
