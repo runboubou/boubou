@@ -2293,30 +2293,36 @@ fn token<const N: usize>() -> Result<String> {
     Ok(crate::assets::hex(&bytes))
 }
 
-/// The places a game keeps its mailbox: each mailbox path of `mailboxes.json` in each of its
-/// game folders, under the home folder, then in each of `given`.
+/// The places a game keeps its mailbox: under the home folder, each game folder of
+/// `mailboxes.json` with its own mailbox paths, then each of `given` with all of those paths.
 pub(crate) fn folders(given: Vec<PathBuf>) -> Vec<PathBuf> {
+    places(include_str!("link/mailboxes.json"), dirs::home_dir(), given)
+}
+
+fn places(shipped: &str, home: Option<PathBuf>, given: Vec<PathBuf>) -> Vec<PathBuf> {
     #[derive(serde::Deserialize)]
     struct Shipped {
-        folders: Vec<String>,
+        folder: String,
         mailboxes: Vec<String>,
     }
-    let shipped: Shipped =
-        serde_json::from_str(include_str!("link/mailboxes.json")).expect("valid mailbox list");
-    let home = dirs::home_dir();
-    let games = shipped
-        .folders
-        .iter()
-        .filter_map(|folder| Some(home.as_ref()?.join(folder.trim_start_matches("~/"))))
-        .chain(given);
-    games
-        .flat_map(|game| {
-            shipped
-                .mailboxes
-                .iter()
-                .map(move |mailbox| game.join(mailbox))
-        })
-        .collect()
+    let shipped: Vec<Shipped> = serde_json::from_str(shipped).expect("valid mailbox list");
+    let (mut places, mut known) = (Vec::new(), Vec::new());
+    for Shipped { folder, mailboxes } in &shipped {
+        if let Some(home) = &home {
+            let folder = home.join(folder.trim_start_matches("~/"));
+            places.extend(mailboxes.iter().map(|mailbox| folder.join(mailbox)));
+        }
+        for mailbox in mailboxes {
+            // Two games can use the same path. A given folder needs it once.
+            if !known.contains(&mailbox) {
+                known.push(mailbox);
+            }
+        }
+    }
+    for folder in given {
+        places.extend(known.iter().map(|mailbox| folder.join(mailbox)));
+    }
+    places
 }
 
 /// What a linked game takes over: the runner's one conversation, its playback and the screen.
