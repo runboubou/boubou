@@ -274,10 +274,12 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with record.open("a") as log:
             print(json.dumps([self.path, dict(self.headers), body]), file=log)
+        # Like the pinned model's template, refuse a conversation without a user message.
+        items = body.get("input", body.get("messages"))
+        if not isinstance(items, str) and not any(item.get("role") == "user" for item in items):
+            return self.reply({"error": {"message": "PRIVATE"}}, 500)
         if self.path == "/v1/responses/input_tokens":
-            # Like the pinned model's template, refuse a conversation without a user message.
-            asked = isinstance(body["input"], str) or any(item.get("role") == "user" for item in body["input"])
-            if record.name == "count-error" or not asked:
+            if record.name == "count-error":
                 return self.reply({"error": {"message": "PRIVATE"}}, 500)
             # One token per code point of the canonical body, never per UTF-8 byte.
             tokens = len(json.dumps(body, ensure_ascii=False, sort_keys=True))
@@ -784,6 +786,47 @@ class Context(Fixture):
         self.reply()
         self.assertEqual(count["input"], self.posts("/v1/responses")[-1]["input"])
 
+    def test_the_assistant_can_speak_first(self):
+        from queue import Queue
+        from threading import Event
+        from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
+        from speech_to_speech.pipeline.messages import EndOfResponse
+
+        self.connect(instructions=cuda.voice.PROMPT)
+        chat, blank = self.state.runtime_config.chat, self.user("")
+        hello = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hello"}]}
+        # On one connection: a new session, then only an assistant message, then a real user message.
+        for item, added in ((None, [blank]), (hello, [blank]), (self.user("Hi"), [])):
+            with self.subTest(item=item):
+                if item:
+                    self.accept("conversation.item.create", "conversation.item.created", item=item)
+                history = chat.to_responses_api_chat()
+                self.accept("response.create", "response.created",
+                            response={"instructions": "Greet the player.", "output_modalities": ["text"]})
+                processor, events = LMOutputProcessor(Event(), Queue(), Queue()), []
+                for output in self.model.process(self.prompts.get_nowait()):
+                    for event in processor.process(output):
+                        if not isinstance(event, EndOfResponse):
+                            events += self.service.dispatch_pipeline_event(self.session, event)
+                list(self.speaker.process(output))  # Releases the reply slot.
+                events += self.service.finish_response(self.session)
+                # The app sees only the reply. The blank message is in the prompt, not in the history.
+                self.assertEqual({event.type.split(".")[0] for event in events}, {"response"})
+                self.assertEqual(events[-1].response.status, "completed")
+                system, *sent = self.posts("/v1/responses")[-1]["input"]
+                self.assertIn("Greet the player.", system["content"][0]["text"])
+                self.assertEqual(sent, history + added)
+                self.assertEqual(chat.to_responses_api_chat(), history)
+
+    def test_a_reply_to_speech_keeps_its_own_prompt(self):
+        from unittest.mock import Mock
+
+        # The pinned package passes this function for spoken input, which is a user message.
+        audio, turn = object(), Mock(runtime_config=Mock(), response=None)
+        sent, = cuda.voice.actions.responses(Mock(), lambda *args, **options: iter([options]), [], "none",
+                                             lambda: False, None, None, turn, {}, serialize_fn=audio)
+        self.assertIs(sent["serialize_fn"], audio)
+
     def test_each_event_is_counted_in_the_mode_of_its_reply(self):
         from speech_to_speech.LLM.text_prompt import build_text_system_prompt
         from speech_to_speech.LLM.voice_prompt import build_voice_system_prompt
@@ -861,19 +904,29 @@ class Context(Fixture):
                       "arguments": '{"word":"cat"}'},
                      {"type": "function_call_output", "id": "fo1", "call_id": "call1", "output": "A small animal."}):
             self.accept("conversation.item.create", "conversation.item.created", item=item)
-        for response in (
+        replies = (
             {},  # The session's tools and native choice.
             {"tools": [], "tool_choice": "none"},  # Tool results as app data, without tools.
-            {"tool_choice": {"type": "function", "name": "lookup"}},  # A forced call's private prompt.
+            {"tool_choice": "required"},  # A forced call's private prompt.
+            {"tool_choice": {"type": "function", "name": "lookup"}},
             {"conversation": "none", "input": [self.user("Private notes")], "output_modalities": ["text"]},
-        ):
-            with self.subTest(response=response):
-                self.accept("response.create", "response.created", response=response)
-                count = self.posts("/v1/responses/input_tokens")[-1]
-                self.reply()  # The fake stream fails a forced call. Its request is still recorded.
-                generation = self.posts("/v1/responses")[-1]
-                self.assertEqual(count, {key: value for key, value in generation.items()
-                                         if key not in ("stream", "max_output_tokens", "temperature")})
+            {"conversation": "none", "input": [], "output_modalities": ["text"]},
+            {"conversation": "none", "output_modalities": ["text"]},  # Reads the conversation.
+        )
+        for asked in (True, False):
+            if not asked:
+                self.accept("conversation.item.delete", "conversation.item.deleted", item_id="u1")
+            for response in replies:
+                with self.subTest(asked=asked, response=response):
+                    self.accept("response.create", "response.created", response=response)
+                    count = self.posts("/v1/responses/input_tokens")[-1]
+                    self.reply()  # The fake stream fails a forced call. Its request is still recorded.
+                    generation = self.posts("/v1/responses")[-1]
+                    self.assertEqual(count, {key: value for key, value in generation.items()
+                                             if key not in ("stream", "max_output_tokens", "temperature")})
+                    # One blank message replaces a missing user message. It is never an extra one.
+                    texts = [item["content"][0]["text"] for item in generation["input"] if item.get("role") == "user"]
+                    self.assertEqual(texts.count(""), 0 if any(texts) else 1)
 
     def test_with_the_decision_model_the_count_leaves_out_tools(self):
         from unittest.mock import Mock
@@ -881,12 +934,18 @@ class Context(Fixture):
         self.connect(load=Mock(return_value=Mock()))
         self.accept("session.update", "session.updated", session={
             "type": "realtime", "tools": [], "tool_choice": "auto", "decision_model": "enabled"})
-        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello"))
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello", "u1"))
         tool = {"type": "function", "name": "lookup", "description": "Find a word.",
                 "parameters": {"type": "object", "properties": {}}}
         self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [tool]})
         count = self.posts("/v1/responses/input_tokens")[-1]
         self.assertEqual((count["tools"], count["tool_choice"]), ([], "none"))
+        # Only a user message can lead to a call. Without one, the assistant speaks from the counted request.
+        self.accept("conversation.item.delete", "conversation.item.deleted", item_id="u1")
+        self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
+        self.assertFalse(self.reply().error)
+        self.assertEqual(self.posts("/v1/responses")[-1]["input"],
+                         self.posts("/v1/responses/input_tokens")[-1]["input"])
 
     def test_a_failed_count_applies_the_event(self):
         self.connect("count-error")
