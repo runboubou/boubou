@@ -129,6 +129,7 @@ impl GameLink {
                         runner.game_folders.clone(),
                         flag.clone(),
                         typed,
+                        &tray::VOICE_OFF,
                     )
                 });
             })?;

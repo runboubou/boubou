@@ -9,7 +9,7 @@ use cpal::{InputStreamTimestamp, StreamInstant};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::Write;
-use std::panic::catch_unwind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, mpsc};
@@ -22,6 +22,26 @@ const ALWAYS: [(u64, u64); 1] = [(0, u64::MAX)];
 
 fn ms(value: u64) -> Duration {
     Duration::from_millis(value)
+}
+
+type Menu = &'static Mutex<Option<VoiceOff>>;
+
+fn menu() -> Menu {
+    Box::leak(Box::default())
+}
+
+/// Why the menu says that voice is off.
+fn says(menu: Menu) -> Option<VoiceOff> {
+    *menu.lock().unwrap()
+}
+
+/// Waits for what another thread does within moments.
+fn soon(done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < end, "it never happened");
+        thread::sleep(ms(1));
+    }
 }
 
 /// The linked game.
@@ -105,6 +125,7 @@ fn microphone<S>(stream: S, capture: Arc<Capture>, base: Instant) -> Microphone<
 /// `base` too.
 struct Rig {
     base: Instant,
+    menu: Menu,
     keyboard: Rc<RefCell<Keyboard>>,
     opens: Rc<Cell<usize>>,
     capture: Arc<Capture>,
@@ -136,7 +157,9 @@ fn rig(
         Rc::clone(&opens),
         Arc::clone(&capture),
     );
+    let menu = menu();
     let speech = Speech::new(
+        menu,
         false,
         |link, grant| {
             let link = Arc::new(link);
@@ -160,6 +183,7 @@ fn rig(
     );
     Rig {
         base,
+        menu,
         keyboard,
         opens,
         capture,
@@ -378,17 +402,17 @@ fn voice_is_offered_only_where_it_can_work() {
     rig.tick(0);
     rig.tick(110);
     assert!(rig.speech.stopped() && !rig.speech.offers(GAME));
-    let notice = Some("No microphone found. Typing still works.");
-    assert_eq!(rig.speech.notice(), notice);
 
-    let unopened = || -> Result<Microphone<()>, MicError> { panic!("opened the microphone") };
     // Windows denies the microphone, so not even the key is read.
-    let speech = Speech::new(true, |_, _| panic!("started the key thread"), unopened);
+    let mut speech = denied(menu());
     assert!(speech.stopped() && !speech.offers(GAME));
 
     let refused = |_, _| Err(io::Error::other("no window"));
-    let speech = Speech::new(false, refused, unopened);
+    let menu = menu();
+    let mut speech = Speech::new(menu, false, refused, unopened);
     assert!(speech.stopped() && !speech.offers(GAME));
+    assert_eq!(says(menu), Some(VoiceOff::Failed));
+    drop(speech);
 
     // The key thread ends while the game is linked.
     let (stay, left) = mpsc::channel::<()>();
@@ -397,17 +421,92 @@ fn voice_is_offered_only_where_it_can_work() {
             let _ = left.recv();
         }))
     };
-    let speech = Speech::new(false, thread, unopened);
+    let mut speech = Speech::new(menu, false, thread, unopened);
     // Dropped before `speech`, which waits for the thread, if an assertion fails.
     let stay = stay;
     assert!(!speech.stopped() && speech.offers(GAME));
+    assert_eq!(says(menu), None);
     drop(stay);
-    let end = Instant::now() + Duration::from_secs(10);
-    while !speech.stopped() {
-        assert!(Instant::now() < end, "the key thread's end went unnoticed");
-        thread::sleep(ms(1));
-    }
+    soon(|| speech.stopped());
+    speech.discard(Instant::now());
+    assert_eq!(says(menu), Some(VoiceOff::Failed));
     assert!(!speech.offers(GAME));
+}
+
+fn unopened() -> Result<Microphone<()>, MicError> {
+    panic!("opened the microphone")
+}
+
+/// A session in which Windows denies the microphone from the start.
+fn denied(menu: Menu) -> Speech<()> {
+    Speech::new(
+        menu,
+        true,
+        |_, _| panic!("started the key thread"),
+        unopened,
+    )
+}
+
+#[test]
+fn the_menu_says_why_the_microphone_did_not_open() {
+    for (error, why) in [
+        (MicError::Denied, VoiceOff::Denied),
+        (MicError::NoDevice, VoiceOff::Missing),
+        (MicError::Unsupported, VoiceOff::Format),
+        (MicError::Failed, VoiceOff::Unopened),
+        (MicError::Storage, VoiceOff::Failed),
+        (MicError::Clock, VoiceOff::Failed),
+    ] {
+        let mut rig = rig(&[(100, 200)], &ALWAYS, move |_| Err(error));
+        assert!(rig.speech.offers(GAME));
+        rig.status(0);
+        rig.tick(0);
+        assert_eq!(says(rig.menu), None);
+        rig.tick(110);
+        assert_eq!(says(rig.menu), Some(why));
+        // The key thread ends now, as nobody reads it. That is not why.
+        soon(|| rig.speech.thread.as_ref().unwrap().is_finished());
+        rig.speech.discard(rig.base + ms(120));
+        assert_eq!(says(rig.menu), Some(why));
+    }
+}
+
+#[test]
+fn the_menu_says_that_the_microphone_stopped() {
+    for paused in [false, true] {
+        let mut rig = pressed(&[(100, 200)], &ALWAYS, 110);
+        assert!(rig.speech.offers(GAME));
+        rig.tick(210);
+        assert_eq!(says(rig.menu), None);
+        rig.capture.fail();
+        if paused {
+            rig.game.until = None;
+        }
+        rig.tick(220);
+        assert_eq!(says(rig.menu), Some(VoiceOff::Stopped));
+    }
+}
+
+#[test]
+fn only_a_game_that_would_get_voice_puts_a_reason_in_the_menu() {
+    let menu = menu();
+    let mut speech = denied(menu);
+    // No game has asked yet.
+    speech.discard(Instant::now());
+    assert_eq!(says(menu), None);
+    // The last one has loaded another save, which asks again.
+    for (game, why) in [
+        ("example", None),
+        (GAME, Some(VoiceOff::Denied)),
+        ("example", None),
+        (GAME, Some(VoiceOff::Denied)),
+        (GAME, Some(VoiceOff::Denied)),
+    ] {
+        assert!(!speech.offers(game));
+        assert_eq!(says(menu), why);
+        speech.discard(Instant::now());
+        assert_eq!(says(menu), why);
+    }
 }
 
 /// What one session has running, as its key thread and its microphone see it.
@@ -472,6 +571,7 @@ impl Drop for Stream {
 fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
     let (keys, microphones) = (Arc::clone(session), Arc::clone(session));
     let mut speech = Speech::new(
+        menu(),
         false,
         move |link, grant| {
             assert!(keys.grant.set(grant).is_ok());
@@ -515,14 +615,15 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
     end()
 }
 
+const ENDS: [fn() -> Result<()>; 3] = [
+    || Ok(()),
+    || bail!("The T1 runner stopped."),
+    || panic!("a bug"),
+];
+
 #[test]
 fn every_end_withdraws_the_key_closes_the_microphone_and_waits_for_the_key_thread() {
-    let ends: [fn() -> Result<()>; 3] = [
-        || Ok(()),
-        || bail!("The T1 runner stopped."),
-        || panic!("a bug"),
-    ];
-    for end in ends {
+    for end in ENDS {
         let session = Arc::default();
         let _ = catch_unwind(|| talk(&session, end));
         assert!(session.withdrawn_first.load(Ordering::SeqCst) && !session.counts());
@@ -532,12 +633,28 @@ fn every_end_withdraws_the_key_closes_the_microphone_and_waits_for_the_key_threa
     }
 }
 
+#[test]
+fn every_end_takes_the_reason_out_of_the_menu() {
+    let menu = menu();
+    for end in ENDS {
+        let mut said = None;
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let mut speech = denied(menu);
+            speech.offers(GAME);
+            said = says(menu);
+            end()
+        }));
+        assert_eq!(said, Some(VoiceOff::Denied));
+        assert_eq!(says(menu), None);
+    }
+}
+
 /// As when the game connects again.
 #[cfg(windows)]
 #[test]
 fn two_sessions_in_turn_start_the_real_key_thread() {
     for _ in 0..2 {
-        let speech = Speech::start();
+        let mut speech = Speech::start(menu());
         assert_eq!(speech.offers(GAME), !super::super::mic::consent::denied());
     }
 }

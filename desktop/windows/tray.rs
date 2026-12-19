@@ -5,7 +5,7 @@ use super::{
     icon,
     startup::{self, Keys, Startup},
 };
-use crate::windows::console::Trouble;
+use crate::windows::console::{Trouble, VoiceOff};
 use std::{
     io, mem, ptr,
     sync::{
@@ -17,7 +17,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    System::LibraryLoader::GetModuleHandleW,
+    System::{
+        Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx},
+        LibraryLoader::GetModuleHandleW,
+    },
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext},
         Shell::{
@@ -30,8 +33,8 @@ use windows_sys::Win32::{
             AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
             DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
             GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-            GetWindowThreadProcessId, HICON, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_DISABLED,
-            MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+            GetWindowThreadProcessId, HICON, HMENU, IDI_APPLICATION, LoadIconW, MF_CHECKED,
+            MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
             RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL,
             SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
             TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
@@ -51,6 +54,7 @@ const REVEAL: u32 = WM_APP + 2;
 const QUIT: usize = 1;
 const START_WITH_WINDOWS: usize = 2;
 const TRY_AGAIN: usize = 3;
+const MICROPHONE_SETTINGS: usize = 4;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -61,6 +65,8 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// Why games get no answer. Any thread may set it, and the menu reads it each time it opens.
 /// Clearing it starts the next attempt.
 pub(super) static TROUBLE: Mutex<Option<Trouble>> = Mutex::new(None);
+/// Why the connected game has no voice. The game link sets and clears it, and goes on meanwhile.
+pub(super) static VOICE_OFF: Mutex<Option<VoiceOff>> = Mutex::new(None);
 
 /// What opened the menu decides where focus goes when it is dismissed.
 #[derive(Clone, Copy)]
@@ -85,6 +91,9 @@ pub(super) fn run() -> io::Result<()> {
         // Without this Windows reports 96 DPI sizes and stretches a 16-pixel icon at any scale.
         // Before any window exists; if it fails, the icon is only blurrier.
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        // Windows asks for this on the thread that calls ShellExecuteW.
+        let apartment = COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE;
+        CoInitializeEx(ptr::null(), apartment as u32);
         let instance = GetModuleHandleW(ptr::null());
         let window_class = WNDCLASSEXW {
             cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
@@ -203,8 +212,7 @@ unsafe extern "system" fn procedure(
     }
 }
 
-/// The compact menu: the name, why games get no answer if they don't, Start with Windows, then
-/// Quit. Escape or a click elsewhere dismisses it.
+/// Opens the compact menu. Escape or a click elsewhere dismisses it.
 unsafe fn show_menu(window: HWND, at: POINT, from: From) {
     if MENU_OPEN.swap(true, Ordering::Relaxed) {
         return;
@@ -214,14 +222,16 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
     MENU_OPEN.store(false, Ordering::Relaxed);
 }
 
-unsafe fn track_menu(window: HWND, at: POINT, from: From) {
-    // SAFETY: the menu is created, shown and destroyed here, on the window's thread.
+/// The rows: the name, what is wrong and what to do about it, Start with Windows, then Quit.
+/// Without an answer, a game has no use for voice, so `trouble` hides `voice_off`.
+unsafe fn fill(
+    menu: HMENU,
+    trouble: Option<Trouble>,
+    voice_off: Option<VoiceOff>,
+    startup: Startup,
+) {
+    // SAFETY: each text is NUL-terminated, and Windows copies it.
     unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        let trouble = *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
         // The state goes in the column right of the tab, where other menus show shortcut keys.
         let name = wide(match trouble {
             Some(_) => "BouBou\tNeeds attention",
@@ -229,22 +239,28 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         });
         let quit = wide("Quit BouBou");
         let start = wide("Start with Windows");
-        // Read each time, so a change in Windows Startup apps shows at once.
-        let keys = Keys::user();
-        let startup = startup::state(&keys).unwrap_or(Startup::Off);
         let checked = if startup == Startup::On {
             MF_CHECKED
         } else {
             0
         };
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, name.as_ptr());
-        if let Some(trouble) = trouble {
-            for line in [trouble.cause(), trouble.advice()] {
+        let say = |lines: [&str; 2]| {
+            for line in lines {
                 // Nothing to choose, but not grayed, so it stays easy to read.
                 AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, wide(line).as_ptr());
             }
+        };
+        if let Some(trouble) = trouble {
+            say([trouble.cause(), trouble.advice()]);
             if trouble.can_retry() {
                 AppendMenuW(menu, MF_STRING, TRY_AGAIN, wide("Try again").as_ptr());
+            }
+        } else if let Some(voice_off) = voice_off {
+            say([voice_off.cause(), voice_off.advice()]);
+            if voice_off.opens_settings() {
+                let open = wide("Open Microphone settings");
+                AppendMenuW(menu, MF_STRING, MICROPHONE_SETTINGS, open.as_ptr());
             }
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -256,6 +272,22 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, QUIT, quit.as_ptr());
+    }
+}
+
+unsafe fn track_menu(window: HWND, at: POINT, from: From) {
+    // SAFETY: the menu is created, shown and destroyed here, on the window's thread.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let trouble = *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
+        let voice_off = *VOICE_OFF.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read each time, so a change in Windows Startup apps shows at once.
+        let keys = Keys::user();
+        let startup = startup::state(&keys).unwrap_or(Startup::Off);
+        fill(menu, trouble, voice_off, startup);
         // A notification-area menu must belong to the foreground window to close when the
         // person clicks elsewhere.
         let previous = GetForegroundWindow();
@@ -279,6 +311,8 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
                 PostMessageW(window, WM_CLOSE, 0, 0);
             }
             START_WITH_WINDOWS => toggle_startup(window, &keys, startup),
+            // Settings comes to the front. If it can't open, this ends like Escape.
+            MICROPHONE_SETTINGS if open_settings(window, "ms-settings:privacy-microphone") => {}
             // A click elsewhere already moved the foreground where the person wanted it. After
             // Escape or Try again, BouBou still has it: give it back to the window a second
             // launch came from, or to the icon.
@@ -299,21 +333,28 @@ fn toggle_startup(window: HWND, keys: &Keys, current: Startup) {
         Startup::On => startup::turn_off(keys),
         Startup::Off => startup::command().and_then(|command| startup::turn_on(keys, &command)),
         Startup::Disabled => {
-            let page = wide("ms-settings:startupapps");
-            // SAFETY: the page name is NUL-terminated and outlives the call.
-            unsafe {
-                ShellExecuteW(
-                    window,
-                    ptr::null(),
-                    page.as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    SW_SHOWNORMAL,
-                )
-            };
+            open_settings(window, "ms-settings:startupapps");
             Ok(())
         }
     };
+}
+
+/// Opens this page of Windows Settings. `false` if Windows could not.
+fn open_settings(window: HWND, page: &str) -> bool {
+    let page = wide(page);
+    // SAFETY: the page name is NUL-terminated and outlives the call.
+    let result = unsafe {
+        ShellExecuteW(
+            window,
+            ptr::null(),
+            page.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Not a handle: a number above 32 means that it worked.
+    result as isize > 32
 }
 
 /// The middle of the icon, or the pointer when the shell cannot place the icon.
@@ -396,6 +437,69 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, MF_BYPOSITION,
+    };
+
+    /// The rows of a real menu, each with its text and what choosing it returns. That is 0 for a
+    /// row that nobody can choose.
+    fn rows(trouble: Option<Trouble>, voice_off: Option<VoiceOff>) -> Vec<(String, usize)> {
+        // SAFETY: the menu is created, read and destroyed here, and the buffer has that length.
+        unsafe {
+            let menu = CreatePopupMenu();
+            assert!(!menu.is_null());
+            fill(menu, trouble, voice_off, Startup::Off);
+            let row = |at: i32| {
+                let mut text = [0; 128];
+                let length = GetMenuStringW(menu, at as u32, text.as_mut_ptr(), 128, MF_BYPOSITION);
+                let text = String::from_utf16_lossy(&text[..length as usize]);
+                let state = GetMenuState(menu, at as u32, MF_BYPOSITION);
+                let fixed = state & (MF_DISABLED | MF_GRAYED | MF_SEPARATOR) != 0;
+                let id = if fixed { 0 } else { GetMenuItemID(menu, at) };
+                (text, id as usize)
+            };
+            let rows = (0..GetMenuItemCount(menu)).map(row).collect();
+            DestroyMenu(menu);
+            rows
+        }
+    }
+
+    #[test]
+    fn the_menu_says_why_voice_is_off_unless_games_get_no_answer_at_all() {
+        let quiet = rows(None, None);
+        let row = |text: &str, id| (text.to_owned(), id);
+        assert_eq!(
+            quiet,
+            [
+                row("BouBou", 0),
+                row("", 0),
+                row("Start with Windows", START_WITH_WINDOWS),
+                row("", 0),
+                row("Quit BouBou", QUIT),
+            ]
+        );
+        for voice_off in [
+            VoiceOff::Denied,
+            VoiceOff::Missing,
+            VoiceOff::Format,
+            VoiceOff::Unopened,
+            VoiceOff::Stopped,
+            VoiceOff::Failed,
+        ] {
+            let mut said = vec![row(voice_off.cause(), 0), row(voice_off.advice(), 0)];
+            if voice_off == VoiceOff::Denied {
+                said.push(row("Open Microphone settings", MICROPHONE_SETTINGS));
+            }
+            let mut expected = quiet.clone();
+            expected.splice(1..1, said);
+            assert_eq!(rows(None, Some(voice_off)), expected);
+
+            let trouble = Some(Trouble::Sound);
+            assert_eq!(rows(trouble, Some(voice_off)), rows(trouble, None));
+        }
+        // Or it would also clear a trouble that came while the menu was open.
+        assert_ne!(MICROPHONE_SETTINGS, TRY_AGAIN);
+    }
 
     #[test]
     fn the_icon_name_fits_its_tooltip_with_room_for_the_terminator() {

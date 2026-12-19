@@ -1105,18 +1105,12 @@ fn press_then_type(open: impl FnOnce() -> Result<mic::Microphone<()>, mic::MicEr
 
 #[test]
 fn a_microphone_that_does_not_open_leaves_typing_working() {
-    assert_eq!(
-        press_then_type(|| Err(mic::MicError::NoDevice)),
-        "No microphone found. Typing still works.\nHi.\n"
-    );
+    let printed = press_then_type(|| Err(mic::MicError::NoDevice));
+    assert_eq!(printed, "Hi.\n");
 }
 
 #[test]
 fn a_denied_microphone_is_not_opened_and_leaves_typing_working() {
     let printed = press_then_type(|| mic::unless_denied(true, || panic!("opened")));
-    assert_eq!(
-        printed,
-        "To talk, allow desktop apps to use your microphone in Windows privacy settings. \
-         Typing still works.\nHi.\n"
-    );
+    assert_eq!(printed, "Hi.\n");
 }

@@ -1,5 +1,7 @@
-//! Why the desktop app answers no games, in fixed words for its menu.
+//! Why the desktop app answers no games, or why the connected one has no voice, in fixed words
+//! for its menu.
 
+use super::mic::MicError;
 use crate::windows::{adapter::NoCard, playback::PlaybackError, verify::Unverified};
 
 /// Games get no answer until the person does something about it.
@@ -64,6 +66,66 @@ impl From<anyhow::Error> for Trouble {
     }
 }
 
+/// Why the connected game has no voice. Typing goes on, and the next session tries again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VoiceOff {
+    /// Windows refused the microphone, or its stored settings deny it. Those can be out of date
+    /// (#579), so the words are not certain.
+    Denied,
+    /// There is no microphone.
+    Missing,
+    /// The microphone's format is not supported.
+    Format,
+    /// The microphone did not open for another reason, as when an app has it to itself.
+    Unopened,
+    /// The open microphone stopped, or another one became the default.
+    Stopped,
+    /// Anything else: the talk key, memory or the clock failed.
+    Failed,
+}
+
+impl VoiceOff {
+    pub(crate) fn cause(self) -> &'static str {
+        match self {
+            Self::Denied => "Windows may be blocking the microphone.",
+            Self::Missing => "BouBou found no microphone.",
+            Self::Format => "BouBou cannot use this microphone's format.",
+            Self::Unopened => "The microphone did not open.",
+            Self::Stopped => "The microphone stopped or changed.",
+            Self::Failed => "Voice is not working.",
+        }
+    }
+
+    /// The one thing to do about it. Only a new session opens a microphone again.
+    pub(crate) fn advice(self) -> &'static str {
+        match self {
+            Self::Denied => "Allow it in Windows settings, then restart the game.",
+            Self::Missing => "Connect one, then restart the game.",
+            Self::Format => "Set it to 48000 Hz in Sound settings, then restart the game.",
+            Self::Unopened => "Close other apps that use it, then restart the game.",
+            Self::Stopped => "Restart the game to speak again.",
+            Self::Failed => "Restart the game. If that fails, restart BouBou.",
+        }
+    }
+
+    /// Whether the menu offers **Open Microphone settings**.
+    pub(crate) fn opens_settings(self) -> bool {
+        self == Self::Denied
+    }
+}
+
+impl From<MicError> for VoiceOff {
+    fn from(error: MicError) -> Self {
+        match error {
+            MicError::Denied => Self::Denied,
+            MicError::NoDevice => Self::Missing,
+            MicError::Unsupported => Self::Format,
+            MicError::Failed => Self::Unopened,
+            MicError::Storage | MicError::Clock => Self::Failed,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,18 +142,36 @@ mod tests {
         Trouble::Failed,
     ];
 
+    const VOICE_OFF: [VoiceOff; 6] = [
+        VoiceOff::Denied,
+        VoiceOff::Missing,
+        VoiceOff::Format,
+        VoiceOff::Unopened,
+        VoiceOff::Stopped,
+        VoiceOff::Failed,
+    ];
+
     #[test]
-    fn every_trouble_is_a_short_cause_and_a_short_action() {
-        for trouble in TROUBLES {
-            for line in [trouble.cause(), trouble.advice()] {
+    fn every_reason_is_a_short_cause_and_a_short_action() {
+        let mut reasons = TROUBLES.map(|why| (why.cause(), why.advice())).to_vec();
+        reasons.extend(VOICE_OFF.map(|why| (why.cause(), why.advice())));
+        for (cause, advice) in &reasons {
+            for line in [cause, advice] {
                 assert!(line.ends_with('.') && line.len() <= 60, "{line}");
                 // A menu starts a column at a tab and underlines the letter after an `&`.
                 assert!(!line.contains(['\t', '\n', '&']), "{line}");
             }
         }
         // The menu tells them apart.
-        let causes = HashSet::from(TROUBLES.map(Trouble::cause));
-        assert_eq!(causes.len(), TROUBLES.len());
+        let causes: HashSet<_> = reasons.iter().map(|(cause, _)| cause).collect();
+        assert_eq!(causes.len(), reasons.len());
+    }
+
+    #[test]
+    fn only_a_denial_leads_to_the_microphone_settings() {
+        for why in VOICE_OFF {
+            assert_eq!(why.opens_settings(), why == VoiceOff::Denied);
+        }
     }
 
     #[test]
