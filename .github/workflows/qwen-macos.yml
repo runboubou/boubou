@@ -217,15 +217,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: qwen-mac-candidate
           path: ${{ runner.temp }}/whisper-candidate
-      - name: Check private Whisper cold and warm transcription
+      - name: Check public Whisper cold and warm transcription
         shell: bash
         run: |
           set -euo pipefail
@@ -236,7 +232,9 @@ jobs:
           npm install --prefix "$work/npm" --no-audit --no-fund --ignore-scripts \
             "$(find "$candidate" -name "boubou-$version.tgz")" \
             "$(find "$candidate" -name "boubou-darwin-arm64-$version.tgz")"
+          cli="$work/npm/node_modules/.bin/boubou"
           bundle="$work/npm/node_modules/boubou-darwin-arm64/qwen"
+          test -x "$cli"
           test -f "$bundle/runtime.json"
           test -f "$bundle/models.json"
           runner=$(find "$candidate" -name runner.tar.gz)
@@ -245,24 +243,12 @@ jobs:
           test "$(shasum -a 256 "$runner" | awk '{print $1}')" = "$sha"
           mkdir -p "$work/cache/qwen/runtimes/$sha"
           cp "$runner" "$work/cache/qwen/runtimes/$sha/runner.tar.gz"
-          cargo test --locked --lib --no-run --message-format=json > "$work/cargo.jsonl"
-          executable=$(jq -sr '
-            [.[] | select(.reason == "compiler-artifact" and .target.name == "boubou"
-              and (.target.kind | index("lib")) and .profile.test == true
-              and .executable != null) | .executable] | unique
-            | if length == 1 then .[0] else error("expected one boubou lib test executable") end
-          ' "$work/cargo.jsonl")
-          test -f "$executable" && test -x "$executable"
-          cp "$executable" "$work/boubou-test"
-          ln -s "$bundle" "$work/qwen"
-          test_name=modular::chat::whisper_acceptance::cold_and_warm_private_transcription
-          "$work/boubou-test" --exact "$test_name" --list | grep -Fx "$test_name: test"
           say -o "$work/speech.aiff" "Hello. Dinner is ready."
           afconvert -f WAVE -d LEI16@16000 -c 1 "$work/speech.aiff" "$work/speech.wav"
           sw_vers -productVersion
           uname -m
-          BOUBOU_TEST_WHISPER_CACHE="$work/cache" BOUBOU_TEST_WHISPER_WAV="$work/speech.wav" \
-            "$work/boubou-test" --exact "$test_name" --ignored --nocapture
+          python3 -B packaging/qwen/smoke_transcription_api.py \
+            --boubou "$cli" --cache "$work/cache" --wav "$work/speech.wav"
 
   # Each profile spends most of its two minutes loading the speech recognizer and the language model,
   # so the profiles are split across Macs. Every Mac downloads only its own profiles' model files.
