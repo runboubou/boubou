@@ -280,7 +280,7 @@ If cleanup takes more than 10 seconds, the runner stops and the connection close
 
 ## Realtime context limit
 
-With the packaged Linux language model, the voice runner checks `session.update`, `conversation.item.create` and `response.create` before applying them. The model server counts the request for the reply that would follow: instructions, tools, conversation and new input. Boubou keeps room for that reply: `max_output_tokens` from the response or session when it is a number, otherwise 256 tokens, and at most 256 for a required or named function. With the decision model enabled, the count leaves out the tools.
+With the packaged Linux language model, the voice runner checks `session.update`, `conversation.item.create` and `response.create` before applying them. The model server counts the request for the reply that would follow: instructions, tools, conversation and new input. For an update or item, it assumes a reply in the session's `output_modalities`. A `response.create` is counted in its own `output_modalities`. Without them the reply speaks, even in a text-only session. Boubou keeps room for that reply: `max_output_tokens` from the response or session when it is a number, otherwise 256 tokens, and at most 256 for a required or named function. With the decision model enabled, the count leaves out the tools.
 
 A `session.update` is checked only when it sets `instructions`, `tools`, `tool_choice`, `max_output_tokens`, `output_modalities` or `decision_model`.
 

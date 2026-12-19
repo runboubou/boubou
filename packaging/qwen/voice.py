@@ -810,7 +810,10 @@ def fit_context(dispatch):
                         return None  # The runner refuses a reply that waits for tool results.
             instructions = (response.instructions if response is not None and response.instructions is not None
                             else config.session.instructions) or ""
-            model._apply_config(chat, instructions, response_wants_audio(response))
+            # A reply speaks unless its own response.create asks for text. For an update or item, the
+            # session's choice is the best guess at that reply.
+            chosen = response if kind == "response.create" else config.session
+            model._apply_config(chat, instructions, response_wants_audio(chosen))
             return actions.preview(model, chat, config, response, is_out_of_band(response))
         except (ChatItemError, ValueError):
             return None  # Invalid input. The runner and tool negotiation report it as before.

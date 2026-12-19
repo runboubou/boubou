@@ -784,6 +784,50 @@ class Context(Fixture):
         self.reply()
         self.assertEqual(count["input"], self.posts("/v1/responses")[-1]["input"])
 
+    def test_each_event_is_counted_in_the_mode_of_its_reply(self):
+        from speech_to_speech.LLM.text_prompt import build_text_system_prompt
+        from speech_to_speech.LLM.voice_prompt import build_voice_system_prompt
+
+        self.connect(instructions="Be brief.")
+        modes = {build_text_system_prompt("Be brief."): "text", build_voice_system_prompt("Be brief."): "audio"}
+
+        def mode(path="/v1/responses/input_tokens"):
+            return modes[self.posts(path)[-1]["input"][0]["content"][0]["text"]]
+
+        for chosen, modalities in (("audio", None), ("text", ["text"]), ("audio", ["audio"])):
+            if modalities:  # The first round has a session that never chose.
+                self.accept("session.update", "session.updated", session={
+                    "type": "realtime", "output_modalities": modalities})
+                self.assertEqual(mode(), chosen)
+            self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello"))
+            self.assertEqual(mode(), chosen)
+            # A reply ignores the session's choice. Without its own it speaks.
+            for fields, spoken in (({}, "audio"), ({"response": {}}, "audio"),
+                                   ({"response": {"output_modalities": ["text"]}}, "text"),
+                                   ({"response": {"output_modalities": ["audio"]}}, "audio")):
+                with self.subTest(session=modalities, **fields):
+                    self.accept("response.create", "response.created", **fields)
+                    self.assertEqual(mode(), spoken)
+                    self.accept("conversation.item.create", None, item=self.user("One more thing"))
+                    self.assertEqual(mode(), chosen)  # It waits for the running reply and belongs to the next one.
+                    self.reply()
+                    self.assertEqual(mode("/v1/responses"), spoken)
+
+    def test_a_message_in_a_text_session_fits_like_the_same_message_in_a_reply(self):
+        self.connect(instructions=cuda.voice.PROMPT)
+        text = {"output_modalities": ["text"]}
+        self.accept("session.update", "session.updated", session={"type": "realtime", **text})
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("a", "u1"))
+        used = len(json.dumps(self.posts("/v1/responses/input_tokens")[-1], ensure_ascii=False, sort_keys=True))
+        self.accept("conversation.item.delete", "conversation.item.deleted", item_id="u1")
+        fits = "a" * (8192 - 256 - used + 1)  # Fills the context up to the room kept for the reply.
+        self.refuse("conversation.item.create", "item", item=self.user(fits + "a"))
+        self.refuse("response.create", "response", response={**text, "input": [self.user(fits + "a")]})
+        self.assertEqual(self.state.runtime_config.chat.to_responses_api_chat(), [])
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user(fits))
+        self.accept("response.create", "response.created", response=text)
+        self.assertFalse(self.reply().error)
+
     def test_a_refused_decision_model_update_does_not_load_the_model(self):
         from unittest.mock import Mock
 
