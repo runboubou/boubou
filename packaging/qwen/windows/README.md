@@ -137,8 +137,10 @@ Typing always works. BouBou turns voice off and tells the game in these cases:
 - BouBou finds no working microphone at the first press.
 - The microphone stops, or Windows changes the default one.
 
-The app does not say why yet, but `boubou run` does. Once that is fixed,
-restart the game or BouBou to speak again.
+While the game is connected, the app's menu says why and what to do. If Windows
+may be blocking the microphone, **Open Microphone settings** opens
+Settings > Privacy & security > Microphone. Then restart the game to speak
+again.
 
 Only one BouBou per user answers games. A second launch of the app shows the
 first. If `boubou run` already answers games when the app starts, the app
