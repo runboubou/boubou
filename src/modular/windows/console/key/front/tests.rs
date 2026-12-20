@@ -98,3 +98,20 @@ fn the_program_in_front_is_read_only_while_a_grant_lasts() {
     grant.set(None);
     assert!(!grant.allows(now, front));
 }
+
+#[test]
+fn a_look_finds_the_games_program_and_allows_nothing() {
+    let (grant, now) = (Grant::default(), Instant::now());
+    let front = |at, path| grant.allows(at, || Some(path));
+    grant.look(Some((GAME, now + SECOND)));
+    assert!(!front(now, r"C:\Program Files\Java\bin\java.exe") && !grant.seen());
+    // The look is over.
+    assert!(!front(now + SECOND, PROGRAM) && !grant.seen());
+    assert!(!front(now, PROGRAM) && grant.seen());
+    // Once found, the program in front is not read for that any more.
+    assert!(!grant.allows(now, || panic!("read the program in front")));
+    grant.forget();
+    assert!(!grant.seen());
+    grant.look(Some(("example", now + SECOND)));
+    assert!(!front(now, PROGRAM) && !grant.seen());
+}

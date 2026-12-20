@@ -99,7 +99,7 @@ impl<S: Sink> Guest<Owner, S> for Games<'_> {
                             .link_key
                             .as_deref()
                             .context("The T1 runner was started without a game link.")?;
-                        game.activate_desktop(epoch, key, |app| voice.offers(app));
+                        game.activate_desktop(epoch, key, |app| voice.offers_first(app));
                     }
                     let floor = tick_game(game, runner, sink, queue, voice, console, true)?;
                     actions.tick(game, runner);
