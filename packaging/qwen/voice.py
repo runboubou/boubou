@@ -462,12 +462,12 @@ def order_replies(unit, link_line=None):
             start_cleanup(active)
             changed.notify_all()
 
-    def acquire(key, generation):
+    def acquire(key, generation, abandoned=None):
         nonlocal active, model_thread
         with changed:
-            while active is not None and not stale(generation):
+            while active is not None and not stale(generation) and not (abandoned and abandoned.is_set()):
                 changed.wait(0.05)
-            if stale(generation):
+            if stale(generation) or (abandoned and abandoned.is_set()):
                 return False
             active = key
             model_thread = threading.current_thread()
@@ -485,7 +485,7 @@ def order_replies(unit, link_line=None):
     def prepare_action(probe, generation, abandoned):
         nonlocal model_thread
         key = object()
-        if abandoned.is_set() or stale(generation) or not acquire(key, generation):
+        if abandoned.is_set() or stale(generation) or not acquire(key, generation, abandoned):
             return None
         try:
             if abandoned.is_set() or stale(generation):
@@ -813,6 +813,8 @@ def fit_context(dispatch):
     from types import SimpleNamespace
 
     log = logging.getLogger(__name__)
+    # Keep one task per connection, including abandoned work until its thread returns.
+    pending = {}
     fields = {"session.update": "session", "conversation.item.create": "item", "response.create": "response"}
     # Session settings that shape the model request or the reply room.
     SHAPES = {"instructions", "tools", "tool_choice", "max_output_tokens", "decision_model", "output_modalities"}
@@ -886,7 +888,8 @@ def fit_context(dispatch):
         except (ChatItemError, ValueError):
             return None  # Invalid input. The runner and tool negotiation report it as before.
 
-    async def prepare(unit, session_id, raw, transport, transport_kind, model, state, candidate, abandoned):
+    async def prepare(unit, session_id, raw, transport, transport_kind, model, state, candidate, pending_create):
+        abandoned = pending_create.abandoned
         from speech_to_speech.utils.utils import response_wants_audio
 
         service, owner, cfg = unit.service, unit.session, state.runtime_config
@@ -968,6 +971,7 @@ def fit_context(dispatch):
                 f"holds {context}. Send less, delete earlier items or lower max_output_tokens.", "input_too_long")
             return
         prepared = _PreparedCreate(policy, probe.runtime_config.session, probe.response, body)
+        pending_create.admitted = True
         token = _prepared_create.set((state, prepared))
         try:
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
@@ -975,9 +979,25 @@ def fit_context(dispatch):
             _prepared_create.reset(token)
 
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        from openai.types.realtime import ResponseCancelEvent
         from speech_to_speech.utils.utils import is_out_of_band
 
         kind = raw.get("type")
+        key = (id(unit), session_id)
+        previous = pending.get(key)
+        if previous is not None:
+            untargeted = False
+            if kind == "response.cancel":
+                try:
+                    untargeted = ResponseCancelEvent.model_validate(raw).response_id is None
+                except ValueError:
+                    pass
+            if kind == "response.cancel" and previous.admitted:
+                return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+            if untargeted:
+                previous.abandoned.set()
+                return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+            await asyncio.shield(previous.task)
         model = counting_model(unit) if kind in fields else None
         if (model is not None and kind == "response.create" and getattr(unit, "session", None) is not None
                 and callable(getattr(model, "prepare_action", None))):
@@ -995,12 +1015,36 @@ def fit_context(dispatch):
                     and "decision_model_confirmed" not in raw):
                 candidate = next_request(model, state, kind, raw, candidate=True)
                 if candidate is not None and not is_out_of_band(candidate[2]):
-                    abandoned = threading.Event()
-                    try:
-                        return await prepare(unit, session_id, raw, transport, transport_kind,
-                                             model, state, candidate, abandoned)
-                    finally:
-                        abandoned.set()
+                    entry = SimpleNamespace(abandoned=threading.Event(), admitted=False, task=None)
+
+                    async def run_prepare():
+                        try:
+                            await prepare(unit, session_id, raw, transport, transport_kind,
+                                          model, state, candidate, entry)
+                        except Exception:
+                            log.exception("Failed to prepare response.create")
+                            owner = getattr(unit, "session", None)
+                            if (not entry.admitted and not entry.abandoned.is_set() and owner is not None
+                                    and owner.released_at is None and owner.session_id == session_id
+                                    and owner.transport is transport
+                                    and unit.service._conns.get(session_id) is state):
+                                event = unit.service.make_error(
+                                    "The response could not be prepared.", "invalid_request_error")
+                                event.error.code, event.error.param = "invalid_value", "response"
+                                if isinstance(raw.get("event_id"), str):
+                                    event.error.event_id = raw["event_id"]
+                                try:
+                                    await transport.send_events([event])
+                                except Exception:
+                                    log.exception("Failed to report response preparation error")
+                        finally:
+                            entry.abandoned.set()
+                            if pending.get(key) is entry:
+                                del pending[key]
+
+                    entry.task = asyncio.create_task(run_prepare())
+                    pending[key] = entry
+                    return
         preview = None
         if model is not None:
             try:
