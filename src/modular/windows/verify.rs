@@ -317,7 +317,16 @@ fn matches_file(
     Ok(remaining == 0 && hex(&hash.finalize()) == sha256)
 }
 
-fn check_tree(root: &Path, mut tree: Tree<'_>, check: &impl Fn() -> Result<()>) -> Result<()> {
+/// Explorer leaves these in folders that people open. They are never read.
+const STRAYS: [&str; 2] = ["desktop.ini", "Thumbs.db"];
+
+/// `strays` names extra files that may lie in the root, in any case.
+fn check_tree(
+    root: &Path,
+    mut tree: Tree<'_>,
+    strays: &[&str],
+    check: &impl Fn() -> Result<()>,
+) -> Result<()> {
     let mut pending = vec![(root.to_owned(), String::new())];
     let mut buffer = vec![0; 1024 * 1024];
     while let Some((directory, prefix)) = pending.pop() {
@@ -332,6 +341,13 @@ fn check_tree(root: &Path, mut tree: Tree<'_>, check: &impl Fn() -> Result<()>) 
             // Always walk actual names. Windows lookups alone accept case and short-name aliases.
             let name = item.file_name();
             let relative = format!("{prefix}{}", name.to_str().context("Invalid file name")?);
+            if strays
+                .iter()
+                .any(|stray| relative.eq_ignore_ascii_case(stray))
+                && item.file_type()?.is_file()
+            {
+                continue;
+            }
             let Some((size, sha256)) =
                 tree.remove(relative.as_str()).context("Unexpected entry")?
             else {
@@ -419,7 +435,7 @@ pub(super) fn decision_until(
         .iter()
         .map(|file| (file.path.as_str(), Some((file.size, file.sha256.as_str()))))
         .collect();
-    let result = check_tree(root, tree, &check);
+    let result = check_tree(root, tree, &STRAYS, &check);
     check()?;
     result.with_context(|| {
         format!(
@@ -601,7 +617,7 @@ fn verify_until(
     };
     #[cfg(windows)]
     local(root).context(Unverified("Expected a local T1 runner."))?;
-    let result = check_tree(root, tree, &check);
+    let result = check_tree(root, tree, &[], &check);
     check()?;
     result.context(Unverified(match profile {
         IndexProfile::T1 => "The installed T1 runner does not match the index.",
