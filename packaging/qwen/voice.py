@@ -6,8 +6,10 @@ import os
 import re
 import sys
 from contextlib import nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import NamedTuple
 
 # Upstream's default system prompt with Boubou's name, so the language model does not introduce
 # itself as the model it is.
@@ -29,6 +31,18 @@ def local_module(name):
 
 
 actions = local_module("boubou_actions")
+
+
+class _PreparedCreate(NamedTuple):
+    # Private settings from the resolved probe, and the exact counted provider body.
+    policy: tuple
+    session: object
+    response: object
+    body: dict
+
+
+# Producer scopes (live connection state, prepared create) around the SDK dispatch.
+_prepared_create = ContextVar("prepared_create", default=None)
 
 
 def pocket(voice):
@@ -393,7 +407,7 @@ def order_replies(unit, link_line=None):
     active = discarded = timer = None
     model_thread = None
     working = 0
-    policy = None
+    policy = prepared = live_chat = None
     local = (getattr(model, "backend", None) == "mlx" or
              (getattr(model, "stream", False) and
               (getattr(model, "checks_call_stream", False) or
@@ -410,7 +424,15 @@ def order_replies(unit, link_line=None):
                                 response_key=item.response_key, cancel_generation=scope.generation)
             else:
                 item._queued_generation = scope.generation
-                actions.snapshot(item, is_out_of_band(item.response), CONTEXT_MARK, EVENT_MARK, link_line is not None)
+                handoff = _prepared_create.get()
+                if (handoff is not None and handoff[0].runtime_config is item.runtime_config
+                        and handoff[0].current_response_key == item.response_key):
+                    _prepared_create.set(None)
+                    actions.latest(item.runtime_config, CONTEXT_MARK, EVENT_MARK, item.turn_id, item.turn_revision)
+                    item._boubou_prepared = handoff[1], item.runtime_config.chat.copy(deep=True)
+                else:
+                    actions.snapshot(item, is_out_of_band(item.response), CONTEXT_MARK, EVENT_MARK,
+                                     link_line is not None)
         enqueue(item, *args, **kwargs)
 
     def stale(generation):
@@ -459,6 +481,21 @@ def order_replies(unit, link_line=None):
                     timer.cancel()
                 active = discarded = timer = None
                 changed.notify_all()
+
+    def prepare_action(probe, generation, abandoned):
+        nonlocal model_thread
+        key = object()
+        if abandoned.is_set() or stale(generation) or not acquire(key, generation):
+            return None
+        try:
+            if abandoned.is_set() or stale(generation):
+                return None
+            return actions.resolve(probe)
+        finally:
+            model_thread = None
+            release(key)
+
+    model.prepare_action = prepare_action
 
     def shutdown():
         stop()
@@ -529,12 +566,19 @@ def order_replies(unit, link_line=None):
         # Prompt preparation can outlast the response it belongs to.
         if cancelled():
             return
+        if prepared is not None:
+            active_chat, _, turn, options = args
+            turn = turn.model_copy(update={
+                "runtime_config": turn.runtime_config.model_copy(update={"chat": live_chat}),
+            })
+            args = active_chat, live_chat, turn, options
         if policy is not None:
             tools, choice = policy
             if getattr(model, "backend", None) == "mlx":
                 return (yield from actions.mlx(model, generate, tools, choice, cancelled, *args, **kwargs))
             if local and hasattr(model, "_tool_call"):
-                return (yield from actions.responses(model, generate, tools, choice, cancelled, *args, **kwargs))
+                return (yield from actions.responses(model, generate, tools, choice, cancelled, *args,
+                                                     prepared_body=prepared.body if prepared else None, **kwargs))
             if choice in ("assisted", "required"):
                 raise RuntimeError("The selected provider does not support action decisions")
         return (yield from generate(*args, **kwargs))
@@ -547,7 +591,7 @@ def order_replies(unit, link_line=None):
         return guarded
 
     def reply(request):
-        nonlocal model_thread, policy
+        nonlocal model_thread, policy, prepared, live_chat
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -579,7 +623,16 @@ def order_replies(unit, link_line=None):
             retries, provider.max_retries = provider.max_retries, 0
         try:
             runtime = request.runtime_config
-            policy = actions.resolve(request)
+            handoff = getattr(request, "_boubou_prepared", None)
+            if handoff is None:
+                policy = actions.resolve(request)
+            else:
+                del request._boubou_prepared
+                prepared, admitted_chat = handoff
+                live_chat = runtime.chat
+                policy = prepared.policy
+                request.runtime_config = runtime.model_copy(update={"session": prepared.session, "chat": admitted_chat})
+                request.response = prepared.response
             if cancelled():
                 raise RuntimeError("Cancelled before generation")
             for output in process(request):
@@ -600,7 +653,7 @@ def order_replies(unit, link_line=None):
         finally:
             if isolated:
                 provider.max_retries = retries
-            policy = None
+            policy = prepared = live_chat = None
             model_thread = None
             model.cancel_scope = scope
         if not stopped.is_set():

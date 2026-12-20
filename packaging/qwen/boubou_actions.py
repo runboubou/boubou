@@ -597,7 +597,7 @@ def _private_request(model, items, tools, choice):
     }
 
 
-def responses(model, generate, tools, choice, cancelled, chat, original, turn, options, **kwargs):
+def responses(model, generate, tools, choice, cancelled, chat, original, turn, options, *, prepared_body=None, **kwargs):
     """Use the upstream serializer, response ownership, audio processing and history rollback."""
     from speech_to_speech.LLM.base_openai_compatible_language_model import (
         AssistantMessage, ProviderResponseEnd, TextDelta, ToolCall, Usage,
@@ -607,7 +607,7 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
 
     def private_request(items, _options):
         return model.client.responses.create(
-            **_private_request(model, items, tools, choice),
+            **(prepared_body if prepared_body is not None else _private_request(model, items, tools, choice)),
             stream=True, max_output_tokens=cap, temperature=0, timeout=model.request_timeout,
         )
 
@@ -657,7 +657,8 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
             yield event
 
     if "serialize_fn" not in kwargs:
-        kwargs["serialize_fn"] = lambda chat: _prompt(model, chat, choice)
+        kwargs["serialize_fn"] = (lambda chat: prepared_body["input"]) if prepared_body is not None else (
+            lambda chat: _prompt(model, chat, choice))
     if choice in ("assisted", "required"):
         if "request_fn" in kwargs or not model.stream:
             raise ValueError("Action choices require the local streaming Responses backend")
