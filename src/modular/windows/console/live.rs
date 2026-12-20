@@ -8,7 +8,6 @@ use super::held::{Edge, Hands};
 use super::key::{Keys, Through};
 use super::packets::{Capture, Feeder, Losses, Upto};
 use cpal::StreamInstant;
-use std::collections::TryReserveError;
 use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,21 +25,21 @@ pub(in crate::windows) struct Live {
 }
 
 impl Live {
-    /// `rate` is the capture stream's sample rate.
+    /// `feeder` is for the capture stream's sample rate.
     pub(in crate::windows) fn new(
         anchor: Anchor,
         capture: Arc<Capture>,
         keys: Keys,
-        rate: u32,
-    ) -> Result<Self, TryReserveError> {
-        Ok(Self {
+        feeder: Feeder,
+    ) -> Self {
+        Self {
             anchor,
             capture,
             keys,
-            feeder: Feeder::new(rate)?,
+            feeder,
             lost: false,
             told: false,
-        })
+        }
     }
 
     /// A press opened the microphone, so the hold of that press starts at the

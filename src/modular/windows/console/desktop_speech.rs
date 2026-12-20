@@ -22,12 +22,13 @@ use std::time::{Duration, Instant};
 const OPENING: Duration = Duration::from_secs(5);
 
 type Open<S> = Box<dyn FnMut() -> Result<Microphone<S>, MicError>>;
+type Check = Box<dyn FnMut() -> Option<Result<(), MicError>>>;
 
 pub(super) struct Speech<S = cpal::Stream> {
     /// Whether the talk key counts. The key thread asks it at every read.
     grant: Arc<Grant>,
     /// `None` after a `discard` that found the key thread ended, and while this is dropped.
-    voice: Option<Lazy<Open<S>, S>>,
+    voice: Option<Lazy<Open<S>, Check, S>>,
     /// The key thread, or why there is none.
     thread: Result<JoinHandle<()>, VoiceOff>,
     /// The game of this conversation would get voice if it worked.
@@ -46,6 +47,7 @@ impl Speech {
             super::mic::consent::denied(),
             |link, grant| key::raw::win::spawn(link, key::front::win::allowed(grant)),
             Microphone::open_unless_denied,
+            super::mic::aside(Microphone::check),
         )
     }
 }
@@ -58,6 +60,7 @@ impl<S> Speech<S> {
         denied: bool,
         spawn: impl FnOnce(Link, Arc<Grant>) -> io::Result<JoinHandle<()>>,
         mut open: impl FnMut() -> Result<Microphone<S>, MicError> + 'static,
+        check: impl FnMut() -> Option<Result<(), MicError>> + 'static,
     ) -> Self {
         let grant = Arc::new(Grant::default());
         let (link, keys) = key::link();
@@ -73,7 +76,7 @@ impl<S> Speech<S> {
         });
         Self {
             grant,
-            voice: Some(Lazy::new(keys, open)),
+            voice: Some(Lazy::new(keys, open, Box::new(check))),
             thread,
             known: false,
             menu,
@@ -82,7 +85,6 @@ impl<S> Speech<S> {
 
     /// Why voice is off, or `None` while it can work.
     fn off(&self) -> Option<VoiceOff> {
-        // The microphone first: without it, the key thread ends as well.
         let microphone = self.voice.as_ref().and_then(Lazy::off);
         microphone.or_else(|| match &self.thread {
             Ok(thread) => thread.is_finished().then_some(VoiceOff::Failed),
@@ -93,7 +95,8 @@ impl<S> Speech<S> {
     /// Tells the menu why voice is off. For a game that would get none anyway, nothing is broken,
     /// so the menu stays quiet.
     fn tell(&self) {
-        let why = self.off().filter(|_| self.known);
+        let failed = self.voice.as_ref().and_then(Lazy::trouble);
+        let why = self.off().or(failed).filter(|_| self.known);
         *self.menu.lock().unwrap_or_else(PoisonError::into_inner) = why;
     }
 }

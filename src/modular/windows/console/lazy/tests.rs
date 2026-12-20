@@ -38,6 +38,12 @@ struct Fake {
     /// Where the clocks are anchored, in milliseconds since `base`.
     anchored: Cell<u64>,
     capture: RefCell<Option<Arc<Capture>>>,
+    /// No microphone can be found.
+    missing: Cell<bool>,
+    /// Windows has not answered yet.
+    slow: Cell<bool>,
+    /// How often one was looked for.
+    looks: Cell<usize>,
 }
 
 impl Fake {
@@ -78,6 +84,7 @@ impl Sink for Speaker {
 }
 
 type Open = Box<dyn FnMut() -> Result<Microphone<Stream>, MicError>>;
+type Check = Box<dyn FnMut() -> Option<Result<(), MicError>>>;
 
 /// The voice, with the key thread and the microphone played by the test. Times
 /// are milliseconds since `base`, which is also where stream time starts.
@@ -85,7 +92,7 @@ struct Rig {
     base: Instant,
     link: Rc<Link>,
     mic: Rc<Fake>,
-    voice: Lazy<Open, Stream>,
+    voice: Lazy<Open, Check, Stream>,
     talk: Conversation,
     runner: Script,
     sink: Speaker,
@@ -116,11 +123,19 @@ fn rig(mut opening: impl FnMut(&Link, Instant) -> Result<(), MicError> + 'static
             source: SOURCE,
         })
     });
+    let seen = Rc::clone(&mic);
+    let check: Check = Box::new(move || {
+        seen.looks.set(seen.looks.get() + 1);
+        let found = (!seen.missing.get())
+            .then_some(())
+            .ok_or(MicError::NoDevice);
+        (!seen.slow.get()).then_some(found)
+    });
     Rig {
         base,
         link,
         mic: Rc::clone(&mic),
-        voice: Lazy::new(keys, open),
+        voice: Lazy::new(keys, open, check),
         talk: Conversation::new(base),
         runner: Script::default(),
         sink: Speaker(
@@ -417,8 +432,8 @@ fn a_microphone_that_does_not_open_says_why() {
     assert_eq!(rig.tick(100), Some(Output::Interrupted));
     assert!(rig.mic.cut_first.get());
     assert!(rig.voice.stopped() && !rig.voice.busy());
-    // The key thread is let go, and nothing opens again.
-    assert!(!rig.link.send(Key::Edge(Edge::Press(rig.at(300)))));
+    // Nothing opens again while held speech is off.
+    rig.press(300);
     assert_eq!(rig.tick(300), None);
     assert_eq!(rig.voice.off(), Some(VoiceOff::Missing));
     assert_eq!(rig.mic.opens.get(), 1);
@@ -476,15 +491,16 @@ fn a_microphone_that_stops_is_closed_and_says_why() {
     rig.through(390);
     rig.tick(400);
     assert!(rig.voice.busy() && !rig.voice.stopped());
+    rig.mic.missing.set(true);
     rig.mic.capture().fail();
     // The hold needs audio past the failure.
     rig.through(410);
     rig.tick(410);
     assert!(rig.mic.closed.get() && rig.voice.stopped() && !rig.voice.busy());
     assert!(rig.runner.recordings.is_empty());
-    assert!(!rig.link.send(Key::Edge(Edge::Release(rig.at(420)))));
+    rig.release(420);
     rig.tick(420);
-    assert_eq!(rig.voice.off(), Some(VoiceOff::Stopped));
+    assert_eq!(rig.voice.off(), Some(VoiceOff::Missing));
     assert_eq!(rig.mic.opens.get(), 1);
 
     // One that stops between holds is closed without a press.
@@ -492,10 +508,11 @@ fn a_microphone_that_stops_is_closed_and_says_why() {
     rig.press(100);
     rig.release(100);
     rig.tick(120);
+    rig.mic.missing.set(true);
     rig.mic.capture().fail();
     rig.tick(130);
     assert!(rig.mic.closed.get());
-    assert_eq!(rig.voice.off(), Some(VoiceOff::Stopped));
+    assert_eq!(rig.voice.off(), Some(VoiceOff::Missing));
 }
 
 #[test]
@@ -507,6 +524,7 @@ fn a_stopped_microphone_is_closed_only_after_the_open_press() {
     rig.record(110, 610);
     rig.through(595);
     rig.tick(606);
+    rig.mic.missing.set(true);
     rig.mic.capture().fail();
     rig.tick(612);
     assert!(rig.voice.stopped() && rig.voice.busy() && !rig.mic.closed.get());
@@ -520,6 +538,7 @@ fn a_stopped_microphone_is_closed_only_after_the_open_press() {
     rig.press(100);
     rig.release(100);
     rig.tick(120);
+    rig.mic.missing.set(true);
     rig.mic.capture().fail();
     rig.press(200);
     rig.tick(200);
@@ -536,13 +555,14 @@ fn a_microphone_that_stops_while_presses_are_discarded_is_closed_too() {
     let mut rig = plain();
     rig.press(100);
     rig.tick(100);
+    rig.mic.missing.set(true);
     rig.mic.capture().fail();
     // A game has the floor, so the open press goes with its hold.
     rig.voice.discard(rig.base + ms(120));
     assert!(rig.mic.closed.get() && rig.voice.stopped() && !rig.voice.busy());
     rig.voice.discard(rig.base + ms(130));
     rig.tick(140);
-    assert_eq!(rig.voice.off(), Some(VoiceOff::Stopped));
+    assert_eq!(rig.voice.off(), Some(VoiceOff::Missing));
 }
 
 #[test]
@@ -672,7 +692,121 @@ fn a_second_press_before_the_first_packet_is_kept_too() {
 #[cfg(windows)]
 #[test]
 fn the_real_microphone_fits() {
+    use super::super::mic::aside;
     let (_link, keys) = link();
-    let voice = Lazy::new(keys, Microphone::open_unless_denied);
+    let voice = Lazy::new(
+        keys,
+        Microphone::open_unless_denied,
+        aside(Microphone::check),
+    );
     assert!(!voice.busy() && !voice.stopped());
+}
+
+#[test]
+fn a_new_default_microphone_waits_for_a_fresh_press() {
+    let mut rig = plain();
+    rig.press(100);
+    rig.tick(100);
+    rig.record(110, 400);
+    rig.through(390);
+    rig.tick(400);
+    // The default one changes during the hold, and the new one works.
+    rig.mic.capture().fail();
+    rig.through(410);
+    rig.tick(410);
+    assert!(rig.mic.closed.get() && !rig.voice.busy() && !rig.voice.stopped());
+    assert_eq!(rig.voice.trouble(), None);
+    // The key is still down, and its release opens nothing.
+    rig.through(500);
+    rig.release(510);
+    rig.tick(520);
+    assert_eq!(rig.mic.opens.get(), 1);
+    rig.press(600);
+    rig.tick(600);
+    assert_eq!(rig.mic.opens.get(), 2);
+    rig.record(620, 910);
+    rig.release(900);
+    rig.tick(910);
+    assert_eq!(rig.runner.recordings, [audio(9_920..14_383)]);
+}
+
+#[test]
+fn a_missing_microphone_is_looked_for_once_a_second_and_never_opened() {
+    let mut rig = plain();
+    rig.press(100);
+    rig.release(100);
+    rig.tick(120);
+    rig.mic.missing.set(true);
+    rig.mic.capture().fail();
+    for at in (200..2_200).step_by(10) {
+        rig.tick(at);
+        assert!(rig.voice.stopped());
+    }
+    assert_eq!(rig.mic.looks.get(), 2);
+    // A press meanwhile does nothing, not even later.
+    rig.press(2_195);
+    rig.mic.missing.set(false);
+    // A paused game discards instead.
+    rig.voice.discard(rig.base + ms(2_300));
+    assert!(!rig.voice.stopped());
+    rig.tick(2_310);
+    assert_eq!((rig.mic.opens.get(), rig.mic.looks.get()), (1, 3));
+    rig.press(2_400);
+    rig.tick(2_400);
+    assert_eq!(rig.mic.opens.get(), 2);
+}
+
+#[test]
+fn a_press_while_voice_is_off_opens_nothing_once_it_is_back() {
+    let mut rig = plain();
+    rig.press(100);
+    rig.release(100);
+    rig.tick(120);
+    rig.mic.missing.set(true);
+    rig.mic.capture().fail();
+    rig.tick(200);
+    rig.mic.missing.set(false);
+    // This pass reads the press and finds the microphone.
+    rig.press(1_250);
+    rig.tick(1_300);
+    rig.tick(1_310);
+    assert!(!rig.voice.stopped());
+    assert_eq!(rig.mic.opens.get(), 1);
+}
+
+#[test]
+fn a_press_tries_again_after_one_that_opened_nothing() {
+    let busy = Rc::new(Cell::new(true));
+    let other = Rc::clone(&busy);
+    let mut rig = rig(move |_, _| (!other.get()).then_some(()).ok_or(MicError::Failed));
+    rig.press(100);
+    rig.tick(100);
+    assert_eq!(rig.voice.off(), Some(VoiceOff::Unopened));
+    // It looks usable, and only a press can tell. The reason stays until one works.
+    rig.tick(60_000);
+    assert!(!rig.voice.stopped());
+    assert_eq!(rig.voice.trouble(), Some(VoiceOff::Unopened));
+    assert_eq!(rig.mic.opens.get(), 1);
+    busy.set(false);
+    rig.press(60_100);
+    rig.tick(60_100);
+    assert!(rig.voice.busy());
+    assert_eq!((rig.voice.trouble(), rig.mic.opens.get()), (None, 2));
+}
+
+#[test]
+fn held_speech_stays_off_until_the_check_answers() {
+    let mut rig = plain();
+    rig.press(100);
+    rig.release(100);
+    rig.tick(120);
+    rig.mic.slow.set(true);
+    rig.mic.capture().fail();
+    rig.tick(200);
+    rig.tick(210);
+    assert_eq!(rig.voice.off(), Some(VoiceOff::Stopped));
+    // The answer counts as soon as it comes.
+    rig.mic.slow.set(false);
+    rig.tick(220);
+    assert!(!rig.voice.stopped() && rig.mic.opens.get() == 1);
 }

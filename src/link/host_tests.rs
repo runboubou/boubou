@@ -1977,3 +1977,43 @@ fn held_speech_is_not_taken_from_a_game_linked_before_this_start() {
     assert!(!game.linked());
     assert_eq!(game.talk_until(), None);
 }
+
+#[test]
+fn a_microphone_that_works_again_is_offered_on_the_same_conversation() {
+    let mailbox = Mailbox::new();
+    let (mut game, mut host, mut s) = connected(&mailbox, true);
+    let restarts = host.restarts.clone();
+    for (n, voice) in [(4, false), (5, true)] {
+        game.offer_voice(|_| voice);
+        // Saying it again changes nothing.
+        game.offer_voice(|_| voice);
+        let welcome = until(&mut game, &mut host, &mailbox, |m| m["voice"] == voice);
+        let newer = welcome["s"].as_u64().unwrap();
+        assert!(newer > s && welcome["e"] == "k3h9x0qa" && welcome["text"] == true);
+        s = newer;
+        mailbox.app(&[status("k3h9x0qa", n, s)]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while game.talk_until().is_some() != voice {
+            game.tick_with(&mut host, false).unwrap();
+            assert!(Instant::now() < deadline);
+        }
+    }
+    assert!(game.linked());
+    assert_eq!(host.restarts, restarts);
+}
+
+#[test]
+fn a_microphone_that_is_back_before_the_ready_welcome_lands_stays_offered() {
+    for version in [1, 2] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host, stage) = staged(&mailbox, version);
+        game.offer_voice(|_| false);
+        game.offer_voice(|_| true);
+        game.tick_with(&mut host, false).unwrap();
+        stage.replace();
+        stage.record();
+        app(&mailbox, version, [status("k3h9x0qa", 3, 1)]);
+        let welcome = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+        assert_eq!(welcome["voice"], true);
+    }
+}

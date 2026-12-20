@@ -204,13 +204,18 @@ Typing always works. BouBou turns voice off and tells the game in these cases:
 
 - Windows denies the microphone.
 - BouBou finds no working microphone when you press the key.
-- The microphone stops, or Windows changes the default one.
+- The microphone stops, and there is no other one to use.
 - Windows does not let BouBou read the key.
 
-While the game is connected, the app's menu says why and what to do. If Windows
-may be blocking the microphone, **Open Microphone settings** opens
-Settings > Privacy & security > Microphone. Then restart the game to speak
-again.
+While the game is connected, the app's menu says why and what to do. BouBou
+looks for a microphone once a second without opening it. When there is one, the
+game offers voice again in the same save. If Windows changes the default
+microphone while you speak, BouBou drops what you said. Hold the key again to
+use the new one.
+
+If Windows may be blocking the microphone, **Open Microphone settings** opens
+Settings > Privacy & security > Microphone. If it was blocked when the game
+connected, restart the game to speak.
 
 A game can ask for [action assistance](../../../docs/link.md#optional-decision-model).
 After the first request from a game that is not paused, the app downloads about
