@@ -22,6 +22,7 @@ pub(in crate::windows) struct Live {
     lost: bool,
     /// The player has been told about the failure.
     told: bool,
+    committed_open: bool,
 }
 
 impl Live {
@@ -39,6 +40,7 @@ impl Live {
             feeder,
             lost: false,
             told: false,
+            committed_open: false,
         }
     }
 
@@ -46,6 +48,7 @@ impl Live {
     /// first captured packet instead of being lost for want of earlier audio.
     pub(in crate::windows) fn opened_by_press(mut self) -> Self {
         self.feeder.opened_by_press = true;
+        self.committed_open = true;
         self
     }
 
@@ -75,6 +78,11 @@ impl Hands for Live {
             Through::Until(at) => Some(at),
             Through::Open => None,
         }
+    }
+
+    fn ready(&mut self) -> bool {
+        let ready = self.keys.ready();
+        mem::take(&mut self.committed_open) || ready
     }
 
     fn interval(&self, at: Instant) -> Option<(StreamInstant, StreamInstant)> {

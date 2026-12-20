@@ -113,6 +113,35 @@ impl Run {
 }
 
 #[test]
+fn disagreement_freezes_release_and_agreement_resumes_it() {
+    for recover in [false, true] {
+        let mut run = Run::armed();
+        run.queue(&[Report::Down]);
+        let press = run.read(true);
+        let trusted = run.read(true);
+        run.keyboard().held = false;
+        assert!(run.read(true).checking_release);
+        assert!(run.read(true).checking_release);
+        let bound = if recover {
+            run.keyboard().held = true;
+            let good = run.read(true);
+            assert!(!good.checking_release);
+            run.keyboard().held = false;
+            assert!(run.read(true).checking_release);
+            good.before
+        } else {
+            trusted.before
+        };
+        run.queue(&[Report::Up]);
+        run.read(true);
+        assert!(
+            matches!(run.edges[..], [Edge::Press(at), Edge::Release(end)]
+            if at == press.after && end == bound)
+        );
+    }
+}
+
+#[test]
 fn budget_requires_real_exhaustion_before_admitting_a_hold() {
     let mut run = Run::armed();
     run.queue(&[Report::Down; MESSAGES_PER_READ]);

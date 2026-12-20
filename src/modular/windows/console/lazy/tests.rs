@@ -358,6 +358,7 @@ fn a_slow_open_does_not_lose_the_hold() {
                 away: false,
                 down: true,
                 skipped: 0,
+                checking_release: false,
                 pending: None,
                 before: at,
                 after: at,
@@ -482,7 +483,7 @@ fn primed(warm: bool) -> (Rig, Reports) {
 }
 
 #[derive(Default)]
-struct RawScript(Rc<RefCell<VecDeque<Report>>>);
+struct RawScript(Rc<RefCell<VecDeque<Report>>>, Rc<Cell<bool>>);
 
 impl Keyboard for RawScript {
     fn start(&mut self) -> bool {
@@ -492,7 +493,7 @@ impl Keyboard for RawScript {
         true
     }
     fn held(&self) -> bool {
-        false
+        self.1.get()
     }
     fn take(&mut self) -> Option<Message> {
         self.0.borrow_mut().pop_front().map(Into::into)
@@ -502,6 +503,7 @@ impl Keyboard for RawScript {
 struct RawPath {
     reader: Reader<RawScript>,
     queue: Rc<RefCell<VecDeque<Report>>>,
+    held: Rc<Cell<bool>>,
     gate: Gate,
     previous: Option<Instant>,
 }
@@ -511,6 +513,7 @@ impl RawPath {
         let keyboard = RawScript::default();
         Self {
             queue: Rc::clone(&keyboard.0),
+            held: Rc::clone(&keyboard.1),
             reader: Reader::new(keyboard),
             gate: Gate::new(),
             previous: None,
@@ -532,6 +535,89 @@ impl RawPath {
         if sample.pending.is_none() || sample.away {
             self.previous = Some(sample.after);
         }
+    }
+}
+
+#[test]
+fn disputed_raw_hold_waits_for_agreement_even_with_prior_permission() {
+    for warm in [false, true] {
+        for required in [140, 212, 214] {
+            for recover in [false, true] {
+                let (mut rig, mut talk) = primed(warm);
+                let mut raw = RawPath::new();
+                raw.read(&rig, 121, &[]);
+                raw.read(&rig, 125, &[]);
+                raw.held.set(true);
+                raw.read(&rig, 140, &[Report::Down]);
+                raw.read(&rig, 212, &[]);
+                talk.requirements.push((rig.at(140), rig.at(required)));
+                let (opens, presses) = (rig.mic.opens.get(), talk.presses);
+                raw.held.set(false);
+                raw.read(&rig, 216, &[]);
+                rig.tick_with(&mut talk, 216);
+                raw.read(&rig, 220, &[]);
+                rig.tick_with(&mut talk, 220);
+                rig.tick_with(&mut talk, 221);
+                assert_eq!((rig.mic.opens.get(), talk.presses), (opens, presses));
+                assert!(!rig.mic.cleared.get());
+                if recover {
+                    raw.held.set(true);
+                    raw.read(&rig, 224, &[]);
+                    rig.tick_with(&mut talk, 224);
+                    assert_eq!(talk.presses, presses + 1);
+                } else {
+                    raw.read(&rig, 224, &[Report::Up]);
+                    rig.tick_with(&mut talk, 224);
+                    if !warm {
+                        assert_eq!(rig.mic.opens.get(), opens);
+                        assert_eq!(talk.presses, presses);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn disputed_release_keeps_exact_trusted_audio() {
+    let mut rig = plain();
+    let mut raw = RawPath::new();
+    raw.read(&rig, 80, &[]);
+    raw.read(&rig, 84, &[]);
+    raw.held.set(true);
+    raw.read(&rig, 100, &[Report::Down]);
+    rig.tick(100);
+    rig.record(110, 400);
+    for at in [196, 292, 388, 400] {
+        raw.read(&rig, at, &[]);
+    }
+    rig.tick(400);
+    raw.held.set(false);
+    raw.read(&rig, 404, &[]);
+    rig.tick(404);
+    raw.read(&rig, 408, &[]);
+    rig.tick(408);
+    raw.read(&rig, 412, &[Report::Up]);
+    rig.record(400, 420);
+    rig.tick(420);
+    assert_eq!(rig.runner.recordings, [audio(1_760..6_383)]);
+}
+
+#[test]
+fn disputed_raw_hold_does_not_interrupt_a_reply() {
+    for warm in [false, true] {
+        let (mut rig, _) = primed(warm);
+        let mut raw = RawPath::new();
+        raw.read(&rig, 121, &[]);
+        raw.read(&rig, 125, &[]);
+        rig.reply();
+        raw.held.set(true);
+        raw.read(&rig, 140, &[Report::Down]);
+        raw.held.set(false);
+        raw.read(&rig, 144, &[]);
+        assert_ne!(rig.tick(144), Some(Output::Interrupted));
+        assert!(!rig.mic.cleared.get());
+        assert!(rig.runner.sent.is_empty());
     }
 }
 
@@ -777,6 +863,91 @@ fn a_disconnected_sender_drops_a_cached_cold_claim() {
         .tick(&mut talk, &mut runner, &mut sink, base + ms(200))
         .unwrap();
     assert_eq!((opens.get(), talk.presses), (0, 0));
+}
+
+struct CheckingDuringLookup {
+    link: Rc<Link>,
+    reports: Reports,
+    checking: bool,
+}
+
+impl Talk for CheckingDuringLookup {
+    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
+        if std::mem::take(&mut self.checking) {
+            assert!(self.link.send(Key::CheckingRelease(press)));
+        }
+        self.reports.required_through(press, previous)
+    }
+
+    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
+        self.reports.press(runner, sink)
+    }
+
+    fn take_sent(&mut self, now: Instant) {
+        self.reports.take_sent(now);
+    }
+
+    fn release(&mut self) {
+        self.reports.release();
+    }
+}
+
+#[test]
+fn disagreement_during_permission_lookup_suspends_cold_and_warm() {
+    for warm in [false, true] {
+        let (mut rig, reports) = primed(warm);
+        let at = rig.at(140);
+        let mut talk = CheckingDuringLookup {
+            link: Rc::clone(&rig.link),
+            reports,
+            checking: true,
+        };
+        let presses = talk.reports.presses;
+        talk.reports.requirements.push((at, at));
+        rig.press(140);
+        rig.voice
+            .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+            .unwrap();
+        assert_eq!(talk.reports.presses, presses);
+        assert!(!rig.mic.cleared.get());
+        rig.through(150);
+        rig.voice
+            .tick(
+                &mut talk,
+                &mut rig.runner,
+                &mut rig.sink,
+                rig.base + ms(150),
+            )
+            .unwrap();
+        assert_eq!(talk.reports.presses, presses + 1);
+    }
+}
+
+#[test]
+fn disagreement_during_open_does_not_repeat_the_committed_press() {
+    let mut rig = rig(|link, base| {
+        assert!(link.send(Key::CheckingRelease(base + ms(100))));
+        Ok(())
+    });
+    let mut talk = Listener::default();
+    rig.press(100);
+    let at = rig.at(100);
+    rig.voice
+        .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+        .unwrap();
+    assert_eq!(talk.presses, 1);
+    rig.through(200);
+    let at = rig.at(200);
+    rig.voice
+        .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+        .unwrap();
+    assert_eq!(talk.presses, 1);
+    rig.release(300);
+    let at = rig.at(300);
+    rig.voice
+        .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+        .unwrap();
+    assert_eq!(talk.presses, 1);
 }
 
 struct Replacing {
@@ -1316,6 +1487,31 @@ fn a_hold_released_just_before_leaving_is_still_sent() {
     rig.tick(415);
     assert_eq!(rig.runner.recordings, [audio(1_760..6_383)]);
     assert!(rig.mic.closed.get());
+}
+
+#[test]
+fn disputed_next_press_keeps_the_previous_recording() {
+    let mut rig = plain();
+    let mut raw = RawPath::new();
+    raw.read(&rig, 80, &[]);
+    raw.read(&rig, 84, &[]);
+    raw.held.set(true);
+    raw.read(&rig, 100, &[Report::Down]);
+    rig.tick(100);
+    rig.record(110, 390);
+    for at in [196, 292, 388, 400] {
+        raw.read(&rig, at, &[]);
+    }
+    rig.tick(400);
+    raw.read(&rig, 401, &[Report::Up]);
+    raw.read(&rig, 402, &[Report::Down]);
+    raw.held.set(false);
+    raw.read(&rig, 404, &[]);
+    rig.tick(404);
+    rig.record(390, 410);
+    rig.tick(415);
+    assert_eq!(rig.runner.recordings, [audio(1_760..6_383)]);
+    assert_eq!(rig.mic.opens.get(), 1);
 }
 
 #[test]

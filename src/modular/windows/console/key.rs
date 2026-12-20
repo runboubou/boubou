@@ -31,6 +31,8 @@ pub(in crate::windows) struct Sample {
     /// is only unclear is neither this nor eligible.
     pub away: bool,
     pub down: bool,
+    /// An established hold disagrees with the asynchronous key state.
+    pub checking_release: bool,
     /// Distinct suppressed starts, saturated at two.
     pub skipped: u8,
     /// An incomplete raw scan and whether it has seen input loss.
@@ -47,6 +49,8 @@ pub(in crate::windows) enum Key {
     Edge(Edge),
     /// The key stayed down at least until this time.
     Through(Instant),
+    /// Release is being checked; this is the last trusted bound.
+    CheckingRelease(Instant),
     /// History only: one or at least two suppressed starts at this upper bound.
     Skipped {
         at: Instant,
@@ -133,6 +137,8 @@ impl Gate {
                 if !sample.eligible || span > MAX_GAP {
                     *self = Self::Blocked { owes: true };
                     send(Key::Edge(Edge::Lost))
+                } else if sample.checking_release {
+                    send(Key::CheckingRelease(last_before.max(press)))
                 } else if sample.down {
                     *self = Self::Down {
                         press,
@@ -202,6 +208,7 @@ pub(in crate::windows) fn link() -> (Link, Keys) {
         pending: None,
         parked: None,
         through: Through::Open,
+        checking_release: false,
         stays: false,
         away: false,
         last: None,
@@ -246,7 +253,7 @@ pub(in crate::windows) enum Through {
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::windows) struct Down {
     pub at: Instant,
-    pub through: Instant,
+    pub through: Option<Instant>,
     pub resumed: bool,
 }
 
@@ -262,6 +269,7 @@ pub(in crate::windows) struct Keys {
     /// A press already counted by `edge` and parked by `pressed`.
     parked: Option<Instant>,
     through: Through,
+    checking_release: bool,
     /// Whether `edge` stops when the key stops counting.
     stays: bool,
     /// It has stopped at one.
@@ -297,6 +305,7 @@ impl Keys {
                     self.pending = Some(edge);
                     return None;
                 }
+                self.checking_release = false;
                 self.through = match edge {
                     // A release is never stamped before its press.
                     Edge::Press(at) => {
@@ -309,11 +318,8 @@ impl Keys {
             }
             match self.read.take().map_or_else(|| self.keys.try_recv(), Ok) {
                 Ok(Key::Edge(edge)) => self.pending = Some(edge),
-                Ok(Key::Through(at)) => {
-                    if let Through::Until(known) = self.through {
-                        self.through = Through::Until(known.max(at));
-                    }
-                }
+                Ok(Key::Through(at)) => self.mark(at, false),
+                Ok(Key::CheckingRelease(at)) => self.mark(at, true),
                 Ok(Key::Skipped { at, multiple }) => {
                     if at > now {
                         self.read = Some(Key::Skipped { at, multiple });
@@ -354,19 +360,32 @@ impl Keys {
         while let Some(edge) = self.edge(now) {
             if let Edge::Press(at) = edge {
                 let mut through = at;
+                let mut checking = self.checking_release;
                 loop {
                     match self.read.take().map_or_else(|| self.keys.try_recv(), Ok) {
-                        Ok(Key::Through(mark)) => through = through.max(mark),
+                        Ok(Key::Through(mark)) => {
+                            through = through.max(mark);
+                            checking = false;
+                        }
+                        Ok(Key::CheckingRelease(mark)) => {
+                            through = through.max(mark);
+                            checking = true;
+                        }
                         Ok(boundary) => {
                             self.read = Some(boundary);
                             break;
                         }
                         Err(TryRecvError::Empty) => {
-                            self.read = Some(Key::Through(through));
+                            self.checking_release = checking;
+                            self.read = Some(if checking {
+                                Key::CheckingRelease(through)
+                            } else {
+                                Key::Through(through)
+                            });
                             self.parked = Some(at);
                             return Some(Down {
                                 at,
-                                through: through.min(now),
+                                through: (!checking).then_some(through.min(now)),
                                 resumed,
                             });
                         }
@@ -378,6 +397,32 @@ impl Keys {
             resumed = false;
         }
         None
+    }
+
+    fn mark(&mut self, at: Instant, checking: bool) {
+        if let Through::Until(known) = self.through {
+            self.through = Through::Until(known.max(at));
+            self.checking_release = checking;
+        }
+    }
+
+    /// Consume current-press marks without crossing the next edge.
+    pub(in crate::windows) fn ready(&mut self) -> bool {
+        if self.pending.is_some() {
+            return !self.checking_release;
+        }
+        loop {
+            match self.read.take().map_or_else(|| self.keys.try_recv(), Ok) {
+                Ok(Key::Through(at)) => self.mark(at, false),
+                Ok(Key::CheckingRelease(at)) => self.mark(at, true),
+                Ok(boundary) => {
+                    self.read = Some(boundary);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        !self.checking_release
     }
 
     /// Drops the press that `pressed` has returned.
