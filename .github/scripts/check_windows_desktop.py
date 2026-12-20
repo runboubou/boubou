@@ -504,9 +504,13 @@ def check_games(exe, data, env):
     says(exe, env, owner, QUIET)
     (work / "stopped").touch()
 
-    # BouBou has made the folder for the decision files. With them in place, a game that asks for
-    # assistance gets it, and the switch takes it away and brings it back in the same conversation.
+    # No game has asked for assistance, so BouBou has prepared nothing. With the decision files in
+    # place, a game that asks gets it. The switch takes it away and brings it back in the same
+    # conversation.
     decision = data / "BouBou/decision/test"
+    if decision.parent.exists():
+        raise AssertionError("BouBou prepared decision files that no game asked for")
+    decision.mkdir(parents=True)
     for name, content in {**files, "desktop.ini": b"from Explorer"}.items():
         (decision / name).write_bytes(content)
     with Game(mailbox, "r5f1g8xe", version=2, decision_model="enabled").playing() as game:
