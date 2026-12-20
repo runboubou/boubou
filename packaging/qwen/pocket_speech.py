@@ -167,8 +167,9 @@ def pcm_source(model, state, voice):
         while lease.locked():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return
+                return False
             time.sleep(min(0.05, remaining))
+        return True
 
     return pcm, wait_for_idle
 

@@ -517,6 +517,28 @@ async def check_transcriptions(app, unit):
     assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
 
 
+async def check_idle(app, unit):
+    """The gateway hears that a visit is over only once the runner has let go of it."""
+    async def confirmed(*headers):
+        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+        incoming.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+        scope = {"type": "http", "method": "GET", "path": "/private/idle", "query_string": b"",
+                 "headers": list(headers), "asgi": {"spec_version": "2.3"}}
+        await asyncio.wait_for(app(scope, incoming.get, outgoing.put), 3)
+        return (await outgoing.get())["status"]
+
+    key = (b"boubou-runner-key", RUNNER_KEY)
+    assert await confirmed() == 403
+    assert await confirmed(key) == 204
+    unit.session = object()
+    with patch.object(VOICE, "IDLE_PATIENCE", 0.1):
+        assert await confirmed(key) == 503
+    asyncio.get_running_loop().call_later(0.2, setattr, unit, "session", None)
+    started = time.monotonic()
+    assert await confirmed(key) == 204
+    assert 0.1 <= time.monotonic() - started < 2
+
+
 async def check(handler, names, folder, language):
     stop, scope = Event(), CancelScope()
     voice = handler(stop, Queue(), Queue(), (language,) if handler is Qwen else ())
@@ -534,6 +556,7 @@ async def check(handler, names, folder, language):
     if handler is Kitten:
         await check_transcriptions(app, unit)
     assert unit.session is None and voice.queue_in.empty()
+    await check_idle(app, unit)
 
     # A direct voice input may have neither a Realtime response key nor a generation.
     for fields in ({}, {"response_key": "direct"}, {"cancel_generation": scope.generation}):

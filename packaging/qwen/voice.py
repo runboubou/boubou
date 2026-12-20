@@ -1426,6 +1426,19 @@ class Abandoned(Exception):
     """The client left before recognition started."""
 
 
+def register_idle(app, wait_for_idle):
+    """Confirm to the gateway that the last owner's work is over. `wait_for_idle` waits up to
+    IDLE_PATIENCE seconds and says whether it is. Only the gateway can ask: it never relays this path.
+    """
+    import asyncio
+
+    from fastapi import Response
+
+    @app.get("/private/idle")
+    async def idle():
+        return Response(status_code=204 if await asyncio.to_thread(wait_for_idle) else 503)
+
+
 def register_transcriptions(app, transcribe, *, invalid, departed, max_file_bytes):
     import asyncio
     import math
@@ -1615,8 +1628,16 @@ def _private_transcription_app(key, recognize):
         return {"task": "transcribe", "language": (language or "").removesuffix("-auto"),
                 "duration": round(len(samples) / 16000, 3), "text": text}
 
+    def wait_for_idle():
+        # A recognition that its client abandoned keeps its turn until it returns.
+        idle = turn.acquire(timeout=IDLE_PATIENCE)
+        if idle:
+            turn.release()
+        return idle
+
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     register_transcriptions(app, transcribe, invalid=invalid, departed=departed, max_file_bytes=25 * 1024 * 1024)
+    register_idle(app, wait_for_idle)
     return runner_access(key)(app)
 
 
@@ -1630,6 +1651,7 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle):
     from fastapi.responses import StreamingResponse
     from starlette.requests import ClientDisconnect
 
+    register_idle(app, wait_for_idle)
     default = next(iter(voices))
     # A reading takes at most this many Unicode code points.
     MAX_INPUT_CHARS = 4096
@@ -1828,10 +1850,11 @@ def read_aloud():
     def wait_for_idle(unit, left=None):
         # A conversation or reading that just disconnected can still be releasing the pipeline.
         patience = time.monotonic() + IDLE_PATIENCE
-        while (unit.session is not None or turn.locked()) and time.monotonic() < patience:
-            if left is not None and left.is_set():
-                return
+        while in_use := unit.session is not None or turn.locked():
+            if time.monotonic() >= patience or left is not None and left.is_set():
+                break
             time.sleep(0.05)
+        return not in_use
 
     def take_turn(unit):
         # The gateway admits one owner at a time, so a voice still in use did not settle.
