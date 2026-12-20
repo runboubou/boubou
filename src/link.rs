@@ -1262,6 +1262,21 @@ impl Epoch {
         ascii(&view) + "\n"
     }
 
+    /// What the game's file may say once BouBou quits: all of it, unless it proposes an action.
+    fn last_view(&self) -> String {
+        if self.proposes() {
+            self.last_messages()
+        } else {
+            ascii(&self.sent) + "\n"
+        }
+    }
+
+    fn proposes(&self) -> bool {
+        self.sent
+            .iter()
+            .any(|message| matches!(message.body, Body::Act(_)))
+    }
+
     /// Finalize only after the writer resolves the exact staged packet.
     fn resolve_promotion(&mut self, receipt: writer::Receipt) {
         if matches!(
@@ -2484,14 +2499,8 @@ impl Game {
             let _ = epoch.file(now);
         }
 
-        let contents = if runner_failed.is_none()
-            && dirty
-            && !epoch
-                .sent
-                .iter()
-                .any(|message| matches!(message.body, Body::Act(_)))
-        {
-            ascii(&epoch.sent) + "\n"
+        let contents = if runner_failed.is_none() && dirty && !epoch.proposes() {
+            epoch.last_view()
         } else if epoch
             .sent
             .iter()

@@ -1090,9 +1090,10 @@ fn desktop_group_keeps_owner_and_hands_over_after_it_leaves() {
 
 /// Quits the desktop app while `attempt` still has to write an action and the final reply. Its
 /// first argument is whether the player has quit. The game must have the reply by the time the
-/// runner may stop, and never the action.
+/// runner may stop, and never the action, even if BouBou has `dropped` it since the last write.
 fn quit_with_a_reply(
     version: u64,
+    dropped: bool,
     patience: Duration,
     mut attempt: impl FnMut(bool, &Path, &str, &dyn Fn() -> bool) -> std::io::Result<bool>
     + Send
@@ -1133,6 +1134,10 @@ fn quit_with_a_reply(
     let reply = number(&game, terminal).unwrap();
     assert!(number(&game, |body| matches!(body, Body::Act(_))).unwrap() < reply);
     assert!(mailbox.host().iter().all(|m| m["t"] != "act"));
+    if dropped {
+        let sent = &mut game.link.epoch.as_mut().unwrap().sent;
+        sent.retain(|message| !matches!(message.body, Body::Act(_)));
+    }
     // The second folder has no game, so there is nothing to wait for.
     let folders = vec![mailbox.0.clone(), mailbox.0.join("unused")];
     let mut group = desktop::DesktopGroup::new(folders).unwrap();
@@ -1167,20 +1172,25 @@ fn quit_with_a_reply(
 
 #[test]
 fn quitting_waits_until_a_blocked_file_takes_the_reply() {
-    for version in [1, 2] {
+    for (version, dropped) in [(1, false), (2, false), (1, true), (2, true)] {
         let mut tries = 0;
         let patience = Duration::from_secs(60);
-        quit_with_a_reply(version, patience, move |quit, folder, contents, current| {
-            // A folder in the staging file's place blocks every try until the third after Quit.
-            tries += usize::from(quit);
-            let block = folder.join("to_game.json.tmp");
-            let _ = if tries < 3 {
-                fs::create_dir(block)
-            } else {
-                fs::remove_dir(block)
-            };
-            writer::attempt(folder, contents, current)
-        });
+        quit_with_a_reply(
+            version,
+            dropped,
+            patience,
+            move |quit, folder, contents, current| {
+                // A folder in the staging file's place blocks every try until the third after Quit.
+                tries += usize::from(quit);
+                let block = folder.join("to_game.json.tmp");
+                let _ = if tries < 3 {
+                    fs::create_dir(block)
+                } else {
+                    fs::remove_dir(block)
+                };
+                writer::attempt(folder, contents, current)
+            },
+        );
     }
 }
 
@@ -1188,7 +1198,7 @@ fn quitting_waits_until_a_blocked_file_takes_the_reply() {
 fn quitting_ends_a_try_that_never_finishes_and_writes_the_reply() {
     for version in [1, 2] {
         let patience = Duration::from_millis(50);
-        quit_with_a_reply(version, patience, |_, folder, contents, current| {
+        quit_with_a_reply(version, false, patience, |_, folder, contents, current| {
             writer::attempt(folder, contents, &|| {
                 while current() {
                     std::thread::sleep(Duration::from_millis(1));

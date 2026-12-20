@@ -100,17 +100,14 @@ impl Game {
         Self::new(vec![folder], Ready::waiting())
     }
 
-    /// Takes back an action that the game cannot see yet, since nothing would hear its result.
+    /// Takes back an action that is still on its way, since nothing would hear its result.
     #[cfg(any(windows, test))]
     fn withdraw_actions(&self) {
         if let Some(epoch) = &self.link.epoch
-            && epoch
-                .sent
-                .iter()
-                .any(|message| matches!(message.body, Body::Act(_)))
             && self.writer.pending()
         {
-            self.writer.submit(epoch.last_messages());
+            // The file on its way may be older than `sent`, and hold an action that has left it.
+            self.writer.submit(epoch.last_view());
         }
     }
 
