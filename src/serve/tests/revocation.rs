@@ -87,12 +87,13 @@ fn a_queued_answer_cannot_attach_after_local_or_shared_withdrawal() {
         client.shutdown(Shutdown::Write).unwrap();
         assert!(
             relay(
-                socket.try_clone().unwrap(),
+                Stamped::new(socket.try_clone().unwrap(), None, None),
                 &socket,
                 TcpStream::connect(address).unwrap(),
                 UPGRADE.as_bytes().to_vec(),
                 Vec::new(),
-                Some((&old, &door.approvals))
+                Some((&old, &door.approvals)),
+                &door.closing
             )
             .is_err()
         );
@@ -194,12 +195,13 @@ fn shared_cache_revocation_interrupts_a_blocked_relay() {
     thread::scope(|scope| {
         scope.spawn(|| {
             let _ = relay(
-                visitor,
+                Stamped::new(visitor, None, None),
                 &socket,
                 TcpStream::connect(address).unwrap(),
                 vec![1],
                 Vec::new(),
                 Some((&grant, &approvals)),
+                &AtomicBool::new(false),
             );
         });
         let (mut runner, _) = listener.accept().unwrap();
