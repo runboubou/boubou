@@ -1,3 +1,8 @@
+mod audio;
+mod peer;
+
+pub use audio::AudioChannel;
+
 use crate::{
     assets::Assets,
     profiles::{Profile, Protocol},
@@ -10,7 +15,7 @@ use hyper_util::rt::TokioIo;
 use std::{
     fs::{self, DirBuilder, File, Metadata},
     io::{self, BufRead, BufReader, Read, Write},
-    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener},
+    net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener},
     os::fd::OwnedFd,
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt},
@@ -319,7 +324,7 @@ impl Channel {
 
 enum Endpoint {
     Realtime(Arc<Channel>),
-    LiquidAudio(SocketAddr),
+    LiquidAudio(AudioChannel),
 }
 
 /// The backend lives only as long as this CLI invocation.
@@ -390,15 +395,21 @@ impl Backend {
                 (child, Endpoint::Realtime(channel), Some((writer, output)))
             }
             Protocol::LiquidAudio { .. } => {
-                let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+                let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+                    .local_addr()?
+                    .port();
                 let child = spawn(
                     Command::new(&assets.server)
-                        .args(["--host", "127.0.0.1", "--port", &address.port().to_string()])
+                        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null()),
                 )?;
-                (child, Endpoint::LiquidAudio(address), None)
+                let channel = AudioChannel {
+                    address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+                    child: Arc::downgrade(&child),
+                };
+                (child, Endpoint::LiquidAudio(channel), None)
             }
         };
         let backend = Self {
@@ -410,22 +421,7 @@ impl Backend {
         progress.status(&format!("Loading {} locally (up to 120s)", profile.id));
         match &backend.endpoint {
             Endpoint::Realtime(channel) => backend.wait(stopped, || channel.ready())?,
-            Endpoint::LiquidAudio(address) => {
-                // Liquid Audio binds after loading and has no /health route.
-                let client = reqwest::blocking::Client::builder()
-                    .no_proxy()
-                    .timeout(Duration::from_secs(1))
-                    .build()?;
-                backend.wait(stopped, || {
-                    Ok(client
-                        .get(format!("http://{address}/health"))
-                        .send()
-                        .is_ok_and(|response| {
-                            response.status().is_success()
-                                || response.status() == StatusCode::NOT_FOUND
-                        }))
-                })?;
-            }
+            Endpoint::LiquidAudio(channel) => backend.wait(stopped, || Ok(channel.ready()))?,
         }
         Ok(backend)
     }
@@ -455,10 +451,10 @@ impl Backend {
         }
     }
 
-    pub fn audio_address(&self) -> Result<SocketAddr> {
-        match self.endpoint {
-            Endpoint::LiquidAudio(address) => Ok(address),
-            _ => bail!("Missing Liquid Audio address"),
+    pub fn audio(&self) -> Result<&AudioChannel> {
+        match &self.endpoint {
+            Endpoint::LiquidAudio(channel) => Ok(channel),
+            _ => bail!("Missing Liquid Audio channel"),
         }
     }
 
@@ -555,7 +551,7 @@ impl Drop for Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profiles::{DEFAULT, OMNI};
+    use crate::profiles::{DEFAULT, LFM25, OMNI};
     use std::sync::atomic::Ordering;
 
     // Use a real child so the kernel must identify the launcher's exec'd peer.
@@ -809,6 +805,36 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
             fs::remove_dir(path.parent().unwrap()).unwrap();
         });
         fixture.assert_stopped();
+    }
+
+    /// LFM2.5 Audio's engine takes its port only once it has loaded.
+    #[test]
+    fn no_probe_goes_to_a_program_that_took_the_port_during_startup() {
+        let fixture = Fixture::new("wait");
+        let stopped = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let launch = scope.spawn(|| fixture.start(&LFM25, &stopped));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !fixture.0.join("pid").exists() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            let arguments = fixture.args();
+            let mut port = arguments.lines().skip_while(|&arg| arg != "--port");
+            let port: u16 = port.nth(1).unwrap().parse().unwrap();
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+            // The second probe shows that the first one did not count as ready.
+            for _ in 0..2 {
+                let mut received = Vec::new();
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.read_to_end(&mut received).unwrap();
+                assert!(received.is_empty(), "{received:?}");
+            }
+            assert!(!launch.is_finished());
+            stopped.store(true, Ordering::SeqCst);
+            let error = launch.join().unwrap().err().unwrap();
+            assert!(error.is::<crate::Cancelled>(), "{error:#}");
+        });
     }
 
     fn lose_owner(backend: &Backend) {
