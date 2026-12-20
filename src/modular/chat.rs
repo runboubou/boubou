@@ -588,13 +588,15 @@ const EXITING: Duration = Duration::from_secs(3);
 /// Whether no process of this group still runs. Only a clear answer counts: macOS can refuse to
 /// signal a group whose last members are about to disappear.
 fn group_gone(group: libc::pid_t) -> bool {
-    if unsafe { libc::kill(-group, 0) } != 0 {
-        return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-    }
+    let missing = || {
+        let answer = unsafe { libc::kill(-group, 0) };
+        answer != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    };
     #[cfg(target_os = "linux")]
-    return only_zombies(group);
+    // The last exited process can be collected before the scan, which then finds none.
+    return missing() || only_zombies(group) || missing();
     #[cfg(not(target_os = "linux"))]
-    false
+    missing()
 }
 
 /// In a container, PID 1 may never collect the processes that the runner left behind. They have
@@ -1267,6 +1269,24 @@ ctypes.CDLL(None).pthread_exit(None)",
         assert_eq!(state(), "Z");
         child.wait().unwrap();
         assert!(group_gone(group));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_stays_gone_while_it_is_collected() {
+        for _ in 0..50 {
+            let mut child = Command::new("true").process_group(0).spawn().unwrap();
+            let group = child.id() as libc::pid_t;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !group_gone(group) {
+                assert!(Instant::now() < deadline);
+            }
+            let collecting = thread::spawn(move || child.wait().unwrap());
+            while !collecting.is_finished() {
+                assert!(group_gone(group));
+            }
+            collecting.join().unwrap();
+        }
     }
 
     #[test]
