@@ -113,7 +113,7 @@ impl Run {
 }
 
 #[test]
-fn disagreement_freezes_release_and_agreement_resumes_it() {
+fn disagreement_requires_release_or_a_fresh_press() {
     for recover in [false, true] {
         let mut run = Run::armed();
         run.queue(&[Report::Down]);
@@ -122,22 +122,26 @@ fn disagreement_freezes_release_and_agreement_resumes_it() {
         run.keyboard().held = false;
         assert!(run.read(true).checking_release);
         assert!(run.read(true).checking_release);
-        let bound = if recover {
+        if recover {
             run.keyboard().held = true;
-            let good = run.read(true);
-            assert!(!good.checking_release);
-            run.keyboard().held = false;
-            assert!(run.read(true).checking_release);
-            good.before
-        } else {
-            trusted.before
-        };
+            assert!(!run.read(true).checking_release);
+        }
         run.queue(&[Report::Up]);
         run.read(true);
-        assert!(
-            matches!(run.edges[..], [Edge::Press(at), Edge::Release(end)]
-            if at == press.after && end == bound)
-        );
+        if recover {
+            assert!(matches!(run.edges[..], [Edge::Press(at), Edge::Lost] if at == press.after));
+            run.queue(&[Report::Down]);
+            run.read(true);
+            assert!(matches!(
+                run.edges[..],
+                [Edge::Press(_), Edge::Lost, Edge::Press(_)]
+            ));
+        } else {
+            assert!(
+                matches!(run.edges[..], [Edge::Press(at), Edge::Release(end)]
+                if at == press.after && end == trusted.before)
+            );
+        }
     }
 }
 
@@ -852,14 +856,6 @@ fn a_key_state_ahead_of_its_release_report_is_still_a_release() {
     let mut run = Run::armed();
     run.queue(&[Report::Down]);
     run.read(true);
-    // Twice over, so an earlier mismatch does not count towards the next.
-    for _ in 0..2 {
-        run.keyboard().held = false;
-        run.read(true);
-        run.read(true);
-        run.keyboard().held = true;
-        assert!(run.read(true).eligible);
-    }
     run.keyboard().held = false;
     run.read(true);
     run.read(true);

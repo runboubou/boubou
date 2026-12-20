@@ -73,6 +73,7 @@ pub(in crate::windows) enum Gate {
     Down {
         press: Instant,
         last_before: Instant,
+        checking: bool,
     },
 }
 
@@ -133,16 +134,31 @@ impl Gate {
             });
         }
         match *self {
-            Self::Down { press, last_before } => {
+            Self::Down {
+                press,
+                last_before,
+                checking,
+            } => {
                 if !sample.eligible || span > MAX_GAP {
                     *self = Self::Blocked { owes: true };
                     send(Key::Edge(Edge::Lost))
                 } else if sample.checking_release {
+                    *self = Self::Down {
+                        press,
+                        last_before,
+                        checking: true,
+                    };
                     send(Key::CheckingRelease(last_before.max(press)))
+                } else if sample.down && checking {
+                    // Renewed asynchronous agreement cannot prove that the
+                    // original physical hold survived the disagreement.
+                    *self = Self::Blocked { owes: true };
+                    send(Key::Edge(Edge::Lost))
                 } else if sample.down {
                     *self = Self::Down {
                         press,
                         last_before: sample.before,
+                        checking: false,
                     };
                     send(Key::Through(sample.before))
                 } else {
@@ -174,6 +190,7 @@ impl Gate {
                     *self = Self::Down {
                         press: sample.after,
                         last_before: sample.before,
+                        checking: false,
                     };
                     send(Key::Edge(Edge::Press(sample.after)))
                 } else {

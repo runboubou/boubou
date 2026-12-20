@@ -276,7 +276,7 @@ impl Rig {
 }
 
 #[test]
-fn raw_disagreement_defers_desktop_speech_until_agreement() {
+fn raw_disagreement_requires_a_fresh_desktop_press() {
     struct RawKey {
         reports: Rc<RefCell<VecDeque<Report>>>,
         held: Rc<Cell<bool>>,
@@ -350,6 +350,20 @@ fn raw_disagreement_defers_desktop_speech_until_agreement() {
             &mut rig.runner,
             &mut rig.sink,
             rig.base + ms(112),
+        )
+        .unwrap();
+    assert_eq!(rig.opens.get(), 0);
+    assert!(!rig.game.open);
+    held.set(false);
+    read(116, Some(Report::Up));
+    held.set(true);
+    read(120, Some(Report::Down));
+    rig.speech
+        .tick(
+            &mut rig.game,
+            &mut rig.runner,
+            &mut rig.sink,
+            rig.base + ms(120),
         )
         .unwrap();
     assert_eq!(rig.opens.get(), 1);

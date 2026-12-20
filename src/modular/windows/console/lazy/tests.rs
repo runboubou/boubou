@@ -349,6 +349,7 @@ fn a_slow_open_does_not_lose_the_hold() {
         let mut gate = Gate::Down {
             press: at,
             last_before: at,
+            checking: false,
         };
         while at < base + ms(900) {
             let previous = Some(at);
@@ -539,7 +540,7 @@ impl RawPath {
 }
 
 #[test]
-fn disputed_raw_hold_waits_for_agreement_even_with_prior_permission() {
+fn disputed_raw_hold_cannot_resume_on_agreement_even_with_prior_permission() {
     for warm in [false, true] {
         for required in [140, 400, 404] {
             for recover in [false, true] {
@@ -569,7 +570,8 @@ fn disputed_raw_hold_waits_for_agreement_even_with_prior_permission() {
                     raw.held.set(true);
                     raw.read(&rig, 416, &[]);
                     rig.tick_with(&mut talk, 420);
-                    assert_eq!(talk.presses, presses + 1);
+                    assert_eq!(talk.presses, presses);
+                    assert_eq!(rig.mic.opens.get(), opens);
                 } else {
                     raw.read(&rig, 416, &[Report::Up]);
                     rig.tick_with(&mut talk, 420);
