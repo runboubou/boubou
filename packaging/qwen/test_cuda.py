@@ -381,6 +381,12 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if "fail reply" in str(body):
                 self.wfile.write(b'data: {"type":"error","message":"PRIVATE"}\n\n')
+            elif record.name == "action" and "json_schema" in body:
+                response = {"status": "completed", "output": [{
+                    "type": "message", "id": "msg_action", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": '{"follow":{}}', "annotations": []}],
+                }], "usage": {"input_tokens": 100, "output_tokens": 5, "total_tokens": 105}}
+                self.wfile.write(("data: " + json.dumps({"type": "response.completed", "response": response}) + "\n\n").encode())
             else:
                 self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n'
                                  b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n')
@@ -704,6 +710,7 @@ class Context(Fixture):
                                     text_prompt_queue=prompts, cancel_scope=scope)
         cuda.voice.order_replies(self.unit)
         self.prompts, self.wire = prompts, AsyncMock()
+        self.unit.session = SimpleNamespace(session_id=self.session, transport=self.wire, released_at=None)
         negotiate = cuda.voice.actions.negotiate(websocket_router._dispatch_client_event, load or Mock())
         self.route = cuda.voice.keep_startup_voice(cuda.voice.fit_context(negotiate))
 
@@ -713,7 +720,13 @@ class Context(Fixture):
 
         self.wire.reset_mock()
         raw = dict(type=kind, event_id="client", **fields)
-        asyncio.run(self.route(self.unit, self.session, raw, self.wire))
+        async def dispatch():
+            await self.route(self.unit, self.session, raw, self.wire)
+            pending = asyncio.all_tasks() - {asyncio.current_task()}
+            if pending:
+                await asyncio.gather(*pending)
+
+        asyncio.run(dispatch())
         return [event for call in self.wire.send_events.await_args_list for event in call.args[0]]
 
     def accept(self, kind, reply, **fields):
@@ -1044,7 +1057,7 @@ class Context(Fixture):
                     texts = [item["content"][0]["text"] for item in generation["input"] if item.get("role") == "user"]
                     self.assertEqual(texts.count(""), 0 if any(texts) else 1)
 
-    def test_with_the_decision_model_the_count_leaves_out_tools(self):
+    def test_updates_and_no_eligible_user_count_without_tools(self):
         from unittest.mock import Mock
 
         self.connect(load=Mock(return_value=Mock()))
@@ -1062,6 +1075,171 @@ class Context(Fixture):
         self.reply()
         self.assertEqual(self.posts("/v1/responses")[-1]["input"],
                          self.posts("/v1/responses/input_tokens")[-1]["input"])
+
+    def test_assisted_rejection_recovery_and_successful_call(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.side_effect = [(0.9, 0), (0.1, 0), (0.9, 0)]
+        self.connect("action", load=Mock(return_value=decider))
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Earlier", "u1"))
+        large = {"type": "function", "name": "follow", "description": "Follow the user.",
+                 "parameters": {"type": "object", "description": "a!" * 18000,
+                                "properties": {}, "additionalProperties": False}}
+        small = {**large, "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}
+        response = {"input": [self.user("Follow me")], "tools": [large], "tool_choice": "auto",
+                    "output_modalities": ["text"], "max_output_tokens": 128}
+        self.assertLess(len(json.dumps({"type": "response.create", "response": response}).encode()), 65536)
+        cfg = self.state.runtime_config
+        before = (cfg.session.model_dump(), cfg.chat.to_responses_api_chat(), dict(cfg._boubou_handled),
+                  self.state.current_response_id if hasattr(self.state, "current_response_id") else None)
+        counts = len(self.posts("/v1/responses/input_tokens"))
+        self.refuse("response.create", "response", response=response)
+        self.assertEqual(len(self.posts("/v1/responses/input_tokens")), counts + 1)
+        self.assertIn("a!" * 18000, json.dumps(self.posts("/v1/responses/input_tokens")[-1]))
+        self.assertEqual((cfg.session.model_dump(), cfg.chat.to_responses_api_chat(), dict(cfg._boubou_handled),
+                          self.state.current_response_id if hasattr(self.state, "current_response_id") else None), before)
+        self.assertTrue(self.prompts.empty())
+        self.assertFalse(self.state.in_response or self.state.response_pending)
+        self.assertEqual(len(self.posts("/v1/responses")), 1)
+
+        self.accept("response.create", "response.created", response={
+            "input": [self.user("Hello instead")], "tools": [large], "output_modalities": ["text"]})
+        events = self.events()
+        self.assertEqual(events[-1].response.status, "completed")
+        count = self.posts("/v1/responses/input_tokens")[-1]
+        generation = self.posts("/v1/responses")[-1]
+        self.assertEqual((count["tools"], count["tool_choice"]), ([], "none"))
+        self.assertNotIn("a!" * 100, json.dumps(generation))
+        self.assertNotIn("Follow me", json.dumps(generation))
+
+        self.accept("response.create", "response.created", response={
+            "input": [self.user("Follow now")], "tools": [small], "output_modalities": ["text"]})
+        events = self.events()
+        call, = [event for event in events if event.type == "response.function_call_arguments.done"]
+        done = events[-1]
+        self.assertEqual(done.response.status, "completed")
+        self.assertEqual(done.response.output[0].call_id, call.call_id)
+        self.accept("conversation.item.create", "conversation.item.created", item={
+            "type": "function_call_output", "call_id": call.call_id, "output": "Acknowledged"})
+        self.assertTrue(self.prompts.empty())
+        self.assertEqual(decider.score.call_count, 3)
+
+    def test_inherited_large_tool_rejection_can_retry_the_prior_item(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.9, 0)
+        self.connect("action", load=Mock(return_value=decider))
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        large = {"type": "function", "name": "follow", "parameters": {
+            "type": "object", "description": "a!" * 18000, "properties": {}}}
+        small = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
+        self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [large]})
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Follow", "u1"))
+        decider.score.assert_not_called()
+        for fields in ({}, {"response": {}}):
+            self.refuse("response.create", "response", **fields)
+        self.accept("response.create", "response.created", response={"tools": [small], "output_modalities": ["text"]})
+        events = self.events()
+        self.assertEqual(events[-1].response.status, "completed")
+        self.assertTrue(any(event.type == "response.function_call_arguments.done" for event in events))
+        self.assertEqual(decider.score.call_count, 3)
+
+    def test_assisted_count_matches_generation_with_history_and_preference(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.9, 1)
+        self.connect("action", load=Mock(return_value=decider), instructions="Be helpful.")
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        for item in (self.user("Earlier"),
+                     {"type": "function_call", "id": "fc1", "call_id": "old", "name": "follow", "arguments": "{}"},
+                     {"type": "function_call_output", "call_id": "old", "output": "Earlier result"},
+                     self.user("跟随我")):
+            self.accept("conversation.item.create", "conversation.item.created", item=item)
+        tools = [{"type": "function", "name": name, "description": description,
+                  "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}
+                 for name, description in (("other", "Other action"), ("follow", "Follow action"))]
+        self.accept("response.create", "response.created", response={
+            "tools": tools, "tool_choice": "auto", "output_modalities": ["text"], "max_output_tokens": 1024})
+        count = self.posts("/v1/responses/input_tokens")[-1]
+        events = self.events()
+        self.assertEqual(events[-1].response.status, "completed")
+        generation = self.posts("/v1/responses")[-1]
+        self.assertEqual(count, {key: value for key, value in generation.items()
+                                 if key not in ("stream", "temperature", "max_output_tokens")})
+        self.assertEqual(generation["max_output_tokens"], 256)
+        body = json.dumps(count, ensure_ascii=False)
+        self.assertIn("Earlier result", body)
+        self.assertIn("跟随我", body)
+        self.assertIn("Be helpful.", body)
+        self.assertLess(body.index("Follow action"), body.index("Other action"))
+        self.assertNotIn('"call_id": "old"', body)
+        self.assertNotIn("tools", count)
+        decider.score.assert_called_once()
+
+    def test_selected_reserve_boundaries_and_negative_large_instructions(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.9, 0)
+        self.connect("action", load=Mock(return_value=decider))
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        tool = {"type": "function", "name": "follow", "parameters": {
+            "type": "object", "properties": {}, "additionalProperties": False}}
+        def response(length, reserve):
+            return {"input": [self.user("x" * length)], "tools": [tool],
+                    "output_modalities": ["text"], "max_output_tokens": reserve}
+
+        self.refuse("response.create", "response", response=response(9000, 128))
+        count = self.posts("/v1/responses/input_tokens")[-1]
+        used = len(json.dumps(count, ensure_ascii=False, sort_keys=True))
+        exact = 9000 + 8192 - 128 - used
+        self.refuse("response.create", "response", response=response(exact + 1, 128))
+        self.accept("response.create", "response.created", response=response(exact, 128))
+        events = self.events()
+        self.assertEqual(events[-1].response.status, "completed")
+        call = next(event for event in events if event.type == "response.function_call_arguments.done")
+        self.accept("conversation.item.create", "conversation.item.created", item={
+            "type": "function_call_output", "call_id": call.call_id, "output": "Done"})
+
+        decider.score.return_value = (0.1, 0)
+        self.refuse("response.create", "response", response={
+            "input": [self.user("Small talk")], "tools": [tool], "instructions": "z" * 10000,
+            "output_modalities": ["text"]})
+
+    def test_selected_decision_and_count_failures_are_sanitized(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.side_effect = RuntimeError("PRIVATE decision")
+        self.connect("count-error", load=Mock(return_value=decider))
+        with self.assertLogs(level="WARNING"):
+            self.accept("session.update", "session.updated", session={
+                "type": "realtime", "tools": [], "decision_model": "enabled"})
+        tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
+        response = {"input": [self.user("Follow")], "tools": [tool], "output_modalities": ["text"]}
+        with self.assertLogs(level="WARNING") as logs:
+            (error,) = self.send("response.create", response=response)
+        self.assertEqual((error.type, error.error.code, error.error.event_id),
+                         ("error", "decision_model_unavailable", "client"))
+        self.assertNotIn("PRIVATE", str(error) + "".join(logs.output))
+        self.assertTrue(self.prompts.empty())
+        self.assertEqual(len(self.posts("/v1/responses")), 1)
+
+        decider.score.side_effect = None
+        decider.score.return_value = (0.1, 0)
+        with self.assertLogs(level="WARNING") as logs:
+            self.accept("response.create", "response.created", response=response)
+        self.assertNotIn("PRIVATE", "".join(logs.output))
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        self.assertEqual(decider.score.call_count, 2)
 
     def test_a_failed_count_applies_the_event(self):
         self.connect("count-error")

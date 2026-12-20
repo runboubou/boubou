@@ -110,8 +110,8 @@ jobs:
       # Only what the tests import, without torch and CUDA. If one is missing, the tests fail and name it.
       - name: Pinned packages
         run: |
-          printf '^%s==\n' annotated-doc annotated-types anyio certifi cffi click defusedxml distro fastapi h11 httpcore \
-            httpx idna jiter nltk numpy openai opentelemetry-api pillow pycparser pydantic pydantic-core python-multipart regex requests rich \
+          printf '^%s==\n' annotated-doc annotated-types anyio attrs certifi cffi click defusedxml distro fastapi h11 httpcore \
+            httpx idna jiter jsonschema jsonschema-specifications nltk numpy openai opentelemetry-api pillow pycparser pydantic pydantic-core python-multipart referencing regex requests rich rpds-py \
             scipy sniffio soundfile soxr speech-to-speech starlette typing-extensions typing-inspection urllib3 uvicorn |
             grep -f - packaging/qwen/requirements-linux.lock > "$RUNNER_TEMP/requirements.txt"
           python -m pip install --isolated --only-binary=:all: --require-hashes --no-deps -r "$RUNNER_TEMP/requirements.txt"
