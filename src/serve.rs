@@ -2330,7 +2330,16 @@ fn answer(
         };
         let visitor = Stamped::new(stream, page.then_some(API_CORS.as_bytes()), Some(realtime));
         let robot = approval.as_deref().map(|a| (a, desk.approvals.as_ref()));
-        return relay(visitor, socket, runner, request, frames, robot).map(|()| None);
+        return relay(
+            visitor,
+            socket,
+            runner,
+            request,
+            frames,
+            robot,
+            &desk.closing,
+        )
+        .map(|()| None);
     }
 
     let text = |name| header(name).and_then(|h| std::str::from_utf8(h.value).ok());
@@ -2462,16 +2471,17 @@ fn append_header(output: &mut Vec<u8>, h: &httparse::Header<'_>) {
 
 /// Carry a Realtime connection until either side closes.
 fn relay(
-    visitor: impl Stream,
+    visitor: Stamped<impl Stream>,
     socket: &TcpStream,
     server: TcpStream,
     request: Vec<u8>,
     frames: Vec<u8>,
     robot: Option<(&Approval, &Approvals)>,
+    closing: &AtomicBool,
 ) -> Result<()> {
     let run = || {
         let _session = robot.map(|(a, _)| a.attach(socket, &server)).transpose()?;
-        forward(visitor, socket, server, &request, &frames)
+        forward(visitor, socket, server, &request, &frames, closing)
     };
     let Some((_, approvals)) = robot.filter(|(a, _)| a.decision == Decision::Remember) else {
         return run();
@@ -2497,13 +2507,19 @@ fn relay(
 /// close frame with code 1009. The runner echoes it to the visitor and closes.
 const TOO_BIG: &[u8] = b"\x88\x82\0\0\0\0\x03\xf1";
 
-/// Send the handshake and then the visitor's frames, which [`Inbound`] checks first.
+/// What the gateway sends a visitor once Boubou stops: a close frame with code 1001, "going
+/// away". The runner's own close comes late, with another code or not at all (#508).
+const GOING_AWAY: &[u8] = b"\x88\x02\x03\xe9";
+
+/// Send the handshake and then the visitor's frames, which [`Inbound`] checks first. Once
+/// `closing` is set, tell the visitor and end.
 fn forward(
-    mut visitor: impl Stream,
+    mut visitor: Stamped<impl Stream>,
     socket: &TcpStream,
     mut server: TcpStream,
     request: &[u8],
     frames: &[u8],
+    closing: &AtomicBool,
 ) -> Result<()> {
     let mut inbound = Inbound::default();
     let mut allowed = request.to_vec();
@@ -2516,8 +2532,20 @@ fn forward(
     let connected = "A robot or program connected.";
     eprintln!("{}\r", Ink::detect().event('●', connected));
     let mut buffer = [0; 16 * 1024];
+    let mut leaving = None;
     let mut carry = || -> io::Result<()> {
         loop {
+            if closing.load(Ordering::SeqCst) {
+                let until = *leaving.get_or_insert_with(|| Instant::now() + LEAVING);
+                if visitor.leave()? {
+                    let _ = server.shutdown(Shutdown::Both);
+                    return hang_up(&mut visitor, socket, until, &mut buffer);
+                }
+                // The rest of a frame never came.
+                if Instant::now() >= until {
+                    return Ok(());
+                }
+            }
             let Some(bytes) = receive(&mut visitor, &mut buffer)? else {
                 return Ok(());
             };
@@ -2540,6 +2568,19 @@ fn forward(
     let gone = "The robot or program disconnected.";
     eprintln!("{}\r", Ink::detect().event('○', gone));
     Ok(ended?)
+}
+
+/// Ends the sending side, then drops what the visitor still sends until it hangs up too.
+/// Closing with that unread could reset the connection before the visitor reads the last frame.
+fn hang_up(
+    visitor: &mut impl Read,
+    socket: &TcpStream,
+    until: Instant,
+    buffer: &mut [u8],
+) -> io::Result<()> {
+    socket.shutdown(Shutdown::Write)?;
+    while Instant::now() < until && receive(visitor, buffer)?.is_some() {}
+    Ok(())
 }
 
 /// Each side is read in turn, for a few milliseconds at a time.
@@ -2624,6 +2665,41 @@ impl Inbound {
     }
 }
 
+/// Follows the frames that go to the visitor, to tell where one of its own may go.
+#[derive(Default)]
+struct Outbound {
+    /// The header of the frame being sent, until it is whole.
+    head: Vec<u8>,
+    /// Payload bytes of the current frame still to come.
+    left: u64,
+    /// The runner's close frame has begun. No frame may follow it.
+    closed: bool,
+}
+
+impl Outbound {
+    fn pass(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let skip = usize::try_from(self.left).map_or(bytes.len(), |left| left.min(bytes.len()));
+            self.left -= skip as u64;
+            bytes = &bytes[skip..];
+            let Some((&next, rest)) = bytes.split_first() else {
+                return;
+            };
+            self.head.push(next);
+            bytes = rest;
+            if let Some(length) = frame_length(&self.head) {
+                self.closed |= self.head[0] & 0x0F == 8;
+                self.left = length;
+                self.head.clear();
+            }
+        }
+    }
+
+    fn between_frames(&self) -> bool {
+        self.left == 0 && self.head.is_empty()
+    }
+}
+
 /// The payload length, once `head` holds a whole frame header.
 fn frame_length(head: &[u8]) -> Option<u64> {
     let [_, second, rest @ ..] = head else {
@@ -2654,6 +2730,8 @@ struct Stamped<S: Write> {
     realtime: Option<bool>,
     /// Buffer the status line for HTTP or the whole header for a WebSocket handshake.
     head: Vec<u8>,
+    /// The frames sent since the runner accepted a WebSocket.
+    frames: Option<Outbound>,
 }
 
 impl<S: Write> Stamped<S> {
@@ -2663,7 +2741,32 @@ impl<S: Write> Stamped<S> {
             header,
             realtime,
             head: Vec::new(),
+            frames: None,
         }
+    }
+
+    /// Tells a Realtime visitor that Boubou is stopping. False while it is in the middle of a
+    /// frame, or the runner has ended the conversation itself.
+    fn leave(&mut self) -> io::Result<bool> {
+        if self.realtime.take().is_some() {
+            // The runner has not accepted it yet.
+            let cors = if self.header.take().is_some() {
+                API_CORS
+            } else {
+                ""
+            };
+            self.head.clear();
+            Refusal::ShuttingDown
+                .send(&mut self.stream, cors, false)
+                .map_err(io::Error::other)?;
+            return Ok(true);
+        }
+        if !matches!(&self.frames, Some(frames) if frames.between_frames() && !frames.closed) {
+            return Ok(false);
+        }
+        self.stream.write_all(GOING_AWAY)?;
+        self.stream.flush()?;
+        Ok(true)
     }
 
     fn final_started(&self) -> bool {
@@ -2696,8 +2799,13 @@ impl<S: Write> Stamped<S> {
             let httparse::Status::Complete(head) = parsed else {
                 return Ok(None);
             };
-            if realtime && response.code == Some(101) {
-                reply.extend_from_slice(b"Sec-WebSocket-Protocol: realtime\r\n");
+            if response.code == Some(101) {
+                if realtime {
+                    reply.extend_from_slice(b"Sec-WebSocket-Protocol: realtime\r\n");
+                }
+                let mut frames = Outbound::default();
+                frames.pass(&self.head[head..]);
+                self.frames = Some(frames);
             }
             for h in response.headers {
                 if !h.name.eq_ignore_ascii_case("Sec-WebSocket-Protocol") {
@@ -2721,7 +2829,11 @@ impl<S: Read + Write> Read for Stamped<S> {
 impl<S: Write> Write for Stamped<S> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.final_started() {
-            return self.stream.write(bytes);
+            let sent = self.stream.write(bytes)?;
+            if let Some(frames) = &mut self.frames {
+                frames.pass(&bytes[..sent]);
+            }
+            return Ok(sent);
         }
         self.head.extend_from_slice(bytes);
         if let Some(reply) = self.reply()? {
@@ -4839,6 +4951,96 @@ mod tests {
         assert!(reply.ends_with(b"\r\n\r\n\x88\x02\x03\xf1"));
         let sent = runner.join().unwrap();
         assert!(sent.starts_with("GET /v1/realtime?model=boubou HTTP/1.1\r\n"));
+    }
+
+    /// What a visitor reads when Boubou stops after the runner has sent `before`. The runner
+    /// sends `after` once it has stopped, and its conversation ends in any case.
+    fn read_while_stopping(before: &'static [u8], after: &'static [u8]) -> Vec<u8> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        let (door, links) = loopback(&cache, offers(listener.local_addr().unwrap()), true);
+        fs::remove_dir_all(cache).unwrap();
+        let link = &links.here;
+        let wait = Some(Duration::from_secs(5));
+        let mut client = TcpStream::connect(address(link)).unwrap();
+        client.set_read_timeout(wait).unwrap();
+        let head = format!(
+            "GET /v1/realtime?model=boubou HTTP/1.1\r\n{UPGRADE}Authorization: Bearer {}\r\n\r\n",
+            key(link)
+        );
+        client.write_all(head.as_bytes()).unwrap();
+        let (mut runner, _) = listener.accept().unwrap();
+        runner.set_read_timeout(wait).unwrap();
+        let mut sent = Vec::new();
+        while !sent.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            runner.read_exact(&mut byte).unwrap();
+            sent.push(byte[0]);
+        }
+        runner.write_all(before).unwrap();
+        let mut reply = vec![0; before.len()];
+        if before.windows(4).any(|end| end == b"\r\n\r\n") {
+            client.read_exact(&mut reply).unwrap();
+        } else {
+            reply.clear();
+        }
+        let closing = Arc::clone(&door.closing);
+        let stopping = thread::spawn(move || {
+            let started = Instant::now();
+            drop(door);
+            started.elapsed()
+        });
+        while !closing.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+        // Sent by a visitor that has not read the close yet.
+        client.write_all(&masked_frame(0x81, 100)).unwrap();
+        runner.write_all(after).unwrap();
+        client.read_to_end(&mut reply).unwrap();
+        drop(client);
+        let mut rest = Vec::new();
+        let _ = runner.read_to_end(&mut rest);
+        // Nobody waited for the visitor after it left.
+        assert!(stopping.join().unwrap() < LEAVING);
+        reply
+    }
+
+    #[test]
+    fn realtime_says_that_boubou_is_going_away() {
+        const ACCEPTED: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        const IDLE: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\x81\x02hi";
+        // The first half of a frame, as while a reply is speaking.
+        const SPEAKING: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\x81\x04so";
+        for (before, after) in [(ACCEPTED, &b""[..]), (IDLE, b""), (SPEAKING, b"me")] {
+            let expected = [before, after, GOING_AWAY].concat();
+            assert_eq!(read_while_stopping(before, after), expected);
+        }
+        // A conversation that the runner had not accepted has not begun.
+        for before in [&b""[..], b"HTTP/1.1 101 Swi"] {
+            let reply = read_while_stopping(before, b"");
+            api_refusal(str::from_utf8(&reply).unwrap(), 503, "shutting_down");
+        }
+    }
+
+    #[test]
+    fn realtime_close_goes_only_between_frames_and_before_any_other_close() {
+        let fragments = [&b"\x01\x02so\x89\x00\x80\x7e\x01\x00"[..], &[7; 256]].concat();
+        let places = |bytes: &[u8]| {
+            let mut frames = Outbound::default();
+            let mut places = Vec::new();
+            for (at, byte) in bytes.iter().enumerate() {
+                frames.pass(&[*byte]);
+                if frames.between_frames() && !frames.closed {
+                    places.push(at + 1);
+                }
+            }
+            places
+        };
+        assert_eq!(places(&fragments), [4, 6, 266]);
+        let mut whole = Outbound::default();
+        whole.pass(&fragments);
+        assert!(whole.between_frames());
+        assert!(places(b"\x88\x02\x03\xf4").is_empty());
     }
 
     #[test]
