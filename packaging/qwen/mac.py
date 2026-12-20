@@ -183,13 +183,13 @@ def arguments(model_id, cache, manifest, work):
     return options
 
 
-def configure_server():
+def configure_server(*, whisper_model=None):
     """Apply the reading's chosen speaker or restore the startup voice for a conversation."""
     from mlx_audio.tts.utils import load_model
     from speech_to_speech.api.openai_realtime import server
     from speech_to_speech.pipeline.messages import EndOfResponse
 
-    one_voice()
+    one_voice(whisper_model=whisper_model)
     create_app = server.create_app
 
     def with_voices(pool, **options):

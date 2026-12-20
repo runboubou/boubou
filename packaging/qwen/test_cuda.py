@@ -79,19 +79,35 @@ class PrivateTranscription(unittest.TestCase):
         rate = 16000
         for seconds in (0, 1, 40):
             whole = np.ones(seconds * rate, np.float32)
-            self.assertEqual([len(part) for part in cuda.split_at_pauses(whole)], [len(whole)])
+            self.assertEqual([len(part) for part in cuda.voice.split_at_pauses(whole)], [len(whole)])
         # Any length gives parts of a useful size that hold every sample once and in order.
         noise = np.random.default_rng(1).uniform(-1, 1, 600 * rate).astype(np.float32)
         for length in (40 * rate + 1, 50 * rate, 81 * rate, 600 * rate):
-            parts = list(cuda.split_at_pauses(noise[:length]))
+            parts = list(cuda.voice.split_at_pauses(noise[:length]))
             self.assertTrue(np.array_equal(np.concatenate(parts), noise[:length]))
             self.assertTrue(all(10 * rate <= len(part) <= 40 * rate for part in parts), [len(part) for part in parts])
         # The cut is in the middle of the quietest moment near the end of the part, not in a click beside it.
         spoken = noise[:60 * rate].copy()
         spoken[22 * rate:22 * rate + 4800] *= 0.01
         spoken[26 * rate:26 * rate + 1600] = 0
-        first, _ = cuda.split_at_pauses(spoken)
+        first, _ = cuda.voice.split_at_pauses(spoken)
         self.assertAlmostEqual(len(first), 22 * rate + 2400, delta=1)
+
+    def test_tiny_pause_windows_cover_the_recording(self):
+        import numpy as np
+
+        rate = 16000
+        samples = np.random.default_rng(7).uniform(-1, 1, 600 * rate).astype(np.float32)
+        for size in (30 * rate - 1, 30 * rate, 30 * rate + 1, 36 * rate, 42 * rate,
+                     60 * rate + 160, 600 * rate):
+            parts = list(cuda.voice.split_at_pauses(samples[:size], longest=25 * rate, search=5 * rate))
+            self.assertTrue(np.array_equal(np.concatenate(parts), samples[:size]))
+            self.assertTrue(all(7 * rate <= len(part) <= 25 * rate for part in parts))
+        spoken = samples[:42 * rate].copy()
+        spoken[17 * rate:17 * rate + 4800] = 0
+        spoken[19 * rate:19 * rate + 1600] = 0
+        first, _ = cuda.voice.split_at_pauses(spoken, longest=25 * rate, search=5 * rate)
+        self.assertAlmostEqual(len(first), 17 * rate + 2400, delta=1)
 
     def test_invalid_paths_and_failed_loading_close_listener_and_clean_temp(self):
         from unittest.mock import MagicMock
