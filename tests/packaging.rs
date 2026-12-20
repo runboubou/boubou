@@ -865,7 +865,7 @@ fn qwen_package_lists_its_models_and_doctor_is_read_only() {
 }
 
 #[test]
-fn qwen_microphone_profiles_reject_liquid_file_input_before_downloading() {
+fn modular_profiles_check_file_input_before_downloading() {
     let package = Package::new();
     let release = package.native().join("qwen");
     fs::create_dir(&release).unwrap();
@@ -889,10 +889,7 @@ fn qwen_microphone_profiles_reject_liquid_file_input_before_downloading() {
             "missing.wav",
         ]);
         assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("The modular runtime supports live microphone turns only.")
-        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Cannot read missing.wav"));
         assert!(!cache.exists());
     }
 }

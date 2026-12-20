@@ -85,11 +85,12 @@ enum Action {
         /// Press Enter to start and submit recording, or interrupt a reply. Turns auto-submit at 30 seconds.
         #[arg(long, conflicts_with = "input")]
         manual: bool,
-        /// Speak from PCM16 mono 16 kHz WAV files instead of the microphone.
-        /// Repeat to send multiple turns in one conversation.
+        /// Speak from PCM16 mono 16 kHz WAV files of up to 30 seconds instead of the microphone.
+        /// Repeat to send multiple turns in one conversation. Needs no terminal or audio device.
         #[arg(long)]
         input: Vec<PathBuf>,
-        /// Save spoken replies to a PCM16 mono 24 kHz WAV (requires --input).
+        /// Save the spoken replies to one PCM16 mono 24 kHz WAV (requires --input). A failed
+        /// run leaves no file, not even an earlier one.
         #[arg(long, requires = "input")]
         output: Option<PathBuf>,
         /// Who speaks, for a model with several voices. Qwen3-TTS has aiden, ryan, ono_anna,
@@ -110,7 +111,7 @@ enum Action {
         #[arg(long, value_name = "FOLDER", conflicts_with = "input")]
         game_folder: Vec<PathBuf>,
         /// Prepare the optional local action model (about 600 MB). Sessions must still opt in.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "input")]
         decision_model: bool,
         /// Speech-to-speech options that replace a modular model's own, such as
         /// `--stt mlx-audio-whisper`. Put them after Boubou's options.
@@ -593,13 +594,22 @@ fn run() -> Result<()> {
             decision_model,
             pipeline,
         } => {
+            ensure!(
+                !pipeline.iter().any(|arg| {
+                    let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+                    matches!(name, "--input" | "--output")
+                }),
+                "Put --input and --output before pipeline options."
+            );
+            // Check the files before downloading models or acquiring audio devices.
+            let recordings = Recordings::open(&input, output.as_deref())?;
             // Only one BouBou per user answers games. Another one leaves their mailboxes alone.
-            let writer = if input.is_empty() {
+            let writer = if recordings.is_none() {
                 owner::MailboxWriter::claim()?
             } else {
                 None
             };
-            if input.is_empty() && writer.is_none() {
+            if recordings.is_none() && writer.is_none() {
                 eprintln!(
                     "Another BouBou is already answering games for this user. This one won't link a game."
                 );
@@ -623,17 +633,13 @@ fn run() -> Result<()> {
                 true,
                 decision_model,
             );
+            ensure!(
+                recordings.is_some() || io::stdin().is_terminal(),
+                "Microphone mode needs a terminal. Use --input question.wav for a file."
+            );
             let model = match model {
                 profiles::Model::Liquid(profile) => profile,
                 profiles::Model::Modular(id) => {
-                    ensure!(
-                        input.is_empty() && output.is_none(),
-                        "The modular runtime supports live microphone turns only."
-                    );
-                    ensure!(
-                        io::stdin().is_terminal(),
-                        "The modular runtime needs a terminal."
-                    );
                     return modular::run(
                         id,
                         &cache,
@@ -645,20 +651,15 @@ fn run() -> Result<()> {
                         language.is_some(),
                         &pipeline,
                         mailboxes,
+                        recordings.as_ref(),
                         &*interrupted()?,
                     );
                 }
             };
-            if input.is_empty() {
-                ensure!(
-                    io::stdin().is_terminal(),
-                    "Microphone mode needs a terminal. Use --input question.wav for a file."
-                );
-            }
-            // Validate file inputs before downloading models or acquiring audio devices.
-            let turns: Vec<Vec<i16>> = input.iter().map(|p| read_wav(p)).collect::<Result<_>>()?;
             with_liquid(model, &cache, offline, |chat, stopped| {
-                if turns.is_empty() {
+                if let Some(recordings) = &recordings {
+                    from_files(recordings, chat, stopped)
+                } else {
                     live::microphone(
                         &cache,
                         live::Model::liquid(chat),
@@ -670,8 +671,6 @@ fn run() -> Result<()> {
                             .transpose()?
                             .as_mut(),
                     )
-                } else {
-                    from_files(turns, output.as_deref(), chat, stopped)
                 }
             })
         }
@@ -758,6 +757,7 @@ fn run() -> Result<()> {
                     voices,
                     language.is_some(),
                     &pipeline,
+                    None,
                     None,
                     &*interrupted()?,
                 )
@@ -923,25 +923,110 @@ fn read_wav(path: &Path) -> Result<Vec<i16>> {
         .context("Invalid PCM16 samples")
 }
 
-fn from_files(
+/// The turns of `run --input`, and where their replies go.
+struct Recordings {
     turns: Vec<Vec<i16>>,
-    output: Option<&Path>,
+    output: Option<PathBuf>,
+}
+
+impl Recordings {
+    /// Reads every input and checks the output path. `None` without inputs.
+    fn open(inputs: &[PathBuf], output: Option<&Path>) -> Result<Option<Self>> {
+        if inputs.is_empty() {
+            return Ok(None);
+        }
+        let turns = inputs
+            .iter()
+            .map(|path| read_wav(path))
+            .collect::<Result<_>>()?;
+        let output = output.map(|path| reply_path(path, inputs)).transpose()?;
+        Ok(Some(Self { turns, output }))
+    }
+}
+
+/// The file that `--output` names. Refuses one that cannot be replaced, or that is an input.
+fn reply_path(path: &Path, inputs: &[PathBuf]) -> Result<PathBuf> {
+    let Ok(target) = path.canonicalize() else {
+        ensure!(
+            path.symlink_metadata().is_err(),
+            "Cannot save the reply to {}: it is a link to a missing file",
+            path.display()
+        );
+        // A bare file name has an empty parent.
+        let folder = path
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty());
+        ensure!(
+            path.file_name().is_some() && folder.is_none_or(Path::is_dir),
+            "Cannot save the reply to {}: its folder does not exist",
+            path.display()
+        );
+        return Ok(path.to_path_buf());
+    };
+    ensure!(
+        target.is_file(),
+        "Cannot save the reply to {}: it is not a regular file",
+        path.display()
+    );
+    ensure!(
+        !inputs
+            .iter()
+            .any(|input| input.canonicalize().is_ok_and(|input| input == target)),
+        "--output must not name an input file: {}",
+        path.display()
+    );
+    Ok(target)
+}
+
+/// Creates the reply file. Fails if anything has that name, even a link: in a shared folder,
+/// someone else could have put one there while the model was running.
+fn create_reply(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::File::create_new(path)
+}
+
+fn save_reply(path: &Path, pcm: &[i16]) -> Result<()> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 24_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let cannot = || format!("Cannot save the reply to {}", path.display());
+    let file = create_reply(path).with_context(cannot)?;
+    let save = || -> std::result::Result<(), hound::Error> {
+        let mut writer = hound::WavWriter::new(io::BufWriter::new(file), spec)?;
+        for sample in pcm {
+            writer.write_sample(*sample)?;
+        }
+        writer.finalize()
+    };
+    save().map_err(|error| {
+        let _ = std::fs::remove_file(path);
+        anyhow::Error::new(error).context(cannot())
+    })
+}
+
+/// Speaks the recorded turns in order, in one conversation. The output file appears only at the
+/// end, so that a file never looks like the result of a failed run. Only text without speech,
+/// which Liquid can return, still saves the other replies.
+fn from_files(
+    recordings: &Recordings,
     chat: &mut dyn Conversation,
     stopped: &AtomicBool,
 ) -> Result<()> {
-    let mut writer = output
-        .map(|path| {
-            hound::WavWriter::create(
-                path,
-                hound::WavSpec {
-                    channels: 1,
-                    sample_rate: 24_000,
-                    bits_per_sample: 16,
-                    sample_format: hound::SampleFormat::Int,
-                },
-            )
-        })
-        .transpose()?;
+    let Recordings { turns, output } = recordings;
+    if let Some(path) = output {
+        // Removes the reply of an earlier run, and shows that a new one can be saved.
+        std::fs::remove_file(path)
+            .or_else(|error| match error.kind() {
+                io::ErrorKind::NotFound => Ok(()),
+                _ => Err(error),
+            })
+            .and_then(|()| create_reply(path))
+            .and_then(|_| std::fs::remove_file(path))
+            .with_context(|| format!("Cannot save the reply to {}", path.display()))?;
+    }
+    let mut reply = Vec::new();
     progress::finish("Ready. Sending the input files.");
     let mut missing_speech = false;
     for (i, pcm) in turns.iter().enumerate() {
@@ -968,10 +1053,8 @@ fn from_files(
                 }
                 Some(Output::Audio(pcm)) => {
                     audio_samples += pcm.len();
-                    if let Some(writer) = &mut writer {
-                        for sample in pcm {
-                            writer.write_sample(sample)?;
-                        }
+                    if output.is_some() {
+                        reply.extend(pcm);
                     }
                 }
                 _ => {}
@@ -980,12 +1063,12 @@ fn from_files(
         println!();
         if stopped.load(Ordering::SeqCst) {
             chat.interrupt()?;
-            break;
+            return Err(Cancelled.into());
         }
         if audio_samples == 0 {
             ensure!(
                 has_text,
-                "Liquid returned neither text nor speech for this turn"
+                "The model returned neither text nor speech for this turn"
             );
             missing_speech = true;
             eprintln!("Turn {} returned text without speech; continuing.", i + 1);
@@ -996,12 +1079,12 @@ fn from_files(
             );
         }
     }
-    if let Some(writer) = writer {
-        writer.finalize()?;
+    if let Some(path) = output {
+        save_reply(path, &reply)?;
     }
     ensure!(
         !missing_speech,
-        "Liquid returned text without speech for one or more turns"
+        "The model returned text without speech for one or more turns"
     );
     Ok(())
 }
@@ -1317,40 +1400,49 @@ mod tests {
         }
     }
 
+    fn scripted(turns: Vec<Vec<Output>>) -> ScriptedChat {
+        ScriptedChat {
+            responses: turns.into(),
+            ..ScriptedChat::default()
+        }
+    }
+
+    fn replies(path: &Path) -> Vec<i16> {
+        let wav = hound::WavReader::open(path).unwrap();
+        assert_eq!((wav.spec().sample_rate, wav.spec().channels), (24_000, 1));
+        wav.into_samples()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
     #[test]
     fn file_batch_keeps_later_audio_but_reports_missing_speech() {
         for (first, remaining, expected_pcm, expected_error) in [
             (
                 vec![Output::Text("Okay.".into()), Output::Done],
                 0,
-                vec![123, -456],
+                Some(vec![123, -456]),
                 Some("text without speech"),
             ),
-            (
-                vec![Output::Done],
-                1,
-                vec![],
-                Some("neither text nor speech"),
-            ),
+            (vec![Output::Done], 1, None, Some("neither text nor speech")),
             (
                 vec![Output::Audio(vec![321]), Output::Done],
                 0,
-                vec![321, 123, -456],
+                Some(vec![321, 123, -456]),
                 None,
             ),
         ] {
             let fixture = TestWav::new(input_wav_spec(), 320);
             let output = fixture.path.with_file_name("output.wav");
-            let mut chat = ScriptedChat {
-                responses: VecDeque::from([
-                    first,
-                    vec![Output::Audio(vec![123, -456]), Output::Done],
-                ]),
-                current: Vec::new().into_iter(),
-            };
+            fs::write(&output, "the reply of an earlier run").unwrap();
+            let mut chat = scripted(vec![
+                first,
+                vec![Output::Audio(vec![123, -456]), Output::Done],
+            ]);
+            let recordings =
+                Recordings::open(&[fixture.path.clone(), fixture.path.clone()], Some(&output));
             let result = from_files(
-                vec![vec![0; 320]; 2],
-                Some(&output),
+                &recordings.unwrap().unwrap(),
                 &mut chat,
                 &AtomicBool::new(false),
             );
@@ -1359,15 +1451,102 @@ mod tests {
                 None => result.unwrap(),
             }
             assert_eq!(chat.responses.len(), remaining);
-            let mut wav = hound::WavReader::open(output).unwrap();
-            assert_eq!(wav.spec().sample_rate, 24_000);
-            assert_eq!(
-                wav.samples::<i16>()
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .unwrap(),
-                expected_pcm
-            );
+            assert_eq!(output.exists().then(|| replies(&output)), expected_pcm);
         }
+    }
+
+    #[test]
+    fn a_cancelled_file_batch_saves_nothing() {
+        let fixture = TestWav::new(input_wav_spec(), 320);
+        let output = fixture.path.with_file_name("output.wav");
+        let recordings = Recordings::open(std::slice::from_ref(&fixture.path), Some(&output))
+            .unwrap()
+            .unwrap();
+        let mut chat = scripted(vec![vec![Output::Audio(vec![1]), Output::Done]]);
+        let error = from_files(&recordings, &mut chat, &AtomicBool::new(true)).unwrap_err();
+        assert!(error.is::<Cancelled>() && !output.exists());
+    }
+
+    #[test]
+    fn the_reply_path_is_checked_before_any_work() {
+        let fixture = TestWav::new(input_wav_spec(), 320);
+        let folder = fixture.path.parent().unwrap();
+        let open = |output: &Path| {
+            Recordings::open(std::slice::from_ref(&fixture.path), Some(output))
+                .map(|recordings| recordings.unwrap().output.unwrap())
+                .map_err(|error| error.to_string())
+        };
+        // A bare name goes to the current folder.
+        let bare = Path::new("boubou-no-such-reply.wav");
+        assert_eq!(open(bare).unwrap(), bare);
+        let new = folder.join("reply.wav");
+        assert_eq!(open(&new).unwrap(), new);
+        assert!(!new.exists());
+        assert!(
+            open(&folder.join("none/reply.wav"))
+                .unwrap_err()
+                .contains("folder")
+        );
+        assert!(open(folder).unwrap_err().contains("regular file"));
+        assert!(
+            open(Path::new("/dev/null"))
+                .unwrap_err()
+                .contains("regular file")
+        );
+
+        // A link is followed, so that it survives, and cannot hide an input.
+        let link = folder.join("link.wav");
+        std::os::unix::fs::symlink(&fixture.path, &link).unwrap();
+        for path in [&fixture.path, &link] {
+            assert!(open(path).unwrap_err().contains("must not name an input"));
+        }
+        fs::remove_file(&link).unwrap();
+        fs::write(&new, "old").unwrap();
+        std::os::unix::fs::symlink(&new, &link).unwrap();
+        assert_eq!(open(&link).unwrap(), new.canonicalize().unwrap());
+        fs::remove_file(&new).unwrap();
+        assert!(open(&link).unwrap_err().contains("link to a missing file"));
+        assert!(Recordings::open(&[], None).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_reply_never_follows_a_link_or_replaces_a_file_that_appears_during_the_run() {
+        let fixture = TestWav::new(input_wav_spec(), 320);
+        let folder = fixture.path.parent().unwrap();
+        let (reply, other) = (folder.join("reply.wav"), folder.join("other"));
+        fs::write(&other, "someone's file").unwrap();
+        // Saving over another name of an input leaves the input alone.
+        fs::hard_link(&fixture.path, &reply).unwrap();
+        let recordings = Recordings::open(std::slice::from_ref(&fixture.path), Some(&reply));
+        let mut chat = scripted(vec![vec![Output::Audio(vec![9]), Output::Done]]);
+        from_files(
+            &recordings.unwrap().unwrap(),
+            &mut chat,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(replies(&reply), [9]);
+        assert_eq!(read_wav(&fixture.path).unwrap(), vec![123; 320]);
+        fs::remove_file(&reply).unwrap();
+
+        let plant: [fn(&Path, &Path); 3] = [
+            |other, reply| std::os::unix::fs::symlink(other, reply).unwrap(),
+            |other, reply| fs::hard_link(other, reply).unwrap(),
+            |other, reply| {
+                std::os::unix::fs::symlink(other.with_file_name("missing"), reply).unwrap();
+            },
+        ];
+        for plant in plant {
+            plant(&other, &reply);
+            assert!(save_reply(&reply, &[1, 2]).is_err());
+            assert_eq!(fs::read_to_string(&other).unwrap(), "someone's file");
+            assert!(!folder.join("missing").exists());
+            // What someone else put there is left alone.
+            assert!(reply.symlink_metadata().is_ok());
+            fs::remove_file(&reply).unwrap();
+        }
+        save_reply(&reply, &[1, 2]).unwrap();
+        assert_eq!(replies(&reply), [1, 2]);
     }
 
     #[test]
