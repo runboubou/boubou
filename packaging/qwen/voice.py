@@ -458,6 +458,11 @@ def order_replies(unit, link_line=None):
                 timer.start()
 
     def interrupt():
+        owner = unit.session
+        if owner is not None and owner.released_at is not None:
+            cleanup = getattr(owner, "_boubou_preparation_cleanup", None)
+            if cleanup is not None:
+                cleanup()
         with changed:
             cancel()
             start_cleanup(active)
@@ -808,6 +813,14 @@ class _Preparation(SimpleNamespace):
     pass
 
 
+def _connection_current(unit, session_id, transport, owner, state):
+    # Some isolated unit fixtures do not create an SDK session owner.
+    return (owner is None or
+            (unit.session is owner and owner.released_at is None
+             and owner.session_id == session_id and owner.transport is transport
+             and unit.service._conns.get(session_id) is state))
+
+
 def _counting_model(unit):
     # The Responses model that order_replies routes through actions.responses().
     prompts = getattr(unit, "text_prompt_queue", None)
@@ -832,10 +845,7 @@ def _order_preparations(dispatch):
         key = (id(unit), session_id)
 
         def connected(entry):
-            owner = entry.owner
-            return (unit.session is owner and owner is not None and owner.released_at is None
-                    and owner.session_id == session_id and owner.transport is transport
-                    and unit.service._conns.get(session_id) is entry.state
+            return (_connection_current(unit, session_id, transport, entry.owner, entry.state)
                     and pending.get(key) is entry)
 
         while (entry := pending.get(key)) is not None:
@@ -853,10 +863,7 @@ def _order_preparations(dispatch):
                 await asyncio.shield(entry.task)
                 if not connected(entry) and pending.get(key) is not None:
                     return
-                owner = entry.owner
-                if (unit.session is not owner or owner.released_at is not None
-                        or owner.session_id != session_id or owner.transport is not transport
-                        or unit.service._conns.get(session_id) is not entry.state):
+                if not _connection_current(unit, session_id, transport, entry.owner, entry.state):
                     return
                 continue
 
@@ -898,6 +905,24 @@ def _order_preparations(dispatch):
                                 reservation=operation, current=operation, task=None)
         pending[key] = entry
 
+        def cleanup():
+            if entry.current is not None:
+                entry.current.abandoned.set()
+            entry.waiting.clear()
+            if pending.get(key) is entry:
+                del pending[key]
+            if (entry.owner is not None
+                    and getattr(entry.owner, "_boubou_preparation_cleanup", None) is release):
+                delattr(entry.owner, "_boubou_preparation_cleanup")
+
+        def release():
+            cleanup()
+            if entry.task is not None:
+                entry.task.cancel()
+
+        if entry.owner is not None:
+            entry.owner._boubou_preparation_cleanup = release
+
         async def run_prepare():
             current = operation
             try:
@@ -928,11 +953,7 @@ def _order_preparations(dispatch):
                     if entry.reservation is item:
                         entry.reservation = current if isinstance(current, _Preparation) else None
             finally:
-                if entry.current is not None:
-                    entry.current.abandoned.set()
-                entry.waiting.clear()
-                if pending.get(key) is entry:
-                    del pending[key]
+                cleanup()
 
         entry.task = asyncio.create_task(run_prepare())
 
@@ -1051,9 +1072,7 @@ def fit_context(dispatch):
         turn, tracker, cursor = pending_create.turn, pending_create.tracker, pending_create.cursor
 
         def ownership():
-            if (abandoned.is_set() or unit.session is not owner or owner is None
-                    or owner.released_at is not None or owner.session_id != session_id
-                    or owner.transport is not transport or service._conns.get(session_id) is not state
+            if (abandoned.is_set() or not _connection_current(unit, session_id, transport, owner, state)
                     or state.runtime_config is not cfg or unit.cancel_scope.generation != generation):
                 return "gone"
             current = cfg.chat.copy()
@@ -1171,11 +1190,8 @@ def fit_context(dispatch):
                                           model, state, candidate, entry)
                         except Exception as error:
                             log.warning("Failed to prepare response.create: %s", type(error).__name__)
-                            owner = getattr(unit, "session", None)
-                            if (not entry.admitted and not entry.abandoned.is_set() and owner is not None
-                                    and owner.released_at is None and owner.session_id == session_id
-                                    and owner.transport is transport
-                                    and unit.service._conns.get(session_id) is state):
+                            if (not entry.admitted and not entry.abandoned.is_set()
+                                    and _connection_current(unit, session_id, transport, entry.owner, state)):
                                 event = unit.service.make_error(
                                     "The response could not be prepared.", "invalid_request_error")
                                 event.error.code, event.error.param = "invalid_value", "response"
@@ -1190,6 +1206,8 @@ def fit_context(dispatch):
                     entry.run = run
                     return entry
         preview = None
+        owner = getattr(unit, "session", None)
+        state = unit.service._conns.get(session_id) if owner is not None else None
         if model is not None:
             try:
                 preview = next_request(model, unit.service._state(session_id), kind, raw)
@@ -1199,6 +1217,8 @@ def fit_context(dispatch):
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
         request, reserve = preview
         result, error = await count(model, request)
+        if not _connection_current(unit, session_id, transport, owner, state):
+            return
         if error is not None:
             log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
         event = overflow(unit.service, raw, fields[kind], result, reserve)
