@@ -211,6 +211,50 @@ class PrivateTranscriptionApp(unittest.TestCase):
             self.assertEqual(second.result(timeout=5).status_code, 200)
         self.assertEqual(calls, [160, 160])
 
+    def test_idle_is_confirmed_only_after_an_abandoned_recognition_returns(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def recognize(samples):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("recognizer was not released")
+            return "late", "en"
+
+        app = voice._private_transcription_app(self.key, recognize)
+        body = (b'--x\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n\r\n'
+                + self.recording() + b"\r\n--x--\r\n")
+
+        async def ask(method, path, headers=(), sent=b"", leave=None):
+            incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+            incoming.put_nowait({"type": "http.request", "body": sent, "more_body": False})
+            scope = {"type": "http", "method": method, "path": path, "query_string": b"",
+                     "headers": [(b"boubou-runner-key", self.key), *headers], "asgi": {"spec_version": "2.3"}}
+            answer = asyncio.create_task(app(scope, incoming.get, outgoing.put))
+            if leave:
+                await asyncio.to_thread(leave.wait, 5)
+                incoming.put_nowait({"type": "http.disconnect"})
+                return answer
+            await answer
+            return (await outgoing.get())["status"]
+
+        async def check():
+            self.assertEqual(await ask("GET", "/private/idle"), 204)
+            media = [(b"content-type", b"multipart/form-data; boundary=x")]
+            abandoned = await ask("POST", "/v1/audio/transcriptions", media, body, leave=entered)
+            with patch.object(voice, "IDLE_PATIENCE", 0.1):
+                self.assertEqual(await ask("GET", "/private/idle"), 503)
+            # It answers as soon as the recognizer returns.
+            confirmed = asyncio.create_task(ask("GET", "/private/idle"))
+            await asyncio.sleep(0.1)
+            self.assertFalse(confirmed.done())
+            release.set()
+            self.assertEqual(await asyncio.wait_for(confirmed, 5), 204)
+            await asyncio.wait_for(abandoned, 5)
+
+        asyncio.run(check())
+        with TestClient(app) as client:
+            self.assertEqual(client.get("/private/idle").status_code, 403)
+
     def test_abandoned_request_waiting_for_recognizer_does_not_start(self):
         entered, release, decoded = threading.Event(), threading.Event(), threading.Event()
         abandoned = threading.Event()

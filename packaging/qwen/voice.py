@@ -1426,6 +1426,19 @@ class Abandoned(Exception):
     """The client left before recognition started."""
 
 
+def register_idle(app, wait_for_idle):
+    """Confirm to the gateway that the last owner's work is over. `wait_for_idle` waits up to
+    IDLE_PATIENCE seconds and says whether it is. Only the gateway can ask: it never relays this path.
+    """
+    import asyncio
+
+    from fastapi import Response
+
+    @app.get("/private/idle")
+    async def idle():
+        return Response(status_code=204 if await asyncio.to_thread(wait_for_idle) else 503)
+
+
 def register_transcriptions(app, transcribe, *, invalid, departed, max_file_bytes):
     import asyncio
     import math
@@ -1615,8 +1628,16 @@ def _private_transcription_app(key, recognize):
         return {"task": "transcribe", "language": (language or "").removesuffix("-auto"),
                 "duration": round(len(samples) / 16000, 3), "text": text}
 
+    def wait_for_idle():
+        # A recognition that its client abandoned keeps its turn until it returns.
+        idle = turn.acquire(timeout=IDLE_PATIENCE)
+        if idle:
+            turn.release()
+        return idle
+
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     register_transcriptions(app, transcribe, invalid=invalid, departed=departed, max_file_bytes=25 * 1024 * 1024)
+    register_idle(app, wait_for_idle)
     return runner_access(key)(app)
 
 
@@ -1825,13 +1846,14 @@ def read_aloud():
         error = {"type": kind, "code": code, "param": param, "message": message}
         return JSONResponse({"error": error}, status_code=status, headers={"Cache-Control": "no-store"})
 
-    def wait_for_idle(unit, left=None):
+    def wait_for_idle(unit, left=None, speaking=lambda: False):
         # A conversation or reading that just disconnected can still be releasing the pipeline.
         patience = time.monotonic() + IDLE_PATIENCE
-        while (unit.session is not None or turn.locked()) and time.monotonic() < patience:
-            if left is not None and left.is_set():
-                return
+        while in_use := unit.session is not None or turn.locked() or speaking():
+            if time.monotonic() >= patience or left is not None and left.is_set():
+                break
             time.sleep(0.05)
+        return not in_use
 
     def take_turn(unit):
         # The gateway admits one owner at a time, so a voice still in use did not settle.
@@ -1886,6 +1908,13 @@ def read_aloud():
 
         def read(item):
             nonlocal started, finished
+            if isinstance(item, EndOfResponse):
+                try:
+                    yield from process(item)
+                finally:
+                    if item.response_key == mouth.unfinished:
+                        mouth.unfinished = None
+                return
             if not isinstance(item, Sentence):
                 if not (qwen and isinstance(item, TTSInput) and item.response_key is not None):
                     yield from process(item)
@@ -1925,6 +1954,9 @@ def read_aloud():
             """The pipeline tags both audio and the end marker with the input's response key."""
 
             reading = failed = None
+            # The reading whose end marker the voice has not reached. After the client leaves, the
+            # voice can still be busy with the sentence it had started.
+            unfinished = None
 
             def put(self, item):
                 key = getattr(item, "response_key", None)
@@ -1960,6 +1992,7 @@ def read_aloud():
                 for sentence in sentences:
                     voice.queue_in.put(Sentence(text=sentence, speaker=speaker, cancel_generation=generation,
                                                 response_key=key))
+                mouth.unfinished = key
                 voice.queue_in.put(EndOfResponse(cancel_generation=generation, response_key=key))
                 deadline = time.monotonic() + INFERENCE_IDLE
                 while not done:
@@ -1992,6 +2025,7 @@ def read_aloud():
 
         register_speech(app, voices, pcm, invalid=invalid, departed=departed,
                         wait_for_idle=lambda: wait_for_idle(unit))
+        register_idle(app, lambda: wait_for_idle(unit, speaking=lambda: mouth.unfinished is not None))
 
         decode = _transcription_decoder(invalid, soundfile, soxr, np)
 

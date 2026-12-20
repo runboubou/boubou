@@ -167,8 +167,9 @@ def pcm_source(model, state, voice):
         while lease.locked():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return
+                return False
             time.sleep(min(0.05, remaining))
+        return True
 
     return pcm, wait_for_idle
 
@@ -189,6 +190,7 @@ def private_app(key, model, state, voice, *, voices=None):
         return invalid(None, "The client left before the request was complete.")
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    voice.register_idle(app, wait_for_idle)
     voice.register_speech(app, {"default": None} if voices is None else voices, pcm,
                           invalid=invalid, departed=departed,
                           wait_for_idle=wait_for_idle)

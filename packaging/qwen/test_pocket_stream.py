@@ -212,14 +212,14 @@ class PocketStream(unittest.IsolatedAsyncioTestCase):
         with patch.object(voice, "IDLE_PATIENCE", 0.12), \
              patch("time.monotonic", side_effect=lambda: now[0]), \
              patch("time.sleep", side_effect=advance):
-            wait_for_idle()
+            self.assertFalse(wait_for_idle())
         self.assertAlmostEqual(now[0], 0.12)
         self.assertTrue(sleeps and all(0 < duration <= 0.05 for duration in sleeps))
         with self.assertRaises(voice.Unsettled):
             await anext(pcm("second", None))
         await reading.aclose()
         model.allow_producer.set()
-        await asyncio.to_thread(wait_for_idle)
+        self.assertTrue(await asyncio.to_thread(wait_for_idle))
 
     async def test_thread_start_failure_releases_lease(self):
         model = Model()
