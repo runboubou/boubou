@@ -44,6 +44,7 @@ class _PreparedCreate(NamedTuple):
 
 # Producer scopes (live connection state, prepared create) around the SDK dispatch.
 _prepared_create = ContextVar("prepared_create", default=None)
+_replayed_item = ContextVar("replayed_item", default=None)
 
 
 def pocket(voice):
@@ -458,7 +459,7 @@ def order_replies(unit, link_line=None):
                 timer.start()
 
     def interrupt():
-        owner = unit.session
+        owner = getattr(unit, "session", None)
         if owner is not None and owner.released_at is not None:
             cleanup = getattr(owner, "_boubou_preparation_cleanup", None)
             if cleanup is not None:
@@ -867,10 +868,10 @@ def _order_preparations(dispatch):
                     return
                 continue
 
-            item = SimpleNamespace(raw=raw, action=None, withdrawn=False)
+            item = SimpleNamespace(raw=raw, action=None, withdrawn=False, admitted=False)
             reservation = entry.reservation
             if cancel is not None and reservation is not None:
-                if isinstance(reservation, _Preparation) and reservation.admitted:
+                if reservation.admitted:
                     # The SDK owns an admitted response, including its creation barrier.
                     if not entry.waiting:
                         return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
@@ -949,7 +950,11 @@ def _order_preparations(dispatch):
                         await transport.send_events([event])
                         current = None
                         continue
-                    current = await dispatch(unit, session_id, item.raw, transport, transport_kind=transport_kind)
+                    token = _replayed_item.set(item)
+                    try:
+                        current = await dispatch(unit, session_id, item.raw, transport, transport_kind=transport_kind)
+                    finally:
+                        _replayed_item.reset(token)
                     if entry.reservation is item:
                         entry.reservation = current if isinstance(current, _Preparation) else None
             finally:
@@ -1207,23 +1212,28 @@ def fit_context(dispatch):
                     return entry
         preview = None
         owner = getattr(unit, "session", None)
-        state = unit.service._conns.get(session_id) if owner is not None else None
+        state = unit.service._conns.get(session_id) if model is not None and owner is not None else None
+        item = _replayed_item.get() if kind == "response.create" else None
         if model is not None:
             try:
                 preview = next_request(model, unit.service._state(session_id), kind, raw)
             except Exception as error:
                 log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
-        if preview is None:
-            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-        request, reserve = preview
-        result, error = await count(model, request)
-        if not _connection_current(unit, session_id, transport, owner, state):
-            return
-        if error is not None:
-            log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
-        event = overflow(unit.service, raw, fields[kind], result, reserve)
-        if event is not None:
-            return await transport.send_events([event])
+        if preview is not None:
+            request, reserve = preview
+            result, error = await count(model, request)
+            if ((item is not None and item.withdrawn)
+                    or not _connection_current(unit, session_id, transport, owner, state)):
+                return
+            if error is not None:
+                log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
+            event = overflow(unit.service, raw, fields[kind], result, reserve)
+            if event is not None:
+                return await transport.send_events([event])
+        if item is not None:
+            if item.withdrawn:
+                return
+            item.admitted = True
         return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
 
     return route
