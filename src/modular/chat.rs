@@ -159,6 +159,8 @@ pub(crate) struct Server {
     /// Every process of the runner was told to exit, by force if needed. Its group number may
     /// belong to others from then on, so nothing is signalled again.
     stopped: bool,
+    /// The gateway found that the runner did not finish with its last owner.
+    stuck: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -297,7 +299,20 @@ exec "$@" </dev/null
             voices,
             profile,
             confirms_idle: true,
+            stuck: None,
         })
+    }
+
+    /// Like [`Self::api`], for a service that replaces this runner once [`Self::check`] fails.
+    /// That then includes a runner that does not finish with its last owner.
+    pub(super) fn replaceable_api(
+        &self,
+        voices: Option<String>,
+        profile: crate::serve::Profile,
+    ) -> Result<crate::serve::Api> {
+        let mut api = self.api(voices, profile)?;
+        api.stuck = Some(Arc::clone(&self.stuck));
+        Ok(api)
     }
 
     /// The separate clone editor still binds its own port.
@@ -377,6 +392,7 @@ exec "$@" </dev/null
             output,
             readers,
             stopped: false,
+            stuck: Arc::default(),
         };
         let deadline = Instant::now() + patience;
         progress.status(&format!(
@@ -491,6 +507,10 @@ exec "$@" </dev/null
                 self.output()
             );
         }
+        ensure!(
+            !self.stuck.load(std::sync::atomic::Ordering::SeqCst),
+            "The voice runner did not finish its last work in time."
+        );
         Ok(())
     }
 
@@ -1142,6 +1162,7 @@ with listener.accept()[0]:
             output: Arc::default(),
             readers: Vec::new(),
             stopped: false,
+            stuck: Arc::default(),
         });
         // EOF proves the descendant stopped running even under a PID 1 that never reaps it.
         let (send, receive) = std::sync::mpsc::channel();
@@ -1618,6 +1639,7 @@ time.sleep(20)
                     output: Arc::default(),
                     readers: Vec::new(),
                     stopped: false,
+                    stuck: Arc::default(),
                 };
                 let (wire, _page) = UnixStream::pair()?;
                 wire.set_read_timeout(Some(Duration::from_millis(10)))?;
@@ -1671,6 +1693,7 @@ time.sleep(20)
             output: Arc::default(),
             readers: Vec::new(),
             stopped: false,
+            stuck: Arc::default(),
         };
         server.session(false, &AtomicBool::new(false)).unwrap();
         runner.join().unwrap();

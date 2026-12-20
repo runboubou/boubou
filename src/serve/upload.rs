@@ -373,6 +373,7 @@ mod tests {
                 decision_model: false,
             },
             confirms_idle: false,
+            stuck: None,
         });
         let head = format!("POST /v1/audio/speech HTTP/1.1\r\n{fields}\r\n");
         let mut headers = [httparse::EMPTY_HEADER; 2];

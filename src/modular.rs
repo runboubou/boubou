@@ -869,7 +869,7 @@ pub(crate) fn serve_transcription(
             tools: false,
             decision_model: false,
         };
-        let api = server.api(None, profile)?;
+        let api = server.replaceable_api(None, profile)?;
         anyhow::Ok(crate::serve::Service::Transcription(api, backend))
     };
     let door = crate::serve::Door::open(options, cache, service(&server)?)?;
@@ -1916,7 +1916,7 @@ pub fn run(
                     tools: uses_packaged_llm(pipeline),
                     decision_model: decision.is_some(),
                 };
-                let api = server.api(voices.public.clone(), profile)?;
+                let api = server.replaceable_api(voices.public.clone(), profile)?;
                 anyhow::Ok(crate::serve::Service::Modular(api))
             };
             let launch = || {
@@ -2848,7 +2848,7 @@ except (TimeoutError, OSError):
     }
 
     /// A voice runner without a model. It starts as `modes` says, one letter per start: `r`eady,
-    /// `w`ait for the file `go`, `e`xit at once, or `b`usy for ever. It leaves behind a process
+    /// `w`ait for the file `go`, `e`xit at once, `b`usy for ever, `s`low to say that it is busy, or `h`ung when asked. It leaves behind a process
     /// that ignores SIGTERM and holds a lock, so that a second runner sees whether it has gone.
     const FAKE_RUNNER: &str = r#"
 import base64, fcntl, hashlib, json, os, socket, struct, subprocess, sys, threading, time
@@ -2916,7 +2916,8 @@ def serve(peer):
         fields = {name.lower(): value for name, value in fields}
         assert fields[b"boubou-runner-key"] == key
         if head.startswith(b"GET /private/idle "):
-            status = b"503 Service Unavailable" if mode == "b" else b"204 No Content"
+            time.sleep({"h": 60, "s": 1}.get(mode, 0))
+            status = b"503 Service Unavailable" if mode in "bs" else b"204 No Content"
             peer.sendall(b"HTTP/1.1 " + status + b"\r\n\r\n")
         elif head.startswith(b"GET /v1/realtime"):
             converse(peer, fields[b"sec-websocket-key"])
@@ -3101,7 +3102,7 @@ while True:
                 decision_model: false,
             };
             let voices = (offer != Offer::Transcription).then(|| r#"["alba"]"#.into());
-            let api = server.api(voices, profile)?;
+            let api = server.replaceable_api(voices, profile)?;
             Ok(match offer {
                 Offer::Transcription => crate::serve::Service::Transcription(
                     api,
@@ -3271,6 +3272,34 @@ while True:
             // The runner still works, so the closed terminal ends the service.
             result
         });
+    }
+
+    #[test]
+    fn a_runner_that_does_not_finish_its_work_is_replaced() {
+        for mode in ["sr", "hr"] {
+            let launches = with_fake_runner(
+                mode,
+                |server, _| server.stop(),
+                |fake| {
+                    // The client has its answer, but the runner never says that it is idle.
+                    let first = fake.transcribe("read");
+                    assert!(first.ends_with(&fake.starts()[0].to_string()), "{first}");
+                    if mode == "sr" {
+                        assert_eq!(fake.state(), "busy");
+                        let waiting = fake.transcribe("read");
+                        assert!(waiting.contains("runner_unavailable"), "{waiting}");
+                    }
+                    fake.until("replaced", || {
+                        fake.starts().len() == 2 && fake.state() == "idle"
+                    });
+                    let second = fake.transcribe("read");
+                    assert!(second.ends_with(&fake.starts()[1].to_string()), "{second}");
+                    fake.until("idle", || fake.state() == "idle");
+                    fake.stop();
+                },
+            );
+            assert_eq!(launches, 2, "{mode}");
+        }
     }
 
     #[test]

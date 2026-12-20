@@ -385,6 +385,8 @@ pub struct Api {
     pub profile: Profile,
     /// The runner says when the last owner's work is over.
     pub confirms_idle: bool,
+    /// Set once it does not say so in time, for an owner that then replaces the runner.
+    pub stuck: Option<Arc<AtomicBool>>,
 }
 
 impl Api {
@@ -505,20 +507,31 @@ impl Api {
     }
 
     /// Waits until the runner has nothing left of the last owner's work, which no client waits
-    /// for any more. A runner that never says so stays busy, until it stops or Boubou does.
+    /// for any more. A runner that does not say so in time stays busy until it is replaced, or
+    /// until it stops or Boubou does if nothing replaces it.
     fn settle(&self, closing: &AtomicBool) {
-        let mut waited = false;
+        let until = Instant::now() + CONFIRMING;
+        let mut late = false;
         while self.runner_reserved() && !closing.load(Ordering::SeqCst) {
-            match self.idle(closing, Instant::now() + CONFIRMING) {
-                Ok(true) => return,
-                Ok(false) if !waited && !closing.load(Ordering::SeqCst) => {
-                    waited = true;
-                    let note =
-                        "The voice runner is still finishing earlier work. New requests wait.";
-                    eprintln!("{}\r", Ink::detect().event('○', note));
+            // A stuck runner is about to be replaced, so there is nothing left to ask it.
+            if !late || self.stuck.is_none() {
+                let answer = self.idle(closing, Instant::now() + CONFIRMING);
+                if matches!(answer, Ok(true)) {
+                    return;
                 }
-                _ => thread::sleep(WAITING),
+                let refused = answer.is_ok() || Instant::now() >= until;
+                if refused && !late && !closing.load(Ordering::SeqCst) {
+                    late = true;
+                    if let Some(stuck) = &self.stuck {
+                        stuck.store(true, Ordering::SeqCst);
+                    } else {
+                        let note =
+                            "The voice runner is still finishing earlier work. New requests wait.";
+                        eprintln!("{}\r", Ink::detect().event('○', note));
+                    }
+                }
             }
+            thread::sleep(WAITING);
         }
     }
 
@@ -3091,6 +3104,7 @@ mod tests {
                 decision_model: false,
             },
             confirms_idle: false,
+            stuck: None,
         })
     }
 
@@ -7234,6 +7248,38 @@ mod tests {
             confirms_idle: true,
             ..offers(address).unwrap()
         })
+    }
+
+    #[test]
+    fn nobody_is_admitted_to_a_stuck_runner_before_it_is_replaced() {
+        let socket = Arc::new(
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap(),
+        );
+        let stuck = Arc::new(AtomicBool::new(false));
+        let api = Api {
+            reservation: Arc::downgrade(&socket),
+            stuck: Some(Arc::clone(&stuck)),
+            ..runner_that_confirms(Arc::default()).unwrap()
+        };
+        let cache = cache();
+        let (door, _links) = loopback(&cache, Some(api), true);
+        fs::remove_dir_all(cache).unwrap();
+        let desk = door.desk.upgrade().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        drop(desk.seat(false).unwrap());
+        while !stuck.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "It was never called stuck");
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Longer than the pause between two looks at the runner.
+        thread::sleep(WAITING * 3);
+        assert!(desk.seat(false).is_none());
+        // Replacing a runner starts by releasing its port.
+        drop(socket);
+        while desk.seat(false).is_none() {
+            assert!(Instant::now() < until, "The seat was never freed");
+            thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]
