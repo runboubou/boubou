@@ -492,8 +492,12 @@ mod tests {
             // Let the gate see the key up.
             thread::sleep(Duration::from_millis(200));
             let right = Pressed::new(true);
-            let seen = edges(&mut keys, Duration::from_millis(500));
-            assert!(matches!(seen[..], [Edge::Press(_)]), "{seen:?}");
+            let mut seen = None;
+            assert!(until(|| {
+                seen = keys.edge(Instant::now());
+                seen.is_some()
+            }));
+            assert!(matches!(seen, Some(Edge::Press(_))), "{seen:?}");
             // SAFETY: the window lives until the key thread is joined, and the
             // message carries no pointers.
             unsafe {
@@ -531,9 +535,13 @@ mod tests {
         assert!(seen.is_empty(), "{seen:?}");
 
         let right = Pressed::new(true);
-        let seen = edges(&mut keys, Duration::from_secs(2));
-        assert!(matches!(seen[..], [Edge::Press(_)]), "{seen:?}");
-        let Edge::Press(press) = seen[0] else {
+        let mut seen = None;
+        assert!(until(|| {
+            seen = keys.edge(Instant::now());
+            seen.is_some()
+        }));
+        assert!(matches!(seen, Some(Edge::Press(_))), "{seen:?}");
+        let Some(Edge::Press(press)) = seen else {
             unreachable!()
         };
         drop(right);

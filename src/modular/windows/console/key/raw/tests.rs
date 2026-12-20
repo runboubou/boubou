@@ -261,6 +261,52 @@ fn a_press_and_release_taken_in_together_are_suppressed() {
 }
 
 #[test]
+fn multiple_skipped_starts_reach_history_only_after_the_read() {
+    let mut run = Run::armed();
+    let (link, mut keys) = link();
+    run.queue(&[Report::Down, Report::Up, Report::Down, Report::Up]);
+    let read = run.reader.read(&mut || true).unwrap();
+    run.at += POLL;
+    let sample = Sample {
+        before: run.at,
+        after: run.at + Duration::from_micros(10),
+        ..read
+    };
+    assert_eq!(sample.skipped, 2);
+    assert!(
+        run.gate
+            .step(sample, run.previous, &mut |key| link.send(key))
+    );
+    assert!(keys.edge(sample.before).is_none());
+    assert_eq!(keys.previous(), None);
+    assert!(keys.edge(sample.after).is_none());
+    assert_eq!(keys.previous(), Some(sample.after));
+    assert_eq!(keys.through(), super::super::Through::Open);
+}
+
+#[test]
+fn an_ambiguous_hold_survives_a_contradictory_async_level() {
+    for blind in [false, true] {
+        let mut run = Run::armed();
+        run.keyboard().blind = blind;
+        run.queue(&[Report::Down, Report::Up, Report::Down]);
+        assert_eq!(run.read(true).skipped, 2);
+        run.keyboard().held = false;
+        for _ in 0..=MISSED_RELEASE {
+            run.read(true);
+        }
+        run.queue(&[Report::Down]);
+        run.read(true);
+        assert!(run.edges.is_empty(), "blind: {blind}");
+        run.queue(&[Report::Up]);
+        run.read(true);
+        run.queue(&[Report::Down]);
+        run.read(true);
+        assert!(matches!(run.edges[..], [Edge::Press(_)]), "blind: {blind}");
+    }
+}
+
+#[test]
 fn ambiguous_batches_need_a_raw_release_before_a_new_press() {
     for blind in [false, true] {
         for batch in [
