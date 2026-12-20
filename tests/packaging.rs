@@ -1230,6 +1230,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             assert realtime.websocket_router._dispatch_client_event.__name__ == "dispatch_route"
             # The server must start with speculative tool follow-ups disabled.
             assert replies.ResponseHandler().maybe_start_tool_followup_prefetch("session") is False
+            # A failed reply must not send upstream's English apology.
+            assert llm.base_openai_compatible_language_model.PROVIDER_FAILURE_FALLBACK == ""
             assert realtime.websocket_router.create_app.__name__ == "with_ordered_replies"
             # An interrupted Chinese reply keeps the half of its sentence that was heard.
             assert replies._split_transcript([["你好世界", 4, 4]], 2) == ("你好", [("世界", 0, 0)])
@@ -1292,6 +1294,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
 - If unsure whether a tool is needed, just speak.
 """
         llm.voice_prompt = voice_prompt
+        llm.base_openai_compatible_language_model = types.SimpleNamespace(PROVIDER_FAILURE_FALLBACK="Sorry.")
         llm.text_prompt = types.SimpleNamespace(TEXT_SYSTEM_PROMPT_TAIL="## Text Rules\n- Use markdown.\n")
         voice_prompt.build_voice_system_prompt = lambda *a, **kw: voice_prompt.VOICE_SYSTEM_PROMPT_TAIL
         llm.text_prompt.build_text_system_prompt = lambda *a, **kw: llm.text_prompt.TEXT_SYSTEM_PROMPT_TAIL
@@ -1365,6 +1368,13 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             assert "tool prefetch hook changed" in str(error), error
         else:
             raise AssertionError("missing tool prefetch hook went unnoticed")
+        del llm.base_openai_compatible_language_model.PROVIDER_FAILURE_FALLBACK
+        try:
+            voice["drop_failure_text"]()
+        except RuntimeError as error:
+            assert "failure text changed" in str(error), error
+        else:
+            raise AssertionError("missing failure text went unnoticed")
         # Refuse to start when the pinned tool rules have changed.
         try:
             voice["set_spoken_rules"]()

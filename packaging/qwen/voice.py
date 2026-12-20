@@ -293,6 +293,16 @@ def disable_tool_prefetch():
     ResponseHandler.maybe_start_tool_followup_prefetch = lambda self, conn_id: False
 
 
+def drop_failure_text():
+    """Report a failed reply without the English apology upstream sends as its text."""
+    # Importing this module copies the prompt builders, so call set_reply_language() first.
+    from speech_to_speech.LLM import base_openai_compatible_language_model as llm
+
+    if not isinstance(getattr(llm, "PROVIDER_FAILURE_FALLBACK", None), str):
+        raise RuntimeError("The runner's failure text changed.")
+    llm.PROVIDER_FAILURE_FALLBACK = ""
+
+
 def finish_pocket_streams(voice, stop, on_failure):
     """Keep Pocket's workers attached to the sentence even if its handler stops reading."""
     from queue import Queue
@@ -2063,6 +2073,7 @@ def run(command, model, cache, manifest, *extra, prepare=None):
         preserve_qwen_user_turns()
         keep_heard_wide_text()
         disable_tool_prefetch()
+        drop_failure_text()
         use_listener(listener)
         wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None))
         set_spoken_rules()

@@ -282,6 +282,12 @@ On modular profiles, you can send the next `response.create` as soon as the canc
 
 If cleanup takes more than 10 seconds, the runner stops and the connection closes. Discard pending requests and open a fresh session after restarting `boubou serve`.
 
+## Failed Realtime replies
+
+When a reply fails, Boubou sends an `error` event with `response_failed` in `error.type`, then `response.done` with status `failed`. Only that status decides whether a reply succeeded. Discard any text or audio that arrived before the failure. A reply that fails before its first words has none.
+
+While the connection stays open, you can send the next `response.create` after `response.done`. If the failed reply was an automatic answer to speech, the events that end that speech, from `input_audio_buffer.speech_stopped` to its transcript, can arrive after `response.done`.
+
 ## Realtime context limit
 
 With the packaged Linux language model, the voice runner checks `session.update`, `conversation.item.create` and `response.create` before applying them. The model server counts the request for the reply that would follow: instructions, tools, conversation and new input. For an update or item, it assumes a reply in the session's `output_modalities`. A `response.create` is counted in its own `output_modalities`. Without them the reply speaks, even in a text-only session. Boubou keeps room for that reply: `max_output_tokens` from the response or session when it is a number, otherwise 256 tokens, and at most 256 for a required or named function. With the decision model enabled, the count leaves out the tools.
