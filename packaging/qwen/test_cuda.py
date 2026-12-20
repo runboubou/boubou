@@ -131,6 +131,42 @@ class PrivateTranscription(unittest.TestCase):
 
 
 class ModelMetadata(unittest.TestCase):
+    def test_every_advertised_profile_and_voice_has_assets(self):
+        catalog = lock_models.CATALOG
+        entries = [*lock_models.PHONON, lock_models.SUPERTONIC, lock_models.CHATTTS, *lock_models.KITTEN,
+                   lock_models.MMS, lock_models.OMNIVOICE]
+        owners = {profile for *_, profile, _ in lock_models.MODELS if profile}
+        owners |= {profile for *_, profile in entries}
+        owners |= {f"pocket-tts:{config}" for config in lock_models.POCKET_CONFIGS}
+        self.assertLessEqual(set(lock_models.WHISPER_PROFILES), owners)
+        owners |= set(lock_models.WHISPER_PROFILES.values())
+        self.assertEqual(sorted(catalog["profiles"]), sorted(owners))
+        runtimes = json.loads((Path(lock_models.__file__).parent / "runtimes.json").read_text())
+        self.assertLessEqual({preset["tts"] for preset in runtimes}, owners)
+
+        for name in ("profiles", "kokoro", "supertonic", "pocket"):
+            self.assertEqual(len(catalog[name]), len(set(catalog[name])), name)
+        for name, key in (("phonon", "name"), ("phonon", "id"), ("pocket_languages", "config")):
+            values = [entry[key] for entry in catalog[name]]
+            self.assertEqual(len(values), len(set(values)), (name, key))
+        # Every stock config has a language, and starts with a voice that Boubou offers.
+        self.assertEqual({config.split("_")[0] for config in lock_models.POCKET_CONFIGS}, set(lock_models.POCKET_VOICES))
+        self.assertLessEqual(set(lock_models.POCKET_VOICES.values()), set(catalog["pocket"]))
+
+        def files(entries, profile):
+            return set().union(*(only for *_, only, owner in entries if owner == profile))
+
+        self.assertLessEqual({f"voice_styles/{voice}.json" for voice in catalog["supertonic"]},
+                             files(entries, "supertonic:3"))
+        self.assertLessEqual({f"voices/{voice['id']}.safetensors" for voice in catalog["phonon"]},
+                             files(entries, "phonon:31m-en"))
+        mac = next(only for _, _, profile, only in lock_models.MODELS if profile == "kokoro:82m")
+        self.assertLessEqual({f"voices/{voice}.safetensors" for voice in catalog["kokoro"]}, mac)
+        linux = next(only for _, _, only, profile, _ in lock_models.CUDA if profile == "kokoro:82m")
+        # Without Whisper, Linux hears no Hindi, Japanese or Mandarin.
+        self.assertEqual({f"voices/{voice}.pt" for voice in catalog["kokoro"] if voice[0] not in "hjz"},
+                         {name for name in linux if name.startswith("voices/")})
+
     def test_mac_whisper_components_preserve_records_and_clone_owners(self):
         control = {"path": "other/voice", "url": "voice-url", "size": 1, "sha256": "voice-hash",
                    "profile": "kokoro:82m"}

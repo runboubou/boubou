@@ -1517,7 +1517,7 @@ mod tests {
             // Modular presets are listed only beside a packaged runner, so check this one by
             // name and parse the rest with a preset every build lists.
             assert!(
-                profiles::MODULAR_IDS.contains(&line[2].as_str()),
+                profiles::catalog().profiles.contains(&line[2].as_str()),
                 "{line:?}"
             );
             line[2] = profiles::DEFAULT.id.into();

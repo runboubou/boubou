@@ -18,19 +18,13 @@ LFS = re.compile(
     rb"version https://git-lfs.github.com/spec/v1\noid sha256:([0-9a-f]{64})\nsize ([0-9]+)\n?"
 )
 
+# The profiles and stock voices Boubou offers, which src/profiles.rs reads too.
+CATALOG = json.loads((Path(__file__).resolve().parent / "catalog.json").read_text())
+
 # Kokoro-82M's voices. The first letter of a name is its language. Parakeet hears American and British
 # English, Spanish, French, Italian and Brazilian Portuguese; Whisper, which only the Mac runner has, also
 # hears Hindi, Japanese and Mandarin.
-KOKORO_VOICES = [
-    "af_heart", "af_alloy", "af_aoede", "af_bella", "af_jessica", "af_kore", "af_nicole", "af_nova",
-    "af_river", "af_sarah", "af_sky", "am_adam", "am_echo", "am_eric", "am_fenrir", "am_liam",
-    "am_michael", "am_onyx", "am_puck", "am_santa", "bf_alice", "bf_emma", "bf_isabella", "bf_lily",
-    "bm_daniel", "bm_fable", "bm_george", "bm_lewis", "ef_dora", "em_alex", "em_santa", "ff_siwis",
-    "hf_alpha", "hf_beta", "hm_omega", "hm_psi", "if_sara", "im_nicola", "jf_alpha",
-    "jf_gongitsune", "jf_nezumi", "jf_tebukuro", "jm_kumo", "pf_dora", "pm_alex", "pm_santa",
-    "zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi", "zm_yunjian", "zm_yunxi", "zm_yunxia",
-    "zm_yunyang",
-]
+KOKORO_VOICES = CATALOG["kokoro"]
 
 # The MLX repositories contain one conversion each, including the nested TTS codec.
 # Kokoro ships its card, weights and voices, not samples.
@@ -88,23 +82,7 @@ VOXCPM = ("voxcpm2:2b", "VoxCPM2-8bit", "d52725898a0675703f7f9ddc5a4d1a3cdbb9903
 # voice catalog, which the upstream handler lists at startup. The Hub client ptts uses ignores
 # HF_HUB_OFFLINE, but returns a file cached at an exact commit without connecting.
 # The catalog's English voices, by name and voice ID, the ones the English checkpoint speaks with.
-PHONON_VOICES = [
-    ("Zoey", "NbpkqMVS3CJeq2j8"), ("Juniper", "NIWIOv5vTi5eRMj8"), ("Everly", "vjFyp2BcCyTlUmYb"),
-    ("Harper", "4SZHfMpw-p46Ywgs"), ("Hadley", "bXwrkHhURL1VFJdG"), ("Delia", "nGzMHMPAWGaJFHOo"),
-    ("Easton", "LMDIYE0Oa377Qh6Z"), ("Micah", "40QrMVgAxFiUnP9f"), ("Trevor", "0zLApsZfVLLNaEGl"),
-    ("Russell", "_6Aslh2DxfmnRLmP"), ("Preston", "qIxlZ7Ei8KvWlyQH"), ("Miles", "d9XCyhjo4JhkHF1d"),
-    ("Maeve", "6PWnV0Nq4wu7RVBT"), ("Freya", "GgfEkEJtxZR7gnpy"), ("Pippa", "uem82D50GRv2Dwma"),
-    ("Elodie-Rose", "y9bQqIDnyxwqK01t"), ("Imogen", "gDT1nz7Ie36ZhL-C"), ("Lottie", "m9MxpY6IUGXtWp76"),
-    ("Alfie", "X6NceqF285Gr04gb"), ("Hugh", "YyKcxPG7iIgS3jsK"), ("Edwin", "zUCxzrOrugTSis03"),
-    ("Spencer", "JOW0vchyswkQUMDS"), ("Toby", "dME3IWyZBvmh1n1q"), ("Teddy", "Zn7g6NxLqXlJb7Qi"),
-    ("Bryony", "gfP44RlHwr2kEwk7"), ("Captain Silas Blackwater", "xPDpsV3F592srkjA"),
-    ("Morwenna of the Deep", "nOykTmcH9ydsGGIc"), ("Old Mortlake", "lX3LavMNdlIbgEHH"),
-    ("Azgorath", "dGyGDKo2osj7h3s7"), ("Fennick the Young Elf", "cXoIXJ2llS8S0WOW"),
-    ("The Thing Under the Stairs", "GXaSqMEmOg12OIYb"), ("Vyrmathrax the Ancient", "xO8xQo3BrB8FuI6J"),
-    ("Grub the Ogre", "cYtsRSxV5q9IMehn"), ("Master Aldric", "gSgG5Tor0GPEnqzC"),
-    ("The Snow Queen", "NIWoEurJHMJjyUTe"), ("Sir Bramwell", "y2eiKxtQo2B67deU"),
-    ("Fairy Godmother", "QXNr0SvkukLB4wPq"),
-]
+PHONON_VOICES = [(voice["name"], voice["id"]) for voice in CATALOG["phonon"]]
 PHONON = [
     ("gradium/phonon-31m-en", "8c64b55ec301728e2d1695bfea87a08a267d0c2d",
      {"README.md", "config.json", "default-voice.safetensors", "model.q8.gguf", "tokenizer.json"}, "phonon:31m-en"),
@@ -113,7 +91,7 @@ PHONON = [
 ]
 # supertonic 1.3.1 loads the revision it pins from one directory: the ONNX graphs, their configs and
 # the voice styles, M1 the upstream default. The stub config.json marks the snapshot for voice.py.
-SUPERTONIC_VOICES = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]
+SUPERTONIC_VOICES = CATALOG["supertonic"]
 SUPERTONIC = ("Supertone/supertonic-3", "724fb5abbf5502583fb520898d45929e62f02c0b",
               {"LICENSE", "README.md", "config.json", "onnx/tts.json", "onnx/unicode_indexer.json",
                "onnx/duration_predictor.onnx", "onnx/text_encoder.onnx", "onnx/vector_estimator.onnx",
@@ -136,24 +114,13 @@ OMNIVOICE = ("k2-fsa/OmniVoice", "c5fdb5ccb189668d56333f77ba2629f4cd7535f4",
              "omnivoice:0.6b")
 # Every Pocket TTS stock config except `english`, an alias of english_2026-10.
 POCKET = "kyutai/pocket-tts-without-voice-cloning"
-POCKET_CONFIGS = [
-    "english_2026-10", "english_2026-09_2", "english_2026-09", "english_2026-09_24l",
-    "english_drifting_26-09", "english_2026-04", "english_2026-04_24l", "english_2026-01",
-    "english_18m_2026-10", "english_18m_refl_2026-10", "english_7m_2026-10",
-    "english_7m_refl_2026-10", "english_2m_2026-10", "english_2m_refl_2026-10",
-    "dutch", "dutch_24l", "french", "french_24l", "german", "german_24l",
-    "italian", "italian_24l", "portuguese", "portuguese_24l", "spanish", "spanish_24l",
-]
+POCKET_CONFIGS = [profile.removeprefix("pocket-tts:") for profile in CATALOG["profiles"]
+                  if profile.startswith("pocket-tts:")]
 # The SDK's default preset voice for each language, from the revision the SDK reads them at.
-POCKET_VOICES = {"english": "alba", "dutch": "daan", "french": "estelle", "german": "juergen",
-                 "italian": "giovanni", "portuguese": "rafael", "spanish": "lola"}
+POCKET_VOICES = {entry["config"]: entry["voice"] for entry in CATALOG["pocket_languages"]}
 POCKET_VOICE_REVISION = "a7056f505a4a8ca72d8b5fb1440071d6f1a35739"
 # The SDK's preset voices. Every config has a voice state for each, which speaks the config's language.
-POCKET_PRESETS = [
-    "alba", "marius", "javert", "jean", "fantine", "cosette", "eponine", "azelma", "anna", "vera",
-    "charles", "paul", "george", "mary", "jane", "michael", "eve", "bill_boerst", "peter_yearsley",
-    "stuart_bell", "caro_davy", "giovanni", "lola", "juergen", "rafael", "daan", "estelle",
-]
+POCKET_PRESETS = CATALOG["pocket"]
 # KittenTTS ONNX checkpoints: every file but .gitattributes. The config names the weights and voices.
 KITTEN = [
     (f"KittenML/kitten-tts-{name}", revision, {"README.md", "config.json", weights, "voices.npz"}, f"kitten-tts:{name}")
