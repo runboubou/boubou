@@ -10,7 +10,7 @@ use super::*;
 const MAX_SAMPLES: usize = 480_256;
 const MAX_FRAMES: usize = MAX_SAMPLES.div_ceil(OUTPUT_FRAME);
 pub(in crate::windows) const MAX_HOLD: Duration = Duration::from_secs(30);
-const DRAIN_WAIT: Duration = Duration::from_millis(100);
+pub(in crate::windows) const DRAIN_WAIT: Duration = Duration::from_millis(100);
 
 /// The owner issues globally increasing sequences for genuine presses on this stream.
 /// Queued packets and commands carry the original token, including on a reused stream.

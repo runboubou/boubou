@@ -135,6 +135,11 @@ impl Holds for super::runner::Owner {
 
 /// Who a held key talks to.
 pub(in crate::windows) trait Talk {
+    /// Whether the press at `press` may talk. Until it may, it waits: nothing is cut off,
+    /// recorded or opened for it. `previous` is the press before it, if any. A yes is
+    /// for this press only and may be given once. `press` follows, unless the press has
+    /// waited too long by then.
+    fn may_hold(&mut self, press: Instant, previous: Option<Instant>) -> bool;
     /// The key went down. Stops the current reply. Returns whether to report that a
     /// reply was cut off. Comes before any audio of the hold.
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool>;
@@ -150,6 +155,10 @@ pub(in crate::windows) trait Talk {
 }
 
 impl Talk for Conversation {
+    fn may_hold(&mut self, _press: Instant, _previous: Option<Instant>) -> bool {
+        true
+    }
+
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
         Self::press(self, runner, sink)
     }

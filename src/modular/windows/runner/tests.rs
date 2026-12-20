@@ -575,6 +575,10 @@ impl Hands for Gated {
         }
     }
 
+    fn previous(&self) -> Option<Instant> {
+        self.hands.as_ref()?.previous()
+    }
+
     fn notice(&mut self) -> Option<&'static str> {
         None
     }

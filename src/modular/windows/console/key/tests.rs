@@ -444,21 +444,21 @@ fn a_key_thread_gone_while_down_is_lost_once() {
 fn a_waiting_press_is_seen_without_being_taken() {
     let base = Instant::now();
     let (link, mut keys) = link();
-    assert!(!keys.pressed(base));
+    assert!(keys.pressed(base).is_none());
     for key in [
         Key::Edge(Edge::Release(base)),
         Key::Edge(Edge::Lost),
         Key::Edge(Edge::Press(base + us(100))),
         Key::Through(base + us(200)),
-        Key::Edge(Edge::Release(base + us(300))),
     ] {
         assert!(link.send(key));
     }
     // The ends of earlier presses are dropped, and the press waits for its time.
-    assert!(!keys.pressed(base + us(99)));
+    assert!(keys.pressed(base + us(99)).is_none());
     // Looking twice changes nothing, and reads nothing past the press.
-    assert!(keys.pressed(base + us(100)));
-    assert!(keys.pressed(base + us(100)));
+    assert_eq!(keys.pressed(base + us(100)), Some(base + us(100)));
+    assert_eq!(keys.pressed(base + us(100)), Some(base + us(100)));
+    assert!(link.send(Key::Edge(Edge::Release(base + us(300)))));
     assert!(matches!(keys.edge(base + us(250)), Some(Edge::Press(at)) if at == base + us(100)));
     assert_eq!(keys.through(), Through::Until(base + us(100)));
     assert!(keys.edge(base + us(250)).is_none());
@@ -466,7 +466,31 @@ fn a_waiting_press_is_seen_without_being_taken() {
     assert!(matches!(keys.edge(base + us(300)), Some(Edge::Release(at)) if at == base + us(300)));
     // A key thread gone with the key up is no press.
     drop(link);
-    assert!(!keys.pressed(base + us(400)));
+    assert!(keys.pressed(base + us(400)).is_none());
+}
+
+#[test]
+fn every_press_is_remembered_once_even_if_nobody_held_it() {
+    let base = Instant::now();
+    let at = |k| base + POLL * k;
+    let (link, mut keys) = link();
+    let send = |key| assert!(link.send(key));
+    send(Key::Edge(Edge::Press(at(1))));
+    assert_eq!(keys.pressed(at(1)), Some(at(1)));
+    assert_eq!(keys.pressed(at(1)), Some(at(1)));
+    assert_eq!(keys.previous(), None);
+    // It ends before anybody takes it.
+    send(Key::Edge(Edge::Release(at(2))));
+    assert_eq!(keys.pressed(at(2)), None);
+    send(Key::Edge(Edge::Press(at(3))));
+    assert_eq!(keys.pressed(at(3)), Some(at(3)));
+    assert_eq!(keys.previous(), Some(at(1)));
+    keys.drop_press();
+    assert_eq!(keys.pressed(at(3)), None);
+    send(Key::Edge(Edge::Release(at(4))));
+    send(Key::Edge(Edge::Press(at(5))));
+    while keys.edge(at(5)).is_some() {}
+    assert_eq!(keys.previous(), Some(at(3)));
 }
 
 #[test]
@@ -548,33 +572,28 @@ fn a_suspend_is_an_interruption_even_if_the_game_is_still_in_front() {
 }
 
 #[test]
-fn a_press_that_is_already_lost_is_not_reported() {
+fn a_press_that_has_already_ended_is_not_reported() {
     let base = Instant::now();
     let at = |k| base + POLL * k;
     let (link, mut keys) = link();
     let send = |key| assert!(link.send(key));
-    send(Key::Edge(Edge::Press(at(1))));
-    send(Key::Through(at(2)));
-    send(Key::Edge(Edge::Lost));
-    send(Key::Away);
-    assert!(!keys.pressed(at(9)));
-    // A tap that ended before the player left opens nothing either.
-    send(Key::Edge(Edge::Press(at(1))));
-    send(Key::Edge(Edge::Release(at(2))));
-    send(Key::Away);
-    assert!(!keys.pressed(at(9)));
-    // One that was released counts, and so does one after a lost one.
+    for end in [Edge::Lost, Edge::Release(at(2))] {
+        for left in [false, true] {
+            send(Key::Edge(Edge::Press(at(1))));
+            send(Key::Through(at(2)));
+            send(Key::Edge(end));
+            if left {
+                send(Key::Away);
+            }
+            assert!(keys.pressed(at(9)).is_none());
+        }
+    }
+    // The newest one counts while it is held.
     send(Key::Edge(Edge::Press(at(3))));
-    send(Key::Edge(Edge::Lost));
-    send(Key::Edge(Edge::Press(at(4))));
-    send(Key::Through(at(5)));
-    send(Key::Edge(Edge::Release(at(6))));
-    send(Key::Edge(Edge::Press(at(7))));
-    send(Key::Edge(Edge::Lost));
-    assert!(keys.pressed(at(9)));
-    assert!(matches!(keys.edge(at(9)), Some(Edge::Press(when)) if when == at(4)));
-    assert!(matches!(keys.edge(at(9)), Some(Edge::Release(when)) if when == at(6)));
-    assert!(matches!(keys.edge(at(9)), Some(Edge::Press(when)) if when == at(7)));
-    assert!(matches!(keys.edge(at(9)), Some(Edge::Lost)));
+    send(Key::Edge(Edge::Release(at(4))));
+    send(Key::Edge(Edge::Press(at(5))));
+    send(Key::Through(at(6)));
+    assert_eq!(keys.pressed(at(9)), Some(at(5)));
+    assert!(matches!(keys.edge(at(9)), Some(Edge::Press(when)) if when == at(5)));
     assert!(keys.edge(at(9)).is_none());
 }

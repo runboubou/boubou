@@ -451,6 +451,10 @@ fn discarding_after_the_limit_re_arms_the_key() {
 struct Log(Vec<&'static str>);
 
 impl Talk for Log {
+    fn may_hold(&mut self, _: Instant, _: Option<Instant>) -> bool {
+        true
+    }
+
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
         self.0.push("press");
         Ok(false)
@@ -549,4 +553,215 @@ fn the_trace_names_why_a_hold_sent_nothing() {
     ] {
         assert_eq!(unsent(&outcome).as_deref(), reason);
     }
+}
+
+/// Lets only the presses in `seen` talk, as a game does that reports the key.
+#[derive(Default)]
+struct Seen {
+    seen: Vec<Instant>,
+    /// Every press it was asked about, with the one before it.
+    asked: Vec<(Instant, Option<Instant>)>,
+    log: Log,
+    /// A press cuts a reply off.
+    cuts: bool,
+}
+
+impl Talk for Seen {
+    fn may_hold(&mut self, press: Instant, previous: Option<Instant>) -> bool {
+        self.asked.push((press, previous));
+        self.seen.contains(&press)
+    }
+
+    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
+        self.log.press(runner, sink)?;
+        Ok(self.cuts)
+    }
+
+    fn take_sent(&mut self, now: Instant) {
+        self.log.take_sent(now);
+    }
+
+    fn release(&mut self) {
+        self.log.release();
+    }
+}
+
+impl Rig {
+    fn tick_with(&mut self, talk: &mut Seen, at: u64) -> Option<Output> {
+        let now = self.base + ms(at);
+        self.held
+            .tick(talk, &mut self.runner, &mut self.sink, now)
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_press_that_waits_does_nothing_until_it_may_talk_and_keeps_its_start() {
+    // The answer comes during the hold, at its end, and just after the release.
+    for answer in [140, 400, 480] {
+        let mut rig = rig();
+        let mut talk = Seen {
+            cuts: true,
+            ..Seen::default()
+        };
+        let pcm = speech(samples(ms(600)));
+        rig.capture(0, &pcm);
+        rig.press(100);
+        rig.release(400);
+        for at in (100..answer).step_by(20) {
+            assert_eq!(rig.tick_with(&mut talk, at), None);
+            assert!(rig.held.waiting() && !rig.held.busy());
+        }
+        assert!(talk.log.0.is_empty() && rig.runner.sent.is_empty());
+        assert!(rig.runner.expected.is_none());
+        talk.seen.push(rig.base + ms(100));
+        assert_eq!(rig.tick_with(&mut talk, answer), Some(Output::Interrupted));
+        assert!(!rig.held.waiting() && !rig.held.refused());
+        for at in (answer..=600).step_by(20) {
+            rig.tick_with(&mut talk, at);
+        }
+        assert_eq!(talk.log.0, ["press", "sent", "end"], "answered at {answer}");
+        assert_eq!(
+            rig.runner.recordings,
+            [pcm[samples(ms(100))..samples(ms(400))].to_vec()]
+        );
+    }
+}
+
+#[test]
+fn a_press_that_never_may_talk_is_given_up() {
+    // Still held, and released early.
+    for (release, until) in [(None, 1_100), (Some(300), 400)] {
+        let mut rig = rig();
+        let mut talk = Seen::default();
+        rig.press(100);
+        if let Some(at) = release {
+            rig.release(at);
+        }
+        rig.tick_with(&mut talk, 100);
+        rig.tick_with(&mut talk, until - 1);
+        assert!(rig.held.waiting() && !rig.held.refused());
+        rig.tick_with(&mut talk, until);
+        assert!(!rig.held.waiting() && rig.held.refused() && !rig.held.busy());
+        // Too late.
+        talk.seen.push(rig.base + ms(100));
+        rig.tick_with(&mut talk, until + 20);
+        assert!(talk.log.0.is_empty());
+        // The next press works.
+        let start = until + 100;
+        talk.seen.push(rig.base + ms(start));
+        rig.release(start - 20);
+        rig.capture(start, &speech(samples(ms(200))));
+        rig.press(start);
+        rig.release(start + 200);
+        for at in (start..=start + 200).step_by(20) {
+            rig.tick_with(&mut talk, at);
+        }
+        assert!(!rig.held.refused());
+        assert_eq!(rig.runner.recordings.len(), 1);
+        assert_eq!(
+            talk.asked.last().unwrap(),
+            &(rig.base + ms(start), Some(rig.base + ms(100)))
+        );
+    }
+}
+
+#[test]
+fn an_answer_that_comes_too_late_cuts_nothing_off() {
+    // A slow pass: the key is still down, or went up too long ago.
+    for (release, at) in [(None, 1_100), (Some(120), 220)] {
+        let mut rig = rig();
+        let mut talk = Seen::default();
+        rig.press(100);
+        if let Some(at) = release {
+            rig.release(at);
+        }
+        rig.tick_with(&mut talk, 130);
+        talk.seen.push(rig.base + ms(100));
+        assert_eq!(rig.tick_with(&mut talk, at), None);
+        // It was asked about, so its yes is used up. The player did press in the game.
+        assert_eq!(talk.asked.len(), 2);
+        assert!(!rig.held.waiting() && !rig.held.refused() && !rig.held.busy());
+        assert!(talk.log.0.is_empty());
+    }
+}
+
+#[test]
+fn a_press_is_asked_about_before_a_newer_one_replaces_it() {
+    let mut rig = rig();
+    let mut talk = Seen::default();
+    let pcm = speech(samples(ms(400)));
+    rig.capture(0, &pcm);
+    rig.press(100);
+    rig.tick_with(&mut talk, 100);
+    // Its answer, its release and the next press all come before the next pass.
+    talk.seen.push(rig.base + ms(100));
+    rig.release(300);
+    rig.press(310);
+    rig.tick_with(&mut talk, 320);
+    assert_eq!(
+        rig.runner.recordings,
+        [pcm[samples(ms(100))..samples(ms(300))].to_vec()]
+    );
+    assert!(rig.held.waiting());
+}
+
+#[test]
+fn an_earlier_recording_finishes_while_a_press_waits() {
+    for lost in [false, true] {
+        let mut rig = rig();
+        let mut talk = Seen {
+            seen: vec![rig.base],
+            ..Seen::default()
+        };
+        rig.press(0);
+        rig.release(200);
+        rig.tick_with(&mut talk, 200);
+        // Its last audio is still on the way when the key goes down again.
+        rig.press(210);
+        rig.tick_with(&mut talk, 210);
+        assert!(rig.held.waiting() && rig.held.busy());
+        if lost {
+            rig.lose();
+            rig.tick_with(&mut talk, 220);
+            assert!(!rig.held.waiting() && !rig.held.refused());
+        }
+        let pcm = speech(samples(ms(200)));
+        rig.capture(0, &pcm);
+        rig.tick_with(&mut talk, 230);
+        assert_eq!(rig.runner.recordings, [pcm]);
+        assert_eq!(talk.log.0, ["press", "sent", "end"]);
+        assert_eq!(rig.held.waiting(), !lost);
+    }
+}
+
+#[test]
+fn only_the_newest_press_waits() {
+    let mut rig = rig();
+    let mut talk = Seen::default();
+    rig.press(100);
+    rig.release(120);
+    rig.press(140);
+    rig.tick_with(&mut talk, 140);
+    // The first one is over, so its answer comes too late.
+    talk.seen.push(rig.base + ms(100));
+    rig.tick_with(&mut talk, 160);
+    assert!(rig.held.waiting() && talk.log.0.is_empty());
+    talk.seen.push(rig.base + ms(140));
+    rig.tick_with(&mut talk, 180);
+    assert_eq!(talk.log.0, ["press"]);
+    assert!(rig.held.busy());
+}
+
+#[test]
+fn discarding_drops_a_press_that_waits() {
+    let mut rig = rig();
+    let mut talk = Seen::default();
+    rig.press(100);
+    rig.tick_with(&mut talk, 100);
+    rig.held.discard(rig.base + ms(120));
+    assert!(!rig.held.waiting() && !rig.held.refused());
+    talk.seen.push(rig.base + ms(100));
+    rig.tick_with(&mut talk, 140);
+    assert!(talk.log.0.is_empty());
 }
