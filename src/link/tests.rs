@@ -318,6 +318,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     hello["decision_model"] = json!("enabled");
     hello["app_reply"] = json!(true);
     hello["event_reply"] = json!(true);
+    hello["talk_key"] = json!(true);
     hello["tool_choice"] = json!(true);
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     game.link.heartbeat(false, false);
@@ -329,6 +330,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(welcome.get("decision_model").is_none());
     assert!(welcome.get("app_reply").is_none());
     assert!(welcome.get("event_reply").is_none());
+    assert!(welcome.get("talk_key").is_none());
     assert!(welcome.get("tool_choice").is_none());
     let status = mail.iter().find(|value| value["t"] == "status").unwrap();
     assert_eq!(status["v"], 1);
@@ -3933,6 +3935,38 @@ fn event_replies_need_their_own_confirmation_and_wait_for_the_event_receipt() {
     game.send(json!({"t":"event","id":"g2","gen":0,"kind":"boarding","facts":{}}));
     game.step(0);
     assert_eq!(game.says(), [line, "All aboard."]);
+}
+
+#[test]
+fn key_reports_parse_but_are_not_confirmed_or_used_yet() {
+    // Other versions of the greeting treat the request as an unknown field, whatever it holds.
+    for (version, offer) in [(1, true), (1, false), (3, true), (3, false)] {
+        let mut hello = vectors("valid.json")[0].clone();
+        hello["v"] = json!(version);
+        hello["talk_key"] = json!(offer);
+        let Body::Hello(hello) = Message::parse_for(&hello.to_string(), 2).unwrap().body else {
+            panic!("expected a hello");
+        };
+        assert_eq!(hello.talk_key, None);
+    }
+    // A clock set back between two checks is not a broken message.
+    let mut key = vectors("v2/valid.json")[28].clone();
+    key["up"] = json!(key["at"].as_u64().unwrap() + 1);
+    assert!(Message::parse_for(&key.to_string(), 2).is_ok());
+
+    let mut hello = vectors("v2/valid.json")[0].clone();
+    hello["talk_key"] = json!(true);
+    let mut game = Game::with_hello(talk(), vec![], hello);
+    let welcome = &game.mail()[0];
+    assert_eq!(welcome["voice"], true);
+    assert!(welcome.get("talk_key").is_none());
+    game.send(key);
+    game.link.heartbeat(false, false);
+    let mail = game.mail();
+    assert_eq!(mail.last().unwrap()["ack"], game.s);
+    assert!(mail.iter().all(|message| message["t"] != "say"));
+    assert!(game.runner.inputs.is_empty() && game.runner.readings.is_empty());
+    assert_eq!(game.runner.responses, 0);
 }
 
 #[test]
