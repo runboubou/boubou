@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Seconds of audio the ring keeps, far more than the key takes to arrive.
+/// Seconds of audio the ring keeps, far more than the key takes to arrive. A press may
+/// also wait for `held::WAIT`, which must stay shorter.
 const RING_SECONDS: usize = 2;
 /// Packets the ring keeps. WASAPI delivers about 100 a second.
 const SLOTS: usize = 512;

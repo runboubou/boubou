@@ -241,6 +241,10 @@ impl<S: Sink> Host for Desk<'_, S> {
 }
 
 impl Talk for Game {
+    fn may_hold(&mut self, _press: Instant, _previous: Option<Instant>) -> bool {
+        true
+    }
+
     fn press(&mut self, runner: &mut impl Runner, _sink: &mut impl Sink) -> Result<bool> {
         // Marks the hold on the runner before any of its audio. The next pass follows at
         // once and silences the reply.

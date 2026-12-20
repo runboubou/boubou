@@ -3,7 +3,8 @@
 //! Windows key thread supplies the samples: `win` polls the key for `boubou
 //! run`, and `raw` follows raw keyboard input for the desktop app.
 
-use super::held::Edge;
+use super::held::{Edge, trace_unsent};
+use super::packets::Losses;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,6 +164,8 @@ pub(in crate::windows) fn link() -> (Link, Keys) {
         through: Through::Open,
         stays: false,
         away: false,
+        last: None,
+        previous: None,
     };
     (Link { keys: tx, gone }, keys)
 }
@@ -209,6 +212,10 @@ pub(in crate::windows) struct Keys {
     stays: bool,
     /// It has stopped at one.
     away: bool,
+    /// The last press that `edge` has returned, and the one before it, including presses
+    /// that were dropped.
+    last: Option<Instant>,
+    previous: Option<Instant>,
 }
 
 impl Keys {
@@ -231,7 +238,13 @@ impl Keys {
                 }
                 self.through = match edge {
                     // A release is never stamped before its press.
-                    Edge::Press(at) => Through::Until(at),
+                    Edge::Press(at) => {
+                        // `pressed` puts a press back, which then comes a second time.
+                        if self.last != Some(at) {
+                            self.previous = self.last.replace(at);
+                        }
+                        Through::Until(at)
+                    }
                     Edge::Release(_) | Edge::Lost => Through::Open,
                 };
                 return Some(edge);
@@ -266,30 +279,37 @@ impl Keys {
         }
     }
 
-    /// Whether the key has gone down by `now`. The press stays for `edge`. The
-    /// ends of earlier presses, which nobody held, are dropped. So is a press that has
-    /// already been lost, or after which play was already interrupted.
-    pub(in crate::windows) fn pressed(&mut self, now: Instant) -> bool {
+    /// The press by `now` that is still held, if any. It stays for `edge`. Earlier
+    /// edges, which nobody held, are dropped. So is a press that has already ended.
+    pub(in crate::windows) fn pressed(&mut self, now: Instant) -> Option<Instant> {
         while let Some(edge) = self.edge(now) {
-            if matches!(edge, Edge::Press(_)) && !self.over() {
-                // `edge` has just emptied `pending`.
-                self.pending = Some(edge);
-                return true;
+            if let Edge::Press(at) = edge {
+                if !self.over() {
+                    // `edge` has just emptied `pending`.
+                    self.pending = Some(edge);
+                    return Some(at);
+                }
+                trace_unsent("Ended", Losses::default());
             }
         }
-        false
+        None
     }
 
-    /// Whether the press that `edge` just returned can no longer be held: the thread
+    /// Whether the press that `edge` just returned has ended: the key went up, the thread
     /// has lost it, or play was interrupted since.
     fn over(&mut self) -> bool {
         self.read.extend(self.keys.try_iter());
-        let mut later = self
-            .read
-            .iter()
-            .filter(|key| !matches!(key, Key::Through(_)));
-        matches!(later.next(), Some(Key::Edge(Edge::Lost) | Key::Away))
-            || later.any(|key| matches!(key, Key::Away))
+        self.read.iter().any(|key| !matches!(key, Key::Through(_)))
+    }
+
+    /// Drops the press that `pressed` has returned.
+    pub(in crate::windows) fn drop_press(&mut self) {
+        self.pending.take_if(|edge| matches!(edge, Edge::Press(_)));
+    }
+
+    /// The press before the last one that `edge` or `pressed` has returned.
+    pub(in crate::windows) fn previous(&self) -> Option<Instant> {
+        self.previous
     }
 
     /// From now on, `edge` returns nothing once the key has stopped counting, so a

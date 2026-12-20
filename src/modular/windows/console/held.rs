@@ -3,13 +3,19 @@
 //! hold on the runner session. A release or the 30-second limit ends it, and the
 //! recording is sent once. The key and the microphone sit behind `Hands`.
 
-use super::super::capture::hold::{Delivery, Hold, Outcome, Press, PressPermit};
+use super::super::capture::hold::{DRAIN_WAIT, Delivery, Hold, Outcome, Press, PressPermit};
 use super::super::turn::{Holds, Output, Sink, Talk};
 use super::packets::Losses;
 use anyhow::Result;
 use cpal::StreamInstant;
 use std::mem;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How long a press may wait until it may talk. Shorter than the capture ring, so the start
+/// of the speech is still there.
+pub(in crate::windows) const WAIT: Duration = Duration::from_secs(1);
+/// The same after the key goes up. Later, a hold could no longer collect its audio.
+const WAIT_RELEASED: Duration = DRAIN_WAIT;
 
 /// A talk-key edge with its original time, or the loss of key or audio input.
 #[cfg_attr(test, derive(Clone, Copy, Debug))]
@@ -24,6 +30,8 @@ pub(in crate::windows) trait Hands {
     /// The next edge that happened by `now`, oldest first. An edge stamped after
     /// `now` waits for a later tick. Never blocks.
     fn edge(&mut self, now: Instant) -> Option<Edge>;
+    /// The press before the last one that `edge` has returned.
+    fn previous(&self) -> Option<Instant>;
     /// Conservative stream bounds for a press: its start and the press plus
     /// 30 seconds. `None` means the clocks cannot be mapped, and the press gets
     /// no hold.
@@ -61,7 +69,10 @@ fn unsent(outcome: &Outcome) -> Option<String> {
     })
 }
 
-fn trace_unsent(reason: &str, Losses { xruns, jumps }: Losses) {
+/// The trace's reason for a press that never got to talk.
+pub(super) const UNSEEN: &str = "Unseen";
+
+pub(super) fn trace_unsent(reason: &str, Losses { xruns, jumps }: Losses) {
     crate::trace(
         "hold.unsent",
         format_args!("reason={reason} xruns={xruns} jumps={jumps}"),
@@ -76,6 +87,21 @@ enum State {
     Released(PressPermit),
     /// The 30-second limit sent the hold. The next press needs this release.
     Limited(Press),
+}
+
+/// A press that may not talk yet. Audio from its start stays in the capture ring.
+#[derive(Clone, Copy)]
+struct Waiting {
+    press: Instant,
+    previous: Option<Instant>,
+    release: Option<Instant>,
+}
+
+impl Waiting {
+    fn expired(&self, now: Instant) -> bool {
+        let past = |at, wait| now.saturating_duration_since(at) >= wait;
+        past(self.press, WAIT) || self.release.is_some_and(|at| past(at, WAIT_RELEASED))
+    }
 }
 
 /// The talk key as the console loop drives it.
@@ -186,6 +212,8 @@ impl<H: Hands> Voice for Held<H> {
         self.trace_open("Interrupted");
         self.drop_hold();
         self.muted = false;
+        self.drop_waiting("Interrupted");
+        self.refused = false;
     }
 }
 
@@ -197,6 +225,10 @@ pub(in crate::windows) struct Held<H> {
     /// A press cancels replies, with or without a hold, until its recording is
     /// sent or it ends without one.
     muted: bool,
+    /// The newest press, while it may not talk. An earlier recording still finishes.
+    waiting: Option<Waiting>,
+    /// A press was given up unseen, and none has talked since.
+    refused: bool,
 }
 
 impl<H: Hands> Held<H> {
@@ -207,6 +239,8 @@ impl<H: Hands> Held<H> {
             source,
             state: State::Idle,
             muted: false,
+            waiting: None,
+            refused: false,
         }
     }
 
@@ -216,13 +250,24 @@ impl<H: Hands> Held<H> {
 
     /// Drops any open hold with its audio.
     pub(in crate::windows) fn into_hands(mut self) -> H {
+        self.drop_waiting("Stopped");
         self.drop_hold();
         self.hands
     }
 
-    /// The last press still cancels replies. Typed input waits meanwhile.
+    /// The last press that may talk still cancels replies. Typed input waits meanwhile.
     pub(in crate::windows) fn busy(&self) -> bool {
         self.muted
+    }
+
+    /// A press waits until it may talk.
+    pub(in crate::windows) fn waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// A press was given up unseen, and none has talked since.
+    pub(in crate::windows) fn refused(&self) -> bool {
+        self.refused
     }
 
     /// Applies every queued edge before any captured audio, so a release that
@@ -236,19 +281,82 @@ impl<H: Hands> Held<H> {
         sink: &mut impl Sink,
         now: Instant,
     ) -> Result<Option<Output>> {
-        let mut cut = false;
+        // Before a newer press can replace it.
+        let mut cut = match self.waiting {
+            Some(waiting) if waiting.expired(now) => {
+                // It can no longer be recorded, so it cuts nothing off. It is still asked
+                // about, because each yes is for one press only.
+                if talk.may_hold(waiting.press, waiting.previous) {
+                    self.drop_waiting("Late");
+                    self.refused = false;
+                }
+                false
+            }
+            _ => self.admit(talk, runner, sink)?,
+        };
         while let Some(edge) = self.hands.edge(now) {
             match edge {
-                Edge::Press(at) => cut |= self.press(talk, runner, sink, at)?,
-                Edge::Release(at) => self.release(talk, at),
+                Edge::Press(press) => {
+                    self.refuse();
+                    self.waiting = Some(Waiting {
+                        press,
+                        previous: self.hands.previous(),
+                        release: None,
+                    });
+                    cut |= self.admit(talk, runner, sink)?;
+                }
+                Edge::Release(at) => match &mut self.waiting {
+                    Some(waiting) => waiting.release = Some(at),
+                    None => self.release(talk, at),
+                },
+                // An earlier recording has its release, so only the waiting press is lost.
+                Edge::Lost if self.drop_waiting("Lost") => {}
                 Edge::Lost => self.lost(talk, now),
             }
+        }
+        if self.waiting.is_some_and(|waiting| waiting.expired(now)) {
+            self.refuse();
         }
         if let State::Holding(permit) | State::Released(permit) = &self.state {
             self.hands.feed(&mut self.hold, permit.press(), now);
         }
         self.settle(talk, runner, now)?;
         Ok(cut.then_some(Output::Interrupted))
+    }
+
+    /// Starts the waiting press, and ends it if its key is already up, once it may talk.
+    fn admit(
+        &mut self,
+        talk: &mut impl Talk,
+        runner: &mut impl Holds,
+        sink: &mut impl Sink,
+    ) -> Result<bool> {
+        let Some(Waiting { press, release, .. }) = self
+            .waiting
+            .take_if(|waiting| talk.may_hold(waiting.press, waiting.previous))
+        else {
+            return Ok(false);
+        };
+        self.refused = false;
+        let cut = self.press(talk, runner, sink, press)?;
+        if let Some(at) = release {
+            self.release(talk, at);
+        }
+        Ok(cut)
+    }
+
+    /// Gives up the press that waits, if any.
+    fn refuse(&mut self) {
+        self.refused |= self.drop_waiting(UNSEEN);
+    }
+
+    /// Drops the press that waits and traces why. False if none does.
+    fn drop_waiting(&mut self, reason: &str) -> bool {
+        let dropped = self.waiting.take().is_some();
+        if dropped {
+            trace_unsent(reason, self.hands.losses());
+        }
+        dropped
     }
 
     fn press(
@@ -268,7 +376,7 @@ impl<H: Hands> Held<H> {
             return Ok(cut);
         };
         // An accepted press supersedes the earlier hold, and the runner revokes
-        // its permit. A refused press leaves the state as it is.
+        // its permit. A press it does not accept leaves the state as it is.
         if let Some(permit) = runner.begin_hold(&mut self.hold, self.source, at, start, ceiling)? {
             self.trace_open("Superseded");
             self.state = State::Holding(permit);
@@ -398,6 +506,8 @@ pub(in crate::windows) struct Scripted {
     /// The clocks cannot be mapped.
     pub(in crate::windows) unmapped: bool,
     pub(in crate::windows) notice: Option<&'static str>,
+    /// The last press returned and the one before it.
+    presses: (Option<Instant>, Option<Instant>),
 }
 
 #[cfg(test)]
@@ -412,6 +522,7 @@ impl Scripted {
             packets: Default::default(),
             unmapped: false,
             notice: None,
+            presses: (None, None),
         }
     }
 
@@ -441,7 +552,15 @@ impl Hands for Scripted {
             Edge::Press(at) | Edge::Release(at) => *at <= now,
             Edge::Lost => true,
         };
-        if due { self.edges.pop_front() } else { None }
+        let edge = due.then(|| self.edges.pop_front()).flatten()?;
+        if let Edge::Press(at) = edge {
+            self.presses = (Some(at), self.presses.0);
+        }
+        Some(edge)
+    }
+
+    fn previous(&self) -> Option<Instant> {
+        self.presses.1
     }
 
     fn interval(&self, at: Instant) -> Option<(StreamInstant, StreamInstant)> {

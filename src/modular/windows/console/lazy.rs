@@ -1,20 +1,21 @@
 //! The talk key for the desktop app, with the microphone closed until the key is
 //! held (#181 §3.6). An accepted press opens the microphone and is also its first
-//! hold, which starts at the first captured packet. The microphone then stays open
-//! for later holds while play goes on. Once the key stops counting, as when another
-//! window gets focus or the game pauses, it closes, and a fresh press opens it again
-//! (#620). One that does not open, or stops, turns held speech off, and `off` says
-//! why. It comes back once `check` finds a microphone, which only looks and never
-//! opens one.
+//! hold, which starts at the first captured packet. A press that may not talk yet
+//! opens nothing while it waits. The microphone then stays open for later holds while
+//! play goes on. It closes once the key stops counting, as when another window gets
+//! focus or the game pauses, and after a press that was given up unseen. A fresh press
+//! opens it again (#620). One that does not open, or stops, turns held speech off, and
+//! `off` says why. It comes back once `check` finds a microphone, which only looks and
+//! never opens one.
 
 use super::super::capture::hold::Hold;
 use super::super::turn::{Holds, Output, Runner, Sink, Talk, playback};
 use super::desktop_trouble::VoiceOff;
-use super::held::{Held, Voice};
+use super::held::{Held, UNSEEN, Voice, WAIT, trace_unsent};
 use super::key::Keys;
 use super::live::Live;
 use super::mic::{MicError, Microphone, hold_config};
-use super::packets::Feeder;
+use super::packets::{Feeder, Losses};
 use anyhow::Result;
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,8 @@ pub(in crate::windows) struct Lazy<O, C, S> {
     check: C,
     /// While the microphone is closed: the talk key.
     cold: Option<Keys>,
+    /// The press that waits there until it may talk.
+    waiting: Option<Instant>,
     /// While it is open: the stream, which captures until dropped, and its holds.
     warm: Option<(S, Held<Live>)>,
     /// Why held speech is off, and when to look for a microphone again.
@@ -47,6 +50,7 @@ where
             open,
             check,
             cold: Some(keys),
+            waiting: None,
             warm: None,
             off: None,
             unopened: None,
@@ -81,9 +85,36 @@ where
 
     /// A press that nobody could take must not open the microphone later.
     fn drain(&mut self, now: Instant) {
+        if self.waiting.take().is_some() {
+            trace_unsent("Interrupted", Losses::default());
+        }
         if let Some(keys) = &mut self.cold {
             while keys.edge(now).is_some() {}
         }
+    }
+
+    /// Whether a held press may open the microphone. One that never may is dropped.
+    fn admitted(&mut self, talk: &mut impl Talk, now: Instant) -> bool {
+        let Some(keys) = &mut self.cold else {
+            return false;
+        };
+        let waited = self.waiting.take();
+        let Some(press) = keys.pressed(now) else {
+            return false;
+        };
+        let fresh = now.saturating_duration_since(press) < WAIT;
+        let may = talk.may_hold(press, keys.previous());
+        // One that is seen late for the first time still counts.
+        if may && (fresh || waited != Some(press)) {
+            return true;
+        }
+        if fresh {
+            self.waiting = Some(press);
+        } else {
+            keys.drop_press();
+            trace_unsent(if may { "Late" } else { UNSEEN }, Losses::default());
+        }
+        false
     }
 
     /// Looks for a microphone while held speech is off. The next press opens it.
@@ -124,6 +155,11 @@ struct Told<'a, T> {
 }
 
 impl<T: Talk> Talk for Told<'_, T> {
+    fn may_hold(&mut self, press: Instant, previous: Option<Instant>) -> bool {
+        // The opening press already may, which its game says only once.
+        self.press || self.talk.may_hold(press, previous)
+    }
+
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
         if std::mem::take(&mut self.press) {
             return Ok(false);
@@ -183,10 +219,7 @@ where
         if self.off.is_some() {
             self.drain(now);
         }
-        if let Some(keys) = &mut self.cold
-            && self.off.is_none()
-            && keys.pressed(now)
-        {
+        if self.off.is_none() && self.admitted(talk, now) {
             // Before the open, which can take long while the player already talks.
             cut = talk.press(runner, sink)?;
             // A game silences its reply only on the next pass, which the open delays.
@@ -213,10 +246,13 @@ where
             None => None,
         };
         self.close_stopped(now);
-        // A hold that was released before the key stopped counting is sent first.
+        // A hold that was released before the key stopped counting is sent first. One that
+        // waits may still get to talk. After one that never did, something else may have
+        // the keyboard.
         if let Some((_, held)) = &self.warm
-            && held.hands().away()
+            && (held.hands().away() || held.refused())
             && !held.busy()
+            && !held.waiting()
         {
             self.close();
         }

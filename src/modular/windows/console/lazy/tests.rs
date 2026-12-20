@@ -259,6 +259,10 @@ struct Listener {
 }
 
 impl Talk for Listener {
+    fn may_hold(&mut self, _: Instant, _: Option<Instant>) -> bool {
+        true
+    }
+
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
         self.presses += 1;
         Ok(false)
@@ -279,17 +283,17 @@ fn each_press_reaches_the_talker_once() {
             .tick(talk, &mut rig.runner, &mut rig.sink, now)
             .unwrap()
     };
-    // The opening press, its release and the next press all wait in one tick.
+    // A press that is already over opens nothing. The one after it waits in the same tick.
     rig.press(100);
     rig.release(150);
     rig.press(200);
     tick(&mut rig, &mut talk, 210);
-    assert_eq!(talk.presses, 2);
+    assert_eq!(talk.presses, 1);
     rig.release(300);
     tick(&mut rig, &mut talk, 310);
     rig.press(400);
     tick(&mut rig, &mut talk, 400);
-    assert_eq!(talk.presses, 3);
+    assert_eq!(talk.presses, 2);
 }
 
 #[test]
@@ -392,18 +396,239 @@ fn a_release_before_the_first_packet_sends_nothing() {
 }
 
 #[test]
-fn a_tap_opens_the_microphone_but_sends_nothing() {
+fn a_tap_never_opens_the_microphone_and_sends_nothing() {
     let mut rig = plain();
+    rig.reply();
     // A tap that one read of the key saw ends where it began.
     rig.press(100);
     rig.release(100);
-    rig.tick(120);
-    assert_eq!(rig.mic.opens.get(), 1);
+    assert_eq!(rig.tick(120), None);
+    assert_eq!(rig.mic.opens.get(), 0);
+    assert!(!rig.voice.busy() && rig.runner.sent.is_empty());
+    // With the microphone open, one sends nothing either.
+    rig.press(130);
+    rig.tick(130);
+    rig.release(140);
+    rig.tick(150);
+    rig.tick(250);
     assert!(!rig.voice.busy() && !rig.mic.closed.get());
     rig.record(150, 910);
     rig.hold(600, 900);
     assert_eq!(rig.runner.recordings, [audio(9_617..14_383)]);
     assert_eq!(rig.mic.opens.get(), 1);
+}
+
+/// Lets a press talk once it is in `seen`, and only once, as a game's report does.
+#[derive(Default)]
+struct Reports {
+    seen: Vec<Instant>,
+    /// Every press it was asked about, with the one before it.
+    asked: Vec<(Instant, Option<Instant>)>,
+    presses: usize,
+}
+
+impl Talk for Reports {
+    fn may_hold(&mut self, press: Instant, previous: Option<Instant>) -> bool {
+        self.asked.push((press, previous));
+        let found = self.seen.iter().position(|at| *at == press);
+        found.map(|at| self.seen.remove(at)).is_some()
+    }
+
+    fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
+        self.presses += 1;
+        Ok(false)
+    }
+
+    fn take_sent(&mut self, _: Instant) {}
+
+    fn release(&mut self) {}
+}
+
+impl Rig {
+    fn tick_with(&mut self, talk: &mut Reports, at: u64) {
+        let now = self.at(at);
+        self.voice
+            .tick(talk, &mut self.runner, &mut self.sink, now)
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_closed_microphone_opens_only_once_the_press_may_talk() {
+    let mut rig = plain();
+    let mut talk = Reports::default();
+    rig.press(100);
+    for at in [100, 500, 1_099] {
+        rig.tick_with(&mut talk, at);
+        assert_eq!(rig.mic.opens.get(), 0);
+        assert!(!rig.mic.cleared.get() && !rig.voice.busy() && talk.presses == 0);
+    }
+    talk.seen.push(rig.at(100));
+    rig.tick_with(&mut talk, 1_099);
+    assert_eq!((rig.mic.opens.get(), talk.presses), (1, 1));
+    assert!(rig.mic.cut_first.get() && rig.voice.busy());
+    rig.record(1_200, 1_510);
+    rig.release(1_500);
+    rig.tick_with(&mut talk, 1_510);
+    assert_eq!(rig.runner.recordings.len(), 1);
+    assert_eq!(talk.presses, 1);
+}
+
+#[test]
+fn a_press_that_ends_or_waits_too_long_opens_nothing() {
+    type End = fn(&Rig);
+    let ends: [(End, u64); 5] = [
+        (|rig| rig.release(300), 310),
+        (|rig| rig.send(Key::Edge(Edge::Lost)), 310),
+        (
+            |rig| {
+                rig.send(Key::Edge(Edge::Lost));
+                rig.send(Key::Away);
+            },
+            310,
+        ),
+        (
+            |rig| {
+                rig.release(300);
+                rig.press(305);
+            },
+            310,
+        ),
+        (|_| {}, 1_100),
+    ];
+    for (end, at) in ends {
+        let mut rig = plain();
+        let mut talk = Reports::default();
+        rig.press(100);
+        rig.tick_with(&mut talk, 100);
+        end(&rig);
+        rig.tick_with(&mut talk, at);
+        let first = rig.at(100);
+        let asked = |talk: &Reports| talk.asked.iter().filter(|(at, _)| *at == first).count();
+        let before = asked(&talk);
+        talk.seen.push(rig.at(100));
+        rig.tick_with(&mut talk, at + 10);
+        assert_eq!((rig.mic.opens.get(), talk.presses), (0, 0));
+        assert_eq!(asked(&talk), before, "it is asked about no more");
+        // A fresh press still works.
+        rig.release(at + 20);
+        rig.press(at + 30);
+        talk.seen.push(rig.at(at + 30));
+        rig.tick_with(&mut talk, at + 30);
+        assert_eq!((rig.mic.opens.get(), talk.presses), (1, 1));
+    }
+}
+
+#[test]
+fn a_late_answer_opens_the_microphone_only_for_a_press_that_never_waited() {
+    for waited in [true, false] {
+        let mut rig = plain();
+        let mut talk = Reports::default();
+        rig.press(100);
+        if waited {
+            rig.tick_with(&mut talk, 100);
+        }
+        talk.seen.push(rig.at(100));
+        rig.tick_with(&mut talk, 1_100);
+        assert_eq!(rig.mic.opens.get(), usize::from(!waited));
+        assert_eq!(rig.mic.cleared.get(), !waited);
+        rig.tick_with(&mut talk, 1_110);
+        assert_eq!(talk.presses, usize::from(!waited));
+    }
+}
+
+#[test]
+fn the_talker_learns_the_press_before() {
+    let mut rig = plain();
+    let mut talk = Reports::default();
+    // The first one is over before anyone looks.
+    rig.press(100);
+    rig.release(150);
+    rig.press(200);
+    talk.seen.push(rig.at(200));
+    rig.tick_with(&mut talk, 210);
+    assert_eq!(talk.asked, [(rig.at(200), Some(rig.at(100)))]);
+    // With the microphone open.
+    rig.release(300);
+    rig.press(400);
+    rig.tick_with(&mut talk, 400);
+    assert_eq!(talk.asked[1..], [(rig.at(400), Some(rig.at(200)))]);
+}
+
+#[test]
+fn the_opening_press_lets_no_later_press_talk() {
+    // Another press comes while the microphone opens.
+    let mut rig = rig(|link, base| {
+        assert!(link.send(Key::Edge(Edge::Release(base + ms(200)))));
+        assert!(link.send(Key::Edge(Edge::Press(base + ms(300)))));
+        Ok(())
+    });
+    let mut talk = Reports::default();
+    rig.press(100);
+    talk.seen.push(rig.at(100));
+    rig.tick_with(&mut talk, 100);
+    rig.tick_with(&mut talk, 320);
+    assert_eq!((rig.mic.opens.get(), talk.presses), (1, 1));
+}
+
+#[test]
+fn an_open_microphone_closes_after_a_press_that_never_may_talk() {
+    let open = || {
+        let mut rig = plain();
+        let mut talk = Reports::default();
+        rig.press(100);
+        talk.seen.push(rig.at(100));
+        rig.tick_with(&mut talk, 100);
+        rig.record(110, 1_900);
+        rig.release(400);
+        rig.tick_with(&mut talk, 410);
+        assert!(!rig.voice.busy() && rig.runner.recordings.len() == 1);
+        (rig, talk)
+    };
+    let (mut rig, mut talk) = open();
+    rig.press(600);
+    rig.tick_with(&mut talk, 600);
+    rig.tick_with(&mut talk, 1_599);
+    assert!(!rig.mic.closed.get() && !rig.voice.busy());
+    rig.tick_with(&mut talk, 1_600);
+    assert!(rig.mic.closed.get() && !rig.voice.stopped());
+    assert_eq!((talk.presses, rig.runner.recordings.len()), (1, 1));
+    // The key is still down. A fresh press opens it again.
+    rig.tick_with(&mut talk, 1_620);
+    rig.release(1_700);
+    rig.press(1_800);
+    talk.seen.push(rig.at(1_800));
+    rig.tick_with(&mut talk, 1_800);
+    assert_eq!((rig.mic.opens.get(), talk.presses), (2, 2));
+
+    // A newer press replaced the one that was not seen, and is then lost.
+    let (mut rig, mut talk) = open();
+    rig.press(600);
+    rig.tick_with(&mut talk, 600);
+    rig.release(650);
+    rig.press(700);
+    rig.tick_with(&mut talk, 710);
+    assert!(!rig.mic.closed.get());
+    rig.send(Key::Edge(Edge::Lost));
+    rig.tick_with(&mut talk, 720);
+    assert!(rig.mic.closed.get());
+
+    // One that is let go just before the player leaves the game may still get to talk.
+    for seen in [true, false] {
+        let (mut rig, mut talk) = open();
+        rig.press(600);
+        rig.release(900);
+        rig.send(Key::Away);
+        rig.tick_with(&mut talk, 910);
+        assert!(!rig.mic.closed.get());
+        if seen {
+            talk.seen.push(rig.at(600));
+        }
+        rig.tick_with(&mut talk, 950);
+        assert_eq!(rig.runner.recordings.len(), 1 + usize::from(seen));
+        rig.tick_with(&mut talk, 1_000);
+        assert!(rig.mic.closed.get());
+    }
 }
 
 #[test]
@@ -506,6 +731,7 @@ fn a_microphone_that_stops_is_closed_and_says_why() {
     // One that stops between holds is closed without a press.
     let mut rig = plain();
     rig.press(100);
+    rig.tick(100);
     rig.release(100);
     rig.tick(120);
     rig.mic.missing.set(true);
@@ -536,6 +762,7 @@ fn a_stopped_microphone_is_closed_only_after_the_open_press() {
     // A press seen with the failure gets no hold. Its release lets replies play.
     let mut rig = plain();
     rig.press(100);
+    rig.tick(100);
     rig.release(100);
     rig.tick(120);
     rig.mic.missing.set(true);
@@ -734,6 +961,7 @@ fn a_new_default_microphone_waits_for_a_fresh_press() {
 fn a_missing_microphone_is_looked_for_once_a_second_and_never_opened() {
     let mut rig = plain();
     rig.press(100);
+    rig.tick(100);
     rig.release(100);
     rig.tick(120);
     rig.mic.missing.set(true);
@@ -760,6 +988,7 @@ fn a_missing_microphone_is_looked_for_once_a_second_and_never_opened() {
 fn a_press_while_voice_is_off_opens_nothing_once_it_is_back() {
     let mut rig = plain();
     rig.press(100);
+    rig.tick(100);
     rig.release(100);
     rig.tick(120);
     rig.mic.missing.set(true);
@@ -798,6 +1027,7 @@ fn a_press_tries_again_after_one_that_opened_nothing() {
 fn held_speech_stays_off_until_the_check_answers() {
     let mut rig = plain();
     rig.press(100);
+    rig.tick(100);
     rig.release(100);
     rig.tick(120);
     rig.mic.slow.set(true);

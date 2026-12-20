@@ -66,6 +66,10 @@ impl Hands for Live {
         self.keys.edge(now)
     }
 
+    fn previous(&self) -> Option<Instant> {
+        self.keys.previous()
+    }
+
     fn interval(&self, at: Instant) -> Option<(StreamInstant, StreamInstant)> {
         if self.lost {
             return None;
