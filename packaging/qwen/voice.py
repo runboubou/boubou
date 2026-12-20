@@ -1888,6 +1888,7 @@ def read_aloud(*, whisper_model=None):
                        "inference_failed", 500)
 
     def with_speech(pool, **options):
+        from copy import copy
         from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 
         unit = pool[0]
@@ -1896,9 +1897,17 @@ def read_aloud(*, whisper_model=None):
                      if getattr(handler, "queue_out", None) is unit.output_queue)
         ears = next(handler for handler in unit.handlers if isinstance(handler, BaseSTTHandler))
         reader = ears
-        tiny = False
+        tiny = parakeet = False
+        if sys.platform == "linux":
+            from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
+
+            parakeet = (isinstance(ears, ParakeetTDTSTTHandler)
+                        and ears.backend == "nano_parakeet"
+                        and ears.model_name == "nvidia/parakeet-tdt-0.6b-v3")
+        if parakeet:
+            reader = copy(ears)
+            reader.enable_live_transcription = False
         if whisper_model is not None:
-            from copy import copy
             from speech_to_speech.STT.whisper_stt_handler import WhisperSTTHandler
 
             tiny = isinstance(ears, WhisperSTTHandler) and ears.model.name_or_path == whisper_model
@@ -2099,10 +2108,16 @@ def read_aloud(*, whisper_model=None):
             try:
                 if tiny:
                     reader.last_language = reader.start_language if reader.start_language != "auto" else None
+                elif parakeet:
+                    reader.last_language = None
                 # Preserve the single pass through 30s; shorter long-file windows give
                 # fast speech more decoder headroom, with 5s to search for a pause.
-                parts = (split_at_pauses(samples, longest=25 * 16000, search=5 * 16000)
-                         if tiny and len(samples) > 30 * 16000 else (samples,))
+                if tiny and len(samples) > 30 * 16000:
+                    parts = split_at_pauses(samples, longest=25 * 16000, search=5 * 16000)
+                elif parakeet:
+                    parts = split_at_pauses(samples)
+                else:
+                    parts = (samples,)
                 for part in parts:
                     if left.is_set():
                         raise Abandoned
@@ -2116,11 +2131,11 @@ def read_aloud(*, whisper_model=None):
                     failed = any(isinstance(said, TranscriptionFailure) for said in heard)
                     heard = [said for said in heard if isinstance(said, Transcription)]
                     text = heard[-1].text.strip() if heard else ""
-                    if failed or (tiny and not heard) or (failed_log and not text):
+                    if failed or ((tiny or parakeet) and not heard) or (failed_log and not text):
                         raise RuntimeError("Recognition failed.")
                     if text:
                         texts.append(text)
-                    if heard and (text or not tiny):
+                    if heard and (text or not (tiny or parakeet)):
                         languages.append((heard[-1].language_code or "").removesuffix("-auto"))
                 text = " ".join(texts)
             except Abandoned:
