@@ -493,6 +493,7 @@ fn run() -> Result<()> {
             );
             let clone = profiles::Model::Modular(modular::CLONE);
             let voices = modular::Voices::local(clone.id(), None, &cache);
+            voices.show_terms(clone.id());
             let _checklist = checklist(
                 format!("{program} clone"),
                 check.take(),
@@ -507,7 +508,11 @@ fn run() -> Result<()> {
         Action::Voices {
             prepare: Some(profile),
             ..
-        } => modular::prepare(&profile, &modular::Voices::default(), &cache, false).map(drop),
+        } => {
+            let voices = modular::Voices::default();
+            voices.show_terms(&profile);
+            modular::prepare(&profile, &voices, &cache, false).map(drop)
+        }
         Action::Voices {
             accept_noncommercial: true,
             yes,
@@ -537,6 +542,7 @@ fn run() -> Result<()> {
         ),
         Action::Pull { model, offline } => {
             let voices = modular::Voices::local(model.id(), None, &cache);
+            voices.show_terms(model.id());
             let _checklist = checklist(
                 format!("{program} pull {}", model.id()),
                 check.take(),
@@ -607,6 +613,7 @@ fn run() -> Result<()> {
             );
             let (model, voice) = model.voiced(voice.as_deref(), language.as_deref(), &cache)?;
             let voices = modular::Voices::local(model.id(), voice, &cache);
+            voices.show_terms(model.id());
             let _checklist = checklist(
                 command,
                 check.take(),
@@ -723,6 +730,7 @@ fn run() -> Result<()> {
             let (model, voice) = model.voiced(voice.as_deref(), language.as_deref(), &cache)?;
             let voices =
                 modular::Voices::serve(model, voice, language.as_deref(), &pipeline, &cache);
+            voices.show_terms(model.id());
             let _checklist = checklist(
                 command,
                 check.take(),

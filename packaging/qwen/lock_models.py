@@ -20,6 +20,9 @@ LFS = re.compile(
 
 # The profiles and stock voices Boubou offers, which src/profiles.rs reads too.
 CATALOG = json.loads((Path(__file__).resolve().parent / "catalog.json").read_text())
+# The pinned revision of each repository whose weights allow noncommercial use only. Read its card again
+# before changing the revision: Boubou shows the license the catalog names.
+NONCOMMERCIAL = {weights["repo"]: weights["revision"] for weights in CATALOG["noncommercial"]}
 
 # Kokoro-82M's voices. The first letter of a name is its language. Parakeet hears American and British
 # English, Spanish, French, Italian and Brazilian Portuguese; Whisper, which only the Mac runner has, also
@@ -97,16 +100,16 @@ SUPERTONIC = ("Supertone/supertonic-3", "724fb5abbf5502583fb520898d45929e62f02c0
                "onnx/duration_predictor.onnx", "onnx/text_encoder.onnx", "onnx/vector_estimator.onnx",
                "onnx/vocoder.onnx", *(f"voice_styles/{v}.json" for v in SUPERTONIC_VOICES)}, "supertonic:3")
 # The assets ChatTTS 0.2.5 checks against its own hashes and loads; the card states the CC BY-NC 4.0 terms.
-CHATTTS = ("2Noise/ChatTTS", "1a3c04a8b0651689bd9242fbb55b1f4b5a9aef84",
+CHATTTS = ("2Noise/ChatTTS", NONCOMMERCIAL["2Noise/ChatTTS"],
            {"README.md", "asset/Decoder.safetensors", "asset/DVAE.safetensors", "asset/Embed.safetensors",
             "asset/Vocos.safetensors", "asset/gpt/config.json", "asset/gpt/model.safetensors",
             "asset/tokenizer/special_tokens_map.json", "asset/tokenizer/tokenizer_config.json",
             "asset/tokenizer/tokenizer.json"}, "chattts:en")
 # English entry points; wider language coverage is tracked separately in Issue #34.
-MMS = ("facebook/mms-tts-eng", "c71de0fe7204c83f1c10820a7d696d0b450048ba",
+MMS = ("facebook/mms-tts-eng", NONCOMMERCIAL["facebook/mms-tts-eng"],
        {"README.md", "config.json", "model.safetensors", "special_tokens_map.json",
         "tokenizer_config.json", "vocab.json"}, "mms-tts:eng")
-OMNIVOICE = ("k2-fsa/OmniVoice", "c5fdb5ccb189668d56333f77ba2629f4cd7535f4",
+OMNIVOICE = ("k2-fsa/OmniVoice", NONCOMMERCIAL["k2-fsa/OmniVoice"],
              {"README.md", "chat_template.jinja", "config.json", "model.safetensors",
               "tokenizer.json", "tokenizer_config.json", "audio_tokenizer/LICENSE",
               "audio_tokenizer/README.md", "audio_tokenizer/config.json",

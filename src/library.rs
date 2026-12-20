@@ -51,7 +51,15 @@ pub const NOTICE: &str = "Voices in this language are read by OmniVoice (k2-fsa)
 
 /// Whether the person accepted OmniVoice's noncommercial terms on this computer.
 pub fn accepted() -> bool {
-    data().is_ok_and(|data| data.join(ACCEPTED).is_file())
+    data().is_ok_and(|data| accepted_in(&data))
+}
+
+/// A record of other terms does not count.
+fn accepted_in(data: &Path) -> bool {
+    fs::read(data.join(ACCEPTED))
+        .ok()
+        .and_then(|record| serde_json::from_slice::<Value>(&record).ok())
+        .is_some_and(|record| record["terms"] == NOTICE)
 }
 
 /// Records that the person accepted OmniVoice's noncommercial terms, `via` the clone page or a
@@ -1126,6 +1134,12 @@ mod tests {
         assert_eq!(record["terms"], NOTICE);
         assert_eq!(record["via"], "terminal");
         assert!(record["accepted_unix"].as_u64().unwrap() > 1_700_000_000);
+        assert!(accepted_in(&data));
+        // Accepting other terms, or a damaged record, accepts nothing.
+        for other in [r#"{"terms": "Anything goes."}"#, "{}", ""] {
+            fs::write(&path, other).unwrap();
+            assert!(!accepted_in(&data), "{other}");
+        }
     }
 
     #[test]

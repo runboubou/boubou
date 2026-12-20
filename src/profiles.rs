@@ -43,6 +43,41 @@ pub struct Catalog {
     /// config's language.
     pub pocket: Vec<&'static str>,
     pub pocket_languages: Vec<PocketLanguage>,
+    pub noncommercial: Vec<Weights>,
+}
+
+/// Model weights at the revision Boubou downloads, whose card allows noncommercial use only.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Weights {
+    pub model: &'static str,
+    pub repo: &'static str,
+    pub revision: &'static str,
+    /// As the card names it.
+    pub license: &'static str,
+    /// The profiles that run these weights. `omnivoice:clone` reads cloned voices.
+    pub profiles: Vec<&'static str>,
+}
+
+impl Weights {
+    pub fn notice(&self) -> String {
+        format!(
+            "{} allows noncommercial use only ({}). Terms: https://huggingface.co/{}/blob/{}/README.md",
+            self.model, self.license, self.repo, self.revision
+        )
+    }
+}
+
+/// The weights of the profile or preset `id` that allow noncommercial use only.
+pub fn noncommercial(id: &str) -> Option<&'static Weights> {
+    let voice = presets()
+        .iter()
+        .find(|preset| preset.id == id)
+        .map_or(id, |preset| preset.tts);
+    catalog()
+        .noncommercial
+        .iter()
+        .find(|weights| weights.profiles.contains(&voice))
 }
 
 /// The catalog also has the `id` that names the voice's file, which only `lock_models.py` needs.
@@ -716,6 +751,39 @@ pub fn value_parser() -> impl TypedValueParser<Value = Model> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn noncommercial_weights_are_named_with_their_pinned_terms() {
+        for (id, model, license) in [
+            ("chattts:en", "ChatTTS", "(CC BY-NC 4.0)"),
+            ("chattts:whisper", "ChatTTS", "(CC BY-NC 4.0)"),
+            ("mms-tts:eng", "MMS English", "(CC BY-NC 4.0)"),
+            ("omnivoice:0.6b", "OmniVoice", "(CC BY-NC)"),
+            (crate::modular::OMNIVOICE, "OmniVoice", "(CC BY-NC)"),
+        ] {
+            let weights = noncommercial(id).expect(id);
+            let notice = weights.notice();
+            assert!(
+                notice.starts_with(model)
+                    && notice.contains(license)
+                    && notice.ends_with(&format!("/blob/{}/README.md", weights.revision)),
+                "{notice}"
+            );
+        }
+        for id in &catalog().profiles {
+            let named = ["chattts:", "mms-tts:", "omnivoice:"];
+            let expected = named.iter().any(|family| id.starts_with(family));
+            assert_eq!(noncommercial(id).is_some(), expected, "{id}");
+        }
+        // A preset runs the weights of the voice it names.
+        for preset in presets() {
+            let expected = noncommercial(preset.tts).map(|weights| weights.repo);
+            assert_eq!(
+                noncommercial(preset.id).map(|weights| weights.repo),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn both_lfm3_profiles_answer_to_boubou() {
