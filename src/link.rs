@@ -512,6 +512,7 @@ impl Link {
             decision_model: None,
             app_reply: None,
             event_reply: None,
+            talk_key: None,
             tool_choice: None,
         };
         let session = if let (

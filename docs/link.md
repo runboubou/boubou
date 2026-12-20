@@ -84,6 +84,7 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. BouBou ignores 
 | App → `turn` | `id`, raised `gen`, non-empty `input` (the user's words), `state` and `offered`. Use one counter `g1`, `g2`, … for all turns and events in the epoch. A negotiated v2 session can add a [typed reply](#answer-a-question-from-the-app) or a [tool choice](#choose-a-tool-for-one-turn). |
 | App → `event` | `id`, current `gen`, `kind` matching `[a-z0-9_]{1,64}`, `facts` and optionally the non-empty `call` it concerns. Explain event names in the instructions. A negotiated v2 session can include an [exact reply](#an-exact-reply-to-an-event). The reply offers no tools. Unless cancelled or interrupted by a newer generation, held speech or the loss of the runner, it ends with a final `say`, empty when there is nothing to say. |
 | App → `cancel` | Raised `gen`. Use it when the user stops a reply or gives a new command outside the conversation. |
+| App → `key` | `up` and `at`, v2 only, once [confirmed](#report-the-talk-key). |
 | BouBou → `say` | `turn`, `gen`, cumulative `text` and boolean `final`. Replace the subtitle as text grows. A cancelled reply can end without a final subtitle, and so can a turn whose only answer was an action when the follow-up has nothing to say. Only speech turns include `heard`, the transcript available so far. A speech reply containing only an action sends `say` with empty text and `final: false` before `act` so the app can check the request. |
 | BouBou → `act` | `turn`, `gen`, `call` (the runner's call ID), function `name` and `args` (an object). |
 | App → `result` | `call`, `status` and an optional non-empty `reason`. A reason is required for `failed`, `refused` and `cancelled`. In v2, `done` and `failed` can include a [spoken `reply`](#an-exact-reply-to-a-result). |
@@ -158,6 +159,22 @@ Set `turn.tool_choice` for typing or `status.review.tool_choice` for [held speec
 
 The name must be in `hello.tools` and the original offers. Speech uses the offers at key-down, even if the reviewing status has different ones. BouBou rejects an invalid choice without trying another tool. The model receives the user's words and generates the arguments. Check the proposed action and arguments against the request and live permissions before acting. The same restriction applies to the one permitted correction. It ends with this turn.
 
+### Report the talk key
+
+BouBou on Windows sees the talk key, Right Ctrl, even while an overlay, such as Steam's, takes the app's keys. An app can report each press it saw itself, so that BouBou can ignore the others. **No BouBou version confirms this yet.**
+
+Request `"talk_key":true` in a v2 `hello`. Send `key` only after a successful `welcome` confirms `"talk_key":true` on this boot and epoch, and only while `voice` is true and the app is not paused. Older hosts can ignore the request. A host that confirms it ignores every press the app did not report.
+
+```json
+{"v":2,"e":"k3h9x0qa","s":41,"t":"key","up":1766224800104,"at":1766224800137}
+```
+
+Check the key on every tick and send one `key` each time it goes from up to down. `at` is the time of the first check that found it down. `up` is the time of the check just before the last one that found it up. Both are positive integers, in milliseconds since 1970-01-01 00:00 UTC on the computer's clock. The message's `s` identifies the press.
+
+Start over after every `welcome`, after a pause, when `voice` turns on and in a new epoch. Forget the earlier checks and see the key up before you report a press. If the first check since then found the key up and the next one finds it down, `up` is the time of that first check.
+
+Never report a key that merely stays down. An app can keep seeing it down after it was released in an overlay. A `key` does not replace `status`.
+
 ## Isolated text
 
 Send an `ask` with a fresh non-empty string `id` and non-empty strings `instructions` and `input`. The app supplies all the information the request needs. For example, the following lines show a request and the corresponding element of the return array.
@@ -207,6 +224,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | `state` | A separate user `input_text` starting with `[context, not said by the user]` followed by the JSON object |
 | `turn.input` or held speech | A user `message` with `input_text`, or input audio |
 | v2 `hello.app_reply` | The private link verifies `audio.input.turn_detection.create_response:false` before confirming support. When the app hands a spoken question back, BouBou sends `response.create` in the same conversation. |
+| v2 `hello.talk_key` and `key` | Mailbox only |
 | `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts and optional `(call ID)`. For generated replies, request a response with `tools:[]` and `tool_choice:"none"`. The mailbox handles `event.reply` through local voice playback. |
 | `say` | `response.output_audio_transcript.delta` or `response.output_text.delta`, with audio in `response.output_audio.delta` |
 | `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. For a `done` or `failed` follow-up, use the same response overrides as for an event. |

@@ -42,6 +42,7 @@ pub enum Body {
     Answer(Answer),
     Status(Status),
     Report(Report),
+    Key(TalkKey),
 }
 
 /// Readers ignore the fields a later version adds, so this one alone accepts unknown fields.
@@ -64,6 +65,9 @@ pub struct Hello {
     pub app_reply: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_reply: Option<bool>,
+    /// Offer to report each press of the talk key that the app saw.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub talk_key: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
 }
@@ -94,6 +98,7 @@ impl Hello {
             decision_model: None,
             app_reply: None,
             event_reply: None,
+            talk_key: None,
             tool_choice: None,
         }
     }
@@ -146,6 +151,9 @@ pub struct Welcome {
     pub app_reply: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_reply: Option<bool>,
+    /// The host ignores a press of the talk key that the app did not report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub talk_key: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
 }
@@ -372,6 +380,17 @@ pub struct Report {
     pub log: String,
 }
 
+/// A press of the talk key that the app saw, in milliseconds since 1970 on this computer's clock.
+/// The message's `s` identifies the press.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TalkKey {
+    /// The check before the last one that found the key up.
+    pub up: u64,
+    /// The first check that found it down.
+    pub at: u64,
+}
+
 impl Message {
     /// Reads one line. An error names the rule the message breaks.
     pub fn parse(line: &str) -> Result<Self, String> {
@@ -432,9 +451,10 @@ impl Message {
         if hello && (reader == 1 || v != 2) {
             object.remove("app_reply");
             object.remove("event_reply");
+            object.remove("talk_key");
             object.remove("tool_choice");
         }
-        for key in ["app_reply", "event_reply"] {
+        for key in ["app_reply", "event_reply", "talk_key"] {
             if object.get(key).is_some_and(|flag| flag != true) {
                 return Err(format!(
                     "request or confirm {key} with true, otherwise omit it"
@@ -563,9 +583,11 @@ impl Message {
                     "only a successful v2 welcome carries decision_model",
                 )?;
                 rule(
-                    (welcome.app_reply.is_none() && welcome.event_reply.is_none())
+                    (welcome.app_reply.is_none()
+                        && welcome.event_reply.is_none()
+                        && welcome.talk_key.is_none())
                         || self.v == 2 && welcome.error.is_none(),
-                    "only a successful v2 welcome can confirm app_reply or event_reply",
+                    "only a successful v2 welcome can confirm app_reply, event_reply or talk_key",
                 )?;
                 let ready = [
                     welcome.voice.is_some(),
@@ -717,6 +739,11 @@ impl Message {
                     "report log is a relative path, with at most two ../ at its start",
                 )
             }
+            // A clock set back between the checks leaves `up` after `at`. No press matches that.
+            Body::Key(key) => rule(
+                self.v == 2 && key.up >= 1 && key.at >= 1,
+                "a key report is v2, with both times from 1",
+            ),
         }
     }
 }
