@@ -236,7 +236,11 @@ impl Keys {
         if self.away {
             return None;
         }
-        if let Some(at) = self.parked.take() {
+        if let Some(at) = self.parked {
+            if at > now {
+                return None;
+            }
+            self.parked = None;
             return Some(Edge::Press(at));
         }
         loop {

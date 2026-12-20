@@ -358,6 +358,20 @@ fn keys_hand_over_edges_in_order_and_hold_back_later_ones() {
 }
 
 #[test]
+fn a_parked_future_press_and_its_marks_wait_for_their_time() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    link.keys.send(Key::Edge(Edge::Press(base + us(100)))).unwrap();
+    link.keys.send(Key::Through(base + us(200))).unwrap();
+    assert!(keys.pressed(base + us(200)).is_some());
+    assert!(keys.edge(base + us(99)).is_none());
+    assert_eq!(keys.through(), Through::Until(base + us(100)));
+    assert!(matches!(keys.edge(base + us(100)), Some(Edge::Press(at)) if at == base + us(100)));
+    assert!(keys.edge(base + us(200)).is_none());
+    assert_eq!(keys.through(), Through::Until(base + us(200)));
+}
+
+#[test]
 fn watermarks_behind_an_undelivered_edge_stay_unread() {
     let base = Instant::now();
     let (link, mut keys) = link();
