@@ -1651,7 +1651,6 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle):
     from fastapi.responses import StreamingResponse
     from starlette.requests import ClientDisconnect
 
-    register_idle(app, wait_for_idle)
     default = next(iter(voices))
     # A reading takes at most this many Unicode code points.
     MAX_INPUT_CHARS = 4096
@@ -1847,10 +1846,10 @@ def read_aloud():
         error = {"type": kind, "code": code, "param": param, "message": message}
         return JSONResponse({"error": error}, status_code=status, headers={"Cache-Control": "no-store"})
 
-    def wait_for_idle(unit, left=None):
+    def wait_for_idle(unit, left=None, speaking=lambda: False):
         # A conversation or reading that just disconnected can still be releasing the pipeline.
         patience = time.monotonic() + IDLE_PATIENCE
-        while in_use := unit.session is not None or turn.locked():
+        while in_use := unit.session is not None or turn.locked() or speaking():
             if time.monotonic() >= patience or left is not None and left.is_set():
                 break
             time.sleep(0.05)
@@ -1909,6 +1908,13 @@ def read_aloud():
 
         def read(item):
             nonlocal started, finished
+            if isinstance(item, EndOfResponse):
+                try:
+                    yield from process(item)
+                finally:
+                    if item.response_key == mouth.unfinished:
+                        mouth.unfinished = None
+                return
             if not isinstance(item, Sentence):
                 if not (qwen and isinstance(item, TTSInput) and item.response_key is not None):
                     yield from process(item)
@@ -1948,6 +1954,9 @@ def read_aloud():
             """The pipeline tags both audio and the end marker with the input's response key."""
 
             reading = failed = None
+            # The reading whose end marker the voice has not reached. After the client leaves, the
+            # voice can still be busy with the sentence it had started.
+            unfinished = None
 
             def put(self, item):
                 key = getattr(item, "response_key", None)
@@ -1983,6 +1992,7 @@ def read_aloud():
                 for sentence in sentences:
                     voice.queue_in.put(Sentence(text=sentence, speaker=speaker, cancel_generation=generation,
                                                 response_key=key))
+                mouth.unfinished = key
                 voice.queue_in.put(EndOfResponse(cancel_generation=generation, response_key=key))
                 deadline = time.monotonic() + INFERENCE_IDLE
                 while not done:
@@ -2015,6 +2025,7 @@ def read_aloud():
 
         register_speech(app, voices, pcm, invalid=invalid, departed=departed,
                         wait_for_idle=lambda: wait_for_idle(unit))
+        register_idle(app, lambda: wait_for_idle(unit, speaking=lambda: mouth.unfinished is not None))
 
         decode = _transcription_decoder(invalid, soundfile, soxr, np)
 

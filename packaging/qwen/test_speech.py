@@ -517,25 +517,26 @@ async def check_transcriptions(app, unit):
     assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
 
 
+async def confirmed(app, key=RUNNER_KEY):
+    """Ask, as the gateway does, whether the last visit is over."""
+    incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+    incoming.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+    scope = {"type": "http", "method": "GET", "path": "/private/idle", "query_string": b"",
+             "headers": [(b"boubou-runner-key", key)] if key else [], "asgi": {"spec_version": "2.3"}}
+    await asyncio.wait_for(app(scope, incoming.get, outgoing.put), 3)
+    return (await outgoing.get())["status"]
+
+
 async def check_idle(app, unit):
     """The gateway hears that a visit is over only once the runner has let go of it."""
-    async def confirmed(*headers):
-        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
-        incoming.put_nowait({"type": "http.request", "body": b"", "more_body": False})
-        scope = {"type": "http", "method": "GET", "path": "/private/idle", "query_string": b"",
-                 "headers": list(headers), "asgi": {"spec_version": "2.3"}}
-        await asyncio.wait_for(app(scope, incoming.get, outgoing.put), 3)
-        return (await outgoing.get())["status"]
-
-    key = (b"boubou-runner-key", RUNNER_KEY)
-    assert await confirmed() == 403
-    assert await confirmed(key) == 204
+    assert await confirmed(app, None) == 403
+    assert await confirmed(app) == 204
     unit.session = object()
     with patch.object(VOICE, "IDLE_PATIENCE", 0.1):
-        assert await confirmed(key) == 503
+        assert await confirmed(app) == 503
     asyncio.get_running_loop().call_later(0.2, setattr, unit, "session", None)
     started = time.monotonic()
-    assert await confirmed(key) == 204
+    assert await confirmed(app) == 204
     assert 0.1 <= time.monotonic() - started < 2
 
 
@@ -810,6 +811,19 @@ async def check(handler, names, folder, language):
         reported(await received.get(), default)
         assert (await received.get())["body"] == expected
         assert unit.output_queue.empty()
+
+    # The voice can still be busy with a sentence after its client leaves. It is idle once it
+    # has passed that reading's end marker.
+    task, client, _ = post(input="One.", stream=True)
+    await take()
+    end = await take()
+    client.put_nowait({"type": "http.disconnect"})
+    await task
+    with patch.object(VOICE, "IDLE_PATIENCE", 0.1):
+        assert await confirmed(app) == 503
+    for block in voice.process(end):
+        emit(end, block)
+    assert await confirmed(app) == 204 and unit.output_queue.empty()
 
     # A Realtime session can claim the pipeline before the old HTTP connection finishes closing.
     task, client, _ = post(input="Skipped.", stream=True)

@@ -190,6 +190,7 @@ def private_app(key, model, state, voice, *, voices=None):
         return invalid(None, "The client left before the request was complete.")
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    voice.register_idle(app, wait_for_idle)
     voice.register_speech(app, {"default": None} if voices is None else voices, pcm,
                           invalid=invalid, departed=departed,
                           wait_for_idle=wait_for_idle)
