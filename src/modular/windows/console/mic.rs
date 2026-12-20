@@ -7,6 +7,7 @@ use super::clock::Anchor;
 use super::packets::Capture;
 use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfig};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 #[cfg(windows)]
 use {
     super::super::capture::hold::next_identity,
@@ -86,6 +87,31 @@ pub(in crate::windows) fn unless_denied<T>(
         Err(MicError::Denied)
     } else {
         open()
+    }
+}
+
+/// Runs `work` on a thread of its own, since Windows can be slow to answer while
+/// devices change. Each call returns what it found, or `None` while it runs. The call
+/// after an answer starts it again.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(in crate::windows) fn aside(
+    work: impl Fn() -> Result<(), MicError> + Clone + Send + 'static,
+) -> impl FnMut() -> Option<Result<(), MicError>> {
+    let mut thread: Option<JoinHandle<_>> = None;
+    move || {
+        if let Some(done) = thread.take_if(|thread| thread.is_finished()) {
+            return Some(done.join().unwrap_or(Err(MicError::Failed)));
+        }
+        if thread.is_none() {
+            let started = thread::Builder::new()
+                .name("microphone check".into())
+                .spawn(work.clone());
+            let Ok(started) = started else {
+                return Some(Err(MicError::Failed));
+            };
+            thread = Some(started);
+        }
+        None
     }
 }
 
@@ -192,14 +218,26 @@ impl Microphone {
         unless_denied(consent::denied(), Self::open)
     }
 
-    pub(in crate::windows) fn open() -> Result<Self, MicError> {
+    /// Whether `open_unless_denied` could work. Reads the default device and its
+    /// format, and opens no stream.
+    pub(in crate::windows) fn check() -> Result<(), MicError> {
+        unless_denied(consent::denied(), || Self::find().map(|_| ()))
+    }
+
+    fn find() -> Result<(cpal::Device, SupportedStreamConfig), MicError> {
         let device = cpal::default_host()
             .default_input_device()
             .ok_or(MicError::NoDevice)?;
         let config = device.default_input_config().map_err(refusal)?;
-        if !supported(&config) {
-            return Err(MicError::Unsupported);
+        if supported(&config) {
+            Ok((device, config))
+        } else {
+            Err(MicError::Unsupported)
         }
+    }
+
+    pub(in crate::windows) fn open() -> Result<Self, MicError> {
+        let (device, config) = Self::find()?;
         let rate = config.sample_rate();
         let capture =
             Arc::new(Capture::new(rate, config.channels()).map_err(|_| MicError::Storage)?);

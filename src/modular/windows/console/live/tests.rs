@@ -72,7 +72,12 @@ impl Bench {
         let anchor = Anchor::sample(|| (base, StreamInstant::ZERO, base), 1, DEVICE_SLACK).unwrap();
         let capture = Arc::new(Capture::new(RATE, 1).unwrap());
         let (link, keys) = link();
-        let live = Live::new(anchor, Arc::clone(&capture), keys, RATE).unwrap();
+        let live = Live::new(
+            anchor,
+            Arc::clone(&capture),
+            keys,
+            Feeder::new(RATE).unwrap(),
+        );
         let config =
             SupportedStreamConfig::new(1, RATE, SupportedBufferSize::Unknown, SampleFormat::F32);
         Self {

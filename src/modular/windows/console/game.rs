@@ -291,7 +291,9 @@ fn tick_game<S: Sink>(
         desktop,
         shown: Vec::new(),
     };
-    if voice.stopped() {
+    if desktop {
+        game.offer_voice(|app| voice.offers(app));
+    } else if voice.stopped() {
         // Later calls find nothing left to change.
         game.voice_lost();
     }

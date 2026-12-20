@@ -2383,22 +2383,31 @@ impl Game {
         link.ready = ready;
     }
 
-    /// The microphone has stopped for good. Later games link without held speech. A linked
-    /// game is told so by a new welcome on its epoch, or by the one that ends its setup.
+    /// The microphone has stopped for good. Later games link without held speech.
     #[cfg(any(windows, test))]
     pub(crate) fn voice_lost(&mut self) {
-        let link = &mut self.link;
-        if let Ready::Talk { voice, .. } = &mut link.ready {
+        if let Ready::Talk { voice, .. } = &mut self.link.ready {
             *voice = false;
         }
-        let Some(epoch) = &mut link.epoch else {
+        self.offer_voice(|_| false);
+    }
+
+    /// Says whether held speech works for the game of this name. A linked game is told of a
+    /// change by a new welcome on its epoch, or by the one that ends its setup.
+    #[cfg(any(windows, test))]
+    pub(crate) fn offer_voice(&mut self, voice: impl FnOnce(&str) -> bool) {
+        let Some(epoch) = &mut self.link.epoch else {
             return;
         };
-        if epoch.welcome.voice != Some(true) {
+        let Some(before) = epoch.welcome.voice else {
+            return;
+        };
+        let voice = voice(&epoch.hello.game);
+        if voice == before {
             return;
         }
-        epoch.welcome.voice = Some(false);
-        // A welcome held back for a paused game would still offer voice.
+        epoch.welcome.voice = Some(voice);
+        // A welcome held back for a paused game would still say the opposite.
         let held = epoch
             .waiting
             .iter()

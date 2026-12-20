@@ -66,7 +66,7 @@ impl From<anyhow::Error> for Trouble {
     }
 }
 
-/// Why the connected game has no voice. Typing goes on, and the next session tries again.
+/// Why the connected game has no voice. Typing goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VoiceOff {
     /// Windows refused the microphone, or its stored settings deny it. Those can be out of date
@@ -96,14 +96,15 @@ impl VoiceOff {
         }
     }
 
-    /// The one thing to do about it. Only a new session opens a microphone again.
+    /// The one thing to do about it. BouBou keeps looking for a microphone, but only a new
+    /// session starts the talk key again.
     pub(crate) fn advice(self) -> &'static str {
         match self {
             Self::Denied => "Allow it in Windows settings, then restart the game.",
-            Self::Missing => "Connect one, then restart the game.",
-            Self::Format => "Set it to 48000 Hz in Sound settings, then restart the game.",
-            Self::Unopened => "Close other apps that use it, then restart the game.",
-            Self::Stopped => "Restart the game to speak again.",
+            Self::Missing => "Connect one, then hold the key again.",
+            Self::Format => "Set it to 48000 Hz in Sound settings, then try again.",
+            Self::Unopened => "Close other apps that use it, then hold the key again.",
+            Self::Stopped => "Hold the key again to speak.",
             Self::Failed => "Restart the game. If that fails, restart BouBou.",
         }
     }

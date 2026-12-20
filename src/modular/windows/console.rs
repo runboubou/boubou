@@ -245,8 +245,8 @@ fn talk_key() -> Result<(cpal::Stream, held::Held<live::Live>), &'static str> {
     } = Microphone::open().map_err(message)?;
     let hold = Hold::new(source, &hold_config(rate)).map_err(|_| message(MicError::Storage))?;
     let (link, keys) = key::link();
-    let live =
-        live::Live::new(anchor, capture, keys, rate).map_err(|_| message(MicError::Storage))?;
+    let feeder = packets::Feeder::new(rate).map_err(|_| message(MicError::Storage))?;
+    let live = live::Live::new(anchor, capture, keys, feeder);
     key::win::spawn(link).map_err(|_| "Cannot read the talk key. Typing still works.")?;
     Ok((stream, held::Held::new(live, hold, source)))
 }

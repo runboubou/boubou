@@ -133,6 +133,8 @@ struct Rig {
     /// The key thread can no longer read the key.
     unreadable: Arc<AtomicBool>,
     capture: Arc<Capture>,
+    /// No microphone can be found.
+    missing: Rc<Cell<bool>>,
     speech: Speech<()>,
     game: Linked,
     runner: Script,
@@ -164,6 +166,8 @@ fn rig(
         Arc::clone(&capture),
     );
     let menu = menu();
+    let missing = Rc::new(Cell::new(false));
+    let gone = Rc::clone(&missing);
     let speech = Speech::new(
         menu,
         false,
@@ -188,6 +192,7 @@ fn rig(
             opening(&mut keys.borrow_mut())?;
             Ok(microphone((), Arc::clone(&ring), base))
         },
+        move || Some((!gone.get()).then_some(()).ok_or(MicError::NoDevice)),
     );
     Rig {
         base,
@@ -196,6 +201,7 @@ fn rig(
         opens,
         unreadable,
         capture,
+        missing,
         speech,
         game: Linked::default(),
         runner: Script::default(),
@@ -418,7 +424,7 @@ fn voice_is_offered_only_where_it_can_work() {
 
     let refused = |_, _| Err(io::Error::other("no window"));
     let menu = menu();
-    let mut speech = Speech::new(menu, false, refused, unopened);
+    let mut speech = Speech::new(menu, false, refused, unopened, || Some(Ok(())));
     assert!(speech.stopped() && !speech.offers(GAME));
     assert_eq!(says(menu), Some(VoiceOff::Failed));
     drop(speech);
@@ -430,7 +436,7 @@ fn voice_is_offered_only_where_it_can_work() {
             let _ = left.recv();
         }))
     };
-    let mut speech = Speech::new(menu, false, thread, unopened);
+    let mut speech = Speech::new(menu, false, thread, unopened, || Some(Ok(())));
     // Dropped before `speech`, which waits for the thread, if an assertion fails.
     let stay = stay;
     assert!(!speech.stopped() && speech.offers(GAME));
@@ -453,6 +459,7 @@ fn denied(menu: Menu) -> Speech<()> {
         true,
         |_, _| panic!("started the key thread"),
         unopened,
+        || Some(Ok(())),
     )
 }
 
@@ -473,26 +480,35 @@ fn the_menu_says_why_the_microphone_did_not_open() {
         assert_eq!(says(rig.menu), None);
         rig.tick(110);
         assert_eq!(says(rig.menu), Some(why));
-        // The key thread ends now, as nobody reads it. That is not why.
-        soon(|| rig.speech.thread.as_ref().unwrap().is_finished());
-        rig.speech.discard(rig.base + ms(120));
-        assert_eq!(says(rig.menu), Some(why));
+        assert!(!rig.speech.offers(GAME));
+        // The next press may work, so the game is offered voice. The reason stays if only
+        // that press can tell.
+        rig.speech.discard(rig.base + ms(60_000));
+        assert!(rig.speech.offers(GAME));
+        let settled = matches!(why, VoiceOff::Missing | VoiceOff::Format);
+        assert_eq!(says(rig.menu), (!settled).then_some(why));
     }
 }
 
 #[test]
-fn the_menu_says_that_the_microphone_stopped() {
+fn the_menu_says_that_the_microphone_is_gone_until_there_is_one() {
     for paused in [false, true] {
         let mut rig = pressed(&[(100, 200)], &ALWAYS, 110);
         assert!(rig.speech.offers(GAME));
         rig.tick(210);
         assert_eq!(says(rig.menu), None);
+        rig.missing.set(true);
         rig.capture.fail();
         if paused {
             rig.game.until = None;
         }
         rig.tick(220);
-        assert_eq!(says(rig.menu), Some(VoiceOff::Stopped));
+        assert_eq!(says(rig.menu), Some(VoiceOff::Missing));
+        assert!(!rig.speech.offers(GAME));
+        rig.missing.set(false);
+        rig.speech.discard(rig.base + ms(1_220));
+        assert_eq!(says(rig.menu), None);
+        assert!(rig.speech.offers(GAME) && rig.opens.get() == 1);
     }
 }
 
@@ -572,7 +588,7 @@ fn voice_turns_off_only_if_windows_keeps_refusing_the_key() {
             let capture = Arc::new(Capture::new(RATE, 1).unwrap());
             Ok(microphone((), capture, Instant::now()))
         };
-        let mut speech = Speech::new(menu, false, thread, open);
+        let mut speech = Speech::new(menu, false, thread, open, || Some(Ok(())));
         assert!(speech.offers(GAME));
         let mut game = Linked {
             until: Some(Instant::now() + ms(60_000)),
@@ -706,6 +722,7 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
             let stream = Stream::new(Arc::clone(&microphones), Arc::clone(&capture));
             Ok(microphone(stream, capture, Instant::now()))
         },
+        || Some(Ok(())),
     );
     let (mut runner, mut sink) = (Script::default(), FakeSink::default());
     let until = Instant::now() + ms(60_000);

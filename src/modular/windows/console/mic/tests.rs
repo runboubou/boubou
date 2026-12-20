@@ -210,3 +210,30 @@ fn the_stream_keeps_the_device_format_and_has_room_for_a_fifth_of_a_second() {
         assert_eq!(config.buffer_size, BufferSize::Fixed(frames));
     }
 }
+
+#[test]
+fn a_slow_check_holds_nobody_up_and_runs_once_at_a_time() {
+    use std::sync::{Mutex, mpsc};
+    let (answer, answers) = mpsc::channel();
+    let answers = Arc::new(Mutex::new(answers));
+    let mut check = aside(move || answers.lock().unwrap().recv().unwrap());
+    for found in [Err(MicError::NoDevice), Ok(())] {
+        // It waits for an answer, but these calls do not.
+        assert_eq!((check(), check()), (None, None));
+        answer.send(found).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let got = loop {
+            if let Some(got) = check() {
+                break got;
+            }
+            assert!(std::time::Instant::now() < end, "no answer");
+            thread::yield_now();
+        };
+        assert_eq!(got, found);
+    }
+    // A bug in it is a failure too.
+    let mut check = aside(|| panic!("a bug"));
+    while check() != Some(Err(MicError::Failed)) {
+        thread::yield_now();
+    }
+}
