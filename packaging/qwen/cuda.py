@@ -375,9 +375,10 @@ def arguments(model_id, cache, manifest, work):
 run = partial(voice.run, prepare=arguments)
 
 
-def split_at_pauses(samples, longest=120 * 16000, search=30 * 16000, pause=4800):
+def split_at_pauses(samples, longest=40 * 16000, search=10 * 16000, pause=4800):
     """Cut a 16 kHz recording into parts of at most `longest` samples. Parakeet's memory grows with
-    the square of the length. Each cut is in the quietest 0.3 seconds near the end of its part."""
+    the square of the length, and it sometimes skips a sentence of a long recording. Each cut is in
+    the quietest 0.3 seconds near the end of its part."""
     import numpy as np
 
     while len(samples) > longest:
