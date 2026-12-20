@@ -494,6 +494,16 @@ exec "$@" </dev/null
         Ok(())
     }
 
+    /// A runner's connections close a moment before it exits. Gives it that moment, so that
+    /// [`Self::check`] tells a lost runner from one that still runs.
+    fn await_exit(&mut self, stopped: &AtomicBool) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while self.check().is_ok() && Instant::now() < until && crate::check_cancel(stopped).is_ok()
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn output(&self) -> String {
         let log = self.output.lock().expect("runner output lock");
         let Some(lines) = log.as_ref().filter(|lines| !lines.is_empty()) else {
@@ -809,14 +819,9 @@ impl Session {
 /// own here, or a robot or program, which the door connects to the runner's own Realtime API.
 pub(super) fn from_browser(
     server: &mut Server,
-    door: &crate::serve::Options,
-    voices: Option<String>,
-    profile: crate::serve::Profile,
-    cache: &std::path::Path,
+    door: &crate::serve::Door,
     stopped: &AtomicBool,
 ) -> Result<()> {
-    let api = server.api(voices, profile)?;
-    let door = crate::serve::Door::open(door, cache, crate::serve::Service::Modular(api))?;
     while let Some(guest) = door.wait(stopped, || server.check())? {
         let mut session = match server.session(false, stopped) {
             Ok(session) => session,
@@ -835,9 +840,12 @@ pub(super) fn from_browser(
             stopped,
             false,
             None,
-            Some(&door),
+            Some(door),
         );
         if !browser.left() {
+            if result.is_err() {
+                server.await_exit(stopped);
+            }
             return result;
         }
     }
