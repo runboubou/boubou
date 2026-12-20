@@ -562,7 +562,6 @@ pub(in crate::windows) struct Scripted {
     /// The clocks cannot be mapped.
     pub(in crate::windows) unmapped: bool,
     pub(in crate::windows) notice: Option<&'static str>,
-    pub(in crate::windows) down_through: Option<Instant>,
     /// The last press returned and the one before it.
     presses: (Option<Instant>, Option<Instant>),
 }
@@ -579,7 +578,6 @@ impl Scripted {
             packets: Default::default(),
             unmapped: false,
             notice: None,
-            down_through: None,
             presses: (None, None),
         }
     }
@@ -619,10 +617,6 @@ impl Hands for Scripted {
 
     fn previous(&self) -> Option<Instant> {
         self.presses.1
-    }
-
-    fn down_through(&self) -> Option<Instant> {
-        self.down_through
     }
 
     fn interval(&self, at: Instant) -> Option<(StreamInstant, StreamInstant)> {

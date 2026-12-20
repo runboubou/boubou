@@ -602,28 +602,32 @@ impl Rig {
 #[test]
 fn a_queued_release_limits_a_waiting_answer_before_it_can_cut() {
     for (now, required, starts) in [(409, 300, true), (410, 300, false), (409, 311, false)] {
-        let mut rig = rig();
-        let mut talk = Seen {
-            cuts: true,
-            ..Seen::default()
-        };
-        rig.capture(0, &speech(samples(ms(500))));
-        rig.press(140);
-        rig.tick_with(&mut talk, 140);
-        talk.requirements
-            .push((rig.base + ms(140), rig.base + ms(required)));
-        rig.release(310);
-        rig.press(345);
-        let output = rig.tick_with(&mut talk, now);
-        assert_eq!(output == Some(Output::Interrupted), starts);
-        assert_eq!(talk.log.0.contains(&"press"), starts);
-        if starts {
-            assert_eq!(
-                rig.runner.recordings,
-                [speech(samples(ms(500)))[samples(ms(140))..samples(ms(310))].to_vec()]
-            );
-        } else {
-            assert!(rig.runner.recordings.is_empty());
+        for replacement in [false, true] {
+            let mut rig = rig();
+            let mut talk = Seen {
+                cuts: true,
+                ..Seen::default()
+            };
+            rig.capture(0, &speech(samples(ms(500))));
+            rig.press(140);
+            rig.tick_with(&mut talk, 140);
+            talk.requirements
+                .push((rig.base + ms(140), rig.base + ms(required)));
+            rig.release(310);
+            if replacement {
+                rig.press(345);
+            }
+            let output = rig.tick_with(&mut talk, now);
+            assert_eq!(output == Some(Output::Interrupted), starts);
+            assert_eq!(talk.log.0.contains(&"press"), starts);
+            if starts {
+                assert_eq!(
+                    rig.runner.recordings,
+                    [speech(samples(ms(500)))[samples(ms(140))..samples(ms(310))].to_vec()]
+                );
+            } else {
+                assert!(rig.runner.recordings.is_empty());
+            }
         }
     }
     let mut rig = rig();

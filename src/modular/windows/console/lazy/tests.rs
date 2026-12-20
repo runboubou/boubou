@@ -463,21 +463,26 @@ impl Rig {
     }
 }
 
+fn primed(warm: bool) -> (Rig, Reports) {
+    let mut rig = plain();
+    let mut talk = Reports::default();
+    if warm {
+        talk.seen.push(rig.at(0));
+        rig.press(0);
+        rig.tick_with(&mut talk, 0);
+        rig.release(20);
+        rig.tick_with(&mut talk, 120);
+    }
+    rig.mic.cleared.set(false);
+    (rig, talk)
+}
+
 #[test]
 fn one_hitch_report_cannot_cut_either_press() {
     for warm in [false, true] {
         for first_waits in [false, true] {
             for report_time in 0..3 {
-                let mut rig = plain();
-                let mut talk = Reports::default();
-                if warm {
-                    talk.seen.push(rig.at(0));
-                    rig.press(0);
-                    rig.tick_with(&mut talk, 0);
-                    rig.release(20);
-                    rig.tick_with(&mut talk, 120);
-                    rig.mic.cleared.set(false);
-                }
+                let (mut rig, mut talk) = primed(warm);
                 let opens = rig.mic.opens.get();
                 let presses = talk.presses;
                 if report_time == 0 {
@@ -524,16 +529,7 @@ fn one_hitch_report_cannot_cut_either_press() {
 fn a_report_waits_for_its_own_down_mark_once() {
     for warm in [false, true] {
         for report_first in [false, true] {
-            let mut rig = plain();
-            let mut talk = Reports::default();
-            if warm {
-                talk.seen.push(rig.at(0));
-                rig.press(0);
-                rig.tick_with(&mut talk, 0);
-                rig.release(20);
-                rig.tick_with(&mut talk, 120);
-                rig.mic.cleared.set(false);
-            }
+            let (mut rig, mut talk) = primed(warm);
             let presses = talk.presses;
             rig.press(140);
             if report_first {
@@ -559,15 +555,7 @@ fn a_report_waits_for_its_own_down_mark_once() {
 #[test]
 fn separate_reports_can_confirm_each_press_without_reusing_a_claim() {
     for warm in [false, true] {
-        let mut rig = plain();
-        let mut talk = Reports::default();
-        if warm {
-            talk.seen.push(rig.at(0));
-            rig.press(0);
-            rig.tick_with(&mut talk, 0);
-            rig.release(20);
-            rig.tick_with(&mut talk, 120);
-        }
+        let (mut rig, mut talk) = primed(warm);
         let baseline = talk.presses;
         rig.press(140);
         rig.through(300);
@@ -589,15 +577,7 @@ fn separate_reports_can_confirm_each_press_without_reusing_a_claim() {
 #[test]
 fn a_previous_press_at_the_report_start_is_ambiguous() {
     for warm in [false, true] {
-        let mut rig = plain();
-        let mut talk = Reports::default();
-        if warm {
-            talk.seen.push(rig.at(0));
-            rig.press(0);
-            rig.tick_with(&mut talk, 0);
-            rig.release(20);
-            rig.tick_with(&mut talk, 120);
-        }
+        let (mut rig, mut talk) = primed(warm);
         let baseline = talk.presses;
         rig.press(140);
         rig.release(310);
@@ -631,6 +611,87 @@ fn a_cold_claim_is_dropped_on_release_loss_or_discard() {
         assert_eq!((rig.mic.opens.get(), talk.presses), (0, 0));
         assert!(!rig.mic.cleared.get());
     }
+}
+
+#[test]
+fn a_disconnected_sender_drops_a_cached_cold_claim() {
+    let base = Instant::now();
+    let (link, keys) = link();
+    let opens = Cell::new(0);
+    let mut voice = Lazy::new(
+        keys,
+        || -> Result<Microphone<()>, MicError> {
+            opens.set(opens.get() + 1);
+            Err(MicError::NoDevice)
+        },
+        || Some(Ok(())),
+    );
+    let mut talk = Reports::default();
+    let mut runner = Script::default();
+    let mut sink = FakeSink::default();
+    assert!(link.send(Key::Edge(Edge::Press(base))));
+    talk.requirements.push((base, base + ms(200)));
+    voice
+        .tick(&mut talk, &mut runner, &mut sink, base + ms(100))
+        .unwrap();
+    assert!(talk.requirements.is_empty());
+    drop(link);
+    voice
+        .tick(&mut talk, &mut runner, &mut sink, base + ms(200))
+        .unwrap();
+    assert_eq!((opens.get(), talk.presses), (0, 0));
+}
+
+struct Replacing {
+    link: Rc<Link>,
+    reports: Reports,
+    replace: bool,
+}
+
+impl Talk for Replacing {
+    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
+        if std::mem::take(&mut self.replace) {
+            assert!(self.link.send(Key::Edge(Edge::Release(press))));
+            assert!(self.link.send(Key::Edge(Edge::Press(press))));
+        }
+        self.reports.required_through(press, previous)
+    }
+
+    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
+        self.reports.press(runner, sink)
+    }
+
+    fn take_sent(&mut self, now: Instant) {
+        self.reports.take_sent(now);
+    }
+
+    fn release(&mut self) {
+        self.reports.release();
+    }
+}
+
+#[test]
+fn equal_time_replacement_during_lookup_needs_its_own_claim() {
+    let mut rig = plain();
+    let at = rig.at(100);
+    let mut talk = Replacing {
+        link: Rc::clone(&rig.link),
+        reports: Reports::default(),
+        replace: true,
+    };
+    talk.reports.requirements.push((at, at));
+    rig.press(100);
+    rig.voice
+        .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+        .unwrap();
+    assert_eq!((rig.mic.opens.get(), talk.reports.presses), (0, 0));
+    assert!(talk.reports.requirements.is_empty());
+    talk.reports.requirements.push((at, at));
+    rig.voice
+        .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+        .unwrap();
+    assert_eq!((rig.mic.opens.get(), talk.reports.presses), (1, 1));
+    assert!(talk.reports.requirements.is_empty());
 }
 
 #[test]
@@ -769,18 +830,24 @@ fn the_talker_learns_the_press_before() {
 
 #[test]
 fn the_opening_press_lets_no_later_press_talk() {
-    // Another press comes while the microphone opens.
-    let mut rig = rig(|link, base| {
-        assert!(link.send(Key::Edge(Edge::Release(base + ms(200)))));
-        assert!(link.send(Key::Edge(Edge::Press(base + ms(300)))));
-        Ok(())
-    });
-    let mut talk = Reports::default();
-    rig.press(100);
-    talk.seen.push(rig.at(100));
-    rig.tick_with(&mut talk, 100);
-    rig.tick_with(&mut talk, 320);
-    assert_eq!((rig.mic.opens.get(), talk.presses), (1, 1));
+    for second in [100, 300] {
+        let mut rig = rig(move |link, base| {
+            let release = if second == 100 { 100 } else { 200 };
+            assert!(link.send(Key::Edge(Edge::Release(base + ms(release)))));
+            assert!(link.send(Key::Edge(Edge::Press(base + ms(second)))));
+            Ok(())
+        });
+        let mut talk = Reports::default();
+        rig.press(100);
+        talk.requirements.push((rig.at(100), rig.at(100)));
+        rig.tick_with(&mut talk, 100);
+        rig.tick_with(&mut talk, 320);
+        assert_eq!((rig.mic.opens.get(), talk.presses), (1, 1));
+        talk.requirements.push((rig.at(second), rig.at(second)));
+        rig.tick_with(&mut talk, 320);
+        assert_eq!(talk.presses, 2);
+        assert!(talk.requirements.is_empty());
+    }
 }
 
 #[test]

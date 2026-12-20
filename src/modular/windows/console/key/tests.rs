@@ -361,7 +361,9 @@ fn keys_hand_over_edges_in_order_and_hold_back_later_ones() {
 fn a_parked_future_press_and_its_marks_wait_for_their_time() {
     let base = Instant::now();
     let (link, mut keys) = link();
-    link.keys.send(Key::Edge(Edge::Press(base + us(100)))).unwrap();
+    link.keys
+        .send(Key::Edge(Edge::Press(base + us(100))))
+        .unwrap();
     link.keys.send(Key::Through(base + us(200))).unwrap();
     assert!(keys.pressed(base + us(200)).is_some());
     assert!(keys.edge(base + us(99)).is_none());

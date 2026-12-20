@@ -136,7 +136,8 @@ impl Holds for super::runner::Owner {
 /// Who a held key talks to.
 pub(in crate::windows) trait Talk {
     /// The down-through observation required for this press, or `None` while waiting.
-    /// A returned requirement belongs to this press alone and may be given only once.
+    /// `Some(press)` accepts locally; a later requirement needs this same press
+    /// observed down through that time. A requirement may be given only once.
     fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant>;
     /// The key went down. Stops the current reply. Returns whether to report that a
     /// reply was cut off. Comes before any audio of the hold.
