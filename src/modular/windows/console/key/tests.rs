@@ -11,6 +11,7 @@ fn sample(base: Instant, at: Duration, eligible: bool, down: bool) -> Sample {
         away: !eligible,
         down,
         skipped: 0,
+        pending: None,
         before: base + at - us(10),
         after: base + at + us(10),
     }
@@ -233,6 +234,7 @@ fn a_stall_inside_a_read_while_down_is_lost() {
         away: false,
         down: true,
         skipped: 0,
+        pending: None,
         before: previous + POLL,
         after: previous + POLL + MAX_GAP,
     });
@@ -339,6 +341,7 @@ fn watch_measures_the_gap_from_the_read_before() {
                 away: false,
                 down,
                 skipped: 0,
+                pending: None,
                 before: base + Duration::from_millis(at),
                 after: base + Duration::from_millis(at + 10),
             })

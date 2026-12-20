@@ -33,6 +33,8 @@ pub(in crate::windows) struct Sample {
     pub down: bool,
     /// Distinct suppressed starts, saturated at two.
     pub skipped: u8,
+    /// An incomplete raw scan and whether it has seen input loss.
+    pub pending: Option<bool>,
     /// Just before the read.
     pub before: Instant,
     /// Just after the read.
@@ -103,6 +105,28 @@ impl Gate {
             let down = matches!(self, Self::Down { .. });
             *self = Self::Blocked { owes: false };
             return (!down || send(Key::Edge(Edge::Lost))) && send(Key::Away);
+        }
+        if let Some(loss) = sample.pending {
+            if matches!(self, Self::Down { .. }) && (loss || span > MAX_GAP) {
+                *self = Self::Blocked { owes: true };
+                return send(Key::Edge(Edge::Lost));
+            }
+            return true;
+        }
+        if sample.skipped != 0 && matches!(self, Self::Down { .. }) {
+            *self = Self::Blocked { owes: true };
+            if !send(Key::Edge(Edge::Lost)) {
+                return false;
+            }
+        }
+        if sample.skipped != 0 && matches!(self, Self::Blocked { owes: true }) {
+            if sample.eligible && !sample.down {
+                *self = Self::Armed;
+            }
+            return send(Key::Skipped {
+                at: sample.after,
+                multiple: sample.skipped > 1,
+            });
         }
         match *self {
             Self::Down { press, last_before } => {
@@ -199,6 +223,10 @@ pub(in crate::windows) fn watch(
         let Some(sample) = read() else { return };
         if !gate.step(sample, previous, &mut |key| link.send(key)) {
             return;
+        }
+        if sample.pending.is_some() && !sample.away {
+            std::thread::yield_now();
+            continue;
         }
         previous = Some(sample.after);
         sleep(gate.period());

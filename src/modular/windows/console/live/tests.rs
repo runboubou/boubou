@@ -159,6 +159,7 @@ impl Bench {
                     away: !eligible,
                     down,
                     skipped: 0,
+                    pending: None,
                     before: self.base + now,
                     after: self.base + now + Duration::from_micros(20),
                 };

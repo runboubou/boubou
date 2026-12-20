@@ -358,6 +358,7 @@ fn a_slow_open_does_not_lose_the_hold() {
                 away: false,
                 down: true,
                 skipped: 0,
+                pending: None,
                 before: at,
                 after: at,
             };
@@ -528,7 +529,9 @@ impl RawPath {
             self.gate
                 .step(sample, self.previous, &mut |key| rig.link.send(key))
         );
-        self.previous = Some(sample.after);
+        if sample.pending.is_none() || sample.away {
+            self.previous = Some(sample.after);
+        }
     }
 }
 

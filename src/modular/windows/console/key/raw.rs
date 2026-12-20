@@ -24,6 +24,15 @@ const MISSED_RELEASE: u8 = 3;
 /// Refused starts in a row that make the key count as unreadable. They take
 /// about a second at `BLOCKED_POLL`.
 const REFUSED_STARTS: u8 = 20;
+const MESSAGES_PER_READ: usize = 64;
+
+#[derive(Default)]
+struct Scan {
+    down: bool,
+    starts: u8,
+    loss: bool,
+    up_after_loss: bool,
+}
 
 /// What one keyboard report says about Right Ctrl.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +100,9 @@ pub(in crate::windows) struct Reader<K> {
     down: bool,
     /// An ambiguous batch needs an actual raw release before it can rearm.
     blocked: bool,
+    /// Preserve a release latch while discarding input across focus changes.
+    discard_guard: bool,
+    scan: Option<Scan>,
     /// The key state has agreed that the key is down since `down` last became
     /// true. Until it does, it cannot say that a release was missed.
     seen_down: bool,
@@ -107,6 +119,8 @@ impl<K: Keyboard> Reader<K> {
             refused: 0,
             down: false,
             blocked: false,
+            discard_guard: false,
+            scan: None,
             seen_down: false,
             up_reads: 0,
         }
@@ -123,8 +137,10 @@ impl<K: Keyboard> Reader<K> {
         let before = Instant::now();
         let mut known = false;
         let mut skipped = 0;
+        let mut pending = None;
         let mut meant = allowed();
         if !meant {
+            self.invalidate_scan();
             self.following = false;
             self.refused = 0;
             // A refused stop is tried again at the next read.
@@ -134,11 +150,13 @@ impl<K: Keyboard> Reader<K> {
             // Reports left from before say nothing about later reads.
             self.drain();
         } else if !self.following {
-            self.drain();
-            if self.keyboard.start() {
+            if !self.drain() {
+                pending = Some(false);
+            } else if self.keyboard.start() {
                 self.on = true;
                 self.following = true;
                 self.follow_key_state();
+                self.discard_guard = false;
             } else {
                 self.refused += 1;
                 if self.refused >= REFUSED_STARTS {
@@ -146,14 +164,21 @@ impl<K: Keyboard> Reader<K> {
                 }
             }
         } else {
-            (known, skipped) = self.apply();
+            (known, skipped, pending) = self.apply();
         }
         meant = meant && allowed();
+        if !meant {
+            self.invalidate_scan();
+            if self.down {
+                self.blocked = true;
+            }
+        }
         Some(Sample {
             eligible: known && meant,
             away: !meant,
             down: self.down,
             skipped,
+            pending,
             before,
             after: Instant::now(),
         })
@@ -161,22 +186,16 @@ impl<K: Keyboard> Reader<K> {
 
     /// A new down is provisional until all currently available reports have
     /// been inspected. Established holds still return at their first release.
-    fn apply(&mut self) -> (bool, u8) {
-        struct Scan {
-            down: bool,
-            starts: u8,
-            loss: bool,
-            up_after_loss: bool,
-        }
-
+    fn apply(&mut self) -> (bool, u8, Option<bool>) {
         let established = self.down && !self.blocked;
-        let mut scan = Scan {
+        let mut scan = self.scan.take().unwrap_or(Scan {
             down: self.down,
-            starts: 0,
-            loss: false,
-            up_after_loss: false,
-        };
-        while let Some(message) = self.keyboard.take() {
+            ..Scan::default()
+        });
+        for _ in 0..MESSAGES_PER_READ {
+            let Some(message) = self.keyboard.take() else {
+                return self.finish(scan, established);
+            };
             if message.changed {
                 scan.loss = true;
                 scan.up_after_loss = false;
@@ -191,7 +210,7 @@ impl<K: Keyboard> Reader<K> {
                     self.blocked = false;
                     self.seen_down = false;
                     self.up_reads = 0;
-                    return (true, 0);
+                    return (true, 0, None);
                 }
                 Some(Report::Up) => {
                     scan.down = false;
@@ -204,7 +223,12 @@ impl<K: Keyboard> Reader<K> {
                 Some(Report::Down) | None => {}
             }
         }
+        let loss = scan.loss;
+        self.scan = Some(scan);
+        (false, 0, Some(loss))
+    }
 
+    fn finish(&mut self, scan: Scan, established: bool) -> (bool, u8, Option<bool>) {
         if scan.loss {
             if scan.down {
                 self.down = true;
@@ -218,29 +242,28 @@ impl<K: Keyboard> Reader<K> {
             }
             self.seen_down = false;
             self.up_reads = 0;
-            return (!established && !self.down, scan.starts);
+            return (!established && !self.down, scan.starts, None);
         }
         if self.blocked {
-            return (false, 0);
+            return (false, scan.starts, None);
         }
         if established {
-            return (self.check_release(), 0);
+            return (self.check_release(), 0, None);
         }
         self.down = scan.down;
         self.seen_down = scan.down && self.keyboard.held();
         self.up_reads = 0;
         if scan.starts > 1 || (scan.starts > 0 && !scan.down) {
             self.blocked = scan.down;
-            (true, scan.starts)
+            (true, scan.starts, None)
         } else {
-            (true, 0)
+            (true, 0, None)
         }
     }
 
     /// Takes the level from the key state.
     fn follow_key_state(&mut self) {
-        self.blocked = false;
-        self.down = self.keyboard.held();
+        self.down = self.blocked || self.keyboard.held();
         self.seen_down = self.down;
         self.up_reads = 0;
     }
@@ -264,8 +287,39 @@ impl<K: Keyboard> Reader<K> {
         false
     }
 
-    fn drain(&mut self) {
-        while self.keyboard.take().is_some() {}
+    fn invalidate_scan(&mut self) {
+        if let Some(scan) = self.scan.take() {
+            if scan.down {
+                self.down = true;
+                self.blocked = true;
+            } else if scan.up_after_loss || !scan.loss {
+                self.down = false;
+                self.blocked = false;
+            }
+        }
+    }
+
+    fn drain(&mut self) -> bool {
+        self.discard_guard |= self.blocked;
+        for _ in 0..MESSAGES_PER_READ {
+            let Some(message) = self.keyboard.take() else {
+                return true;
+            };
+            if self.discard_guard {
+                match message.report {
+                    Some(Report::Up) => {
+                        self.blocked = false;
+                        self.down = false;
+                    }
+                    Some(Report::Down) => {
+                        self.blocked = true;
+                        self.down = true;
+                    }
+                    Some(Report::Unknown) | None => {}
+                }
+            }
+        }
+        false
     }
 }
 

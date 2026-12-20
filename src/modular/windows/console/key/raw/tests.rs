@@ -103,9 +103,75 @@ impl Run {
             }
             true
         }));
-        self.previous = Some(sample.after);
+        if sample.pending.is_none() || sample.away {
+            self.previous = Some(sample.after);
+        }
         sample
     }
+}
+
+#[test]
+fn budget_requires_real_exhaustion_before_admitting_a_hold() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down; MESSAGES_PER_READ]);
+    let previous = run.previous;
+    let sample = run.read(true);
+    assert_eq!(sample.pending, Some(false));
+    assert_eq!(run.previous, previous);
+    assert!(run.edges.is_empty());
+    assert_eq!(run.read(true).pending, None);
+    assert!(matches!(run.edges.as_slice(), [Edge::Press(_)]));
+}
+
+#[test]
+fn pending_press_with_queued_release_never_counts() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down; MESSAGES_PER_READ]);
+    run.queue(&[Report::Up]);
+    assert!(run.read(true).pending.is_some());
+    assert!(run.edges.is_empty());
+    let sample = run.read(true);
+    assert_eq!(sample.skipped, 1);
+    assert!(run.edges.is_empty());
+}
+
+#[test]
+fn denial_invalidates_a_pending_blind_hold() {
+    let mut run = Run::armed();
+    run.keyboard().blind = true;
+    run.queue(&[Report::Down; MESSAGES_PER_READ]);
+    let mut permissions = [true, false].into_iter();
+    assert!(run.read_with(&mut || permissions.next().unwrap()).away);
+    run.read(false);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(run.edges.is_empty());
+    run.queue(&[Report::Up]);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(matches!(run.edges.as_slice(), [Edge::Press(_)]));
+}
+
+#[test]
+fn discarded_release_and_new_down_still_require_a_release() {
+    let mut run = Run::armed();
+    run.keyboard().blind = true;
+    run.queue(&[Report::Down; MESSAGES_PER_READ]);
+    let mut permissions = [true, false].into_iter();
+    run.read_with(&mut || permissions.next().unwrap());
+    run.queue(&[Report::Up, Report::Down]);
+    run.read(false);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(run.edges.is_empty());
+    run.queue(&[Report::Up]);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(matches!(run.edges.as_slice(), [Edge::Press(_)]));
 }
 
 #[test]

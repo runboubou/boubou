@@ -114,6 +114,7 @@ impl Keyboard {
                 away: !grant.allows(now, front),
                 down: during(&self.down, self.at),
                 skipped: 0,
+                pending: None,
                 before: now,
                 after: now,
             };
@@ -191,6 +192,7 @@ fn rig(
                 away: true,
                 down: false,
                 skipped: 0,
+                pending: None,
                 before: base,
                 after: base,
             };
@@ -763,6 +765,7 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
                         away: !keys.counts(),
                         down,
                         skipped: 0,
+                        pending: None,
                         before: now,
                         after: now,
                     }
