@@ -1,7 +1,8 @@
 """Run the Windows desktop owner: one per user, no console, one icon that survives an Explorer
 restart, Start with Windows on only at the first launch, a second launch that opens its menu, and
 it quits when asked. Action assistance stays off once it is turned off. When games get no answer, the menu says why and can try again. With a stand-in
-runner, the menu says how far a game is, and a runner that fails can be replaced."""
+runner, the menu says how far a game is, a runner that fails can be replaced, and a game that asks
+for action assistance gets it once its files are verified."""
 
 import ctypes
 import hashlib
@@ -325,20 +326,21 @@ def another_boubou():
 class Game:
     """A game in one epoch of its mailbox."""
 
-    def __init__(self, mailbox, epoch, game="example"):
+    def __init__(self, mailbox, epoch, game="example", version=1, **asks):
         """Say hello, and wait until BouBou answers."""
         self.mailbox, self.epoch, self.said, self.turns = mailbox, epoch, 0, 0
+        self.version = version
         self.saying, self.read = threading.Lock(), []
         (mailbox / "to_boubou.txt").write_bytes(b"")
         self.say(t="hello", game=game, game_version="1", mod_version="1", save="save-1",
                  name="Mara", instructions="Speak briefly.", tools=[], voices={},
-                 fallback={"no_answer": ["What?"], "refused": ["No."]})
+                 fallback={"no_answer": ["What?"], "refused": ["No."]}, **asks)
         self.boot = wait(self.answer, "BouBou to answer the game")
 
     def say(self, **message):
         with self.saying:  # A game that is `playing` reports on a thread of its own.
             self.said += 1
-            line = json.dumps({"v": 1, "e": self.epoch, "s": self.said, **message}) + "\n"
+            line = json.dumps({"v": self.version, "e": self.epoch, "s": self.said, **message}) + "\n"
             with open(self.mailbox / "to_boubou.txt", "a", encoding="utf-8", newline="\n") as lines:
                 lines.write(line)
 
@@ -376,6 +378,11 @@ class Game:
         """The reply to a turn, once BouBou has said that it is complete."""
         said = (message for message in self.read if message["t"] == "say" and message["final"])
         return next((message["text"] for message in said if message["turn"] == turn), None)
+
+    def assistance(self):
+        """What the newest welcome says about action assistance."""
+        welcomes = [message for message in [*self.read, *self.mail()] if message["t"] == "welcome"]
+        return max(welcomes, key=lambda message: message["s"], default={}).get("decision_model")
 
     def mail(self):
         """What BouBou says in this epoch."""
@@ -457,7 +464,12 @@ def check_games(exe, data, env):
     pin = stage(work, Path(__file__).with_name("stand_in_realtime.py"))
     mailbox = games / "Lua/Someone"
     mailbox.mkdir(parents=True)
-    env = dict(env, BOUBOU_TEST_CARD="1")  # Only debug builds read it. CI has no NVIDIA card.
+    files = {"model.bin": b"decide", "NOTICE": b"notice"}
+    (work / "decision.json").write_text(json.dumps({"revision": "test", "files": [
+        {"path": name, "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+        for name, content in files.items()]}), encoding="utf-8")
+    # Only debug builds read these. CI has no NVIDIA card and downloads no real decision files.
+    env = dict(env, BOUBOU_TEST_CARD="1", BOUBOU_TEST_DECISION=str(work / "decision.json"))
     owner, window = launch(exe, env, "--runner", work / "Moved 语音", "--index-sha256", pin,
                            "--index", work / "pair/index.json", "--game-folder", games)
 
@@ -491,6 +503,24 @@ def check_games(exe, data, env):
     # The game has stopped. Its runner stops only when it may, but the menu does not wait for it.
     says(exe, env, owner, QUIET)
     (work / "stopped").touch()
+
+    # No game has asked for assistance, so BouBou has prepared nothing. With the decision files in
+    # place, a game that asks gets it. The switch takes it away and brings it back in the same
+    # conversation.
+    decision = data / "BouBou/decision/test"
+    if decision.parent.exists():
+        raise AssertionError("BouBou prepared decision files that no game asked for")
+    decision.mkdir(parents=True)
+    for name, content in {**files, "desktop.ini": b"from Explorer"}.items():
+        (decision / name).write_bytes(content)
+    with Game(mailbox, "r5f1g8xe", version=2, decision_model="enabled").playing() as game:
+        wait(lambda: game.assistance() == "enabled", "action assistance")
+        for state in ("unavailable", "enabled"):
+            choose(exe, env, owner, "Action assistance")
+            wait(lambda: game.assistance() == state, f"action assistance to be {state}")
+        says(exe, env, owner, CONNECTED)
+        answered(game, "Assisted.")
+    says(exe, env, owner, QUIET)
 
     # Quit works while a runner loads.
     (work / "loaded").unlink()
@@ -594,8 +624,8 @@ def main():
         restore(OWN, ASSISTANCE, saved[2])
     print("The desktop owner started once per user, turned Start with Windows on once, kept its"
           " icon, showed its menu to a second launch, said how far a game was and why games got no"
-          " answer, tried again when asked, remembered the choice about action assistance and quit"
-          " when closed.")
+          " answer, tried again when asked, remembered the choice about action assistance,"
+          " gave a game assistance with verified files and quit when closed.")
 
 
 if __name__ == "__main__":

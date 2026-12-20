@@ -1,9 +1,15 @@
 //! Action assistance for the game that the desktop app answers: when its files are prepared, when
-//! the model is asked for or given up, and what the menu can say about it. Nothing here needs
+//! the model is asked for or given up, and what the menu can say about it. Only `Actions` needs
 //! Windows.
 
+#[cfg(windows)]
+use crate::shared::link::Game;
+#[cfg(windows)]
+use crate::windows::runner::{self, Owner};
 use crate::windows::verify::NoSpace;
 use anyhow::Result;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -181,6 +187,76 @@ impl Assistance {
             (Stage::Failed(why), _) => Some(Status::Failed(why)),
             _ => None,
         }
+    }
+}
+
+/// Action assistance in the desktop app. Keep one for the whole process, as its `Assistance`.
+#[cfg(windows)]
+pub(crate) struct Actions {
+    /// Holds one folder for each revision of the files.
+    folder: std::path::PathBuf,
+    allowed: &'static AtomicBool,
+    assistance: Assistance,
+}
+
+#[cfg(windows)]
+impl Actions {
+    /// The files go below `folder`. `allowed` is the person's choice, which may change any time.
+    #[allow(dead_code)] // Called only by the desktop app.
+    pub(crate) fn new(folder: std::path::PathBuf, allowed: &'static AtomicBool) -> Self {
+        Self {
+            folder,
+            allowed,
+            assistance: Assistance::default(),
+        }
+    }
+
+    /// The owner of the next runner, which has to know the folder before it starts.
+    pub(super) fn owner(&self) -> Owner {
+        Owner::with_decision_model(self.folder.join(runner::pinned().revision))
+    }
+
+    /// Runs after each pass of the game that has the runner.
+    pub(super) fn tick(&mut self, game: &mut Game, runner: &mut Owner) {
+        let on = self.allowed.load(Ordering::Acquire);
+        self.assistance.tick(game, runner, on);
+    }
+}
+
+#[cfg(windows)]
+impl Assisted for Game {
+    fn assistance(&self) -> Option<bool> {
+        self.assistance()
+    }
+
+    fn assistance_pending(&self) -> bool {
+        self.assistance_pending()
+    }
+
+    fn configure_assistance(&mut self, enable: bool) -> bool {
+        self.configure_assistance(enable)
+    }
+
+    fn withdraw_assistance(&mut self) {
+        self.withdraw_assistance();
+    }
+}
+
+#[cfg(windows)]
+impl Checks for Owner {
+    fn session(&self) -> Option<u64> {
+        self.session()
+    }
+
+    fn prepare(
+        &mut self,
+        progress: impl Fn(u64, u64) + Send + 'static,
+    ) -> Result<impl FnOnce() -> Result<()> + Send + 'static> {
+        self.prepare_decision(false, progress)
+    }
+
+    fn cancel(&mut self) {
+        self.cancel_decision_check();
     }
 }
 

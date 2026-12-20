@@ -454,7 +454,7 @@ fn decision_package_is_pinned_and_separate_from_the_base_installation() {
     let root = f.home.join("Action 语音");
     assert!(decision(&root).is_err());
     fs::create_dir(&root).unwrap();
-    let mut link = DecisionTarget::new(root.clone()).unwrap();
+    let mut link = DecisionTarget::new(root.clone());
     let quiet = |_, _| panic!("offline verification attempted a transfer");
     assert!(!link.take_ready());
     assert!(link.prepare(true)(&super::super::decision::package(), &quiet).is_err());
@@ -484,6 +484,28 @@ fn decision_package_is_pinned_and_separate_from_the_base_installation() {
     f.verify().unwrap();
     fs::rename(&root, f.root.join("decision")).unwrap();
     assert!(f.verify().is_err());
+}
+
+#[test]
+fn a_job_makes_a_missing_folder_unless_it_is_cancelled_or_offline() {
+    let f = Fixture::new();
+    let root = f.home.join("decision/revision");
+    let mut link = DecisionTarget::new(root.clone());
+    // Nothing to download.
+    let mut package = super::super::decision::package();
+    package.files.clear();
+    assert!(link.prepare(true)(&package, &|_, _| {}).is_err());
+    let cancelled = link.prepare(false);
+    link.cancel();
+    assert!(cancelled(&package, &|_, _| {}).is_err());
+    assert!(!root.exists());
+    // A file in its place fails the job, and the next one succeeds without it.
+    fs::write(f.home.join("decision"), "").unwrap();
+    assert!(link.prepare(false)(&package, &|_, _| {}).is_err());
+    assert!(!link.take_ready());
+    fs::remove_file(f.home.join("decision")).unwrap();
+    link.prepare(false)(&package, &|_, _| {}).unwrap();
+    assert!(root.is_dir() && link.take_ready());
 }
 
 #[test]

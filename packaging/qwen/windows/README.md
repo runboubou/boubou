@@ -211,6 +211,16 @@ may be blocking the microphone, **Open Microphone settings** opens
 Settings > Privacy & security > Microphone. Then restart the game to speak
 again.
 
+A game can ask for [action assistance](../../../docs/link.md#optional-decision-model).
+After the first request from a game that is not paused, the app downloads about
+600 MB in the background. The game can chat meanwhile and gets assistance when
+the files are verified and loaded. While they load, for up to ten seconds,
+Right Ctrl does nothing. They stay in
+`%LOCALAPPDATA%\BouBou\decision`, so later sessions need no download. If a
+download or check fails, the next conversation tries once more. To stop it or
+to turn assistance off, clear **Action assistance** in the app's menu. BouBou
+remembers that and keeps the files.
+
 Only one BouBou per user answers games. A second launch of the app shows the
 first. If `boubou run` already answers games when the app starts, the app
 starts no runner. To take over, quit `boubou run`, then choose **Try again** in
@@ -240,7 +250,7 @@ To verify both installations offline, add the directory to the check.
 .\target\x86_64-pc-windows-msvc\debug\boubou.exe verify .\runner .\t1\index.json --index-sha256 $pin --decision-model .\decision
 ```
 
-The private host selects the directory with `Owner::with_decision_model`.
+The desktop app selects the directory with `Owner::with_decision_model`.
 Standalone launches verify it before starting. A Link launch can reserve an
 empty local directory and start chatting while the desktop prepares the files.
 Only the host chooses that path. It never comes from a Link message.

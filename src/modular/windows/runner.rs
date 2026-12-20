@@ -10,6 +10,7 @@ use super::{
     capture::hold::{Delivery, Hold, Press, PressPermit, Recording, next_identity},
     connection::Connection,
     console::desktop_state::Showing,
+    decision::Package,
     verify,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -130,6 +131,17 @@ fn check_startup(cancelled: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+/// The decision files that this build accepts.
+pub(in crate::windows) fn pinned() -> Package {
+    // Lets CI use small files that it has put in place.
+    #[cfg(debug_assertions)]
+    if let Some(list) = std::env::var_os("BOUBOU_TEST_DECISION") {
+        let list = std::fs::read(list).expect("the test's list of decision files");
+        return serde_json::from_slice(&list).expect("a list like decision-model.json");
+    }
+    super::decision::package()
+}
+
 #[derive(Default)]
 pub(crate) struct Owner {
     running: Option<Running>,
@@ -181,10 +193,8 @@ impl Owner {
             .decision_model
             .as_deref()
             .and_then(|dir| absolute(dir).ok())
-            .filter(|dir| {
-                link || verify::decision_until(dir, &super::decision::package(), check).is_ok()
-            })
-            .and_then(|dir| verify::DecisionTarget::new(dir).ok());
+            .filter(|dir| link || verify::decision_until(dir, &pinned(), check).is_ok())
+            .map(verify::DecisionTarget::new);
         self.start_verified(&root, decision, link, cancelled, || {
             select().map(Launch::Realtime)
         })
@@ -252,6 +262,12 @@ impl Owner {
             Ok(()) => Ok(()),
             Err(error) => Err(self.abandon(error)),
         }
+    }
+
+    /// The number of the open session, which no other session of this process has.
+    pub(in crate::windows) fn session(&self) -> Option<u64> {
+        let session = self.running.as_ref()?.session.as_ref()?;
+        Some(session.identity)
     }
 
     pub(crate) fn disconnect_game_session(&mut self) {
@@ -339,7 +355,7 @@ impl Owner {
             .as_mut()
             .context("No decision folder.")?
             .prepare(offline);
-        Ok(move || prepare(&super::decision::package(), &progress))
+        Ok(move || prepare(&pinned(), &progress))
     }
 
     pub(crate) fn cancel_decision_check(&mut self) {

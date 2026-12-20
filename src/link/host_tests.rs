@@ -1708,7 +1708,9 @@ fn a_desktop_game_is_not_enabled_before_the_host_allows_it() {
         app(&mailbox, version, [fresh]);
         game.tick_with(&mut host, false).unwrap();
         assert_eq!(game.assistance(), (!native).then_some(false));
+        assert!(game.takes_speech());
         assert_eq!(game.configure_assistance(true), !native);
+        assert_eq!(game.takes_speech(), native, "not while the model loads");
         if native {
             continue;
         }
@@ -1725,6 +1727,7 @@ fn a_desktop_game_is_not_enabled_before_the_host_allows_it() {
         app(&mailbox, version, [seen]);
         game.tick_with(&mut host, false).unwrap();
         assert_eq!(game.assistance(), Some(true));
+        assert!(game.takes_speech());
 
         // The player turns it off.
         game.withdraw_assistance();

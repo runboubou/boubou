@@ -35,6 +35,8 @@ def report():
 
 
 async def converse(connection):
+    session = {"id": SESSION}
+
     async def send(kind, **fields):
         await connection.send(json.dumps({"type": kind, **fields}))
 
@@ -48,12 +50,17 @@ async def converse(connection):
         await send("response.done", response={**reply, "status": "completed"})
 
     try:
-        await send("session.created", session={"id": SESSION})
+        await send("session.created", session=session)
         async for message in connection:
             event = json.loads(message)
             match event["type"]:
                 case "session.update":
-                    await send("session.updated", session={**event["session"], "id": SESSION})
+                    # Like the real runner, report the whole session, and confirm a request for
+                    # the decision model.
+                    session.update(event["session"])
+                    asked = "decision_model" in event["session"]
+                    await send("session.updated", session=session,
+                               **({"decision_model_confirmed": True} if asked else {}))
                 case "conversation.item.create":
                     words = event["item"]["content"][0]["text"]
                     if not words.startswith(CONTEXT):
