@@ -2802,7 +2802,7 @@
             ]
           },
           "409": {
-            "description": "Conflict. `busy`: another Realtime visit, a phone call, or an audio POST being read or transcribed holds the voice.",
+            "description": "Conflict. `busy`: another Realtime visit, a phone call, or an audio POST holds the voice or waits for it, or the voice runner did not confirm within 2 seconds that it has finished earlier work.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -3106,7 +3106,7 @@
               "busy",
               "unavailable"
             ],
-            "description": "`busy` while a Realtime visit, a phone call or an audio POST holds the voice runner. `unavailable` when the gateway has lost the private modular runner reservation."
+            "description": "`busy` while a Realtime visit, a phone call or an audio POST holds the voice runner, and until the runner confirms that it has finished that work. `unavailable` when the gateway has lost the private modular runner reservation."
           },
           "model": {
             "type": [
