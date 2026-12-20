@@ -912,9 +912,8 @@ def _order_preparations(dispatch):
             entry.waiting.clear()
             if pending.get(key) is entry:
                 del pending[key]
-            if (entry.owner is not None
-                    and getattr(entry.owner, "_boubou_preparation_cleanup", None) is release):
-                delattr(entry.owner, "_boubou_preparation_cleanup")
+                if entry.owner is not None:
+                    delattr(entry.owner, "_boubou_preparation_cleanup")
 
         def release():
             cleanup()
@@ -930,7 +929,7 @@ def _order_preparations(dispatch):
                 while connected(entry):
                     if isinstance(current, _Preparation):
                         entry.current = current
-                        await current.run()
+                        await current.run(current)
                         current.abandoned.set()
                         if entry.reservation is current:
                             entry.reservation = None
@@ -1189,7 +1188,7 @@ def fit_context(dispatch):
                 candidate = next_request(model, state, kind, raw, candidate=True, baseline=entry.baseline)
                 if candidate is not None and not is_out_of_band(candidate[2]):
 
-                    async def run():
+                    async def run(entry):
                         try:
                             await prepare(unit, session_id, raw, transport, transport_kind,
                                           model, state, candidate, entry)
