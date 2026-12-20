@@ -147,66 +147,72 @@ impl<K: Keyboard> Reader<K> {
     /// A new down is provisional until all currently available reports have
     /// been inspected. Established holds still return at their first release.
     fn apply(&mut self) -> (bool, u8) {
-        if self.blocked {
-            while let Some(report) = self.keyboard.take() {
-                if report == Report::Up {
-                    self.blocked = false;
+        struct Scan {
+            down: bool,
+            starts: u8,
+            loss: bool,
+            up_after_loss: bool,
+        }
+
+        let established = self.down && !self.blocked;
+        let mut scan = Scan {
+            down: self.down,
+            starts: 0,
+            loss: false,
+            up_after_loss: false,
+        };
+        while let Some(report) = self.keyboard.take() {
+            match report {
+                Report::Unknown => {
+                    scan.loss = true;
+                    scan.up_after_loss = false;
+                }
+                Report::Up if self.down && !scan.loss => {
                     self.down = false;
+                    self.blocked = false;
                     self.seen_down = false;
                     self.up_reads = 0;
                     return (true, 0);
                 }
-            }
-            return (false, 0);
-        }
-        if self.down {
-            while let Some(report) = self.keyboard.take() {
-                match report {
-                    Report::Down => {}
-                    Report::Up => {
-                        self.down = false;
-                        self.seen_down = false;
-                        self.up_reads = 0;
-                        return (true, 0);
-                    }
-                    Report::Unknown => {
-                        self.drain();
-                        self.follow_key_state();
-                        return (false, 0);
-                    }
+                Report::Up => {
+                    scan.down = false;
+                    scan.up_after_loss = scan.loss;
                 }
-            }
-            return (self.check_release(), 0);
-        }
-
-        let mut down = false;
-        let mut starts: u8 = 0;
-        let mut ended = false;
-        while let Some(report) = self.keyboard.take() {
-            match report {
-                Report::Down if !down => {
-                    down = true;
-                    starts = starts.saturating_add(1).min(2);
+                Report::Down if !scan.down => {
+                    scan.down = true;
+                    scan.starts = (scan.starts + 1).min(2);
                 }
                 Report::Down => {}
-                Report::Up => {
-                    ended |= down;
-                    down = false;
-                }
-                Report::Unknown => {
-                    self.drain();
-                    self.down = true;
-                    self.blocked = true;
-                    return (false, starts);
-                }
             }
         }
-        self.down = down;
-        self.seen_down = down && self.keyboard.held();
+
+        if scan.loss {
+            if scan.down {
+                self.down = true;
+                self.blocked = true;
+            } else if scan.up_after_loss {
+                self.down = false;
+                self.blocked = false;
+            } else {
+                self.follow_key_state();
+                self.blocked = self.down;
+            }
+            self.seen_down = false;
+            self.up_reads = 0;
+            return (!established && !self.down, scan.starts);
+        }
+        if self.blocked {
+            return (false, 0);
+        }
+        if established {
+            return (self.check_release(), 0);
+        }
+        self.down = scan.down;
+        self.seen_down = scan.down && self.keyboard.held();
         self.up_reads = 0;
-        if ended {
-            self.blocked = down;
-            (true, starts)
+        if scan.starts > 1 || (scan.starts > 0 && !scan.down) {
+            self.blocked = scan.down;
+            (true, scan.starts)
         } else {
             (true, 0)
         }

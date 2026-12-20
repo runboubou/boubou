@@ -335,6 +335,51 @@ fn ambiguous_batches_need_a_raw_release_before_a_new_press() {
 }
 
 #[test]
+fn idle_loss_recovers_and_counts_tainted_starts() {
+    for blind in [false, true] {
+        for (batch, skipped) in [
+            (vec![Report::Unknown], 0),
+            (vec![Report::Down, Report::Unknown, Report::Up], 1),
+            (vec![Report::Unknown, Report::Down, Report::Up], 1),
+        ] {
+            let mut run = Run::armed();
+            run.keyboard().blind = blind;
+            run.queue(&batch);
+            let sample = run.read(true);
+            assert!(sample.eligible && !sample.down, "{batch:?}, blind: {blind}");
+            assert_eq!(sample.skipped, skipped);
+            assert!(run.edges.is_empty());
+            run.queue(&[Report::Down]);
+            run.read(true);
+            assert!(
+                matches!(run.edges[..], [Edge::Press(_)]),
+                "{batch:?}, blind: {blind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tainted_suffix_cannot_revive_a_blocked_repeat() {
+    for blind in [false, true] {
+        let mut run = Run::armed();
+        run.keyboard().blind = blind;
+        run.queue(&[Report::Down, Report::Unknown]);
+        run.read(true);
+        run.queue(&[Report::Unknown, Report::Up, Report::Down]);
+        assert_eq!(run.read(true).skipped, 1);
+        run.queue(&[Report::Down]);
+        run.read(true);
+        assert!(run.edges.is_empty(), "blind: {blind}");
+        run.queue(&[Report::Up]);
+        run.read(true);
+        run.queue(&[Report::Down]);
+        run.read(true);
+        assert!(matches!(run.edges[..], [Edge::Press(_)]), "blind: {blind}");
+    }
+}
+
+#[test]
 fn repeated_downs_before_release_count_as_one_skipped_start() {
     let mut run = Run::armed();
     run.queue(&[Report::Down, Report::Down, Report::Down, Report::Up]);
@@ -390,7 +435,7 @@ fn missing_keystrokes_lose_the_hold_and_need_a_fresh_press() {
     let sample = run.read(true);
     assert!(!sample.eligible && sample.down);
     assert!(run.keyboard().queue.is_empty());
-    assert!(run.read(true).eligible);
+    assert!(!run.read(true).eligible);
     assert!(
         matches!(run.edges[..], [Edge::Press(_), Edge::Lost]),
         "{:?}",
