@@ -240,9 +240,10 @@ Only the host chooses that path. It never comes from a Link message.
 
 After a live request, run the job returned by `Owner::prepare_decision` on
 the setup worker. Offline mode only verifies. Online, the job fetches missing
-or damaged files from the pinned revision. Progress counts verified bytes
-among the files needing repair. The sibling `.download` directory holds
-resumable parts and quarantined copies outside the installed package.
+or damaged files from the pinned revision. Progress counts received bytes
+among the files needing repair, including what an earlier job left behind. The
+sibling `.download` directory holds resumable parts and quarantined copies
+outside the installed package.
 
 After success, send the [enable update](../../../docs/link.md#optional-decision-model)
 at idle. The check permits one update on this connection. Wait for confirmation

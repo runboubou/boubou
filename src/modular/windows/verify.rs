@@ -51,6 +51,18 @@ impl std::fmt::Display for Unverified {
     }
 }
 
+/// The drive lacks this many bytes for the decision files. Prints as what to do about it. The
+/// desktop app can tell this cause by the type.
+#[derive(Debug)]
+pub(super) struct NoSpace(u64);
+
+impl std::fmt::Display for NoSpace {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let megabytes = self.0.div_ceil(1_000_000);
+        write!(formatter, "Free up {megabytes} MB and try again.")
+    }
+}
+
 pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

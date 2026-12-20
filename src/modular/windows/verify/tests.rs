@@ -494,6 +494,10 @@ fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
         let package = install_fixture(&root);
         let notice = root.join("NOTICE");
         fs::write(&notice, b"BROKEN")?;
+        // An earlier job has received this file but not installed it.
+        let staging = f.home.join("Action.download");
+        fs::create_dir(&staging)?;
+        fs::rename(root.join("LICENSE"), staging.join("LICENSE"))?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         let server = std::thread::spawn(move || {
@@ -534,31 +538,62 @@ fn interrupted_decision_repair_resumes_only_the_same_object() -> Result<()> {
                 );
             }
         });
-        let done = std::cell::Cell::new(0);
+        let seen = std::cell::RefCell::new(Vec::new());
         let repair = || {
             prepare::install(
                 &root,
                 &package,
                 &|| Ok(()),
-                &|bytes, total| {
-                    assert_eq!(total, 6);
-                    done.set(bytes);
+                &|bytes, total| seen.borrow_mut().push((bytes, total)),
+                |_, name| {
+                    assert!(!seen.borrow().is_empty(), "no report before the request");
+                    format!("http://{address}/{name}")
                 },
-                |_, name| format!("http://{address}/{name}"),
             )
         };
         assert!(repair().is_err());
-        assert_eq!(done.get(), 0);
+        let progress = seen.take();
+        assert_eq!((progress[0], progress.last()), ((7, 13), Some(&(10, 13))));
         assert_eq!(fs::read(&notice)?, b"BROKEN");
         repair()?;
         server.join().unwrap();
-        assert_eq!(done.get(), 6);
-        assert_eq!(fs::read(&notice)?, b"NOTICE");
+        // The next job starts with the bytes it finds and goes back only to replace them.
+        let progress = seen.take();
         assert_eq!(
-            fs::read(f.home.join("Action.download/NOTICE.bad"))?,
-            b"BROKEN"
+            (&progress[..2], progress.last()),
+            (&[(3, 6); 2][..], Some(&(6, 6)))
         );
+        assert_eq!(progress.is_sorted(), !changed);
+        assert_eq!(fs::read(&notice)?, b"NOTICE");
+        assert_eq!(fs::read(staging.join("NOTICE.bad"))?, b"BROKEN");
         decision_until(&root, &package, || Ok(()))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_full_drive_is_reported_with_the_missing_space_before_any_request() -> Result<()> {
+    let f = Fixture::new();
+    let root = f.home.join("Action");
+    fs::create_dir(&root)?;
+    let mut package = install_fixture(&root);
+    let size = 1 << 60;
+    package.files[0].size = size;
+    let error = prepare::install(
+        &root,
+        &package,
+        &|| Ok(()),
+        &|_, _| panic!("reported progress"),
+        |_, _| panic!("sent a request"),
+    )
+    .unwrap_err();
+    let free = size - error.downcast_ref::<NoSpace>().unwrap().0;
+    assert!((1..=fs2::total_space(&root)?).contains(&free));
+    for (lacking, megabytes) in [(1, 1), (1_000_000, 1), (1_000_001, 2)] {
+        assert_eq!(
+            NoSpace(lacking).to_string(),
+            format!("Free up {megabytes} MB and try again.")
+        );
     }
     Ok(())
 }
