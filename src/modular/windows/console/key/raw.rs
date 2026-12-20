@@ -49,6 +49,21 @@ pub(in crate::windows) fn decode(code: u16, flags: u16) -> Option<Report> {
     }
 }
 
+/// One consumed native message and any device change observed while polling.
+pub(in crate::windows) struct Message {
+    pub changed: bool,
+    pub report: Option<Report>,
+}
+
+impl From<Report> for Message {
+    fn from(report: Report) -> Self {
+        Self {
+            changed: false,
+            report: Some(report),
+        }
+    }
+}
+
 /// This process's raw keyboard input.
 pub(in crate::windows) trait Keyboard {
     /// Starts taking raw keyboard input, also while another app is in front.
@@ -59,8 +74,8 @@ pub(in crate::windows) trait Keyboard {
     fn stop(&mut self) -> bool;
     /// Right Ctrl is down, as Windows last saw it.
     fn held(&self) -> bool;
-    /// The next Right Ctrl report taken in, oldest first.
-    fn take(&mut self) -> Option<Report>;
+    /// The next native message, or None only when the queue is empty.
+    fn take(&mut self) -> Option<Message>;
 }
 
 /// Follows Right Ctrl through raw keyboard reports, for `key::watch`.
@@ -161,28 +176,32 @@ impl<K: Keyboard> Reader<K> {
             loss: false,
             up_after_loss: false,
         };
-        while let Some(report) = self.keyboard.take() {
-            match report {
-                Report::Unknown => {
+        while let Some(message) = self.keyboard.take() {
+            if message.changed {
+                scan.loss = true;
+                scan.up_after_loss = false;
+            }
+            match message.report {
+                Some(Report::Unknown) => {
                     scan.loss = true;
                     scan.up_after_loss = false;
                 }
-                Report::Up if self.down && !scan.loss => {
+                Some(Report::Up) if self.down && !scan.loss => {
                     self.down = false;
                     self.blocked = false;
                     self.seen_down = false;
                     self.up_reads = 0;
                     return (true, 0);
                 }
-                Report::Up => {
+                Some(Report::Up) => {
                     scan.down = false;
                     scan.up_after_loss = scan.loss;
                 }
-                Report::Down if !scan.down => {
+                Some(Report::Down) if !scan.down => {
                     scan.down = true;
                     scan.starts = (scan.starts + 1).min(2);
                 }
-                Report::Down => {}
+                Some(Report::Down) | None => {}
             }
         }
 

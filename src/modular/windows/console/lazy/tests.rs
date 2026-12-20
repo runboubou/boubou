@@ -2,7 +2,7 @@ use super::super::super::playback::PlaybackError;
 use super::super::super::turn::{Conversation, FakeSink, Script};
 use super::super::clock::{Anchor, DEVICE_SLACK};
 use super::super::held::Edge;
-use super::super::key::raw::{Keyboard, Reader, Report};
+use super::super::key::raw::{Keyboard, Message, Reader, Report};
 use super::super::key::{Gate, Key, Link, POLL, Sample, link};
 use super::super::packets::Capture;
 use super::*;
@@ -493,8 +493,8 @@ impl Keyboard for RawScript {
     fn held(&self) -> bool {
         false
     }
-    fn take(&mut self) -> Option<Report> {
-        self.0.borrow_mut().pop_front()
+    fn take(&mut self) -> Option<Message> {
+        self.0.borrow_mut().pop_front().map(Into::into)
     }
 }
 

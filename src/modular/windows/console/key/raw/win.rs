@@ -5,7 +5,7 @@
 //! injected.
 
 use super::super::{Link, watch};
-use super::{CONTROL, Keyboard, Reader, Report, decode};
+use super::{CONTROL, Keyboard, Message, Reader, Report, decode};
 use std::cell::Cell;
 use std::io;
 use std::mem;
@@ -185,19 +185,17 @@ impl Keyboard for Window {
         unsafe { GetAsyncKeyState(i32::from(right_ctrl())) < 0 }
     }
 
-    fn take(&mut self) -> Option<Report> {
-        loop {
-            // Looking for a message also runs the procedure for sent ones.
-            let next = message();
-            // Keystrokes may be missing. A report taken in with the change is
-            // dropped with the rest.
-            if CHANGED.replace(false) {
-                return Some(Report::Unknown);
-            }
-            if let Some(report) = next? {
-                return Some(report);
-            }
+    fn take(&mut self) -> Option<Message> {
+        // Looking for a message also runs the procedure for sent ones.
+        let next = message();
+        let changed = CHANGED.replace(false);
+        if !changed && next.is_none() {
+            return None;
         }
+        Some(Message {
+            changed,
+            report: next.flatten(),
+        })
     }
 }
 

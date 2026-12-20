@@ -602,14 +602,14 @@ impl raw::Keyboard for Raw {
         self.down
     }
 
-    fn take(&mut self) -> Option<Report> {
+    fn take(&mut self) -> Option<raw::Message> {
         if !self.on {
             return None;
         }
         self.reads = self.reads.saturating_add(1);
         if self.reads == 3 {
             self.down = true;
-            Some(Report::Down)
+            Some(Report::Down.into())
         } else {
             None
         }

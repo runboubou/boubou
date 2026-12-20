@@ -36,8 +36,8 @@ impl Keyboard for Script {
         self.held && !self.blind
     }
 
-    fn take(&mut self) -> Option<Report> {
-        self.queue.pop_front()
+    fn take(&mut self) -> Option<Message> {
+        self.queue.pop_front().map(Into::into)
     }
 }
 
@@ -106,6 +106,47 @@ impl Run {
         self.previous = Some(sample.after);
         sample
     }
+}
+
+#[test]
+fn unrelated_and_coincident_messages_are_scanned_in_order() {
+    struct Messages(VecDeque<Message>);
+    impl Keyboard for Messages {
+        fn start(&mut self) -> bool {
+            true
+        }
+        fn stop(&mut self) -> bool {
+            true
+        }
+        fn held(&self) -> bool {
+            false
+        }
+        fn take(&mut self) -> Option<Message> {
+            self.0.pop_front()
+        }
+    }
+
+    let mut reader = Reader::new(Messages(VecDeque::new()));
+    reader.read(&mut || true).unwrap();
+    reader.read(&mut || true).unwrap();
+    reader.keyboard.0.extend([
+        Report::Down.into(),
+        Message {
+            changed: false,
+            report: None,
+        },
+        Message {
+            changed: true,
+            report: Some(Report::Up),
+        },
+    ]);
+    let sample = reader.read(&mut || true).unwrap();
+    assert!(sample.eligible);
+    assert!(!sample.down);
+    assert_eq!(sample.skipped, 1);
+    reader.keyboard.0.push_back(Report::Down.into());
+    let next = reader.read(&mut || true).unwrap();
+    assert!(next.eligible && next.down);
 }
 
 #[test]
