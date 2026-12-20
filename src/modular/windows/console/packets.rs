@@ -17,6 +17,13 @@ use std::time::{Duration, Instant};
 const RING_SECONDS: usize = 2;
 /// Packets the ring keeps. WASAPI delivers about 100 a second.
 const SLOTS: usize = 512;
+/// Packets whose times set the clock at a press, over a second of them.
+const TIMES: usize = 128;
+/// Drivers stamp packets unevenly while no audio is missing: Wine was 13
+/// milliseconds off. WASAPI flags missing audio itself, and cpal reports it as an
+/// xrun. A stamp further off than this counts as missing audio without a report.
+const MAX_JITTER: Duration = Duration::from_millis(20);
+const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 /// The packets shared between the audio thread and the console.
 pub(in crate::windows) struct Capture {
@@ -44,7 +51,11 @@ impl Capture {
     {
         let mut ring = self.ring();
         let seq = self.next.fetch_add(1, Ordering::Relaxed);
-        ring.write(seq, pcm, stamp);
+        if !ring.write(seq, pcm, stamp) {
+            // The stamp jumped, so this packet goes after a hole.
+            let seq = self.next.fetch_add(1, Ordering::Relaxed);
+            ring.write(seq, pcm, stamp);
+        }
     }
 
     /// cpal reported an xrun: audio is missing here.
@@ -71,9 +82,48 @@ impl Capture {
 #[derive(Clone, Copy)]
 struct Slot {
     seq: u64,
+    /// The driver's times, with the capture time moved to `start`.
     stamp: InputStreamTimestamp,
+    /// When the packet starts on the ring's clock, as in `Clock`.
+    start: u128,
     at: usize,
     frames: usize,
+}
+
+/// The last packet kept, on a clock that counts samples. It follows the stamps
+/// slowly, so it drifts with the device and ignores uneven stamps. The converter
+/// takes 250 ppm between packets, at most a quarter of a sample.
+#[derive(Clone, Copy)]
+struct Clock {
+    seq: u64,
+    frames: usize,
+    /// Nanoseconds times the sample rate, so that frames add up exactly.
+    start: u128,
+}
+
+impl Clock {
+    /// The packet `seq` after this one, stamped `observed`. `None` if it does not
+    /// follow without a gap.
+    fn next(self, seq: u64, frames: usize, observed: u128, rate: u32) -> Option<Self> {
+        let length = self.frames as u128 * NANOS_PER_SECOND;
+        let due = self.start + length;
+        let off = observed.abs_diff(due);
+        if off > MAX_JITTER.as_nanos() * u128::from(rate) {
+            return None;
+        }
+        let step = off.min(length / 4_000).min(NANOS_PER_SECOND / 4);
+        let start = if observed < due {
+            due - step
+        } else {
+            due + step
+        };
+        Some(Self { seq, frames, start })
+    }
+}
+
+/// A time on the ring's clock, as in `Clock`.
+fn instant(start: u128, rate: u128) -> StreamInstant {
+    StreamInstant::from_nanos((start / rate) as u64)
 }
 
 /// Mono `f32` packets in a fixed circular buffer.
@@ -86,6 +136,10 @@ struct Ring {
     channels: usize,
     /// The first packet kept since the stream opened.
     first: Option<u64>,
+    clock: Option<Clock>,
+    /// How late the driver's times were on the clock, for the last packets since it
+    /// was set. A hold takes packets out of the ring, but not out of here.
+    late: VecDeque<i128>,
 }
 
 impl Ring {
@@ -96,6 +150,8 @@ impl Ring {
         samples.resize(length, 0.0);
         let mut slots = VecDeque::new();
         slots.try_reserve_exact(SLOTS)?;
+        let mut late = VecDeque::new();
+        late.try_reserve_exact(TIMES)?;
         Ok(Self {
             samples: samples.into_boxed_slice(),
             slots,
@@ -104,13 +160,21 @@ impl Ring {
             rate,
             channels: usize::from(channels),
             first: None,
+            clock: None,
+            late,
         })
     }
 
     /// Downmixes `pcm` into the ring as the converter does, dropping the oldest
     /// packets to make room. A malformed packet, or one longer than a second, is
-    /// not kept.
-    fn write<T: SizedSample>(&mut self, seq: u64, pcm: &[T], stamp: InputStreamTimestamp)
+    /// not kept. Stamps are evened out, see `Clock`. Returns false, and keeps
+    /// nothing, if the stamp jumped although `seq` follows the last packet.
+    fn write<T: SizedSample>(
+        &mut self,
+        seq: u64,
+        pcm: &[T],
+        mut stamp: InputStreamTimestamp,
+    ) -> bool
     where
         f64: FromSample<T>,
     {
@@ -123,8 +187,33 @@ impl Ring {
                 .chunks_exact(self.channels)
                 .any(|frame| mono(frame).is_err())
         {
-            return;
+            return true;
         }
+        let observed = stamp.capture.as_nanos() * u128::from(self.rate);
+        let clock = match self.clock {
+            Some(last) if last.seq + 1 == seq => {
+                match last.next(seq, frames, observed, self.rate) {
+                    Some(clock) => clock,
+                    None => return false,
+                }
+            }
+            // The first packet, or one after a hole, sets the clock.
+            _ => {
+                self.late.clear();
+                Clock {
+                    seq,
+                    frames,
+                    start: observed,
+                }
+            }
+        };
+        if self.late.len() == TIMES {
+            self.late.pop_front();
+        }
+        self.late.push_back(observed as i128 - clock.start as i128);
+        self.clock = Some(clock);
+        stamp.capture = instant(clock.start, u128::from(self.rate));
+        stamp.callback = stamp.callback.max(stamp.capture);
         self.first.get_or_insert(seq);
         while self.used + frames > self.samples.len() || self.slots.len() == SLOTS {
             let oldest = self.slots.pop_front().expect("a full ring holds packets");
@@ -137,14 +226,47 @@ impl Ring {
         self.slots.push_back(Slot {
             seq,
             stamp,
+            start: clock.start,
             at: self.head,
             frames,
         });
         self.head = (self.head + frames) % length;
         self.used += frames;
+        true
     }
 
-    /// The oldest packet and where its last frame ends.
+    /// Moves the clock to the middle of what the driver said about the last
+    /// packets since a hole, so that one bad time, such as the first, does not stay
+    /// for long. Only before a hold takes a packet: the converter refuses a step.
+    /// A press that opened the stream may have only the first packet to go by.
+    fn align(&mut self) {
+        let Some(mut clock) = self.clock else {
+            return;
+        };
+        let mut late = [0; TIMES];
+        let count = self.late.len();
+        for (to, from) in late.iter_mut().zip(&self.late) {
+            *to = *from;
+        }
+        let (_, &mut middle, _) = late[..count].select_nth_unstable(count / 2);
+        for late in &mut self.late {
+            *late -= middle;
+        }
+        let mut seq = clock.seq;
+        clock.start = clock.start.saturating_add_signed(middle);
+        self.clock = Some(clock);
+        let rate = u128::from(self.rate);
+        for slot in self.slots.iter_mut().rev() {
+            if slot.seq != seq {
+                break;
+            }
+            seq = seq.wrapping_sub(1);
+            slot.start = slot.start.saturating_add_signed(middle);
+            slot.stamp.capture = instant(slot.start, rate);
+            slot.stamp.callback = slot.stamp.callback.max(slot.stamp.capture);
+        }
+    }
+
     /// The packet at `index`, oldest first, and the end of its last frame.
     fn get(&self, index: usize) -> Option<(Slot, StreamInstant)> {
         let slot = *self.slots.get(index)?;
@@ -224,6 +346,9 @@ impl Feeder {
         if self.press != Some(press) {
             self.press = Some(press);
             self.last = None;
+        }
+        if self.last.is_none() {
+            capture.ring().align();
         }
         // The hold can end inside the loop, by its release or a discard.
         while let Some((start, end)) = hold.span(press) {
