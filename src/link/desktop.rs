@@ -81,10 +81,14 @@ impl DesktopGroup {
         }
     }
 
-    /// Ends the games after their last messages. A blocked file gets up to `patience` in total,
-    /// since the last write of a game that ends retries only briefly.
+    /// Ends the games after their last messages, without the actions still on their way. A blocked
+    /// file gets up to `patience` in total, since the last write of a game that ends retries only
+    /// briefly.
     pub(crate) fn finish(mut self, patience: Duration) {
         let deadline = Instant::now() + patience;
+        for game in &self.games {
+            game.withdraw_actions();
+        }
         for game in &mut self.games {
             game.writer.wait_delivered(deadline);
         }
@@ -94,6 +98,20 @@ impl DesktopGroup {
 impl Game {
     pub(crate) fn waiting(folder: PathBuf) -> Result<Self> {
         Self::new(vec![folder], Ready::waiting())
+    }
+
+    /// Takes back an action that the game cannot see yet, since nothing would hear its result.
+    #[cfg(any(windows, test))]
+    fn withdraw_actions(&self) {
+        if let Some(epoch) = &self.link.epoch
+            && epoch
+                .sent
+                .iter()
+                .any(|message| matches!(message.body, Body::Act(_)))
+            && self.writer.pending()
+        {
+            self.writer.submit(epoch.last_messages());
+        }
     }
 
     #[cfg(any(windows, test))]

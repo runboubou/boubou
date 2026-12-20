@@ -1088,8 +1088,9 @@ fn desktop_group_keeps_owner_and_hands_over_after_it_leaves() {
     }
 }
 
-/// Quits the desktop app while `attempt` still has to write the final reply. Its first argument is
-/// whether the player has quit. The game must have the reply by the time the runner may stop.
+/// Quits the desktop app while `attempt` still has to write an action and the final reply. Its
+/// first argument is whether the player has quit. The game must have the reply by the time the
+/// runner may stop, and never the action.
 fn quit_with_a_reply(
     version: u64,
     patience: Duration,
@@ -1111,15 +1112,27 @@ fn quit_with_a_reply(
     let ack = ready(&mailbox).unwrap();
     app(&mailbox, version, [status("k3h9x0qa", 3, ack), turn(4)]);
     let deadline = Instant::now() + Duration::from_secs(5);
-    let replied = |game: &Game| {
-        let epoch = game.link.epoch.as_ref().unwrap();
-        epoch.sent.iter().any(|message| terminal(&message.body))
+    let act = Act {
+        call: "c1".into(),
+        turn: "g1".into(),
+        r#gen: 1,
+        name: "wait".into(),
+        args: serde_json::Map::new(),
     };
-    while !replied(&game) {
+    let epoch = game.link.epoch.as_mut().unwrap();
+    epoch.queue(Body::Act(act));
+    let number = |game: &Game, wanted: fn(&Body) -> bool| {
+        let sent = &game.link.epoch.as_ref().unwrap().sent;
+        Some(sent.iter().find(|message| wanted(&message.body))?.s)
+    };
+    while number(&game, terminal).is_none() {
         assert!(Instant::now() < deadline);
         game.tick_with(&mut host, false).unwrap();
         std::thread::sleep(Duration::from_millis(5));
     }
+    let reply = number(&game, terminal).unwrap();
+    assert!(number(&game, |body| matches!(body, Body::Act(_))).unwrap() < reply);
+    assert!(mailbox.host().iter().all(|m| m["t"] != "act"));
     // The second folder has no game, so there is nothing to wait for.
     let folders = vec![mailbox.0.clone(), mailbox.0.join("unused")];
     let mut group = desktop::DesktopGroup::new(folders).unwrap();
@@ -1143,7 +1156,11 @@ fn quit_with_a_reply(
     let mail = mailbox.host();
     assert!(
         mail.iter()
-            .any(|m| m["final"] == true && m["text"] == "Hello."),
+            .any(|m| m["final"] == true && m["text"] == "Hello." && m["s"] == reply),
+        "version {version}: {mail:?}"
+    );
+    assert!(
+        mail.iter().all(|m| m["t"] != "act"),
         "version {version}: {mail:?}"
     );
 }

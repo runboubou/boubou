@@ -1251,6 +1251,17 @@ impl Epoch {
         Some((line, not_after))
     }
 
+    /// What a game may still get once BouBou stops answering it: how its turns ended, and the
+    /// newest welcome, such as one that withdraws a capability. They keep their numbers.
+    fn last_messages(&self) -> String {
+        let view: Vec<_> = self
+            .sent
+            .iter()
+            .filter(|message| terminal(&message.body) || matches!(message.body, Body::Welcome(_)))
+            .collect();
+        ascii(&view) + "\n"
+    }
+
     /// Finalize only after the writer resolves the exact staged packet.
     fn resolve_promotion(&mut self, receipt: writer::Receipt) {
         if matches!(
@@ -2486,15 +2497,7 @@ impl Game {
             .iter()
             .any(|message| terminal(&message.body) && (dirty || message.s >= before))
         {
-            // The game also needs the newest welcome, such as one that withdraws a capability.
-            let view: Vec<_> = epoch
-                .sent
-                .iter()
-                .filter(|message| {
-                    terminal(&message.body) || matches!(message.body, Body::Welcome(_))
-                })
-                .collect();
-            ascii(&view) + "\n"
+            epoch.last_messages()
         } else if clear_due {
             "[]\n".to_owned()
         } else {
