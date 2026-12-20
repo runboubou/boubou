@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 const RING_SECONDS: usize = 2;
 /// Packets the ring keeps. WASAPI delivers about 100 a second.
 const SLOTS: usize = 512;
+/// Packets whose times set the clock at a press, over a second of them.
+const TIMES: usize = 128;
 /// Drivers stamp packets unevenly while no audio is missing: Wine was 13
 /// milliseconds off. WASAPI flags missing audio itself, and cpal reports it as an
 /// xrun. A stamp further off than this counts as missing audio without a report.
@@ -84,8 +86,6 @@ struct Slot {
     stamp: InputStreamTimestamp,
     /// When the packet starts on the ring's clock, as in `Clock`.
     start: u128,
-    /// What the driver said, in the same unit.
-    observed: u128,
     at: usize,
     frames: usize,
 }
@@ -121,6 +121,11 @@ impl Clock {
     }
 }
 
+/// A time on the ring's clock, as in `Clock`.
+fn instant(start: u128, rate: u128) -> StreamInstant {
+    StreamInstant::from_nanos((start / rate) as u64)
+}
+
 /// Mono `f32` packets in a fixed circular buffer.
 struct Ring {
     samples: Box<[f32]>,
@@ -132,6 +137,9 @@ struct Ring {
     /// The first packet kept since the stream opened.
     first: Option<u64>,
     clock: Option<Clock>,
+    /// How late the driver's times were on the clock, for the last packets since it
+    /// was set. A hold takes packets out of the ring, but not out of here.
+    late: VecDeque<i128>,
 }
 
 impl Ring {
@@ -142,6 +150,8 @@ impl Ring {
         samples.resize(length, 0.0);
         let mut slots = VecDeque::new();
         slots.try_reserve_exact(SLOTS)?;
+        let mut late = VecDeque::new();
+        late.try_reserve_exact(TIMES)?;
         Ok(Self {
             samples: samples.into_boxed_slice(),
             slots,
@@ -151,6 +161,7 @@ impl Ring {
             channels: usize::from(channels),
             first: None,
             clock: None,
+            late,
         })
     }
 
@@ -187,14 +198,21 @@ impl Ring {
                 }
             }
             // The first packet, or one after a hole, sets the clock.
-            _ => Clock {
-                seq,
-                frames,
-                start: observed,
-            },
+            _ => {
+                self.late.clear();
+                Clock {
+                    seq,
+                    frames,
+                    start: observed,
+                }
+            }
         };
+        if self.late.len() == TIMES {
+            self.late.pop_front();
+        }
+        self.late.push_back(observed as i128 - clock.start as i128);
         self.clock = Some(clock);
-        stamp.capture = self.instant(clock.start);
+        stamp.capture = instant(clock.start, u128::from(self.rate));
         stamp.callback = stamp.callback.max(stamp.capture);
         self.first.get_or_insert(seq);
         while self.used + frames > self.samples.len() || self.slots.len() == SLOTS {
@@ -209,7 +227,6 @@ impl Ring {
             seq,
             stamp,
             start: clock.start,
-            observed,
             at: self.head,
             frames,
         });
@@ -218,40 +235,35 @@ impl Ring {
         true
     }
 
-    fn instant(&self, at: u128) -> StreamInstant {
-        StreamInstant::from_nanos((at / u128::from(self.rate)) as u64)
-    }
-
-    /// Moves the clock to the middle of what the driver said about the packets
-    /// since the last hole, so that one bad time, such as the first, does not stay
+    /// Moves the clock to the middle of what the driver said about the last
+    /// packets since a hole, so that one bad time, such as the first, does not stay
     /// for long. Only before a hold takes a packet: the converter refuses a step.
     /// A press that opened the stream may have only the first packet to go by.
     fn align(&mut self) {
-        let Some(mut seq) = self.slots.back().map(|slot| slot.seq) else {
+        let Some(mut clock) = self.clock else {
             return;
         };
-        let mut late = [0_i128; SLOTS];
-        let mut count = 0;
-        for slot in self.slots.iter().rev() {
+        let mut late = [0; TIMES];
+        let count = self.late.len();
+        for (to, from) in late.iter_mut().zip(&self.late) {
+            *to = *from;
+        }
+        let (_, &mut middle, _) = late[..count].select_nth_unstable(count / 2);
+        for late in &mut self.late {
+            *late -= middle;
+        }
+        let mut seq = clock.seq;
+        clock.start = clock.start.saturating_add_signed(middle);
+        self.clock = Some(clock);
+        let rate = u128::from(self.rate);
+        for slot in self.slots.iter_mut().rev() {
             if slot.seq != seq {
                 break;
             }
-            late[count] = slot.observed as i128 - slot.start as i128;
-            count += 1;
             seq = seq.wrapping_sub(1);
-        }
-        let (_, &mut middle, _) = late[..count].select_nth_unstable(count / 2);
-        let moved = |start: u128| start.saturating_add_signed(middle);
-        for index in self.slots.len() - count..self.slots.len() {
-            let start = moved(self.slots[index].start);
-            let capture = self.instant(start);
-            let slot = &mut self.slots[index];
-            slot.start = start;
-            slot.stamp.capture = capture;
-            slot.stamp.callback = slot.stamp.callback.max(capture);
-        }
-        if let Some(clock) = &mut self.clock {
-            clock.start = moved(clock.start);
+            slot.start = slot.start.saturating_add_signed(middle);
+            slot.stamp.capture = instant(slot.start, rate);
+            slot.stamp.callback = slot.stamp.callback.max(slot.stamp.capture);
         }
     }
 

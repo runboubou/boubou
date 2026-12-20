@@ -731,3 +731,35 @@ fn a_hole_keeps_the_packets_before_it_where_they_were() {
         assert!(start.abs_diff(k * 20_000_000) <= 10_000, "{k}: {start}");
     }
 }
+
+#[test]
+fn a_quick_second_press_keeps_the_clock() {
+    for late in [0, 13_000_000] {
+        let capture = Capture::new(RATE, 1).unwrap();
+        let write = |from: u64, to: u64, late: u64| {
+            for k in from..to {
+                // Each sample says when it was captured, in 16ths of a millisecond.
+                let samples: Vec<i16> = (k as i16 * 320..).take(PACKET).collect();
+                capture.write(&samples, stamp(at(k * 20_000_000 + late), PACKET));
+            }
+        };
+        // The first hold takes every packet with an even time.
+        write(0, 50, 0);
+        let mut first = begin(500);
+        first.feed(&capture, Upto::Gate(at(900_000_000)), 950);
+        first.release(1_000);
+        first.feed(&capture, Upto::Any, 1_000);
+        assert!(first.poll(1_000).is_some());
+        // The second press finds only the two that follow.
+        write(50, 52, late);
+        let mut second = begin(1_010);
+        second.feed(&capture, Upto::Gate(at(1_035_000_000)), 1_040);
+        write(52, 70, 0);
+        second.release(1_300);
+        second.feed(&capture, Upto::Any, 1_350);
+        let taken = second.poll(1_350).unwrap();
+        assert!(taken[0].abs_diff(16_160) <= 8, "{late}: {}", taken[0]);
+        let last = taken[taken.len() - 1];
+        assert!(last.abs_diff(20_799) <= 8, "{late}: {last}");
+    }
+}
