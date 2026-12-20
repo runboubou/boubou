@@ -486,6 +486,42 @@ fn decision_package_is_pinned_and_separate_from_the_base_installation() {
     assert!(f.verify().is_err());
 }
 
+#[test]
+fn files_that_explorer_adds_do_not_spoil_the_decision_package() {
+    let f = Fixture::new();
+    let root = f.home.join("decision");
+    fs::create_dir(&root).unwrap();
+    let package = install_fixture(&root);
+    let verify = || decision_until(&root, &package, || Ok(()));
+    for name in ["desktop.ini", "Thumbs.db", "DESKTOP.INI", "thumbs.db"] {
+        let stray = root.join(name);
+        fs::write(&stray, "anything").unwrap();
+        assert_eq!(verify().unwrap(), package.files.len(), "{name}");
+        // It does not stand in for a file of the package.
+        fs::remove_file(root.join("NOTICE")).unwrap();
+        assert!(verify().is_err(), "{name}");
+        fs::write(root.join("NOTICE"), "NOTICE").unwrap();
+        fs::remove_file(&stray).unwrap();
+        // A folder of that name is not Explorer's.
+        fs::create_dir(&stray).unwrap();
+        assert!(verify().is_err(), "{name}");
+        fs::remove_dir(&stray).unwrap();
+        // The runner's own files stay exact.
+        for folder in [&f.root, &f.root.join("py")] {
+            fs::write(folder.join(name), "anything").unwrap();
+            assert!(f.verify().is_err(), "{name}");
+            fs::remove_file(folder.join(name)).unwrap();
+        }
+    }
+    for name in ["desktop.ini.txt", "notes.txt", "config.json.bak"] {
+        fs::write(root.join(name), "anything").unwrap();
+        assert!(verify().is_err(), "{name}");
+        fs::remove_file(root.join(name)).unwrap();
+    }
+    verify().unwrap();
+    f.verify().unwrap();
+}
+
 /// Answers one request. Returns it in lower case with its connection, which ends when dropped.
 fn answer(listener: &TcpListener, response: &str) -> (String, TcpStream) {
     let (mut stream, _) = listener.accept().unwrap();
