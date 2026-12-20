@@ -460,10 +460,9 @@ def order_replies(unit, link_line=None):
 
     def interrupt():
         owner = getattr(unit, "session", None)
-        if owner is not None and owner.released_at is not None:
-            cleanup = getattr(owner, "_boubou_preparation_cleanup", None)
-            if cleanup is not None:
-                cleanup()
+        cleanup = getattr(owner, "_boubou_preparation_cleanup", None)
+        if cleanup is not None and owner.released_at is not None:
+            cleanup()
         with changed:
             cancel()
             start_cleanup(active)
