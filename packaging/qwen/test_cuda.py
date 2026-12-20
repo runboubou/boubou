@@ -1241,6 +1241,96 @@ class Context(Fixture):
         self.assertEqual(self.events()[-1].response.status, "completed")
         self.assertEqual(decider.score.call_count, 2)
 
+    def check_preparation_ownership(self, stage, change):
+        import asyncio
+        from queue import Queue
+        from threading import Event
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.1, 0)
+        self.connect("action", load=Mock(return_value=decider))
+        self.unit.output_queue, self.unit.text_output_queue = Queue(), Queue()
+        self.unit.response_playing = Event()
+        self.wire.discard_pending_audio = Mock()
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Follow", "u1"))
+        tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
+        response = {"tools": [tool], "output_modalities": ["text"]}
+        entered, release = Event(), Event()
+        original = (lambda *args, **kwargs: (0.1, 0)) if stage == "score" else self.model.client.count_tokens
+
+        def blocked(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("preparation barrier timed out")
+            if change == "count_error":
+                raise RuntimeError("PRIVATE late count failure")
+            return original(*args, **kwargs)
+
+        async def scenario():
+            async def dispatch(kind, **fields):
+                await self.route(self.unit, self.session, {"type": kind, "event_id": "client", **fields}, self.wire)
+
+            self.wire.reset_mock()
+            target = decider if stage == "score" else self.model.client
+            method = "score" if stage == "score" else "count_tokens"
+            owner = self.unit.session
+            with patch.object(target, method, side_effect=blocked):
+                try:
+                    await dispatch("response.create", response=response)
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 3), "preparation did not reach barrier")
+                    pending = [task for task in asyncio.all_tasks() if task.get_coro().__name__ == "run_prepare"]
+                    self.assertEqual(len(pending), 1)
+                    if change in ("cancel", "count_error"):
+                        await dispatch("response.cancel")
+                    elif change == "released":
+                        owner.released_at = 1
+                    elif change == "replaced":
+                        self.unit.session = SimpleNamespace(session_id=self.session, transport=self.wire, released_at=None)
+                    elif change == "transcript":
+                        self.state.runtime_config.chat.replace_user_message_text("u1", "Changed transcript")
+                    self.assertTrue(self.prompts.empty())
+                finally:
+                    release.set()
+                await asyncio.wait_for(asyncio.gather(*pending), 5)
+
+            emitted = [event for call in self.wire.send_events.await_args_list for event in call.args[0]]
+            self.assertNotIn("response.created", [event.type for event in emitted])
+            self.assertTrue(self.prompts.empty())
+            self.assertFalse(self.state.in_response or self.state.response_pending)
+            self.assertEqual(len(self.posts("/v1/responses")), 1)
+
+            self.unit.session = owner
+            owner.released_at = None
+            self.wire.reset_mock()
+            await dispatch("response.create", response={**response, "input": [self.user("Try again")]})
+            pending = asyncio.all_tasks() - {asyncio.current_task()}
+            await asyncio.wait_for(asyncio.gather(*pending), 5)
+            emitted = [event for call in self.wire.send_events.await_args_list for event in call.args[0]]
+            self.assertEqual([event.type for event in emitted], ["response.created"])
+            self.assertEqual(self.events()[-1].response.status, "completed")
+
+        asyncio.run(scenario())
+
+    def test_cancel_during_scoring_does_not_create_a_response(self):
+        self.check_preparation_ownership("score", "cancel")
+
+    def test_cancel_during_count_ignores_late_failure(self):
+        with self.assertLogs(level="WARNING") as logs:
+            self.check_preparation_ownership("count", "count_error")
+        self.assertNotIn("PRIVATE", "".join(logs.output))
+
+    def test_released_session_during_scoring_cannot_create_a_response(self):
+        self.check_preparation_ownership("score", "released")
+
+    def test_replaced_session_during_count_cannot_create_a_response(self):
+        self.check_preparation_ownership("count", "replaced")
+
+    def test_changed_transcript_during_scoring_cannot_create_a_response(self):
+        self.check_preparation_ownership("score", "transcript")
+
     def test_a_failed_count_applies_the_event(self):
         self.connect("count-error")
         with self.assertLogs(level="WARNING") as logs:
