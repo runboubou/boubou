@@ -541,64 +541,53 @@ impl RawPath {
 #[test]
 fn disputed_raw_hold_waits_for_agreement_even_with_prior_permission() {
     for warm in [false, true] {
-        for required in [140, 212, 214] {
+        for required in [140, 400, 404] {
             for recover in [false, true] {
                 let (mut rig, mut talk) = primed(warm);
+                if warm {
+                    rig.record(130, 450);
+                }
                 let mut raw = RawPath::new();
                 raw.read(&rig, 121, &[]);
                 raw.read(&rig, 125, &[]);
                 raw.held.set(true);
                 raw.read(&rig, 140, &[Report::Down]);
-                raw.read(&rig, 212, &[]);
+                for at in [196, 292, 388, 400] {
+                    raw.read(&rig, at, &[]);
+                }
                 talk.requirements.push((rig.at(140), rig.at(required)));
                 let (opens, presses) = (rig.mic.opens.get(), talk.presses);
                 raw.held.set(false);
-                raw.read(&rig, 216, &[]);
-                rig.tick_with(&mut talk, 216);
-                raw.read(&rig, 220, &[]);
-                rig.tick_with(&mut talk, 220);
-                rig.tick_with(&mut talk, 221);
+                raw.read(&rig, 404, &[]);
+                rig.tick_with(&mut talk, 404);
+                raw.read(&rig, 408, &[]);
+                rig.tick_with(&mut talk, 408);
+                rig.tick_with(&mut talk, 409);
                 assert_eq!((rig.mic.opens.get(), talk.presses), (opens, presses));
                 assert!(!rig.mic.cleared.get());
                 if recover {
                     raw.held.set(true);
-                    raw.read(&rig, 224, &[]);
-                    rig.tick_with(&mut talk, 224);
+                    raw.read(&rig, 416, &[]);
+                    rig.tick_with(&mut talk, 420);
                     assert_eq!(talk.presses, presses + 1);
                 } else {
-                    raw.read(&rig, 224, &[Report::Up]);
-                    rig.tick_with(&mut talk, 224);
+                    raw.read(&rig, 416, &[Report::Up]);
+                    rig.tick_with(&mut talk, 420);
+                    rig.tick_with(&mut talk, 450);
                     assert_eq!(rig.mic.opens.get(), opens);
-                    assert_eq!(talk.presses, presses + usize::from(warm && required <= 212));
+                    assert_eq!(talk.presses, presses + usize::from(warm && required <= 400));
+                    let expected = if warm && required <= 400 {
+                        vec![audio(2_257..6_383)]
+                    } else {
+                        vec![]
+                    };
+                    assert_eq!(rig.runner.recordings, expected);
+                    rig.tick_with(&mut talk, 1_300);
+                    assert!(!rig.voice.busy());
+                    assert_eq!(rig.runner.recordings, expected);
                 }
             }
         }
-    }
-}
-
-#[test]
-fn disputed_warm_release_admits_only_when_covered() {
-    for required in [212, 214] {
-        let (mut rig, mut talk) = primed(true);
-        let mut raw = RawPath::new();
-        raw.read(&rig, 121, &[]);
-        raw.read(&rig, 125, &[]);
-        raw.held.set(true);
-        raw.read(&rig, 140, &[Report::Down]);
-        raw.read(&rig, 212, &[]);
-        talk.requirements.push((rig.at(140), rig.at(required)));
-        raw.held.set(false);
-        raw.read(&rig, 216, &[]);
-        rig.tick_with(&mut talk, 216);
-        raw.read(&rig, 220, &[]);
-        rig.tick_with(&mut talk, 220);
-        let presses = talk.presses;
-        raw.read(&rig, 224, &[Report::Up]);
-        rig.tick_with(&mut talk, 224);
-        assert_eq!(talk.presses, presses + usize::from(required == 212));
-        rig.tick_with(&mut talk, 1_300);
-        assert!(!rig.voice.busy());
-        assert!(rig.runner.recordings.is_empty());
     }
 }
 
