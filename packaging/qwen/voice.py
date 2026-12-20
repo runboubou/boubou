@@ -1423,7 +1423,7 @@ class Unsettled(RuntimeError):
 
 
 class Abandoned(Exception):
-    """The client left before recognition started."""
+    """The client left before recognition completed."""
 
 
 def register_idle(app, wait_for_idle):
@@ -1519,12 +1519,13 @@ def register_transcriptions(app, transcribe, *, invalid, departed, max_file_byte
 
             watcher = asyncio.create_task(watch())
             try:
-                # Recognition is one call with no progress to watch. Its thread cannot be stopped,
-                # and answering early would let another request or a Realtime visit share the
-                # recognizer.
+                # Native recognition cannot be stopped; its worker retains ownership until it returns.
                 return await asyncio.to_thread(transcribe, file.file, wanted, left)
             except Abandoned:
                 return departed()
+            except asyncio.CancelledError:
+                left.set()
+                raise
             finally:
                 watcher.cancel()
         finally:
@@ -1802,7 +1803,20 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle):
         return response
 
 
-def read_aloud():
+def split_at_pauses(samples, longest=40 * 16000, search=10 * 16000, pause=4800):
+    """Yield ordered views cut at the quietest interval near each balanced boundary."""
+    import numpy as np
+
+    while len(samples) > longest:
+        end = len(samples) // -(-len(samples) // longest)
+        power = np.cumsum(np.square(samples[end - search:end], dtype=np.float64))
+        cut = end - search + int(np.argmin(power[pause:] - power[:-pause])) + pause // 2
+        yield samples[:cut]
+        samples = samples[cut:]
+    yield samples
+
+
+def read_aloud(*, whisper_model=None):
     """Add OpenAI's requests for speech from text, POST /v1/audio/speech, and for text from
     speech, POST /v1/audio/transcriptions, to the pipeline's server.
 
@@ -1881,6 +1895,34 @@ def read_aloud():
         voice = next(handler for handler in unit.handlers
                      if getattr(handler, "queue_out", None) is unit.output_queue)
         ears = next(handler for handler in unit.handlers if isinstance(handler, BaseSTTHandler))
+        reader = ears
+        tiny = False
+        if whisper_model is not None:
+            from copy import copy
+            from speech_to_speech.STT.whisper_stt_handler import WhisperSTTHandler
+
+            tiny = isinstance(ears, WhisperSTTHandler) and ears.model.name_or_path == whisper_model
+            if tiny:
+                reader = copy(ears)
+                reader.gen_kwargs = dict(ears.gen_kwargs, max_new_tokens=ears.model.config.max_target_positions - 4,
+                                         force_unique_generate_call=True)
+                reader.processor = copy(ears.processor)
+                batch_decode = ears.processor.batch_decode
+
+                def completed(ids, *args, **kwargs):
+                    eos = ears.model.generation_config.eos_token_id
+                    if not len(ids) or not len(ids[0]) or int(ids[0][-1]) != eos:
+                        raise RuntimeError("Recognition did not finish.")
+                    return batch_decode(ids, *args, **kwargs)
+
+                reader.processor.batch_decode = completed
+                live_process = ears.process
+
+                def live(*args, **kwargs):
+                    with turn:
+                        yield from live_process(*args, **kwargs)
+
+                ears.process = live
 
         readings = count()
 
@@ -2033,13 +2075,16 @@ def read_aloud():
             samples = decode(recording, left)
             if not isinstance(samples, np.ndarray):
                 return samples
-            silent = _silent(samples)
-            # Parakeet and MLX Whisper log a failed recognition and return empty text.
-            errors = []
+            failed_log = False
             listener = logging.Handler(logging.ERROR)
-            # A Realtime session can claim the unit meanwhile and log on the same logger from its own thread.
             caller = threading.get_ident()
-            listener.emit = lambda record: record.thread == caller and errors.append(record)
+
+            def record_error(record):
+                nonlocal failed_log
+                if record.thread == caller:
+                    failed_log = True
+
+            listener.emit = record_error
             log = logging.getLogger(type(ears).__module__)
             wait_for_idle(unit, left)
             if left.is_set():
@@ -2048,28 +2093,46 @@ def read_aloud():
                 take_turn(unit)
             except Unsettled:
                 return unsettled()
+            texts, languages = [], []
             log.addHandler(listener)
             try:
-                heard = [] if silent else list(ears.process(VADAudio(audio=samples, mode="final")))
+                if tiny:
+                    reader.last_language = reader.start_language if reader.start_language != "auto" else None
+                parts = split_at_pauses(samples, longest=30 * 16000, search=6 * 16000) if tiny else (samples,)
+                for part in parts:
+                    if left.is_set():
+                        raise Abandoned
+                    if _silent(part):
+                        continue
+                    failed_log = False
+                    with console.capture():
+                        heard = list(reader.process(VADAudio(audio=part, mode="final")))
+                    if left.is_set():
+                        raise Abandoned
+                    failed = any(isinstance(said, TranscriptionFailure) for said in heard)
+                    heard = [said for said in heard if isinstance(said, Transcription)]
+                    text = heard[-1].text.strip() if heard else ""
+                    if failed or (tiny and not heard) or (failed_log and not text):
+                        raise RuntimeError("Recognition failed.")
+                    if text:
+                        texts.append(text)
+                    if heard and (text or not tiny):
+                        languages.append((heard[-1].language_code or "").removesuffix("-auto"))
+                text = " ".join(texts)
+            except Abandoned:
+                raise
             except Exception:
-                heard = None
+                return invalid(None, "Recognition failed. Check the speech recognizer before trying again.",
+                               "inference_failed", 500)
             finally:
                 log.removeHandler(listener)
                 turn.release()
-            if heard is not None:
-                failed = any(isinstance(said, TranscriptionFailure) for said in heard)
-                heard = [said for said in heard if isinstance(said, Transcription)]
-                text = heard[-1].text.strip() if heard else ""
-            # A failed recognition is not silence.
-            if heard is None or failed or errors and not text:
-                return invalid(None, "Recognition failed. Check the speech recognizer before trying again.",
-                               "inference_failed", 500)
             if response_format == "text":
                 return PlainTextResponse(text)
             if response_format == "json":
                 return {"text": text}
             # Without segments: a client that filters them by confidence would drop the text.
-            language = (heard[-1].language_code or "").removesuffix("-auto") if heard else ""
+            language = languages[0] if languages and all(code == languages[0] for code in languages) else ""
             return {"task": "transcribe", "language": language,
                     "duration": round(len(samples) / 16000, 3), "text": text}
 
@@ -2119,7 +2182,8 @@ def run(command, model, cache, manifest, *extra, prepare=None):
         wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None))
         set_spoken_rules()
         end_input_on_request()
-        read_aloud()
+        whisper_model = option(options, "--stt-model-name") if option(options, "--stt") == "whisper" else None
+        read_aloud(whisper_model=whisper_model)
         # Upstream sets this to its package directory during import.
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
         with provider:

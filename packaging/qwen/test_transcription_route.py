@@ -3,7 +3,11 @@
 import asyncio
 import importlib.util
 import io
+import logging
+import sys
 import threading
+import types
+from contextlib import contextmanager, nullcontext
 import unittest
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +17,7 @@ from unittest.mock import Mock, patch
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
+import soxr
 
 spec = importlib.util.spec_from_file_location("voice", Path(__file__).with_name("voice.py"))
 voice = importlib.util.module_from_spec(spec)
@@ -297,6 +302,245 @@ class PrivateTranscriptionApp(unittest.TestCase):
             self.assertEqual(first.result(timeout=5), {"text": "ok"})
             with self.assertRaises(voice.Abandoned):
                 second.result(timeout=5)
+
+
+class FullServiceTranscription(unittest.TestCase):
+    @contextmanager
+    def service(self, *, match=True, whisper=True):
+        import numpy as np
+
+        class BaseSTTHandler:
+            pass
+
+        class Transcription:
+            def __init__(self, text, language_code="en-auto"):
+                self.text, self.language_code = text, language_code
+
+        class TranscriptionFailure:
+            pass
+
+        class VADAudio:
+            def __init__(self, audio, mode):
+                self.audio, self.mode = audio, mode
+
+        class Processor:
+            def batch_decode(self, ids, **kwargs):
+                return [" marker "]
+
+        class WhisperSTTHandler(BaseSTTHandler):
+            def __init__(self):
+                self.model = types.SimpleNamespace(
+                    name_or_path="tiny" if match else "other",
+                    config=types.SimpleNamespace(max_target_positions=448),
+                    generation_config=types.SimpleNamespace(eos_token_id=99))
+                self.processor = Processor()
+                self.gen_kwargs = {"max_new_tokens": 128, "language": "en"}
+                self.start_language = self.last_language = "en"
+                self.calls, self.outcomes = [], []
+
+            def process(self, item):
+                self.calls.append((item.audio.copy(), dict(self.gen_kwargs)))
+                outcome = self.outcomes.pop(0) if self.outcomes else "ok"
+                if isinstance(outcome, tuple):
+                    entered, release = outcome
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("test timed out")
+                    outcome = "ok"
+                if outcome == "raise":
+                    raise RuntimeError("private diagnostic")
+                if outcome == "failure":
+                    yield TranscriptionFailure()
+                    return
+                if outcome == "missing":
+                    return
+                if outcome == "log":
+                    logging.getLogger(type(self).__module__).error("private diagnostic")
+                    yield Transcription(" ")
+                    return
+                if outcome == "other_log":
+                    thread = threading.Thread(target=logging.getLogger(type(self).__module__).error,
+                                              args=("other thread",))
+                    thread.start()
+                    thread.join()
+                ids = np.array([[1] * 130 + ([99] if outcome != "eos" else [98])])
+                text = self.processor.batch_decode(ids)[0]
+                if outcome in ("first", "middle", "last"):
+                    text = f" {outcome} repeat "
+                yield Transcription(text, "fr-auto" if outcome == "middle" else "en-auto")
+
+        class OtherHandler(BaseSTTHandler):
+            def __init__(self):
+                self.calls = []
+
+            def process(self, item):
+                self.calls.append((item.audio.copy(), {}))
+                yield Transcription(" other ")
+
+        class TTSInput:
+            pass
+
+        class Qwen3TTSHandler:
+            pass
+
+        modules = {}
+        def module(name, **attrs):
+            obj = types.ModuleType(name)
+            obj.__dict__.update(attrs)
+            modules[name] = obj
+            return obj
+
+        for name in ("speech_to_speech", "speech_to_speech.api", "speech_to_speech.api.openai_realtime",
+                     "speech_to_speech.pipeline", "speech_to_speech.STT", "speech_to_speech.TTS"):
+            module(name).__path__ = []
+        server = module("speech_to_speech.api.openai_realtime.server",
+                        create_app=lambda **kwargs: FastAPI())
+        module("speech_to_speech.api.openai_realtime.utils", StreamingPcm16Resampler=object)
+        module("speech_to_speech.pipeline.console", console=types.SimpleNamespace(capture=nullcontext))
+        module("speech_to_speech.pipeline.events", ResponseFailedEvent=type("ResponseFailedEvent", (), {}))
+        module("speech_to_speech.pipeline.messages", AUDIO_RESPONSE_DONE=b"", EndOfResponse=type("EndOfResponse", (), {}),
+               Transcription=Transcription, TranscriptionFailure=TranscriptionFailure, TTSInput=TTSInput,
+               VADAudio=VADAudio)
+        module("speech_to_speech.STT.base_stt_handler", BaseSTTHandler=BaseSTTHandler)
+        module("speech_to_speech.STT.whisper_stt_handler", WhisperSTTHandler=WhisperSTTHandler)
+        module("speech_to_speech.TTS.qwen3_tts_handler", Qwen3TTSHandler=Qwen3TTSHandler)
+        module("nltk", sent_tokenize=lambda text: [text])
+        ears = WhisperSTTHandler() if whisper else OtherHandler()
+        output = object()
+        mouth = types.SimpleNamespace(queue_out=output, process=lambda item: iter(()))
+        unit = types.SimpleNamespace(handlers=[ears, mouth], output_queue=output, session=None)
+        with patch.dict(sys.modules, modules), patch.dict("os.environ", {}, clear=False):
+            voice.read_aloud(whisper_model="tiny")
+            app = server.create_app(pool=[unit])
+            with TestClient(app) as client:
+                yield client, ears
+
+    @staticmethod
+    def post(client, samples, fmt="json", rate=16000):
+        import soundfile
+        data = io.BytesIO()
+        soundfile.write(data, samples, rate, format="WAV", subtype="PCM_16")
+        return client.post("/v1/audio/transcriptions", files={"file": ("sample.wav", data.getvalue())},
+                           data={"response_format": fmt})
+
+    def test_windows_formats_silence_and_limits(self):
+        import numpy as np
+
+        with self.service() as (client, ears):
+            original = ears.processor
+            for size in (30 * 16000 - 1, 30 * 16000, 30 * 16000 + 1, 36 * 16000,
+                         42 * 16000, 60 * 16000 + 160, 600 * 16000):
+                ears.calls.clear()
+                samples = np.full(size, 0.125, dtype=np.float32)
+                response = self.post(client, samples, "verbose_json")
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["duration"], round(size / 16000, 3))
+                self.assertEqual(response.json()["language"], "en")
+                self.assertEqual(response.json()["text"], " ".join(["marker"] * len(ears.calls)))
+                self.assertTrue(np.array_equal(np.concatenate([c[0] for c in ears.calls]), samples))
+                self.assertTrue(all(len(c[0]) <= 30 * 16000 and c[1]["max_new_tokens"] == 444
+                                    and c[1]["force_unique_generate_call"] for c in ears.calls))
+            self.assertEqual(ears.gen_kwargs["max_new_tokens"], 128)
+            self.assertIs(ears.processor, original)
+            list(ears.process(types.SimpleNamespace(audio=np.ones(10), mode="final")))
+            self.assertEqual(ears.calls[-1][1], {"max_new_tokens": 128, "language": "en"})
+            ears.calls.clear()
+            samples = np.zeros(36 * 16000, np.float32)
+            samples[30 * 16000:] = 1 / 32768
+            response = self.post(client, samples, "text")
+            self.assertEqual(response.text, "marker")
+            self.assertTrue(all(np.any(call[0]) for call in ears.calls))
+            ears.calls.clear()
+            for rate in (2000, 16000):
+                response = self.post(client, np.zeros(600 * rate + 1, np.float32), rate=rate)
+                self.assertEqual((response.status_code, response.json()["error"]["code"]), (413, "audio_too_long"))
+                self.assertFalse(ears.calls)
+
+    def test_sparse_markers_resampling_and_language_disagreement(self):
+        import numpy as np
+
+        with self.service() as (client, ears):
+            samples = np.zeros(600 * 16000, np.float32)
+            for start in (0, 300, 594):
+                samples[start * 16000:(start + 6) * 16000] = 1 / 32768
+            ears.outcomes[:] = ["first", "middle", "last"]
+            result = self.post(client, samples, "verbose_json")
+            self.assertEqual(result.json(), {"task": "transcribe", "language": "", "duration": 600.0,
+                                             "text": "first repeat middle repeat last repeat"})
+            self.assertEqual(len(ears.calls), 3)
+            ears.calls.clear()
+            stereo = np.full((42 * 8000, 2), 0.125, np.float32)
+            result = self.post(client, stereo, rate=8000)
+            self.assertEqual(result.json(), {"text": "marker marker"})
+            joined = np.concatenate([call[0] for call in ears.calls])
+            self.assertEqual(len(joined), 42 * 16000)
+            self.assertTrue(np.allclose(joined[1000:-1000], 0.125, atol=1e-4))
+
+    def test_late_failures_are_atomic_and_next_file_succeeds(self):
+        import numpy as np
+
+        with self.service() as (client, ears):
+            samples = np.full(42 * 16000, 0.125, np.float32)
+            for failure in ("raise", "failure", "missing", "log", "eos"):
+                ears.calls.clear()
+                ears.outcomes[:] = ["ok", failure]
+                result = self.post(client, samples)
+                self.assertEqual(result.status_code, 500)
+                self.assertEqual(result.json()["error"]["code"], "inference_failed")
+                self.assertNotIn("marker", result.text)
+                self.assertNotIn("private", result.text)
+                self.assertEqual(len(ears.calls), 2)
+                ears.outcomes[:] = ["other_log"]
+                self.assertEqual(self.post(client, samples[:1600]).json(), {"text": "marker"})
+            ears.outcomes[:] = ["first", "middle"]
+            response = self.post(client, samples, "text")
+            self.assertEqual(response.text, "first repeat middle repeat")
+
+    def test_departure_during_a_window_keeps_ownership_until_return(self):
+        import numpy as np
+        import soundfile
+
+        with self.service() as (client, ears), patch.object(voice, "IDLE_PATIENCE", 0):
+            entered, release = threading.Event(), threading.Event()
+            ears.outcomes[:] = ["ok", (entered, release)]
+            audio = io.BytesIO()
+            soundfile.write(audio, np.full(60 * 16000, 0.125, np.float32), 16000,
+                            format="WAV", subtype="PCM_16")
+            body = (b'--boundary\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
+                    b'Content-Type: audio/wav\r\n\r\n' + audio.getvalue() + b'\r\n--boundary--\r\n')
+
+            async def exercise():
+                incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+                scope = {"type": "http", "method": "POST", "path": "/v1/audio/transcriptions",
+                         "query_string": b"", "headers": [(b"content-type", b"multipart/form-data; boundary=boundary")],
+                         "asgi": {"spec_version": "2.3"}}
+                incoming.put_nowait({"type": "http.request", "body": body})
+                task = asyncio.create_task(client.app(scope, incoming.get, outgoing.put))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    incoming.put_nowait({"type": "http.disconnect"})
+                    self.assertEqual((await asyncio.to_thread(client.get, "/private/idle")).status_code, 503)
+                finally:
+                    release.set()
+                await asyncio.wait_for(task, 5)
+                self.assertEqual((await outgoing.get())["status"], 400)
+                self.assertEqual((await asyncio.to_thread(client.get, "/private/idle")).status_code, 204)
+
+            asyncio.run(exercise())
+            self.assertEqual(len(ears.calls), 2)
+            self.assertEqual(self.post(client, np.full(1600, 0.125, np.float32)).json(), {"text": "marker"})
+
+    def test_other_handlers_and_overridden_models_remain_single_call(self):
+        import numpy as np
+
+        for match, whisper in ((False, True), (True, False)):
+            with self.service(match=match, whisper=whisper) as (client, ears):
+                response = self.post(client, np.full(42 * 16000, 0.125, np.float32))
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(ears.calls), 1)
+                self.assertEqual(len(ears.calls[0][0]), 42 * 16000)
+                if whisper:
+                    self.assertEqual(ears.calls[0][1]["max_new_tokens"], 128)
 
 
 if __name__ == "__main__":
