@@ -156,6 +156,9 @@ pub(crate) struct Server {
     child: Child,
     output: Arc<Mutex<Option<VecDeque<String>>>>,
     readers: Vec<thread::JoinHandle<()>>,
+    /// Every process of the runner was told to exit, by force if needed. Its group number may
+    /// belong to others from then on, so nothing is signalled again.
+    stopped: bool,
 }
 
 impl Server {
@@ -373,6 +376,7 @@ exec "$@" </dev/null
             child,
             output,
             readers,
+            stopped: false,
         };
         let deadline = Instant::now() + patience;
         progress.status(&format!(
@@ -505,23 +509,89 @@ exec "$@" </dev/null
     }
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
+impl Server {
+    /// Ends the runner and every process it started, by force if needed. Fails if it cannot
+    /// confirm that they are gone.
+    pub(super) fn stop(&mut self) -> Result<()> {
+        // Release the port first: from now on the gateway reports the runner as unavailable.
+        self.channel = None;
         // Keep the lifetime pipe open during orderly shutdown so the EOF watcher
         // does not bypass SIGTERM. Stop descendants even if the group leader exited.
-        let group = -(self.child.id() as libc::pid_t);
-        unsafe { libc::kill(group, libc::SIGTERM) };
+        let group = self.child.id() as libc::pid_t;
+        unsafe { libc::kill(-group, libc::SIGTERM) };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                unsafe { libc::kill(group, libc::SIGKILL) };
-                return;
-            }
+        while Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
             thread::sleep(Duration::from_millis(50));
         }
-        unsafe { libc::kill(group, libc::SIGKILL) };
-        let _ = self.child.wait();
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        self.stopped = true;
+        let deadline = Instant::now() + EXITING;
+        loop {
+            if matches!(self.child.try_wait(), Ok(Some(_))) && group_gone(group) {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Some processes of the voice runner did not exit."
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if !self.stopped
+            && let Err(error) = self.stop()
+        {
+            eprintln!("{error}\r");
+        }
+    }
+}
+
+/// How long processes can take to exit after SIGKILL. Native threads can hold on to the model's
+/// memory for a moment.
+const EXITING: Duration = Duration::from_secs(3);
+
+/// Whether no process of this group still runs. Only a clear answer counts: macOS can refuse to
+/// signal a group whose last members are about to disappear.
+fn group_gone(group: libc::pid_t) -> bool {
+    if unsafe { libc::kill(-group, 0) } != 0 {
+        return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    #[cfg(target_os = "linux")]
+    return only_zombies(group);
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// In a container, PID 1 may never collect the processes that the runner left behind. They have
+/// exited once no thread is left: the main thread can be a zombie while others still run.
+#[cfg(target_os = "linux")]
+fn only_zombies(group: libc::pid_t) -> bool {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut found = false;
+    for process in processes.flatten() {
+        let Ok(stat) = std::fs::read_to_string(process.path().join("stat")) else {
+            continue;
+        };
+        // The name, in parentheses, can contain spaces and parentheses.
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<_> = fields.split_whitespace().collect();
+        if fields.get(2).and_then(|field| field.parse().ok()) != Some(group) {
+            continue;
+        }
+        let threads = fields.get(17).and_then(|field| field.parse::<u32>().ok());
+        if !matches!(fields[0], "Z" | "X") || threads.is_none_or(|threads| threads > 1) {
+            return false;
+        }
+        found = true;
+    }
+    found
 }
 
 pub(crate) struct Session {
@@ -1063,6 +1133,7 @@ with listener.accept()[0]:
             child,
             output: Arc::default(),
             readers: Vec::new(),
+            stopped: false,
         });
         // EOF proves the descendant stopped running even under a PID 1 that never reaps it.
         let (send, receive) = std::sync::mpsc::channel();
@@ -1075,6 +1146,96 @@ with listener.accept()[0]:
         }
         assert_eq!(result.unwrap().unwrap(), 0);
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn stopping_a_runner_confirms_that_every_process_is_gone() {
+        let mut command = Server::command("python3");
+        // Takes a second to stop, and leaves a process that ignores SIGTERM.
+        command.args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+import os, signal, socket, subprocess, sys, time
+os.close(int(os.environ.pop("BOUBOU_RUNNER_FD")))
+listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
+left = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(flush=True); time.sleep(60)"
+child = subprocess.Popen([sys.executable, "-I", "-c", left], stdout=subprocess.PIPE)
+child.stdout.readline()
+def stop(*_):
+    time.sleep(1)
+    os._exit(0)
+signal.signal(signal.SIGTERM, stop)
+listener.listen()
+with listener.accept()[0] as peer:
+    peer.recv(1024)
+    peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
+while True:
+    time.sleep(1)
+"#,
+        ]);
+        let mut server =
+            Server::start_transcription(command, Duration::from_secs(5), &AtomicBool::new(false))
+                .unwrap();
+        let reservation = Arc::downgrade(&server.channel().unwrap().socket);
+        let group = server.child.id() as libc::pid_t;
+        assert!(!group_gone(group));
+        let stopping = thread::spawn(move || {
+            server.stop().unwrap();
+            server
+        });
+        // The gateway knows at once, while the runner still has time to finish.
+        let deadline = Instant::now() + Duration::from_millis(700);
+        while reservation.strong_count() > 0 {
+            assert!(Instant::now() < deadline, "still reserved");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!group_gone(group) && !stopping.is_finished());
+        let server = stopping.join().unwrap();
+        assert!(group_gone(group) && server.stopped);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_is_gone_only_when_its_last_thread_is() {
+        // The main thread exits and leaves another one running.
+        let mut child = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import ctypes, sys, threading, time
+threading.Thread(target=time.sleep, args=[60]).start()
+print(flush=True)
+ctypes.CDLL(None).pthread_exit(None)",
+            ])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let group = child.id() as libc::pid_t;
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut String::new())
+            .unwrap();
+        let state = || {
+            let stat = std::fs::read_to_string(format!("/proc/{group}/stat")).unwrap();
+            stat.rsplit_once(") ").unwrap().1[..1].to_owned()
+        };
+        let until = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&|| state() == "Z");
+        assert!(!group_gone(group));
+        // Finished, but nobody has collected it.
+        unsafe { libc::kill(group, libc::SIGKILL) };
+        until(&|| group_gone(group));
+        assert_eq!(state(), "Z");
+        child.wait().unwrap();
+        assert!(group_gone(group));
     }
 
     #[test]
@@ -1448,6 +1609,7 @@ time.sleep(20)
                     child: Command::new("sleep").arg("15").process_group(0).spawn()?,
                     output: Arc::default(),
                     readers: Vec::new(),
+                    stopped: false,
                 };
                 let (wire, _page) = UnixStream::pair()?;
                 wire.set_read_timeout(Some(Duration::from_millis(10)))?;
@@ -1500,6 +1662,7 @@ time.sleep(20)
             child,
             output: Arc::default(),
             readers: Vec::new(),
+            stopped: false,
         };
         server.session(false, &AtomicBool::new(false)).unwrap();
         runner.join().unwrap();
