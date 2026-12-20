@@ -114,6 +114,7 @@ impl Keyboard {
                 away: !grant.allows(now, front),
                 down: during(&self.down, self.at),
                 skipped: 0,
+                checking_release: false,
                 pending: None,
                 before: now,
                 after: now,
@@ -192,6 +193,7 @@ fn rig(
                 away: true,
                 down: false,
                 skipped: 0,
+                checking_release: false,
                 pending: None,
                 before: base,
                 after: base,
@@ -271,6 +273,87 @@ impl Rig {
     fn sent(&self) -> usize {
         self.runner.recordings.len()
     }
+}
+
+#[test]
+fn raw_disagreement_defers_desktop_speech_until_agreement() {
+    struct RawKey {
+        reports: Rc<RefCell<VecDeque<Report>>>,
+        held: Rc<Cell<bool>>,
+    }
+    impl raw::Keyboard for RawKey {
+        fn start(&mut self) -> bool {
+            true
+        }
+        fn stop(&mut self) -> bool {
+            true
+        }
+        fn held(&self) -> bool {
+            self.held.get()
+        }
+        fn take(&mut self) -> Option<raw::Message> {
+            self.reports.borrow_mut().pop_front().map(Into::into)
+        }
+    }
+
+    let mut rig = rig(&[], &ALWAYS, |_| Ok(()));
+    rig.status(0);
+    rig.tick(0);
+    let (link, grant) = rig.keyboard.borrow().started.clone().unwrap();
+    let reports = Rc::new(RefCell::new(VecDeque::new()));
+    let held = Rc::new(Cell::new(false));
+    let mut reader = Reader::new(RawKey {
+        reports: Rc::clone(&reports),
+        held: Rc::clone(&held),
+    });
+    let mut gate = Gate::new();
+    let mut previous = None;
+    let base = rig.base;
+    let mut read = |at, report| {
+        if let Some(report) = report {
+            reports.borrow_mut().push_back(report);
+        }
+        let now = base + ms(at);
+        let sample = reader
+            .read(&mut || grant.allows(now, || Some(PROGRAM)))
+            .unwrap();
+        let sample = Sample {
+            before: now,
+            after: now,
+            ..sample
+        };
+        assert!(gate.step(sample, previous, &mut |key| link.send(key)));
+        previous = Some(now);
+    };
+    read(4, None);
+    read(8, None);
+    held.set(true);
+    read(100, Some(Report::Down));
+    read(104, None);
+    held.set(false);
+    read(108, None);
+    rig.speech
+        .tick(
+            &mut rig.game,
+            &mut rig.runner,
+            &mut rig.sink,
+            rig.base + ms(108),
+        )
+        .unwrap();
+    assert_eq!(rig.opens.get(), 0);
+    assert!(!rig.game.open);
+    held.set(true);
+    read(112, None);
+    rig.speech
+        .tick(
+            &mut rig.game,
+            &mut rig.runner,
+            &mut rig.sink,
+            rig.base + ms(112),
+        )
+        .unwrap();
+    assert_eq!(rig.opens.get(), 1);
+    assert!(rig.game.open);
 }
 
 #[test]
@@ -765,6 +848,7 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
                         away: !keys.counts(),
                         down,
                         skipped: 0,
+                        checking_release: false,
                         pending: None,
                         before: now,
                         after: now,

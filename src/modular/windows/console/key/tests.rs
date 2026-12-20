@@ -11,6 +11,7 @@ fn sample(base: Instant, at: Duration, eligible: bool, down: bool) -> Sample {
         away: !eligible,
         down,
         skipped: 0,
+        checking_release: false,
         pending: None,
         before: base + at - us(10),
         after: base + at + us(10),
@@ -57,10 +58,29 @@ impl Run {
             .iter()
             .filter_map(|key| match key {
                 Key::Edge(edge) => Some(*edge),
-                Key::Through(_) | Key::Away | Key::Skipped { .. } => None,
+                Key::Through(_) | Key::CheckingRelease(_) | Key::Away | Key::Skipped { .. } => None,
             })
             .collect()
     }
+}
+
+#[test]
+fn parked_disagreement_survives_rechecks_and_recovers() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    assert!(link.send(Key::Edge(Edge::Press(base))));
+    assert!(link.send(Key::Through(base + us(10))));
+    assert!(link.send(Key::CheckingRelease(base + us(10))));
+    for _ in 0..3 {
+        let down = keys.pressed(base + us(20)).unwrap();
+        assert_eq!(down.through, None);
+        assert_eq!(keys.through(), Through::Until(base));
+    }
+    assert!(link.send(Key::Through(base + us(30))));
+    assert_eq!(
+        keys.pressed(base + us(30)).unwrap().through,
+        Some(base + us(30))
+    );
 }
 
 #[test]
@@ -147,7 +167,7 @@ fn autorepeat_never_makes_edges() {
         .iter()
         .filter_map(|key| match key {
             Key::Through(at) => Some(*at),
-            Key::Edge(_) | Key::Away | Key::Skipped { .. } => None,
+            Key::Edge(_) | Key::CheckingRelease(_) | Key::Away | Key::Skipped { .. } => None,
         })
         .collect();
     assert_eq!(through.len(), 99);
@@ -234,6 +254,7 @@ fn a_stall_inside_a_read_while_down_is_lost() {
         away: false,
         down: true,
         skipped: 0,
+        checking_release: false,
         pending: None,
         before: previous + POLL,
         after: previous + POLL + MAX_GAP,
@@ -341,6 +362,7 @@ fn watch_measures_the_gap_from_the_read_before() {
                 away: false,
                 down,
                 skipped: 0,
+                checking_release: false,
                 pending: None,
                 before: base + Duration::from_millis(at),
                 after: base + Duration::from_millis(at + 10),
@@ -352,6 +374,40 @@ fn watch_measures_the_gap_from_the_read_before() {
     assert!(matches!(
         seen[..],
         [Edge::Press(_), Edge::Release(_), Edge::Press(_), Edge::Lost]
+    ));
+}
+
+#[test]
+fn watch_keeps_disagreement_cadence_and_enforces_gap() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    let mut reads = 0;
+    let mut sleeps = Vec::new();
+    watch(
+        || {
+            let (at, down, checking) = match reads {
+                0 => (4, false, false),
+                1 => (8, true, false),
+                2 => (108, true, true),
+                3 => (212, true, true),
+                _ => return None,
+            };
+            reads += 1;
+            let mut value = sample(base, Duration::from_millis(at), true, down);
+            value.checking_release = checking;
+            Some(value)
+        },
+        |period| sleeps.push(period),
+        &link,
+    );
+    assert_eq!(sleeps, [POLL, POLL, POLL, BLOCKED_POLL]);
+    assert!(matches!(
+        keys.edge(base + Duration::from_secs(1)),
+        Some(Edge::Press(_))
+    ));
+    assert!(matches!(
+        keys.edge(base + Duration::from_secs(1)),
+        Some(Edge::Lost)
     ));
 }
 
@@ -548,7 +604,7 @@ fn cold_lookahead_stops_at_the_first_end_and_replays_its_marks() {
     assert!(link.send(Key::Through(base + us(30))));
     assert!(link.send(Key::Through(base + us(20))));
     let down = keys.pressed(base + us(10)).unwrap();
-    assert_eq!(down.through, base + us(10));
+    assert_eq!(down.through, Some(base + us(10)));
     assert!(!down.resumed);
     assert_eq!(keys.through(), Through::Until(base));
     assert!(keys.pressed(base + us(40)).unwrap().resumed);

@@ -177,6 +177,7 @@ impl<K: Keyboard> Reader<K> {
             eligible: known && meant,
             away: !meant,
             down: self.down,
+            checking_release: known && meant && self.up_reads != 0,
             skipped,
             pending,
             before,
@@ -268,9 +269,8 @@ impl<K: Keyboard> Reader<K> {
         self.up_reads = 0;
     }
 
-    /// False once a release went unreported, such as one another app's hook
-    /// swallowed. A key state that never showed this hold says nothing about
-    /// it.
+    /// False once a release went unreported. Earlier mismatches keep the hold
+    /// alive but do not confirm it. A state that never showed down says nothing.
     fn check_release(&mut self) -> bool {
         let held = self.down && self.keyboard.held();
         self.seen_down |= held;

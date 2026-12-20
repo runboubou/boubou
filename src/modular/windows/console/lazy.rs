@@ -121,7 +121,7 @@ where
         if !checked.resumed {
             return false;
         }
-        let covered = waiting.covered(now, Some(checked.through));
+        let covered = waiting.covered(now, checked.through);
         let immediate = !resumed && waiting.required == Some(waiting.press);
         if covered && (!waiting.expired(now) || immediate) {
             return true;

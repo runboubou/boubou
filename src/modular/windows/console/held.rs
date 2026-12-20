@@ -36,6 +36,10 @@ pub(in crate::windows) trait Hands {
     fn down_through(&self) -> Option<Instant> {
         None
     }
+    /// Whether the current press can be admitted now.
+    fn ready(&mut self) -> bool {
+        true
+    }
     /// Conservative stream bounds for a press: its start and the press plus
     /// 30 seconds. `None` means the clocks cannot be mapped, and the press gets
     /// no hold.
@@ -330,7 +334,7 @@ impl<H: Hands> Held<H> {
                     waiting.ask(talk);
                     let immediate = waiting.required == Some(press);
                     self.waiting = Some(waiting);
-                    if immediate {
+                    if immediate && self.hands.ready() {
                         cut |= self.start_waiting(talk, runner, sink)?;
                     }
                 }
@@ -342,11 +346,13 @@ impl<H: Hands> Held<H> {
                 Edge::Lost => self.lost(talk, now),
             }
         }
-        let through = self.waiting.map(|waiting| {
-            self.hands
-                .down_through()
-                .unwrap_or(waiting.press)
-                .max(waiting.press)
+        let through = self.waiting.and_then(|waiting| {
+            (waiting.release.is_none() && self.hands.ready()).then(|| {
+                self.hands
+                    .down_through()
+                    .unwrap_or(waiting.press)
+                    .max(waiting.press)
+            })
         });
         cut |= self.resolve(talk, runner, sink, now, through)?;
         if let State::Holding(permit) | State::Released(permit) = &self.state {
