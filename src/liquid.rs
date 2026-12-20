@@ -112,11 +112,12 @@ impl Conversation for Liquid {
     fn finish_audio(&mut self) -> Result<()> {
         ensure!(!self.busy(), "The previous turn is still running");
         ensure!(!self.input.is_empty(), "Cannot submit an empty audio turn");
-        let address = self
+        let channel = self
             .backend
             .as_ref()
             .context("Liquid backend is missing")?
-            .audio_address()?;
+            .audio()?
+            .clone();
         let profile = self.assets.profile;
         let reset_context = self.reset_context;
         let pcm = std::mem::take(&mut self.input);
@@ -129,16 +130,8 @@ impl Conversation for Liquid {
             .name("boubou-liquid-response".into())
             .spawn(move || {
                 let body = request(&pcm, profile, reset_context)?;
-                let client = reqwest::blocking::Client::builder()
-                    .no_proxy()
-                    .connect_timeout(Duration::from_secs(1))
-                    .timeout(Duration::from_secs(120))
-                    .build()?;
-                let response = client
-                    .post(format!("http://{address}/v1/chat/completions"))
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body.to_string())
-                    .send()
+                let response = channel
+                    .post("/v1/chat/completions", body.to_string())
                     .context("Cannot submit the Liquid voice turn")?;
                 ensure!(
                     response.status().is_success(),
@@ -153,7 +146,7 @@ impl Conversation for Liquid {
                         .is_some_and(|value| value.split(';').next() == Some("text/event-stream")),
                     "Liquid returned a response that is not an SSE stream"
                 );
-                read_stream(BufReader::new(response), |output| {
+                read_stream(BufReader::new(response.into_body()), |output| {
                     sender.send(output).map_err(|_| crate::Cancelled.into())
                 })
             })
@@ -882,16 +875,16 @@ http.server.HTTPServer(('127.0.0.1',port),Handler).serve_forever()
             }
             eprintln!("{}: cancellation and reload passed", profile.id);
             finish(&mut chat, &inputs[0]);
-            let address = chat.backend.as_ref().unwrap().audio_address().unwrap();
+            let address = chat.backend.as_ref().unwrap().audio().unwrap().address();
             drop(chat);
-            assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
+            assert!(TcpStream::connect_timeout(&address.into(), Duration::from_secs(1)).is_err());
             let assets = crate::assets::prepare(profile, &cache, true).unwrap();
             let backend = Backend::start(&assets, &cache, &AtomicBool::new(false)).unwrap();
             let mut chat = Liquid::new(assets, cache.clone(), backend);
             finish(&mut chat, &inputs[0]);
-            let address = chat.backend.as_ref().unwrap().audio_address().unwrap();
+            let address = chat.backend.as_ref().unwrap().audio().unwrap().address();
             drop(chat);
-            assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
+            assert!(TcpStream::connect_timeout(&address.into(), Duration::from_secs(1)).is_err());
             eprintln!(
                 "{}: next turn, offline restart and process cleanup passed",
                 profile.id
