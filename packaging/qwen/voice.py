@@ -6,8 +6,11 @@ import os
 import re
 import sys
 from contextlib import nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from typing import NamedTuple
 
 # Upstream's default system prompt with Boubou's name, so the language model does not introduce
 # itself as the model it is.
@@ -29,6 +32,19 @@ def local_module(name):
 
 
 actions = local_module("boubou_actions")
+
+
+class _PreparedCreate(NamedTuple):
+    # Private settings from the resolved probe, and the exact counted provider body.
+    policy: tuple
+    session: object
+    response: object
+    body: dict
+
+
+# Producer scopes (live connection state, prepared create) around the SDK dispatch.
+_prepared_create = ContextVar("prepared_create", default=None)
+_replayed_item = ContextVar("replayed_item", default=None)
 
 
 def pocket(voice):
@@ -393,7 +409,7 @@ def order_replies(unit, link_line=None):
     active = discarded = timer = None
     model_thread = None
     working = 0
-    policy = None
+    policy = prepared = live_chat = None
     local = (getattr(model, "backend", None) == "mlx" or
              (getattr(model, "stream", False) and
               (getattr(model, "checks_call_stream", False) or
@@ -410,7 +426,15 @@ def order_replies(unit, link_line=None):
                                 response_key=item.response_key, cancel_generation=scope.generation)
             else:
                 item._queued_generation = scope.generation
-                actions.snapshot(item, is_out_of_band(item.response), CONTEXT_MARK, EVENT_MARK, link_line is not None)
+                handoff = _prepared_create.get()
+                if (handoff is not None and handoff[0].runtime_config is item.runtime_config
+                        and handoff[0].current_response_key == item.response_key):
+                    _prepared_create.set(None)
+                    actions.latest(item.runtime_config, CONTEXT_MARK, EVENT_MARK, item.turn_id, item.turn_revision)
+                    item._boubou_prepared = handoff[1], item.runtime_config.chat.copy(deep=True)
+                else:
+                    actions.snapshot(item, is_out_of_band(item.response), CONTEXT_MARK, EVENT_MARK,
+                                     link_line is not None)
         enqueue(item, *args, **kwargs)
 
     def stale(generation):
@@ -435,17 +459,21 @@ def order_replies(unit, link_line=None):
                 timer.start()
 
     def interrupt():
+        owner = getattr(unit, "session", None)
+        cleanup = getattr(owner, "_boubou_preparation_cleanup", None)
+        if cleanup is not None and owner.released_at is not None:
+            cleanup()
         with changed:
             cancel()
             start_cleanup(active)
             changed.notify_all()
 
-    def acquire(key, generation):
+    def acquire(key, generation, abandoned=None):
         nonlocal active, model_thread
         with changed:
-            while active is not None and not stale(generation):
+            while active is not None and not stale(generation) and not (abandoned and abandoned.is_set()):
                 changed.wait(0.05)
-            if stale(generation):
+            if stale(generation) or (abandoned and abandoned.is_set()):
                 return False
             active = key
             model_thread = threading.current_thread()
@@ -459,6 +487,21 @@ def order_replies(unit, link_line=None):
                     timer.cancel()
                 active = discarded = timer = None
                 changed.notify_all()
+
+    def prepare_action(probe, generation, abandoned):
+        nonlocal model_thread
+        key = object()
+        if abandoned.is_set() or stale(generation) or not acquire(key, generation, abandoned):
+            return None
+        try:
+            if abandoned.is_set() or stale(generation):
+                return None
+            return actions.resolve(probe)
+        finally:
+            model_thread = None
+            release(key)
+
+    model.prepare_action = prepare_action
 
     def shutdown():
         stop()
@@ -529,12 +572,19 @@ def order_replies(unit, link_line=None):
         # Prompt preparation can outlast the response it belongs to.
         if cancelled():
             return
+        if prepared is not None:
+            active_chat, _, turn, options = args
+            turn = turn.model_copy(update={
+                "runtime_config": turn.runtime_config.model_copy(update={"chat": live_chat}),
+            })
+            args = active_chat, live_chat, turn, options
         if policy is not None:
             tools, choice = policy
             if getattr(model, "backend", None) == "mlx":
                 return (yield from actions.mlx(model, generate, tools, choice, cancelled, *args, **kwargs))
             if local and hasattr(model, "_tool_call"):
-                return (yield from actions.responses(model, generate, tools, choice, cancelled, *args, **kwargs))
+                return (yield from actions.responses(model, generate, tools, choice, cancelled, *args,
+                                                     prepared_body=prepared.body if prepared else None, **kwargs))
             if choice in ("assisted", "required"):
                 raise RuntimeError("The selected provider does not support action decisions")
         return (yield from generate(*args, **kwargs))
@@ -547,7 +597,7 @@ def order_replies(unit, link_line=None):
         return guarded
 
     def reply(request):
-        nonlocal model_thread, policy
+        nonlocal model_thread, policy, prepared, live_chat
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -579,7 +629,16 @@ def order_replies(unit, link_line=None):
             retries, provider.max_retries = provider.max_retries, 0
         try:
             runtime = request.runtime_config
-            policy = actions.resolve(request)
+            handoff = getattr(request, "_boubou_prepared", None)
+            if handoff is None:
+                policy = actions.resolve(request)
+            else:
+                del request._boubou_prepared
+                prepared, admitted_chat = handoff
+                live_chat = runtime.chat
+                policy = prepared.policy
+                request.runtime_config = runtime.model_copy(update={"session": prepared.session, "chat": admitted_chat})
+                request.response = prepared.response
             if cancelled():
                 raise RuntimeError("Cancelled before generation")
             for output in process(request):
@@ -600,7 +659,7 @@ def order_replies(unit, link_line=None):
         finally:
             if isolated:
                 provider.max_retries = retries
-            policy = None
+            policy = prepared = live_chat = None
             model_thread = None
             model.cancel_scope = scope
         if not stopped.is_set():
@@ -750,29 +809,180 @@ def keep_startup_voice(dispatch):
 COUNT_SECONDS = 5
 
 
+class _Preparation(SimpleNamespace):
+    pass
+
+
+def _connection_current(unit, session_id, transport, owner, state):
+    # Some isolated unit fixtures do not create an SDK session owner.
+    return (owner is None or
+            (unit.session is owner and owner.released_at is None
+             and owner.session_id == session_id and owner.transport is transport
+             and unit.service._conns.get(session_id) is state))
+
+
+def _counting_model(unit):
+    # The Responses model that order_replies routes through actions.responses().
+    prompts = getattr(unit, "text_prompt_queue", None)
+    model = next((handler for handler in getattr(unit, "handlers", ())
+                  if prompts is not None and getattr(handler, "queue_in", None) is prompts), None)
+    client = getattr(model, "client", None)
+    if (callable(getattr(type(client), "count_tokens", None)) and getattr(model, "stream", False)
+            and hasattr(model, "_tool_call")):
+        return model
+    return None
+
+
+def _order_preparations(dispatch):
+    import asyncio
+    import logging
+    from collections import deque
+    from openai.types.realtime import ResponseCancelEvent, ResponseCreateEvent
+
+    pending = {}
+
+    async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        key = (id(unit), session_id)
+
+        def connected(entry):
+            return (_connection_current(unit, session_id, transport, entry.owner, entry.state)
+                    and pending.get(key) is entry)
+
+        while (entry := pending.get(key)) is not None:
+            if not connected(entry):
+                return
+            kind = raw.get("type")
+            cancel = None
+            if kind == "response.cancel":
+                try:
+                    cancel = ResponseCancelEvent.model_validate(raw)
+                except ValueError:
+                    pass
+            # One extra slot lets the reader signal a cancellation at the normal cap.
+            if len(entry.waiting) >= (5 if cancel is not None else 4):
+                await asyncio.shield(entry.task)
+                if not connected(entry) and pending.get(key) is not None:
+                    return
+                if not _connection_current(unit, session_id, transport, entry.owner, entry.state):
+                    return
+                continue
+
+            item = SimpleNamespace(raw=raw, action=None, withdrawn=False, admitted=False)
+            reservation = entry.reservation
+            if cancel is not None and reservation is not None:
+                if reservation.admitted:
+                    # The SDK owns an admitted response, including its creation barrier.
+                    if not entry.waiting:
+                        return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+                elif cancel.response_id is None:
+                    if isinstance(reservation, _Preparation):
+                        reservation.abandoned.set()
+                    else:
+                        reservation.withdrawn = True
+                    entry.reservation = None
+                    item.action = "skip"
+                else:
+                    # An unadmitted create has no ID; the SDK ignores supplied IDs.
+                    item.action = "skip"
+            elif kind == "response.create":
+                try:
+                    ResponseCreateEvent.model_validate(raw)
+                except ValueError:
+                    pass
+                else:
+                    if reservation is not None:
+                        item.action = "overlap"
+                    else:
+                        entry.reservation = item
+            entry.waiting.append(item)
+            return
+
+        operation = await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        if not isinstance(operation, _Preparation):
+            return operation
+        state = unit.service._conns.get(session_id)
+        entry = SimpleNamespace(owner=operation.owner, state=state, waiting=deque(),
+                                reservation=operation, current=operation, task=None)
+        pending[key] = entry
+
+        def cleanup():
+            if entry.current is not None:
+                entry.current.abandoned.set()
+            entry.waiting.clear()
+            if pending.get(key) is entry:
+                del pending[key]
+                if entry.owner is not None:
+                    delattr(entry.owner, "_boubou_preparation_cleanup")
+
+        def release():
+            cleanup()
+            if entry.task is not None:
+                entry.task.cancel()
+
+        if entry.owner is not None:
+            entry.owner._boubou_preparation_cleanup = release
+
+        async def run_prepare():
+            current = operation
+            try:
+                while connected(entry):
+                    if isinstance(current, _Preparation):
+                        entry.current = current
+                        await current.run(current)
+                        current.abandoned.set()
+                        if entry.reservation is current:
+                            entry.reservation = None
+                        entry.current = None
+                    if not connected(entry) or not entry.waiting:
+                        return
+                    item = entry.waiting.popleft()
+                    if item.withdrawn or item.action == "skip":
+                        current = None
+                        continue
+                    if item.action == "overlap":
+                        event = unit.service.make_error(
+                            "Cannot create response while another response is in progress or pending.",
+                            "conversation_already_has_active_response")
+                        if isinstance(item.raw.get("event_id"), str):
+                            event.error.event_id = item.raw["event_id"]
+                        await transport.send_events([event])
+                        current = None
+                        continue
+                    token = _replayed_item.set(item)
+                    try:
+                        current = await dispatch(unit, session_id, item.raw, transport, transport_kind=transport_kind)
+                    finally:
+                        _replayed_item.reset(token)
+                    if entry.reservation is item:
+                        entry.reservation = current if isinstance(current, _Preparation) else None
+            finally:
+                cleanup()
+
+        entry.task = asyncio.create_task(run_prepare())
+
+        def report(task):
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logging.getLogger(__name__).warning("Failed to dispatch queued event: %s", type(error).__name__)
+
+        entry.task.add_done_callback(report)
+
+    return route
+
+
 def fit_context(dispatch):
     """Refuse an event whose next model request would not fit the model's context, before the runner
     applies it. Only a model client that can count enables this: the Linux pin's. Others pass through."""
     import asyncio
     import logging
+    import threading
+    from copy import copy, deepcopy
 
     log = logging.getLogger(__name__)
     fields = {"session.update": "session", "conversation.item.create": "item", "response.create": "response"}
     # Session settings that shape the model request or the reply room.
     SHAPES = {"instructions", "tools", "tool_choice", "max_output_tokens", "decision_model", "output_modalities"}
 
-    def counting_model(unit):
-        # The Responses model that order_replies routes through actions.responses().
-        prompts = getattr(unit, "text_prompt_queue", None)
-        model = next((handler for handler in getattr(unit, "handlers", ())
-                      if prompts is not None and getattr(handler, "queue_in", None) is prompts), None)
-        client = getattr(model, "client", None)
-        if (callable(getattr(type(client), "count_tokens", None)) and getattr(model, "stream", False)
-                and hasattr(model, "_tool_call")):
-            return model
-        return None
-
-    def next_request(model, state, kind, raw):
+    def next_request(model, state, kind, raw, *, candidate=False, baseline=None):
         """The request the runner would send next if it applied this event, built on copies.
         None if it would send nothing or refuses the event itself."""
         from openai.types.realtime import (
@@ -786,7 +996,7 @@ def fit_context(dispatch):
         try:
             event = parse.model_validate(raw)
             cfg = state.runtime_config
-            chat = cfg.chat.copy(deep=True)
+            chat = (baseline if baseline is not None else cfg.chat).copy(deep=True)
             if state.in_response or state.response_pending:
                 if kind == "response.create":
                     return None  # The runner refuses a second reply.
@@ -815,7 +1025,7 @@ def fit_context(dispatch):
                     chat = build_active_chat(chat, response)
                 else:
                     for item in getattr(response, "input", None) or []:
-                        add_supported_item(chat, item)
+                        add_supported_item(chat, item.model_copy(deep=True))
                     if chat.has_pending_tool_calls():
                         return None  # The runner refuses a reply that waits for tool results.
             instructions = (response.instructions if response is not None and response.instructions is not None
@@ -823,39 +1033,206 @@ def fit_context(dispatch):
             # A reply speaks unless its own response.create asks for text. For an update or item, the
             # session's choice is the best guess at that reply.
             chosen = response if kind == "response.create" else config.session
+            if candidate:
+                return chat, config, response, instructions
             model._apply_config(chat, instructions, response_wants_audio(chosen))
             return actions.preview(model, chat, config, response, is_out_of_band(response))
         except (ChatItemError, ValueError):
             return None  # Invalid input. The runner and tool negotiation report it as before.
 
+    async def count(model, request):
+        client = model.client
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(
+                lambda: (client.count_tokens(**request), client.context_tokens())), COUNT_SECONDS)
+            return result, None
+        except Exception as error:
+            return None, error
+
+    def overflow(service, raw, param, result, reserve):
+        if result is None:
+            return None
+        tokens, context = result
+        if tokens + reserve <= context:
+            return None
+        event = service.make_error(
+            f"The next model request would need {tokens} tokens plus {reserve} for the reply, but the context "
+            f"holds {context}. Send less, delete earlier items or lower max_output_tokens.", "invalid_request_error")
+        event.error.code, event.error.param = "input_too_long", param
+        if isinstance(raw.get("event_id"), str):
+            event.error.event_id = raw["event_id"]
+        return event
+
+    async def prepare(unit, session_id, raw, transport, transport_kind, model, state, candidate, pending_create):
+        abandoned = pending_create.abandoned
+        from speech_to_speech.utils.utils import response_wants_audio
+
+        service, owner, cfg = unit.service, pending_create.owner, pending_create.cfg
+        chat, _, response, instructions = candidate
+        generation = pending_create.generation
+        decider, reference = pending_create.decider, pending_create.reference
+        settings, handled, baseline = pending_create.settings, pending_create.handled, pending_create.baseline
+        turn, tracker, cursor = pending_create.turn, pending_create.tracker, pending_create.cursor
+
+        def ownership():
+            if (abandoned.is_set() or not _connection_current(unit, session_id, transport, owner, state)
+                    or state.runtime_config is not cfg or unit.cancel_scope.generation != generation):
+                return "gone"
+            current = cfg.chat.copy()
+            if (state.in_response or state.response_pending or state.tool_followup_prefetch_request is not None
+                    or getattr(state, "_boubou_decider", None) is not decider
+                    or getattr(cfg, "_boubou_decider", None) is not reference
+                    or getattr(cfg, "_boubou_handled", {}) != handled or cfg.session != settings
+                    or current.init_chat_message != baseline.init_chat_message or current.buffer != baseline.buffer
+                    or current._pending_tool_calls != baseline._pending_tool_calls
+                    or current._ordered_pending_calls != baseline._ordered_pending_calls
+                    or service.response_input_turn(session_id) != turn
+                    or (tracker.current_turn() if tracker is not None else None) != cursor
+                    or service.speculative_turns is not tracker):
+                return "changed"
+            return "current"
+
+        async def reject(message, code):
+            event = service.make_error(message, "invalid_request_error")
+            event.error.code, event.error.param = code, "response"
+            if isinstance(raw.get("event_id"), str):
+                event.error.event_id = raw["event_id"]
+            await transport.send_events([event])
+
+        async def check_owner():
+            status = ownership()
+            if status == "changed":
+                await reject("The conversation changed while preparing the response.", "invalid_value")
+            return status == "current"
+
+        if not await check_owner():
+            return
+        private = cfg.model_copy(update={"session": settings.model_copy(deep=True), "chat": chat})
+        view = copy(service)
+        view._conns = {session_id: state.model_copy(update={"runtime_config": private})}
+        turn_id, revision, _ = view.response_input_turn(session_id)
+        probe = SimpleNamespace(runtime_config=private, response=response, turn_id=turn_id, turn_revision=revision)
+        actions.snapshot(probe, False, CONTEXT_MARK, EVENT_MARK, False)
+        try:
+            policy = await asyncio.to_thread(model.prepare_action, probe, generation, abandoned)
+        except Exception as error:
+            if not await check_owner():
+                return
+            active = chat.copy()
+            model._apply_config(active, instructions, response_wants_audio(response))
+            body, reserve = actions.preview(model, active, cfg, response, False)
+            result, _ = await count(model, body)
+            if not await check_owner():
+                return
+            event = overflow(service, raw, "response", result, reserve)
+            if event is not None:
+                await transport.send_events([event])
+            else:
+                log.warning("Decision model unavailable: %s", type(error).__name__)
+                await reject("The local decision model is unavailable.", "decision_model_unavailable")
+            return
+        if not await check_owner() or policy is None:
+            return
+
+        active = chat.copy()
+        model._apply_config(active, instructions, response_wants_audio(response))
+        body, reserve = actions.preview(model, active, probe.runtime_config, probe.response, False, selected=policy)
+        result, error = await count(model, body)
+        if not await check_owner():
+            return
+        event = overflow(service, raw, "response", result, reserve)
+        if event is not None:
+            await transport.send_events([event])
+            return
+        if error is not None:
+            log.warning("Applying response.create without a context check: %s", type(error).__name__)
+        prepared = _PreparedCreate(policy, probe.runtime_config.session, probe.response, body)
+        pending_create.admitted = True
+        token = _prepared_create.set((state, prepared))
+        try:
+            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        finally:
+            _prepared_create.reset(token)
+
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        from speech_to_speech.utils.utils import is_out_of_band
+
         kind = raw.get("type")
-        model = counting_model(unit) if kind in fields else None
+        model = _counting_model(unit) if kind in fields else None
+        if (model is not None and kind == "response.create" and getattr(unit, "session", None) is not None
+                and callable(getattr(model, "prepare_action", None))):
+            state = unit.service._state(session_id)
+            cfg = state.runtime_config
+            settings = raw.get("response") or {}
+            try:
+                tools, choice = actions.effective(cfg.session, settings) if isinstance(settings, dict) else ([], None)
+            except ValueError:
+                tools, choice = [], None
+            if (getattr(cfg.session, "decision_model", "disabled") == "enabled"
+                    and tools and choice == "auto" and not state.in_response and not state.response_pending
+                    and state.tool_followup_prefetch_request is None
+                    and "decision_model" not in settings and "decision_model_confirmed" not in settings
+                    and "decision_model_confirmed" not in raw):
+                tracker = unit.service.speculative_turns
+                entry = _Preparation(
+                    abandoned=threading.Event(), admitted=False, task=None,
+                    owner=unit.session, cfg=cfg, generation=unit.cancel_scope.generation,
+                    decider=getattr(state, "_boubou_decider", None),
+                    reference=getattr(cfg, "_boubou_decider", None),
+                    settings=cfg.session.model_copy(deep=True),
+                    handled=deepcopy(getattr(cfg, "_boubou_handled", {})),
+                    baseline=cfg.chat.copy(deep=True), turn=unit.service.response_input_turn(session_id),
+                    tracker=tracker, cursor=tracker.current_turn() if tracker is not None else None,
+                )
+                candidate = next_request(model, state, kind, raw, candidate=True, baseline=entry.baseline)
+                if candidate is not None and not is_out_of_band(candidate[2]):
+
+                    async def run(entry):
+                        try:
+                            await prepare(unit, session_id, raw, transport, transport_kind,
+                                          model, state, candidate, entry)
+                        except Exception as error:
+                            log.warning("Failed to prepare response.create: %s", type(error).__name__)
+                            if (not entry.admitted and not entry.abandoned.is_set()
+                                    and _connection_current(unit, session_id, transport, entry.owner, state)):
+                                event = unit.service.make_error(
+                                    "The response could not be prepared.", "invalid_request_error")
+                                event.error.code, event.error.param = "invalid_value", "response"
+                                if isinstance(raw.get("event_id"), str):
+                                    event.error.event_id = raw["event_id"]
+                                try:
+                                    await transport.send_events([event])
+                                except Exception as error:
+                                    log.warning("Failed to report response preparation error: %s",
+                                                type(error).__name__)
+
+                    entry.run = run
+                    return entry
         preview = None
+        owner = getattr(unit, "session", None)
+        state = unit.service._conns.get(session_id) if model is not None and owner is not None else None
+        item = _replayed_item.get() if kind == "response.create" else None
         if model is not None:
             try:
                 preview = next_request(model, unit.service._state(session_id), kind, raw)
             except Exception as error:
                 log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
-        if preview is None:
-            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-        request, reserve = preview
-        client = model.client
-        try:
-            tokens, context = await asyncio.wait_for(asyncio.to_thread(
-                lambda: (client.count_tokens(**request), client.context_tokens())), COUNT_SECONDS)
-        except Exception as error:
-            log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
-            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-        if tokens + reserve <= context:
-            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-        event = unit.service.make_error(
-            f"The next model request would need {tokens} tokens plus {reserve} for the reply, but the context "
-            f"holds {context}. Send less, delete earlier items or lower max_output_tokens.", "invalid_request_error")
-        event.error.code, event.error.param = "input_too_long", fields[kind]
-        if isinstance(raw.get("event_id"), str):
-            event.error.event_id = raw["event_id"]
-        await transport.send_events([event])
+        if preview is not None:
+            request, reserve = preview
+            result, error = await count(model, request)
+            if ((item is not None and item.withdrawn)
+                    or not _connection_current(unit, session_id, transport, owner, state)):
+                return
+            if error is not None:
+                log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
+            event = overflow(unit.service, raw, fields[kind], result, reserve)
+            if event is not None:
+                return await transport.send_events([event])
+        if item is not None:
+            if item.withdrawn:
+                return
+            item.admitted = True
+        return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
 
     return route
 
@@ -1056,8 +1433,10 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
             fit_context(websocket_router._dispatch_client_event))
         print_literally()
 
+    ordered = False
+
     def with_ordered_replies(pool, *args, **kwargs):
-        nonlocal decision_dir
+        nonlocal decision_dir, ordered
         if link_key:
             from speech_to_speech.pipeline.console import console
             from speech_to_speech.pipeline.transcript_logging import set_log_transcripts
@@ -1068,6 +1447,10 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
         for unit in pool:
             if not order_replies(unit, link_line):
                 decision_dir = None
+            if not link_key and not ordered and _counting_model(unit) is not None:
+                websocket_router._dispatch_client_event = _order_preparations(
+                    websocket_router._dispatch_client_event)
+                ordered = True
         app = create_app(pool, *args, **kwargs)
         app.add_middleware(runner_access(runner_key))
         return app

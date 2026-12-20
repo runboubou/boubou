@@ -585,7 +585,19 @@ def _decision_input(items):
     return messages
 
 
-def responses(model, generate, tools, choice, cancelled, chat, original, turn, options, **kwargs):
+def _private_request(model, items, tools, choice):
+    suffix, schema = plan(tools, choice)
+    if choice == "assisted":
+        items = _decision_input(items)
+    return {
+        "model": model.model_name,
+        "input": _instruct(items, suffix),
+        "extra_body": {**(model._extra_body or {}), "json_schema": schema},
+        **model._reasoning_kwargs(),
+    }
+
+
+def responses(model, generate, tools, choice, cancelled, chat, original, turn, options, *, prepared_body=None, **kwargs):
     """Use the upstream serializer, response ownership, audio processing and history rollback."""
     from speech_to_speech.LLM.base_openai_compatible_language_model import (
         AssistantMessage, ProviderResponseEnd, TextDelta, ToolCall, Usage,
@@ -594,14 +606,9 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
     cap = limit(turn.runtime_config, turn.response)
 
     def private_request(items, _options):
-        suffix, schema = plan(tools, choice)
-        if choice == "assisted":
-            items = _decision_input(items)
-        items = _instruct(items, suffix)
         return model.client.responses.create(
-            model=model.model_name, input=items, stream=True, max_output_tokens=cap,
-            temperature=0, timeout=model.request_timeout,
-            extra_body={**(model._extra_body or {}), "json_schema": schema}, **model._reasoning_kwargs(),
+            **(prepared_body if prepared_body is not None else _private_request(model, items, tools, choice)),
+            stream=True, max_output_tokens=cap, temperature=0, timeout=model.request_timeout,
         )
 
     def private_events(stream):
@@ -650,7 +657,8 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
             yield event
 
     if "serialize_fn" not in kwargs:
-        kwargs["serialize_fn"] = lambda chat: _prompt(model, chat, choice)
+        kwargs["serialize_fn"] = (lambda chat: prepared_body["input"]) if prepared_body is not None else (
+            lambda chat: _prompt(model, chat, choice))
     if choice in ("assisted", "required"):
         if "request_fn" in kwargs or not model.stream:
             raise ValueError("Action choices require the local streaming Responses backend")
@@ -667,7 +675,7 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
 REPLY_TOKENS = 256
 
 
-def preview(model, chat, config, response, isolated):
+def preview(model, chat, config, response, isolated, selected=None):
     """The request responses() would send for chat, without its generation settings, and the reply
     tokens to keep free.
     The decision model picks its prompt only when a reply starts, and plain speech is always one
@@ -675,16 +683,16 @@ def preview(model, chat, config, response, isolated):
     session = config.session
     fields = {key: getattr(response, key) for key in ("tools", "tool_choice")
               if getattr(response, key, None) is not None}
-    tools, choice = effective(session, fields)
-    if isolated or (choice == "auto" and getattr(session, "decision_model", "disabled") == "enabled"):
-        tools, choice = [], "none"
+    if selected is None:
+        tools, choice = effective(session, fields)
+        if isolated or (choice == "auto" and getattr(session, "decision_model", "disabled") == "enabled"):
+            tools, choice = [], "none"
+    else:
+        tools, choice = selected
     items = _prompt(model, chat, choice)
     request = {"model": model.model_name, "extra_body": model._extra_body}
-    if choice == "required":
-        suffix, schema = plan(tools, choice)
-        extra = {**(model._extra_body or {}), "json_schema": schema}
-        request.update(input=_instruct(items, suffix), extra_body=extra, **model._reasoning_kwargs())
-        return request, limit(config, response)
+    if choice in ("required", "assisted"):
+        return _private_request(model, items, tools, choice), limit(config, response)
     if choice == "none":
         request.update(input=items, **model._build_optional_kwargs([], "none"))
     else:
