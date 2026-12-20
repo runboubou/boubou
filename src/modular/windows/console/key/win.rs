@@ -29,6 +29,7 @@ pub(in crate::windows) fn read() -> Sample {
     let after = Instant::now();
     Sample {
         eligible,
+        away: !eligible,
         down,
         before,
         after,

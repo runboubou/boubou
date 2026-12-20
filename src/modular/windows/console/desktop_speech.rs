@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 /// anyway.
 const OPENING: Duration = Duration::from_secs(5);
 
-type Open<S> = Box<dyn FnOnce() -> Result<Microphone<S>, MicError>>;
+type Open<S> = Box<dyn FnMut() -> Result<Microphone<S>, MicError>>;
 
 pub(super) struct Speech<S = cpal::Stream> {
     /// Whether the talk key counts. The key thread asks it at every read.
@@ -38,7 +38,7 @@ pub(super) struct Speech<S = cpal::Stream> {
 
 #[cfg(windows)]
 impl Speech {
-    /// Starts the key thread. The first accepted press opens the microphone. A process
+    /// Starts the key thread. An accepted press opens the microphone. A process
     /// has one key thread at a time, so drop the last `Speech` first.
     pub(super) fn start(menu: &'static Mutex<Option<VoiceOff>>) -> Self {
         Self::new(
@@ -52,12 +52,12 @@ impl Speech {
 
 impl<S> Speech<S> {
     /// `spawn` starts the key thread, which must end once its `Link` finds the console
-    /// gone. `open` runs at most once, at the first accepted press.
+    /// gone. `open` runs at an accepted press while the microphone is closed.
     fn new(
         menu: &'static Mutex<Option<VoiceOff>>,
         denied: bool,
         spawn: impl FnOnce(Link, Arc<Grant>) -> io::Result<JoinHandle<()>>,
-        open: impl FnOnce() -> Result<Microphone<S>, MicError> + 'static,
+        mut open: impl FnMut() -> Result<Microphone<S>, MicError> + 'static,
     ) -> Self {
         let grant = Arc::new(Grant::default());
         let (link, keys) = key::link();

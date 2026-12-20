@@ -201,6 +201,16 @@ impl<H: Hands> Held<H> {
         }
     }
 
+    pub(in crate::windows) fn hands(&self) -> &H {
+        &self.hands
+    }
+
+    /// Drops any open hold with its audio.
+    pub(in crate::windows) fn into_hands(mut self) -> H {
+        self.drop_hold();
+        self.hands
+    }
+
     /// The last press still cancels replies. Typed input waits meanwhile.
     pub(in crate::windows) fn busy(&self) -> bool {
         self.muted
