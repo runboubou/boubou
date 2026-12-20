@@ -1999,7 +1999,7 @@ impl Refusal {
             Self::ShuttingDown => (
                 "503 Service Unavailable",
                 "shutting_down",
-                "boubou serve is stopping. Try again after it restarts.",
+                "boubou serve is stopping. After it restarts, do not repeat an audio POST automatically: it may already have been processed.",
             ),
         };
         let kind = match self {
