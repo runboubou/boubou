@@ -400,6 +400,8 @@ class FullServiceTranscription(unittest.TestCase):
             def transcribe(self, audio):
                 self.calls.append(audio.copy())
                 outcome = self.outcomes.pop(0) if self.outcomes else "marker"
+                if callable(outcome):
+                    outcome = outcome()
                 if isinstance(outcome, BaseException):
                     raise outcome
                 return outcome
@@ -453,6 +455,12 @@ class FullServiceTranscription(unittest.TestCase):
             self.assertTrue(ears.enable_live_transcription)
             self.assertFalse(ears.processing_final)
             self.assertIsNone(ears.last_language)
+            from speech_to_speech.pipeline.messages import VADAudio
+            model.calls.clear()
+            list(ears.process(VADAudio(audio=samples, mode="final")))
+            self.assertEqual(len(model.calls), 1)
+            self.assertEqual(len(model.calls[0]), len(samples))
+            self.assertTrue(ears.enable_live_transcription)
 
     def test_parakeet_sparse_silence_and_limit(self):
         import numpy as np
@@ -461,10 +469,19 @@ class FullServiceTranscription(unittest.TestCase):
             samples = np.zeros(600 * 16000, np.float32)
             for index, start in enumerate((0, 300, 594), 1):
                 samples[start * 16000:(start + 6) * 16000] = index / 8
-            model.outcomes[:] = ["first", "middle", "last"]
+            def marker():
+                value = float(model.calls[-1].max())
+                return {0.125: "first", 0.25: "middle", 0.375: "last"}[value]
+
+            model.outcomes[:] = [marker] * 3
             result = self.post(client, samples, "verbose_json")
             self.assertEqual(result.json(), {"task": "transcribe", "language": "en", "duration": 600.0,
                                              "text": "first middle last"})
+            model.calls.clear()
+            control = np.concatenate([np.full(6 * 16000, i / 8, np.float32) for i in (1, 2, 3)])
+            model.outcomes[:] = ["control"]
+            self.assertEqual(self.post(client, control, "verbose_json").json(),
+                             {"task": "transcribe", "language": "en", "duration": 18.0, "text": "control"})
             model.calls.clear()
             self.assertEqual(self.post(client, np.zeros_like(samples)).json(), {"text": ""})
             self.assertFalse(model.calls)
@@ -484,6 +501,121 @@ class FullServiceTranscription(unittest.TestCase):
                     response = self.post(client, np.full(42 * 16000, 0.125, np.float32))
                     self.assertEqual(response.status_code, 200, response.text)
                     self.assertEqual(len(model.calls), 1)
+
+    def test_parakeet_mac_does_not_split(self):
+        import numpy as np
+
+        with self.parakeet() as (ears, model), patch.object(sys, "platform", "darwin"):
+            with self.service(recognizer=ears) as (client, _):
+                response = self.post(client, np.full(42 * 16000, 0.125, np.float32))
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(len(model.calls), 1)
+
+    def test_parakeet_language_and_empty_results(self):
+        import numpy as np
+
+        samples = np.full(60 * 16000, 0.125, np.float32)
+        with self.parakeet() as (ears, model), self.service(recognizer=ears) as (client, _):
+            for codes, texts, expected in (
+                (["en", "en"], ["first", "last"], "en"),
+                (["en", "fr"], ["first", "last"], ""),
+                (["en", None], ["first", "last"], ""),
+                (["en"], ["first", ""], "en"),
+                (["en", RuntimeError("private diagnostic")], ["first", "last"], ""),
+            ):
+                model.outcomes[:] = texts
+                ears._detect_language_from_text.side_effect = codes
+                result = self.post(client, samples, "verbose_json")
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertEqual(result.json()["language"], expected)
+                self.assertEqual(result.json()["text"], " ".join(filter(None, texts)))
+            ears._detect_language_from_text.side_effect = None
+
+            def other_thread_error():
+                thread = threading.Thread(target=logging.getLogger(type(ears).__module__).error,
+                                          args=("other thread",))
+                thread.start()
+                thread.join()
+                return ""
+
+            model.outcomes[:] = [other_thread_error]
+            self.assertEqual(self.post(client, samples[:1600]).json(), {"text": ""})
+            self.assertIsNone(ears.last_language)
+
+    def test_parakeet_late_failure_is_atomic_and_recovers(self):
+        import numpy as np
+        from speech_to_speech.pipeline.messages import TranscriptionFailure
+
+        samples = np.full(60 * 16000, 0.125, np.float32)
+        with self.parakeet() as (ears, model), self.service(recognizer=ears) as (client, _):
+            handler = type(ears)
+            process = handler.process
+            for failure in ("sdk", "raise", "failure", "missing"):
+                model.calls.clear()
+                model.outcomes[:] = ["first", RuntimeError("private diagnostic")] if failure == "sdk" else ["first"]
+                calls = []
+
+                def scripted(reader, item):
+                    calls.append(1)
+                    if len(calls) == 2 and failure != "sdk":
+                        if failure == "raise":
+                            raise RuntimeError("private diagnostic")
+                        if failure == "failure":
+                            yield TranscriptionFailure(message="private diagnostic")
+                        return
+                    yield from process(reader, item)
+
+                with patch.object(handler, "process", scripted):
+                    result = self.post(client, samples)
+                self.assertEqual(result.status_code, 500)
+                self.assertEqual(result.json()["error"]["code"], "inference_failed")
+                self.assertNotIn("first", result.text)
+                self.assertNotIn("private", result.text)
+                self.assertEqual(len(calls), 2)
+                model.outcomes.clear()
+                self.assertEqual(self.post(client, samples[:1600]).json(), {"text": "marker"})
+
+    def test_parakeet_departure_keeps_owner_and_skips_remaining_windows(self):
+        import numpy as np
+        import soundfile
+
+        with self.parakeet() as (ears, model), self.service(recognizer=ears) as (client, _), \
+                patch.object(voice, "IDLE_PATIENCE", 0):
+            entered, release = threading.Event(), threading.Event()
+
+            def blocked():
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("test timed out")
+                return "abandoned"
+
+            model.outcomes[:] = ["first", blocked]
+            audio = io.BytesIO()
+            soundfile.write(audio, np.full(100 * 16000, 0.125, np.float32), 16000,
+                            format="WAV", subtype="PCM_16")
+            body = (b'--boundary\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
+                    b'Content-Type: audio/wav\r\n\r\n' + audio.getvalue() + b'\r\n--boundary--\r\n')
+
+            async def exercise():
+                incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+                scope = {"type": "http", "method": "POST", "path": "/v1/audio/transcriptions",
+                         "query_string": b"", "headers": [(b"content-type", b"multipart/form-data; boundary=boundary")],
+                         "asgi": {"spec_version": "2.3"}}
+                incoming.put_nowait({"type": "http.request", "body": body})
+                task = asyncio.create_task(client.app(scope, incoming.get, outgoing.put))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    incoming.put_nowait({"type": "http.disconnect"})
+                    self.assertEqual((await asyncio.to_thread(client.get, "/private/idle")).status_code, 503)
+                finally:
+                    release.set()
+                await asyncio.wait_for(task, 5)
+                self.assertEqual((await outgoing.get())["status"], 400)
+                self.assertEqual((await asyncio.to_thread(client.get, "/private/idle")).status_code, 204)
+
+            asyncio.run(exercise())
+            self.assertEqual(len(model.calls), 2)
+            self.assertEqual(self.post(client, np.full(1600, 0.125, np.float32)).json(), {"text": "marker"})
 
     def test_windows_formats_silence_and_limits(self):
         import numpy as np
