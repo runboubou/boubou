@@ -658,6 +658,21 @@ class Context(Fixture):
         self.service.finish_response(self.session)
         return end
 
+    def events(self):
+        """Generate the queued reply and return the events the app gets for it."""
+        from queue import Queue
+        from threading import Event
+        from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
+        from speech_to_speech.pipeline.events import PipelineEvent
+
+        processor, events = LMOutputProcessor(Event(), Queue(), Queue()), []
+        for output in self.model.process(self.prompts.get_nowait()):
+            for event in processor.process(output):
+                if isinstance(event, PipelineEvent):  # The rest is for the voice.
+                    events += self.service.dispatch_pipeline_event(self.session, event)
+        list(self.speaker.process(output))  # Releases the reply slot.
+        return events + self.service.finish_response(self.session)
+
     @staticmethod
     def user(text, item_id=None):
         item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
@@ -786,12 +801,29 @@ class Context(Fixture):
         self.reply()
         self.assertEqual(count["input"], self.posts("/v1/responses")[-1]["input"])
 
-    def test_the_assistant_can_speak_first(self):
-        from queue import Queue
-        from threading import Event
-        from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
-        from speech_to_speech.pipeline.messages import EndOfResponse
+    def test_a_failed_reply_sends_an_error_and_no_text(self):
+        from speech_to_speech.LLM import base_openai_compatible_language_model as llm
 
+        self.enterContext(patch.object(llm, "PROVIDER_FAILURE_FALLBACK", llm.PROVIDER_FAILURE_FALLBACK))
+        cuda.voice.drop_failure_text()
+        self.connect()
+        for mode in ("text", "audio"):
+            with self.subTest(mode=mode):
+                self.accept("conversation.item.create", "conversation.item.created", item=self.user("fail reply", "u1"))
+                self.accept("response.create", "response.created", response={"output_modalities": [mode]})
+                events = self.events()
+                self.assertEqual([event.type for event in events], ["error", "response.done"])
+                self.assertEqual(events[0].error.type, "response_failed")
+                self.assertEqual((events[1].response.status, events[1].response.output), ("failed", []))
+                # The fake server fails every request that still contains these words.
+                self.accept("conversation.item.delete", "conversation.item.deleted", item_id="u1")
+        # The same connection answers the next message.
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello"))
+        self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
+        *_, done = self.events()
+        self.assertEqual((done.response.status, done.response.output[0].content[0].text), ("completed", "Hi"))
+
+    def test_the_assistant_can_speak_first(self):
         self.connect(instructions=cuda.voice.PROMPT)
         chat, blank = self.state.runtime_config.chat, self.user("")
         hello = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hello"}]}
@@ -803,13 +835,7 @@ class Context(Fixture):
                 history = chat.to_responses_api_chat()
                 self.accept("response.create", "response.created",
                             response={"instructions": "Greet the player.", "output_modalities": ["text"]})
-                processor, events = LMOutputProcessor(Event(), Queue(), Queue()), []
-                for output in self.model.process(self.prompts.get_nowait()):
-                    for event in processor.process(output):
-                        if not isinstance(event, EndOfResponse):
-                            events += self.service.dispatch_pipeline_event(self.session, event)
-                list(self.speaker.process(output))  # Releases the reply slot.
-                events += self.service.finish_response(self.session)
+                events = self.events()
                 # The app sees only the reply. The blank message is in the prompt, not in the history.
                 self.assertEqual({event.type.split(".")[0] for event in events}, {"response"})
                 self.assertEqual(events[-1].response.status, "completed")

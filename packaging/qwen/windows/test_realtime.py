@@ -360,6 +360,7 @@ def check_application(runner, key, link):
     import openai
     import torch
     from fastapi.testclient import TestClient
+    from speech_to_speech.LLM import base_openai_compatible_language_model as llm
     from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
     from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, GenerateResponseRequest, TTSInput
     from speech_to_speech.pipeline.transcript_logging import transcript_for_log
@@ -383,6 +384,7 @@ def check_application(runner, key, link):
     assert model.speculative_turns is unit.service.speculative_turns is vad.speculative_turns
     assert all(handler.stop_event is runner.stop_event for handler in unit.handlers)
     assert not runner.stop_event.is_set() and not model.client.is_closed()
+    assert llm.PROVIDER_FAILURE_FALLBACK == ""
     assert "private-fixture" not in transcript_for_log("private-fixture")
     logging.getLogger("pocket_tts.models.text_chunking").warning("private-fixture")
 
