@@ -74,6 +74,10 @@ are Qwen 0.6B CustomVoice with fixed Aiden, Pocket TTS English
 Qwen3.5-4B. Guided startup lists the Liquid Audio and Liquid Omni integrated
 voices first, then these.
 
+The [profiles and stock voices](catalog.json) are shared by the client and asset
+locking. Add or rename a profile, a Kokoro, Supertonic, Phonon or Pocket TTS
+voice, or a Pocket TTS language there.
+
 Guided startup uses English. Other voices, including Qwen 1.7B CustomVoice,
 Whisper language modes and the 2B, 9B and 27B LLM combinations require explicit
 developer selection. Memory groups and budgets are estimates for device

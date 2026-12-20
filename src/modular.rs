@@ -1259,7 +1259,7 @@ fn public_voices(
             .or_else(|| option("omnivoice_ref_voices_dir"))
             .or_else(|| option("omnivoice_voice_clone_prompt")),
         "pocket" => {
-            option("pocket_tts_voice").filter(|name| !profiles::POCKET_VOICES.contains(name))
+            option("pocket_tts_voice").filter(|name| !profiles::catalog().pocket.contains(name))
         }
         "drama3" => option("drama3_ref_audio"),
         "irodori" => option("irodori_ref_audio"),

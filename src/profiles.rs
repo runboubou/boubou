@@ -24,6 +24,51 @@ pub fn presets() -> &'static [Preset] {
     })
 }
 
+/// The packaged runner's profiles and their stock voices, which `lock_models.py` reads too, so
+/// that Boubou offers only what a runner's `models.json` can download.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, bound(deserialize = "'de: 'static"))]
+pub struct Catalog {
+    /// Profiles served by the packaged speech-to-speech runner. Pocket TTS profiles name a stock
+    /// config.
+    pub profiles: Vec<&'static str>,
+    /// Kokoro-82M's voices. The first letter of a name is the language Kokoro speaks with it, as
+    /// `KOKORO_LANGUAGES` names them.
+    pub kokoro: Vec<&'static str>,
+    /// Supertonic 3's voice styles, five male and five female. Each speaks every language.
+    pub supertonic: Vec<&'static str>,
+    /// The English voices of Phonon's voice catalog, which its English checkpoint speaks with.
+    pub phonon: Vec<PhononVoice>,
+    /// Pocket TTS's preset voices. Every stock config has a voice state for each, which speaks the
+    /// config's language.
+    pub pocket: Vec<&'static str>,
+    pub pocket_languages: Vec<PocketLanguage>,
+}
+
+/// The catalog also has the `id` that names the voice's file, which only `lock_models.py` needs.
+#[derive(Deserialize)]
+pub struct PhononVoice {
+    pub name: &'static str,
+}
+
+/// The language of the Pocket TTS stock configs whose names start with the word `config`, and the
+/// preset voice they start with.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PocketLanguage {
+    pub config: &'static str,
+    pub language: &'static str,
+    pub voice: &'static str,
+}
+
+pub fn catalog() -> &'static Catalog {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!("../packaging/qwen/catalog.json"))
+            .expect("valid bundled voice catalog")
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Download<'a> {
     pub name: &'a str,
@@ -320,65 +365,6 @@ pub enum Model {
 /// voice cloned on this computer, and the language Boubou talks with it in.
 pub type Voice = (String, &'static str);
 
-/// Kokoro-82M's voices. The first letter of a name is the language Kokoro speaks with it, as
-/// `KOKORO_LANGUAGES` names them.
-pub const KOKORO_VOICES: [&str; 54] = [
-    "af_heart",
-    "af_alloy",
-    "af_aoede",
-    "af_bella",
-    "af_jessica",
-    "af_kore",
-    "af_nicole",
-    "af_nova",
-    "af_river",
-    "af_sarah",
-    "af_sky",
-    "am_adam",
-    "am_echo",
-    "am_eric",
-    "am_fenrir",
-    "am_liam",
-    "am_michael",
-    "am_onyx",
-    "am_puck",
-    "am_santa",
-    "bf_alice",
-    "bf_emma",
-    "bf_isabella",
-    "bf_lily",
-    "bm_daniel",
-    "bm_fable",
-    "bm_george",
-    "bm_lewis",
-    "ef_dora",
-    "em_alex",
-    "em_santa",
-    "ff_siwis",
-    "hf_alpha",
-    "hf_beta",
-    "hm_omega",
-    "hm_psi",
-    "if_sara",
-    "im_nicola",
-    "jf_alpha",
-    "jf_gongitsune",
-    "jf_nezumi",
-    "jf_tebukuro",
-    "jm_kumo",
-    "pf_dora",
-    "pm_alex",
-    "pm_santa",
-    "zf_xiaobei",
-    "zf_xiaoni",
-    "zf_xiaoxiao",
-    "zf_xiaoyi",
-    "zm_yunjian",
-    "zm_yunxi",
-    "zm_yunxia",
-    "zm_yunyang",
-];
-
 /// KittenTTS's voices, all English: the names 0.8 checkpoints give them, and the IDs every
 /// checkpoint has.
 pub const KITTEN_VOICES: [(&str, &str); 8] = [
@@ -391,10 +377,6 @@ pub const KITTEN_VOICES: [(&str, &str); 8] = [
     ("Kiki", "expr-voice-5-f"),
     ("Leo", "expr-voice-5-m"),
 ];
-
-/// Supertonic 3's voice styles, five male and five female. Each speaks every language.
-pub const SUPERTONIC_VOICES: [&str; 10] =
-    ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"];
 
 /// The languages Supertonic 3 speaks and Parakeet hears, by code. Supertonic also speaks Arabic,
 /// Hindi, Indonesian, Japanese, Korean, Turkish and Vietnamese, which Parakeet does not hear.
@@ -425,99 +407,15 @@ pub const SUPERTONIC_LANGUAGES: [(&str, &str); 24] = [
     ("uk", "Ukrainian"),
 ];
 
-/// Pocket TTS's preset voices. Every stock config has a voice state for each, which speaks the
-/// config's language.
-pub const POCKET_VOICES: [&str; 27] = [
-    "alba",
-    "marius",
-    "javert",
-    "jean",
-    "fantine",
-    "cosette",
-    "eponine",
-    "azelma",
-    "anna",
-    "vera",
-    "charles",
-    "paul",
-    "george",
-    "mary",
-    "jane",
-    "michael",
-    "eve",
-    "bill_boerst",
-    "peter_yearsley",
-    "stuart_bell",
-    "caro_davy",
-    "giovanni",
-    "lola",
-    "juergen",
-    "rafael",
-    "daan",
-    "estelle",
-];
-
-/// The language of each Pocket TTS stock config, by the word its name starts with, and the preset
-/// voice the config starts with.
-const POCKET_LANGUAGES: [(&str, &str, &str); 7] = [
-    ("english", "English", "alba"),
-    ("dutch", "Dutch", "daan"),
-    ("french", "French", "estelle"),
-    ("german", "German", "juergen"),
-    ("italian", "Italian", "giovanni"),
-    ("portuguese", "Portuguese", "rafael"),
-    ("spanish", "Spanish", "lola"),
-];
-
 /// The language a Pocket TTS profile speaks, and the voice it starts with.
 pub fn pocket(id: &str) -> Option<(&'static str, &'static str)> {
     let config = id.strip_prefix("pocket-tts:")?;
-    let (_, speaks, voice) = POCKET_LANGUAGES
-        .into_iter()
-        .find(|(word, ..)| config.split('_').next() == Some(*word))?;
-    Some((speaks, voice))
+    let found = catalog()
+        .pocket_languages
+        .iter()
+        .find(|entry| config.split('_').next() == Some(entry.config))?;
+    Some((found.language, found.voice))
 }
-
-/// The English voices of Phonon's voice catalog, which its English checkpoint speaks with.
-pub const PHONON_VOICES: [&str; 37] = [
-    "Zoey",
-    "Juniper",
-    "Everly",
-    "Harper",
-    "Hadley",
-    "Delia",
-    "Easton",
-    "Micah",
-    "Trevor",
-    "Russell",
-    "Preston",
-    "Miles",
-    "Maeve",
-    "Freya",
-    "Pippa",
-    "Elodie-Rose",
-    "Imogen",
-    "Lottie",
-    "Alfie",
-    "Hugh",
-    "Edwin",
-    "Spencer",
-    "Toby",
-    "Teddy",
-    "Bryony",
-    "Captain Silas Blackwater",
-    "Morwenna of the Deep",
-    "Old Mortlake",
-    "Azgorath",
-    "Fennick the Young Elf",
-    "The Thing Under the Stairs",
-    "Vyrmathrax the Ancient",
-    "Grub the Ogre",
-    "Master Aldric",
-    "The Snow Queen",
-    "Sir Bramwell",
-    "Fairy Godmother",
-];
 
 /// Kokoro's language codes, and whether Parakeet hears the language: American and British
 /// English, Spanish, French, Hindi, Italian, Japanese, Brazilian Portuguese and Mandarin.
@@ -547,55 +445,6 @@ pub const VOICES: [(&str, &str); 9] = [
     ("Eric", "Chinese"),
 ];
 
-/// Profiles served by the packaged speech-to-speech runner. Pocket TTS profiles name a stock config.
-pub const MODULAR_IDS: &[&str] = &[
-    "qwen3-tts:1.7b-customvoice",
-    "qwen3-tts:0.6b-customvoice",
-    "qwen3-tts:1.7b-customvoice-whisper",
-    "qwen3-tts:0.6b-customvoice-whisper",
-    "kokoro:82m",
-    "kokoro:82m-whisper",
-    "phonon:31m-en",
-    "supertonic:3",
-    "chattts:en",
-    "chattts:whisper",
-    "mms-tts:eng",
-    "omnivoice:0.6b",
-    "pocket-tts:english_2026-10",
-    "pocket-tts:english_2026-09_2",
-    "pocket-tts:english_2026-09",
-    "pocket-tts:english_2026-09_24l",
-    "pocket-tts:english_drifting_26-09",
-    "pocket-tts:english_2026-04",
-    "pocket-tts:english_2026-04_24l",
-    "pocket-tts:english_2026-01",
-    "pocket-tts:english_18m_2026-10",
-    "pocket-tts:english_18m_refl_2026-10",
-    "pocket-tts:english_7m_2026-10",
-    "pocket-tts:english_7m_refl_2026-10",
-    "pocket-tts:english_2m_2026-10",
-    "pocket-tts:english_2m_refl_2026-10",
-    "pocket-tts:dutch",
-    "pocket-tts:dutch_24l",
-    "pocket-tts:french",
-    "pocket-tts:french_24l",
-    "pocket-tts:german",
-    "pocket-tts:german_24l",
-    "pocket-tts:italian",
-    "pocket-tts:italian_24l",
-    "pocket-tts:portuguese",
-    "pocket-tts:portuguese_24l",
-    "pocket-tts:spanish",
-    "pocket-tts:spanish_24l",
-    "kitten-tts:mini-0.8",
-    "kitten-tts:micro-0.8",
-    "kitten-tts:nano-0.8-fp32",
-    "kitten-tts:nano-0.8-int8",
-    "kitten-tts:mini-0.1",
-    "kitten-tts:nano-0.1",
-    "kitten-tts:nano-0.2",
-];
-
 impl Model {
     pub fn id(self) -> &'static str {
         match self {
@@ -610,7 +459,7 @@ impl Model {
         // the macOS presets with other model sizes. Qwen3-TTS waits for upstream RTX 50 support,
         // and ChatTTS, which takes about 9 s for its first sentence, stays on the Mac.
         let linux = cfg!(target_os = "linux");
-        let modular = MODULAR_IDS.iter().copied().filter(move |&id| {
+        let modular = catalog().profiles.iter().copied().filter(move |&id| {
             packaged
                 && !(linux
                     && (crate::modular::whisper(id)
@@ -619,7 +468,7 @@ impl Model {
         });
         let presets = presets()
             .iter()
-            .filter(move |preset| packaged && !linux && !MODULAR_IDS.contains(&preset.id))
+            .filter(move |preset| packaged && !linux && !catalog().profiles.contains(&preset.id))
             .map(|preset| preset.id);
         PROFILES
             .iter()
@@ -652,11 +501,10 @@ impl Model {
             && voice.is_some_and(|name| !crate::library::built_in(name))
     }
 
-    /// This model speaking as the voice `--voice` names, in the language `--language` names: on
-    /// Qwen3-TTS one of `VOICES` or of the voices cloned in `cache`, on Kokoro one of
-    /// `KOKORO_VOICES`, on KittenTTS one of `KITTEN_VOICES`, on Supertonic one of
-    /// `SUPERTONIC_VOICES`, on Pocket TTS one of `POCKET_VOICES`, which speaks the config's
-    /// language, and on Phonon one of `PHONON_VOICES`. Qwen3-TTS and Supertonic voices speak several languages, their own
+    /// This model speaking as the voice `--voice` names, in the language `--language` names. The
+    /// voice is one of `VOICES` or of those cloned in `cache` on Qwen3-TTS, one of `KITTEN_VOICES`
+    /// on KittenTTS, and one the [`Catalog`] lists on the other models. A Pocket TTS voice speaks
+    /// the config's language. Qwen3-TTS and Supertonic voices speak several languages, their own
     /// unless one is named. A language Parakeet does not hear brings the model's Whisper entry,
     /// which hears that language.
     pub fn voiced(
@@ -689,13 +537,15 @@ impl Model {
         if id.starts_with("supertonic:") {
             // M1 is the voice the runner starts with.
             let name = voice.map_or(Ok("M1"), |voice| {
-                let found = SUPERTONIC_VOICES
-                    .into_iter()
+                let found = catalog()
+                    .supertonic
+                    .iter()
+                    .copied()
                     .find(|name| name.eq_ignore_ascii_case(voice));
                 found.with_context(|| {
                     format!(
                         "No Supertonic voice is named {voice}. Choose from: {}.",
-                        SUPERTONIC_VOICES.join(", ").to_lowercase()
+                        catalog().supertonic.join(", ").to_lowercase()
                     )
                 })
             })?;
@@ -713,13 +563,15 @@ impl Model {
             "Aiden"
         });
         if id.starts_with("pocket-tts:") {
-            let name = POCKET_VOICES
-                .into_iter()
+            let name = catalog()
+                .pocket
+                .iter()
+                .copied()
                 .find(|name| name.eq_ignore_ascii_case(voice))
                 .with_context(|| {
                     format!(
                         "No Pocket TTS voice is named {voice}. Choose from: {}.",
-                        POCKET_VOICES.join(", ")
+                        catalog().pocket.join(", ")
                     )
                 })?;
             let (speaks, _) = pocket(id).context("Unknown Pocket TTS language")?;
@@ -729,25 +581,34 @@ impl Model {
             // Some catalog names have spaces. A command can name them with dashes instead.
             let slug = |name: &str| name.to_lowercase().replace([' ', '_'], "-");
             let wanted = slug(voice);
-            let name = PHONON_VOICES
-                .into_iter()
+            let name = catalog()
+                .phonon
+                .iter()
+                .map(|voice| voice.name)
                 .find(|name| slug(name) == wanted)
                 .with_context(|| {
                     format!(
                         "No Phonon voice is named {voice}. Choose from: {}.",
-                        PHONON_VOICES.map(slug).join(", ")
+                        catalog()
+                            .phonon
+                            .iter()
+                            .map(|voice| slug(voice.name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )
                 })?;
             return Ok((self, Some((name.to_owned(), "English"))));
         }
         if self.id().starts_with("kokoro:") {
-            let name = KOKORO_VOICES
-                .into_iter()
+            let name = catalog()
+                .kokoro
+                .iter()
+                .copied()
                 .find(|name| name.eq_ignore_ascii_case(voice))
                 .with_context(|| {
                     format!(
                         "No Kokoro voice is named {voice}. Choose from: {}.",
-                        KOKORO_VOICES.join(", ")
+                        catalog().kokoro.join(", ")
                     )
                 })?;
             let (_, speaks, parakeet) = KOKORO_LANGUAGES
@@ -832,7 +693,8 @@ impl Model {
         if parakeet || crate::modular::whisper(self.id()) {
             return Ok((self, Some(speaker)));
         }
-        let hears = MODULAR_IDS
+        let hears = catalog()
+            .profiles
             .iter()
             .find(|id| id.strip_suffix("-whisper") == Some(self.id()))
             .with_context(|| {
@@ -996,7 +858,7 @@ mod tests {
                 voice(expected.0, expected.1).map(|v| ("supertonic:3", v))
             );
         }
-        for name in SUPERTONIC_VOICES {
+        for name in &catalog().supertonic {
             for (code, _) in SUPERTONIC_LANGUAGES {
                 assert!(spoken("supertonic:3", Some(name), Some(code)).is_ok());
             }
@@ -1048,7 +910,8 @@ mod tests {
                 voice(expected.0, expected.1).map(|v| (id, v))
             );
         }
-        for id in MODULAR_IDS
+        for id in catalog()
+            .profiles
             .iter()
             .filter(|id| id.starts_with("pocket-tts:"))
         {
@@ -1092,31 +955,8 @@ mod tests {
                 voice(language.0, language.1).map(|v| (id, v))
             );
         }
-        // Boubou downloads each voice it offers, and each speaks a language Kokoro has.
-        let lock = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/qwen/lock_models.py"),
-        )
-        .unwrap();
-        let locked = |list: &str| {
-            let (_, locked) = lock.split_once(list).unwrap();
-            let (locked, _) = locked.split_once(']').unwrap();
-            locked.split('"').skip(1).step_by(2).collect::<Vec<_>>()
-        };
-        assert_eq!(locked("KOKORO_VOICES = ["), KOKORO_VOICES);
-        assert_eq!(locked("SUPERTONIC_VOICES = ["), SUPERTONIC_VOICES);
-        assert_eq!(locked("POCKET_PRESETS = ["), POCKET_VOICES);
-        let phonon: Vec<_> = locked("PHONON_VOICES = [").into_iter().step_by(2).collect();
-        assert_eq!(phonon, PHONON_VOICES);
-        // Each Pocket TTS profile starts with the voice the lock gives its language.
-        let (_, starts) = lock.split_once("POCKET_VOICES = {").unwrap();
-        let (starts, _) = starts.split_once('}').unwrap();
-        let starts: Vec<_> = starts.split('"').skip(1).step_by(2).collect();
-        let languages: Vec<_> = POCKET_LANGUAGES
-            .iter()
-            .flat_map(|(word, _, voice)| [*word, *voice])
-            .collect();
-        assert_eq!(starts, languages);
-        for name in KOKORO_VOICES {
+        // Each Kokoro voice speaks a language Kokoro has.
+        for name in &catalog().kokoro {
             let hears = voiced("kokoro:82m", name);
             assert!(
                 hears.is_ok() || cfg!(target_os = "linux") && "hjz".contains(&name[..1]),
