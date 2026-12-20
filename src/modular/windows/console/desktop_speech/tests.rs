@@ -116,6 +116,11 @@ impl Keyboard {
                 skipped: 0,
                 checking_release: false,
                 pending: None,
+                up: if grant.allows(now, front) && !during(&self.down, self.at) {
+                    super::super::key::Up::Clean(now)
+                } else {
+                    super::super::key::Up::Unknown
+                },
                 before: now,
                 after: now,
             };
@@ -195,6 +200,7 @@ fn rig(
                 skipped: 0,
                 checking_release: false,
                 pending: None,
+                up: super::super::key::Up::Unknown,
                 before: base,
                 after: base,
             };
@@ -864,6 +870,11 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
                         skipped: 0,
                         checking_release: false,
                         pending: None,
+                        up: if keys.counts() && !down {
+                            super::super::key::Up::Clean(now)
+                        } else {
+                            super::super::key::Up::Unknown
+                        },
                         before: now,
                         after: now,
                     }

@@ -361,6 +361,7 @@ fn a_slow_open_does_not_lose_the_hold() {
                 skipped: 0,
                 checking_release: false,
                 pending: None,
+                up: super::super::key::Up::Unknown,
                 before: at,
                 after: at,
             };

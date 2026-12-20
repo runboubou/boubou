@@ -113,6 +113,60 @@ impl Run {
 }
 
 #[test]
+fn up_evidence_tracks_complete_scans_releases_and_loss() {
+    let mut reader = Reader::new(Script::default());
+    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
+    reader
+        .keyboard
+        .queue
+        .extend((0..MESSAGES_PER_READ).map(|_| Message {
+            changed: false,
+            report: None,
+        }));
+    let first = reader.read(&mut || true).unwrap();
+    assert_eq!(first.up, Up::Unknown);
+    let last = reader.read(&mut || true).unwrap();
+    assert_eq!(last.up, Up::Clean(first.before));
+
+    reader.keyboard.queue.push_back(Report::Down.into());
+    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
+    reader
+        .keyboard
+        .queue
+        .extend([Report::Up.into(), Report::Down.into()]);
+    let release = reader.read(&mut || true).unwrap();
+    assert_eq!(release.up, Up::Release);
+    assert_eq!(reader.keyboard.queue.len(), 1);
+    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
+
+    reader
+        .keyboard
+        .queue
+        .extend([Report::Unknown.into(), Report::Up.into()]);
+    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
+    assert!(matches!(
+        reader.read(&mut || true).unwrap().up,
+        Up::Clean(_)
+    ));
+}
+
+#[test]
+fn loss_in_an_earlier_chunk_never_proves_up() {
+    let mut reader = Reader::new(Script::default());
+    reader.read(&mut || true).unwrap();
+    reader.keyboard.queue.push_back(Report::Unknown.into());
+    reader
+        .keyboard
+        .queue
+        .extend((1..MESSAGES_PER_READ).map(|_| Message {
+            changed: false,
+            report: None,
+        }));
+    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
+    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
+}
+
+#[test]
 fn disagreement_requires_release_or_a_fresh_press() {
     for recover in [false, true] {
         let mut run = Run::armed();

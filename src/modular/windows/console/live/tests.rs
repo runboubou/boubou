@@ -161,6 +161,11 @@ impl Bench {
                     skipped: 0,
                     checking_release: false,
                     pending: None,
+                    up: if eligible && !down {
+                        super::super::key::Up::Clean(self.base + now)
+                    } else {
+                        super::super::key::Up::Unknown
+                    },
                     before: self.base + now,
                     after: self.base + now + Duration::from_micros(20),
                 };

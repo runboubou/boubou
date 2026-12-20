@@ -13,6 +13,11 @@ fn sample(base: Instant, at: Duration, eligible: bool, down: bool) -> Sample {
         skipped: 0,
         checking_release: false,
         pending: None,
+        up: if eligible && !down {
+            Up::Clean(base + at - us(10))
+        } else {
+            Up::Unknown
+        },
         before: base + at - us(10),
         after: base + at + us(10),
     }
@@ -256,6 +261,7 @@ fn a_stall_inside_a_read_while_down_is_lost() {
         skipped: 0,
         checking_release: false,
         pending: None,
+        up: Up::Unknown,
         before: previous + POLL,
         after: previous + POLL + MAX_GAP,
     });
@@ -364,6 +370,11 @@ fn watch_measures_the_gap_from_the_read_before() {
                 skipped: 0,
                 checking_release: false,
                 pending: None,
+                up: if !down {
+                    Up::Clean(base + Duration::from_millis(at))
+                } else {
+                    Up::Unknown
+                },
                 before: base + Duration::from_millis(at),
                 after: base + Duration::from_millis(at + 10),
             })

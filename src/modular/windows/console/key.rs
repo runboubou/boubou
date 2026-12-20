@@ -21,6 +21,17 @@ pub(in crate::windows) const MAX_GAP: Duration = Duration::from_millis(100);
 /// A span this long between two reads is a suspend, which interrupts play.
 const SUSPEND: Duration = Duration::from_secs(2);
 
+/// Evidence that a read observed the key up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::windows) enum Up {
+    /// An exhausted, loss-free scan that began at this time.
+    Clean(Instant),
+    /// An established release returned before the remaining reports were read.
+    Release,
+    /// No clean up observation is available.
+    Unknown,
+}
+
 /// One read of the key.
 #[derive(Clone, Copy)]
 pub(in crate::windows) struct Sample {
@@ -37,6 +48,7 @@ pub(in crate::windows) struct Sample {
     pub skipped: u8,
     /// An incomplete raw scan and whether it has seen input loss.
     pub pending: Option<bool>,
+    pub up: Up,
     /// Just before the read.
     pub before: Instant,
     /// Just after the read.
