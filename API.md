@@ -58,6 +58,33 @@ Refresh on connection, configuration changes or a capability error. Stop on an u
 
 For that fallback, independently verify that you trust the local installation and that `/models` lists `boubou`. Use only buffered WAV speech with the default voice listed first by `/audio/voices`. Stop if you need an exact voice. Never fall back after denial, infer support from a version string or probe with personal content.
 
+### Strict and generated clients
+
+Read each operation by itself. The components only name the loaded models.
+
+| In the response | Meaning |
+|---|---|
+| An operation is `null` | This server does not offer it to this client. |
+| An operation has `ready: false` | It is offered, but the gateway has lost the voice runner. `state` is `unavailable`. Ask the owner to restart `boubou serve`. |
+| `state` is `busy` | A Realtime visit, a phone call or an audio POST holds the voice runner, and `state` does not say which. The operations stay `ready: true`. An audio POST [waits for its turn](#audio-posts) behind another audio POST, but gets `409 busy` during a visit or call. A new Realtime connection gets `409 busy` in every case. |
+| A component is `null` | That model is not loaded. With `--apis speech,transcription`, both operations work while `llm` is `null`. |
+
+```python
+def check(capabilities, operation):
+    if capabilities["object"] != "boubou.capabilities" or capabilities["api_version"] != 1:
+        raise ValueError("Not a Boubou API that this client knows")
+    offer = capabilities.get(operation)
+    if offer is None:
+        return "not offered"
+    if offer.get("ready") is not True:
+        return "not ready"
+    return "busy" if capabilities["state"] == "busy" else "ready"
+```
+
+While `api_version` is `1`, new fields and new `state` values can appear, and a component can become `null`. Ignore fields you do not know, go by `ready` for a `state` you do not know, and accept `null` for every component and operation. Removing a field or changing what it means needs a new `api_version`. [openapi.json](docs/openapi.json) describes exactly one build and rejects fields it does not list, so regenerate a strict client from the file of the build you support.
+
+If you generated a client from a development build before `state: "unavailable"` and `null` components were added, regenerate it. The old description allowed only `idle` and `busy`, `ready: true` and a string for every component. The six examples under `GET /capabilities` in [openapi.json](docs/openapi.json) cover these cases, and the tests compare them with what the server sends.
+
 ## Voice access
 
 With a built-in default, `GET /audio/voices` lists the available speakers, default first. For `POST /audio/speech`, set `voice` to a listed `id` string. Only ASCII letter case can differ. This also works when the list has one entry. Adding, renaming or replacing a local recording leaves the list and the reading unchanged.

@@ -48,6 +48,334 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Capabilities"
+                },
+                "examples": {
+                  "idle": {
+                    "summary": "A modular profile with every operation, as on Linux.",
+                    "value": {
+                      "object": "boubou.capabilities",
+                      "api_version": 1,
+                      "profile": "modular",
+                      "profile_id": "kokoro:82m",
+                      "model": "boubou",
+                      "state": "idle",
+                      "components": {
+                        "stt": "parakeet-tdt-0.6b-v3",
+                        "llm": "Qwen3.5-4B-Q4_K_M",
+                        "tts": "kokoro:82m"
+                      },
+                      "speech": {
+                        "ready": true,
+                        "formats": [
+                          "wav",
+                          "pcm"
+                        ],
+                        "sample_rate_hz": 24000,
+                        "stream": true,
+                        "strict_voice": true,
+                        "voice_selection": false,
+                        "default_voice": "default",
+                        "max_input_chars": 4096,
+                        "max_body_bytes": 65536
+                      },
+                      "transcription": {
+                        "ready": true,
+                        "input_formats": [
+                          "wav",
+                          "flac",
+                          "ogg",
+                          "mp3"
+                        ],
+                        "formats": [
+                          "json",
+                          "text",
+                          "verbose_json"
+                        ],
+                        "stream": false,
+                        "language_hint": false,
+                        "max_file_bytes": 26214400,
+                        "max_body_bytes": 27262976,
+                        "max_seconds": 600
+                      },
+                      "realtime": {
+                        "ready": true,
+                        "sample_rate_hz": 24000,
+                        "tools": true,
+                        "decision_model": false,
+                        "turn_detection": [
+                          "server_vad"
+                        ],
+                        "item_retrieve": false,
+                        "item_truncate": false,
+                        "max_message_bytes": 65536
+                      },
+                      "queue": {
+                        "max_waiters": 8,
+                        "max_wait_seconds": 30
+                      }
+                    }
+                  },
+                  "busy": {
+                    "summary": "The same while a Realtime visit, a phone call or an audio POST holds the voice runner.",
+                    "value": {
+                      "object": "boubou.capabilities",
+                      "api_version": 1,
+                      "profile": "modular",
+                      "profile_id": "kokoro:82m",
+                      "model": "boubou",
+                      "state": "busy",
+                      "components": {
+                        "stt": "parakeet-tdt-0.6b-v3",
+                        "llm": "Qwen3.5-4B-Q4_K_M",
+                        "tts": "kokoro:82m"
+                      },
+                      "speech": {
+                        "ready": true,
+                        "formats": [
+                          "wav",
+                          "pcm"
+                        ],
+                        "sample_rate_hz": 24000,
+                        "stream": true,
+                        "strict_voice": true,
+                        "voice_selection": false,
+                        "default_voice": "default",
+                        "max_input_chars": 4096,
+                        "max_body_bytes": 65536
+                      },
+                      "transcription": {
+                        "ready": true,
+                        "input_formats": [
+                          "wav",
+                          "flac",
+                          "ogg",
+                          "mp3"
+                        ],
+                        "formats": [
+                          "json",
+                          "text",
+                          "verbose_json"
+                        ],
+                        "stream": false,
+                        "language_hint": false,
+                        "max_file_bytes": 26214400,
+                        "max_body_bytes": 27262976,
+                        "max_seconds": 600
+                      },
+                      "realtime": {
+                        "ready": true,
+                        "sample_rate_hz": 24000,
+                        "tools": true,
+                        "decision_model": false,
+                        "turn_detection": [
+                          "server_vad"
+                        ],
+                        "item_retrieve": false,
+                        "item_truncate": false,
+                        "max_message_bytes": 65536
+                      },
+                      "queue": {
+                        "max_waiters": 8,
+                        "max_wait_seconds": 30
+                      }
+                    }
+                  },
+                  "unavailable": {
+                    "summary": "The same after the gateway lost the voice runner. The operations are offered but not ready.",
+                    "value": {
+                      "object": "boubou.capabilities",
+                      "api_version": 1,
+                      "profile": "modular",
+                      "profile_id": "kokoro:82m",
+                      "model": "boubou",
+                      "state": "unavailable",
+                      "components": {
+                        "stt": "parakeet-tdt-0.6b-v3",
+                        "llm": "Qwen3.5-4B-Q4_K_M",
+                        "tts": "kokoro:82m"
+                      },
+                      "speech": {
+                        "ready": false,
+                        "formats": [
+                          "wav",
+                          "pcm"
+                        ],
+                        "sample_rate_hz": 24000,
+                        "stream": true,
+                        "strict_voice": true,
+                        "voice_selection": false,
+                        "default_voice": "default",
+                        "max_input_chars": 4096,
+                        "max_body_bytes": 65536
+                      },
+                      "transcription": {
+                        "ready": false,
+                        "input_formats": [
+                          "wav",
+                          "flac",
+                          "ogg",
+                          "mp3"
+                        ],
+                        "formats": [
+                          "json",
+                          "text",
+                          "verbose_json"
+                        ],
+                        "stream": false,
+                        "language_hint": false,
+                        "max_file_bytes": 26214400,
+                        "max_body_bytes": 27262976,
+                        "max_seconds": 600
+                      },
+                      "realtime": {
+                        "ready": false,
+                        "sample_rate_hz": 24000,
+                        "tools": true,
+                        "decision_model": false,
+                        "turn_detection": [
+                          "server_vad"
+                        ],
+                        "item_retrieve": false,
+                        "item_truncate": false,
+                        "max_message_bytes": 65536
+                      },
+                      "queue": {
+                        "max_waiters": 8,
+                        "max_wait_seconds": 30
+                      }
+                    }
+                  },
+                  "speech_only": {
+                    "summary": "`serve --apis speech`.",
+                    "value": {
+                      "object": "boubou.capabilities",
+                      "api_version": 1,
+                      "profile": "modular",
+                      "profile_id": "pocket-tts:english_2026-10",
+                      "model": "boubou",
+                      "state": "idle",
+                      "components": {
+                        "stt": null,
+                        "llm": null,
+                        "tts": "pocket-tts:english_2026-10"
+                      },
+                      "speech": {
+                        "ready": true,
+                        "formats": [
+                          "wav",
+                          "pcm"
+                        ],
+                        "sample_rate_hz": 24000,
+                        "stream": true,
+                        "strict_voice": true,
+                        "voice_selection": false,
+                        "default_voice": "default",
+                        "max_input_chars": 4096,
+                        "max_body_bytes": 65536
+                      },
+                      "transcription": null,
+                      "realtime": null,
+                      "queue": {
+                        "max_waiters": 8,
+                        "max_wait_seconds": 30
+                      }
+                    }
+                  },
+                  "transcription_only": {
+                    "summary": "`serve --apis transcription` on a Mac.",
+                    "value": {
+                      "object": "boubou.capabilities",
+                      "api_version": 1,
+                      "profile": "modular",
+                      "profile_id": "qwen3-tts:0.6b-customvoice-whisper",
+                      "model": "boubou",
+                      "state": "idle",
+                      "components": {
+                        "stt": "whisper-large-v3-turbo",
+                        "llm": null,
+                        "tts": null
+                      },
+                      "speech": null,
+                      "transcription": {
+                        "ready": true,
+                        "input_formats": [
+                          "wav",
+                          "flac",
+                          "ogg",
+                          "mp3"
+                        ],
+                        "formats": [
+                          "json",
+                          "text",
+                          "verbose_json"
+                        ],
+                        "stream": false,
+                        "language_hint": false,
+                        "max_file_bytes": 26214400,
+                        "max_body_bytes": 27262976,
+                        "max_seconds": 600
+                      },
+                      "realtime": null,
+                      "queue": {
+                        "max_waiters": 8,
+                        "max_wait_seconds": 30
+                      }
+                    }
+                  },
+                  "speech_and_transcription": {
+                    "summary": "`serve --apis speech,transcription` on a Mac. Both work without a language model.",
+                    "value": {
+                      "object": "boubou.capabilities",
+                      "api_version": 1,
+                      "profile": "modular",
+                      "profile_id": "pocket-tts:english_2026-10",
+                      "model": "boubou",
+                      "state": "idle",
+                      "components": {
+                        "stt": "whisper-large-v3-turbo",
+                        "llm": null,
+                        "tts": "pocket-tts:english_2026-10"
+                      },
+                      "speech": {
+                        "ready": true,
+                        "formats": [
+                          "wav",
+                          "pcm"
+                        ],
+                        "sample_rate_hz": 24000,
+                        "stream": true,
+                        "strict_voice": true,
+                        "voice_selection": false,
+                        "default_voice": "default",
+                        "max_input_chars": 4096,
+                        "max_body_bytes": 65536
+                      },
+                      "transcription": {
+                        "ready": true,
+                        "input_formats": [
+                          "wav",
+                          "flac",
+                          "ogg",
+                          "mp3"
+                        ],
+                        "formats": [
+                          "json",
+                          "text",
+                          "verbose_json"
+                        ],
+                        "stream": false,
+                        "language_hint": false,
+                        "max_file_bytes": 26214400,
+                        "max_body_bytes": 27262976,
+                        "max_seconds": 600
+                      },
+                      "realtime": null,
+                      "queue": {
+                        "max_waiters": 8,
+                        "max_wait_seconds": 30
+                      }
+                    }
+                  }
                 }
               }
             }

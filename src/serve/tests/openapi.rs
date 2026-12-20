@@ -451,6 +451,51 @@ fn body(response: &str) -> Value {
     serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
 
+/// Clients test their decoders with these examples, so they have to be what the server sends.
+#[test]
+fn the_capabilities_examples_are_what_the_server_sends() {
+    let spec = spec();
+    let content = &spec["paths"]["/capabilities"]["get"]["responses"]["200"]["content"];
+    let json = &content["application/json"];
+    let api = |id: &'static str| {
+        let mut api = offers("127.0.0.1:1".parse().unwrap()).unwrap();
+        api.profile.id = id;
+        api
+    };
+    let pocket = crate::modular::POCKET_SPEECH_PROFILE;
+    let full = api("kokoro:82m");
+    let mut lost = api("kokoro:82m");
+    lost.reservation = Weak::new();
+    let hears = api(crate::modular::WHISPER_PROFILE);
+    let whisper = TranscriptionBackend::Whisper;
+    let mut sent = [
+        ("idle", full.capabilities("idle")),
+        ("busy", full.capabilities("busy")),
+        ("unavailable", lost.capabilities("idle")),
+        ("speech_only", api(pocket).speech_capabilities("idle")),
+        (
+            "transcription_only",
+            hears.transcription_capabilities("idle", whisper),
+        ),
+        (
+            "speech_and_transcription",
+            api(pocket).combined_capabilities(&hears, "idle", whisper),
+        ),
+    ];
+    let examples = json["examples"].as_object().unwrap();
+    assert_eq!(examples.len(), sent.len());
+    for (name, sent) in &mut sent {
+        let example = &examples[*name]["value"];
+        conforms(&spec, &json["schema"], example, name).unwrap_or_else(|error| panic!("{error}"));
+        sent["queue"]["max_wait_seconds"] = RELEASE_QUEUE_WAIT.into();
+        if !cfg!(target_os = "linux") && sent["components"]["llm"].is_string() {
+            // The full profile has other models on a Mac.
+            sent["components"] = example["components"].clone();
+        }
+        assert_eq!(sent, example, "{name}");
+    }
+}
+
 #[test]
 fn discovery_and_lists_match_their_schemas() {
     let spec = spec();
