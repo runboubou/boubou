@@ -169,7 +169,7 @@ impl<K: Keyboard> Reader<K> {
         meant = meant && allowed();
         if !meant {
             self.invalidate_scan();
-            if self.down {
+            if self.down && !self.seen_down {
                 self.blocked = true;
             }
         }

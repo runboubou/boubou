@@ -136,6 +136,80 @@ fn pending_press_with_queued_release_never_counts() {
 }
 
 #[test]
+fn witnessed_hold_resynchronizes_after_registration_loss() {
+    for first_denied in [false, true] {
+        for held_across in [false, true] {
+            for refuse_stop in [false, true] {
+                let mut run = Run::armed();
+                run.queue(&[Report::Down]);
+                if first_denied {
+                    let mut permissions = [true, false].into_iter();
+                    assert!(run.read_with(&mut || permissions.next().unwrap()).away);
+                } else {
+                    run.read(true);
+                    assert!(matches!(run.edges[..], [Edge::Press(_)]));
+                }
+                run.keyboard().refuse_stop = refuse_stop;
+                run.read(false);
+                run.keyboard().held = held_across;
+                let registered = run.read(true);
+                assert_eq!(registered.down, held_across);
+                assert!(!registered.eligible);
+                run.read(true);
+                run.edges.clear();
+                if held_across {
+                    run.queue(&[Report::Down]);
+                    run.read(true);
+                    assert!(run.edges.is_empty());
+                    run.queue(&[Report::Up]);
+                    run.read(true);
+                }
+                run.queue(&[Report::Down]);
+                run.read(true);
+                assert!(
+                    matches!(run.edges[..], [Edge::Press(_)]),
+                    "first_denied: {first_denied}, held_across: {held_across}, refuse_stop: {refuse_stop}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn denied_pending_or_ambiguous_holds_require_a_raw_release() {
+    for blind in [false, true] {
+        for pending in [false, true] {
+            let mut run = Run::armed();
+            run.keyboard().blind = blind;
+            if pending {
+                run.queue(&[Report::Down; MESSAGES_PER_READ]);
+                let mut permissions = [true, false].into_iter();
+                assert!(run.read_with(&mut || permissions.next().unwrap()).away);
+            } else {
+                run.queue(&[Report::Down, Report::Unknown]);
+                run.read(true);
+                run.read(false);
+            }
+            run.keyboard().held = false;
+            run.read(false);
+            run.read(true);
+            run.read(true);
+            run.queue(&[Report::Down]);
+            run.read(true);
+            assert!(run.edges.is_empty(), "blind: {blind}, pending: {pending}");
+            run.queue(&[Report::Up]);
+            run.read(true);
+            run.queue(&[Report::Down]);
+            run.read(true);
+            assert!(
+                matches!(run.edges[..], [Edge::Press(_)]),
+                "blind: {blind}, pending: {pending}"
+            );
+        }
+    }
+}
+
+#[test]
 fn denial_invalidates_a_pending_blind_hold() {
     let mut run = Run::armed();
     run.keyboard().blind = true;
