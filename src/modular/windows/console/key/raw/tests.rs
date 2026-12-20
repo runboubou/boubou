@@ -7,7 +7,7 @@ use std::time::Duration;
 /// A keyboard whose reports the test queues.
 #[derive(Default)]
 struct Script {
-    queue: VecDeque<Report>,
+    queue: VecDeque<Message>,
     held: bool,
     /// The key state never shows Right Ctrl, as when a layout gives its scan
     /// code another virtual key.
@@ -37,7 +37,7 @@ impl Keyboard for Script {
     }
 
     fn take(&mut self) -> Option<Message> {
-        self.queue.pop_front().map(Into::into)
+        self.queue.pop_front()
     }
 }
 
@@ -77,7 +77,9 @@ impl Run {
     /// Queues reports, with the key state following the last press or release.
     fn queue(&mut self, reports: &[Report]) {
         let keyboard = self.keyboard();
-        keyboard.queue.extend(reports);
+        keyboard
+            .queue
+            .extend(reports.iter().copied().map(Into::into));
         if let Some(last) = reports.iter().rfind(|&&report| report != Report::Unknown) {
             keyboard.held = *last == Report::Down;
         }
@@ -176,6 +178,108 @@ fn witnessed_hold_resynchronizes_after_registration_loss() {
 }
 
 #[test]
+fn witnessed_pending_hold_resynchronizes_after_registration_loss() {
+    for chunks in 1..=3 {
+        for held_across in [false, true] {
+            for deny_after_read in [false, true] {
+                let mut run = Run::armed();
+                run.queue(&[Report::Down]);
+                run.read(true);
+                run.edges.clear();
+                run.queue(&vec![Report::Down; MESSAGES_PER_READ * chunks]);
+                for _ in 1..chunks {
+                    assert!(run.read(true).pending.is_some());
+                }
+                if deny_after_read {
+                    let mut permissions = [true, false].into_iter();
+                    assert!(run.read_with(&mut || permissions.next().unwrap()).away);
+                } else {
+                    assert!(run.read(true).pending.is_some());
+                    run.read(false);
+                }
+                run.keyboard().held = held_across;
+                run.read(false);
+                run.read(true);
+                run.read(true);
+                run.edges.clear();
+                if held_across {
+                    run.queue(&[Report::Down]);
+                    run.read(true);
+                    assert!(run.edges.is_empty());
+                    run.queue(&[Report::Up]);
+                    run.read(true);
+                }
+                run.queue(&[Report::Down]);
+                run.read(true);
+                assert!(matches!(run.edges[..], [Edge::Press(_)]));
+            }
+        }
+    }
+}
+
+#[test]
+fn early_loss_in_established_multichunk_scan_loses_once() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down]);
+    run.read(true);
+    run.edges.clear();
+    run.queue(&[Report::Unknown]);
+    run.queue(&[Report::Down; MESSAGES_PER_READ * 2]);
+    assert_eq!(run.read(true).pending, Some(true));
+    assert!(matches!(run.edges[..], [Edge::Lost]));
+    assert_eq!(run.read(true).pending, Some(true));
+    run.read(true);
+    assert!(matches!(run.edges[..], [Edge::Lost]));
+}
+
+#[test]
+fn guarded_discard_requires_release_after_loss() {
+    for chunks in 0..=2 {
+        for mode in 0..=4 {
+            let mut run = Run::armed();
+            run.keyboard().blind = true;
+            run.queue(&[Report::Down; MESSAGES_PER_READ]);
+            let mut permissions = [true, false].into_iter();
+            run.read_with(&mut || permissions.next().unwrap());
+            run.queue(&[Report::Up]);
+            run.queue(&vec![Report::Unknown; chunks * MESSAGES_PER_READ]);
+            run.keyboard().queue.push_back(Message {
+                changed: mode != 0,
+                report: match mode {
+                    0 => Some(Report::Unknown),
+                    1 => None,
+                    2 => Some(Report::Up),
+                    3 => Some(Report::Down),
+                    _ => Some(Report::Unknown),
+                },
+            });
+            if mode == 4 {
+                run.queue(&[Report::Up]);
+            }
+            for _ in 0..4 {
+                run.read(false);
+            }
+            run.read(true);
+            run.read(true);
+            run.queue(&[Report::Down]);
+            run.read(true);
+            let released = mode == 2 || mode == 4;
+            assert_eq!(
+                !run.edges.is_empty(),
+                released,
+                "chunks: {chunks}, mode: {mode}"
+            );
+            run.queue(&[Report::Up]);
+            run.read(true);
+            run.edges.clear();
+            run.queue(&[Report::Down]);
+            run.read(true);
+            assert!(matches!(run.edges[..], [Edge::Press(_)]));
+        }
+    }
+}
+
+#[test]
 fn denied_pending_or_ambiguous_holds_require_a_raw_release() {
     for blind in [false, true] {
         for pending in [false, true] {
@@ -246,6 +350,21 @@ fn discarded_release_and_new_down_still_require_a_release() {
     run.queue(&[Report::Down]);
     run.read(true);
     assert!(matches!(run.edges.as_slice(), [Edge::Press(_)]));
+}
+
+#[test]
+fn idle_discarded_change_does_not_latch() {
+    let mut run = Run::new();
+    run.keyboard().queue.push_back(Message {
+        changed: true,
+        report: None,
+    });
+    run.read(false);
+    run.read(true);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(matches!(run.edges[..], [Edge::Press(_)]));
 }
 
 #[test]
@@ -404,10 +523,10 @@ fn a_refused_stop_still_needs_a_fresh_press_afterwards() {
 fn reports_from_before_the_start_are_dropped() {
     let mut run = Run::new();
     // The key itself stays up.
-    run.keyboard().queue.push_back(Report::Down);
+    run.keyboard().queue.push_back(Report::Down.into());
     assert!(!run.read(false).down);
     assert!(run.keyboard().queue.is_empty());
-    run.keyboard().queue.push_back(Report::Down);
+    run.keyboard().queue.push_back(Report::Down.into());
     assert!(!run.read(true).down);
     assert!(run.keyboard().queue.is_empty());
     let sample = run.read(true);
@@ -773,7 +892,7 @@ fn watch_follows_the_reader_until_the_console_lets_go() {
                 }
             }
             let report = script.get(reads).copied().flatten();
-            reader.keyboard.queue.extend(report);
+            reader.keyboard.queue.extend(report.map(Into::into));
             reads += 1;
             let at = base + POLL * reads as u32;
             Some(Sample {

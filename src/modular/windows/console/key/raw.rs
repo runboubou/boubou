@@ -290,8 +290,10 @@ impl<K: Keyboard> Reader<K> {
     fn invalidate_scan(&mut self) {
         if let Some(scan) = self.scan.take() {
             if scan.down {
+                let trusted_hold =
+                    self.down && self.seen_down && !self.blocked && !scan.loss && scan.starts == 0;
                 self.down = true;
-                self.blocked = true;
+                self.blocked = !trusted_hold;
             } else if scan.up_after_loss || !scan.loss {
                 self.down = false;
                 self.blocked = false;
@@ -306,6 +308,10 @@ impl<K: Keyboard> Reader<K> {
                 return true;
             };
             if self.discard_guard {
+                if message.changed || message.report == Some(Report::Unknown) {
+                    self.blocked = true;
+                    self.down = true;
+                }
                 match message.report {
                     Some(Report::Up) => {
                         self.blocked = false;
