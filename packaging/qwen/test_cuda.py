@@ -724,7 +724,7 @@ class Context(Fixture):
             await self.route(self.unit, self.session, raw, self.wire)
             pending = asyncio.all_tasks() - {asyncio.current_task()}
             if pending:
-                await asyncio.gather(*pending)
+                await asyncio.wait_for(asyncio.gather(*pending), 5)
 
         asyncio.run(dispatch())
         return [event for call in self.wire.send_events.await_args_list for event in call.args[0]]
@@ -1275,6 +1275,46 @@ class Context(Fixture):
         self.accept("response.create", "response.created", response=response("Follow"))
         self.assertEqual(self.events()[-1].response.status, "completed")
         self.assertEqual(decider.score.call_count, 4)
+
+    def test_preparation_failures_log_only_exception_types(self):
+        import asyncio
+        from unittest.mock import AsyncMock, Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.1, 0)
+        self.connect(load=Mock(return_value=decider))
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
+        raw = {"type": "response.create", "event_id": "client",
+               "response": {"input": [self.user("Follow")], "tools": [tool], "output_modalities": ["text"]}}
+
+        async def run(route):
+            await route(self.unit, self.session, raw, self.wire)
+            tasks = asyncio.all_tasks() - {asyncio.current_task()}
+            await asyncio.wait_for(asyncio.gather(*tasks), 5)
+
+        # A preparation failure followed by a failed transport must not leak either message.
+        self.wire.reset_mock()
+        self.wire.send_events.side_effect = OSError("PRIVATE transport")
+        with patch.object(cuda.voice.actions, "snapshot", side_effect=ValueError("PRIVATE service")):
+            with self.assertLogs(level="WARNING") as logs:
+                asyncio.run(run(self.route))
+        self.assertEqual(self.wire.send_events.await_count, 1)
+        self.assertIn("ValueError", "".join(logs.output))
+        self.assertIn("OSError", "".join(logs.output))
+        self.assertNotIn("PRIVATE", "".join(logs.output))
+
+        # Once handed to the SDK, a transport failure cannot send a second error.
+        self.wire.reset_mock()
+        self.wire.send_events.side_effect = None
+        dispatch = AsyncMock(side_effect=OSError("PRIVATE accepted transport"))
+        with self.assertLogs(level="WARNING") as logs:
+            asyncio.run(run(cuda.voice.fit_context(dispatch)))
+        dispatch.assert_awaited_once()
+        self.wire.send_events.assert_not_awaited()
+        self.assertIn("OSError", "".join(logs.output))
+        self.assertNotIn("PRIVATE", "".join(logs.output))
 
     def test_preparation_uses_submission_snapshot_before_task_entry(self):
         import asyncio

@@ -1057,8 +1057,8 @@ def fit_context(dispatch):
                         try:
                             await prepare(unit, session_id, raw, transport, transport_kind,
                                           model, state, candidate, entry)
-                        except Exception:
-                            log.exception("Failed to prepare response.create")
+                        except Exception as error:
+                            log.warning("Failed to prepare response.create: %s", type(error).__name__)
                             owner = getattr(unit, "session", None)
                             if (not entry.admitted and not entry.abandoned.is_set() and owner is not None
                                     and owner.released_at is None and owner.session_id == session_id
@@ -1071,8 +1071,9 @@ def fit_context(dispatch):
                                     event.error.event_id = raw["event_id"]
                                 try:
                                     await transport.send_events([event])
-                                except Exception:
-                                    log.exception("Failed to report response preparation error")
+                                except Exception as error:
+                                    log.warning("Failed to report response preparation error: %s",
+                                                type(error).__name__)
                         finally:
                             entry.abandoned.set()
                             if pending.get(key) is entry:
