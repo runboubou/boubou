@@ -65,7 +65,7 @@ Read each operation by itself. The components only name the loaded models.
 | In the response | Meaning |
 |---|---|
 | An operation is `null` | This server does not offer it to this client. |
-| An operation has `ready: false` | It is offered, but the gateway has lost the voice runner. `state` is `unavailable`. Ask the owner to restart `boubou serve`. |
+| An operation has `ready: false` | It is offered, but the gateway has lost the voice runner. `state` is `unavailable`. With `--apis transcription`, Boubou is starting a new runner, so check again after a moment. If it stays `unavailable`, ask the owner to restart `boubou serve`. |
 | `state` is `busy` | A Realtime visit, a phone call or an audio POST holds the voice runner, and `state` does not say which. The operations stay `ready: true`. An audio POST [waits for its turn](#audio-posts) behind another audio POST, but gets `409 busy` during a visit or call. It can stay `busy` for a moment after that work ends, until the runner confirms that it has finished. An audio POST waits for that, and a new Realtime connection waits up to 2 seconds if no audio POST is in line. Otherwise, a new Realtime connection gets `409 busy`. |
 | A component is `null` | That model is not loaded. With `--apis speech,transcription`, both operations work while `llm` is `null`. |
 
@@ -359,7 +359,7 @@ Boubou checks the size of the request head, then the route, method and upgrade, 
 | 413 `audio_too_long` | Split the recording into parts of at most 600 seconds. |
 | 429 `queue_full` | Eight audio POSTs are already waiting. Retry after the seconds in `Retry-After`. |
 | 503 `queue_timeout` | The POST waited 30 seconds without its turn and was not started. Try again later. |
-| 503 `runner_unavailable` | The voice runner could not take the request. Either Boubou could not reach it, it closed the connection before replying, or it waited 10 seconds after receiving the whole POST for earlier work to finish. No audio or text was returned. Try again later. If it keeps happening, ask the owner to restart `boubou serve`. A Realtime connection gets this answer instead of the upgrade when Boubou cannot reach the runner. |
+| 503 `runner_unavailable` | The voice runner could not take the request. Either Boubou could not reach it, it closed the connection before replying, or it waited 10 seconds after receiving the whole POST for earlier work to finish. No audio or text was returned. With `--apis transcription`, Boubou replaces a voice runner that exits, and a POST that was active or waiting gets this answer. Try again later. If it keeps happening, ask the owner to restart `boubou serve`. A Realtime connection gets this answer instead of the upgrade when Boubou cannot reach the runner. |
 | 503 `shutting_down` | `boubou serve` is stopping. **Do not repeat an audio POST automatically.** The service stopped before it could return a result, and processing may have started. A POST that was still waiting for its turn gets the same answer, so you cannot tell the two apart. After `serve` restarts, let your caller decide whether to send it again. Any other request did no work, including a robot's that was waiting for approval. Try it again after the restart. |
 | 408 `upload_timeout` | Keep sending the body without a 30-second pause. The voice runner did not get the whole request, so you can send it again. |
 | 504 `runner_timeout` | The voice produced no audio for 300 seconds and the reading was stopped. Ask the owner to check the voice model before trying again. |

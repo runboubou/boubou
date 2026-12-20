@@ -512,7 +512,11 @@ fn start_transcription(
     cache: &Path,
     offline: bool,
     stopped: &std::sync::atomic::AtomicBool,
-) -> Result<(Server, crate::serve::TranscriptionBackend)> {
+) -> Result<(
+    Server,
+    crate::serve::TranscriptionBackend,
+    impl Fn() -> Result<Server>,
+)> {
     crate::check_cancel(stopped)?;
     let dir = release_dir()?;
     let host = runner(&dir)?.host;
@@ -532,11 +536,58 @@ fn start_transcription(
     let (installed, paths) =
         prepare_selected(profile, &Voices::default(), cache, offline, preparation)?;
     crate::check_cancel(stopped)?;
-    let command = transcription_command(&installed, &dir.join(host.entry()), cache, &paths);
-    Ok((
-        Server::start_transcription(command, Duration::from_secs(300), stopped)?,
-        backend,
-    ))
+    let (entry, cache) = (dir.join(host.entry()), cache.to_owned());
+    // Prepared once. A replacement starts from the same files.
+    let launch = move || {
+        let command = transcription_command(&installed, &entry, &cache, &paths);
+        Server::start_transcription(command, Duration::from_secs(300), stopped)
+    };
+    Ok((launch()?, backend, launch))
+}
+
+/// Serves until `stopped`. If the runner exits, ends what is left of it and starts one
+/// replacement. If that fails, the service keeps answering that it is unavailable.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    test
+))]
+fn keep_serving(
+    door: &crate::serve::Door,
+    server: &mut Server,
+    stopped: &std::sync::atomic::AtomicBool,
+    stop: impl Fn(&mut Server) -> Result<()>,
+    launch: impl Fn() -> Result<Server>,
+    service: impl Fn(&Server) -> Result<crate::serve::Service>,
+) -> Result<()> {
+    loop {
+        let Err(lost) = door.wait(stopped, || server.check()) else {
+            return Ok(());
+        };
+        eprintln!("{lost} Starting it again.");
+        let replaced = (|| {
+            // Two runners at once could need more memory than the computer has.
+            stop(server)?;
+            crate::check_cancel(stopped)?;
+            let mut next = launch()?;
+            door.replace(service(&next)?, stopped, || next.check())?;
+            anyhow::Ok(next)
+        })();
+        match replaced {
+            Ok(next) => {
+                *server = next;
+                eprintln!("The voice runner is ready again.");
+            }
+            Err(_) if crate::check_cancel(stopped).is_err() => return Ok(()),
+            Err(error) => {
+                eprintln!(
+                    "{error:#}\nThe voice runner could not be replaced, so requests fail. Restart \
+                     `boubou serve` to try again."
+                );
+                return door.wait(stopped, || Ok(())).map(drop);
+            }
+        }
+    }
 }
 
 #[cfg(any(
@@ -803,24 +854,21 @@ pub(crate) fn serve_transcription(
     options: &crate::serve::Options,
     stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
-    let (mut server, backend) = start_transcription(cache, offline, stopped)?;
-    let api = server.api(
-        None,
-        crate::serve::Profile {
+    let (mut server, backend, launch) = start_transcription(cache, offline, stopped)?;
+    let service = |server: &Server| {
+        let profile = crate::serve::Profile {
             id: match backend {
                 crate::serve::TranscriptionBackend::Whisper => WHISPER_PROFILE,
                 crate::serve::TranscriptionBackend::Parakeet => POCKET_SPEECH_PROFILE,
             },
             tools: false,
             decision_model: false,
-        },
-    )?;
-    let door = crate::serve::Door::open(
-        options,
-        cache,
-        crate::serve::Service::Transcription(api, backend),
-    )?;
-    let result = door.wait(stopped, || server.check()).map(|_| ());
+        };
+        let api = server.api(None, profile)?;
+        anyhow::Ok(crate::serve::Service::Transcription(api, backend))
+    };
+    let door = crate::serve::Door::open(options, cache, service(&server)?)?;
+    let result = keep_serving(&door, &mut server, stopped, Server::stop, launch, service);
     drop(door);
     crate::check_cancel(stopped)?;
     result
@@ -2771,6 +2819,340 @@ except (TimeoutError, OSError):
                 .is::<crate::Cancelled>()
         );
         Ok(())
+    }
+
+    /// A voice runner without a model. It starts as `modes` says, one letter per start: `r`eady,
+    /// `w`ait for the file `go`, `e`xit at once, or `b`usy for ever. It leaves behind a process
+    /// that ignores SIGTERM and holds a lock, so that a second runner sees whether it has gone.
+    const FAKE_RUNNER: &str = r#"
+import fcntl, os, socket, subprocess, sys, threading, time
+folder, modes = sys.argv[1:]
+with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
+    key = pipe.read()
+listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
+lock = open(folder + "/lock", "a")
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    open(folder + "/overlap", "w").close()
+with open(folder + "/starts", "a+") as starts:
+    starts.seek(0)
+    mode = modes[len(starts.readlines())]
+    starts.write(f"{os.getpid()}\n")
+left = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(flush=True); time.sleep(60)"
+child = subprocess.Popen([sys.executable, "-I", "-c", left], pass_fds=[lock.fileno()], stdout=subprocess.PIPE)
+child.stdout.readline()
+if mode == "e":
+    sys.exit(3)
+while mode == "w" and not os.path.exists(folder + "/go"):
+    time.sleep(0.01)
+listener.listen()
+
+def serve(peer):
+    with peer:
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            part = peer.recv(1)
+            if not part:
+                return
+            head += part
+        assert b"Boubou-Runner-Key: " + key + b"\r\n" in head
+        if head.startswith(b"GET /private/idle "):
+            status = b"503 Service Unavailable" if mode == "b" else b"204 No Content"
+            peer.sendall(b"HTTP/1.1 " + status + b"\r\n\r\n")
+        elif b"octet-stream" in head:
+            peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
+        elif peer.recv(4, socket.MSG_WAITALL) == b"hang":
+            open(folder + "/hangs", "w").close()
+            time.sleep(60)
+        else:
+            body = str(os.getpid()).encode()
+            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+
+while True:
+    threading.Thread(target=serve, args=[listener.accept()[0]], daemon=True).start()
+"#;
+
+    /// A service in front of [`FAKE_RUNNER`], and what its clients and its owner see.
+    struct Fake<'a> {
+        folder: &'a Path,
+        link: String,
+        stopped: &'a std::sync::atomic::AtomicBool,
+    }
+
+    /// Lets the service end even if the test fails.
+    impl Drop for Fake<'_> {
+        fn drop(&mut self) {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Fake<'_> {
+        fn address_and_key(&self) -> (&str, &str) {
+            let (_, rest) = self.link.split_once("://").unwrap();
+            rest.split_once("/#").unwrap()
+        }
+
+        fn connect(&self) -> std::net::TcpStream {
+            let stream = std::net::TcpStream::connect(self.address_and_key().0).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
+            stream
+        }
+
+        fn request(&self, line: &str, body: &str) -> String {
+            use std::io::{Read, Write};
+            let mut stream = self.connect();
+            let (address, key) = self.address_and_key();
+            write!(
+                stream,
+                "{line} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            reply
+        }
+
+        fn transcribe(&self, body: &str) -> String {
+            self.request("POST /v1/audio/transcriptions", body)
+        }
+
+        fn state(&self) -> String {
+            let reply = self.request("GET /v1/capabilities", "");
+            let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(
+                body["transcription"]["ready"],
+                body["state"] != "unavailable"
+            );
+            body["state"].as_str().unwrap().into()
+        }
+
+        fn until(&self, what: &str, mut done: impl FnMut() -> bool) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "never {what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        fn has(&self, name: &str) -> bool {
+            self.folder.join(name).exists()
+        }
+
+        fn starts(&self) -> Vec<libc::pid_t> {
+            let starts = fs::read_to_string(self.folder.join("starts")).unwrap();
+            starts.lines().map(|pid| pid.parse().unwrap()).collect()
+        }
+
+        fn kill_runner(&self) {
+            unsafe { libc::kill(*self.starts().last().unwrap(), libc::SIGKILL) };
+        }
+
+        fn stop(&self) {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Every process of every [`FAKE_RUNNER`] in this folder has exited.
+    fn lock_is_free(folder: &Path) -> bool {
+        use std::os::fd::AsRawFd;
+        let lock = fs::File::open(folder.join("lock")).unwrap();
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+
+    /// Serves [`FAKE_RUNNER`] while `client` runs, then checks that no process is left. Returns
+    /// how many runners Boubou launched.
+    fn with_fake_runner(
+        modes: &str,
+        stop: impl Fn(&mut Server, &std::sync::atomic::AtomicBool) -> Result<()>,
+        client: impl FnOnce(&Fake) + Send,
+    ) -> usize {
+        use std::{sync::atomic::AtomicBool, time::Duration};
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("boubou-replace-{}-{next}", std::process::id());
+        let folder = &env::temp_dir().join(name);
+        fs::create_dir(folder).unwrap();
+        let stopped = AtomicBool::new(false);
+        let launches = std::cell::Cell::new(0);
+        let launch = || {
+            launches.set(launches.get() + 1);
+            let mut command = Server::command("python3");
+            command
+                .args(["-I", "-B", "-c", FAKE_RUNNER])
+                .arg(folder)
+                .arg(modes);
+            // Enough for two interpreters to start on a busy machine.
+            Server::start_transcription(command, Duration::from_secs(8), &stopped)
+        };
+        let service = |server: &Server| {
+            let profile = crate::serve::Profile {
+                id: POCKET_SPEECH_PROFILE,
+                tools: false,
+                decision_model: false,
+            };
+            Ok(crate::serve::Service::Transcription(
+                server.api(None, profile)?,
+                crate::serve::TranscriptionBackend::Parakeet,
+            ))
+        };
+        let mut server = launch().unwrap();
+        let (door, link) =
+            crate::serve::Door::here(&folder.join("cache"), service(&server).unwrap());
+        let fake = Fake {
+            folder,
+            link,
+            stopped: &stopped,
+        };
+        std::thread::scope(|scope| {
+            let client = scope.spawn(move || client(&fake));
+            let stop = |server: &mut Server| stop(server, &stopped);
+            let result = keep_serving(&door, &mut server, &stopped, stop, launch, service);
+            client.join().unwrap();
+            result.unwrap();
+        });
+        drop(door);
+        drop(server);
+        assert!(!folder.join("overlap").exists(), "two runners at once");
+        assert!(lock_is_free(folder), "a process is left");
+        fs::remove_dir_all(folder).unwrap();
+        launches.get()
+    }
+
+    #[test]
+    fn an_exited_runner_is_replaced_and_its_requests_fail_once() {
+        use std::io::{Read, Write};
+        let launches = with_fake_runner(
+            "rwr",
+            |server, _| server.stop(),
+            |fake| {
+                let first = fake.transcribe("read");
+                assert!(first.ends_with(&fake.starts()[0].to_string()), "{first}");
+                std::thread::scope(|scope| {
+                    let active = scope.spawn(|| fake.transcribe("hang"));
+                    fake.until("at the runner", || fake.has("hangs"));
+                    let waiting = [(); 2].map(|()| scope.spawn(|| fake.transcribe("read")));
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    fake.kill_runner();
+                    for request in [active].into_iter().chain(waiting) {
+                        let reply = request.join().unwrap();
+                        assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+                        assert_eq!(reply.matches("runner_unavailable").count(), 1, "{reply}");
+                    }
+                });
+                // The new runner is still loading its model.
+                fake.until("started again", || fake.starts().len() == 2);
+                assert_eq!(fake.state(), "unavailable");
+                assert!(fake.transcribe("read").contains("runner_unavailable"));
+                // A connection opened now, whose request comes later, gets the new runner.
+                let mut early = fake.connect();
+                write!(early, "GET /v1/capabilities HTTP/1.1\r\nX-Slow: ").unwrap();
+                fs::write(fake.folder.join("go"), "").unwrap();
+                fake.until("idle", || {
+                    // Boubou closes a connection that stays silent.
+                    early.write_all(b"x").unwrap();
+                    fake.state() == "idle"
+                });
+                let (_, key) = fake.address_and_key();
+                write!(early, "\r\nAuthorization: Bearer {key}\r\n\r\n").unwrap();
+                let mut reply = String::new();
+                early.read_to_string(&mut reply).unwrap();
+                assert!(reply.contains(r#""state":"idle""#), "{reply}");
+                let second = fake.transcribe("read");
+                assert!(second.ends_with(&fake.starts()[1].to_string()), "{second}");
+                // It works more than once.
+                fake.kill_runner();
+                fake.until("replaced again", || {
+                    fake.starts().len() == 3 && fake.state() == "idle"
+                });
+                assert!(fake.transcribe("read").starts_with("HTTP/1.1 200 "));
+                fake.stop();
+            },
+        );
+        assert_eq!(launches, 3);
+    }
+
+    #[test]
+    fn a_service_whose_runner_cannot_be_replaced_stays_unavailable() {
+        // It exits, never becomes ready, or never confirms that it is idle.
+        for mode in ["re", "rw", "rb"] {
+            let launches = with_fake_runner(
+                mode,
+                |server, _| server.stop(),
+                |fake| {
+                    fake.kill_runner();
+                    fake.until("started again", || fake.starts().len() == 2);
+                    fake.until("given up", || {
+                        assert_eq!(fake.state(), "unavailable", "{mode}");
+                        lock_is_free(fake.folder)
+                    });
+                    assert!(fake.transcribe("read").contains("runner_unavailable"));
+                    fake.stop();
+                },
+            );
+            assert_eq!(launches, 2, "{mode}");
+        }
+        // Nothing starts unless the old runner is known to be gone.
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let launches = with_fake_runner(
+            "rr",
+            |server, _| {
+                server.stop()?;
+                failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("Some processes did not exit.")
+            },
+            |fake| {
+                fake.kill_runner();
+                fake.until("unavailable", || {
+                    fake.transcribe("read").contains("runner_unavailable")
+                });
+                fake.until("told", || failed.load(std::sync::atomic::Ordering::SeqCst));
+                // A launch would follow at once. Leave it time before stopping prevents it.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                fake.stop();
+            },
+        );
+        assert_eq!(launches, 1);
+    }
+
+    #[test]
+    fn stopping_wins_over_replacing_the_runner() {
+        use std::{
+            sync::atomic::Ordering::SeqCst,
+            time::{Duration, Instant},
+        };
+        // Before the new runner starts, while it loads, and while it is asked whether it is idle.
+        for (modes, starts) in [("rr", 1), ("rw", 2), ("rb", 2)] {
+            let mut began = None;
+            let launches = with_fake_runner(
+                modes,
+                |server, stopped| {
+                    server.stop()?;
+                    stopped.store(starts == 1, SeqCst);
+                    Ok(())
+                },
+                |fake| {
+                    fake.kill_runner();
+                    if starts == 2 {
+                        fake.until("started again", || fake.starts().len() == 2);
+                        // Long enough for the busy runner to be asked.
+                        std::thread::sleep(Duration::from_millis(400));
+                        fake.stop();
+                    }
+                    fake.until("stopped", || fake.stopped.load(SeqCst));
+                    began = Some(Instant::now());
+                },
+            );
+            assert_eq!(launches, starts, "{modes}");
+            // Well before loading gives up after eight seconds, or the idle check after four.
+            assert!(began.unwrap().elapsed() < Duration::from_secs(2), "{modes}");
+        }
     }
 
     #[test]

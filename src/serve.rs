@@ -114,6 +114,8 @@ const DRAIN: Duration = Duration::from_millis(500);
 /// How long a new conversation waits for the runner to finish with the last owner, which takes
 /// about a second after a conversation.
 const HANDOFF: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2000 });
+/// How long the runner has to say whether it is idle. It waits up to ten seconds before it says no.
+const CONFIRMING: Duration = Duration::from_millis(if cfg!(test) { 4000 } else { 15_000 });
 /// Audio POSTs that can wait behind the active one.
 const MAX_WAITING: usize = 8;
 /// How long an audio POST can wait for its turn. Tests wait out the limit.
@@ -147,7 +149,9 @@ struct Desk {
     line: Mutex<VecDeque<ThreadId>>,
     /// Proves the network address to browsers.
     identity: Option<Arc<ServerConfig>>,
-    service: Service,
+    /// A request uses the service it found when it arrived, so one that waits while the runner
+    /// is replaced fails instead of moving to the new one.
+    service: Mutex<Arc<Service>>,
     approvals: Arc<Approvals>,
     /// Dropping the door releases anyone still waiting for a terminal answer.
     asks: Weak<Prompts>,
@@ -164,6 +168,10 @@ struct Desk {
 impl Desk {
     fn closing(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
+    }
+
+    fn service(&self) -> Arc<Service> {
+        Arc::clone(&self.service.lock().unwrap())
     }
 
     /// A visit does not go ahead of the texts in line.
@@ -501,7 +509,7 @@ impl Api {
     fn settle(&self, closing: &AtomicBool) {
         let mut waited = false;
         while self.runner_reserved() && !closing.load(Ordering::SeqCst) {
-            match self.idle(closing) {
+            match self.idle(closing, Instant::now() + CONFIRMING) {
                 Ok(true) => return,
                 Ok(false) if !waited && !closing.load(Ordering::SeqCst) => {
                     waited = true;
@@ -515,7 +523,7 @@ impl Api {
     }
 
     /// Asks the runner, which takes up to ten seconds to say no.
-    fn idle(&self, closing: &AtomicBool) -> io::Result<bool> {
+    fn idle(&self, closing: &AtomicBool, until: Instant) -> io::Result<bool> {
         let mut runner = self.connect()?;
         runner.set_read_timeout(Some(WAITING))?;
         runner.set_write_timeout(Some(Duration::from_secs(1)))?;
@@ -528,6 +536,9 @@ impl Api {
         while status.len() < b"HTTP/1.1 204".len() {
             if closing.load(Ordering::SeqCst) {
                 return Ok(false);
+            }
+            if Instant::now() >= until {
+                return Err(ErrorKind::TimedOut.into());
             }
             let bytes = receive(&mut runner, &mut buffer)?.ok_or(ErrorKind::UnexpectedEof)?;
             status.extend_from_slice(bytes);
@@ -694,7 +705,8 @@ struct Seat(Arc<Desk>, Option<Connection>);
 impl Drop for Seat {
     fn drop(&mut self) {
         let desk = &self.0;
-        let confirms = desk.service.runners().any(|api| api.confirms_idle);
+        let service = desk.service();
+        let confirms = service.runners().any(|api| api.confirms_idle);
         desk.settling.store(confirms, Ordering::SeqCst);
         desk.visiting.store(false, Ordering::SeqCst);
         if !confirms {
@@ -705,7 +717,7 @@ impl Drop for Seat {
         let waiting = thread::Builder::new()
             .name("runner handoff".into())
             .spawn(move || {
-                for api in settling.service.runners().filter(|api| api.confirms_idle) {
+                for api in service.runners().filter(|api| api.confirms_idle) {
                     api.settle(&settling.closing);
                 }
                 settling.vacate();
@@ -1176,6 +1188,13 @@ impl Door {
         Ok(door)
     }
 
+    /// A service without a terminal that only this computer can reach, and its link.
+    #[cfg(test)]
+    pub(crate) fn here(cache: &Path, service: Service) -> (Self, String) {
+        let (door, links) = Self::bind(0, cache, None, service, None, true, true).unwrap();
+        (door, links.here)
+    }
+
     /// Listens on `network` as well as loopback when this computer has such an address, by a
     /// name certified by the names service when it is given and answers.
     fn bind(
@@ -1293,7 +1312,7 @@ impl Door {
             settling: AtomicBool::new(false),
             line: Mutex::default(),
             identity,
-            service,
+            service: Mutex::new(Arc::new(service)),
             approvals: approvals.clone(),
             asks: Arc::downgrade(&asks),
             headless,
@@ -1347,6 +1366,33 @@ impl Door {
             admitting: RefCell::new(Some(admitting)),
             desk: weak,
         })
+    }
+
+    /// Serves with a new runner in place of one that is gone, once the new one confirms that it is
+    /// idle. `check` says whether it still runs.
+    pub(crate) fn replace(
+        &self,
+        service: Service,
+        stopped: &AtomicBool,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let until = Instant::now() + CONFIRMING;
+        for api in service.runners().filter(|api| api.confirms_idle) {
+            while !api.idle(stopped, until).unwrap_or(false) {
+                crate::check_cancel(stopped)?;
+                check()?;
+                ensure!(
+                    Instant::now() < until,
+                    "The new voice runner did not confirm that it is ready for requests."
+                );
+                thread::sleep(WAITING);
+            }
+        }
+        crate::check_cancel(stopped)?;
+        check()?;
+        let desk = self.desk.upgrade().context("Boubou is stopping")?;
+        *desk.service.lock().unwrap() = Arc::new(service);
+        Ok(())
     }
 
     /// Admits no one new and releases the port. Requests already admitted, and robots still
@@ -2194,6 +2240,8 @@ fn answer(
             Err(error) => return Err(error.into()),
         }
     };
+    // Taken once the request is here, so that a connection opened earlier finds the current runner.
+    let service = desk.service();
     let method = parsed.method.unwrap_or_default();
     let target = parsed.path.unwrap_or_default();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -2241,7 +2289,7 @@ fn answer(
             Ok(access) => access,
         };
         // Liquid can never answer these, so the lasting refusal comes before the passing one.
-        if matches!(desk.service, Service::Liquid(_))
+        if matches!(*service, Service::Liquid(_))
             && !matches!(route, Route::Capabilities | Route::Models)
         {
             let reason = match access {
@@ -2252,22 +2300,22 @@ fn answer(
             };
             return refuse(reason, &mut stream);
         }
-        if matches!(desk.service, Service::Transcription(_, _))
+        if matches!(*service, Service::Transcription(_, _))
             && matches!(route, Route::Voices | Route::Speech | Route::Realtime)
         {
             return refuse(Refusal::TranscriptionOnly, &mut stream);
         }
-        if matches!(desk.service, Service::Speech(_))
+        if matches!(*service, Service::Speech(_))
             && matches!(route, Route::Transcriptions | Route::Realtime)
         {
             return refuse(Refusal::SpeechOnly, &mut stream);
         }
-        if matches!(desk.service, Service::SpeechTranscription { .. })
+        if matches!(*service, Service::SpeechTranscription { .. })
             && matches!(route, Route::Realtime)
         {
             return refuse(Refusal::SpeechTranscriptionOnly, &mut stream);
         }
-        if desk.service.private_voice()
+        if service.private_voice()
             && matches!(route, Route::Voices | Route::Speech | Route::Realtime)
         {
             return refuse(Refusal::VoiceAccessDenied, &mut stream);
@@ -2278,7 +2326,7 @@ fn answer(
         // Reads need no seat. A text waits for the texts before it. A visitor never waits.
         let mut json =
             |body: &str| respond(&mut stream, "200 OK", "application/json", cors, Some(body));
-        let api = match (route, &desk.service) {
+        let api = match (route, &*service) {
             (Route::Capabilities, service) => {
                 let state = if desk.seated.load(Ordering::SeqCst) {
                     "busy"
@@ -2482,7 +2530,7 @@ fn answer(
         ("GET", "/talk", Some(accept))
             if trusted && !desk.headless && (keyed() || peer.is_loopback() && home) =>
         {
-            if desk.service.private_voice() {
+            if service.private_voice() {
                 return Refusal::VoiceAccessDenied.send(&mut stream, cors, false);
             }
             accept
@@ -2501,7 +2549,7 @@ fn answer(
     if desk.closing() {
         return Refusal::ShuttingDown.send(&mut stream, cors, false);
     }
-    if desk.service.api().is_some_and(|api| !api.runner_reserved()) {
+    if service.api().is_some_and(|api| !api.runner_reserved()) {
         return Refusal::RunnerUnavailable.send(&mut stream, cors, false);
     }
     let Some(seat) = desk.seat(true) else {
