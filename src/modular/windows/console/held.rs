@@ -5,6 +5,7 @@
 
 use super::super::capture::hold::{Delivery, Hold, Outcome, Press, PressPermit};
 use super::super::turn::{Holds, Output, Sink, Talk};
+use super::packets::Losses;
 use anyhow::Result;
 use cpal::StreamInstant;
 use std::mem;
@@ -37,11 +38,28 @@ pub(in crate::windows) trait Hands {
     fn stopped(&self) -> bool {
         false
     }
+    /// How often audio went missing, for the trace.
+    fn losses(&self) -> Losses {
+        Losses::default()
+    }
 }
 
 /// A shorter recording, 150 ms at 16 kHz, is a tap. The runner hears no speech in it and
 /// would say nothing about it.
 const TAP: usize = 2_400;
+
+/// Why a finished hold sends nothing, for the trace. It tells nothing of the audio
+/// but that it was short or silent.
+fn unsent(outcome: &Outcome) -> Option<String> {
+    Some(match outcome {
+        Outcome::Pending => return None,
+        Outcome::Recording(recording) if recording.samples() >= TAP => return None,
+        Outcome::Recording(_) => "Tap".into(),
+        Outcome::Empty(_) => "Silence".into(),
+        Outcome::Discarded(_, None) => "Cancelled".into(),
+        Outcome::Discarded(_, Some(error)) => format!("{error:?}"),
+    })
+}
 
 enum State {
     Idle,
@@ -149,6 +167,9 @@ impl<H: Hands> Voice for Held<H> {
         if let State::Limited(press) = self.state {
             self.rearm(press, now);
         }
+        if matches!(self.state, State::Holding(_) | State::Released(_)) {
+            crate::trace("hold.unsent", format_args!("reason=Interrupted"));
+        }
         self.drop_hold();
         self.muted = false;
     }
@@ -216,6 +237,7 @@ impl<H: Hands> Held<H> {
         let cut = talk.press(runner, sink)?;
         self.muted = true;
         let Some((start, ceiling)) = self.hands.interval(at) else {
+            crate::trace("hold.unsent", format_args!("reason=NoClockOrMicrophone"));
             // A new press ends any earlier hold, as an accepted press would.
             self.drop_hold();
             return Ok(cut);
@@ -253,6 +275,7 @@ impl<H: Hands> Held<H> {
 
     /// The hold reports the loss on the next poll, and `settle` drops it there.
     fn lost(&mut self, talk: &mut impl Talk, now: Instant) {
+        crate::trace("key.lost", format_args!(""));
         match &self.state {
             State::Holding(permit) | State::Released(permit) => {
                 self.hold.input_lost(permit.press());
@@ -302,6 +325,13 @@ impl<H: Hands> Held<H> {
         };
         let permit = permit.clone();
         let press = permit.press();
+        if let Some(reason) = unsent(&outcome) {
+            let Losses { xruns, jumps } = self.hands.losses();
+            crate::trace(
+                "hold.unsent",
+                format_args!("reason={reason} xruns={xruns} jumps={jumps}"),
+            );
+        }
         // The hold finishes without a release only at the limit. The key must
         // then go up before the next press.
         let limited =

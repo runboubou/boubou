@@ -5,7 +5,7 @@
 
 use super::clock::Anchor;
 use super::packets::Capture;
-use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfig};
+use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfig};
 use std::sync::Arc;
 #[cfg(windows)]
 use {
@@ -136,6 +136,17 @@ pub(in crate::windows) fn supported(config: &SupportedStreamConfig) -> bool {
         )
 }
 
+/// The device's own format, with room for 200 milliseconds in WASAPI's buffer. Its
+/// default can be as short as two packets, so a short delay of the capture thread
+/// would lose audio and drop the hold. Packets still arrive as often.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stream_config(config: &SupportedStreamConfig) -> StreamConfig {
+    StreamConfig {
+        buffer_size: BufferSize::Fixed(config.sample_rate() / 5),
+        ..config.config()
+    }
+}
+
 /// The format the hold receives: mono `f32` at the device's rate.
 pub(in crate::windows) fn hold_config(rate: u32) -> SupportedStreamConfig {
     SupportedStreamConfig::new(1, rate, SupportedBufferSize::Unknown, SampleFormat::F32)
@@ -232,7 +243,7 @@ where
 {
     let (packets, errors) = (Arc::clone(capture), Arc::clone(capture));
     device.build_input_stream(
-        config.config(),
+        stream_config(config),
         move |pcm: &[T], info: &InputCallbackInfo| packets.write(pcm, info.timestamp()),
         move |error: cpal::Error| match reaction(error.kind()) {
             Reaction::Gap => errors.gap(),

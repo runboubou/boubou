@@ -763,3 +763,18 @@ fn a_quick_second_press_keeps_the_clock() {
         assert!(last.abs_diff(20_799) <= 8, "{late}: {last}");
     }
 }
+
+#[test]
+fn reported_gaps_and_jumps_are_counted_apart() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 40, false);
+    assert_eq!(capture.losses(), Losses::default());
+    capture.gap();
+    capture.gap();
+    // After a reported gap, a later time is no jump.
+    record(&capture, 100, 120, false);
+    record(&capture, 160, 180, false);
+    // The end of the stream is neither.
+    capture.fail();
+    assert_eq!(capture.losses(), Losses { xruns: 2, jumps: 1 });
+}
