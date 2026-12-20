@@ -808,6 +808,9 @@ def fit_context(dispatch):
     applies it. Only a model client that can count enables this: the Linux pin's. Others pass through."""
     import asyncio
     import logging
+    import threading
+    from copy import copy, deepcopy
+    from types import SimpleNamespace
 
     log = logging.getLogger(__name__)
     fields = {"session.update": "session", "conversation.item.create": "item", "response.create": "response"}
@@ -825,7 +828,7 @@ def fit_context(dispatch):
             return model
         return None
 
-    def next_request(model, state, kind, raw):
+    def next_request(model, state, kind, raw, *, candidate=False):
         """The request the runner would send next if it applied this event, built on copies.
         None if it would send nothing or refuses the event itself."""
         from openai.types.realtime import (
@@ -868,7 +871,7 @@ def fit_context(dispatch):
                     chat = build_active_chat(chat, response)
                 else:
                     for item in getattr(response, "input", None) or []:
-                        add_supported_item(chat, item)
+                        add_supported_item(chat, item.model_copy(deep=True))
                     if chat.has_pending_tool_calls():
                         return None  # The runner refuses a reply that waits for tool results.
             instructions = (response.instructions if response is not None and response.instructions is not None
@@ -876,14 +879,128 @@ def fit_context(dispatch):
             # A reply speaks unless its own response.create asks for text. For an update or item, the
             # session's choice is the best guess at that reply.
             chosen = response if kind == "response.create" else config.session
+            if candidate:
+                return chat, config, response, instructions
             model._apply_config(chat, instructions, response_wants_audio(chosen))
             return actions.preview(model, chat, config, response, is_out_of_band(response))
         except (ChatItemError, ValueError):
             return None  # Invalid input. The runner and tool negotiation report it as before.
 
+    async def prepare(unit, session_id, raw, transport, transport_kind, model, state, candidate, abandoned):
+        from speech_to_speech.utils.utils import response_wants_audio
+
+        service, owner, cfg = unit.service, unit.session, state.runtime_config
+        chat, _, response, instructions = candidate
+        generation = unit.cancel_scope.generation
+        decider = getattr(state, "_boubou_decider", None)
+        reference = getattr(cfg, "_boubou_decider", None)
+        settings = cfg.session.model_copy(deep=True)
+        handled = deepcopy(getattr(cfg, "_boubou_handled", {}))
+        baseline = cfg.chat.copy(deep=True)
+        turn = service.response_input_turn(session_id)
+        tracker = service.speculative_turns
+        cursor = tracker.current_turn() if tracker is not None else None
+
+        def ownership():
+            if (abandoned.is_set() or unit.session is not owner or owner is None
+                    or owner.released_at is not None or owner.session_id != session_id
+                    or owner.transport is not transport or service._conns.get(session_id) is not state
+                    or state.runtime_config is not cfg or unit.cancel_scope.generation != generation):
+                return "gone"
+            current = cfg.chat.copy(deep=True)
+            if (state.in_response or state.response_pending or state.tool_followup_prefetch_request is not None
+                    or getattr(state, "_boubou_decider", None) is not decider
+                    or getattr(cfg, "_boubou_decider", None) is not reference
+                    or getattr(cfg, "_boubou_handled", {}) != handled or cfg.session != settings
+                    or current.init_chat_message != baseline.init_chat_message or current.buffer != baseline.buffer
+                    or current._pending_tool_calls != baseline._pending_tool_calls
+                    or current._ordered_pending_calls != baseline._ordered_pending_calls
+                    or service.response_input_turn(session_id) != turn
+                    or (tracker.current_turn() if tracker is not None else None) != cursor
+                    or service.speculative_turns is not tracker):
+                return "changed"
+            return "current"
+
+        async def reject(message, code):
+            event = service.make_error(message, "invalid_request_error")
+            event.error.code, event.error.param = code, "response"
+            if isinstance(raw.get("event_id"), str):
+                event.error.event_id = raw["event_id"]
+            await transport.send_events([event])
+
+        async def check_owner():
+            status = ownership()
+            if status == "changed":
+                await reject("The conversation changed while preparing the response.", "invalid_value")
+            return status == "current"
+
+        private = cfg.model_copy(update={"session": settings.model_copy(deep=True), "chat": chat})
+        view = copy(service)
+        view._conns = {session_id: state.model_copy(update={"runtime_config": private})}
+        turn_id, revision, _ = view.response_input_turn(session_id)
+        probe = SimpleNamespace(runtime_config=private, response=response, turn_id=turn_id, turn_revision=revision)
+        actions.snapshot(probe, False, CONTEXT_MARK, EVENT_MARK, False)
+        try:
+            policy = await asyncio.to_thread(model.prepare_action, probe, generation, abandoned)
+        except Exception as error:
+            if await check_owner():
+                log.warning("Decision model unavailable: %s", type(error).__name__)
+                await reject("The local decision model is unavailable.", "decision_model_unavailable")
+            return
+        if not await check_owner() or policy is None:
+            return
+
+        active = chat.copy()
+        model._apply_config(active, instructions, response_wants_audio(response))
+        body, reserve = actions.preview(model, active, probe.runtime_config, probe.response, False, selected=policy)
+        client = model.client
+        try:
+            tokens, context = await asyncio.wait_for(asyncio.to_thread(
+                lambda: (client.count_tokens(**body), client.context_tokens())), COUNT_SECONDS)
+        except Exception as error:
+            log.warning("Applied response.create without a context check: %s", type(error).__name__)
+            tokens = context = None
+        if not await check_owner():
+            return
+        if tokens is not None and tokens + reserve > context:
+            await reject(
+                f"The next model request would need {tokens} tokens plus {reserve} for the reply, but the context "
+                f"holds {context}. Send less, delete earlier items or lower max_output_tokens.", "input_too_long")
+            return
+        prepared = _PreparedCreate(policy, probe.runtime_config.session, probe.response, body)
+        token = _prepared_create.set((state, prepared))
+        try:
+            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        finally:
+            _prepared_create.reset(token)
+
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        from speech_to_speech.utils.utils import is_out_of_band
+
         kind = raw.get("type")
         model = counting_model(unit) if kind in fields else None
+        if (model is not None and kind == "response.create" and getattr(unit, "session", None) is not None
+                and callable(getattr(model, "prepare_action", None))):
+            state = unit.service._state(session_id)
+            cfg = state.runtime_config
+            settings = raw.get("response") or {}
+            try:
+                tools, choice = actions.effective(cfg.session, settings) if isinstance(settings, dict) else ([], None)
+            except ValueError:
+                tools, choice = [], None
+            if (getattr(cfg.session, "decision_model", "disabled") == "enabled"
+                    and tools and choice == "auto" and not state.in_response and not state.response_pending
+                    and state.tool_followup_prefetch_request is None
+                    and "decision_model" not in settings and "decision_model_confirmed" not in settings
+                    and "decision_model_confirmed" not in raw):
+                candidate = next_request(model, state, kind, raw, candidate=True)
+                if candidate is not None and not is_out_of_band(candidate[2]):
+                    abandoned = threading.Event()
+                    try:
+                        return await prepare(unit, session_id, raw, transport, transport_kind,
+                                             model, state, candidate, abandoned)
+                    finally:
+                        abandoned.set()
         preview = None
         if model is not None:
             try:
