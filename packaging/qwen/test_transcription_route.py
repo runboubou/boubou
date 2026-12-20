@@ -306,7 +306,7 @@ class PrivateTranscriptionApp(unittest.TestCase):
 
 class FullServiceTranscription(unittest.TestCase):
     @contextmanager
-    def service(self, *, match=True, whisper=True):
+    def service(self, *, match=True, whisper=True, recognizer=None):
         import numpy as np
 
         from speech_to_speech.api.openai_realtime import server
@@ -376,7 +376,7 @@ class FullServiceTranscription(unittest.TestCase):
         tts_module.Qwen3TTSHandler = Qwen3TTSHandler
         modules = {"speech_to_speech.STT.whisper_stt_handler": whisper_module,
                    "speech_to_speech.TTS.qwen3_tts_handler": tts_module}
-        ears = WhisperSTTHandler() if whisper else OtherHandler()
+        ears = recognizer if recognizer is not None else WhisperSTTHandler() if whisper else OtherHandler()
         output = object()
         mouth = types.SimpleNamespace(queue_out=output, process=lambda item: iter(()))
         unit = types.SimpleNamespace(handlers=[ears, mouth], output_queue=output, session=None)
@@ -386,6 +386,39 @@ class FullServiceTranscription(unittest.TestCase):
             with TestClient(app) as client:
                 yield client, ears
 
+    @contextmanager
+    def parakeet(self):
+        from queue import Queue
+        from importlib import import_module
+
+        sdk = import_module("speech_to_speech.STT.parakeet_tdt_handler")
+
+        class Model:
+            def __init__(self):
+                self.calls, self.outcomes = [], []
+
+            def transcribe(self, audio):
+                self.calls.append(audio.copy())
+                outcome = self.outcomes.pop(0) if self.outcomes else "marker"
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+        model = Model()
+
+        def setup(handler, name):
+            handler.backend = "nano_parakeet"
+            handler.model = model
+
+        with patch.object(sdk, "warm_language_detector"), patch.object(
+                sdk.ParakeetTDTSTTHandler, "_setup_nano_parakeet", setup):
+            ears = sdk.ParakeetTDTSTTHandler(
+                threading.Event(), Queue(), Queue(),
+                setup_kwargs={"device": "cpu", "enable_live_transcription": True})
+        model.calls.clear()
+        ears._detect_language_from_text = Mock(return_value="en")
+        yield ears, model
+
     @staticmethod
     def post(client, samples, fmt="json", rate=16000):
         import soundfile
@@ -393,6 +426,64 @@ class FullServiceTranscription(unittest.TestCase):
         soundfile.write(data, samples, rate, format="WAV", subtype="PCM_16")
         return client.post("/v1/audio/transcriptions", files={"file": ("sample.wav", data.getvalue())},
                            data={"response_format": fmt})
+
+    def test_parakeet_threshold_coverage_and_quiet_repetitions(self):
+        import numpy as np
+
+        with self.parakeet() as (ears, model), self.service(recognizer=ears) as (client, _):
+            streaming = ears.streaming_handler
+            for size in (639999, 640000, 640001, 1280001):
+                model.calls.clear()
+                samples = np.full(size, 0.125, np.float32)
+                samples[-1] = 0.25
+                response = self.post(client, samples, "verbose_json")
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["text"], " ".join(["marker"] * len(model.calls)))
+                self.assertEqual(response.json()["duration"], round(size / 16000, 3))
+                self.assertEqual(len(model.calls) == 1, size <= 640000)
+                self.assertTrue(all(len(call) <= 640000 for call in model.calls))
+                np.testing.assert_array_equal(np.concatenate(model.calls), samples)
+            model.calls.clear()
+            samples = np.full(60 * 16000, 0.125, np.float32)
+            samples[22 * 16000:22 * 16000 + 4800] = 0
+            result = self.post(client, samples, "verbose_json")
+            self.assertEqual(result.json()["text"], "marker marker")
+            self.assertLess(abs(len(model.calls[0]) - (22 * 16000 + 2400)), 4800)
+            self.assertIs(ears.streaming_handler, streaming)
+            self.assertTrue(ears.enable_live_transcription)
+            self.assertFalse(ears.processing_final)
+            self.assertIsNone(ears.last_language)
+
+    def test_parakeet_sparse_silence_and_limit(self):
+        import numpy as np
+
+        with self.parakeet() as (ears, model), self.service(recognizer=ears) as (client, _):
+            samples = np.zeros(600 * 16000, np.float32)
+            for index, start in enumerate((0, 300, 594), 1):
+                samples[start * 16000:(start + 6) * 16000] = index / 8
+            model.outcomes[:] = ["first", "middle", "last"]
+            result = self.post(client, samples, "verbose_json")
+            self.assertEqual(result.json(), {"task": "transcribe", "language": "en", "duration": 600.0,
+                                             "text": "first middle last"})
+            model.calls.clear()
+            self.assertEqual(self.post(client, np.zeros_like(samples)).json(), {"text": ""})
+            self.assertFalse(model.calls)
+            response = self.post(client, np.zeros(9600001, np.float32))
+            self.assertEqual((response.status_code, response.json()["error"]["code"]), (413, "audio_too_long"))
+            self.assertEqual(self.post(client, np.full(1600, 0.125, np.float32)).json(), {"text": "marker"})
+
+    def test_parakeet_overrides_remain_single_call(self):
+        import numpy as np
+
+        for field, value in (("backend", "mlx"), ("model_name", "other")):
+            with self.parakeet() as (ears, model):
+                setattr(ears, field, value)
+                if field == "backend":
+                    ears._process_mlx_final = lambda audio: model.transcribe(audio)
+                with self.service(recognizer=ears) as (client, _):
+                    response = self.post(client, np.full(42 * 16000, 0.125, np.float32))
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(len(model.calls), 1)
 
     def test_windows_formats_silence_and_limits(self):
         import numpy as np
