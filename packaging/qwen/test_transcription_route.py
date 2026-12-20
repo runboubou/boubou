@@ -54,13 +54,13 @@ class PrivateTranscriptionApp(unittest.TestCase):
     key = b"secret-key"
 
     @staticmethod
-    def recording():
+    def recording(frames=b"\x00\x20" * 160):
         out = io.BytesIO()
         with wave.open(out, "wb") as audio:
             audio.setnchannels(1)
             audio.setsampwidth(2)
             audio.setframerate(16000)
-            audio.writeframes(b"\x00\x20" * 160)
+            audio.writeframes(frames)
         return out.getvalue()
 
     def test_authentication_precedes_body_read(self):
@@ -122,6 +122,32 @@ class PrivateTranscriptionApp(unittest.TestCase):
             self.assertEqual(len(recognize.call_args.args[0]), 160)
             for path in ("/v1/audio/speech", "/v1/realtime", "/docs", "/openapi.json", "/redoc"):
                 self.assertEqual(client.post(path, headers=headers).status_code, 404)
+
+    def test_silence_has_no_words(self):
+        recognize = Mock(return_value=("Thank you.", "en"))
+        app = voice._private_transcription_app(self.key, recognize)
+        headers = {"boubou-runner-key": self.key.decode()}
+        second = bytes(2 * 16000)
+        with TestClient(app) as client:
+            def post(frames, fmt):
+                response = client.post("/v1/audio/transcriptions", headers=headers, data={"response_format": fmt},
+                                       files={"file": ("sample.wav", self.recording(frames), "audio/wav")})
+                self.assertEqual(response.status_code, 200)
+                return response.text if fmt == "text" else response.json()
+
+            for seconds in (6, 30, 600):
+                with self.subTest(seconds=seconds):
+                    self.assertEqual(post(second * seconds, "json"), {"text": ""})
+            self.assertEqual(post(second, "text"), "")
+            self.assertEqual(post(second, "verbose_json"),
+                             {"task": "transcribe", "language": "", "duration": 1.0, "text": ""})
+            recognize.assert_not_called()
+            # One smallest step, up or down, is sound. So are words after a long silence.
+            for frames in (b"\x01\x00", b"\xff\xff", second * 30 + b"\x00\x20" * 160):
+                recognize.reset_mock()
+                self.assertEqual(post(frames, "json"), {"text": "Thank you."})
+                recognize.assert_called_once()
+                self.assertEqual(len(recognize.call_args.args[0]), len(frames) // 2)
 
     def test_malformed_recognizer_result_returns_sanitized_error(self):
         for result in ((123, "en"), ("words", 123), ("words",), None):

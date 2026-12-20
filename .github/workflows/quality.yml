@@ -98,14 +98,16 @@ jobs:
       # Only what the tests import, without torch and CUDA. If one is missing, the tests fail and name it.
       - name: Pinned packages
         run: |
-          printf '^%s==\n' annotated-doc annotated-types anyio certifi click defusedxml distro fastapi h11 httpcore \
-            httpx idna jiter nltk numpy openai opentelemetry-api pillow pydantic pydantic-core regex requests rich \
-            scipy sniffio speech-to-speech starlette typing-extensions typing-inspection urllib3 uvicorn |
+          printf '^%s==\n' annotated-doc annotated-types anyio certifi cffi click defusedxml distro fastapi h11 httpcore \
+            httpx idna jiter nltk numpy openai opentelemetry-api pillow pycparser pydantic pydantic-core python-multipart regex requests rich \
+            scipy sniffio soundfile soxr speech-to-speech starlette typing-extensions typing-inspection urllib3 uvicorn |
             grep -f - packaging/qwen/requirements-linux.lock > "$RUNNER_TEMP/requirements.txt"
           python -m pip install --isolated --only-binary=:all: --require-hashes --no-deps -r "$RUNNER_TEMP/requirements.txt"
       - name: Runner tests
         run: |
           set -o pipefail
-          python -I -B packaging/qwen/test_cuda.py -v 2>&1 | tee "$RUNNER_TEMP/tests.log"
-          # Python 3.11 also succeeds when it runs no test.
-          grep -q '^Ran [1-9]' "$RUNNER_TEMP/tests.log"
+          for tests in test_cuda test_transcription_route; do
+            python -I -B "packaging/qwen/$tests.py" -v 2>&1 | tee "$RUNNER_TEMP/tests.log"
+            # Python 3.11 also succeeds when it runs no test.
+            grep -q '^Ran [1-9]' "$RUNNER_TEMP/tests.log"
+          done
