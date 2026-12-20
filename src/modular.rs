@@ -1868,6 +1868,7 @@ pub fn run(
     explicit_language: bool,
     pipeline: &[String],
     mailboxes: Option<Vec<PathBuf>>,
+    recordings: Option<&crate::Recordings>,
     stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     if decision_model {
@@ -1932,8 +1933,8 @@ pub fn run(
                 error
             }
         })?;
-    let result = match door {
-        Some(options) => {
+    let result = match (door, recordings) {
+        (Some(options), _) => {
             // Starting proved the runner ready; its one conversation goes to whoever visits.
             drop(session);
             let service = |server: &Server| {
@@ -1960,7 +1961,9 @@ pub fn run(
                 |server| chat::from_browser(server, &door, stopped),
             )
         }
-        None => crate::live::microphone(
+        (None, Some(recordings)) => chat::FileTurns::new(&mut server, &mut session, stopped)
+            .and_then(|mut turns| crate::from_files(recordings, &mut turns, stopped)),
+        (None, None) => crate::live::microphone(
             cache,
             crate::live::Model::Modular(&mut server, &mut session),
             stopped,

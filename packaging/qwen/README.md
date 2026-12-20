@@ -117,6 +117,23 @@ The base runner and its model list exclude the [action model](https://huggingfac
 
 An [explicit session update](../../API.md#optional-decision-model) loads the encoder in the existing process. It uses CUDA FP16 on Linux, MPS FP32 on Mac and CPU FP32 on Windows. The R2-S1 threshold is 0.13. The latest request must fit in 256 tokens and each name plus description in 64 tokens, with at most 32 functions. Older context uses the remaining space. A failure never falls back to another provider. To evaluate a change to the weights, tokenization or tool policy, use the [paired checks](../../eval/actions/README.md).
 
+## Talk from WAV files
+
+Any conversation model can answer recordings instead of the microphone. This needs no
+terminal or audio device:
+
+```sh
+boubou run kokoro:82m --input first.wav --input second.wav --output reply.wav
+```
+
+Each input is one turn: a PCM16 mono 16 kHz WAV of up to 30 seconds with recognizable
+speech. The turns share one conversation, in order. The reply text goes to stdout. The
+output is one PCM16 mono 24 kHz WAV with all replies. Once the model is ready, BouBou
+removes an earlier file of that name. It saves the new one at the end, so a run that fails
+or is cancelled leaves no file. If a Liquid model answers a turn without speech, the run
+fails but the other replies are still saved. Add `--offline` for a model that is already
+prepared. Put these options before any pipeline options.
+
 ## Other English TTS families
 
 These entries use Parakeet TDT v3 and Qwen3.5-4B-4bit and require explicit

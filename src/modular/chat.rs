@@ -27,10 +27,12 @@ use std::{
     time::{Duration, Instant},
 };
 mod connection;
+mod files;
 #[cfg(test)]
 mod whisper_acceptance;
 
 use connection::{Connection, audio_append, audio_boundary};
+pub(super) use files::FileTurns;
 
 /// One append per 100 ms bounds the message rate without noticeably delaying turns.
 const APPEND_SAMPLES: usize = 1_600;
@@ -1420,22 +1422,22 @@ time.sleep(20)
         }
     }
 
-    fn send(socket: &mut WebSocket<TcpStream>, value: Value) {
+    pub(super) fn send(socket: &mut WebSocket<TcpStream>, value: Value) {
         socket
             .send(Message::Text(value.to_string().into()))
             .unwrap();
     }
 
-    fn receive(socket: &mut WebSocket<TcpStream>) -> Value {
+    pub(super) fn receive(socket: &mut WebSocket<TcpStream>) -> Value {
         serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
     }
 
-    fn audio(id: &str, samples: &[i16]) -> Value {
+    pub(super) fn audio(id: &str, samples: &[i16]) -> Value {
         let bytes: Vec<u8> = samples.iter().copied().flat_map(i16::to_le_bytes).collect();
         json!({"type":"response.output_audio.delta","response_id":id,"delta":STANDARD.encode(bytes)})
     }
 
-    fn heard(text: &str) -> Value {
+    pub(super) fn heard(text: &str) -> Value {
         json!({"type":"conversation.item.input_audio_transcription.completed","transcript":text})
     }
 
@@ -1475,7 +1477,7 @@ time.sleep(20)
     }
 
     /// Accepts one client, completes session setup, then runs `script`.
-    fn session(
+    pub(super) fn session(
         script: impl FnOnce(&mut WebSocket<TcpStream>) + Send + 'static,
     ) -> (Session, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
