@@ -169,6 +169,11 @@ game says hello. The game is told to wait while the runner loads, then links.
 Replies play on the default output. `--game-folder <FOLDER>` works as for
 `boubou run`.
 
+Open the app's menu to see how far a game is. It says **Preparing** while the
+runner loads and the game links, then **Connected** until the game leaves, even
+while the game is paused. Below that, it names a game that BouBou knows, such as
+Project Zomboid. An open menu does not update itself.
+
 Type in the game, or hold Right Ctrl there to speak and release it when done.
 The 30-second limit, the sample rates and the note on shortcuts above apply
 here too. If you switch to another window before you release the key, BouBou

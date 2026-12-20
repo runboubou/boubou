@@ -48,6 +48,16 @@ fn a_game_without_a_known_program_gets_no_held_speech() {
 }
 
 #[test]
+fn every_known_game_has_a_short_plain_name() {
+    for (game, expected, _) in GAMES {
+        let name = name(game).unwrap();
+        assert!(name == *expected && !name.is_empty() && name.len() <= 60);
+        // A menu starts a column at a tab and underlines the letter after an `&`.
+        assert!(!name.contains(['\t', '\n', '&']), "{name}");
+    }
+}
+
+#[test]
 fn held_speech_lapses_at_its_deadline_unless_a_newer_one_replaces_it() {
     let (grant, now) = granted(GAME);
     let until = now + SECOND;

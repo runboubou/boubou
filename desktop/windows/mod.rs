@@ -130,6 +130,7 @@ impl GameLink {
                         flag.clone(),
                         typed,
                         &tray::VOICE_OFF,
+                        &tray::STATE,
                     )
                 });
             })?;

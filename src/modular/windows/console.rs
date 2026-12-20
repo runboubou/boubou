@@ -6,6 +6,8 @@ mod clock;
 mod desktop_lifecycle;
 mod desktop_speech;
 #[cfg(any(windows, test))]
+pub(in crate::windows) mod desktop_state;
+#[cfg(any(windows, test))]
 mod desktop_trouble;
 #[cfg(windows)]
 pub(in crate::windows) mod game;
@@ -19,6 +21,8 @@ pub(in crate::windows) mod packets;
 
 use super::turn::{Conversation, Holds, Output, STALL, Sink, playback, queue::Queue};
 use anyhow::{Result, bail, ensure};
+#[cfg(windows)]
+pub(crate) use desktop_state::State;
 #[cfg(windows)]
 pub(crate) use desktop_trouble::{Trouble, VoiceOff};
 use held::Voice;
@@ -357,9 +361,11 @@ pub(crate) fn run(
 /// which closes with the runner session (#181 §3.6). Replies play on the output device when there
 /// is one. Ends when `stop` is set or the sender of `typed`, which sends no lines, is dropped.
 /// Otherwise the error says why games get no answer, as when another BouBou already answers them.
-/// Meanwhile `voice_off` says why the connected game has no voice.
+/// Meanwhile `voice_off` says why the connected game has no voice, and `state` how far the game
+/// with the runner has come.
 #[cfg(windows)]
 #[allow(dead_code)] // Called only by the desktop app.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn serve(
     root: &std::path::Path,
     index: &std::path::Path,
@@ -368,6 +374,7 @@ pub(crate) fn serve(
     stop: std::sync::Arc<AtomicBool>,
     typed: Receiver<io::Result<String>>,
     voice_off: &'static std::sync::Mutex<Option<VoiceOff>>,
+    state: &'static std::sync::Mutex<Option<State>>,
 ) -> Result<(), Trouble> {
     use crate::shared::owner::MailboxWriter;
 
@@ -416,6 +423,7 @@ pub(crate) fn serve(
         }
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let mut owner = Owner::default();
+        owner.showing = Some(desktop_state::Showing::new(state));
         let startup = beside(
             &cancel,
             || {

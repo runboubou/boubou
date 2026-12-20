@@ -9,6 +9,7 @@ use super::{
     adapter,
     capture::hold::{Delivery, Hold, Press, PressPermit, Recording, next_identity},
     connection::Connection,
+    console::desktop_state::Showing,
     verify,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -133,6 +134,8 @@ fn check_startup(cancelled: &AtomicBool) -> Result<()> {
 pub(crate) struct Owner {
     running: Option<Running>,
     decision_model: Option<PathBuf>,
+    /// What the desktop app's menu says, until this runner is told to stop.
+    pub(in crate::windows) showing: Option<Showing>,
 }
 
 impl Owner {
@@ -140,6 +143,7 @@ impl Owner {
         Self {
             running: None,
             decision_model: Some(directory),
+            showing: None,
         }
     }
 
@@ -410,6 +414,8 @@ impl Owner {
     }
 
     pub(crate) fn stop(&mut self) -> Result<()> {
+        // First, because the runner can take ten seconds to stop.
+        self.showing = None;
         let Some(mut run) = self.running.take() else {
             return Ok(());
         };
