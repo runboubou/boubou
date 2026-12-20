@@ -365,6 +365,10 @@ def serve(sock, stop, **options):
     if case.name in ("session-assistance", "session-replaced"):
         directory = Path(os.environ.pop("BOUBOU_DECISION_MODEL"))
         assert directory == case / "Action 语音" and not list(directory.iterdir())
+    elif case.name == "clean":
+        # The folder can appear later, so a game's runner learns its path even while it is missing.
+        directory = Path(os.environ.pop("BOUBOU_DECISION_MODEL"))
+        assert directory == case.parent / "absent" and not directory.exists()
     else:
         assert "BOUBOU_DECISION_MODEL" not in os.environ
     assert sock.getsockname()[0] == LOOPBACK and not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
