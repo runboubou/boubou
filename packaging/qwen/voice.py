@@ -830,7 +830,7 @@ def fit_context(dispatch):
             return model
         return None
 
-    def next_request(model, state, kind, raw, *, candidate=False):
+    def next_request(model, state, kind, raw, *, candidate=False, baseline=None):
         """The request the runner would send next if it applied this event, built on copies.
         None if it would send nothing or refuses the event itself."""
         from openai.types.realtime import (
@@ -844,7 +844,7 @@ def fit_context(dispatch):
         try:
             event = parse.model_validate(raw)
             cfg = state.runtime_config
-            chat = cfg.chat.copy(deep=True)
+            chat = (baseline if baseline is not None else cfg.chat).copy(deep=True)
             if state.in_response or state.response_pending:
                 if kind == "response.create":
                     return None  # The runner refuses a second reply.
@@ -892,17 +892,12 @@ def fit_context(dispatch):
         abandoned = pending_create.abandoned
         from speech_to_speech.utils.utils import response_wants_audio
 
-        service, owner, cfg = unit.service, unit.session, state.runtime_config
+        service, owner, cfg = unit.service, pending_create.owner, pending_create.cfg
         chat, _, response, instructions = candidate
-        generation = unit.cancel_scope.generation
-        decider = getattr(state, "_boubou_decider", None)
-        reference = getattr(cfg, "_boubou_decider", None)
-        settings = cfg.session.model_copy(deep=True)
-        handled = deepcopy(getattr(cfg, "_boubou_handled", {}))
-        baseline = cfg.chat.copy(deep=True)
-        turn = service.response_input_turn(session_id)
-        tracker = service.speculative_turns
-        cursor = tracker.current_turn() if tracker is not None else None
+        generation = pending_create.generation
+        decider, reference = pending_create.decider, pending_create.reference
+        settings, handled, baseline = pending_create.settings, pending_create.handled, pending_create.baseline
+        turn, tracker, cursor = pending_create.turn, pending_create.tracker, pending_create.cursor
 
         def ownership():
             if (abandoned.is_set() or unit.session is not owner or owner is None
@@ -910,7 +905,7 @@ def fit_context(dispatch):
                     or owner.transport is not transport or service._conns.get(session_id) is not state
                     or state.runtime_config is not cfg or unit.cancel_scope.generation != generation):
                 return "gone"
-            current = cfg.chat.copy(deep=True)
+            current = cfg.chat
             if (state.in_response or state.response_pending or state.tool_followup_prefetch_request is not None
                     or getattr(state, "_boubou_decider", None) is not decider
                     or getattr(cfg, "_boubou_decider", None) is not reference
@@ -937,6 +932,8 @@ def fit_context(dispatch):
                 await reject("The conversation changed while preparing the response.", "invalid_value")
             return status == "current"
 
+        if not await check_owner():
+            return
         private = cfg.model_copy(update={"session": settings.model_copy(deep=True), "chat": chat})
         view = copy(service)
         view._conns = {session_id: state.model_copy(update={"runtime_config": private})}
@@ -1013,9 +1010,19 @@ def fit_context(dispatch):
                     and state.tool_followup_prefetch_request is None
                     and "decision_model" not in settings and "decision_model_confirmed" not in settings
                     and "decision_model_confirmed" not in raw):
-                candidate = next_request(model, state, kind, raw, candidate=True)
+                tracker = unit.service.speculative_turns
+                entry = SimpleNamespace(
+                    abandoned=threading.Event(), admitted=False, task=None,
+                    owner=unit.session, cfg=cfg, generation=unit.cancel_scope.generation,
+                    decider=getattr(state, "_boubou_decider", None),
+                    reference=getattr(cfg, "_boubou_decider", None),
+                    settings=cfg.session.model_copy(deep=True),
+                    handled=deepcopy(getattr(cfg, "_boubou_handled", {})),
+                    baseline=cfg.chat.copy(deep=True), turn=unit.service.response_input_turn(session_id),
+                    tracker=tracker, cursor=tracker.current_turn() if tracker is not None else None,
+                )
+                candidate = next_request(model, state, kind, raw, candidate=True, baseline=entry.baseline)
                 if candidate is not None and not is_out_of_band(candidate[2]):
-                    entry = SimpleNamespace(abandoned=threading.Event(), admitted=False, task=None)
 
                     async def run_prepare():
                         try:

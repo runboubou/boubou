@@ -1241,6 +1241,62 @@ class Context(Fixture):
         self.assertEqual(self.events()[-1].response.status, "completed")
         self.assertEqual(decider.score.call_count, 2)
 
+    def test_preparation_uses_submission_snapshot_before_task_entry(self):
+        import asyncio
+        from unittest.mock import Mock
+        from speech_to_speech.LLM.chat import make_user_message
+
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.1, 0)
+        self.connect(load=Mock(return_value=decider))
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Follow", "u1"))
+        cfg, owner = self.state.runtime_config, self.unit.session
+        original = cfg.chat.copy(deep=True)
+        tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
+
+        async def scenario():
+            for change in ("revise", "withdraw", "cancel", "released", "settings", "handled", "same"):
+                with self.subTest(change=change):
+                    cfg.chat = original.copy(deep=True)
+                    cfg.session.instructions = None
+                    owner.released_at = None
+                    before = dict(cfg._boubou_handled)
+                    self.wire.reset_mock()
+                    decider.score.reset_mock()
+                    await self.route(self.unit, self.session, {
+                        "type": "response.create", "event_id": "client",
+                        "response": {"tools": [tool], "output_modalities": ["text"]},
+                    }, self.wire)
+                    task, = [t for t in asyncio.all_tasks() if t.get_coro().__name__ == "run_prepare"]
+                    if change == "revise":
+                        self.assertTrue(cfg.chat.replace_user_message_text("u1", "Never mind"))
+                    elif change == "withdraw":
+                        cfg.chat.add_item(make_user_message("Do not follow"))
+                    elif change == "cancel":
+                        self.unit.cancel_scope.cancel()
+                    elif change == "released":
+                        owner.released_at = 1
+                    elif change == "settings":
+                        cfg.session.instructions = "New rules"
+                    elif change == "handled":
+                        cfg._boubou_handled = {"other": 1}
+                        before = dict(cfg._boubou_handled)
+                    await asyncio.wait_for(task, 5)
+                    emitted = [event.type for call in self.wire.send_events.await_args_list for event in call.args[0]]
+                    if change == "same":
+                        self.assertEqual(emitted, ["response.created"])
+                        decider.score.assert_called_once()
+                        self.assertFalse(self.prompts.empty())
+                    else:
+                        self.assertNotIn("response.created", emitted)
+                        decider.score.assert_not_called()
+                        self.assertTrue(self.prompts.empty())
+                        self.assertEqual(cfg._boubou_handled, before)
+
+        asyncio.run(scenario())
+
     def check_preparation_ownership(self, stage, change):
         import asyncio
         from queue import Queue
