@@ -11,7 +11,7 @@
 use super::super::capture::hold::Hold;
 use super::super::turn::{Holds, Output, Runner, Sink, Talk, playback};
 use super::desktop_trouble::VoiceOff;
-use super::held::{Held, UNSEEN, Voice, WAIT, trace_unsent};
+use super::held::{Held, UNSEEN, Voice, Waiting, trace_unsent};
 use super::key::Keys;
 use super::live::Live;
 use super::mic::{MicError, Microphone, hold_config};
@@ -30,7 +30,7 @@ pub(in crate::windows) struct Lazy<O, C, S> {
     /// While the microphone is closed: the talk key.
     cold: Option<Keys>,
     /// The press that waits there until it may talk.
-    waiting: Option<Instant>,
+    waiting: Option<Waiting>,
     /// While it is open: the stream, which captures until dropped, and its holds.
     warm: Option<(S, Held<Live>)>,
     /// Why held speech is off, and when to look for a microphone again.
@@ -98,22 +98,39 @@ where
         let Some(keys) = &mut self.cold else {
             return false;
         };
-        let waited = self.waiting.take();
+        let prior = self.waiting.take();
         let Some(down) = keys.pressed(now) else {
             return false;
         };
-        let press = down.at;
-        let fresh = now.saturating_duration_since(press) < WAIT;
-        let may = talk.may_hold(press, keys.previous());
-        // One that is seen late for the first time still counts.
-        if may && (fresh || !down.resumed || waited.is_none()) {
+        let resumed = down.resumed && prior.is_some();
+        let mut waiting = if resumed {
+            prior.expect("a resumed wait exists")
+        } else {
+            Waiting {
+                press: down.at,
+                previous: keys.previous(),
+                release: None,
+                required: None,
+            }
+        };
+        waiting.ask(talk);
+        // Asking can enqueue an end or a different press.
+        let Some(checked) = keys.pressed(now) else {
+            return false;
+        };
+        if !checked.resumed {
+            return false;
+        }
+        let covered = waiting.covered(now, Some(checked.through));
+        let immediate = !resumed && waiting.required == Some(waiting.press);
+        if covered && (!waiting.expired(now) || immediate) {
             return true;
         }
-        if fresh {
-            self.waiting = Some(press);
-        } else {
+        if waiting.expired(now) {
             keys.drop_press();
-            trace_unsent(if may { "Late" } else { UNSEEN }, Losses::default());
+            trace_unsent(if covered { "Late" } else { UNSEEN }, Losses::default());
+        } else {
+            self.waiting = Some(waiting);
         }
         false
     }
@@ -156,9 +173,13 @@ struct Told<'a, T> {
 }
 
 impl<T: Talk> Talk for Told<'_, T> {
-    fn may_hold(&mut self, press: Instant, previous: Option<Instant>) -> bool {
+    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
         // The opening press already may, which its game says only once.
-        self.press || self.talk.may_hold(press, previous)
+        if self.press {
+            Some(press)
+        } else {
+            self.talk.required_through(press, previous)
+        }
     }
 
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {

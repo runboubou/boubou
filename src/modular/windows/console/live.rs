@@ -70,6 +70,13 @@ impl Hands for Live {
         self.keys.previous()
     }
 
+    fn down_through(&self) -> Option<Instant> {
+        match self.keys.through() {
+            Through::Until(at) => Some(at),
+            Through::Open => None,
+        }
+    }
+
     fn interval(&self, at: Instant) -> Option<(StreamInstant, StreamInstant)> {
         if self.lost {
             return None;

@@ -259,8 +259,8 @@ struct Listener {
 }
 
 impl Talk for Listener {
-    fn may_hold(&mut self, _: Instant, _: Option<Instant>) -> bool {
-        true
+    fn required_through(&mut self, press: Instant, _: Option<Instant>) -> Option<Instant> {
+        Some(press)
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
@@ -422,16 +422,26 @@ fn a_tap_never_opens_the_microphone_and_sends_nothing() {
 #[derive(Default)]
 struct Reports {
     seen: Vec<Instant>,
+    observations: Vec<(Instant, Instant)>,
+    requirements: Vec<(Instant, Instant)>,
     /// Every press it was asked about, with the one before it.
     asked: Vec<(Instant, Option<Instant>)>,
     presses: usize,
 }
 
 impl Talk for Reports {
-    fn may_hold(&mut self, press: Instant, previous: Option<Instant>) -> bool {
+    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
         self.asked.push((press, previous));
-        let found = self.seen.iter().position(|at| *at == press);
-        found.map(|at| self.seen.remove(at)).is_some()
+        if let Some(found) = self.requirements.iter().position(|(at, _)| *at == press) {
+            return Some(self.requirements.remove(found).1);
+        }
+        if let Some(found) = self.seen.iter().position(|at| *at == press) {
+            return Some(self.seen.remove(found));
+        }
+        let found = self.observations.iter().position(|(up, at)| {
+            *up <= press && press <= *at && previous.is_none_or(|previous| previous < *up)
+        })?;
+        Some(self.observations.remove(found).1)
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
@@ -451,6 +461,208 @@ impl Rig {
             .tick(talk, &mut self.runner, &mut self.sink, now)
             .unwrap();
     }
+}
+
+#[test]
+fn one_hitch_report_cannot_cut_either_press() {
+    for warm in [false, true] {
+        for first_waits in [false, true] {
+            for report_time in 0..3 {
+                let mut rig = plain();
+                let mut talk = Reports::default();
+                if warm {
+                    talk.seen.push(rig.at(0));
+                    rig.press(0);
+                    rig.tick_with(&mut talk, 0);
+                    rig.release(20);
+                    rig.tick_with(&mut talk, 120);
+                    rig.mic.cleared.set(false);
+                }
+                let opens = rig.mic.opens.get();
+                let presses = talk.presses;
+                if report_time == 0 {
+                    talk.observations.push((rig.at(80), rig.at(396)));
+                }
+                rig.press(140);
+                rig.through(300);
+                if first_waits {
+                    rig.tick_with(&mut talk, 400);
+                    assert_eq!((rig.mic.opens.get(), talk.presses), (opens, presses));
+                    assert!(!rig.mic.cleared.get() && !rig.voice.busy());
+                }
+                rig.release(310);
+                rig.press(345);
+                rig.through(400);
+                if report_time == 1 {
+                    talk.observations.push((rig.at(80), rig.at(396)));
+                }
+                rig.tick_with(&mut talk, 402);
+                if report_time == 2 {
+                    talk.observations.push((rig.at(80), rig.at(396)));
+                    rig.tick_with(&mut talk, 403);
+                }
+                assert_eq!((rig.mic.opens.get(), talk.presses), (opens, presses));
+                assert!(!rig.mic.cleared.get() && !rig.voice.busy());
+                assert!(rig.runner.recordings.is_empty());
+                rig.release(600);
+                rig.tick_with(&mut talk, 700);
+                if warm {
+                    assert!(rig.mic.closed.get());
+                }
+                talk.observations.push((rig.at(750), rig.at(820)));
+                rig.press(800);
+                rig.through(820);
+                rig.tick_with(&mut talk, 820);
+                assert_eq!(talk.presses, presses + 1);
+                assert_eq!(rig.mic.opens.get(), opens + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_report_waits_for_its_own_down_mark_once() {
+    for warm in [false, true] {
+        for report_first in [false, true] {
+            let mut rig = plain();
+            let mut talk = Reports::default();
+            if warm {
+                talk.seen.push(rig.at(0));
+                rig.press(0);
+                rig.tick_with(&mut talk, 0);
+                rig.release(20);
+                rig.tick_with(&mut talk, 120);
+                rig.mic.cleared.set(false);
+            }
+            let presses = talk.presses;
+            rig.press(140);
+            if report_first {
+                talk.observations.push((rig.at(130), rig.at(300)));
+            }
+            rig.through(250);
+            rig.tick_with(&mut talk, 260);
+            if !report_first {
+                talk.observations.push((rig.at(130), rig.at(300)));
+                rig.tick_with(&mut talk, 270);
+            }
+            assert_eq!(talk.presses, presses);
+            rig.through(300);
+            rig.tick_with(&mut talk, 300);
+            assert_eq!(talk.presses, presses + 1);
+            assert!(talk.observations.is_empty());
+            rig.tick_with(&mut talk, 301);
+            assert_eq!(talk.presses, presses + 1);
+        }
+    }
+}
+
+#[test]
+fn separate_reports_can_confirm_each_press_without_reusing_a_claim() {
+    for warm in [false, true] {
+        let mut rig = plain();
+        let mut talk = Reports::default();
+        if warm {
+            talk.seen.push(rig.at(0));
+            rig.press(0);
+            rig.tick_with(&mut talk, 0);
+            rig.release(20);
+            rig.tick_with(&mut talk, 120);
+        }
+        let baseline = talk.presses;
+        rig.press(140);
+        rig.through(300);
+        rig.release(310);
+        rig.press(345);
+        rig.through(400);
+        talk.observations.push((rig.at(80), rig.at(300)));
+        talk.observations.push((rig.at(330), rig.at(396)));
+        rig.tick_with(&mut talk, 400);
+        assert_eq!(talk.presses, baseline + if warm { 2 } else { 1 });
+        rig.release(450);
+        rig.press(500);
+        rig.through(550);
+        rig.tick_with(&mut talk, 550);
+        assert_eq!(talk.presses, baseline + if warm { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn a_previous_press_at_the_report_start_is_ambiguous() {
+    for warm in [false, true] {
+        let mut rig = plain();
+        let mut talk = Reports::default();
+        if warm {
+            talk.seen.push(rig.at(0));
+            rig.press(0);
+            rig.tick_with(&mut talk, 0);
+            rig.release(20);
+            rig.tick_with(&mut talk, 120);
+        }
+        let baseline = talk.presses;
+        rig.press(140);
+        rig.release(310);
+        rig.press(345);
+        rig.through(400);
+        talk.observations.push((rig.at(140), rig.at(396)));
+        rig.tick_with(&mut talk, 400);
+        assert_eq!(talk.presses, baseline);
+    }
+}
+
+#[test]
+fn a_cold_claim_is_dropped_on_release_loss_or_discard() {
+    for end in 0..3 {
+        let mut rig = plain();
+        let mut talk = Reports::default();
+        rig.press(100);
+        rig.through(200);
+        talk.observations.push((rig.at(90), rig.at(300)));
+        rig.tick_with(&mut talk, 250);
+        assert!(talk.observations.is_empty());
+        match end {
+            0 => rig.release(310),
+            1 => rig.send(Key::Edge(Edge::Lost)),
+            _ => {
+                let now = rig.at(260);
+                rig.voice.discard(now);
+            }
+        }
+        rig.tick_with(&mut talk, 320);
+        assert_eq!((rig.mic.opens.get(), talk.presses), (0, 0));
+        assert!(!rig.mic.cleared.get());
+    }
+}
+
+#[test]
+fn observation_age_is_not_mailbox_or_release_age() {
+    for (required, admitted) in [(99, false), (599, true), (600, true), (601, false)] {
+        let mut rig = plain();
+        let mut talk = Reports::default();
+        rig.press(100);
+        rig.through(650);
+        talk.requirements.push((rig.at(100), rig.at(required)));
+        rig.tick_with(&mut talk, 750);
+        assert_eq!(rig.mic.opens.get() == 1, admitted, "required {required}");
+    }
+    for (now, admitted) in [(1099, true), (1100, false)] {
+        let mut rig = plain();
+        let mut talk = Reports::default();
+        rig.press(100);
+        rig.tick_with(&mut talk, 100);
+        rig.through(600);
+        talk.requirements.push((rig.at(100), rig.at(600)));
+        rig.tick_with(&mut talk, now);
+        assert_eq!(rig.mic.opens.get() == 1, admitted, "tick {now}");
+    }
+    let mut rig = plain();
+    let mut talk = Reports::default();
+    rig.press(100);
+    talk.requirements.push((rig.at(100), rig.at(600)));
+    rig.tick_with(&mut talk, 100);
+    rig.tick_with(&mut talk, 1100);
+    rig.through(600);
+    rig.tick_with(&mut talk, 1101);
+    assert_eq!(rig.mic.opens.get(), 0);
 }
 
 #[test]

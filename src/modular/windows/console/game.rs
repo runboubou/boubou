@@ -241,8 +241,8 @@ impl<S: Sink> Host for Desk<'_, S> {
 }
 
 impl Talk for Game {
-    fn may_hold(&mut self, _press: Instant, _previous: Option<Instant>) -> bool {
-        true
+    fn required_through(&mut self, press: Instant, _previous: Option<Instant>) -> Option<Instant> {
+        Some(press)
     }
 
     fn press(&mut self, runner: &mut impl Runner, _sink: &mut impl Sink) -> Result<bool> {

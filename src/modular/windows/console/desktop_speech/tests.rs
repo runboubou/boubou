@@ -61,8 +61,8 @@ struct Linked {
 }
 
 impl Talk for Linked {
-    fn may_hold(&mut self, _: Instant, _: Option<Instant>) -> bool {
-        true
+    fn required_through(&mut self, press: Instant, _: Option<Instant>) -> Option<Instant> {
+        Some(press)
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {

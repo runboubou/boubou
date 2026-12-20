@@ -451,8 +451,8 @@ fn discarding_after_the_limit_re_arms_the_key() {
 struct Log(Vec<&'static str>);
 
 impl Talk for Log {
-    fn may_hold(&mut self, _: Instant, _: Option<Instant>) -> bool {
-        true
+    fn required_through(&mut self, press: Instant, _: Option<Instant>) -> Option<Instant> {
+        Some(press)
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
@@ -559,6 +559,7 @@ fn the_trace_names_why_a_hold_sent_nothing() {
 #[derive(Default)]
 struct Seen {
     seen: Vec<Instant>,
+    requirements: Vec<(Instant, Instant)>,
     /// Every press it was asked about, with the one before it.
     asked: Vec<(Instant, Option<Instant>)>,
     log: Log,
@@ -567,9 +568,12 @@ struct Seen {
 }
 
 impl Talk for Seen {
-    fn may_hold(&mut self, press: Instant, previous: Option<Instant>) -> bool {
+    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
         self.asked.push((press, previous));
-        self.seen.contains(&press)
+        if let Some(index) = self.requirements.iter().position(|(at, _)| *at == press) {
+            return Some(self.requirements.remove(index).1);
+        }
+        self.seen.contains(&press).then_some(press)
     }
 
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
@@ -593,6 +597,47 @@ impl Rig {
             .tick(talk, &mut self.runner, &mut self.sink, now)
             .unwrap()
     }
+}
+
+#[test]
+fn a_queued_release_limits_a_waiting_answer_before_it_can_cut() {
+    for (now, required, starts) in [(409, 300, true), (410, 300, false), (409, 311, false)] {
+        let mut rig = rig();
+        let mut talk = Seen {
+            cuts: true,
+            ..Seen::default()
+        };
+        rig.capture(0, &speech(samples(ms(500))));
+        rig.press(140);
+        rig.tick_with(&mut talk, 140);
+        talk.requirements
+            .push((rig.base + ms(140), rig.base + ms(required)));
+        rig.release(310);
+        rig.press(345);
+        let output = rig.tick_with(&mut talk, now);
+        assert_eq!(output == Some(Output::Interrupted), starts);
+        assert_eq!(talk.log.0.contains(&"press"), starts);
+        if starts {
+            assert_eq!(
+                rig.runner.recordings,
+                [speech(samples(ms(500)))[samples(ms(140))..samples(ms(310))].to_vec()]
+            );
+        } else {
+            assert!(rig.runner.recordings.is_empty());
+        }
+    }
+    let mut rig = rig();
+    let mut talk = Seen {
+        cuts: true,
+        ..Seen::default()
+    };
+    rig.press(140);
+    rig.tick_with(&mut talk, 140);
+    talk.requirements
+        .push((rig.base + ms(140), rig.base + ms(300)));
+    rig.lose();
+    assert_eq!(rig.tick_with(&mut talk, 400), None);
+    assert!(!rig.held.busy());
 }
 
 #[test]
