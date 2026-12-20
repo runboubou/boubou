@@ -1445,6 +1445,122 @@ class Context(Fixture):
 
         asyncio.run(scenario())
 
+    def test_ordered_cancellation_and_deferred_counts(self):
+        import asyncio
+        from threading import Event
+        from unittest.mock import Mock
+
+        tool = {"type": "function", "name": "follow", "parameters": {
+            "type": "object", "properties": {}, "additionalProperties": False}}
+        for case in ("score", "count", "retry", "released", "replaced", "control"):
+            with self.subTest(case=case):
+                decider = Mock(threshold=0.5)
+                decider.score.return_value = (0.1, 0)
+                self.connect("action", load=Mock(return_value=decider))
+                self.accept("session.update", "session.updated", session={
+                    "type": "realtime", "tools": [], "decision_model": "enabled"})
+                self.accept("conversation.item.create", "conversation.item.created", item=self.user("Prior", "u1"))
+                cfg, owner = self.state.runtime_config, self.unit.session
+                before = cfg.chat.to_responses_api_chat(), dict(cfg._boubou_handled)
+                entered, release, entered_count, release_count = (Event() for _ in range(4))
+                original_count = self.model.client.count_tokens
+
+                def score(*args):
+                    entered.set()
+                    if not release.wait(5):
+                        raise AssertionError("score barrier timed out")
+                    return (0.1, 0)
+
+                def count(**body):
+                    text = json.dumps(body)
+                    if ((case == "count" and "Old input" in text)
+                            or (case == "retry" and "Retry input" in text)
+                            or (case in ("released", "replaced", "control") and "Deferred setting" in text)):
+                        entered_count.set()
+                        if not release_count.wait(5):
+                            raise AssertionError("count barrier timed out")
+                    return original_count(**body)
+
+                async def scenario():
+                    async def dispatch(kind, **fields):
+                        await self.route(self.unit, self.session, {
+                            "type": kind, "event_id": "client", **fields}, self.wire)
+
+                    def emitted():
+                        return [event.type for call in self.wire.send_events.await_args_list for event in call.args[0]]
+
+                    async def barrier(event):
+                        self.assertTrue(await asyncio.to_thread(event.wait, 3), "barrier not reached")
+
+                    self.wire.reset_mock()
+                    with patch.object(decider, "score", side_effect=score), \
+                         patch.object(self.model.client, "count_tokens", side_effect=count):
+                        try:
+                            await dispatch("response.create", response={
+                                "input": [self.user("Old input")], "tools": [tool], "output_modalities": ["text"]})
+                            pending = asyncio.all_tasks() - {asyncio.current_task()}
+                            await barrier(entered)
+                            if case == "count":
+                                release.set()
+                                await barrier(entered_count)
+                            if case != "retry":
+                                await asyncio.wait_for(dispatch("session.update", session={
+                                    "type": "realtime", "instructions": "Deferred setting"}), 1)
+                            await asyncio.wait_for(dispatch("response.cancel"), 1)
+                            self.assertEqual(emitted(), [])
+                            self.assertTrue(self.prompts.empty())
+                            if case == "retry":
+                                await asyncio.wait_for(dispatch("response.create", response={
+                                    "input": [self.user("Retry input")], "tools": [],
+                                    "tool_choice": "none", "output_modalities": ["text"]}), 1)
+                                release.set()
+                                await barrier(entered_count)
+                                await asyncio.wait_for(dispatch("response.cancel"), 1)
+                            elif case in ("released", "replaced", "control"):
+                                release.set()
+                                await barrier(entered_count)
+                                if case == "released":
+                                    owner.released_at = 1
+                                    self.unit.cancel_scope.cancel()
+                                elif case == "replaced":
+                                    self.unit.session = SimpleNamespace(
+                                        session_id=self.session, transport=self.wire, released_at=None)
+                            release.set()
+                            release_count.set()
+                            results = await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 5)
+                            for result in results:
+                                if case == "released" and isinstance(result, asyncio.CancelledError):
+                                    continue
+                                if isinstance(result, BaseException):
+                                    raise result
+                        finally:
+                            release.set()
+                            release_count.set()
+
+                    expected = [] if case in ("retry", "released", "replaced") else ["session.updated"]
+                    self.assertEqual(emitted(), expected)
+                    self.assertEqual((cfg.chat.to_responses_api_chat(), dict(cfg._boubou_handled)), before)
+                    self.assertTrue(self.prompts.empty())
+                    self.assertFalse(self.state.in_response or self.state.response_pending)
+                    self.assertEqual(len(self.posts("/v1/responses")), 1)
+                    self.unit.session = owner
+                    owner.released_at = None
+                    self.wire.reset_mock()
+                    await dispatch("response.create", response={
+                        "input": [self.user("Fresh input")], "tools": [], "tool_choice": "none",
+                        "output_modalities": ["text"]})
+                    pending = asyncio.all_tasks() - {asyncio.current_task()}
+                    if pending:
+                        await asyncio.wait_for(asyncio.gather(*pending), 5)
+                    self.assertEqual(emitted(), ["response.created"])
+                    self.assertEqual(self.events()[-1].response.status, "completed")
+                    sent = json.dumps(self.posts("/v1/responses")[-1])
+                    self.assertIn("Fresh input", sent)
+                    self.assertNotIn("Old input", sent)
+                    self.assertNotIn("Retry input", sent)
+
+                asyncio.run(scenario())
+
     def test_cancel_during_scoring_does_not_create_a_response(self):
         self.check_preparation_ownership("score", "cancel")
 
