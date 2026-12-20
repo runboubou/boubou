@@ -20,7 +20,7 @@ const OFFERED: &str = "StartWithWindowsOffered";
 pub(super) struct Keys {
     run: String,
     approved: String,
-    own: String,
+    pub(super) own: String,
 }
 
 impl Keys {
@@ -96,7 +96,7 @@ pub(super) fn turn_off(keys: &Keys) -> io::Result<()> {
 }
 
 /// The value's bytes, or `None` when the key or value is missing.
-fn read(key: &str, name: &str, kind: REG_ROUTINE_FLAGS) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn read(key: &str, name: &str, kind: REG_ROUTINE_FLAGS) -> io::Result<Option<Vec<u8>>> {
     let (key, name) = (wide(key), wide(name));
     loop {
         let mut size = 0u32;
@@ -144,7 +144,7 @@ fn read(key: &str, name: &str, kind: REG_ROUTINE_FLAGS) -> io::Result<Option<Vec
 }
 
 /// Writes the value, creating its key if needed.
-fn write(key: &str, name: &str, kind: u32, data: &[u8]) -> io::Result<()> {
+pub(super) fn write(key: &str, name: &str, kind: u32, data: &[u8]) -> io::Result<()> {
     // SAFETY: the names are NUL-terminated and `data` is readable for its length.
     let status = unsafe {
         RegSetKeyValueW(
@@ -171,18 +171,18 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use windows_sys::Win32::System::Registry::{REG_BINARY, RegDeleteTreeW};
 
     /// Keys under a private branch of this user's registry, removed afterwards.
-    struct Scratch {
+    pub(in super::super) struct Scratch {
         root: String,
-        keys: Keys,
+        pub(in super::super) keys: Keys,
     }
 
     impl Scratch {
-        fn new(test: &str) -> Self {
+        pub(in super::super) fn new(test: &str) -> Self {
             let root = format!(r"Software\BouBou-test-{}-{test}", std::process::id());
             let scratch = Self {
                 keys: Keys {

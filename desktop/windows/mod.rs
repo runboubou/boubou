@@ -4,6 +4,7 @@
 //! also answers games with it until Quit. When it can't, its menu says why, and the person can
 //! try again from there.
 
+mod assistance;
 mod attempts;
 mod icon;
 mod startup;
@@ -49,6 +50,8 @@ pub fn main() -> ExitCode {
     if let Ok(command) = startup::command() {
         let _ = startup::launch(&startup::Keys::user(), &command);
     }
+    let assistance = assistance::allowed(&startup::Keys::user());
+    tray::ASSISTANCE.store(assistance, Ordering::Release);
     // Started after the claim, so a second launch never starts a runner.
     let link = match runner.map(GameLink::start).transpose() {
         Ok(link) => link,

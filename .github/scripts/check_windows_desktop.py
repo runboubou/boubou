@@ -1,6 +1,6 @@
 """Run the Windows desktop owner: one per user, no console, one icon that survives an Explorer
 restart, Start with Windows on only at the first launch, a second launch that opens its menu, and
-it quits when asked. When games get no answer, the menu says why and can try again. With a stand-in
+it quits when asked. Action assistance stays off once it is turned off. When games get no answer, the menu says why and can try again. With a stand-in
 runner, the menu says how far a game is, and a runner that fails can be replaced."""
 
 import ctypes
@@ -28,6 +28,7 @@ CLASS = "BouBou.Desktop"
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 OWN = r"Software\BouBou"
 OFFERED = "StartWithWindowsOffered"
+ASSISTANCE = "ActionAssistance"
 WM_CLOSE = 0x0010
 WM_KEYDOWN = 0x0100
 MN_GETHMENU = 0x01E1
@@ -35,11 +36,12 @@ VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
 VK_DOWN = 0x28
 MENU_CLASS = "#32768"
+MF_CHECKED = 0x0008
 MF_HILITE = 0x0080
 MF_BYPOSITION = 0x0400
 IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 
-QUIET = ["BouBou", "", "Start with Windows", "", "Quit BouBou"]
+QUIET = ["BouBou", "", "Start with Windows", "Action assistance", "", "Quit BouBou"]
 PREPARING = ["BouBou\tPreparing", *QUIET[1:]]
 CONNECTED = ["BouBou\tConnected", *QUIET[1:]]
 WRONG_OPTIONS = ["Some start options are missing or wrong.",
@@ -237,20 +239,51 @@ def opened(exe, env, owner):
     return said
 
 
-def try_again(exe, env, owner, game=None):
-    """Choose Try again as the keyboard does: Down until it is highlighted, then Enter. A running
+def choose(exe, env, owner, row, game=None):
+    """Choose `row` as the keyboard does: Down until it is highlighted, then Enter. A running
     `game` reports right before Enter, as a real one does every second, so the next attempt finds
     its status fresh however long the menu took."""
     menu = open_menu(exe, env, owner)
     said = rows(menu)
     for _ in said:
-        if (at := highlighted(menu)) == said.index("Try again"):
+        if (at := highlighted(menu)) == said.index(row):
             if game:
                 game.play()
-            press(menu, VK_RETURN, lambda: not menu_of(owner.pid), "Enter to choose Try again")
+            press(menu, VK_RETURN, lambda: not menu_of(owner.pid), f"Enter to choose {row}")
             return
         press(menu, VK_DOWN, lambda: highlighted(menu) != at, "Down to move the highlight")
-    raise AssertionError(f"Down must reach Try again in {said}")
+    raise AssertionError(f"Down must reach {row} in {said}")
+
+
+def try_again(exe, env, owner, game=None):
+    choose(exe, env, owner, "Try again", game)
+
+
+def assisted(exe, env, owner):
+    """Whether the menu shows that action assistance is on."""
+    menu = open_menu(exe, env, owner)
+    handle = user32.SendMessageW(menu, MN_GETHMENU, 0, 0)
+    at = rows(menu).index("Action assistance")
+    checked = bool(user32.GetMenuState(handle, at, MF_BYPOSITION) & MF_CHECKED)
+    dismiss(owner, menu)
+    return checked
+
+
+def check_assistance(exe, env):
+    """Action assistance is on until the person turns it off, also after another launch."""
+    owner, window = launch(exe, env)
+    if not assisted(exe, env, owner) or value(OWN, ASSISTANCE) is not None:
+        raise AssertionError("Action assistance must be on before anyone chooses")
+    for on in (False, True, False):
+        choose(exe, env, owner, "Action assistance")
+        if assisted(exe, env, owner) != on or value(OWN, ASSISTANCE) != (on, winreg.REG_DWORD):
+            raise AssertionError(f"Action assistance must remember {on=}")
+    close(owner, window)
+    owner, window = launch(exe, env)
+    if assisted(exe, env, owner):
+        raise AssertionError("A later launch must not turn action assistance back on")
+    close(owner, window)
+    restore(OWN, ASSISTANCE, None)
 
 
 def quiet(exe, env, owner, when):
@@ -477,6 +510,7 @@ def check(exe, data):
 
     restore(RUN, "BouBou", None)
     restore(OWN, OFFERED, None)
+    restore(OWN, ASSISTANCE, None)
     owner, window = launch(exe, env)
     command = value(RUN, "BouBou")
     if command is None or command[1] != winreg.REG_SZ or \
@@ -522,6 +556,7 @@ def check(exe, data):
         raise AssertionError("A second launch must keep the first owner")
     close(owner, window)
 
+    check_assistance(exe, env)
     check_troubles(exe, data, env)
     check_games(exe, data, env)
 
@@ -543,7 +578,7 @@ def explain(data):
 
 def main():
     exe = Path(sys.argv[1]).resolve()
-    saved = value(RUN, "BouBou"), value(OWN, OFFERED)
+    saved = value(RUN, "BouBou"), value(OWN, OFFERED), value(OWN, ASSISTANCE)
     try:
         with TemporaryDirectory(ignore_cleanup_errors=True) as data:
             try:
@@ -556,9 +591,11 @@ def main():
     finally:
         restore(RUN, "BouBou", saved[0])
         restore(OWN, OFFERED, saved[1])
+        restore(OWN, ASSISTANCE, saved[2])
     print("The desktop owner started once per user, turned Start with Windows on once, kept its"
           " icon, showed its menu to a second launch, said how far a game was and why games got no"
-          " answer, tried again when asked and quit when closed.")
+          " answer, tried again when asked, remembered the choice about action assistance and quit"
+          " when closed.")
 
 
 if __name__ == "__main__":

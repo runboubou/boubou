@@ -2,7 +2,7 @@
 //! not a message-only window, so it still hears Explorer announce a new taskbar.
 
 use super::{
-    icon,
+    assistance, icon,
     startup::{self, Keys, Startup},
 };
 use crate::windows::console::{State, Trouble, VoiceOff};
@@ -55,6 +55,7 @@ const QUIT: usize = 1;
 const START_WITH_WINDOWS: usize = 2;
 const TRY_AGAIN: usize = 3;
 const MICROPHONE_SETTINGS: usize = 4;
+const ACTION_ASSISTANCE: usize = 5;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -69,6 +70,8 @@ pub(super) static TROUBLE: Mutex<Option<Trouble>> = Mutex::new(None);
 pub(super) static VOICE_OFF: Mutex<Option<VoiceOff>> = Mutex::new(None);
 /// How far the game link is with a game, while it has a runner for one.
 pub(super) static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Whether the person allows action assistance. Off until the stored choice is read.
+pub(super) static ASSISTANCE: AtomicBool = AtomicBool::new(false);
 
 /// What opened the menu decides where focus goes when it is dismissed.
 #[derive(Clone, Copy)]
@@ -224,14 +227,15 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
     MENU_OPEN.store(false, Ordering::Relaxed);
 }
 
-/// The rows: the name and state, the connected game, what is wrong and what to do about it, Start
-/// with Windows, then Quit. While games get no answer, `trouble` hides `state` and `voice_off`.
+/// The rows: the name and state, the connected game, what is wrong and what to do about it, the
+/// two switches, then Quit. While games get no answer, `trouble` hides `state` and `voice_off`.
 unsafe fn fill(
     menu: HMENU,
     trouble: Option<Trouble>,
     state: Option<State>,
     voice_off: Option<VoiceOff>,
     startup: Startup,
+    assistance: bool,
 ) {
     // SAFETY: each text is NUL-terminated, and Windows copies it.
     unsafe {
@@ -243,12 +247,6 @@ unsafe fn fill(
             (None, None) => "BouBou",
         });
         let quit = wide("Quit BouBou");
-        let start = wide("Start with Windows");
-        let checked = if startup == Startup::On {
-            MF_CHECKED
-        } else {
-            0
-        };
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, name.as_ptr());
         let say = |lines: &[&str]| {
             for line in lines {
@@ -274,12 +272,13 @@ unsafe fn fill(
             }
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        AppendMenuW(
-            menu,
-            MF_STRING | checked,
-            START_WITH_WINDOWS,
-            start.as_ptr(),
-        );
+        let switch = |id, text, on| {
+            let checked = if on { MF_CHECKED } else { 0 };
+            AppendMenuW(menu, MF_STRING | checked, id, wide(text).as_ptr());
+        };
+        let start = startup == Startup::On;
+        switch(START_WITH_WINDOWS, "Start with Windows", start);
+        switch(ACTION_ASSISTANCE, "Action assistance", assistance);
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, QUIT, quit.as_ptr());
     }
@@ -298,7 +297,8 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         // Read each time, so a change in Windows Startup apps shows at once.
         let keys = Keys::user();
         let startup = startup::state(&keys).unwrap_or(Startup::Off);
-        fill(menu, trouble, state, voice_off, startup);
+        let assistance = ASSISTANCE.load(Ordering::Acquire);
+        fill(menu, trouble, state, voice_off, startup, assistance);
         // A notification-area menu must belong to the foreground window to close when the
         // person clicks elsewhere.
         let previous = GetForegroundWindow();
@@ -317,6 +317,11 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         if chosen == TRY_AGAIN {
             *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
+        if chosen == ACTION_ASSISTANCE {
+            ASSISTANCE.store(!assistance, Ordering::Release);
+            // If Windows does not keep the choice, it still holds until BouBou ends.
+            let _ = assistance::allow(&keys, !assistance);
+        }
         match chosen {
             QUIT => {
                 PostMessageW(window, WM_CLOSE, 0, 0);
@@ -325,8 +330,8 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             // Settings comes to the front. If it can't open, this ends like Escape.
             MICROPHONE_SETTINGS if open_settings(window, "ms-settings:privacy-microphone") => {}
             // A click elsewhere already moved the foreground where the person wanted it. After
-            // Escape or Try again, BouBou still has it: give it back to the window a second
-            // launch came from, or to the icon.
+            // Escape, Try again or Action assistance, BouBou still has it: give it back to the
+            // window a second launch came from, or to the icon.
             _ if GetForegroundWindow() != window => {}
             _ => match from {
                 From::Launch if !previous.is_null() && previous != window => {
@@ -449,7 +454,7 @@ fn wide(text: &str) -> Vec<u16> {
 mod tests {
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, MF_BYPOSITION,
+        GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, MF_BYCOMMAND, MF_BYPOSITION,
     };
 
     /// The rows of a real menu, each with its text and what choosing it returns. That is 0 for a
@@ -463,7 +468,7 @@ mod tests {
         unsafe {
             let menu = CreatePopupMenu();
             assert!(!menu.is_null());
-            fill(menu, trouble, state, voice_off, Startup::Off);
+            fill(menu, trouble, state, voice_off, Startup::Off, false);
             let row = |at: i32| {
                 let mut text = [0; 128];
                 let length = GetMenuStringW(menu, at as u32, text.as_mut_ptr(), 128, MF_BYPOSITION);
@@ -492,6 +497,7 @@ mod tests {
                 row("BouBou", 0),
                 row("", 0),
                 row("Start with Windows", START_WITH_WINDOWS),
+                row("Action assistance", ACTION_ASSISTANCE),
                 row("", 0),
                 row("Quit BouBou", QUIT),
             ]
@@ -550,6 +556,28 @@ mod tests {
                 rows(trouble, Some(state), voice_off),
                 rows(trouble, None, None)
             );
+        }
+    }
+
+    #[test]
+    fn each_switch_shows_its_own_choice() {
+        for (startup, on) in [
+            (Startup::Off, false),
+            (Startup::On, false),
+            (Startup::Off, true),
+            (Startup::On, true),
+            (Startup::Disabled, true),
+        ] {
+            // SAFETY: the menu is created, read and destroyed here.
+            unsafe {
+                let menu = CreatePopupMenu();
+                assert!(!menu.is_null());
+                fill(menu, None, None, None, startup, on);
+                let checked = |id| GetMenuState(menu, id as u32, MF_BYCOMMAND) & MF_CHECKED != 0;
+                assert_eq!(checked(START_WITH_WINDOWS), startup == Startup::On);
+                assert_eq!(checked(ACTION_ASSISTANCE), on);
+                DestroyMenu(menu);
+            }
         }
     }
 
