@@ -24,6 +24,14 @@ pub fn presets() -> &'static [Preset] {
     })
 }
 
+/// Whether the CUDA runner has this profile of the [`Catalog`]. It packages Parakeet and
+/// Qwen3.5-4B only: no Whisper entries and none of the macOS presets with other model sizes.
+/// Qwen3-TTS waits for upstream RTX 50 support, and ChatTTS, which takes about 9 s for its first
+/// sentence, stays on the Mac.
+pub fn on_linux(id: &str) -> bool {
+    !(crate::modular::whisper(id) || id.starts_with("qwen3-tts:") || id.starts_with("chattts:"))
+}
+
 /// The packaged runner's profiles and their stock voices, which `lock_models.py` reads too, so
 /// that Boubou offers only what a runner's `models.json` can download.
 #[derive(Deserialize)]
@@ -490,17 +498,12 @@ impl Model {
 
     pub fn all() -> impl Iterator<Item = Self> {
         let packaged = crate::modular::packaged();
-        // The CUDA runner packages Parakeet and Qwen3.5-4B only: no Whisper entries and none of
-        // the macOS presets with other model sizes. Qwen3-TTS waits for upstream RTX 50 support,
-        // and ChatTTS, which takes about 9 s for its first sentence, stays on the Mac.
         let linux = cfg!(target_os = "linux");
-        let modular = catalog().profiles.iter().copied().filter(move |&id| {
-            packaged
-                && !(linux
-                    && (crate::modular::whisper(id)
-                        || id.starts_with("qwen3-tts:")
-                        || id.starts_with("chattts:")))
-        });
+        let modular = catalog()
+            .profiles
+            .iter()
+            .copied()
+            .filter(move |id| packaged && (!linux || on_linux(id)));
         let presets = presets()
             .iter()
             .filter(move |preset| packaged && !linux && !catalog().profiles.contains(&preset.id))

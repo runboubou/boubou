@@ -15,7 +15,7 @@ use crate::{
     profiles::{self, Download},
     progress::{self, Step},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -147,7 +147,7 @@ fn glibc_version() -> Result<(u32, u32, u32)> {
 
 #[cfg(not(target_os = "linux"))]
 fn glibc_version() -> Result<(u32, u32, u32)> {
-    bail!("glibc is only available on Linux")
+    anyhow::bail!("glibc is only available on Linux")
 }
 
 // Runs before any download, so an unsupported computer does not fetch gigabytes first.
@@ -1679,9 +1679,15 @@ fn model_files(id: &str, dir: &Path) -> Result<Vec<ModelFile>> {
 }
 
 pub struct Requirements {
+    /// Zeros for the Linux runner. `supported` checks its computer.
     pub min_macos: (u32, u32, u32),
     pub download: u64,
     pub disk: u64,
+}
+
+/// Whether the packaged runner can hold a conversation on this computer, or why not.
+pub fn supported() -> Result<()> {
+    check_host(&runner(&release_dir()?)?)
 }
 
 pub fn requirements(id: &str, cache: &Path) -> Result<Requirements> {
@@ -1691,8 +1697,10 @@ pub fn requirements(id: &str, cache: &Path) -> Result<Requirements> {
 // Estimates use sizes only. Preparation still verifies every selected file by SHA-256.
 fn estimate(id: &str, cache: &Path, dir: &Path) -> Result<Requirements> {
     let runner = runner(dir)?;
-    let Host::Mac { min_macos } = &runner.host else {
-        bail!("Guided startup requires the macOS modular runtime.");
+    // The Linux archive is 3.6 GB and unpacks to 6.5 GB.
+    let (min_macos, unpacked) = match &runner.host {
+        Host::Mac { min_macos } => (version(min_macos)?, 8),
+        Host::Cuda { .. } => ((0, 0, 0), 2),
     };
     let root = cache.join("qwen");
     let mut download = 0;
@@ -1720,9 +1728,9 @@ fn estimate(id: &str, cache: &Path, dir: &Path) -> Result<Requirements> {
         download += runner.size;
     }
     // Allow unpacking and staging when the interpreter is not installed.
-    let disk = download + if installed { 0 } else { 8 * runner.size };
+    let disk = download + if installed { 0 } else { unpacked * runner.size };
     Ok(Requirements {
-        min_macos: version(min_macos)?,
+        min_macos,
         download,
         disk,
     })
@@ -4799,6 +4807,13 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
             let remote = estimate("chinese", &cache, &root)?;
             assert_eq!(remote.download, 400);
             assert_eq!(remote.disk, 1200);
+            // The Linux runner has no macOS version, and its archive is less compressed.
+            let linux = serde_json::json!({"url": "https://example.invalid/runner.tar.gz", "size": 100, "sha256": digest, "tree_sha256": digest, "min_nvidia_driver": "580.65.06", "min_glibc": "2.39"});
+            fs::write(root.join("runtime.json"), linux.to_string())?;
+            let linux = estimate("english", &cache, &root)?;
+            assert_eq!(linux.min_macos, (0, 0, 0));
+            assert_eq!(linux.download, 500);
+            assert_eq!(linux.disk, 700);
             fs::remove_file(root.join("runtime.json"))?;
             assert!(estimate("chinese", &cache, &root).is_err());
             Ok(())

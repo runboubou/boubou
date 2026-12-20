@@ -72,15 +72,18 @@ shared by the client, asset locking and runner arguments. Its `guided` entries
 are Qwen 0.6B CustomVoice with fixed Aiden, Pocket TTS English
 (`english_2026-10`, Alba) and Phonon 31M English. All use Parakeet and
 Qwen3.5-4B. Guided startup lists the Liquid Audio and Liquid Omni integrated
-voices first, then these.
+voices first, then these. On a Mac it ends with a Mandarin conversation,
+`qwen3-tts:0.6b-customvoice-whisper --language zh`, spoken by Vivian. On Linux
+it offers Pocket TTS and Phonon when the glibc and NVIDIA driver checks pass,
+and otherwise says which one failed.
 
 The [profiles and stock voices](catalog.json) are shared by the client and asset
 locking. Add or rename a profile, a Kokoro, Supertonic, Phonon or Pocket TTS
 voice, or a Pocket TTS language there.
 
-Guided startup uses English. Other voices, including Qwen 1.7B CustomVoice,
-Whisper language modes and the 2B, 9B and 27B LLM combinations require explicit
-developer selection. Memory groups and budgets are estimates for device
+Other voices, including Qwen 1.7B CustomVoice, the other Whisper language modes
+and the 2B, 9B and 27B LLM combinations, require explicit developer selection.
+Memory groups and budgets are estimates for device
 testing. More parameters do not imply better replies or voice quality.
 
 `kokoro:82m` and its larger-LLM variants speak with the American English `af_heart` voice, or with `--voice` any of Kokoro's 37 voices in American or British English, Spanish, French, Italian or Brazilian Portuguese, the languages Parakeet hears. On a Mac, `kokoro:82m` also takes the 17 Hindi, Japanese and Mandarin voices and starts `kokoro:82m-whisper`, which hears them. A voice's first letter is its language; Qwen CustomVoice English entries use `Aiden`. The 2B entry uses Whisper tiny; other curated English entries use Parakeet. `phonon:31m-en` speaks on the CPU with its checkpoint's voice, or with `--voice` any of the 37 English voices in Phonon's voice catalog, named with dashes for spaces (`zoey`, `captain-silas-blackwater`), `supertonic:3` uses Supertonic 3's `M1` voice on ONNX Runtime's CPU provider, or with `--voice` any of its ten voice styles, `m1` to `m5` and `f1` to `f5`, and `chattts:en` uses one fixed ChatTTS speaker on the CPU. Each `pocket-tts:<config>` runs one Pocket TTS 4.0.1 stock config with its default voice on the CPU, or with `--voice` any of the SDK's 27 preset voices, which then speaks the config's language. Boubou downloads another preset's voice state for that config only when `--voice` names it. Each `kitten-tts:<checkpoint>` runs its ONNX checkpoint with `expr-voice-3-m` on the CPU, or with `--voice` any of its eight voices: by name on 0.8 checkpoints, where `expr-voice-3-m` is Bruno, and by ID on earlier ones. `boubou list` shows supported IDs.
@@ -272,5 +275,5 @@ about 110 MB/s from Hugging Face:
 Not on Linux: ChatTTS, which takes about 9 s to voice its first sentence on
 CUDA too. Not yet: Qwen3-TTS, whose CUDA 13 qwentts.cpp wheel lacks RTX 50
 kernels and whose PyTorch path fails with Transformers 5.18; the Whisper
-entries; the presets with other Qwen3.5 sizes or Whisper tiny; and guided
-startup.
+entries and so Mandarin conversations; and the presets with other Qwen3.5 sizes
+or Whisper tiny.

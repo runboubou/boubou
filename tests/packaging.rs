@@ -170,7 +170,7 @@ fn npx_boubou() -> String {
 
 const MENU: &[&str] = &[
     "Choose a voice for this Mac",
-    "No English voice fits",
+    "No voice fits",
     "Device check unavailable",
 ];
 
@@ -627,6 +627,7 @@ fn guided_start_filters_incompatible_packaged_voices_before_download() {
     let files: Vec<_> = [
         "qwen3-tts:0.6b-customvoice",
         "qwen3-tts:1.7b-customvoice",
+        "qwen3-tts:0.6b-customvoice-whisper",
         "pocket-tts:english_2026-10",
         "phonon:31m-en",
         "mms-tts:eng",
@@ -652,6 +653,8 @@ fn guided_start_filters_incompatible_packaged_voices_before_download() {
         "Qwen 1.7B",
         "Pocket TTS English",
         "Phonon 31M English",
+        "Mandarin",
+        "unavailable",
     ] {
         assert!(!prompt.output.contains(label));
     }

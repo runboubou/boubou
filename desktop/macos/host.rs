@@ -8,6 +8,7 @@ use crate::{
     owner::MailboxWriter,
     talk::Panel,
 };
+use anyhow::bail;
 use std::{
     sync::{
         Mutex,
