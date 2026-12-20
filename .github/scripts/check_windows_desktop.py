@@ -53,6 +53,8 @@ WRONG_FILES = ["BouBou could not verify its runner files.", "Reinstall them, the
                "Try again"]
 NO_CARD = ["BouBou found no NVIDIA graphics card.",
            "If you have one, install its driver, then try again.", "Try again"]
+CHAT_ONLY = ["BouBou\tConnected", "Chat only. BouBou could not get its action files.",
+             "Check your internet connection, then try again.", "Try again", *QUIET[1:]]
 FAILED = ["BouBou stopped answering games.", "Try again, or quit BouBou and start it again.",
           "Try again"]
 
@@ -515,9 +517,24 @@ def check_games(exe, data, env):
         (decision / name).write_bytes(content)
     with Game(mailbox, "r5f1g8xe", version=2, decision_model="enabled").playing() as game:
         wait(lambda: game.assistance() == "enabled", "action assistance")
-        for state in ("unavailable", "enabled"):
+
+        def switch(state):
             choose(exe, env, owner, "Action assistance")
             wait(lambda: game.assistance() == state, f"action assistance to be {state}")
+
+        switch("unavailable")
+        switch("enabled")
+        says(exe, env, owner, CONNECTED)
+        # A file in place of the folder fails without a download. Then the person tries again.
+        switch("unavailable")
+        decision.rename(data / "aside")
+        decision.touch()
+        choose(exe, env, owner, "Action assistance")
+        says(exe, env, owner, CHAT_ONLY)
+        decision.unlink()
+        (data / "aside").rename(decision)
+        try_again(exe, env, owner)
+        wait(lambda: game.assistance() == "enabled", "action assistance after another try")
         says(exe, env, owner, CONNECTED)
         answered(game, "Assisted.")
     says(exe, env, owner, QUIET)

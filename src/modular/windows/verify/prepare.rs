@@ -1,7 +1,7 @@
 //! Repair the selected, pinned decision package outside the base T1 tree.
 use super::{NoSpace, matches_file, open, open_file};
 use crate::windows::decision::{self, Package};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
     blocking::Client,
     header::{ETAG, HeaderValue, IF_RANGE},
@@ -198,6 +198,13 @@ pub(super) fn install(
                     Ok(())
                 },
             ) {
+                let full = |error: &io::Error| error.kind() == ErrorKind::StorageFull;
+                if error.downcast_ref().is_some_and(full) {
+                    // Something else has used the space since the check above.
+                    let missing = total - received - part.metadata()?.len().min(item.size);
+                    let free = fs2::available_space(root).unwrap_or(0);
+                    bail!(NoSpace(missing.saturating_sub(free).max(1)));
+                }
                 let Some(seconds) = waits.next().filter(|_| !drive_failed(&error)) else {
                     return Err(error);
                 };

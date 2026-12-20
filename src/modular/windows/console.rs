@@ -25,7 +25,7 @@ use super::turn::{Conversation, Holds, Output, STALL, Sink, playback, queue::Que
 use anyhow::{Result, bail, ensure};
 #[cfg(windows)]
 #[allow(unused_imports)] // Used only by the desktop app.
-pub(crate) use desktop_assistance::Actions;
+pub(crate) use desktop_assistance::{Actions, ActionsOff, Status};
 #[cfg(windows)]
 pub(crate) use desktop_state::State;
 #[cfg(windows)]

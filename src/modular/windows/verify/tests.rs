@@ -689,7 +689,7 @@ fn a_transfer_that_cannot_recover_is_not_tried_again() -> Result<()> {
             None,
             "The downloaded decision file failed verification.",
         ),
-        (cut, Some(1), "no storage space"),
+        (cut, Some(1), "Free up 1 MB and try again."),
         (cut, Some(10), "no storage space"),
     ] {
         let f = Fixture::new();

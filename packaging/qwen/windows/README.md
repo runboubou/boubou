@@ -216,8 +216,11 @@ After the first request from a game that is not paused, the app downloads about
 600 MB in the background. The game can chat meanwhile and gets assistance when
 the files are verified and loaded. While they load, for up to ten seconds,
 Right Ctrl does nothing. They stay in
-`%LOCALAPPDATA%\BouBou\decision`, so later sessions need no download. If a
-download or check fails, the next conversation tries once more. To stop it or
+`%LOCALAPPDATA%\BouBou\decision`, so later sessions need no download.
+
+While the game is connected, the app's menu shows how far the download is. If
+it or a later step fails, the menu says why, and **Try again** there repeats
+it. The next conversation also tries once more. To stop it or
 to turn assistance off, clear **Action assistance** in the app's menu. BouBou
 remembers that and keeps the files.
 
