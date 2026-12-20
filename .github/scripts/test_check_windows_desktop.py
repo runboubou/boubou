@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 # The check loads these at import, and only Windows has them.
-with patch.dict(sys.modules, msvcrt=MagicMock(), winreg=MagicMock()), \
+with patch.dict(sys.modules, _winapi=MagicMock(), msvcrt=MagicMock(), winreg=MagicMock()), \
         patch.object(ctypes, "WinDLL", create=True):
     import check_windows_desktop as desktop
 
@@ -43,6 +43,45 @@ class RetryTests(unittest.TestCase):
             # The file can change between two reads, so each poll reads it once.
             with patch.object(game, "answer", side_effect=["first", None]):
                 self.assertFalse(game.welcomed_again())
+
+
+class PlayingTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.reply = Path(folder.name, "to_game.json")
+        self.reply.write_text(welcome("t6z1b9hu", "first"))
+        self.game = desktop.Game(Path(folder.name), "t6z1b9hu")
+
+    def sent(self):
+        with self.game.saying:
+            lines = self.reply.with_name("to_boubou.txt").read_text().splitlines()
+        return [json.loads(line) for line in lines]
+
+    def test_a_reply_outlives_its_confirmation(self):
+        turn = self.game.type("Hi.")
+        self.reply.write_text(json.dumps([
+            {"e": self.game.epoch, "s": s, "t": "say", "turn": turn, "text": text, "final": final}
+            for s, text, final in [(2, "Hel", False), (3, "Hello.", True)]]))
+        with self.game.playing():
+            desktop.wait(lambda: self.sent()[-1].get("ack") == 3, "the game to confirm the reply")
+            self.reply.write_text("[]")  # BouBou removes what is confirmed.
+        self.assertEqual(self.game.reply(turn), "Hello.")
+        self.assertIsNone(self.game.reply("g2"))
+
+    def test_no_status_counts_a_turn_before_it_is_sent(self):
+        say = self.game.say
+
+        def report_before(**message):
+            if message["t"] == "turn":
+                self.game.play()  # BouBou would ignore a turn that this status counts.
+            say(**message)
+
+        with patch.object(self.game, "say", report_before):
+            self.game.type("Hi.")
+            self.game.play()
+        self.assertEqual([(message["t"], message["gen"]) for message in self.sent()[1:]],
+                         [("status", 0), ("turn", 1), ("status", 1)])
 
 
 class WriterLockTests(unittest.TestCase):

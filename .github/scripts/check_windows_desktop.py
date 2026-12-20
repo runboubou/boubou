@@ -1,6 +1,7 @@
 """Run the Windows desktop owner: one per user, no console, one icon that survives an Explorer
 restart, Start with Windows on only at the first launch, a second launch that opens its menu, and
-it quits when asked. When games get no answer, the menu says why and can try again."""
+it quits when asked. When games get no answer, the menu says why and can try again. With a stand-in
+runner, the menu says how far a game is, and a runner that fails can be replaced."""
 
 import ctypes
 import hashlib
@@ -10,6 +11,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import time
 import winreg
 from contextlib import contextmanager
@@ -19,6 +21,7 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packaging/qwen/windows"))
 from build_archive import write_archive
+from check_windows_runner import stage
 from test_archive import FILES
 
 CLASS = "BouBou.Desktop"
@@ -37,6 +40,8 @@ MF_BYPOSITION = 0x0400
 IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 
 QUIET = ["BouBou", "", "Start with Windows", "", "Quit BouBou"]
+PREPARING = ["BouBou\tPreparing", *QUIET[1:]]
+CONNECTED = ["BouBou\tConnected", *QUIET[1:]]
 WRONG_OPTIONS = ["Some start options are missing or wrong.",
                  "Use --runner, --index and --index-sha256 together."]
 OCCUPIED = ["Another BouBou is answering games.", "Quit the other copy, then try again.",
@@ -253,13 +258,17 @@ def quiet(exe, env, owner, when):
         raise AssertionError(f"The menu must stay quiet {when}, not say {said}")
 
 
-def explained(exe, env, owner, trouble):
-    """Wait until the owner's menu says why games get no answer, and nothing else."""
-    expected = ["BouBou\tNeeds attention", *trouble, *QUIET[1:]]
+def says(exe, env, owner, expected):
+    """Wait until the owner's menu has these rows, and no others."""
     deadline = time.monotonic() + 20
     while (said := opened(exe, env, owner)) != expected:
         if time.monotonic() > deadline:
             raise AssertionError(f"The menu must say {expected}, not {said}")
+
+
+def explained(exe, env, owner, trouble):
+    """Wait until the owner's menu says why games get no answer, and nothing else."""
+    says(exe, env, owner, ["BouBou\tNeeds attention", *trouble, *QUIET[1:]])
 
 
 @contextmanager
@@ -283,32 +292,69 @@ def another_boubou():
 class Game:
     """A game in one epoch of its mailbox."""
 
-    def __init__(self, mailbox, epoch):
+    def __init__(self, mailbox, epoch, game="example"):
         """Say hello, and wait until BouBou answers."""
-        self.mailbox, self.epoch, self.said = mailbox, epoch, 0
+        self.mailbox, self.epoch, self.said, self.turns = mailbox, epoch, 0, 0
+        self.saying, self.read = threading.Lock(), []
         (mailbox / "to_boubou.txt").write_bytes(b"")
-        self.say(t="hello", game="example", game_version="1", mod_version="1", save="save-1",
+        self.say(t="hello", game=game, game_version="1", mod_version="1", save="save-1",
                  name="Mara", instructions="Speak briefly.", tools=[], voices={},
                  fallback={"no_answer": ["What?"], "refused": ["No."]})
         self.boot = wait(self.answer, "BouBou to answer the game")
 
     def say(self, **message):
-        self.said += 1
-        with open(self.mailbox / "to_boubou.txt", "a", encoding="utf-8", newline="\n") as lines:
-            lines.write(json.dumps({"v": 1, "e": self.epoch, "s": self.said, **message}) + "\n")
+        with self.saying:  # A game that is `playing` reports on a thread of its own.
+            self.said += 1
+            line = json.dumps({"v": 1, "e": self.epoch, "s": self.said, **message}) + "\n"
+            with open(self.mailbox / "to_boubou.txt", "a", encoding="utf-8", newline="\n") as lines:
+                lines.write(line)
 
-    def play(self):
+    def play(self, ack=0):
         """Report a running game, which is when BouBou starts its runner."""
-        self.say(t="status", ack=0, gen=0, paused=False, state={}, offered=[])
+        self.say(t="status", ack=ack, gen=self.turns, paused=False, state={}, offered=[])
 
-    def answer(self):
-        """The boot of the BouBou that welcomes this epoch, if one does."""
+    @contextmanager
+    def playing(self):
+        """Report twice a second until the game stops, and confirm what BouBou has said."""
+        stop = threading.Event()
+
+        def report():
+            while not stop.wait(0.5):
+                # BouBou removes what is confirmed, so keep it first.
+                self.read += self.mail()
+                self.play(max((message["s"] for message in self.read), default=0))
+
+        reports = threading.Thread(target=report)
+        reports.start()
+        try:
+            yield self
+        finally:
+            stop.set()
+            reports.join()
+
+    def type(self, words):
+        """Take a turn, and return its name."""
+        turn = self.turns + 1
+        self.say(t="turn", id=f"g{turn}", gen=turn, input=words, state={}, offered=[])
+        self.turns = turn  # Only now: BouBou ignores a turn after a status that counts it.
+        return f"g{turn}"
+
+    def reply(self, turn):
+        """The reply to a turn, once BouBou has said that it is complete."""
+        said = (message for message in self.read if message["t"] == "say" and message["final"])
+        return next((message["text"] for message in said if message["turn"] == turn), None)
+
+    def mail(self):
+        """What BouBou says in this epoch."""
         try:
             messages = json.loads((self.mailbox / "to_game.json").read_bytes())
         except (OSError, ValueError):
-            return None  # Missing, or being replaced.
-        return next((message["b"] for message in messages
-                     if message["t"] == "welcome" and message["e"] == self.epoch), None)
+            return []  # Missing, or being replaced.
+        return [message for message in messages if message["e"] == self.epoch]
+
+    def answer(self):
+        """The boot of the BouBou that welcomes this epoch, if one does."""
+        return next((message["b"] for message in self.mail() if message["t"] == "welcome"), None)
 
     def welcomed_again(self):
         """Whether a new boot of BouBou welcomes this epoch too."""
@@ -371,6 +417,57 @@ def check_troubles(exe, data, env):
     close(owner, window)
 
 
+def check_games(exe, data, env):
+    """The menu says how far a game is, and Try again replaces a runner that failed in a turn."""
+    work, games = data / "stand-in", data / "games"
+    work.mkdir()
+    pin = stage(work, Path(__file__).with_name("stand_in_realtime.py"))
+    mailbox = games / "Lua/Someone"
+    mailbox.mkdir(parents=True)
+    env = dict(env, BOUBOU_TEST_CARD="1")  # Only debug builds read it. CI has no NVIDIA card.
+    owner, window = launch(exe, env, "--runner", work / "Moved 语音", "--index-sha256", pin,
+                           "--index", work / "pair/index.json", "--game-folder", games)
+
+    def answered(game, words):
+        """The stand-in replies with all that it has heard since it started."""
+        turn = game.type(words)
+        if (said := wait(lambda: game.reply(turn), f"the reply to {words!r}")) != words:
+            raise AssertionError(f"The runner must have heard only {words!r}, not {said!r}")
+
+    with Game(mailbox, "c2v8s4ke").playing() as game:
+        says(exe, env, owner, PREPARING)
+        (work / "loaded").touch()
+        says(exe, env, owner, CONNECTED)
+        answered(game, "Before.")
+        # The runner stops in the middle of this turn.
+        game.type("Fail now.")
+        explained(exe, env, owner, FAILED)
+        game.type("Between.")
+        try_again(exe, env, owner)
+        wait(game.welcomed_again, "the next attempt to welcome the game again")
+        # The old conversation goes on, but nothing in it starts a runner or is said again.
+        reported = game.said
+        wait(lambda: game.said > reported + 1, "the game to report again")
+        quiet(exe, env, owner, "until the game starts over")
+
+    with Game(mailbox, "t6z1b9hu", "projectzomboid").playing() as game:
+        # More rows follow if voice does not work on this machine.
+        wait(lambda: opened(exe, env, owner)[:2] == ["BouBou\tConnected", "Project Zomboid"],
+             "the name of the game in the menu")
+        answered(game, "After.")
+    # The game has stopped. Its runner stops only when it may, but the menu does not wait for it.
+    says(exe, env, owner, QUIET)
+    (work / "stopped").touch()
+
+    # Quit works while a runner loads.
+    (work / "loaded").unlink()
+    (work / "loading").unlink()
+    with Game(mailbox, "w3d7n5ya").playing():
+        says(exe, env, owner, PREPARING)
+        wait((work / "loading").exists, "the next runner to load")
+        close(owner, window)
+
+
 def check(exe, data):
     if subsystem(exe) != IMAGE_SUBSYSTEM_WINDOWS_GUI:
         raise AssertionError("The desktop app must not open a console")
@@ -426,6 +523,7 @@ def check(exe, data):
     close(owner, window)
 
     check_troubles(exe, data, env)
+    check_games(exe, data, env)
 
     # The claim ends with the process, so the next launch owns BouBou again. Once the person
     # turned Start with Windows off, a launch leaves it off.
@@ -436,6 +534,13 @@ def check(exe, data):
     close(again, window)
 
 
+def explain(data):
+    """Print what the last game and the stand-in left behind, for a check that failed."""
+    for name in ("to_boubou.txt", "to_game.json", "stand-in-error.txt"):
+        for path in data.rglob(name):
+            print(f"{name}:\n{path.read_text(encoding='utf-8', errors='replace')}", file=sys.stderr)
+
+
 def main():
     exe = Path(sys.argv[1]).resolve()
     saved = value(RUN, "BouBou"), value(OWN, OFFERED)
@@ -443,14 +548,17 @@ def main():
         with TemporaryDirectory(ignore_cleanup_errors=True) as data:
             try:
                 check(exe, Path(data))
+            except Exception:
+                explain(Path(data))
+                raise
             finally:
                 end_launched()
     finally:
         restore(RUN, "BouBou", saved[0])
         restore(OWN, OFFERED, saved[1])
     print("The desktop owner started once per user, turned Start with Windows on once, kept its"
-          " icon, showed its menu to a second launch, said why games got no answer, tried again"
-          " when asked and quit when closed.")
+          " icon, showed its menu to a second launch, said how far a game was and why games got no"
+          " answer, tried again when asked and quit when closed.")
 
 
 if __name__ == "__main__":

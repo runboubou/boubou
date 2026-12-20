@@ -172,6 +172,11 @@ mod native {
 
     pub(in crate::windows) fn select(check: &impl Fn() -> Result<()>) -> Result<Adapter> {
         check()?;
+        // Lets CI start a stand-in runner on a machine without an NVIDIA card.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("BOUBOU_TEST_CARD").is_some() {
+            return Adapter::new(1, 0);
+        }
         let factory = factory()?;
         let snapshot = enumerate(|index| descriptor(&factory, index), check)?;
         let luid = select_luid(

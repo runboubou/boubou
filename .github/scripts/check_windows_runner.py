@@ -402,7 +402,8 @@ def serve(sock, stop, **options):
     # Otherwise deliberately leave the descendant behind.
 
 
-def stage(work):
+def stage(work, realtime=__file__):
+    """Pack and install a runner that uses the file `realtime` as boubou_realtime."""
     source = Path(__file__).resolve().parents[2] / "packaging/qwen/windows"
     sys.path.insert(0, str(source))
     from build_archive import write_archive
@@ -431,7 +432,7 @@ def stage(work):
     paths = (".", runtime / "Lib", runtime / "DLLs", runtime / "python311.zip")
     (py / "python311._pth").write_text("\n".join(map(str, paths)), encoding="utf-8")
     shutil.copyfile(source / "boubou_runner.py", py / "boubou_runner.py")
-    shutil.copyfile(__file__, py / "boubou_realtime.py")
+    shutil.copyfile(realtime, py / "boubou_realtime.py")
     write_archive(root, work / "pair")
     root.rename(work / "Moved 语音")
     return hashlib.sha256((work / "pair/index.json").read_bytes()).hexdigest()
