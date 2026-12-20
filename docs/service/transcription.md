@@ -30,10 +30,12 @@ boubou serve pocket-tts:english_2026-10 --apis transcription --headless --requir
 
 The first start downloads the existing published Linux runtime if it is not already cached and the single pinned Parakeet model file (about 2.5 GB). The runtime is reused, not republished. No speech or language-model weights are needed. A direct CPU reference on one host peaked at approximately 5.2 GiB RSS; memory and startup time vary by host. A recording longer than 40 seconds is recognized in parts that are cut at pauses, so memory does not keep growing with its length. Use the ready address and owner-only key file as above. After preparation, add `--offline` for a cached restart.
 
-## If the voice runner exits
+## If the voice runner exits or gets stuck
 
 The service keeps running, and capabilities report `unavailable`. Requests that were active or waiting get `503 runner_unavailable`, so send them again later. Boubou ends what is left of the old runner, starts one replacement and takes requests again once it is ready. The log names each step.
 
 In a systemd unit for this service, add `OOMPolicy=continue`. By default, systemd stops the whole service when the kernel kills the runner to free memory. Leave it out of a unit for the full service. The language model there can be a process of its own, and Boubou does not notice when only that one is killed.
 
-If the old runner's processes do not exit, or the replacement does not become ready, the service stays `unavailable` and the log gives the reason. The service manager does not restart it, because Boubou is still running. Restart the service to try again. A recognizer that hangs without exiting is not replaced and needs the same restart.
+If the old runner's processes do not exit, or the replacement does not become ready, the service stays `unavailable` and the log gives the reason. The service manager does not restart it, because Boubou is still running. Restart the service to try again.
+
+Boubou also replaces a runner that has not finished about 10 seconds after its request ended, for example when a client gives up on a long recording. While a client still waits for a recognition that hangs, the runner is not replaced.
