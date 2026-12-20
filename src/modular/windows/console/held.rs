@@ -61,6 +61,13 @@ fn unsent(outcome: &Outcome) -> Option<String> {
     })
 }
 
+fn trace_unsent(reason: &str, Losses { xruns, jumps }: Losses) {
+    crate::trace(
+        "hold.unsent",
+        format_args!("reason={reason} xruns={xruns} jumps={jumps}"),
+    );
+}
+
 enum State {
     Idle,
     /// The key is down and the hold is open.
@@ -167,9 +174,7 @@ impl<H: Hands> Voice for Held<H> {
         if let State::Limited(press) = self.state {
             self.rearm(press, now);
         }
-        if matches!(self.state, State::Holding(_) | State::Released(_)) {
-            crate::trace("hold.unsent", format_args!("reason=Interrupted"));
-        }
+        self.trace_open("Interrupted");
         self.drop_hold();
         self.muted = false;
     }
@@ -237,14 +242,16 @@ impl<H: Hands> Held<H> {
         let cut = talk.press(runner, sink)?;
         self.muted = true;
         let Some((start, ceiling)) = self.hands.interval(at) else {
-            crate::trace("hold.unsent", format_args!("reason=NoClockOrMicrophone"));
             // A new press ends any earlier hold, as an accepted press would.
+            self.trace_open("Superseded");
+            trace_unsent("NoClockOrMicrophone", self.hands.losses());
             self.drop_hold();
             return Ok(cut);
         };
         // An accepted press supersedes the earlier hold, and the runner revokes
         // its permit. A refused press leaves the state as it is.
         if let Some(permit) = runner.begin_hold(&mut self.hold, self.source, at, start, ceiling)? {
+            self.trace_open("Superseded");
             self.state = State::Holding(permit);
         }
         Ok(cut)
@@ -300,6 +307,13 @@ impl<H: Hands> Held<H> {
         self.hold.release(press, at, StreamInstant::ZERO);
     }
 
+    /// Traces the hold that is open, if any, before it is given up.
+    fn trace_open(&self, reason: &str) {
+        if matches!(self.state, State::Holding(_) | State::Released(_)) {
+            trace_unsent(reason, self.hands.losses());
+        }
+    }
+
     fn drop_hold(&mut self) {
         if let State::Holding(permit) | State::Released(permit) =
             mem::replace(&mut self.state, State::Idle)
@@ -326,11 +340,7 @@ impl<H: Hands> Held<H> {
         let permit = permit.clone();
         let press = permit.press();
         if let Some(reason) = unsent(&outcome) {
-            let Losses { xruns, jumps } = self.hands.losses();
-            crate::trace(
-                "hold.unsent",
-                format_args!("reason={reason} xruns={xruns} jumps={jumps}"),
-            );
+            trace_unsent(&reason, self.hands.losses());
         }
         // The hold finishes without a release only at the limit. The key must
         // then go up before the next press.

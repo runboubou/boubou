@@ -127,6 +127,7 @@ where
             match connect(keys, open) {
                 Ok(warm) => self.warm = Some(warm),
                 Err(error) => {
+                    crate::trace("hold.unsent", format_args!("reason={error:?}"));
                     self.off = Some(error.into());
                     // The keys are gone, so no release will come.
                     talk.release();
