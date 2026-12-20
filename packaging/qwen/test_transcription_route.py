@@ -7,7 +7,7 @@ import logging
 import sys
 import threading
 import types
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import unittest
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -309,19 +309,9 @@ class FullServiceTranscription(unittest.TestCase):
     def service(self, *, match=True, whisper=True):
         import numpy as np
 
-        class BaseSTTHandler:
-            pass
-
-        class Transcription:
-            def __init__(self, text, language_code="en-auto"):
-                self.text, self.language_code = text, language_code
-
-        class TranscriptionFailure:
-            pass
-
-        class VADAudio:
-            def __init__(self, audio, mode):
-                self.audio, self.mode = audio, mode
+        from speech_to_speech.api.openai_realtime import server
+        from speech_to_speech.pipeline.messages import Transcription, TranscriptionFailure
+        from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 
         class Processor:
             def batch_decode(self, ids, **kwargs):
@@ -350,13 +340,13 @@ class FullServiceTranscription(unittest.TestCase):
                 if outcome == "raise":
                     raise RuntimeError("private diagnostic")
                 if outcome == "failure":
-                    yield TranscriptionFailure()
+                    yield TranscriptionFailure(message="private diagnostic")
                     return
                 if outcome == "missing":
                     return
                 if outcome == "log":
                     logging.getLogger(type(self).__module__).error("private diagnostic")
-                    yield Transcription(" ")
+                    yield Transcription(text=" ", language_code="en-auto")
                     return
                 if outcome == "other_log":
                     thread = threading.Thread(target=logging.getLogger(type(self).__module__).error,
@@ -367,7 +357,7 @@ class FullServiceTranscription(unittest.TestCase):
                 text = self.processor.batch_decode(ids)[0]
                 if outcome in ("first", "middle", "last"):
                     text = f" {outcome} repeat "
-                yield Transcription(text, "fr-auto" if outcome == "middle" else "en-auto")
+                yield Transcription(text=text, language_code="fr-auto" if outcome == "middle" else "en-auto")
 
         class OtherHandler(BaseSTTHandler):
             def __init__(self):
@@ -375,41 +365,22 @@ class FullServiceTranscription(unittest.TestCase):
 
             def process(self, item):
                 self.calls.append((item.audio.copy(), {}))
-                yield Transcription(" other ")
-
-        class TTSInput:
-            pass
+                yield Transcription(text=" other ", language_code="en-auto")
 
         class Qwen3TTSHandler:
             pass
 
-        modules = {}
-        def module(name, **attrs):
-            obj = types.ModuleType(name)
-            obj.__dict__.update(attrs)
-            modules[name] = obj
-            return obj
-
-        for name in ("speech_to_speech", "speech_to_speech.api", "speech_to_speech.api.openai_realtime",
-                     "speech_to_speech.pipeline", "speech_to_speech.STT", "speech_to_speech.TTS"):
-            module(name).__path__ = []
-        server = module("speech_to_speech.api.openai_realtime.server",
-                        create_app=lambda **kwargs: FastAPI())
-        module("speech_to_speech.api.openai_realtime.utils", StreamingPcm16Resampler=object)
-        module("speech_to_speech.pipeline.console", console=types.SimpleNamespace(capture=nullcontext))
-        module("speech_to_speech.pipeline.events", ResponseFailedEvent=type("ResponseFailedEvent", (), {}))
-        module("speech_to_speech.pipeline.messages", AUDIO_RESPONSE_DONE=b"", EndOfResponse=type("EndOfResponse", (), {}),
-               Transcription=Transcription, TranscriptionFailure=TranscriptionFailure, TTSInput=TTSInput,
-               VADAudio=VADAudio)
-        module("speech_to_speech.STT.base_stt_handler", BaseSTTHandler=BaseSTTHandler)
-        module("speech_to_speech.STT.whisper_stt_handler", WhisperSTTHandler=WhisperSTTHandler)
-        module("speech_to_speech.TTS.qwen3_tts_handler", Qwen3TTSHandler=Qwen3TTSHandler)
-        module("nltk", sent_tokenize=lambda text: [text])
+        whisper_module = types.ModuleType("speech_to_speech.STT.whisper_stt_handler")
+        whisper_module.WhisperSTTHandler = WhisperSTTHandler
+        tts_module = types.ModuleType("speech_to_speech.TTS.qwen3_tts_handler")
+        tts_module.Qwen3TTSHandler = Qwen3TTSHandler
+        modules = {"speech_to_speech.STT.whisper_stt_handler": whisper_module,
+                   "speech_to_speech.TTS.qwen3_tts_handler": tts_module}
         ears = WhisperSTTHandler() if whisper else OtherHandler()
         output = object()
         mouth = types.SimpleNamespace(queue_out=output, process=lambda item: iter(()))
         unit = types.SimpleNamespace(handlers=[ears, mouth], output_queue=output, session=None)
-        with patch.dict(sys.modules, modules), patch.dict("os.environ", {}, clear=False):
+        with patch.dict(sys.modules, modules), patch.object(server, "create_app", lambda **kwargs: FastAPI()):
             voice.read_aloud(whisper_model="tiny")
             app = server.create_app(pool=[unit])
             with TestClient(app) as client:
