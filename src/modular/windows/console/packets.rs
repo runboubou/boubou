@@ -24,6 +24,10 @@ const TIMES: usize = 128;
 /// milliseconds off. WASAPI flags missing audio itself, and cpal reports it as an
 /// xrun. A stamp further off than this counts as missing audio without a report.
 const MAX_JITTER: Duration = Duration::from_millis(20);
+/// A device may lose audio just after it starts (#707). On a stream that a press opened, a
+/// hold goes on after such a gap. It gives up the gap and the audio before it, which is at
+/// most this much.
+const OPENING: Duration = Duration::from_millis(500);
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 /// The packets shared between the audio thread and the console.
@@ -34,6 +38,7 @@ pub(in crate::windows) struct Capture {
     next: AtomicU64,
     xruns: AtomicU64,
     jumps: AtomicU64,
+    lost_at: AtomicU64,
     dead: AtomicBool,
 }
 
@@ -44,6 +49,8 @@ pub(in crate::windows) struct Losses {
     pub(in crate::windows) xruns: u64,
     /// The driver's time jumped without a report.
     pub(in crate::windows) jumps: u64,
+    /// Milliseconds of audio that had arrived before the last of these.
+    pub(in crate::windows) after: u64,
 }
 
 impl Capture {
@@ -53,6 +60,7 @@ impl Capture {
             next: AtomicU64::new(0),
             xruns: AtomicU64::new(0),
             jumps: AtomicU64::new(0),
+            lost_at: AtomicU64::new(0),
             dead: AtomicBool::new(false),
         })
     }
@@ -68,6 +76,7 @@ impl Capture {
         if !ring.write(seq, pcm, stamp) {
             // The stamp jumped, so this packet goes after a hole.
             self.jumps.fetch_add(1, Ordering::Relaxed);
+            self.lost_at.store(ring.arrived(), Ordering::Relaxed);
             let seq = self.next.fetch_add(1, Ordering::Relaxed);
             ring.write(seq, pcm, stamp);
         }
@@ -76,6 +85,7 @@ impl Capture {
     /// cpal reported an xrun: audio is missing here.
     pub(in crate::windows) fn gap(&self) {
         self.xruns.fetch_add(1, Ordering::Relaxed);
+        self.lost_at.store(self.ring().arrived(), Ordering::Relaxed);
         self.next.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -83,6 +93,7 @@ impl Capture {
         Losses {
             xruns: self.xruns.load(Ordering::Relaxed),
             jumps: self.jumps.load(Ordering::Relaxed),
+            after: self.lost_at.load(Ordering::Relaxed),
         }
     }
 
@@ -111,6 +122,8 @@ struct Slot {
     start: u128,
     at: usize,
     frames: usize,
+    /// The packet came within `OPENING` of the stream's first one, counted in audio.
+    opening: bool,
 }
 
 /// The last packet kept, on a clock that counts samples. It follows the stamps
@@ -159,6 +172,8 @@ struct Ring {
     channels: usize,
     /// The first packet kept since the stream opened.
     first: Option<u64>,
+    /// Frames kept since then.
+    total: u64,
     clock: Option<Clock>,
     /// How late the driver's times were on the clock, for the last packets since it
     /// was set. A hold takes packets out of the ring, but not out of here.
@@ -183,9 +198,15 @@ impl Ring {
             rate,
             channels: usize::from(channels),
             first: None,
+            total: 0,
             clock: None,
             late,
         })
+    }
+
+    /// Milliseconds of audio kept since the stream opened.
+    fn arrived(&self) -> u64 {
+        self.total * 1_000 / u64::from(self.rate)
     }
 
     /// Downmixes `pcm` into the ring as the converter does, dropping the oldest
@@ -252,7 +273,9 @@ impl Ring {
             start: clock.start,
             at: self.head,
             frames,
+            opening: u128::from(self.arrived()) <= OPENING.as_millis(),
         });
+        self.total += frames as u64;
         self.head = (self.head + frames) % length;
         self.used += frames;
         true
@@ -355,9 +378,10 @@ impl Feeder {
     /// Pushes the ready packets of `capture` into the open hold of `press`,
     /// oldest first. Packets that end by the hold's start are dropped. A packet
     /// that ends past `upto` waits. Audio missing inside the hold discards it
-    /// as lost input. A packet that reaches past the hold's end stays for the
-    /// next press, which may begin inside it. Returns true when it stopped for
-    /// want of a packet.
+    /// as lost input, unless a press opened the stream and it is still `OPENING`.
+    /// Then the hold goes on with the audio after the gap. A packet that reaches
+    /// past the hold's end stays for the next press, which may begin inside it.
+    /// Returns true when it stopped for want of a packet.
     pub(in crate::windows) fn feed(
         &mut self,
         capture: &Capture,
@@ -416,9 +440,23 @@ impl Feeder {
             }
             drop(ring);
             self.last = Some(slot.seq);
-            if !follows && !opens && slot.stamp.capture > start {
-                hold.input_lost(press);
-                return false;
+            if !follows && !opens {
+                // A gap that reaches the hold's end leaves nothing to go on with.
+                if self.opened_by_press && slot.opening && slot.stamp.capture < end {
+                    hold.restart(press);
+                    let Losses {
+                        xruns,
+                        jumps,
+                        after,
+                    } = capture.losses();
+                    crate::trace(
+                        "hold.restarted",
+                        format_args!("xruns={xruns} jumps={jumps} after={after}ms"),
+                    );
+                } else if slot.stamp.capture > start {
+                    hold.input_lost(press);
+                    return false;
+                }
             }
             hold.push(
                 press,

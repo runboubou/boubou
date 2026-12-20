@@ -384,6 +384,24 @@ impl Hold {
         self.discard(press, None);
     }
 
+    /// Drops the audio taken so far. The open hold of `press` keeps its bounds and goes
+    /// on with the next packet, which need not follow the last one.
+    pub(in crate::windows) fn restart(&mut self, press: Press) {
+        let Some(active) = self.active.as_mut().filter(|active| active.press == press) else {
+            return;
+        };
+        active.watermark = None;
+        self.storage.clear();
+        let mut begun = self.converter.begin(active.start, Some(active.ceiling));
+        if let Some(release) = active.release {
+            let end = release.bound.min(active.ceiling);
+            begun = begun.and_then(|()| self.converter.confirm_end(end));
+        }
+        if let Err(error) = begun {
+            self.discard(press, Some(error));
+        }
+    }
+
     /// Tag an asynchronous loss with the affected press before queuing it.
     pub fn input_lost(&mut self, press: Press) {
         self.discard(press, Some(CaptureError::InputUnavailable));

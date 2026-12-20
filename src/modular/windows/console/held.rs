@@ -72,10 +72,17 @@ fn unsent(outcome: &Outcome) -> Option<String> {
 /// The trace's reason for a press that never got to talk.
 pub(super) const UNSEEN: &str = "Unseen";
 
-pub(super) fn trace_unsent(reason: &str, Losses { xruns, jumps }: Losses) {
+pub(super) fn trace_unsent(
+    reason: &str,
+    Losses {
+        xruns,
+        jumps,
+        after,
+    }: Losses,
+) {
     crate::trace(
         "hold.unsent",
-        format_args!("reason={reason} xruns={xruns} jumps={jumps}"),
+        format_args!("reason={reason} xruns={xruns} jumps={jumps} after={after}ms"),
     );
 }
 
