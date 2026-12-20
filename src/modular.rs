@@ -545,13 +545,8 @@ fn start_transcription(
     Ok((launch()?, backend, launch))
 }
 
-/// Serves until `stopped`. If the runner exits, ends what is left of it and starts one
-/// replacement. If that fails, the service keeps answering that it is unavailable.
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64"),
-    test
-))]
+/// Serves with `visits` until `stopped`. If the runner exits, ends what is left of it and starts
+/// one replacement. If that fails, the service keeps answering that it is unavailable.
 fn keep_serving(
     door: &crate::serve::Door,
     server: &mut Server,
@@ -559,15 +554,24 @@ fn keep_serving(
     stop: impl Fn(&mut Server) -> Result<()>,
     launch: impl Fn() -> Result<Server>,
     service: impl Fn(&Server) -> Result<crate::serve::Service>,
+    mut visits: impl FnMut(&mut Server) -> Result<()>,
 ) -> Result<()> {
     loop {
-        let Err(lost) = door.wait(stopped, || server.check()) else {
+        let Err(failed) = visits(server) else {
             return Ok(());
+        };
+        if crate::check_cancel(stopped).is_err() {
+            return Ok(());
+        }
+        let Err(lost) = server.check() else {
+            return Err(failed);
         };
         eprintln!("{lost} Starting it again.");
         let replaced = (|| {
             // Two runners at once could need more memory than the computer has.
             stop(server)?;
+            // A page that connected before the port closed would talk to no one.
+            door.turn_away();
             crate::check_cancel(stopped)?;
             let mut next = launch()?;
             door.replace(service(&next)?, stopped, || next.check())?;
@@ -584,7 +588,8 @@ fn keep_serving(
                     "{error:#}\nThe voice runner could not be replaced, so requests fail. Restart \
                      `boubou serve` to try again."
                 );
-                return door.wait(stopped, || Ok(())).map(drop);
+                while door.wait(stopped, || Ok(()))?.is_some() {}
+                return Ok(());
             }
         }
     }
@@ -868,7 +873,15 @@ pub(crate) fn serve_transcription(
         anyhow::Ok(crate::serve::Service::Transcription(api, backend))
     };
     let door = crate::serve::Door::open(options, cache, service(&server)?)?;
-    let result = keep_serving(&door, &mut server, stopped, Server::stop, launch, service);
+    let result = keep_serving(
+        &door,
+        &mut server,
+        stopped,
+        Server::stop,
+        launch,
+        service,
+        |server| door.wait(stopped, || server.check()).map(drop),
+    );
     drop(door);
     crate::check_cancel(stopped)?;
     result
@@ -1846,67 +1859,80 @@ pub fn run(
     let entry = dir.join(runner(&dir)?.host.entry());
     // Pipeline options may name any model, so only they let the runner reach the Hub.
     let hub = !(offline || pipeline.is_empty());
-    let mut command = chat::Server::command(installed.join("bin/python3"));
-    command
-        .args(["-I", "-B"])
-        .arg(entry)
-        .arg(id)
-        .arg(cache.join("qwen"))
-        .arg(dir.join("models.json"));
-    // Later options replace earlier ones: the voice replaces the model's own speaker, and
-    // pipeline options replace both.
-    voices.configure(&mut command, id, cache, explicit_language);
-    command
-        .args(pipeline)
-        .env("HF_HUB_OFFLINE", if hub { "0" } else { "1" });
-    command.env_remove("BOUBOU_DECISION_MODEL");
     let headless = door.is_some_and(crate::serve::Options::headless);
     let decision = if decision_model {
         let package = prepare_decision(cache, offline);
         progress::step(Step::Start);
-        match decision_package(package, headless)? {
-            Some(dir) => {
-                command.env("BOUBOU_DECISION_MODEL", dir);
-                true
-            }
-            None => false,
-        }
+        decision_package(package, headless)?
     } else {
-        false
+        None
     };
+    // Prepared once. A replacement starts from the same files.
+    let command = || {
+        let mut command = chat::Server::command(installed.join("bin/python3"));
+        command
+            .args(["-I", "-B"])
+            .arg(&entry)
+            .arg(id)
+            .arg(cache.join("qwen"))
+            .arg(dir.join("models.json"));
+        // Later options replace earlier ones: the voice replaces the model's own speaker, and
+        // pipeline options replace both.
+        voices.configure(&mut command, id, cache, explicit_language);
+        command
+            .args(pipeline)
+            .env("HF_HUB_OFFLINE", if hub { "0" } else { "1" })
+            .env_remove("BOUBOU_DECISION_MODEL");
+        if let Some(dir) = &decision {
+            command.env("BOUBOU_DECISION_MODEL", dir);
+        }
+        command
+    };
+    // A model that the Hub client fetches first can take long to arrive.
+    let patience = Duration::from_secs(if hub { 3600 } else { 300 });
+    let mut first = command();
     let mut game = if let (None, Some(mailboxes)) = (door, mailboxes) {
         let game = crate::link::Game::new(mailboxes, crate::link::Ready::modular(id))?;
-        command.env("BOUBOU_LINK_KEY", &game.runner_key);
+        first.env("BOUBOU_LINK_KEY", &game.runner_key);
         Some(game)
     } else {
         None
     };
-    let (mut server, mut session) = {
-        // A model that the Hub client fetches first can take long to arrive.
-        chat::Server::start(
-            command,
-            Duration::from_secs(if hub { 3600 } else { 300 }),
-            manual,
-            stopped,
-        )
-        .map_err(|error| {
+    let (mut server, mut session) =
+        Server::start(first, patience, manual, stopped).map_err(|error| {
             if headless {
                 startup_failed(id, error)
             } else {
                 error
             }
-        })?
-    };
+        })?;
     let result = match door {
-        Some(door) => {
+        Some(options) => {
             // Starting proved the runner ready; its one conversation goes to whoever visits.
             drop(session);
-            let profile = crate::serve::Profile {
-                id: if pipeline.is_empty() { id } else { "custom" },
-                tools: uses_packaged_llm(pipeline),
-                decision_model: decision,
+            let service = |server: &Server| {
+                let profile = crate::serve::Profile {
+                    id: if pipeline.is_empty() { id } else { "custom" },
+                    tools: uses_packaged_llm(pipeline),
+                    decision_model: decision.is_some(),
+                };
+                let api = server.api(voices.public.clone(), profile)?;
+                anyhow::Ok(crate::serve::Service::Modular(api))
             };
-            chat::from_browser(&mut server, door, voices.public, profile, cache, stopped)
+            let launch = || {
+                let (server, _) = Server::start(command(), patience, manual, stopped)?;
+                anyhow::Ok(server)
+            };
+            let door = crate::serve::Door::open(options, cache, service(&server)?)?;
+            keep_serving(
+                &door,
+                &mut server,
+                stopped,
+                Server::stop,
+                launch,
+                service,
+                |server| chat::from_browser(server, &door, stopped),
+            )
         }
         None => crate::live::microphone(
             cache,
@@ -2825,8 +2851,8 @@ except (TimeoutError, OSError):
     /// `w`ait for the file `go`, `e`xit at once, or `b`usy for ever. It leaves behind a process
     /// that ignores SIGTERM and holds a lock, so that a second runner sees whether it has gone.
     const FAKE_RUNNER: &str = r#"
-import fcntl, os, socket, subprocess, sys, threading, time
-folder, modes = sys.argv[1:]
+import base64, fcntl, hashlib, json, os, socket, struct, subprocess, sys, threading, time
+folder, modes = sys.argv[1:3]
 with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
     key = pipe.read()
 listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
@@ -2848,6 +2874,36 @@ while mode == "w" and not os.path.exists(folder + "/go"):
     time.sleep(0.01)
 listener.listen()
 
+def send(peer, kind, **session):
+    event = json.dumps({"type": kind, "session": {"id": str(os.getpid()), **session}}).encode()
+    peer.sendall(b"\x81\x7e" + struct.pack(">H", len(event)) + event)
+
+def converse(peer, nonce):
+    accept = hashlib.sha1(nonce + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
+    peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                 b"Sec-WebSocket-Accept: " + base64.b64encode(accept) + b"\r\n\r\n")
+    send(peer, "session.created")
+    size = peer.recv(2, socket.MSG_WAITALL)[1] & 127
+    if size == 126:
+        size, = struct.unpack(">H", peer.recv(2, socket.MSG_WAITALL))
+    mask = peer.recv(4, socket.MSG_WAITALL)
+    update = bytes(b ^ mask[i % 4] for i, b in enumerate(peer.recv(size, socket.MSG_WAITALL)))
+    send(peer, "session.updated", audio=json.loads(update)["session"]["audio"])
+    with open(folder + f"/talks-{os.getpid()}", "a") as talks:
+        talks.write("talk\n")
+    peer.settimeout(0.01)
+    while True:
+        if os.path.exists(folder + "/drop"):
+            os.remove(folder + "/drop")
+            peer.shutdown(socket.SHUT_RDWR)
+            time.sleep(0.5)
+            os._exit(1)
+        try:
+            if not peer.recv(4096):
+                return
+        except TimeoutError:
+            pass
+
 def serve(peer):
     with peer:
         head = b""
@@ -2856,10 +2912,14 @@ def serve(peer):
             if not part:
                 return
             head += part
-        assert b"Boubou-Runner-Key: " + key + b"\r\n" in head
+        fields = [line.split(b": ", 1) for line in head.split(b"\r\n")[1:-2]]
+        fields = {name.lower(): value for name, value in fields}
+        assert fields[b"boubou-runner-key"] == key
         if head.startswith(b"GET /private/idle "):
             status = b"503 Service Unavailable" if mode == "b" else b"204 No Content"
             peer.sendall(b"HTTP/1.1 " + status + b"\r\n\r\n")
+        elif head.startswith(b"GET /v1/realtime"):
+            converse(peer, fields[b"sec-websocket-key"])
         elif b"octet-stream" in head:
             peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
         elif peer.recv(4, socket.MSG_WAITALL) == b"hang":
@@ -2883,8 +2943,9 @@ while True:
     /// Lets the service end even if the test fails.
     impl Drop for Fake<'_> {
         fn drop(&mut self) {
-            self.stopped
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if std::thread::panicking() {
+                self.stop();
+            }
         }
     }
 
@@ -2919,6 +2980,24 @@ while True:
 
         fn transcribe(&self, body: &str) -> String {
             self.request("POST /v1/audio/transcriptions", body)
+        }
+
+        /// Opens a WebSocket, as a phone or a program does.
+        fn visit(
+            &self,
+            path: &str,
+        ) -> tungstenite::Result<tungstenite::WebSocket<std::net::TcpStream>> {
+            let (address, key) = self.address_and_key();
+            use tungstenite::client::IntoClientRequest;
+            let mut request = format!("ws://{address}{path}").into_client_request()?;
+            let bearer = format!("Bearer {key}").parse().unwrap();
+            request.headers_mut().insert("Authorization", bearer);
+            tungstenite::client(request, self.connect())
+                .map(|(socket, _)| socket)
+                .map_err(|error| match error {
+                    tungstenite::HandshakeError::Failure(error) => error,
+                    tungstenite::HandshakeError::Interrupted(_) => panic!("No answer"),
+                })
         }
 
         fn state(&self) -> String {
@@ -2966,13 +3045,33 @@ while True:
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
     }
 
-    /// Serves [`FAKE_RUNNER`] while `client` runs, then checks that no process is left. Returns
-    /// how many runners Boubou launched.
+    /// What [`FAKE_RUNNER`] serves.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Offer {
+        Transcription,
+        Full,
+        /// Also to a phone. Needs a terminal.
+        Phone,
+    }
+
     fn with_fake_runner(
         modes: &str,
         stop: impl Fn(&mut Server, &std::sync::atomic::AtomicBool) -> Result<()>,
         client: impl FnOnce(&Fake) + Send,
     ) -> usize {
+        let (launches, result) = with_fake_service(Offer::Transcription, modes, stop, client);
+        result.unwrap();
+        launches
+    }
+
+    /// Serves [`FAKE_RUNNER`] while `client` runs, then checks that no process is left. Returns
+    /// how many runners Boubou launched, and how serving ended.
+    fn with_fake_service(
+        offer: Offer,
+        modes: &str,
+        stop: impl Fn(&mut Server, &std::sync::atomic::AtomicBool) -> Result<()>,
+        client: impl FnOnce(&Fake) + Send,
+    ) -> (usize, Result<()>) {
         use std::{sync::atomic::AtomicBool, time::Duration};
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2989,7 +3088,11 @@ while True:
                 .arg(folder)
                 .arg(modes);
             // Enough for two interpreters to start on a busy machine.
-            Server::start_transcription(command, Duration::from_secs(8), &stopped)
+            let patience = Duration::from_secs(8);
+            match offer {
+                Offer::Transcription => Server::start_transcription(command, patience, &stopped),
+                _ => Ok(Server::start(command, patience, false, &stopped)?.0),
+            }
         };
         let service = |server: &Server| {
             let profile = crate::serve::Profile {
@@ -2997,32 +3100,44 @@ while True:
                 tools: false,
                 decision_model: false,
             };
-            Ok(crate::serve::Service::Transcription(
-                server.api(None, profile)?,
-                crate::serve::TranscriptionBackend::Parakeet,
-            ))
+            let voices = (offer != Offer::Transcription).then(|| r#"["alba"]"#.into());
+            let api = server.api(voices, profile)?;
+            Ok(match offer {
+                Offer::Transcription => crate::serve::Service::Transcription(
+                    api,
+                    crate::serve::TranscriptionBackend::Parakeet,
+                ),
+                _ => crate::serve::Service::Modular(api),
+            })
         };
         let mut server = launch().unwrap();
-        let (door, link) =
-            crate::serve::Door::here(&folder.join("cache"), service(&server).unwrap());
+        let (door, link) = crate::serve::Door::here(
+            &folder.join("cache"),
+            service(&server).unwrap(),
+            offer != Offer::Phone,
+        );
         let fake = Fake {
             folder,
             link,
             stopped: &stopped,
         };
-        std::thread::scope(|scope| {
+        let result = std::thread::scope(|scope| {
             let client = scope.spawn(move || client(&fake));
             let stop = |server: &mut Server| stop(server, &stopped);
-            let result = keep_serving(&door, &mut server, &stopped, stop, launch, service);
+            let visits = |server: &mut Server| match offer {
+                Offer::Transcription => door.wait(&stopped, || server.check()).map(drop),
+                _ => chat::from_browser(server, &door, &stopped),
+            };
+            let result = keep_serving(&door, &mut server, &stopped, stop, launch, service, visits);
             client.join().unwrap();
-            result.unwrap();
+            result
         });
         drop(door);
         drop(server);
         assert!(!folder.join("overlap").exists(), "two runners at once");
         assert!(lock_is_free(folder), "a process is left");
         fs::remove_dir_all(folder).unwrap();
-        launches.get()
+        (launches.get(), result)
     }
 
     #[test]
@@ -3076,6 +3191,86 @@ while True:
             },
         );
         assert_eq!(launches, 3);
+    }
+
+    #[test]
+    fn the_full_service_replaces_its_runner_between_and_during_visits() {
+        let (launches, result) = with_fake_service(
+            Offer::Full,
+            "rrr",
+            |server, _| server.stop(),
+            |fake| {
+                let talk = || {
+                    let mut socket = fake.visit("/v1/realtime").unwrap();
+                    let created = socket.read().unwrap();
+                    let runner = fake.starts().last().unwrap().to_string();
+                    assert!(created.to_text().unwrap().contains(&runner), "{created}");
+                    socket
+                };
+                let replaced = |starts| {
+                    fake.until("replaced", || {
+                        fake.starts().len() == starts && fake.state() == "idle"
+                    });
+                };
+                replaced(1);
+                let mut visit = talk();
+                assert_eq!(fake.state(), "busy");
+                fake.kill_runner();
+                assert!(visit.read().is_err());
+                replaced(2);
+                // Nobody is connected this time.
+                fake.kill_runner();
+                replaced(3);
+                drop(talk());
+                fake.stop();
+            },
+        );
+        result.unwrap();
+        assert_eq!(launches, 3);
+    }
+
+    #[test]
+    fn a_phone_can_call_again_after_its_runner_exits() {
+        let test = "modular::tests::a_phone_can_call_again_after_its_runner_exits";
+        crate::tests::hang_up_with_input(test, b"", &[("Called again.", b"")], || {
+            let (launches, result) = with_fake_service(
+                Offer::Phone,
+                "rr",
+                |server, _| server.stop(),
+                |fake| {
+                    let call = || {
+                        let file = format!("talks-{}", fake.starts().last().unwrap());
+                        // Starting the runner was the first one.
+                        let talks = || {
+                            let file = fs::read_to_string(fake.folder.join(&file)).unwrap();
+                            file.lines().count()
+                        };
+                        let before = talks();
+                        let mut page = fake.visit("/talk").unwrap();
+                        fake.until("talking", || talks() > before);
+                        // Closed from here on if the conversation ends.
+                        page.get_mut()
+                            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                            .unwrap();
+                        page
+                    };
+                    fake.until("idle", || fake.state() == "idle");
+                    let mut page = call();
+                    // This runner closes the connection half a second before it exits.
+                    fs::write(fake.folder.join("drop"), "").unwrap();
+                    while page.read().is_ok() {}
+                    fake.until("replaced", || {
+                        fake.starts().len() == 2 && fake.state() == "idle"
+                    });
+                    drop(call());
+                    fake.until("idle", || fake.state() == "idle");
+                    eprintln!("\nCalled again.");
+                },
+            );
+            assert_eq!(launches, 2);
+            // The runner still works, so the closed terminal ends the service.
+            result
+        });
     }
 
     #[test]

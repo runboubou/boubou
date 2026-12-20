@@ -1188,10 +1188,10 @@ impl Door {
         Ok(door)
     }
 
-    /// A service without a terminal that only this computer can reach, and its link.
+    /// A service that only this computer can reach, and its link.
     #[cfg(test)]
-    pub(crate) fn here(cache: &Path, service: Service) -> (Self, String) {
-        let (door, links) = Self::bind(0, cache, None, service, None, true, true).unwrap();
+    pub(crate) fn here(cache: &Path, service: Service, headless: bool) -> (Self, String) {
+        let (door, links) = Self::bind(0, cache, None, service, None, true, headless).unwrap();
         (door, links.here)
     }
 
@@ -1395,6 +1395,11 @@ impl Door {
         Ok(())
     }
 
+    /// Hangs up on the pages that connected but were not served yet.
+    pub(crate) fn turn_away(&self) {
+        while self.arrivals.try_recv().is_ok() {}
+    }
+
     /// Admits no one new and releases the port. Requests already admitted, and robots still
     /// waiting for an answer, are told that Boubou is stopping.
     fn stop_admission(&self) {
@@ -1517,7 +1522,7 @@ impl Door {
                 eprintln!("  No approval changed. {}\r", approval::MANAGE);
             }
         };
-        if self.returning.replace(true) {
+        if self.returning.take() {
             cancel_menu();
             let gone = "The browser disconnected. Open the link again to continue.";
             eprintln!("{}\r", Ink::detect().event('○', gone));
@@ -1526,6 +1531,7 @@ impl Door {
             crate::update::notice();
             if let Ok(guest) = self.arrivals.recv_timeout(WAITING) {
                 cancel_menu();
+                self.returning.set(true);
                 return Ok(Some(guest));
             }
             idle()?;
@@ -2450,6 +2456,9 @@ fn answer(
         let mut early = Vec::new();
         let approval = match access {
             Access::Granted => None,
+            Access::DeviceApproval(_) if !api.runner_reserved() => {
+                return refuse(Refusal::RunnerUnavailable, &mut stream);
+            }
             Access::DeviceApproval(robot) => {
                 let allowed;
                 (stream, allowed) = desk.lets_in(robot, stream, socket, &mut early)?;
@@ -2465,7 +2474,6 @@ fn answer(
         };
         let realtime = protocols(parsed.headers).any(|name| name == "realtime");
         let frames = [&request[head..], &early[..]].concat();
-        request = realtime_request(api, query, parsed.headers);
         if approval.as_ref().is_some_and(|a| !a.allows()) {
             return refuse(Refusal::DeviceDenied, &mut stream);
         }
@@ -2474,12 +2482,15 @@ fn answer(
         if desk.closing() {
             return refuse(Refusal::ShuttingDown, &mut stream);
         }
-        if !api.runner_reserved() {
+        // The runner may have been replaced meanwhile.
+        let service = desk.service();
+        let Some(api) = service.api().filter(|api| api.runner_reserved()) else {
             return refuse(Refusal::RunnerUnavailable, &mut stream);
-        }
+        };
         let Some(_seat) = desk.seat(true) else {
             return refuse(Refusal::Busy, &mut stream);
         };
+        request = realtime_request(api, query, parsed.headers);
         let Ok(runner) = api.connect() else {
             return refuse(Refusal::RunnerUnavailable, &mut stream);
         };
@@ -4363,6 +4374,37 @@ mod tests {
         let heard = captured.recv_timeout(Duration::from_secs(5));
         assert!(matches!(heard, Ok(CaptureFrame::Samples(frame)) if frame.samples == [2; 320]));
         assert!(!remote.left());
+    }
+
+    #[test]
+    fn a_page_still_waiting_when_the_runner_is_lost_is_hung_up_on() {
+        let (door, link) = local();
+        let lost = || door.next_guest(&AtomicBool::new(false), || bail!("Lost"));
+        assert!(lost().is_err());
+        // No page was served, so none has disconnected.
+        assert!(!door.returning.get());
+        let mut page = plain(&link, key(&link)).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        page.get_mut()
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        // The page is told that it is connected just before it joins the queue.
+        loop {
+            door.turn_away();
+            match page.read() {
+                Err(tungstenite::Error::Io(error))
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                ended => break assert!(ended.is_err(), "{ended:?}"),
+            }
+            assert!(Instant::now() < until, "The page was kept");
+        }
+        let _next = once_free(|| plain(&link, key(&link)));
+        assert!(
+            door.next_guest(&AtomicBool::new(false), || Ok(()))
+                .unwrap()
+                .is_some()
+        );
+        assert!(door.returning.get());
     }
 
     #[test]
@@ -6400,6 +6442,64 @@ mod tests {
             assert!(later.asks.is_empty());
             fs::remove_dir_all(cache).unwrap();
         }
+    }
+
+    #[test]
+    fn a_robot_reaches_the_runner_that_serves_when_it_is_allowed() {
+        let reserve = || {
+            Arc::new(
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap(),
+            )
+        };
+        let (old, new) = (reserve(), reserve());
+        let (gone, server) = (
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+        );
+        let api = |listener: &TcpListener, held: &Arc<socket2::Socket>| Api {
+            reservation: Arc::downgrade(held),
+            ..offers(listener.local_addr().unwrap()).unwrap()
+        };
+        let cache = cache();
+        let (door, link) = lan(&cache, Some(api(&gone, &old)), false);
+        let visit = || {
+            let upgrade = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n");
+            request(&link, &upgrade)
+        };
+        let replace = {
+            let next = api(&server, &new);
+            || {
+                drop(old);
+                let next = Service::Modular(next);
+                door.replace(next, &AtomicBool::new(false), || Ok(()))?;
+                Ok(Some(Decision::UntilExit))
+            }
+        };
+        let answer = || {
+            let until = Instant::now() + Duration::from_secs(5);
+            server.set_nonblocking(true).unwrap();
+            while Instant::now() < until {
+                if let Ok((mut runner, _)) = server.accept() {
+                    return runner.write_all(b"HTTP/1.1 418 New\r\n\r\n").unwrap();
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let reply = thread::scope(|scope| {
+            scope.spawn(answer);
+            asking(&door, replace, visit)
+        });
+        assert!(reply.contains("418"), "{reply}");
+        gone.set_nonblocking(true).unwrap();
+        assert_eq!(gone.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        // Without a runner, nobody is asked.
+        let (door, link) = lan(&cache, Some(api(&server, &new)), false);
+        drop(new);
+        let upgrade = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n");
+        api_refusal(&request(&link, &upgrade), 503, "runner_unavailable");
+        assert!(door.asks.is_empty());
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]

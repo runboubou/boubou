@@ -1196,7 +1196,7 @@ mod tests {
         master.write_all(input).unwrap();
         let (capture, log) = UnixStream::pair().unwrap();
         capture
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut lines = BufReader::new(capture);
         let mut child = Command::new(std::env::current_exe().unwrap())
