@@ -6,7 +6,7 @@ use super::super::capture::hold::{Hold, Press};
 use super::clock::Anchor;
 use super::held::{Edge, Hands};
 use super::key::{Keys, Through};
-use super::packets::{Capture, Feeder, Upto};
+use super::packets::{Capture, Feeder, Losses, Upto};
 use cpal::StreamInstant;
 use std::collections::TryReserveError;
 use std::mem;
@@ -98,6 +98,10 @@ impl Hands for Live {
 
     fn stopped(&self) -> bool {
         self.lost || self.capture.dead()
+    }
+
+    fn losses(&self) -> Losses {
+        self.capture.losses()
     }
 }
 

@@ -26,6 +26,11 @@ mod shared {
 }
 #[cfg(windows)]
 use shared::{trace::trace, voice};
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../trace.rs"]
+mod trace;
+#[cfg(all(test, target_os = "linux"))]
+use trace::trace;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

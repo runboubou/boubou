@@ -31,7 +31,18 @@ pub(in crate::windows) struct Capture {
     /// Taken by every packet and every reported xrun, so audio the ring did not
     /// get leaves a hole in the sequence.
     next: AtomicU64,
+    xruns: AtomicU64,
+    jumps: AtomicU64,
     dead: AtomicBool,
+}
+
+/// How often audio went missing since the stream opened.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::windows) struct Losses {
+    /// cpal reported it.
+    pub(in crate::windows) xruns: u64,
+    /// The driver's time jumped without a report.
+    pub(in crate::windows) jumps: u64,
 }
 
 impl Capture {
@@ -39,6 +50,8 @@ impl Capture {
         Ok(Self {
             ring: Mutex::new(Ring::new(rate, channels)?),
             next: AtomicU64::new(0),
+            xruns: AtomicU64::new(0),
+            jumps: AtomicU64::new(0),
             dead: AtomicBool::new(false),
         })
     }
@@ -53,6 +66,7 @@ impl Capture {
         let seq = self.next.fetch_add(1, Ordering::Relaxed);
         if !ring.write(seq, pcm, stamp) {
             // The stamp jumped, so this packet goes after a hole.
+            self.jumps.fetch_add(1, Ordering::Relaxed);
             let seq = self.next.fetch_add(1, Ordering::Relaxed);
             ring.write(seq, pcm, stamp);
         }
@@ -60,12 +74,20 @@ impl Capture {
 
     /// cpal reported an xrun: audio is missing here.
     pub(in crate::windows) fn gap(&self) {
+        self.xruns.fetch_add(1, Ordering::Relaxed);
         self.next.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(in crate::windows) fn losses(&self) -> Losses {
+        Losses {
+            xruns: self.xruns.load(Ordering::Relaxed),
+            jumps: self.jumps.load(Ordering::Relaxed),
+        }
     }
 
     /// The stream failed and delivers no more audio.
     pub(in crate::windows) fn fail(&self) {
-        self.gap();
+        self.next.fetch_add(1, Ordering::Relaxed);
         self.dead.store(true, Ordering::Release);
     }
 

@@ -533,3 +533,20 @@ fn every_press_ends_whether_or_not_its_recording_is_sent() {
     };
     assert_eq!(run(limit, 30_200), ["press", "sent", "end", "end"]);
 }
+
+#[test]
+fn the_trace_names_why_a_hold_sent_nothing() {
+    use super::super::super::capture::CaptureError;
+    let press = Press::issue(1, 1).unwrap();
+    for (outcome, reason) in [
+        (Outcome::Pending, None),
+        (Outcome::Empty(press), Some("Silence")),
+        (Outcome::Discarded(press, None), Some("Cancelled")),
+        (
+            Outcome::Discarded(press, Some(CaptureError::Discontinuity)),
+            Some("Discontinuity"),
+        ),
+    ] {
+        assert_eq!(unsent(&outcome).as_deref(), reason);
+    }
+}

@@ -201,3 +201,12 @@ fn only_dropped_audio_and_refused_priority_keep_the_stream() {
         assert_eq!(reaction(kind), Reaction::Fail, "{kind:?}");
     }
 }
+
+#[test]
+fn the_stream_keeps_the_device_format_and_has_room_for_a_fifth_of_a_second() {
+    for (rate, frames) in [(16_000, 3_200), (44_100, 8_820), (48_000, 9_600)] {
+        let config = stream_config(&device(rate, 2, SampleFormat::I16));
+        assert_eq!((config.channels, config.sample_rate), (2, rate));
+        assert_eq!(config.buffer_size, BufferSize::Fixed(frames));
+    }
+}
