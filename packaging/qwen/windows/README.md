@@ -290,6 +290,11 @@ and confirms exactly one physical adapter per candidate through
 The selected LUID and node zero go through the private handoff. Startup
 stops on an invalid candidate, a linked adapter, or a stale inventory.
 
+Debug builds skip this search when `BOUBOU_TEST_CARD` is set, but still verify
+the files first. The [desktop check](../../../.github/scripts/check_windows_desktop.py)
+uses that to start a [stand-in service](../../../.github/scripts/stand_in_realtime.py)
+without an NVIDIA card.
+
 The ordinary tests exercise native enumeration without an NVIDIA requirement.
 The driver checks two synthetic inventories through the real handoff and
 verifies that failed selection leaves the host ready for a fresh launch.

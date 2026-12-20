@@ -1,0 +1,85 @@
+"""Stand in for boubou_realtime in the runner that check_windows_desktop.py packs. Each reply to a
+game repeats all that the player has said since this runner started."""
+
+import asyncio
+import json
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+from websockets.asyncio.server import serve as listen
+from websockets.exceptions import ConnectionClosed
+
+SESSION = "stand-in"
+CONTEXT = "[context, not said by the user]"
+FAIL = "Fail now."
+heard = []
+
+
+def beside(name):
+    """This file beside the runner, where the check looks."""
+    return Path(sys.executable).parents[2] / name
+
+
+def wait_for(name):
+    """Wait until the check creates this file."""
+    while not beside(name).exists():
+        time.sleep(0.05)
+
+
+def report():
+    """Keep the error for the check, because this process has no console."""
+    beside("stand-in-error.txt").write_text(traceback.format_exc(), encoding="utf-8")
+
+
+async def converse(connection):
+    async def send(kind, **fields):
+        await connection.send(json.dumps({"type": kind, **fields}))
+
+    async def answer(request):
+        if heard[-1] == FAIL:
+            os._exit(1)
+        reply = {"id": request["event_id"], "metadata": request["response"]["metadata"]}
+        await send("response.created", response={**reply, "status": "in_progress"})
+        await send("response.output_audio_transcript.delta", response_id=reply["id"],
+                   item_id="said", output_index=0, content_index=0, delta=" ".join(heard))
+        await send("response.done", response={**reply, "status": "completed"})
+
+    try:
+        await send("session.created", session={"id": SESSION})
+        async for message in connection:
+            event = json.loads(message)
+            match event["type"]:
+                case "session.update":
+                    await send("session.updated", session={**event["session"], "id": SESSION})
+                case "conversation.item.create":
+                    words = event["item"]["content"][0]["text"]
+                    if not words.startswith(CONTEXT):
+                        heard.append(words)
+                    await send("conversation.item.created", item=event["item"])
+                case "response.create":
+                    await answer(event)
+    except ConnectionClosed:
+        pass  # BouBou ends a session without a closing handshake.
+    except Exception:
+        report()
+        raise
+
+
+def serve(sock, stop, **_):
+    async def run():
+        async with listen(converse, sock=sock, compression=None, ping_interval=None,
+                          close_timeout=1):
+            while not stop.is_set():
+                await asyncio.sleep(0.05)
+
+    beside("loading").touch()
+    wait_for("loaded")
+    try:
+        asyncio.run(run())
+    except Exception:
+        report()
+        raise
+    wait_for("stopped")
