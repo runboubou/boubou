@@ -1,0 +1,65 @@
+name: Windows signing check
+on:
+  push:
+    branches: [qa/signing-181-llzqs7qp]
+
+permissions:
+  id-token: write
+
+jobs:
+  sign:
+    if: github.repository == 'runboubou/boubou' && github.ref_protected
+    environment: windows-signing
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Compile a fixed unsigned test program
+        shell: pwsh
+        run: |
+          'class Probe { static void Main() { System.Console.WriteLine("BouBou signing check"); } }' |
+            Set-Content Probe.cs -Encoding ascii
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /noconfig /out:BouBouSigningCheck.exe Probe.cs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $file = '.\BouBouSigningCheck.exe'
+          if ((Get-AuthenticodeSignature $file).Status -ne 'NotSigned') { throw 'Expected unsigned input' }
+          Write-Output "Unsigned SHA256 $((Get-FileHash $file).Hash)"
+
+      - name: Sign in with the release identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign and timestamp the test executable
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE_NAME }}
+          files: '${{ github.workspace }}\BouBouSigningCheck.exe'
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          cache-dependencies: false
+          correlation-id: boubou-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Verify Windows trust, publisher and timestamp
+        shell: pwsh
+        run: |
+          $file = '.\BouBouSigningCheck.exe'
+          $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          & $tool.FullName verify /pa /all /tw /v $file
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $sig = Get-AuthenticodeSignature $file
+          $name = $sig.SignerCertificate.GetNameInfo('SimpleName', $false)
+          if ($sig.Status -ne 'Valid' -or $sig.SignatureType -ne 'Authenticode' -or
+              $name -cne 'Entropy AI Labs, Inc.' -or !$sig.TimeStamperCertificate) {
+            throw "Unexpected Authenticode result: $($sig.Status), $name"
+          }
+          Write-Output "Verified $($sig.Status) publisher $name"
+          Write-Output "Timestamp authority $($sig.TimeStamperCertificate.GetNameInfo('SimpleName', $false))"
+          Write-Output "Signed SHA256 $((Get-FileHash $file).Hash)"
+          Remove-Item $file
