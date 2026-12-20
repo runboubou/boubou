@@ -1241,6 +1241,41 @@ class Context(Fixture):
         self.assertEqual(self.events()[-1].response.status, "completed")
         self.assertEqual(decider.score.call_count, 2)
 
+    def test_score_failure_preserves_provable_overflow_and_retry(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.side_effect = RuntimeError("PRIVATE score")
+        self.connect(load=Mock(return_value=decider))
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
+        def response(text):
+            return {"input": [self.user(text, "retry")], "tools": [tool],
+                    "output_modalities": ["text"], "max_output_tokens": 128}
+
+        before = len(self.posts("/v1/responses/input_tokens"))
+        self.refuse("response.create", "response", response=response("a!" * 6000))
+        self.assertEqual(len(self.posts("/v1/responses/input_tokens")), before + 1)
+        self.assertEqual(decider.score.call_count, 1)
+        with self.assertLogs(level="WARNING"):
+            (error,) = self.send("response.create", response=response("Follow"))
+        self.assertEqual((error.error.code, error.error.event_id), ("decision_model_unavailable", "client"))
+        with patch.object(self.model.client, "count_tokens", side_effect=RuntimeError("PRIVATE count")) as count:
+            with self.assertLogs(level="WARNING") as logs:
+                (error,) = self.send("response.create", response=response("Follow"))
+        self.assertEqual(error.error.code, "decision_model_unavailable")
+        count.assert_called_once()
+        self.assertNotIn("PRIVATE", str(error) + "".join(logs.output))
+        self.assertEqual(decider.score.call_count, 3)
+        self.assertTrue(self.prompts.empty())
+        self.assertEqual(len(self.posts("/v1/responses")), 1)
+        decider.score.side_effect = None
+        decider.score.return_value = (0.1, 0)
+        self.accept("response.create", "response.created", response=response("Follow"))
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        self.assertEqual(decider.score.call_count, 4)
+
     def test_preparation_uses_submission_snapshot_before_task_entry(self):
         import asyncio
         from unittest.mock import Mock
@@ -1374,9 +1409,8 @@ class Context(Fixture):
         self.check_preparation_ownership("score", "cancel")
 
     def test_cancel_during_count_ignores_late_failure(self):
-        with self.assertLogs(level="WARNING") as logs:
+        with self.assertNoLogs(level="WARNING"):
             self.check_preparation_ownership("count", "count_error")
-        self.assertNotIn("PRIVATE", "".join(logs.output))
 
     def test_released_session_during_scoring_cannot_create_a_response(self):
         self.check_preparation_ownership("score", "released")

@@ -888,6 +888,29 @@ def fit_context(dispatch):
         except (ChatItemError, ValueError):
             return None  # Invalid input. The runner and tool negotiation report it as before.
 
+    async def count(model, request):
+        client = model.client
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(
+                lambda: (client.count_tokens(**request), client.context_tokens())), COUNT_SECONDS)
+            return result, None
+        except Exception as error:
+            return None, error
+
+    def overflow(service, raw, param, result, reserve):
+        if result is None:
+            return None
+        tokens, context = result
+        if tokens + reserve <= context:
+            return None
+        event = service.make_error(
+            f"The next model request would need {tokens} tokens plus {reserve} for the reply, but the context "
+            f"holds {context}. Send less, delete earlier items or lower max_output_tokens.", "invalid_request_error")
+        event.error.code, event.error.param = "input_too_long", param
+        if isinstance(raw.get("event_id"), str):
+            event.error.event_id = raw["event_id"]
+        return event
+
     async def prepare(unit, session_id, raw, transport, transport_kind, model, state, candidate, pending_create):
         abandoned = pending_create.abandoned
         from speech_to_speech.utils.utils import response_wants_audio
@@ -943,7 +966,18 @@ def fit_context(dispatch):
         try:
             policy = await asyncio.to_thread(model.prepare_action, probe, generation, abandoned)
         except Exception as error:
-            if await check_owner():
+            if not await check_owner():
+                return
+            active = chat.copy()
+            model._apply_config(active, instructions, response_wants_audio(response))
+            body, reserve = actions.preview(model, active, cfg, response, False)
+            result, _ = await count(model, body)
+            if not await check_owner():
+                return
+            event = overflow(service, raw, "response", result, reserve)
+            if event is not None:
+                await transport.send_events([event])
+            else:
                 log.warning("Decision model unavailable: %s", type(error).__name__)
                 await reject("The local decision model is unavailable.", "decision_model_unavailable")
             return
@@ -953,20 +987,15 @@ def fit_context(dispatch):
         active = chat.copy()
         model._apply_config(active, instructions, response_wants_audio(response))
         body, reserve = actions.preview(model, active, probe.runtime_config, probe.response, False, selected=policy)
-        client = model.client
-        try:
-            tokens, context = await asyncio.wait_for(asyncio.to_thread(
-                lambda: (client.count_tokens(**body), client.context_tokens())), COUNT_SECONDS)
-        except Exception as error:
-            log.warning("Applied response.create without a context check: %s", type(error).__name__)
-            tokens = context = None
+        result, error = await count(model, body)
         if not await check_owner():
             return
-        if tokens is not None and tokens + reserve > context:
-            await reject(
-                f"The next model request would need {tokens} tokens plus {reserve} for the reply, but the context "
-                f"holds {context}. Send less, delete earlier items or lower max_output_tokens.", "input_too_long")
+        event = overflow(service, raw, "response", result, reserve)
+        if event is not None:
+            await transport.send_events([event])
             return
+        if error is not None:
+            log.warning("Applying response.create without a context check: %s", type(error).__name__)
         prepared = _PreparedCreate(policy, probe.runtime_config.session, probe.response, body)
         pending_create.admitted = True
         token = _prepared_create.set((state, prepared))
@@ -1061,22 +1090,13 @@ def fit_context(dispatch):
         if preview is None:
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
         request, reserve = preview
-        client = model.client
-        try:
-            tokens, context = await asyncio.wait_for(asyncio.to_thread(
-                lambda: (client.count_tokens(**request), client.context_tokens())), COUNT_SECONDS)
-        except Exception as error:
+        result, error = await count(model, request)
+        if error is not None:
             log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
-            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-        if tokens + reserve <= context:
-            return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-        event = unit.service.make_error(
-            f"The next model request would need {tokens} tokens plus {reserve} for the reply, but the context "
-            f"holds {context}. Send less, delete earlier items or lower max_output_tokens.", "invalid_request_error")
-        event.error.code, event.error.param = "input_too_long", fields[kind]
-        if isinstance(raw.get("event_id"), str):
-            event.error.event_id = raw["event_id"]
-        await transport.send_events([event])
+        event = overflow(unit.service, raw, fields[kind], result, reserve)
+        if event is not None:
+            return await transport.send_events([event])
+        return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
 
     return route
 
