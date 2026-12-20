@@ -346,9 +346,8 @@ impl<H: Hands> Held<H> {
                 Edge::Lost => self.lost(talk, now),
             }
         }
-        let ready = self.hands.ready();
         let through = self.waiting.and_then(|waiting| {
-            ready.then(|| {
+            (waiting.release.is_none() && self.hands.ready()).then(|| {
                 self.hands
                     .down_through()
                     .unwrap_or(waiting.press)

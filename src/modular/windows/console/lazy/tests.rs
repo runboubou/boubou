@@ -568,12 +568,73 @@ fn disputed_raw_hold_waits_for_agreement_even_with_prior_permission() {
                 } else {
                     raw.read(&rig, 224, &[Report::Up]);
                     rig.tick_with(&mut talk, 224);
-                    if !warm {
-                        assert_eq!(rig.mic.opens.get(), opens);
-                        assert_eq!(talk.presses, presses);
-                    }
+                    assert_eq!(rig.mic.opens.get(), opens);
+                    assert_eq!(talk.presses, presses + usize::from(warm && required <= 212));
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn disputed_warm_release_admits_only_when_covered() {
+    for required in [212, 214] {
+        let (mut rig, mut talk) = primed(true);
+        let mut raw = RawPath::new();
+        raw.read(&rig, 121, &[]);
+        raw.read(&rig, 125, &[]);
+        raw.held.set(true);
+        raw.read(&rig, 140, &[Report::Down]);
+        raw.read(&rig, 212, &[]);
+        talk.requirements.push((rig.at(140), rig.at(required)));
+        raw.held.set(false);
+        raw.read(&rig, 216, &[]);
+        rig.tick_with(&mut talk, 216);
+        raw.read(&rig, 220, &[]);
+        rig.tick_with(&mut talk, 220);
+        let presses = talk.presses;
+        raw.read(&rig, 224, &[Report::Up]);
+        rig.tick_with(&mut talk, 224);
+        assert_eq!(talk.presses, presses + usize::from(required == 212));
+        rig.tick_with(&mut talk, 1_300);
+        assert!(!rig.voice.busy());
+        assert!(rig.runner.recordings.is_empty());
+    }
+}
+
+#[test]
+fn disputed_loss_or_expiry_allows_a_fresh_press() {
+    for warm in [false, true] {
+        for lost in [false, true] {
+            let (mut rig, mut talk) = primed(warm);
+            let mut raw = RawPath::new();
+            raw.read(&rig, 121, &[]);
+            raw.read(&rig, 125, &[]);
+            raw.held.set(true);
+            raw.read(&rig, 140, &[Report::Down]);
+            raw.read(&rig, 212, &[]);
+            talk.requirements.push((rig.at(140), rig.at(214)));
+            let presses = talk.presses;
+            raw.held.set(false);
+            raw.read(&rig, 216, &[]);
+            rig.tick_with(&mut talk, 216);
+            raw.read(&rig, 220, &[]);
+            rig.tick_with(&mut talk, 220);
+            if lost {
+                raw.read(&rig, 224, &[]);
+                rig.tick_with(&mut talk, 224);
+            } else {
+                raw.read(&rig, 224, &[Report::Up]);
+                rig.tick_with(&mut talk, 1_300);
+            }
+            assert_eq!(talk.presses, presses);
+            assert!(rig.runner.recordings.is_empty());
+            raw.read(&rig, 1_304, &[Report::Up]);
+            raw.held.set(true);
+            raw.read(&rig, 1_308, &[Report::Down]);
+            talk.seen.push(rig.at(1_308));
+            rig.tick_with(&mut talk, 1_308);
+            assert_eq!(talk.presses, presses + 1);
         }
     }
 }
@@ -942,12 +1003,15 @@ fn disagreement_during_open_does_not_repeat_the_committed_press() {
         .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
         .unwrap();
     assert_eq!(talk.presses, 1);
+    rig.record(110, 310);
     rig.release(300);
-    let at = rig.at(300);
+    let at = rig.at(310);
     rig.voice
         .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
         .unwrap();
     assert_eq!(talk.presses, 1);
+    assert_eq!(rig.runner.recordings, [audio(1_760..4_783)]);
+    assert!(!rig.voice.busy());
 }
 
 struct Replacing {

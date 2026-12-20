@@ -378,6 +378,40 @@ fn watch_measures_the_gap_from_the_read_before() {
 }
 
 #[test]
+fn watch_keeps_disagreement_cadence_and_enforces_gap() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    let mut reads = 0;
+    let mut sleeps = Vec::new();
+    watch(
+        || {
+            let (at, down, checking) = match reads {
+                0 => (4, false, false),
+                1 => (8, true, false),
+                2 => (108, true, true),
+                3 => (212, true, true),
+                _ => return None,
+            };
+            reads += 1;
+            let mut value = sample(base, Duration::from_millis(at), true, down);
+            value.checking_release = checking;
+            Some(value)
+        },
+        |period| sleeps.push(period),
+        &link,
+    );
+    assert_eq!(sleeps, [POLL, POLL, POLL, BLOCKED_POLL]);
+    assert!(matches!(
+        keys.edge(base + Duration::from_secs(1)),
+        Some(Edge::Press(_))
+    ));
+    assert!(matches!(
+        keys.edge(base + Duration::from_secs(1)),
+        Some(Edge::Lost)
+    ));
+}
+
+#[test]
 fn watch_stops_when_a_send_fails() {
     let base = Instant::now();
     let (link, keys) = link();

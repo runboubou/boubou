@@ -22,6 +22,7 @@ pub(in crate::windows) struct Live {
     lost: bool,
     /// The player has been told about the failure.
     told: bool,
+    /// The cold path already admitted this press before opening the stream.
     committed_open: bool,
 }
 
