@@ -2,6 +2,9 @@
 //! that the desktop app answers.
 
 mod clock;
+// Only tests use it until the app connects it (#634).
+#[cfg(test)]
+mod desktop_assistance;
 #[cfg(any(windows, test))]
 mod desktop_lifecycle;
 mod desktop_speech;
