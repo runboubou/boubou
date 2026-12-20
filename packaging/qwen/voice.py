@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import NamedTuple
 
 # Upstream's default system prompt with Boubou's name, so the language model does not introduce
@@ -803,6 +804,63 @@ def keep_startup_voice(dispatch):
 COUNT_SECONDS = 5
 
 
+class _Preparation(SimpleNamespace):
+    pass
+
+
+def _counting_model(unit):
+    # The Responses model that order_replies routes through actions.responses().
+    prompts = getattr(unit, "text_prompt_queue", None)
+    model = next((handler for handler in getattr(unit, "handlers", ())
+                  if prompts is not None and getattr(handler, "queue_in", None) is prompts), None)
+    client = getattr(model, "client", None)
+    if (callable(getattr(type(client), "count_tokens", None)) and getattr(model, "stream", False)
+            and hasattr(model, "_tool_call")):
+        return model
+    return None
+
+
+def _order_preparations(dispatch):
+    import asyncio
+    from openai.types.realtime import ResponseCancelEvent
+
+    pending = {}
+
+    async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        key = (id(unit), session_id)
+        previous = pending.get(key)
+        if previous is not None:
+            kind = raw.get("type")
+            untargeted = False
+            if kind == "response.cancel":
+                try:
+                    untargeted = ResponseCancelEvent.model_validate(raw).response_id is None
+                except ValueError:
+                    pass
+            if kind == "response.cancel" and previous.admitted:
+                return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+            if untargeted:
+                previous.abandoned.set()
+                return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+            await asyncio.shield(previous.task)
+        entry = await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        if not isinstance(entry, _Preparation):
+            return entry
+
+        async def run_prepare():
+            try:
+                await entry.run()
+            finally:
+                entry.abandoned.set()
+                if pending.get(key) is entry:
+                    del pending[key]
+
+        entry.task = asyncio.create_task(run_prepare())
+        pending[key] = entry
+
+    return route
+
+
 def fit_context(dispatch):
     """Refuse an event whose next model request would not fit the model's context, before the runner
     applies it. Only a model client that can count enables this: the Linux pin's. Others pass through."""
@@ -810,25 +868,11 @@ def fit_context(dispatch):
     import logging
     import threading
     from copy import copy, deepcopy
-    from types import SimpleNamespace
 
     log = logging.getLogger(__name__)
-    # Keep one task per connection, including abandoned work until its thread returns.
-    pending = {}
     fields = {"session.update": "session", "conversation.item.create": "item", "response.create": "response"}
     # Session settings that shape the model request or the reply room.
     SHAPES = {"instructions", "tools", "tool_choice", "max_output_tokens", "decision_model", "output_modalities"}
-
-    def counting_model(unit):
-        # The Responses model that order_replies routes through actions.responses().
-        prompts = getattr(unit, "text_prompt_queue", None)
-        model = next((handler for handler in getattr(unit, "handlers", ())
-                      if prompts is not None and getattr(handler, "queue_in", None) is prompts), None)
-        client = getattr(model, "client", None)
-        if (callable(getattr(type(client), "count_tokens", None)) and getattr(model, "stream", False)
-                and hasattr(model, "_tool_call")):
-            return model
-        return None
 
     def next_request(model, state, kind, raw, *, candidate=False, baseline=None):
         """The request the runner would send next if it applied this event, built on copies.
@@ -928,7 +972,7 @@ def fit_context(dispatch):
                     or owner.transport is not transport or service._conns.get(session_id) is not state
                     or state.runtime_config is not cfg or unit.cancel_scope.generation != generation):
                 return "gone"
-            current = cfg.chat
+            current = cfg.chat.copy()
             if (state.in_response or state.response_pending or state.tool_followup_prefetch_request is not None
                     or getattr(state, "_boubou_decider", None) is not decider
                     or getattr(cfg, "_boubou_decider", None) is not reference
@@ -1005,26 +1049,10 @@ def fit_context(dispatch):
             _prepared_create.reset(token)
 
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
-        from openai.types.realtime import ResponseCancelEvent
         from speech_to_speech.utils.utils import is_out_of_band
 
         kind = raw.get("type")
-        key = (id(unit), session_id)
-        previous = pending.get(key)
-        if previous is not None:
-            untargeted = False
-            if kind == "response.cancel":
-                try:
-                    untargeted = ResponseCancelEvent.model_validate(raw).response_id is None
-                except ValueError:
-                    pass
-            if kind == "response.cancel" and previous.admitted:
-                return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-            if untargeted:
-                previous.abandoned.set()
-                return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-            await asyncio.shield(previous.task)
-        model = counting_model(unit) if kind in fields else None
+        model = _counting_model(unit) if kind in fields else None
         if (model is not None and kind == "response.create" and getattr(unit, "session", None) is not None
                 and callable(getattr(model, "prepare_action", None))):
             state = unit.service._state(session_id)
@@ -1040,7 +1068,7 @@ def fit_context(dispatch):
                     and "decision_model" not in settings and "decision_model_confirmed" not in settings
                     and "decision_model_confirmed" not in raw):
                 tracker = unit.service.speculative_turns
-                entry = SimpleNamespace(
+                entry = _Preparation(
                     abandoned=threading.Event(), admitted=False, task=None,
                     owner=unit.session, cfg=cfg, generation=unit.cancel_scope.generation,
                     decider=getattr(state, "_boubou_decider", None),
@@ -1053,7 +1081,7 @@ def fit_context(dispatch):
                 candidate = next_request(model, state, kind, raw, candidate=True, baseline=entry.baseline)
                 if candidate is not None and not is_out_of_band(candidate[2]):
 
-                    async def run_prepare():
+                    async def run():
                         try:
                             await prepare(unit, session_id, raw, transport, transport_kind,
                                           model, state, candidate, entry)
@@ -1074,14 +1102,9 @@ def fit_context(dispatch):
                                 except Exception as error:
                                     log.warning("Failed to report response preparation error: %s",
                                                 type(error).__name__)
-                        finally:
-                            entry.abandoned.set()
-                            if pending.get(key) is entry:
-                                del pending[key]
 
-                    entry.task = asyncio.create_task(run_prepare())
-                    pending[key] = entry
-                    return
+                    entry.run = run
+                    return entry
         preview = None
         if model is not None:
             try:
@@ -1298,8 +1321,10 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
             fit_context(websocket_router._dispatch_client_event))
         print_literally()
 
+    ordered = False
+
     def with_ordered_replies(pool, *args, **kwargs):
-        nonlocal decision_dir
+        nonlocal decision_dir, ordered
         if link_key:
             from speech_to_speech.pipeline.console import console
             from speech_to_speech.pipeline.transcript_logging import set_log_transcripts
@@ -1310,6 +1335,10 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
         for unit in pool:
             if not order_replies(unit, link_line):
                 decision_dir = None
+            if not link_key and not ordered and _counting_model(unit) is not None:
+                websocket_router._dispatch_client_event = _order_preparations(
+                    websocket_router._dispatch_client_event)
+                ordered = True
         app = create_app(pool, *args, **kwargs)
         app.add_middleware(runner_access(runner_key))
         return app

@@ -712,7 +712,7 @@ class Context(Fixture):
         self.prompts, self.wire = prompts, AsyncMock()
         self.unit.session = SimpleNamespace(session_id=self.session, transport=self.wire, released_at=None)
         negotiate = cuda.voice.actions.negotiate(websocket_router._dispatch_client_event, load or Mock())
-        self.route = cuda.voice.keep_startup_voice(cuda.voice.fit_context(negotiate))
+        self.route = cuda.voice._order_preparations(cuda.voice.keep_startup_voice(cuda.voice.fit_context(negotiate)))
 
     def send(self, kind, **fields):
         """Dispatch one client event and return the events sent back."""
@@ -1310,7 +1310,7 @@ class Context(Fixture):
         self.wire.send_events.side_effect = None
         dispatch = AsyncMock(side_effect=OSError("PRIVATE accepted transport"))
         with self.assertLogs(level="WARNING") as logs:
-            asyncio.run(run(cuda.voice.fit_context(dispatch)))
+            asyncio.run(run(cuda.voice._order_preparations(cuda.voice.fit_context(dispatch))))
         dispatch.assert_awaited_once()
         self.wire.send_events.assert_not_awaited()
         self.assertIn("OSError", "".join(logs.output))
