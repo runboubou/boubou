@@ -54,7 +54,7 @@ impl std::fmt::Display for Unverified {
 /// The drive lacks this many bytes for the decision files. Prints as what to do about it. The
 /// desktop app can tell this cause by the type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct NoSpace(pub(super) u64);
+pub(crate) struct NoSpace(pub(super) u64);
 
 impl std::fmt::Display for NoSpace {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

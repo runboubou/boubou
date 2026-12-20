@@ -5,7 +5,7 @@ use super::{
     assistance, icon,
     startup::{self, Keys, Startup},
 };
-use crate::windows::console::{State, Trouble, VoiceOff};
+use crate::windows::console::{State, Status, Trouble, VoiceOff};
 use std::{
     io, mem, ptr,
     sync::{
@@ -56,6 +56,7 @@ const START_WITH_WINDOWS: usize = 2;
 const TRY_AGAIN: usize = 3;
 const MICROPHONE_SETTINGS: usize = 4;
 const ACTION_ASSISTANCE: usize = 5;
+const TRY_ACTIONS_AGAIN: usize = 6;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -72,6 +73,10 @@ pub(super) static VOICE_OFF: Mutex<Option<VoiceOff>> = Mutex::new(None);
 pub(super) static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Whether the person allows action assistance. Off until the stored choice is read.
 pub(super) static ASSISTANCE: AtomicBool = AtomicBool::new(false);
+/// How far action assistance is for the connected game, or why it has none.
+pub(super) static ACTIONS: Mutex<Option<Status>> = Mutex::new(None);
+/// Set to try action assistance again. The game link clears it.
+pub(super) static RETRY_ACTIONS: AtomicBool = AtomicBool::new(false);
 
 /// What opened the menu decides where focus goes when it is dismissed.
 #[derive(Clone, Copy)]
@@ -229,11 +234,13 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
 
 /// The rows: the name and state, the connected game, what is wrong and what to do about it, the
 /// two switches, then Quit. While games get no answer, `trouble` hides `state` and `voice_off`.
+/// `actions` shows only while a game is connected.
 unsafe fn fill(
     menu: HMENU,
     trouble: Option<Trouble>,
     state: Option<State>,
     voice_off: Option<VoiceOff>,
+    actions: Option<Status>,
     startup: Startup,
     assistance: bool,
 ) {
@@ -270,6 +277,15 @@ unsafe fn fill(
                     AppendMenuW(menu, MF_STRING, MICROPHONE_SETTINGS, open.as_ptr());
                 }
             }
+            if let (Some(State::Connected(_)), Some(actions)) = (state, actions) {
+                for line in actions.lines() {
+                    say(&[&line]);
+                }
+                if actions.can_retry() {
+                    let again = wide("Try again");
+                    AppendMenuW(menu, MF_STRING, TRY_ACTIONS_AGAIN, again.as_ptr());
+                }
+            }
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         let switch = |id, text, on| {
@@ -298,7 +314,10 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         let keys = Keys::user();
         let startup = startup::state(&keys).unwrap_or(Startup::Off);
         let assistance = ASSISTANCE.load(Ordering::Acquire);
-        fill(menu, trouble, state, voice_off, startup, assistance);
+        let actions = *ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+        fill(
+            menu, trouble, state, voice_off, actions, startup, assistance,
+        );
         // A notification-area menu must belong to the foreground window to close when the
         // person clicks elsewhere.
         let previous = GetForegroundWindow();
@@ -316,6 +335,9 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         let chosen = chosen as usize;
         if chosen == TRY_AGAIN {
             *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        if chosen == TRY_ACTIONS_AGAIN {
+            RETRY_ACTIONS.store(true, Ordering::Release);
         }
         if chosen == ACTION_ASSISTANCE {
             ASSISTANCE.store(!assistance, Ordering::Release);
@@ -453,6 +475,7 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::console::ActionsOff;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, MF_BYCOMMAND, MF_BYPOSITION,
     };
@@ -464,11 +487,28 @@ mod tests {
         state: Option<State>,
         voice_off: Option<VoiceOff>,
     ) -> Vec<(String, usize)> {
+        rows_with(trouble, state, voice_off, None)
+    }
+
+    fn rows_with(
+        trouble: Option<Trouble>,
+        state: Option<State>,
+        voice_off: Option<VoiceOff>,
+        actions: Option<Status>,
+    ) -> Vec<(String, usize)> {
         // SAFETY: the menu is created, read and destroyed here, and the buffer has that length.
         unsafe {
             let menu = CreatePopupMenu();
             assert!(!menu.is_null());
-            fill(menu, trouble, state, voice_off, Startup::Off, false);
+            fill(
+                menu,
+                trouble,
+                state,
+                voice_off,
+                actions,
+                Startup::Off,
+                false,
+            );
             let row = |at: i32| {
                 let mut text = [0; 128];
                 let length = GetMenuStringW(menu, at as u32, text.as_mut_ptr(), 128, MF_BYPOSITION);
@@ -560,6 +600,41 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_says_how_far_actions_are_only_for_a_connected_game() {
+        let connected = Some(State::Connected(Some("Project Zomboid")));
+        let voice_off = Some(VoiceOff::Missing);
+        let total = 597_000_000;
+        for actions in [
+            Status::Preparing,
+            Status::Downloading { done: 0, total },
+            Status::Failed(ActionsOff::Files),
+        ] {
+            let mut said: Vec<_> = actions.lines().iter().map(|line| row(line, 0)).collect();
+            if actions.can_retry() {
+                said.push(row("Try again", TRY_ACTIONS_AGAIN));
+            }
+            let mut expected = rows(None, connected, voice_off);
+            // After the header, the game and the two rows about voice.
+            expected.splice(4..4, said);
+            let actions = Some(actions);
+            assert_eq!(rows_with(None, connected, voice_off, actions), expected);
+
+            for (trouble, state) in [
+                (None, None),
+                (None, Some(State::Preparing)),
+                (Some(Trouble::Failed), connected),
+            ] {
+                assert_eq!(
+                    rows_with(trouble, state, voice_off, actions),
+                    rows(trouble, state, voice_off)
+                );
+            }
+        }
+        // Or it would also clear a trouble that came while the menu was open.
+        assert_ne!(TRY_ACTIONS_AGAIN, TRY_AGAIN);
+    }
+
+    #[test]
     fn each_switch_shows_its_own_choice() {
         for (startup, on) in [
             (Startup::Off, false),
@@ -572,7 +647,7 @@ mod tests {
             unsafe {
                 let menu = CreatePopupMenu();
                 assert!(!menu.is_null());
-                fill(menu, None, None, None, startup, on);
+                fill(menu, None, None, None, None, startup, on);
                 let checked = |id| GetMenuState(menu, id as u32, MF_BYCOMMAND) & MF_CHECKED != 0;
                 assert_eq!(checked(START_WITH_WINDOWS), startup == Startup::On);
                 assert_eq!(checked(ACTION_ASSISTANCE), on);

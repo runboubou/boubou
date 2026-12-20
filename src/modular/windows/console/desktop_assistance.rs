@@ -45,7 +45,7 @@ pub(super) trait Checks {
 
 /// Why a game that asked for action assistance only chats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ActionsOff {
+pub(crate) enum ActionsOff {
     NoSpace(NoSpace),
     /// The files could not be downloaded or checked.
     Files,
@@ -65,7 +65,7 @@ impl From<anyhow::Error> for ActionsOff {
 
 /// What the menu can say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Status {
+pub(crate) enum Status {
     /// Checks the files or loads the model.
     Preparing,
     Downloading {
@@ -74,6 +74,40 @@ pub(super) enum Status {
     },
     /// Waits for **Try again** or the next session.
     Failed(ActionsOff),
+}
+
+impl Status {
+    /// The rows in the menu: what happens, or what is wrong and the one thing to do about it.
+    pub(crate) fn lines(self) -> Vec<String> {
+        let megabytes = |bytes: u64| bytes / 1_000_000;
+        let advice = match self {
+            Self::Preparing => return vec!["Preparing actions".into()],
+            Self::Downloading { done, total } => {
+                let (done, total) = (megabytes(done), megabytes(total));
+                return vec![format!("Downloading actions: {done} of {total} MB")];
+            }
+            Self::Failed(ActionsOff::NoSpace(space)) => {
+                return vec![
+                    "Chat only. The drive is too full.".into(),
+                    space.to_string(),
+                ];
+            }
+            Self::Failed(ActionsOff::Files) => [
+                "Chat only. BouBou could not get its action files.",
+                "Check your internet connection, then try again.",
+            ],
+            Self::Failed(ActionsOff::Model) => [
+                "Chat only. BouBou could not load its action model.",
+                "Close other apps to free memory, then try again.",
+            ],
+        };
+        advice.map(String::from).into()
+    }
+
+    /// Whether the menu offers **Try again**.
+    pub(crate) fn can_retry(self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -196,17 +230,28 @@ pub(crate) struct Actions {
     /// Holds one folder for each revision of the files.
     folder: std::path::PathBuf,
     allowed: &'static AtomicBool,
+    retry: &'static AtomicBool,
+    menu: &'static Mutex<Option<Status>>,
     assistance: Assistance,
 }
 
 #[cfg(windows)]
 impl Actions {
     /// The files go below `folder`. `allowed` is the person's choice, which may change any time.
+    /// They set `retry` to try again after a failure. `menu` gets what the menu can say about the
+    /// connected game. It is out of date while no game is.
     #[allow(dead_code)] // Called only by the desktop app.
-    pub(crate) fn new(folder: std::path::PathBuf, allowed: &'static AtomicBool) -> Self {
+    pub(crate) fn new(
+        folder: std::path::PathBuf,
+        allowed: &'static AtomicBool,
+        retry: &'static AtomicBool,
+        menu: &'static Mutex<Option<Status>>,
+    ) -> Self {
         Self {
             folder,
             allowed,
+            retry,
+            menu,
             assistance: Assistance::default(),
         }
     }
@@ -219,7 +264,11 @@ impl Actions {
     /// Runs after each pass of the game that has the runner.
     pub(super) fn tick(&mut self, game: &mut Game, runner: &mut Owner) {
         let on = self.allowed.load(Ordering::Acquire);
+        if self.retry.swap(false, Ordering::AcqRel) {
+            self.assistance.retry();
+        }
         self.assistance.tick(game, runner, on);
+        *self.menu.lock().unwrap_or_else(PoisonError::into_inner) = self.assistance.status();
     }
 }
 
@@ -276,6 +325,43 @@ fn start(runner: &mut impl Checks) -> Result<Job> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_says_how_far_a_download_is_or_what_to_do() {
+        let (done, total) = (1_999_999, 597_000_000);
+        for (status, lines) in [
+            (Status::Preparing, vec!["Preparing actions"]),
+            (
+                Status::Downloading { done, total },
+                vec!["Downloading actions: 1 of 597 MB"],
+            ),
+            (
+                Status::Failed(ActionsOff::NoSpace(NoSpace(1_000_001))),
+                vec![
+                    "Chat only. The drive is too full.",
+                    "Free up 2 MB and try again.",
+                ],
+            ),
+            (
+                Status::Failed(ActionsOff::Files),
+                vec![
+                    "Chat only. BouBou could not get its action files.",
+                    "Check your internet connection, then try again.",
+                ],
+            ),
+            (
+                Status::Failed(ActionsOff::Model),
+                vec![
+                    "Chat only. BouBou could not load its action model.",
+                    "Close other apps to free memory, then try again.",
+                ],
+            ),
+        ] {
+            assert_eq!(status.lines(), lines);
+            assert_eq!(status.can_retry(), lines.len() == 2);
+        }
+    }
+
     use anyhow::{Context, anyhow, ensure};
     use std::mem;
     use std::sync::atomic::{AtomicBool, Ordering};

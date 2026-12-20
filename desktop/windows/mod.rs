@@ -54,7 +54,12 @@ pub fn main() -> ExitCode {
     let assistance = assistance::allowed(&startup::Keys::user());
     tray::ASSISTANCE.store(assistance, Ordering::Release);
     // Started after the claim, so a second launch never starts a runner.
-    let actions = Actions::new(folder.join("decision"), &tray::ASSISTANCE);
+    let actions = Actions::new(
+        folder.join("decision"),
+        &tray::ASSISTANCE,
+        &tray::RETRY_ACTIONS,
+        &tray::ACTIONS,
+    );
     let link = match runner
         .map(|runner| GameLink::start(runner, actions))
         .transpose()
