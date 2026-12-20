@@ -665,10 +665,13 @@ class Context(Fixture):
         from unittest.mock import AsyncMock, Mock
         from speech_to_speech.api.openai_realtime import websocket_router
         from speech_to_speech.api.openai_realtime.service import RealtimeService
+        from speech_to_speech.LLM import base_openai_compatible_language_model as llm
         from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
         from speech_to_speech.pipeline.cancel_scope import CancelScope
         from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE
 
+        # Spoken replies are split into sentences with downloaded data. The fake server sends one.
+        self.enterContext(patch.object(llm, "sent_tokenize", lambda text: [text]))
         self.record = self.dir / mode
         prompts, generated, sentences = Queue(), Queue(), Queue()
         self.service = RealtimeService(text_prompt_queue=prompts, default_instructions=instructions)
@@ -710,15 +713,22 @@ class Context(Fixture):
         lines = self.record.read_text().splitlines()[1:]
         return [body for sent, _, body in map(json.loads, lines) if sent == path]
 
-    def reply(self):
-        """Generate the queued reply and end it as the send loop would."""
+    def reply(self, fails=None):
+        """Generate the queued reply and end it as the send loop would. It must succeed, or log
+        the exception named in `fails`."""
         from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse
 
-        *_, end = self.model.process(self.prompts.get_nowait())
+        with self.assertLogs(level="ERROR") if fails else self.assertNoLogs(level="ERROR") as logs:
+            *chunks, end = self.model.process(self.prompts.get_nowait())
         self.assertIsInstance(end, EndOfResponse)
+        if fails:
+            self.assertTrue(end.error)
+            self.assertIn(f"({fails})", "".join(logs.output))
+        else:
+            self.assertIsNone(end.error)
+            self.assertEqual([chunk.text for chunk in chunks], ["Hi"])
         self.assertEqual(list(self.speaker.process(end)), [AUDIO_RESPONSE_DONE])  # Releases the reply slot.
         self.service.finish_response(self.session)
-        return end
 
     def events(self):
         """Generate the queued reply and return the events the app gets for it."""
@@ -769,7 +779,7 @@ class Context(Fixture):
         # The same connection accepts smaller events and replies with the earlier item intact.
         self.accept("session.update", "session.updated", session={"type": "realtime", "instructions": "Be brief."})
         self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
-        self.assertFalse(self.reply().error)
+        self.reply()
         sent = json.dumps(self.posts("/v1/responses")[-1]["input"])
         self.assertIn("Hello", sent)
         self.assertIn("Be brief.", sent)
@@ -786,7 +796,7 @@ class Context(Fixture):
         self.accept("conversation.item.create", None, item=self.user("c" * 1000))
         self.refuse("conversation.item.create", "item", item=self.user("d" * 1500))
         self.assertEqual(len(self.state.deferred_items), 1)
-        self.assertFalse(self.reply().error)
+        self.reply()
         self.assertEqual(self.state.deferred_items, [])
         history = json.dumps(self.state.runtime_config.chat.to_responses_api_chat())
         self.assertIn("c" * 1000, history)
@@ -834,7 +844,7 @@ class Context(Fixture):
         # A small message still gets a reply. The blank message was only counted.
         self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hi"))
         self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
-        self.assertFalse(self.reply().error)
+        self.reply()
         system, message = self.posts("/v1/responses")[-1]["input"]
         self.assertIn(cuda.voice.PROMPT, system["content"][0]["text"])
         self.assertEqual(message["content"][0]["text"], "Hi")
@@ -957,7 +967,7 @@ class Context(Fixture):
         self.assertEqual(self.state.runtime_config.chat.to_responses_api_chat(), [])
         self.accept("conversation.item.create", "conversation.item.created", item=self.user(fits))
         self.accept("response.create", "response.created", response=text)
-        self.assertFalse(self.reply().error)
+        self.reply()
 
     def test_a_refused_decision_model_update_does_not_load_the_model(self):
         from unittest.mock import Mock
@@ -979,7 +989,7 @@ class Context(Fixture):
         self.assertEqual(self.posts("/v1/responses/input_tokens")[-1]["input"][-1]["content"][-1]["text"], wide)
         self.refuse("conversation.item.create", "item", item=self.user("字" * 6000))
         self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
-        self.assertFalse(self.reply().error)
+        self.reply()
         self.assertEqual(self.posts("/v1/responses")[-1]["input"][-1]["content"][-1]["text"], wide)
 
     def test_the_count_is_the_reply_request_without_generation_settings(self):
@@ -1008,7 +1018,9 @@ class Context(Fixture):
                 with self.subTest(asked=asked, response=response):
                     self.accept("response.create", "response.created", response=response)
                     count = self.posts("/v1/responses/input_tokens")[-1]
-                    self.reply()  # The fake stream fails a forced call. Its request is still recorded.
+                    # The fake server never calls a tool, so a forced call fails. Its request is still recorded.
+                    forced = response.get("tool_choice") not in (None, "none")
+                    self.reply(fails="ValueError" if forced else None)
                     generation = self.posts("/v1/responses")[-1]
                     self.assertEqual(count, {key: value for key, value in generation.items()
                                              if key not in ("stream", "max_output_tokens", "temperature")})
@@ -1031,7 +1043,7 @@ class Context(Fixture):
         # Only a user message can lead to a call. Without one, the assistant speaks from the counted request.
         self.accept("conversation.item.delete", "conversation.item.deleted", item_id="u1")
         self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
-        self.assertFalse(self.reply().error)
+        self.reply()
         self.assertEqual(self.posts("/v1/responses")[-1]["input"],
                          self.posts("/v1/responses/input_tokens")[-1]["input"])
 
