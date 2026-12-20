@@ -8,6 +8,7 @@ fn us(value: u64) -> Duration {
 fn sample(base: Instant, at: Duration, eligible: bool, down: bool) -> Sample {
     Sample {
         eligible,
+        away: !eligible,
         down,
         before: base + at - us(10),
         after: base + at + us(10),
@@ -54,7 +55,7 @@ impl Run {
             .iter()
             .filter_map(|key| match key {
                 Key::Edge(edge) => Some(*edge),
-                Key::Through(_) => None,
+                Key::Through(_) | Key::Away => None,
             })
             .collect()
     }
@@ -101,7 +102,7 @@ fn autorepeat_never_makes_edges() {
         .iter()
         .filter_map(|key| match key {
             Key::Through(at) => Some(*at),
-            Key::Edge(_) => None,
+            Key::Edge(_) | Key::Away => None,
         })
         .collect();
     assert_eq!(through.len(), 99);
@@ -130,7 +131,11 @@ fn focus_loss_mid_hold_is_lost_and_needs_a_fresh_press() {
     run.step(sample(base, POLL, true, false));
     run.step(sample(base, POLL * 2, true, true));
     run.step(sample(base, POLL * 3, false, true));
-    assert!(matches!(run.edges()[..], [Edge::Press(_), Edge::Lost]));
+    let lost = [Key::Edge(Edge::Lost), Key::Away];
+    assert!(
+        matches!(run.sent[..], [Key::Edge(Edge::Press(_)), ref rest @ ..]
+        if format!("{rest:?}") == format!("{lost:?}"))
+    );
     // Focus comes back with the key still down: nothing until it is let go.
     run.step(sample(base, POLL * 4, true, true));
     run.step(sample(base, POLL * 5, true, true));
@@ -148,11 +153,12 @@ fn a_press_without_focus_does_not_count() {
     run.step(sample(base, POLL * 2, false, true));
     run.step(sample(base, POLL * 3, true, true));
     run.step(sample(base, POLL * 4, true, false));
-    assert!(run.sent.is_empty());
-    // Losing focus while up also needs the key to be seen up again.
+    // Losing focus while up is told once, and needs the key to be seen up again.
+    assert!(matches!(run.sent[..], [Key::Away]));
     run.step(sample(base, POLL * 5, false, false));
-    run.step(sample(base, POLL * 6, true, true));
-    assert!(run.sent.is_empty());
+    run.step(sample(base, POLL * 6, false, false));
+    run.step(sample(base, POLL * 7, true, true));
+    assert!(matches!(run.sent[..], [Key::Away, Key::Away]));
 }
 
 #[test]
@@ -180,6 +186,7 @@ fn a_stall_inside_a_read_while_down_is_lost() {
     // The thread stalled between the start of the read and the read itself.
     run.step(Sample {
         eligible: true,
+        away: false,
         down: true,
         before: previous + POLL,
         after: previous + POLL + MAX_GAP,
@@ -284,6 +291,7 @@ fn watch_measures_the_gap_from_the_read_before() {
             reads += 1;
             Some(Sample {
                 eligible: true,
+                away: false,
                 down,
                 before: base + Duration::from_millis(at),
                 after: base + Duration::from_millis(at + 10),
@@ -459,4 +467,114 @@ fn a_waiting_press_is_seen_without_being_taken() {
     // A key thread gone with the key up is no press.
     drop(link);
     assert!(!keys.pressed(base + us(400)));
+}
+
+#[test]
+fn edges_stop_at_the_loss_of_the_key_only_when_asked() {
+    let base = Instant::now();
+    let (press, again) = (base + POLL, base + POLL * 2);
+    for stops in [false, true] {
+        let (link, mut keys) = link();
+        if stops {
+            keys.stop_when_away();
+        }
+        for key in [
+            Key::Edge(Edge::Press(press)),
+            Key::Edge(Edge::Lost),
+            Key::Away,
+            Key::Edge(Edge::Press(again)),
+        ] {
+            assert!(link.send(key));
+        }
+        assert!(matches!(keys.edge(again), Some(Edge::Press(at)) if at == press));
+        assert!(matches!(keys.edge(again), Some(Edge::Lost)));
+        if stops {
+            assert!(keys.edge(again).is_none() && keys.edge(again).is_none());
+            keys.go_on();
+        }
+        assert!(!keys.away());
+        assert!(matches!(keys.edge(again), Some(Edge::Press(at)) if at == again));
+    }
+}
+
+/// A read that says nothing sure about the key, while it is still meant for BouBou.
+fn unclear(base: Instant, at: Duration) -> Sample {
+    Sample {
+        eligible: false,
+        away: false,
+        ..sample(base, at, true, false)
+    }
+}
+
+#[test]
+fn an_unclear_read_needs_a_fresh_press_but_is_no_interruption() {
+    let base = Instant::now();
+    let mut run = Run::new();
+    run.step(sample(base, POLL, true, false));
+    run.step(unclear(base, POLL * 2));
+    assert!(run.sent.is_empty());
+    // Leaving after it is still told, and only once.
+    run.step(unclear(base, POLL * 3));
+    run.step(sample(base, POLL * 4, false, false));
+    run.step(sample(base, POLL * 5, false, false));
+    assert!(matches!(run.sent[..], [Key::Away]));
+    // With the key down, the hold is lost, and again nothing more.
+    run.step(sample(base, POLL * 6, true, false));
+    run.step(sample(base, POLL * 7, true, true));
+    run.step(unclear(base, POLL * 8));
+    run.step(sample(base, POLL * 9, true, false));
+    assert!(matches!(
+        run.sent[1..],
+        [Key::Edge(Edge::Press(_)), Key::Edge(Edge::Lost)]
+    ));
+}
+
+#[test]
+fn a_suspend_is_an_interruption_even_if_the_game_is_still_in_front() {
+    let base = Instant::now();
+    for down in [false, true] {
+        let mut run = Run::new();
+        run.step(sample(base, POLL, true, false));
+        run.step(sample(base, POLL * 2, true, down));
+        let before = run.sent.len();
+        run.step(sample(base, POLL * 2 + SUSPEND + us(1), true, down));
+        assert!(matches!(run.sent[run.sent.len() - 1], Key::Away));
+        let lost = matches!(run.sent[before], Key::Edge(Edge::Lost));
+        assert_eq!(
+            (lost, run.sent.len() - before),
+            (down, 1 + usize::from(down))
+        );
+    }
+}
+
+#[test]
+fn a_press_that_is_already_lost_is_not_reported() {
+    let base = Instant::now();
+    let at = |k| base + POLL * k;
+    let (link, mut keys) = link();
+    let send = |key| assert!(link.send(key));
+    send(Key::Edge(Edge::Press(at(1))));
+    send(Key::Through(at(2)));
+    send(Key::Edge(Edge::Lost));
+    send(Key::Away);
+    assert!(!keys.pressed(at(9)));
+    // A tap that ended before the player left opens nothing either.
+    send(Key::Edge(Edge::Press(at(1))));
+    send(Key::Edge(Edge::Release(at(2))));
+    send(Key::Away);
+    assert!(!keys.pressed(at(9)));
+    // One that was released counts, and so does one after a lost one.
+    send(Key::Edge(Edge::Press(at(3))));
+    send(Key::Edge(Edge::Lost));
+    send(Key::Edge(Edge::Press(at(4))));
+    send(Key::Through(at(5)));
+    send(Key::Edge(Edge::Release(at(6))));
+    send(Key::Edge(Edge::Press(at(7))));
+    send(Key::Edge(Edge::Lost));
+    assert!(keys.pressed(at(9)));
+    assert!(matches!(keys.edge(at(9)), Some(Edge::Press(when)) if when == at(4)));
+    assert!(matches!(keys.edge(at(9)), Some(Edge::Release(when)) if when == at(6)));
+    assert!(matches!(keys.edge(at(9)), Some(Edge::Press(when)) if when == at(7)));
+    assert!(matches!(keys.edge(at(9)), Some(Edge::Lost)));
+    assert!(keys.edge(at(9)).is_none());
 }

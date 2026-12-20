@@ -4,6 +4,7 @@
 //! run`, and `raw` follows raw keyboard input for the desktop app.
 
 use super::held::Edge;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -17,6 +18,8 @@ pub(in crate::windows) const BLOCKED_POLL: Duration = Duration::from_millis(50);
 /// A longer span between the ends of two reads while the key is down, such as a
 /// suspend or a starved thread, may hide a release, so the hold is lost.
 pub(in crate::windows) const MAX_GAP: Duration = Duration::from_millis(100);
+/// A span this long between two reads is a suspend, which interrupts play.
+const SUSPEND: Duration = Duration::from_secs(2);
 
 /// One read of the key.
 #[derive(Clone, Copy)]
@@ -24,6 +27,9 @@ pub(in crate::windows) struct Sample {
     /// The console or, for the desktop app, the linked game has focus, so the key
     /// is meant for BouBou.
     pub eligible: bool,
+    /// The key is not meant for BouBou, as when another window has focus. A read that
+    /// is only unclear is neither this nor eligible.
+    pub away: bool,
     pub down: bool,
     /// Just before the read.
     pub before: Instant,
@@ -37,13 +43,19 @@ pub(in crate::windows) enum Key {
     Edge(Edge),
     /// The key stayed down at least until this time.
     Through(Instant),
+    /// Play was interrupted, as when another window gets focus. Sent once, with the
+    /// key up too, after the `Lost` of a key that was down.
+    Away,
 }
 
 /// Turns samples into edges. A press counts only once the key has been seen up
 /// while eligible, so a key already held at start, or held across a loss of
 /// focus, needs a fresh press.
 pub(in crate::windows) enum Gate {
-    Blocked,
+    Blocked {
+        /// The key counted before, and no `Away` has been sent since.
+        owes: bool,
+    },
     Armed,
     Down {
         press: Instant,
@@ -53,13 +65,13 @@ pub(in crate::windows) enum Gate {
 
 impl Gate {
     pub(in crate::windows) fn new() -> Self {
-        Self::Blocked
+        Self::Blocked { owes: false }
     }
 
     /// How long to wait before the next read.
     pub(in crate::windows) fn period(&self) -> Duration {
         match self {
-            Self::Blocked => BLOCKED_POLL,
+            Self::Blocked { .. } => BLOCKED_POLL,
             Self::Armed | Self::Down { .. } => POLL,
         }
     }
@@ -77,12 +89,18 @@ impl Gate {
         previous: Option<Instant>,
         send: &mut impl FnMut(Key) -> bool,
     ) -> bool {
-        let gap = previous
-            .is_some_and(|previous| sample.after.saturating_duration_since(previous) > MAX_GAP);
+        let span = previous.map_or(Duration::ZERO, |previous| {
+            sample.after.saturating_duration_since(previous)
+        });
+        if (sample.away || span > SUSPEND) && !matches!(self, Self::Blocked { owes: false }) {
+            let down = matches!(self, Self::Down { .. });
+            *self = Self::Blocked { owes: false };
+            return (!down || send(Key::Edge(Edge::Lost))) && send(Key::Away);
+        }
         match *self {
             Self::Down { press, last_before } => {
-                if !sample.eligible || gap {
-                    *self = Self::Blocked;
+                if !sample.eligible || span > MAX_GAP {
+                    *self = Self::Blocked { owes: true };
                     send(Key::Edge(Edge::Lost))
                 } else if sample.down {
                     *self = Self::Down {
@@ -95,12 +113,12 @@ impl Gate {
                     send(Key::Edge(Edge::Release(last_before.max(press))))
                 }
             }
-            _ if !sample.eligible => {
-                *self = Self::Blocked;
+            Self::Armed if !sample.eligible => {
+                *self = Self::Blocked { owes: true };
                 true
             }
-            Self::Blocked => {
-                if !sample.down {
+            Self::Blocked { .. } => {
+                if sample.eligible && !sample.down {
                     *self = Self::Armed;
                 }
                 true
@@ -139,9 +157,12 @@ pub(in crate::windows) fn link() -> (Link, Keys) {
     let gone = Arc::new(AtomicBool::new(false));
     let keys = Keys {
         keys: rx,
+        read: VecDeque::new(),
         gone: Arc::clone(&gone),
         pending: None,
         through: Through::Open,
+        stays: false,
+        away: false,
     };
     (Link { keys: tx, gone }, keys)
 }
@@ -177,11 +198,17 @@ pub(in crate::windows) enum Through {
 /// The console's side of the key thread.
 pub(in crate::windows) struct Keys {
     keys: Receiver<Key>,
+    /// Messages `pressed` has looked at and left for `edge`.
+    read: VecDeque<Key>,
     /// Tells the key thread to stop once the console is done with it.
     gone: Arc<AtomicBool>,
     /// An edge read from the thread but stamped after the last `now`.
     pending: Option<Edge>,
     through: Through,
+    /// Whether `edge` stops at an `Away`. Otherwise it skips them.
+    stays: bool,
+    /// It has stopped at one.
+    away: bool,
 }
 
 impl Keys {
@@ -189,6 +216,9 @@ impl Keys {
     /// Watermarks behind an undelivered edge stay unread, so `through` never
     /// passes an edge the console has not applied.
     pub(in crate::windows) fn edge(&mut self, now: Instant) -> Option<Edge> {
+        if self.away {
+            return None;
+        }
         loop {
             if let Some(edge) = self.pending.take() {
                 let at = match edge {
@@ -206,11 +236,21 @@ impl Keys {
                 };
                 return Some(edge);
             }
-            match self.keys.try_recv() {
+            match self
+                .read
+                .pop_front()
+                .map_or_else(|| self.keys.try_recv(), Ok)
+            {
                 Ok(Key::Edge(edge)) => self.pending = Some(edge),
                 Ok(Key::Through(at)) => {
                     if let Through::Until(known) = self.through {
                         self.through = Through::Until(known.max(at));
+                    }
+                }
+                Ok(Key::Away) => {
+                    if self.stays {
+                        self.away = true;
+                        return None;
                     }
                 }
                 Err(TryRecvError::Empty) => return None,
@@ -227,16 +267,45 @@ impl Keys {
     }
 
     /// Whether the key has gone down by `now`. The press stays for `edge`. The
-    /// ends of earlier presses, which nobody held, are dropped.
+    /// ends of earlier presses, which nobody held, are dropped. So is a press that has
+    /// already been lost, or after which play was already interrupted.
     pub(in crate::windows) fn pressed(&mut self, now: Instant) -> bool {
         while let Some(edge) = self.edge(now) {
-            if matches!(edge, Edge::Press(_)) {
+            if matches!(edge, Edge::Press(_)) && !self.over() {
                 // `edge` has just emptied `pending`.
                 self.pending = Some(edge);
                 return true;
             }
         }
         false
+    }
+
+    /// Whether the press that `edge` just returned can no longer be held: the thread
+    /// has lost it, or play was interrupted since.
+    fn over(&mut self) -> bool {
+        self.read.extend(self.keys.try_iter());
+        let mut later = self
+            .read
+            .iter()
+            .filter(|key| !matches!(key, Key::Through(_)));
+        matches!(later.next(), Some(Key::Edge(Edge::Lost) | Key::Away))
+            || later.any(|key| matches!(key, Key::Away))
+    }
+
+    /// From now on, `edge` returns nothing once the key has stopped counting, so a
+    /// later press waits until `go_on`.
+    pub(in crate::windows) fn stop_when_away(&mut self) {
+        self.stays = true;
+    }
+
+    /// The key has stopped counting since `stop_when_away`.
+    pub(in crate::windows) fn away(&self) -> bool {
+        self.away
+    }
+
+    pub(in crate::windows) fn go_on(&mut self) {
+        self.stays = false;
+        self.away = false;
     }
 
     /// How far key times are known, as of the edges returned so far.

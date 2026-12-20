@@ -176,23 +176,24 @@ Project Zomboid. An open menu does not update itself.
 
 Type in the game, or hold Right Ctrl there to speak and release it when done.
 The 30-second limit, the sample rates and the note on shortcuts above apply
-here too. If you switch to another window before you release the key, BouBou
-drops what you said. Pausing or loading another save does the same, but the
-game can take a second to tell BouBou. Voice works only in Project Zomboid
-running as `ProjectZomboid64.exe`. Started from a `.bat` file, the game runs as
+here too. Voice works only in Project Zomboid running as
+`ProjectZomboid64.exe`. Started from a `.bat` file, the game runs as
 `java.exe`, and the key does nothing.
 
-The microphone stays closed until you first press the key in the game. It then
-stays open, even while the game is paused or you use another window, and
-Windows shows its microphone icon throughout. It closes when any of these
-happens:
+The microphone opens when you press the key in the game. It then stays open
+between holds while you play, and Windows shows its microphone icon. It closes,
+and BouBou drops what you were saying, when any of these happens:
 
-- You quit BouBou.
+- You switch to another window, lock the PC or pause the game.
+- You load another save, or the game has sent BouBou nothing for two seconds.
 - The runner, the sound output or the microphone stops.
 - Windows changes the default microphone.
 - Windows no longer lets BouBou read the key.
-- The game has sent BouBou nothing for five seconds, for example while it loads
-  a save or after you close it.
+- You quit BouBou.
+
+BouBou can take a second to notice that you paused, or that you play again. Hold
+the key only after that. The microphone stays closed until you press the key,
+and takes a moment to open, so the first syllable can be lost.
 
 When a hold ends, its audio goes to the runner on this PC. All other sound
 passes through a two-second buffer in memory and is dropped. BouBou saves no
@@ -202,7 +203,7 @@ recording. The recognized words go to the game, and into a
 Typing always works. BouBou turns voice off and tells the game in these cases:
 
 - Windows denies the microphone.
-- BouBou finds no working microphone at the first press.
+- BouBou finds no working microphone when you press the key.
 - The microphone stops, or Windows changes the default one.
 - Windows does not let BouBou read the key.
 

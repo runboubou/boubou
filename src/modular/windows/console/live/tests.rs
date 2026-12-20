@@ -151,6 +151,7 @@ impl Bench {
                 let (eligible, down) = hand.at(now);
                 let sample = Sample {
                     eligible,
+                    away: !eligible,
                     down,
                     before: self.base + now,
                     after: self.base + now + Duration::from_micros(20),

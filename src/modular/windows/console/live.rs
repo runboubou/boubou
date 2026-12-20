@@ -49,6 +49,16 @@ impl Live {
         self.feeder.opened_by_press = true;
         self
     }
+
+    /// The talk key has stopped counting, see `Keys::stop_when_away`.
+    pub(in crate::windows) fn away(&self) -> bool {
+        self.keys.away()
+    }
+
+    /// Lets go of the microphone and keeps the talk key.
+    pub(in crate::windows) fn into_keys(self) -> Keys {
+        self.keys
+    }
 }
 
 impl Hands for Live {

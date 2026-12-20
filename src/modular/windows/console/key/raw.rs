@@ -104,7 +104,8 @@ impl<K: Keyboard> Reader<K> {
     ) -> Option<Sample> {
         let before = Instant::now();
         let mut known = false;
-        if !allowed() {
+        let mut meant = allowed();
+        if !meant {
             self.following = false;
             self.refused = 0;
             // A refused stop is tried again at the next read.
@@ -128,9 +129,10 @@ impl<K: Keyboard> Reader<K> {
         } else {
             known = self.apply();
         }
-        let eligible = known && allowed();
+        meant = meant && allowed();
         Some(Sample {
-            eligible,
+            eligible: known && meant,
+            away: !meant,
             down: self.down,
             before,
             after: Instant::now(),

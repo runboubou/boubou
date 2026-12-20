@@ -101,6 +101,7 @@ impl Keyboard {
             let front = || during(&self.front, self.at).then_some(PROGRAM);
             let sample = Sample {
                 eligible: grant.allows(now, front),
+                away: !grant.allows(now, front),
                 down: during(&self.down, self.at),
                 before: now,
                 after: now,
@@ -142,7 +143,7 @@ struct Rig {
 fn rig(
     down: &[(u64, u64)],
     front: &[(u64, u64)],
-    opening: impl FnOnce(&mut Keyboard) -> Result<(), MicError> + 'static,
+    mut opening: impl FnMut(&mut Keyboard) -> Result<(), MicError> + 'static,
 ) -> Rig {
     let base = Instant::now();
     let keyboard = Rc::new(RefCell::new(Keyboard {
@@ -172,6 +173,7 @@ fn rig(
             // The test reads the key. The thread only ends when the real one would.
             let idle = move || Sample {
                 eligible: false,
+                away: true,
                 down: false,
                 before: base,
                 after: base,
@@ -184,7 +186,7 @@ fn rig(
         move || {
             opened.set(opened.get() + 1);
             opening(&mut keys.borrow_mut())?;
-            Ok(microphone((), ring, base))
+            Ok(microphone((), Arc::clone(&ring), base))
         },
     );
     Rig {
@@ -499,8 +501,8 @@ fn the_microphone_closes_once_the_key_can_no_longer_be_read() {
     let mut rig = pressed(&[(100, 200)], &ALWAYS, 110);
     assert!(rig.speech.offers(GAME));
     rig.tick(210);
-    // An open microphone holds its audio too.
-    assert_eq!(Arc::strong_count(&rig.capture), 2);
+    // An open microphone holds its audio, and so does what opens it.
+    assert_eq!(Arc::strong_count(&rig.capture), 3);
     rig.unreadable.store(true, Ordering::SeqCst);
     soon(|| rig.speech.stopped());
     // The game is told, and takes no held speech any more.
@@ -687,6 +689,7 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
                     let now = Instant::now();
                     Sample {
                         eligible: keys.counts(),
+                        away: !keys.counts(),
                         down,
                         before: now,
                         after: now,
@@ -700,7 +703,7 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
         },
         move || {
             let capture = Arc::new(Capture::new(RATE, 1).unwrap());
-            let stream = Stream::new(microphones, Arc::clone(&capture));
+            let stream = Stream::new(Arc::clone(&microphones), Arc::clone(&capture));
             Ok(microphone(stream, capture, Instant::now()))
         },
     );
@@ -760,4 +763,38 @@ fn two_sessions_in_turn_start_the_real_key_thread() {
         let mut speech = Speech::start(menu());
         assert_eq!(speech.offers(GAME), !super::super::mic::consent::denied());
     }
+}
+
+#[test]
+fn an_interruption_closes_the_microphone_and_a_fresh_press_opens_it_again() {
+    // The game, the opener and an open microphone hold its audio.
+    let open = |rig: &Rig| Arc::strong_count(&rig.capture) == 3;
+    // Between holds, the player uses another window from 500 to 700.
+    let down = [(100, 400), (800, 1_100), (1_300, 1_600)];
+    let mut rig = pressed(&down, &[(0, 500), (700, 9_000)], 110);
+    rig.record(110, 410);
+    rig.tick(410);
+    assert!(open(&rig) && rig.sent() == 1);
+    rig.tick(510);
+    assert!(!open(&rig) && rig.over() && !rig.speech.stopped());
+    // Being back is not enough.
+    rig.tick(790);
+    assert!(!open(&rig) && rig.opens.get() == 1);
+    rig.tick(810);
+    assert!(open(&rig) && rig.opens.get() == 2);
+    // The test's microphones share one buffer, so this one starts before the press.
+    rig.record(790, 1_110);
+    rig.tick(1_110);
+    assert_eq!(rig.sent(), 2);
+    // The game pauses, and says so.
+    rig.game.until = None;
+    rig.tick(1_150);
+    assert!(!open(&rig) && !rig.speech.stopped());
+    rig.status(1_200);
+    rig.tick(1_200);
+    rig.tick(1_290);
+    assert!(!open(&rig));
+    rig.tick(1_310);
+    assert!(open(&rig) && rig.opens.get() == 3);
+    assert_eq!(says(rig.menu), None);
 }

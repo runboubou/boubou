@@ -77,7 +77,7 @@ impl Sink for Speaker {
     }
 }
 
-type Open = Box<dyn FnOnce() -> Result<Microphone<Stream>, MicError>>;
+type Open = Box<dyn FnMut() -> Result<Microphone<Stream>, MicError>>;
 
 /// The voice, with the key thread and the microphone played by the test. Times
 /// are milliseconds since `base`, which is also where stream time starts.
@@ -93,13 +93,14 @@ struct Rig {
 
 /// `opening` runs while the microphone opens. It can send what the key thread
 /// sends meanwhile, or refuse the microphone.
-fn rig(opening: impl FnOnce(&Link, Instant) -> Result<(), MicError> + 'static) -> Rig {
+fn rig(mut opening: impl FnMut(&Link, Instant) -> Result<(), MicError> + 'static) -> Rig {
     let base = Instant::now();
     let (link, keys) = link();
     let (link, mic) = (Rc::new(link), Rc::new(Fake::default()));
     let (thread, fake) = (Rc::clone(&link), Rc::clone(&mic));
     let open: Open = Box::new(move || {
         fake.opens.set(fake.opens.get() + 1);
+        fake.closed.set(false);
         fake.cut_first.set(fake.cleared.get());
         opening(&thread, base)?;
         let capture = Arc::new(Capture::new(RATE, 1).unwrap());
@@ -108,7 +109,7 @@ fn rig(opening: impl FnOnce(&Link, Instant) -> Result<(), MicError> + 'static) -
         let (instant, stream) = (base + ms(at), StreamInstant::from_millis(at));
         let anchor = Anchor::sample(|| (instant, stream, instant), 1, DEVICE_SLACK);
         Ok(Microphone {
-            stream: Stream(fake),
+            stream: Stream(Rc::clone(&fake)),
             capture,
             anchor: anchor.unwrap(),
             rate: RATE,
@@ -333,6 +334,7 @@ fn a_slow_open_does_not_lose_the_hold() {
             at += POLL;
             let sample = Sample {
                 eligible: true,
+                away: false,
                 down: true,
                 before: at,
                 after: at,
@@ -578,9 +580,79 @@ fn a_discarded_press_opens_nothing() {
     rig.tick(300);
     assert!(rig.voice.busy());
     assert_eq!(rig.mic.opens.get(), 1);
-    // Once open, the microphone outlives a discarded hold.
+    // Play was interrupted, so the microphone closes. Voice still works.
     rig.voice.discard(rig.base + ms(320));
-    assert!(!rig.voice.busy() && !rig.mic.closed.get());
+    assert!(!rig.voice.busy() && rig.mic.closed.get() && !rig.voice.stopped());
+    // The key is still down. Only a fresh press opens it again, as its first hold.
+    rig.release(350);
+    rig.tick(360);
+    assert_eq!(rig.mic.opens.get(), 1);
+    rig.press(400);
+    rig.tick(400);
+    assert_eq!(rig.mic.opens.get(), 2);
+    rig.record(520, 910);
+    rig.release(900);
+    rig.tick(910);
+    assert_eq!(rig.runner.recordings, [audio(8_320..14_383)]);
+}
+
+#[test]
+fn the_microphone_closes_once_the_key_stops_counting() {
+    // Between holds, with the key up.
+    let mut rig = plain();
+    rig.press(100);
+    rig.tick(100);
+    rig.record(110, 410);
+    rig.release(400);
+    rig.tick(410);
+    assert!(!rig.mic.closed.get());
+    rig.send(Key::Away);
+    rig.tick(420);
+    assert!(rig.mic.closed.get() && !rig.voice.stopped());
+    // Back in the game. Nothing opens until a press, even if the player leaves again.
+    rig.send(Key::Away);
+    rig.tick(430);
+    assert_eq!(rig.mic.opens.get(), 1);
+    rig.press(500);
+    rig.tick(500);
+    assert!(rig.voice.busy() && !rig.mic.closed.get());
+    rig.record(520, 910);
+
+    // With the key down, the hold goes too.
+    rig.send(Key::Edge(Edge::Lost));
+    rig.send(Key::Away);
+    rig.tick(910);
+    assert!(rig.mic.closed.get() && !rig.voice.busy());
+    assert_eq!(rig.runner.recordings, [audio(1_760..6_383)]);
+
+    // Away and back before the console looks: a new microphone takes the press.
+    rig.press(1_000);
+    rig.tick(1_000);
+    rig.send(Key::Edge(Edge::Lost));
+    rig.send(Key::Away);
+    rig.press(1_100);
+    rig.tick(1_110);
+    assert!(rig.mic.closed.get());
+    rig.tick(1_120);
+    assert!(rig.voice.busy() && !rig.mic.closed.get());
+    assert_eq!(rig.mic.opens.get(), 4);
+}
+
+#[test]
+fn a_hold_released_just_before_leaving_is_still_sent() {
+    let mut rig = plain();
+    rig.press(100);
+    rig.tick(100);
+    rig.record(110, 390);
+    rig.release(400);
+    rig.send(Key::Away);
+    // Its last audio is still on the way.
+    rig.tick(401);
+    assert!(rig.voice.busy() && !rig.mic.closed.get());
+    rig.record(390, 410);
+    rig.tick(415);
+    assert_eq!(rig.runner.recordings, [audio(1_760..6_383)]);
+    assert!(rig.mic.closed.get());
 }
 
 #[test]

@@ -1,8 +1,10 @@
-//! The talk key for the desktop app, with the microphone closed until it is
-//! first held (#181 §3.6). The first accepted press opens the microphone and is
-//! also its first hold, which starts at the first captured packet. The
-//! microphone then stays open for later holds until this is dropped. One that
-//! does not open, or stops, turns held speech off, and `off` says why.
+//! The talk key for the desktop app, with the microphone closed until the key is
+//! held (#181 §3.6). An accepted press opens the microphone and is also its first
+//! hold, which starts at the first captured packet. The microphone then stays open
+//! for later holds while play goes on. Once the key stops counting, as when another
+//! window gets focus or the game pauses, it closes, and a fresh press opens it again
+//! (#620). One that does not open, or stops, turns held speech off, and `off` says
+//! why.
 
 use super::super::capture::hold::Hold;
 use super::super::turn::{Holds, Output, Runner, Sink, Talk, playback};
@@ -16,9 +18,11 @@ use std::time::Instant;
 
 /// Held speech is off once neither `cold` nor `warm` is left.
 pub(in crate::windows) struct Lazy<O, S> {
-    /// Before the first press: the talk key, and what opens the microphone.
-    cold: Option<(Keys, O)>,
-    /// After it: the stream, which captures until dropped, and its holds.
+    /// Opens the microphone.
+    open: O,
+    /// While the microphone is closed: the talk key.
+    cold: Option<Keys>,
+    /// While it is open: the stream, which captures until dropped, and its holds.
     warm: Option<(S, Held<Live>)>,
     /// Why neither is left.
     off: Option<VoiceOff>,
@@ -26,13 +30,13 @@ pub(in crate::windows) struct Lazy<O, S> {
 
 impl<O, S> Lazy<O, S>
 where
-    O: FnOnce() -> Result<Microphone<S>, MicError>,
+    O: FnMut() -> Result<Microphone<S>, MicError>,
 {
-    /// `open` runs at most once, on the thread that calls `tick`. That thread
-    /// waits for it, while key edges and their times queue in `keys`.
+    /// `open` runs on the thread that calls `tick`. That thread waits for it, while key edges and their times queue in `keys`.
     pub(in crate::windows) fn new(keys: Keys, open: O) -> Self {
         Self {
-            cold: Some((keys, open)),
+            open,
+            cold: Some(keys),
             warm: None,
             off: None,
         }
@@ -55,6 +59,16 @@ where
         {
             self.warm = None;
             self.off = Some(VoiceOff::Stopped);
+        }
+    }
+
+    /// Closes the microphone and waits for the next press.
+    fn close(&mut self) {
+        if let Some((stream, held)) = self.warm.take() {
+            drop(stream);
+            let mut keys = held.into_hands().into_keys();
+            keys.go_on();
+            self.cold = Some(keys);
         }
     }
 }
@@ -85,7 +99,7 @@ impl<T: Talk> Talk for Told<'_, T> {
 
 /// Opens the microphone and puts the talk key on it.
 fn connect<S>(
-    keys: Keys,
+    mut keys: Keys,
     open: impl FnOnce() -> Result<Microphone<S>, MicError>,
 ) -> Result<(S, Held<Live>), MicError> {
     let Microphone {
@@ -96,6 +110,7 @@ fn connect<S>(
         source,
     } = open()?;
     let hold = Hold::new(source, &hold_config(rate)).map_err(|_| MicError::Storage)?;
+    keys.stop_when_away();
     let live = Live::new(anchor, capture, keys, rate)
         .map_err(|_| MicError::Storage)?
         .opened_by_press();
@@ -104,7 +119,7 @@ fn connect<S>(
 
 impl<O, S> Voice for Lazy<O, S>
 where
-    O: FnOnce() -> Result<Microphone<S>, MicError>,
+    O: FnMut() -> Result<Microphone<S>, MicError>,
 {
     fn busy(&self) -> bool {
         self.warm.as_ref().is_some_and(|(_, held)| held.busy())
@@ -118,13 +133,13 @@ where
         now: Instant,
     ) -> Result<Option<Output>> {
         let (mut cut, mut told) = (false, false);
-        if let Some((keys, open)) = self.cold.take_if(|(keys, _)| keys.pressed(now)) {
+        if let Some(keys) = self.cold.take_if(|keys| keys.pressed(now)) {
             // Before the open, which can take long while the player already talks.
             cut = talk.press(runner, sink)?;
             // A game silences its reply only on the next pass, which the open delays.
             sink.clear().map_err(playback)?;
             told = true;
-            match connect(keys, open) {
+            match connect(keys, &mut self.open) {
                 Ok(warm) => self.warm = Some(warm),
                 Err(error) => {
                     crate::trace("hold.unsent", format_args!("reason={error:?}"));
@@ -140,18 +155,26 @@ where
             None => None,
         };
         self.close_stopped();
+        // A hold that was released before the key stopped counting is sent first.
+        if let Some((_, held)) = &self.warm
+            && held.hands().away()
+            && !held.busy()
+        {
+            self.close();
+        }
         Ok(output.or(cut.then_some(Output::Interrupted)))
     }
 
     fn discard(&mut self, now: Instant) {
-        // A press that nobody could take must not open the microphone later.
-        if let Some((keys, _)) = &mut self.cold {
-            while keys.edge(now).is_some() {}
-        }
         if let Some((_, held)) = &mut self.warm {
             held.discard(now);
         }
         self.close_stopped();
+        self.close();
+        // A press that nobody could take must not open the microphone later.
+        if let Some(keys) = &mut self.cold {
+            while keys.edge(now).is_some() {}
+        }
     }
 
     fn stopped(&self) -> bool {
