@@ -74,6 +74,8 @@ pub(in crate::windows) struct Reader<K> {
     /// Starts refused since the last read that was not allowed.
     refused: u8,
     down: bool,
+    /// An ambiguous batch needs an actual raw release before it can rearm.
+    blocked: bool,
     /// The key state has agreed that the key is down since `down` last became
     /// true. Until it does, it cannot say that a release was missed.
     seen_down: bool,
@@ -89,6 +91,7 @@ impl<K: Keyboard> Reader<K> {
             following: false,
             refused: 0,
             down: false,
+            blocked: false,
             seen_down: false,
             up_reads: 0,
         }
@@ -104,6 +107,7 @@ impl<K: Keyboard> Reader<K> {
     ) -> Option<Sample> {
         let before = Instant::now();
         let mut known = false;
+        let mut skipped = 0;
         let mut meant = allowed();
         if !meant {
             self.following = false;
@@ -127,46 +131,90 @@ impl<K: Keyboard> Reader<K> {
                 }
             }
         } else {
-            known = self.apply();
+            (known, skipped) = self.apply();
         }
         meant = meant && allowed();
         Some(Sample {
             eligible: known && meant,
             away: !meant,
             down: self.down,
+            skipped,
             before,
             after: Instant::now(),
         })
     }
 
-    /// Applies reports up to the first change of level, so each change gets a
-    /// read of its own and a release never merges with the next press. False
-    /// if keystrokes may be missing, as also when the key state says a key
-    /// believed down is up: the reports left are dropped and the level comes
-    /// from the key state.
-    fn apply(&mut self) -> bool {
+    /// A new down is provisional until all currently available reports have
+    /// been inspected. Established holds still return at their first release.
+    fn apply(&mut self) -> (bool, u8) {
+        if self.blocked {
+            while let Some(report) = self.keyboard.take() {
+                if report == Report::Up {
+                    self.blocked = false;
+                    self.down = false;
+                    self.seen_down = false;
+                    self.up_reads = 0;
+                    return (true, 0);
+                }
+            }
+            return (false, 0);
+        }
+        if self.down {
+            while let Some(report) = self.keyboard.take() {
+                match report {
+                    Report::Down => {}
+                    Report::Up => {
+                        self.down = false;
+                        self.seen_down = false;
+                        self.up_reads = 0;
+                        return (true, 0);
+                    }
+                    Report::Unknown => {
+                        self.drain();
+                        self.follow_key_state();
+                        return (false, 0);
+                    }
+                }
+            }
+            return (self.check_release(), 0);
+        }
+
+        let mut down = false;
+        let mut starts: u8 = 0;
+        let mut ended = false;
         while let Some(report) = self.keyboard.take() {
-            let down = match report {
-                Report::Down => true,
-                Report::Up => false,
+            match report {
+                Report::Down if !down => {
+                    down = true;
+                    starts = starts.saturating_add(1).min(2);
+                }
+                Report::Down => {}
+                Report::Up => {
+                    ended |= down;
+                    down = false;
+                }
                 Report::Unknown => {
                     self.drain();
-                    self.follow_key_state();
-                    return false;
+                    self.down = true;
+                    self.blocked = true;
+                    return (false, starts);
                 }
-            };
-            if down != self.down {
-                self.down = down;
-                self.seen_down = down && self.keyboard.held();
-                self.up_reads = 0;
-                return true;
             }
         }
-        self.check_release()
+        self.down = down;
+        self.seen_down = down && self.keyboard.held();
+        self.up_reads = 0;
+        if ended {
+            self.blocked = down;
+            (true, starts)
+        } else {
+            (true, 0)
+        }
     }
 
     /// Takes the level from the key state.
     fn follow_key_state(&mut self) {
+        self.blocked = false;
         self.down = self.keyboard.held();
         self.seen_down = self.down;
         self.up_reads = 0;

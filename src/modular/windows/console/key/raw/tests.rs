@@ -148,11 +148,20 @@ fn raw_input_is_on_only_while_allowed() {
 #[test]
 fn the_read_that_loses_permission_is_ineligible() {
     let mut run = Run::armed();
+    run.queue(&[Report::Down]);
     let mut answers = [true, false].into_iter();
-    assert!(!run.read_with(&mut || answers.next().unwrap()).eligible);
+    let sample = run.read_with(&mut || answers.next().unwrap());
+    assert!(!sample.eligible && sample.away);
+    assert!(run.edges.is_empty());
     assert!(run.keyboard().on);
     run.read(false);
     assert!(!run.keyboard().on);
+    run.read(true);
+    run.queue(&[Report::Up]);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(matches!(run.edges[..], [Edge::Press(_)]));
 }
 
 #[test]
@@ -241,16 +250,53 @@ fn a_key_down_at_the_start_needs_a_release_first() {
 }
 
 #[test]
-fn a_press_and_release_taken_in_together_take_two_reads() {
+fn a_press_and_release_taken_in_together_are_suppressed() {
     let mut run = Run::armed();
     run.queue(&[Report::Down, Report::Up]);
-    assert!(run.read(true).down);
-    assert!(!run.read(true).down);
-    assert!(
-        matches!(run.edges[..], [Edge::Press(press), Edge::Release(release)] if press == release),
-        "{:?}",
-        run.edges
-    );
+    let sample = run.read(true);
+    assert!(!sample.down);
+    assert_eq!(sample.skipped, 1);
+    assert!(run.keyboard().queue.is_empty());
+    assert!(run.edges.is_empty());
+}
+
+#[test]
+fn ambiguous_batches_need_a_raw_release_before_a_new_press() {
+    for blind in [false, true] {
+        for batch in [
+            vec![Report::Down, Report::Up, Report::Down],
+            vec![Report::Down, Report::Unknown],
+            vec![Report::Down, Report::Unknown, Report::Down],
+        ] {
+            let mut run = Run::armed();
+            run.keyboard().blind = blind;
+            run.queue(&batch);
+            assert!(run.read(true).skipped > 0);
+            assert!(run.keyboard().queue.is_empty());
+            for _ in 0..5 {
+                run.queue(&[Report::Down]);
+                run.read(true);
+                run.read(true);
+                assert!(run.edges.is_empty(), "{batch:?}");
+            }
+            run.queue(&[Report::Up]);
+            run.read(true);
+            run.queue(&[Report::Down]);
+            run.read(true);
+            assert!(matches!(run.edges[..], [Edge::Press(_)]), "{batch:?}");
+        }
+    }
+}
+
+#[test]
+fn repeated_downs_before_release_count_as_one_skipped_start() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down, Report::Down, Report::Down, Report::Up]);
+    let sample = run.read(true);
+    assert_eq!(sample.skipped, 1);
+    assert!(!sample.down);
+    assert!(run.edges.is_empty());
+    assert!(run.keyboard().queue.is_empty());
 }
 
 #[test]
@@ -276,8 +322,9 @@ fn repeats_while_held_make_one_press() {
     let mut run = Run::armed();
     run.queue(&[Report::Down, Report::Down, Report::Down]);
     assert!(run.read(true).down);
-    assert!(run.read(true).down);
     assert!(run.keyboard().queue.is_empty());
+    assert!(matches!(run.edges[..], [Edge::Press(_)]));
+    assert!(run.read(true).down);
     run.queue(&[Report::Down, Report::Down, Report::Up]);
     assert!(!run.read(true).down);
     assert!(

@@ -113,6 +113,7 @@ impl Keyboard {
                 eligible: grant.allows(now, front),
                 away: !grant.allows(now, front),
                 down: during(&self.down, self.at),
+                skipped: 0,
                 before: now,
                 after: now,
             };
@@ -189,6 +190,7 @@ fn rig(
                 eligible: false,
                 away: true,
                 down: false,
+                skipped: 0,
                 before: base,
                 after: base,
             };
@@ -573,13 +575,13 @@ fn the_microphone_closes_once_the_key_can_no_longer_be_read() {
     assert!(rig.speech.stopped() && rig.over());
 }
 
-/// Raw keyboard input that Windows refuses `refusals` times. Once it is on, Right Ctrl goes
-/// down and up.
+/// Raw keyboard input that Windows refuses `refusals` times, then holds Right Ctrl.
 #[derive(Default)]
 struct Raw {
     refusals: usize,
     on: bool,
     down: bool,
+    reads: u8,
 }
 
 impl raw::Keyboard for Raw {
@@ -591,6 +593,8 @@ impl raw::Keyboard for Raw {
 
     fn stop(&mut self) -> bool {
         self.on = false;
+        self.down = false;
+        self.reads = 0;
         true
     }
 
@@ -599,9 +603,16 @@ impl raw::Keyboard for Raw {
     }
 
     fn take(&mut self) -> Option<Report> {
-        self.down = self.on && !self.down;
-        let report = if self.down { Report::Down } else { Report::Up };
-        self.on.then_some(report)
+        if !self.on {
+            return None;
+        }
+        self.reads = self.reads.saturating_add(1);
+        if self.reads == 3 {
+            self.down = true;
+            Some(Report::Down)
+        } else {
+            None
+        }
     }
 }
 
@@ -751,6 +762,7 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
                         eligible: keys.counts(),
                         away: !keys.counts(),
                         down,
+                        skipped: 0,
                         before: now,
                         after: now,
                     }

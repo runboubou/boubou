@@ -10,6 +10,7 @@ fn sample(base: Instant, at: Duration, eligible: bool, down: bool) -> Sample {
         eligible,
         away: !eligible,
         down,
+        skipped: 0,
         before: base + at - us(10),
         after: base + at + us(10),
     }
@@ -55,10 +56,53 @@ impl Run {
             .iter()
             .filter_map(|key| match key {
                 Key::Edge(edge) => Some(*edge),
-                Key::Through(_) | Key::Away => None,
+                Key::Through(_) | Key::Away | Key::Skipped { .. } => None,
             })
             .collect()
     }
+}
+
+#[test]
+fn skipped_starts_update_history_at_their_time_and_stop_warm_consumers() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    assert!(link.send(Key::Skipped {
+        at: base + us(10),
+        multiple: true
+    }));
+    assert!(keys.edge(base).is_none());
+    assert_eq!(keys.previous(), None);
+    assert!(link.send(Key::Edge(Edge::Press(base + us(20)))));
+    assert!(matches!(keys.edge(base + us(20)), Some(Edge::Press(_))));
+    assert_eq!(keys.previous(), Some(base + us(10)));
+
+    keys.stop_when_away();
+    assert!(link.send(Key::Skipped {
+        at: base + us(30),
+        multiple: false
+    }));
+    assert!(link.send(Key::Edge(Edge::Press(base + us(40)))));
+    assert!(keys.edge(base + us(40)).is_none());
+    assert!(keys.away());
+    keys.go_on();
+    assert!(matches!(keys.edge(base + us(40)), Some(Edge::Press(_))));
+    assert_eq!(keys.previous(), Some(base + us(30)));
+}
+
+#[test]
+fn skipped_equal_stamps_invalidate_a_parked_press_without_deduplication() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    assert!(link.send(Key::Edge(Edge::Press(base))));
+    assert!(keys.pressed(base).is_some());
+    assert!(keys.pressed(base).is_some());
+    assert!(link.send(Key::Skipped {
+        at: base,
+        multiple: true
+    }));
+    assert!(link.send(Key::Edge(Edge::Press(base))));
+    assert!(keys.pressed(base).is_some());
+    assert_eq!(keys.previous(), Some(base));
 }
 
 fn press_release(edges: &[Edge]) -> (Instant, Instant) {
@@ -102,7 +146,7 @@ fn autorepeat_never_makes_edges() {
         .iter()
         .filter_map(|key| match key {
             Key::Through(at) => Some(*at),
-            Key::Edge(_) | Key::Away => None,
+            Key::Edge(_) | Key::Away | Key::Skipped { .. } => None,
         })
         .collect();
     assert_eq!(through.len(), 99);
@@ -188,6 +232,7 @@ fn a_stall_inside_a_read_while_down_is_lost() {
         eligible: true,
         away: false,
         down: true,
+        skipped: 0,
         before: previous + POLL,
         after: previous + POLL + MAX_GAP,
     });
@@ -293,6 +338,7 @@ fn watch_measures_the_gap_from_the_read_before() {
                 eligible: true,
                 away: false,
                 down,
+                skipped: 0,
                 before: base + Duration::from_millis(at),
                 after: base + Duration::from_millis(at + 10),
             })

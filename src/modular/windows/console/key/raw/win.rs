@@ -531,11 +531,15 @@ mod tests {
         assert!(seen.is_empty(), "{seen:?}");
 
         let right = Pressed::new(true);
-        thread::sleep(Duration::from_millis(50));
+        let seen = edges(&mut keys, Duration::from_secs(2));
+        assert!(matches!(seen[..], [Edge::Press(_)]), "{seen:?}");
+        let Edge::Press(press) = seen[0] else {
+            unreachable!()
+        };
         drop(right);
         let seen = edges(&mut keys, Duration::from_secs(2));
         assert!(
-            matches!(seen[..], [Edge::Press(press), Edge::Release(release)] if press <= release),
+            matches!(seen[..], [Edge::Release(release)] if press <= release),
             "{seen:?}"
         );
 

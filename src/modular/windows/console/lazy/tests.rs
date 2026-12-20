@@ -2,12 +2,14 @@ use super::super::super::playback::PlaybackError;
 use super::super::super::turn::{Conversation, FakeSink, Script};
 use super::super::clock::{Anchor, DEVICE_SLACK};
 use super::super::held::Edge;
+use super::super::key::raw::{Keyboard, Reader, Report};
 use super::super::key::{Gate, Key, Link, POLL, Sample, link};
 use super::super::packets::Capture;
 use super::*;
 use cpal::{InputStreamTimestamp, StreamInstant};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -355,6 +357,7 @@ fn a_slow_open_does_not_lose_the_hold() {
                 eligible: true,
                 away: false,
                 down: true,
+                skipped: 0,
                 before: at,
                 after: at,
             };
@@ -475,6 +478,137 @@ fn primed(warm: bool) -> (Rig, Reports) {
     }
     rig.mic.cleared.set(false);
     (rig, talk)
+}
+
+#[derive(Default)]
+struct RawScript(Rc<RefCell<VecDeque<Report>>>);
+
+impl Keyboard for RawScript {
+    fn start(&mut self) -> bool {
+        true
+    }
+    fn stop(&mut self) -> bool {
+        true
+    }
+    fn held(&self) -> bool {
+        false
+    }
+    fn take(&mut self) -> Option<Report> {
+        self.0.borrow_mut().pop_front()
+    }
+}
+
+struct RawPath {
+    reader: Reader<RawScript>,
+    queue: Rc<RefCell<VecDeque<Report>>>,
+    gate: Gate,
+    previous: Option<Instant>,
+}
+
+impl RawPath {
+    fn new() -> Self {
+        let keyboard = RawScript::default();
+        Self {
+            queue: Rc::clone(&keyboard.0),
+            reader: Reader::new(keyboard),
+            gate: Gate::new(),
+            previous: None,
+        }
+    }
+
+    fn read(&mut self, rig: &Rig, at: u64, reports: &[Report]) {
+        self.queue.borrow_mut().extend(reports);
+        let sample = self.reader.read(&mut || true).unwrap();
+        let sample = Sample {
+            before: rig.at(at),
+            after: rig.at(at),
+            ..sample
+        };
+        assert!(
+            self.gate
+                .step(sample, self.previous, &mut |key| rig.link.send(key))
+        );
+        self.previous = Some(sample.after);
+    }
+}
+
+#[test]
+fn rejected_raw_batches_do_not_open_or_interrupt_a_reply() {
+    for batch in [
+        vec![Report::Down, Report::Up],
+        vec![Report::Down, Report::Down, Report::Down, Report::Up],
+        vec![Report::Down, Report::Up, Report::Down],
+        vec![Report::Down, Report::Unknown],
+        vec![Report::Down, Report::Unknown, Report::Down],
+    ] {
+        let mut rig = plain();
+        let mut raw = RawPath::new();
+        raw.read(&rig, 0, &[]);
+        rig.tick(0);
+        raw.read(&rig, 4, &[]);
+        rig.tick(4);
+        rig.reply();
+        raw.read(&rig, 140, &batch);
+        assert_ne!(rig.tick(140), Some(Output::Interrupted), "{batch:?}");
+        assert_eq!(rig.mic.opens.get(), 0);
+        assert!(!rig.mic.cleared.get() && !rig.voice.busy());
+        assert!(rig.runner.sent.is_empty() && rig.runner.recordings.is_empty());
+    }
+}
+
+#[test]
+fn rejected_raw_batch_closes_a_warm_stream_before_a_fresh_press() {
+    for batch in [
+        vec![Report::Down, Report::Up],
+        vec![Report::Down, Report::Up, Report::Down],
+        vec![Report::Down, Report::Unknown],
+        vec![Report::Down, Report::Unknown, Report::Down],
+    ] {
+        let (mut rig, mut talk) = primed(true);
+        let mut raw = RawPath::new();
+        raw.read(&rig, 121, &[]);
+        rig.tick_with(&mut talk, 121);
+        raw.read(&rig, 125, &[]);
+        rig.tick_with(&mut talk, 125);
+        let (opens, presses) = (rig.mic.opens.get(), talk.presses);
+        raw.read(&rig, 140, &batch);
+        rig.tick_with(&mut talk, 140);
+        assert!(rig.mic.closed.get());
+        assert_eq!((rig.mic.opens.get(), talk.presses), (opens, presses));
+        assert!(!rig.mic.cleared.get() && !rig.voice.busy());
+        raw.read(&rig, 150, &[Report::Up]);
+        rig.tick_with(&mut talk, 150);
+        talk.seen.push(rig.at(160));
+        raw.read(&rig, 160, &[Report::Down]);
+        rig.tick_with(&mut talk, 160);
+        assert_eq!(
+            (rig.mic.opens.get(), talk.presses),
+            (opens + 1, presses + 1)
+        );
+    }
+}
+
+#[test]
+fn rejected_raw_history_prevents_an_ambiguous_delayed_claim() {
+    for warm in [false, true] {
+        for start in [80, 330] {
+            let (mut rig, mut talk) = primed(warm);
+            let mut raw = RawPath::new();
+            raw.read(&rig, 121, &[]);
+            rig.tick_with(&mut talk, 121);
+            raw.read(&rig, 125, &[]);
+            rig.tick_with(&mut talk, 125);
+            let presses = talk.presses;
+            raw.read(&rig, 140, &[Report::Down, Report::Up]);
+            rig.tick_with(&mut talk, 140);
+            raw.read(&rig, 345, &[Report::Down]);
+            rig.tick_with(&mut talk, 345);
+            talk.observations.push((rig.at(start), rig.at(396)));
+            raw.read(&rig, 400, &[]);
+            rig.tick_with(&mut talk, 400);
+            assert_eq!(talk.presses, presses + usize::from(start == 330));
+        }
+    }
 }
 
 #[test]
@@ -1174,6 +1308,32 @@ fn a_hold_released_just_before_leaving_is_still_sent() {
     rig.send(Key::Away);
     // Its last audio is still on the way.
     rig.tick(401);
+    assert!(rig.voice.busy() && !rig.mic.closed.get());
+    rig.record(390, 410);
+    rig.tick(415);
+    assert_eq!(rig.runner.recordings, [audio(1_760..6_383)]);
+    assert!(rig.mic.closed.get());
+}
+
+#[test]
+fn a_rejected_batch_keeps_the_previous_released_recording() {
+    let mut rig = plain();
+    let mut raw = RawPath::new();
+    raw.read(&rig, 0, &[]);
+    rig.tick(0);
+    raw.read(&rig, 4, &[]);
+    rig.tick(4);
+    raw.read(&rig, 100, &[Report::Down]);
+    rig.tick(100);
+    rig.record(110, 390);
+    for at in [196, 292, 388] {
+        raw.read(&rig, at, &[]);
+    }
+    raw.read(&rig, 400, &[]);
+    rig.tick(400);
+    raw.read(&rig, 401, &[Report::Up]);
+    raw.read(&rig, 402, &[Report::Down, Report::Up]);
+    rig.tick(402);
     assert!(rig.voice.busy() && !rig.mic.closed.get());
     rig.record(390, 410);
     rig.tick(415);
