@@ -50,7 +50,7 @@ pub struct Selection {
     pub offline: bool,
     /// Who speaks, when a pasted command names a voice.
     pub voice: Option<String>,
-    /// The language to talk in, when a pasted command names one.
+    /// The language to talk in, when the choice or a pasted command names one.
     pub language: Option<String>,
     /// What the device check found, for the startup checklist.
     pub check: Option<String>,
@@ -298,9 +298,15 @@ impl Device {
     }
 }
 
+/// The Mandarin conversation a Mac is offered: Whisper hears it and Qwen3-TTS speaks it.
+const MANDARIN: &str = "qwen3-tts:0.6b-customvoice-whisper";
+
 struct Setup {
     model: Model,
+    /// "Name / voice / LLM", or a Liquid voice's name.
     voice: &'static str,
+    /// What `--language` names. None talks in English.
+    language: Option<&'static str>,
     memory: u64,
     resources: modular::Requirements,
     recommended_memory_gib: u64,
@@ -310,6 +316,7 @@ impl Setup {
     fn liquid(profile: &'static Profile, cache: &Path) -> Result<Self> {
         Ok(Self {
             model: Model::Liquid(profile),
+            language: None,
             voice: if profile.id == profiles::OMNI.id {
                 "Liquid Omni 2.17B"
             } else {
@@ -327,14 +334,48 @@ impl Setup {
         })
     }
 
-    /// The picker row: catalogue labels read "Name / voice / LLM".
+    fn packaged(
+        id: &'static str,
+        voice: &'static str,
+        language: Option<&'static str>,
+        recommended_memory_gib: u64,
+        resources: modular::Requirements,
+    ) -> Result<Self> {
+        let model = Model::Modular(id);
+        Ok(Self {
+            model,
+            voice,
+            language,
+            memory: model
+                .memory_gib()
+                .context("No memory estimate for this voice")?
+                * GIB,
+            resources,
+            recommended_memory_gib,
+        })
+    }
+
+    /// What choosing this starts. `check` is what the device check found.
+    fn selection(&self, check: String) -> Selection {
+        Selection {
+            model: self.model,
+            offline: false,
+            voice: None,
+            language: self.language.map(Into::into),
+            check: Some(check),
+        }
+    }
+
+    /// The picker row.
     fn row(&self) -> Row {
         let mut label = self.voice.split(" / ");
         let name = label.next().unwrap_or(self.voice).to_owned();
         let rest: Vec<_> = label.collect();
+        // A Whisper entry has its English preset's other parts.
+        let id = self.model.id();
         let preset = profiles::presets()
             .iter()
-            .find(|preset| preset.id == self.model.id());
+            .find(|preset| preset.id == id.strip_suffix("-whisper").unwrap_or(id));
         let detail = if preset.is_some() {
             rest.join(" · ")
         } else {
@@ -342,8 +383,36 @@ impl Setup {
         };
         let pipeline = preset.map_or_else(
             || "one model hears, thinks and speaks".to_owned(),
-            |preset| format!("{} → {} → {}", preset.stt, preset.llm, preset.tts),
+            |preset| {
+                let stt = if modular::whisper(id) {
+                    "whisper-large-v3-turbo"
+                } else {
+                    preset.stt
+                };
+                format!("{stt} → {} → {}", preset.llm, preset.tts)
+            },
         );
+        let mut command = format!("{} run {id}", update::program());
+        if let Some(language) = self.language {
+            command.push_str(&format!(" --language {language}"));
+        }
+        let speaks = if self.language.is_some() {
+            "Mandarin"
+        } else {
+            "English"
+        };
+        let mut about = vec![
+            format!(
+                "Needs about {:.0} GiB memory (estimate) · {} GiB {COMPUTER} or larger · {} free disk",
+                self.memory as f64 / GIB as f64,
+                self.recommended_memory_gib,
+                tui::gb(self.resources.disk)
+            ),
+            format!("{speaks} · {pipeline}"),
+        ];
+        if preset.is_some() && cfg!(target_os = "linux") {
+            about.push("Runs on the NVIDIA GPU, with about 8 GB of its memory".into());
+        }
         Row {
             name,
             detail,
@@ -352,16 +421,8 @@ impl Setup {
             } else {
                 tui::gb(self.resources.download)
             },
-            command: Some(format!("{} run {}", update::program(), self.model.id())),
-            about: vec![
-                format!(
-                    "Needs about {:.0} GiB memory (estimate) · {} GiB {COMPUTER} or larger · {} free disk",
-                    self.memory as f64 / GIB as f64,
-                    self.recommended_memory_gib,
-                    tui::gb(self.resources.disk)
-                ),
-                format!("English · {pipeline}"),
-            ],
+            command: Some(command),
+            about,
         }
     }
 }
@@ -417,6 +478,49 @@ fn more_voices() -> Row {
         ],
         ..Row::action(&format!("More voices at {LIBRARY}"))
     }
+}
+
+/// The packaged conversations to offer, with why others are missing. `supported` is whether this
+/// computer can run the packaged runner at all, which a Linux computer may not.
+fn packaged_setups(
+    linux: bool,
+    supported: Result<()>,
+    requirements: impl Fn(&str) -> Result<modular::Requirements>,
+) -> (Vec<Setup>, Option<String>) {
+    if let Err(error) = supported {
+        return (
+            Vec::new(),
+            Some(format!("More voices are unavailable: {error}")),
+        );
+    }
+    let mut offers: Vec<_> = profiles::presets()
+        .iter()
+        .filter(|preset| preset.guided && (!linux || profiles::on_linux(preset.id)))
+        .map(|preset| (preset.id, preset.label, None, preset.recommended_memory_gib))
+        .collect();
+    // The Linux runner hears no Mandarin.
+    if !linux {
+        offers.push((
+            MANDARIN,
+            "Mandarin Qwen 0.6B / Vivian voice / Qwen 4B",
+            Some("zh"),
+            16,
+        ));
+    }
+    let (mut setups, mut missing) = (Vec::new(), None);
+    for (id, label, language, recommended) in offers {
+        let setup = requirements(id)
+            .and_then(|resources| Setup::packaged(id, label, language, recommended, resources));
+        match setup {
+            Ok(setup) => setups.push(setup),
+            Err(error) => {
+                missing.get_or_insert(format!(
+                    "Some packaged voices are unavailable: {label}: {error}"
+                ));
+            }
+        }
+    }
+    (setups, missing)
 }
 
 fn available_setups<'a>(device: &Device, setups: &'a [Setup]) -> Vec<&'a Setup> {
@@ -576,21 +680,15 @@ pub fn start(cache: &Path) -> Result<Choice> {
             Setup::liquid(&profiles::DEFAULT, cache)?,
             Setup::liquid(&profiles::OMNI, cache)?,
         ];
-        let mut unavailable = Vec::new();
-        // On Linux the packaged voices need an NVIDIA GPU: the model library has their commands.
-        if cfg!(target_os = "macos") && modular::packaged() {
-            for preset in profiles::presets().iter().filter(|preset| preset.guided) {
-                match modular::requirements(preset.id, cache) {
-                    Ok(resources) => setups.push(Setup {
-                        model: Model::Modular(preset.id),
-                        voice: preset.label,
-                        memory: preset.memory_gib * GIB,
-                        resources,
-                        recommended_memory_gib: preset.recommended_memory_gib,
-                    }),
-                    Err(error) => unavailable.push(format!("{}: {error}", preset.label)),
-                }
-            }
+        let mut unavailable = None;
+        if modular::packaged() {
+            let linux = cfg!(target_os = "linux");
+            // A Mac's own check of each voice names the macOS version it needs.
+            let supported = if linux { modular::supported() } else { Ok(()) };
+            let (packaged, missing) =
+                packaged_setups(linux, supported, |id| modular::requirements(id, cache));
+            setups.extend(packaged);
+            unavailable = missing;
         }
         let mut details = device.summary();
         let choices = available_setups(&device, &setups);
@@ -598,13 +696,11 @@ pub fn start(cache: &Path) -> Result<Choice> {
             if let Err(error) = device.check(&setups[0]) {
                 details.push(error.to_string());
             }
-            format!("No English voice fits this {COMPUTER} right now")
+            format!("No voice fits this {COMPUTER} right now")
         } else {
             format!("Choose a voice for this {COMPUTER}")
         };
-        if let Some(error) = unavailable.first() {
-            details.push(format!("Some packaged voices are unavailable: {error}"));
-        }
+        details.extend(unavailable);
         let mut rows: Vec<_> = choices.iter().map(|setup| setup.row()).collect();
         if choices.is_empty() {
             rows.push(Row::action("Check again"));
@@ -652,13 +748,7 @@ pub fn start(cache: &Path) -> Result<Choice> {
             continue;
         }
         let device = device?;
-        return Ok(Choice::Talk(Selection {
-            model: setup.model,
-            offline: false,
-            voice: None,
-            language: None,
-            check: Some(device.fit(setup.memory)),
-        }));
+        return Ok(Choice::Talk(setup.selection(device.fit(setup.memory))));
     }
 }
 
@@ -693,6 +783,25 @@ pub fn explain_failure(error: anyhow::Error) -> anyhow::Error {
 
 extern "C" fn interrupt(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+/// The details, each on a line of its own and cut to `columns`. `spare` more lines go to the
+/// long ones, the last first: it says what is wrong.
+fn wrap_details(details: &[String], columns: usize, mut spare: usize) -> Vec<String> {
+    let mut shown: Vec<_> = details
+        .iter()
+        .rev()
+        .map(|detail| {
+            let mut lines = tui::wrap(detail, columns);
+            let room = lines.len().min(1 + spare);
+            spare -= room - 1;
+            let rest = lines.split_off(room - 1).join(" ");
+            lines.push(tui::fit(&rest, columns));
+            lines
+        })
+        .collect();
+    shown.reverse();
+    shown.concat()
 }
 
 struct Screen {
@@ -789,9 +898,10 @@ impl Screen {
             |room| {
                 std::iter::once(format!("{BOLD}{}", tui::fit(title, room)))
                     .chain(
-                        details
+                        // Below 22 lines, the list and the run box need them all.
+                        wrap_details(details, room, size.1.saturating_sub(21).min(4).into())
                             .iter()
-                            .map(|detail| format!("{DIM}{}", tui::fit(detail, room))),
+                            .map(|line| format!("{DIM}{line}")),
                     )
                     .collect()
             },
@@ -883,8 +993,9 @@ impl Screen {
         }
     }
 
-    /// The run line under the list, styled like a command with a button.
-    fn confirm_box(&self, row: &Row, width: usize, hover: bool) -> [String; 3] {
+    /// The run line under the list, styled like a command with a button. A command too long for
+    /// the line goes on below, so that it is shown whole.
+    fn confirm_box(&self, row: &Row, width: usize, hover: bool) -> Vec<String> {
         let inner = width.saturating_sub(8);
         let (prompt, text, button) = match &row.command {
             Some(command) => ("$ ", command.as_str(), " Run locally ↵ "),
@@ -892,20 +1003,27 @@ impl Screen {
         };
         let button_width = tui::width(button);
         let text_width = inner.saturating_sub(button_width + 2 + prompt.len());
-        let text = tui::pad(text, text_width);
-        // Reverse video follows the theme: a light button on dark terminals and vice versa.
-        let button = format!("{BOLD}{REVERSE}{button}{RESET}");
-        let text = if hover {
-            format!("{BOLD}{text}{RESET}")
-        } else {
-            text
-        };
         let rule = "─".repeat(inner + 2);
-        [
-            format!("  {DIM}╭{rule}╮"),
-            format!("  {DIM}│{RESET} {DIM}{prompt}{RESET}{text}  {button} {DIM}│"),
-            format!("  {DIM}╰{rule}╯"),
-        ]
+        let mut lines = vec![format!("  {DIM}╭{rule}╮")];
+        for (i, text) in tui::wrap(text, text_width).iter().enumerate() {
+            let text = tui::pad(text, text_width);
+            let text = if hover {
+                format!("{BOLD}{text}{RESET}")
+            } else {
+                text
+            };
+            // Reverse video follows the theme: a light button on dark terminals and vice versa.
+            let (prompt, button) = if i == 0 {
+                (prompt, format!("{BOLD}{REVERSE}{button}{RESET}"))
+            } else {
+                (&"  "[..prompt.len()], " ".repeat(button_width))
+            };
+            lines.push(format!(
+                "  {DIM}│{RESET} {DIM}{prompt}{RESET}{text}  {button} {DIM}│"
+            ));
+        }
+        lines.push(format!("  {DIM}╰{rule}╯"));
+        lines
     }
 
     fn draw(
@@ -928,7 +1046,8 @@ impl Screen {
         let text = width.saturating_sub(4);
         let about = &rows[selected].about;
         // Header, title, blanks, the action gap, the about block, the run box and the footer.
-        let fixed = y + 2 + about.len() as u16 + 1 + 3 + 2;
+        let confirm = self.confirm_box(&rows[selected], width, confirm_hover);
+        let fixed = y + 2 + about.len() as u16 + 1 + confirm.len() as u16 + 2;
         let visible = (height.saturating_sub(fixed) as usize).max(1);
         let offset = selected / visible * visible;
         let voices = || rows.iter().filter(|row| row.command.is_some());
@@ -958,8 +1077,8 @@ impl Screen {
         if !about.is_empty() {
             self.put(&mut out, height, &mut y, "")?;
         }
-        hits.confirm = Some((y, y + 2));
-        for line in self.confirm_box(&rows[selected], width, confirm_hover) {
+        hits.confirm = Some((y, y + confirm.len() as u16 - 1));
+        for line in confirm {
             self.put(&mut out, height, &mut y, &line)?;
         }
         let mut keys = String::from("↑↓ choose  ↵ ");
@@ -1164,27 +1283,22 @@ mod tests {
         }
     }
 
+    fn needs() -> modular::Requirements {
+        modular::Requirements {
+            min_macos: (15, 0, 0),
+            download: GIB,
+            disk: GIB,
+        }
+    }
+
     fn catalog_setups() -> Vec<Setup> {
         let mut setups = vec![
             Setup::liquid(&profiles::DEFAULT, Path::new("/nonexistent-boubou-cache")).unwrap(),
             Setup::liquid(&profiles::OMNI, Path::new("/nonexistent-boubou-cache")).unwrap(),
         ];
-        setups.extend(
-            profiles::presets()
-                .iter()
-                .filter(|preset| preset.guided)
-                .map(|preset| Setup {
-                    model: Model::Modular(preset.id),
-                    voice: preset.label,
-                    memory: preset.memory_gib * GIB,
-                    resources: modular::Requirements {
-                        min_macos: (15, 0, 0),
-                        download: GIB,
-                        disk: GIB,
-                    },
-                    recommended_memory_gib: preset.recommended_memory_gib,
-                }),
-        );
+        let (packaged, missing) = packaged_setups(false, Ok(()), |_| Ok(needs()));
+        assert_eq!(missing, None);
+        setups.extend(packaged);
         setups
     }
 
@@ -1216,10 +1330,120 @@ mod tests {
                     "qwen3-tts:0.6b-customvoice",
                     "pocket-tts:english_2026-10",
                     "phonon:31m-en",
+                    MANDARIN,
                 ]
             };
             assert_eq!(actual, expected, "{total} GiB");
         }
+    }
+
+    #[test]
+    fn a_mac_is_offered_mandarin_with_the_command_that_starts_it() {
+        let setups = catalog_setups();
+        let mandarin: Vec<_> = setups
+            .iter()
+            .filter(|setup| setup.language.is_some())
+            .collect();
+        let [setup] = mandarin[..] else {
+            panic!("One Mandarin choice expected")
+        };
+        let row = setup.row();
+        assert_eq!(row.name, "Mandarin Qwen 0.6B");
+        let command = row.command.unwrap();
+        assert!(command.ends_with("boubou run qwen3-tts:0.6b-customvoice-whisper --language zh"));
+        assert!(
+            row.about[1].starts_with("Mandarin · whisper-large-v3-turbo → "),
+            "{}",
+            row.about[1]
+        );
+        // The choice starts what the row's command does.
+        let chosen = setup.selection(String::new());
+        assert_eq!((chosen.offline, &chosen.voice), (false, &None));
+        let (model, voice) = chosen
+            .model
+            .voiced(None, chosen.language.as_deref(), Path::new("/missing"))
+            .unwrap();
+        assert_eq!(model.id(), MANDARIN);
+        assert_eq!(voice, Some(("Vivian".into(), "Chinese")));
+        assert!(profiles::catalog().profiles.contains(&MANDARIN));
+        // The others still talk in English.
+        let english = setups[2].row();
+        assert!(!english.command.unwrap().contains("--language"));
+        assert_eq!(setups[2].selection(String::new()).language, None);
+        assert!(english.about[1].starts_with("English · parakeet-tdt-0.6b-v3 → "));
+    }
+
+    #[test]
+    fn the_run_box_shows_a_long_command_whole() {
+        let screen = Screen {
+            signals: Vec::new(),
+            paint: Paint::detect(),
+            update_notice: None,
+        };
+        let mandarin = "npx boubou@beta run qwen3-tts:0.6b-customvoice-whisper --language zh";
+        for (command, lines) in [("boubou run pocket-tts:english_2026-10", 3), (mandarin, 4)] {
+            let row = Row {
+                command: Some(command.into()),
+                ..Row::action("")
+            };
+            let shown = screen.confirm_box(&row, 80, false);
+            assert_eq!(shown.len(), lines);
+            assert!(!shown.concat().contains('…'), "{shown:?}");
+            for word in command.split(' ') {
+                assert!(shown.concat().contains(word), "{word}: {shown:?}");
+            }
+            assert_eq!(shown.concat().matches("Run locally").count(), 1);
+        }
+        std::mem::forget(screen); // It never entered the terminal.
+    }
+
+    #[test]
+    fn a_long_reason_takes_only_the_spare_lines() {
+        let details = ["short".to_owned(), "one two three four five six".to_owned()];
+        assert_eq!(wrap_details(&details, 9, 0), ["short", "one two …"]);
+        assert_eq!(
+            wrap_details(&details, 9, 2),
+            ["short", "one two", "three", "four fiv…"]
+        );
+        assert_eq!(
+            wrap_details(&details, 9, 9),
+            ["short", "one two", "three", "four five", "six"]
+        );
+        // The last one gets the lines first.
+        let details = ["one two three".to_owned(), "four five six".to_owned()];
+        assert_eq!(
+            wrap_details(&details, 9, 1),
+            ["one two …", "four five", "six"]
+        );
+    }
+
+    #[test]
+    fn linux_is_offered_the_packaged_english_voices_its_runner_has() {
+        let (setups, missing) = packaged_setups(true, Ok(()), |_| Ok(needs()));
+        let ids: Vec<_> = setups.iter().map(|setup| setup.model.id()).collect();
+        assert_eq!(ids, ["pocket-tts:english_2026-10", "phonon:31m-en"]);
+        assert_eq!(missing, None);
+        assert!(setups.iter().all(|setup| setup.language.is_none()));
+    }
+
+    #[test]
+    fn missing_packaged_voices_say_why() {
+        let (setups, missing) = packaged_setups(true, Err(anyhow::anyhow!("No driver.")), |_| {
+            panic!("An unsupported computer needs no estimate")
+        });
+        assert!(setups.is_empty());
+        assert_eq!(missing.unwrap(), "More voices are unavailable: No driver.");
+        // One broken voice leaves the others, and the first reason is shown.
+        let (setups, missing) = packaged_setups(false, Ok(()), |id| {
+            ensure!(id.starts_with("qwen3-tts:"), "Cannot read {id}.");
+            Ok(needs())
+        });
+        let ids: Vec<_> = setups.iter().map(|setup| setup.model.id()).collect();
+        assert_eq!(ids, ["qwen3-tts:0.6b-customvoice", MANDARIN]);
+        assert_eq!(
+            missing.unwrap(),
+            "Some packaged voices are unavailable: Pocket TTS English / Alba voice / Qwen 4B: Cannot read pocket-tts:english_2026-10."
+        );
     }
 
     #[test]
@@ -1260,7 +1484,7 @@ mod tests {
             available: 15 * GIB,
             disk: 100 * GIB,
         };
-        assert_eq!(available_setups(&device, &setups).len(), 5);
+        assert_eq!(available_setups(&device, &setups).len(), 6);
         device.available = 11 * GIB;
         let choices = available_setups(&device, &setups);
         assert_eq!(
@@ -1436,6 +1660,7 @@ mod tests {
         let setup = Setup {
             model: Model::Modular("qwen3-tts:0.6b-customvoice"),
             voice: "Qwen / Aiden",
+            language: None,
             recommended_memory_gib: 16,
             memory: 12 * GIB,
             resources: modular::Requirements {
