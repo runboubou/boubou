@@ -5,7 +5,7 @@
 //! injected.
 
 use super::super::{Link, watch};
-use super::{CONTROL, Keyboard, Reader, Report, decode};
+use super::{CONTROL, Keyboard, Message, Reader, Report, decode};
 use std::cell::Cell;
 use std::io;
 use std::mem;
@@ -185,19 +185,17 @@ impl Keyboard for Window {
         unsafe { GetAsyncKeyState(i32::from(right_ctrl())) < 0 }
     }
 
-    fn take(&mut self) -> Option<Report> {
-        loop {
-            // Looking for a message also runs the procedure for sent ones.
-            let next = message();
-            // Keystrokes may be missing. A report taken in with the change is
-            // dropped with the rest.
-            if CHANGED.replace(false) {
-                return Some(Report::Unknown);
-            }
-            if let Some(report) = next? {
-                return Some(report);
-            }
+    fn take(&mut self) -> Option<Message> {
+        // Looking for a message also runs the procedure for sent ones.
+        let next = message();
+        let changed = CHANGED.replace(false);
+        if !changed && next.is_none() {
+            return None;
         }
+        Some(Message {
+            changed,
+            report: next.flatten(),
+        })
     }
 }
 
@@ -492,8 +490,12 @@ mod tests {
             // Let the gate see the key up.
             thread::sleep(Duration::from_millis(200));
             let right = Pressed::new(true);
-            let seen = edges(&mut keys, Duration::from_millis(500));
-            assert!(matches!(seen[..], [Edge::Press(_)]), "{seen:?}");
+            let mut seen = None;
+            assert!(until(|| {
+                seen = keys.edge(Instant::now());
+                seen.is_some()
+            }));
+            assert!(matches!(seen, Some(Edge::Press(_))), "{seen:?}");
             // SAFETY: the window lives until the key thread is joined, and the
             // message carries no pointers.
             unsafe {
@@ -531,11 +533,19 @@ mod tests {
         assert!(seen.is_empty(), "{seen:?}");
 
         let right = Pressed::new(true);
-        thread::sleep(Duration::from_millis(50));
+        let mut seen = None;
+        assert!(until(|| {
+            seen = keys.edge(Instant::now());
+            seen.is_some()
+        }));
+        assert!(matches!(seen, Some(Edge::Press(_))), "{seen:?}");
+        let Some(Edge::Press(press)) = seen else {
+            unreachable!()
+        };
         drop(right);
         let seen = edges(&mut keys, Duration::from_secs(2));
         assert!(
-            matches!(seen[..], [Edge::Press(press), Edge::Release(release)] if press <= release),
+            matches!(seen[..], [Edge::Release(release)] if press <= release),
             "{seen:?}"
         );
 

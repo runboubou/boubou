@@ -31,6 +31,8 @@ pub(in crate::windows) fn read() -> Sample {
         eligible,
         away: !eligible,
         down,
+        skipped: 0,
+        pending: None,
         before,
         after,
     }

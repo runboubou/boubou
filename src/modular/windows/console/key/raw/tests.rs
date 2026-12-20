@@ -7,7 +7,7 @@ use std::time::Duration;
 /// A keyboard whose reports the test queues.
 #[derive(Default)]
 struct Script {
-    queue: VecDeque<Report>,
+    queue: VecDeque<Message>,
     held: bool,
     /// The key state never shows Right Ctrl, as when a layout gives its scan
     /// code another virtual key.
@@ -36,7 +36,7 @@ impl Keyboard for Script {
         self.held && !self.blind
     }
 
-    fn take(&mut self) -> Option<Report> {
+    fn take(&mut self) -> Option<Message> {
         self.queue.pop_front()
     }
 }
@@ -77,7 +77,9 @@ impl Run {
     /// Queues reports, with the key state following the last press or release.
     fn queue(&mut self, reports: &[Report]) {
         let keyboard = self.keyboard();
-        keyboard.queue.extend(reports);
+        keyboard
+            .queue
+            .extend(reports.iter().copied().map(Into::into));
         if let Some(last) = reports.iter().rfind(|&&report| report != Report::Unknown) {
             keyboard.held = *last == Report::Down;
         }
@@ -103,9 +105,307 @@ impl Run {
             }
             true
         }));
-        self.previous = Some(sample.after);
+        if sample.pending.is_none() || sample.away {
+            self.previous = Some(sample.after);
+        }
         sample
     }
+}
+
+#[test]
+fn budget_requires_real_exhaustion_before_admitting_a_hold() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down; MESSAGES_PER_READ]);
+    let previous = run.previous;
+    let sample = run.read(true);
+    assert_eq!(sample.pending, Some(false));
+    assert_eq!(run.previous, previous);
+    assert!(run.edges.is_empty());
+    assert_eq!(run.read(true).pending, None);
+    assert!(matches!(run.edges.as_slice(), [Edge::Press(_)]));
+}
+
+#[test]
+fn pending_press_with_queued_release_never_counts() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down; MESSAGES_PER_READ]);
+    run.queue(&[Report::Up]);
+    assert!(run.read(true).pending.is_some());
+    assert!(run.edges.is_empty());
+    let sample = run.read(true);
+    assert_eq!(sample.skipped, 1);
+    assert!(run.edges.is_empty());
+}
+
+#[test]
+fn witnessed_hold_resynchronizes_after_registration_loss() {
+    for first_denied in [false, true] {
+        for held_across in [false, true] {
+            for refuse_stop in [false, true] {
+                let mut run = Run::armed();
+                run.queue(&[Report::Down]);
+                if first_denied {
+                    let mut permissions = [true, false].into_iter();
+                    assert!(run.read_with(&mut || permissions.next().unwrap()).away);
+                } else {
+                    run.read(true);
+                    assert!(matches!(run.edges[..], [Edge::Press(_)]));
+                }
+                run.keyboard().refuse_stop = refuse_stop;
+                run.read(false);
+                run.keyboard().held = held_across;
+                let registered = run.read(true);
+                assert_eq!(registered.down, held_across);
+                assert!(!registered.eligible);
+                run.read(true);
+                run.edges.clear();
+                if held_across {
+                    run.queue(&[Report::Down]);
+                    run.read(true);
+                    assert!(run.edges.is_empty());
+                    run.queue(&[Report::Up]);
+                    run.read(true);
+                }
+                run.queue(&[Report::Down]);
+                run.read(true);
+                assert!(
+                    matches!(run.edges[..], [Edge::Press(_)]),
+                    "first_denied: {first_denied}, held_across: {held_across}, refuse_stop: {refuse_stop}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn witnessed_pending_hold_resynchronizes_after_registration_loss() {
+    for chunks in 1..=3 {
+        for held_across in [false, true] {
+            for deny_after_read in [false, true] {
+                let mut run = Run::armed();
+                run.queue(&[Report::Down]);
+                run.read(true);
+                run.edges.clear();
+                run.queue(&vec![Report::Down; MESSAGES_PER_READ * chunks]);
+                for _ in 1..chunks {
+                    assert!(run.read(true).pending.is_some());
+                }
+                if deny_after_read {
+                    let mut permissions = [true, false].into_iter();
+                    assert!(run.read_with(&mut || permissions.next().unwrap()).away);
+                } else {
+                    assert!(run.read(true).pending.is_some());
+                    run.read(false);
+                }
+                run.keyboard().held = held_across;
+                run.read(false);
+                run.read(true);
+                run.read(true);
+                run.edges.clear();
+                if held_across {
+                    run.queue(&[Report::Down]);
+                    run.read(true);
+                    assert!(run.edges.is_empty());
+                    run.queue(&[Report::Up]);
+                    run.read(true);
+                }
+                run.queue(&[Report::Down]);
+                run.read(true);
+                assert!(matches!(run.edges[..], [Edge::Press(_)]));
+            }
+        }
+    }
+}
+
+#[test]
+fn early_loss_in_established_multichunk_scan_loses_once() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down]);
+    run.read(true);
+    run.edges.clear();
+    run.queue(&[Report::Unknown]);
+    run.queue(&[Report::Down; MESSAGES_PER_READ * 2]);
+    assert_eq!(run.read(true).pending, Some(true));
+    assert!(matches!(run.edges[..], [Edge::Lost]));
+    assert_eq!(run.read(true).pending, Some(true));
+    run.read(true);
+    assert!(matches!(run.edges[..], [Edge::Lost]));
+}
+
+#[test]
+fn guarded_discard_requires_release_after_loss() {
+    for chunks in 0..=2 {
+        for mode in 0..=4 {
+            let mut run = Run::armed();
+            run.keyboard().blind = true;
+            run.queue(&[Report::Down; MESSAGES_PER_READ]);
+            let mut permissions = [true, false].into_iter();
+            run.read_with(&mut || permissions.next().unwrap());
+            run.queue(&[Report::Up]);
+            run.queue(&vec![Report::Unknown; chunks * MESSAGES_PER_READ]);
+            run.keyboard().queue.push_back(Message {
+                changed: mode != 0,
+                report: match mode {
+                    0 => Some(Report::Unknown),
+                    1 => None,
+                    2 => Some(Report::Up),
+                    3 => Some(Report::Down),
+                    _ => Some(Report::Unknown),
+                },
+            });
+            if mode == 4 {
+                run.queue(&[Report::Up]);
+            }
+            for _ in 0..4 {
+                run.read(false);
+            }
+            run.read(true);
+            run.read(true);
+            run.queue(&[Report::Down]);
+            run.read(true);
+            let released = mode == 2 || mode == 4;
+            assert_eq!(
+                !run.edges.is_empty(),
+                released,
+                "chunks: {chunks}, mode: {mode}"
+            );
+            run.queue(&[Report::Up]);
+            run.read(true);
+            run.edges.clear();
+            run.queue(&[Report::Down]);
+            run.read(true);
+            assert!(matches!(run.edges[..], [Edge::Press(_)]));
+        }
+    }
+}
+
+#[test]
+fn denied_pending_or_ambiguous_holds_require_a_raw_release() {
+    for blind in [false, true] {
+        for pending in [false, true] {
+            let mut run = Run::armed();
+            run.keyboard().blind = blind;
+            if pending {
+                run.queue(&[Report::Down; MESSAGES_PER_READ]);
+                let mut permissions = [true, false].into_iter();
+                assert!(run.read_with(&mut || permissions.next().unwrap()).away);
+            } else {
+                run.queue(&[Report::Down, Report::Unknown]);
+                run.read(true);
+                run.read(false);
+            }
+            run.keyboard().held = false;
+            run.read(false);
+            run.read(true);
+            run.read(true);
+            run.queue(&[Report::Down]);
+            run.read(true);
+            assert!(run.edges.is_empty(), "blind: {blind}, pending: {pending}");
+            run.queue(&[Report::Up]);
+            run.read(true);
+            run.queue(&[Report::Down]);
+            run.read(true);
+            assert!(
+                matches!(run.edges[..], [Edge::Press(_)]),
+                "blind: {blind}, pending: {pending}"
+            );
+        }
+    }
+}
+
+#[test]
+fn denial_invalidates_a_pending_blind_hold() {
+    let mut run = Run::armed();
+    run.keyboard().blind = true;
+    run.queue(&[Report::Down; MESSAGES_PER_READ]);
+    let mut permissions = [true, false].into_iter();
+    assert!(run.read_with(&mut || permissions.next().unwrap()).away);
+    run.read(false);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(run.edges.is_empty());
+    run.queue(&[Report::Up]);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(matches!(run.edges.as_slice(), [Edge::Press(_)]));
+}
+
+#[test]
+fn discarded_release_and_new_down_still_require_a_release() {
+    let mut run = Run::armed();
+    run.keyboard().blind = true;
+    run.queue(&[Report::Down; MESSAGES_PER_READ]);
+    let mut permissions = [true, false].into_iter();
+    run.read_with(&mut || permissions.next().unwrap());
+    run.queue(&[Report::Up, Report::Down]);
+    run.read(false);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(run.edges.is_empty());
+    run.queue(&[Report::Up]);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(matches!(run.edges.as_slice(), [Edge::Press(_)]));
+}
+
+#[test]
+fn idle_discarded_change_does_not_latch() {
+    let mut run = Run::new();
+    run.keyboard().queue.push_back(Message {
+        changed: true,
+        report: None,
+    });
+    run.read(false);
+    run.read(true);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(matches!(run.edges[..], [Edge::Press(_)]));
+}
+
+#[test]
+fn unrelated_and_coincident_messages_are_scanned_in_order() {
+    struct Messages(VecDeque<Message>);
+    impl Keyboard for Messages {
+        fn start(&mut self) -> bool {
+            true
+        }
+        fn stop(&mut self) -> bool {
+            true
+        }
+        fn held(&self) -> bool {
+            false
+        }
+        fn take(&mut self) -> Option<Message> {
+            self.0.pop_front()
+        }
+    }
+
+    let mut reader = Reader::new(Messages(VecDeque::new()));
+    reader.read(&mut || true).unwrap();
+    reader.read(&mut || true).unwrap();
+    reader.keyboard.0.extend([
+        Report::Down.into(),
+        Message {
+            changed: false,
+            report: None,
+        },
+        Message {
+            changed: true,
+            report: Some(Report::Up),
+        },
+    ]);
+    let sample = reader.read(&mut || true).unwrap();
+    assert!(sample.eligible);
+    assert!(!sample.down);
+    assert_eq!(sample.skipped, 1);
+    reader.keyboard.0.push_back(Report::Down.into());
+    let next = reader.read(&mut || true).unwrap();
+    assert!(next.eligible && next.down);
 }
 
 #[test]
@@ -148,11 +448,20 @@ fn raw_input_is_on_only_while_allowed() {
 #[test]
 fn the_read_that_loses_permission_is_ineligible() {
     let mut run = Run::armed();
+    run.queue(&[Report::Down]);
     let mut answers = [true, false].into_iter();
-    assert!(!run.read_with(&mut || answers.next().unwrap()).eligible);
+    let sample = run.read_with(&mut || answers.next().unwrap());
+    assert!(!sample.eligible && sample.away);
+    assert!(run.edges.is_empty());
     assert!(run.keyboard().on);
     run.read(false);
     assert!(!run.keyboard().on);
+    run.read(true);
+    run.queue(&[Report::Up]);
+    run.read(true);
+    run.queue(&[Report::Down]);
+    run.read(true);
+    assert!(matches!(run.edges[..], [Edge::Press(_)]));
 }
 
 #[test]
@@ -214,10 +523,10 @@ fn a_refused_stop_still_needs_a_fresh_press_afterwards() {
 fn reports_from_before_the_start_are_dropped() {
     let mut run = Run::new();
     // The key itself stays up.
-    run.keyboard().queue.push_back(Report::Down);
+    run.keyboard().queue.push_back(Report::Down.into());
     assert!(!run.read(false).down);
     assert!(run.keyboard().queue.is_empty());
-    run.keyboard().queue.push_back(Report::Down);
+    run.keyboard().queue.push_back(Report::Down.into());
     assert!(!run.read(true).down);
     assert!(run.keyboard().queue.is_empty());
     let sample = run.read(true);
@@ -241,16 +550,144 @@ fn a_key_down_at_the_start_needs_a_release_first() {
 }
 
 #[test]
-fn a_press_and_release_taken_in_together_take_two_reads() {
+fn a_press_and_release_taken_in_together_are_suppressed() {
     let mut run = Run::armed();
     run.queue(&[Report::Down, Report::Up]);
-    assert!(run.read(true).down);
-    assert!(!run.read(true).down);
+    let sample = run.read(true);
+    assert!(!sample.down);
+    assert_eq!(sample.skipped, 1);
+    assert!(run.keyboard().queue.is_empty());
+    assert!(run.edges.is_empty());
+}
+
+#[test]
+fn multiple_skipped_starts_reach_history_only_after_the_read() {
+    let mut run = Run::armed();
+    let (link, mut keys) = link();
+    run.queue(&[Report::Down, Report::Up, Report::Down, Report::Up]);
+    let read = run.reader.read(&mut || true).unwrap();
+    run.at += POLL;
+    let sample = Sample {
+        before: run.at,
+        after: run.at + Duration::from_micros(10),
+        ..read
+    };
+    assert_eq!(sample.skipped, 2);
     assert!(
-        matches!(run.edges[..], [Edge::Press(press), Edge::Release(release)] if press == release),
-        "{:?}",
-        run.edges
+        run.gate
+            .step(sample, run.previous, &mut |key| link.send(key))
     );
+    assert!(keys.edge(sample.before).is_none());
+    assert_eq!(keys.previous(), None);
+    assert!(keys.edge(sample.after).is_none());
+    assert_eq!(keys.previous(), Some(sample.after));
+    assert_eq!(keys.through(), super::super::Through::Open);
+}
+
+#[test]
+fn an_ambiguous_hold_survives_a_contradictory_async_level() {
+    for blind in [false, true] {
+        let mut run = Run::armed();
+        run.keyboard().blind = blind;
+        run.queue(&[Report::Down, Report::Up, Report::Down]);
+        assert_eq!(run.read(true).skipped, 2);
+        run.keyboard().held = false;
+        for _ in 0..=MISSED_RELEASE {
+            run.read(true);
+        }
+        run.queue(&[Report::Down]);
+        run.read(true);
+        assert!(run.edges.is_empty(), "blind: {blind}");
+        run.queue(&[Report::Up]);
+        run.read(true);
+        run.queue(&[Report::Down]);
+        run.read(true);
+        assert!(matches!(run.edges[..], [Edge::Press(_)]), "blind: {blind}");
+    }
+}
+
+#[test]
+fn ambiguous_batches_need_a_raw_release_before_a_new_press() {
+    for blind in [false, true] {
+        for batch in [
+            vec![Report::Down, Report::Up, Report::Down],
+            vec![Report::Down, Report::Unknown],
+            vec![Report::Down, Report::Unknown, Report::Down],
+        ] {
+            let mut run = Run::armed();
+            run.keyboard().blind = blind;
+            run.queue(&batch);
+            assert!(run.read(true).skipped > 0);
+            assert!(run.keyboard().queue.is_empty());
+            for _ in 0..5 {
+                run.queue(&[Report::Down]);
+                run.read(true);
+                run.read(true);
+                assert!(run.edges.is_empty(), "{batch:?}");
+            }
+            run.queue(&[Report::Up]);
+            run.read(true);
+            run.queue(&[Report::Down]);
+            run.read(true);
+            assert!(matches!(run.edges[..], [Edge::Press(_)]), "{batch:?}");
+        }
+    }
+}
+
+#[test]
+fn idle_loss_recovers_and_counts_tainted_starts() {
+    for blind in [false, true] {
+        for (batch, skipped) in [
+            (vec![Report::Unknown], 0),
+            (vec![Report::Down, Report::Unknown, Report::Up], 1),
+            (vec![Report::Unknown, Report::Down, Report::Up], 1),
+        ] {
+            let mut run = Run::armed();
+            run.keyboard().blind = blind;
+            run.queue(&batch);
+            let sample = run.read(true);
+            assert!(sample.eligible && !sample.down, "{batch:?}, blind: {blind}");
+            assert_eq!(sample.skipped, skipped);
+            assert!(run.edges.is_empty());
+            run.queue(&[Report::Down]);
+            run.read(true);
+            assert!(
+                matches!(run.edges[..], [Edge::Press(_)]),
+                "{batch:?}, blind: {blind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tainted_suffix_cannot_revive_a_blocked_repeat() {
+    for blind in [false, true] {
+        let mut run = Run::armed();
+        run.keyboard().blind = blind;
+        run.queue(&[Report::Down, Report::Unknown]);
+        run.read(true);
+        run.queue(&[Report::Unknown, Report::Up, Report::Down]);
+        assert_eq!(run.read(true).skipped, 1);
+        run.queue(&[Report::Down]);
+        run.read(true);
+        assert!(run.edges.is_empty(), "blind: {blind}");
+        run.queue(&[Report::Up]);
+        run.read(true);
+        run.queue(&[Report::Down]);
+        run.read(true);
+        assert!(matches!(run.edges[..], [Edge::Press(_)]), "blind: {blind}");
+    }
+}
+
+#[test]
+fn repeated_downs_before_release_count_as_one_skipped_start() {
+    let mut run = Run::armed();
+    run.queue(&[Report::Down, Report::Down, Report::Down, Report::Up]);
+    let sample = run.read(true);
+    assert_eq!(sample.skipped, 1);
+    assert!(!sample.down);
+    assert!(run.edges.is_empty());
+    assert!(run.keyboard().queue.is_empty());
 }
 
 #[test]
@@ -276,8 +713,9 @@ fn repeats_while_held_make_one_press() {
     let mut run = Run::armed();
     run.queue(&[Report::Down, Report::Down, Report::Down]);
     assert!(run.read(true).down);
-    assert!(run.read(true).down);
     assert!(run.keyboard().queue.is_empty());
+    assert!(matches!(run.edges[..], [Edge::Press(_)]));
+    assert!(run.read(true).down);
     run.queue(&[Report::Down, Report::Down, Report::Up]);
     assert!(!run.read(true).down);
     assert!(
@@ -297,7 +735,7 @@ fn missing_keystrokes_lose_the_hold_and_need_a_fresh_press() {
     let sample = run.read(true);
     assert!(!sample.eligible && sample.down);
     assert!(run.keyboard().queue.is_empty());
-    assert!(run.read(true).eligible);
+    assert!(!run.read(true).eligible);
     assert!(
         matches!(run.edges[..], [Edge::Press(_), Edge::Lost]),
         "{:?}",
@@ -454,7 +892,7 @@ fn watch_follows_the_reader_until_the_console_lets_go() {
                 }
             }
             let report = script.get(reads).copied().flatten();
-            reader.keyboard.queue.extend(report);
+            reader.keyboard.queue.extend(report.map(Into::into));
             reads += 1;
             let at = base + POLL * reads as u32;
             Some(Sample {

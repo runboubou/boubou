@@ -31,6 +31,10 @@ pub(in crate::windows) struct Sample {
     /// is only unclear is neither this nor eligible.
     pub away: bool,
     pub down: bool,
+    /// Distinct suppressed starts, saturated at two.
+    pub skipped: u8,
+    /// An incomplete raw scan and whether it has seen input loss.
+    pub pending: Option<bool>,
     /// Just before the read.
     pub before: Instant,
     /// Just after the read.
@@ -43,6 +47,11 @@ pub(in crate::windows) enum Key {
     Edge(Edge),
     /// The key stayed down at least until this time.
     Through(Instant),
+    /// History only: one or at least two suppressed starts at this upper bound.
+    Skipped {
+        at: Instant,
+        multiple: bool,
+    },
     /// Play was interrupted, as when another window gets focus. Sent once, with the
     /// key up too, after the `Lost` of a key that was down.
     Away,
@@ -97,6 +106,28 @@ impl Gate {
             *self = Self::Blocked { owes: false };
             return (!down || send(Key::Edge(Edge::Lost))) && send(Key::Away);
         }
+        if let Some(loss) = sample.pending {
+            if matches!(self, Self::Down { .. }) && (loss || span > MAX_GAP) {
+                *self = Self::Blocked { owes: true };
+                return send(Key::Edge(Edge::Lost));
+            }
+            return true;
+        }
+        if sample.skipped != 0 && matches!(self, Self::Down { .. }) {
+            *self = Self::Blocked { owes: true };
+            if !send(Key::Edge(Edge::Lost)) {
+                return false;
+            }
+        }
+        if sample.skipped != 0 && matches!(self, Self::Blocked { owes: true }) {
+            if sample.eligible && !sample.down {
+                *self = Self::Armed;
+            }
+            return send(Key::Skipped {
+                at: sample.after,
+                multiple: sample.skipped > 1,
+            });
+        }
         match *self {
             Self::Down { press, last_before } => {
                 if !sample.eligible || span > MAX_GAP {
@@ -112,6 +143,15 @@ impl Gate {
                     *self = Self::Armed;
                     send(Key::Edge(Edge::Release(last_before.max(press))))
                 }
+            }
+            Self::Armed if sample.skipped != 0 => {
+                if !sample.eligible || sample.down {
+                    *self = Self::Blocked { owes: true };
+                }
+                send(Key::Skipped {
+                    at: sample.after,
+                    multiple: sample.skipped > 1,
+                })
             }
             Self::Armed if !sample.eligible => {
                 *self = Self::Blocked { owes: true };
@@ -184,6 +224,10 @@ pub(in crate::windows) fn watch(
         if !gate.step(sample, previous, &mut |key| link.send(key)) {
             return;
         }
+        if sample.pending.is_some() && !sample.away {
+            std::thread::yield_now();
+            continue;
+        }
         previous = Some(sample.after);
         sleep(gate.period());
     }
@@ -218,7 +262,7 @@ pub(in crate::windows) struct Keys {
     /// A press already counted by `edge` and parked by `pressed`.
     parked: Option<Instant>,
     through: Through,
-    /// Whether `edge` stops at an `Away`. Otherwise it skips them.
+    /// Whether `edge` stops when the key stops counting.
     stays: bool,
     /// It has stopped at one.
     away: bool,
@@ -268,6 +312,20 @@ impl Keys {
                 Ok(Key::Through(at)) => {
                     if let Through::Until(known) = self.through {
                         self.through = Through::Until(known.max(at));
+                    }
+                }
+                Ok(Key::Skipped { at, multiple }) => {
+                    if at > now {
+                        self.read = Some(Key::Skipped { at, multiple });
+                        return None;
+                    }
+                    self.previous = self.last.replace(at);
+                    if multiple {
+                        self.previous = Some(at);
+                    }
+                    if self.stays {
+                        self.away = true;
+                        return None;
                     }
                 }
                 Ok(Key::Away) => {
