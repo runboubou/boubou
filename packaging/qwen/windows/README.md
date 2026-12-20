@@ -177,8 +177,10 @@ Project Zomboid. An open menu does not update itself.
 Type in the game, or hold Right Ctrl there to speak and release it when done.
 The 30-second limit, the sample rates and the note on shortcuts above apply
 here too. Voice works only in Project Zomboid running as
-`ProjectZomboid64.exe`. Started from a `.bat` file, the game runs as
-`java.exe`, and the key does nothing.
+`ProjectZomboid64.exe`, and BouBou offers it once that program has been in
+front. Started from a `.bat` file, the game runs as `java.exe`, which could be
+any Java program. You can type there, but the key does nothing and the game is
+not told that voice works.
 
 The microphone opens when you press the key in the game. It then stays open
 between holds while you play, and Windows shows its microphone icon. It closes,

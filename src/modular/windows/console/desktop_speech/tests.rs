@@ -36,6 +36,12 @@ fn says(menu: Menu) -> Option<VoiceOff> {
     *menu.lock().unwrap()
 }
 
+/// The game's program is in front, and the key thread looks.
+fn in_front<S>(speech: &mut Speech<S>) {
+    speech.offers(GAME);
+    speech.grant.allows(Instant::now(), || Some(PROGRAM));
+}
+
 /// Waits for what another thread does within moments.
 fn soon(mut done: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(10);
@@ -411,6 +417,7 @@ fn the_talk_key_counts_only_while_the_game_takes_held_speech() {
 #[test]
 fn voice_is_offered_only_where_it_can_work() {
     let mut rig = rig(&[(100, 200)], &ALWAYS, |_| Err(MicError::NoDevice));
+    in_front(&mut rig.speech);
     assert!(rig.speech.offers(GAME) && !rig.speech.offers("example"));
     // The microphone does not open.
     rig.status(0);
@@ -420,11 +427,13 @@ fn voice_is_offered_only_where_it_can_work() {
 
     // Windows denies the microphone, so not even the key is read.
     let mut speech = denied(menu());
+    in_front(&mut speech);
     assert!(speech.stopped() && !speech.offers(GAME));
 
     let refused = |_, _| Err(io::Error::other("no window"));
     let menu = menu();
     let mut speech = Speech::new(menu, false, refused, unopened, || Some(Ok(())));
+    in_front(&mut speech);
     assert!(speech.stopped() && !speech.offers(GAME));
     assert_eq!(says(menu), Some(VoiceOff::Failed));
     drop(speech);
@@ -439,6 +448,7 @@ fn voice_is_offered_only_where_it_can_work() {
     let mut speech = Speech::new(menu, false, thread, unopened, || Some(Ok(())));
     // Dropped before `speech`, which waits for the thread, if an assertion fails.
     let stay = stay;
+    in_front(&mut speech);
     assert!(!speech.stopped() && speech.offers(GAME));
     assert_eq!(says(menu), None);
     drop(stay);
@@ -446,6 +456,33 @@ fn voice_is_offered_only_where_it_can_work() {
     speech.discard(Instant::now());
     assert_eq!(says(menu), Some(VoiceOff::Failed));
     assert!(!speech.offers(GAME));
+}
+
+#[test]
+fn voice_waits_until_the_games_own_program_has_been_in_front() {
+    let mut rig = rig(&[(100, 200), (300, 400)], &ALWAYS, |_| Ok(()));
+    let (_, grant) = rig.keyboard.borrow().started.clone().unwrap();
+    let front = |path| grant.allows(Instant::now(), || Some(path));
+    assert!(!rig.speech.offers_first(GAME));
+    // Started from a `.bat` file, the game is this program for as long as it runs.
+    for _ in 0..3 {
+        assert!(!front(r"C:\Games\PZ\jre64\bin\java.exe"));
+        assert!(!rig.speech.offers(GAME));
+    }
+    // Nothing is broken, so the menu names no reason.
+    assert_eq!(says(rig.menu), None);
+    // Looking takes no key.
+    assert!(!front(PROGRAM));
+    assert_eq!(rig.opens.get(), 0);
+    assert!(rig.speech.offers(GAME));
+    // Another window, a pause and a change of game do not take that back.
+    front(r"C:\Windows\explorer.exe");
+    rig.speech.discard(Instant::now());
+    assert!(!rig.speech.offers("example") && rig.speech.offers(GAME));
+    // The next conversation can belong to another program.
+    assert!(!rig.speech.offers_first(GAME));
+    front(PROGRAM);
+    assert!(rig.speech.offers(GAME));
 }
 
 fn unopened() -> Result<Microphone<()>, MicError> {
@@ -474,6 +511,7 @@ fn the_menu_says_why_the_microphone_did_not_open() {
         (MicError::Clock, VoiceOff::Failed),
     ] {
         let mut rig = rig(&[(100, 200)], &ALWAYS, move |_| Err(error));
+        in_front(&mut rig.speech);
         assert!(rig.speech.offers(GAME));
         rig.status(0);
         rig.tick(0);
@@ -494,6 +532,7 @@ fn the_menu_says_why_the_microphone_did_not_open() {
 fn the_menu_says_that_the_microphone_is_gone_until_there_is_one() {
     for paused in [false, true] {
         let mut rig = pressed(&[(100, 200)], &ALWAYS, 110);
+        in_front(&mut rig.speech);
         assert!(rig.speech.offers(GAME));
         rig.tick(210);
         assert_eq!(says(rig.menu), None);
@@ -515,6 +554,7 @@ fn the_menu_says_that_the_microphone_is_gone_until_there_is_one() {
 #[test]
 fn the_microphone_closes_once_the_key_can_no_longer_be_read() {
     let mut rig = pressed(&[(100, 200)], &ALWAYS, 110);
+    in_front(&mut rig.speech);
     assert!(rig.speech.offers(GAME));
     rig.tick(210);
     // An open microphone holds its audio, and so does what opens it.
@@ -589,7 +629,7 @@ fn voice_turns_off_only_if_windows_keeps_refusing_the_key() {
             Ok(microphone((), capture, Instant::now()))
         };
         let mut speech = Speech::new(menu, false, thread, open, || Some(Ok(())));
-        assert!(speech.offers(GAME));
+        soon(|| speech.offers(GAME));
         let mut game = Linked {
             until: Some(Instant::now() + ms(60_000)),
             open: false,
@@ -778,6 +818,7 @@ fn every_end_takes_the_reason_out_of_the_menu() {
 fn two_sessions_in_turn_start_the_real_key_thread() {
     for _ in 0..2 {
         let mut speech = Speech::start(menu());
+        in_front(&mut speech);
         assert_eq!(speech.offers(GAME), !super::super::mic::consent::denied());
     }
 }

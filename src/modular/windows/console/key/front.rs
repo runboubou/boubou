@@ -2,7 +2,7 @@
 //! names no window or process, so the key counts only while a known program of
 //! that game is in front. Anything unclear leaves typing only.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 /// The name of each known game, and its programs that can take held speech, by
@@ -14,40 +14,87 @@ const GAMES: &[(&str, &str, &[&str])] = &[(
     &["ProjectZomboid64.exe"],
 )];
 
+/// The programs that count as a game, and until when that matters.
+type Term = (&'static [&'static str], Instant);
+
 /// Until when the linked game takes held speech, and the programs that count as
 /// that game. The console keeps it up to date, and the key thread asks it at
 /// every read of the key.
 #[derive(Default)]
-pub(in crate::windows) struct Grant(Mutex<Option<(&'static [&'static str], Instant)>>);
+pub(in crate::windows) struct Grant(Mutex<State>);
+
+#[derive(Clone, Copy, Default)]
+struct State {
+    talk: Option<Term>,
+    /// The game whose program is looked for in front, to learn whether it can have
+    /// held speech at all.
+    look: Option<Term>,
+    /// That program has been in front.
+    seen: bool,
+}
 
 impl Grant {
     /// Replaces the last grant with a game and the time until which it takes
     /// held speech. `None`, or a game with no known program, withdraws it.
     pub(in crate::windows) fn set(&self, talk: Option<(&str, Instant)>) {
-        let talk = talk.and_then(|(game, until)| Some((programs(game)?, until)));
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = talk;
+        self.state().talk = term(talk);
+    }
+
+    /// Looks for a program of this game in front until the given time. `None`, or a
+    /// game with no known program, stops that.
+    pub(in crate::windows) fn look(&self, game: Option<(&str, Instant)>) {
+        self.state().look = term(game);
+    }
+
+    /// Whether a program looked for has been in front since the last `forget`. A
+    /// game that runs as `java.exe` never gets there.
+    pub(in crate::windows) fn seen(&self) -> bool {
+        self.state().seen
+    }
+
+    /// The next game may run as another program.
+    pub(in crate::windows) fn forget(&self) {
+        self.state().seen = false;
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Moves the end of the last grant, unless it was withdrawn.
     pub(in crate::windows) fn extend(&self, end: Instant) {
-        if let Some((_, until)) = &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+        if let Some((_, until)) = &mut self.state().talk {
             *until = end;
         }
     }
 
     /// Whether the talk key counts at `now`. `front` reads the path of the
-    /// program in front, and is asked only while the grant lasts.
+    /// program in front, and is asked only while the grant or a look lasts.
     pub(in crate::windows) fn allows<'a>(
         &self,
         now: Instant,
         front: impl FnOnce() -> Option<&'a str>,
     ) -> bool {
         // Copied, so the console never waits for `front`.
-        let talk = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        talk.is_some_and(|(programs, until)| {
-            now < until && front().is_some_and(|path| runs(programs, path))
-        })
+        let State { talk, look, seen } = *self.state();
+        let lasts = |term: &Term| now < term.1;
+        let (talk, look) = (talk.filter(lasts), look.filter(|look| !seen && lasts(look)));
+        if talk.is_none() && look.is_none() {
+            return false;
+        }
+        let Some(path) = front() else {
+            return false;
+        };
+        let counts = |term: Option<Term>| term.is_some_and(|(programs, _)| runs(programs, path));
+        if counts(look) {
+            self.state().seen = true;
+        }
+        counts(talk)
     }
+}
+
+fn term(game: Option<(&str, Instant)>) -> Option<Term> {
+    game.and_then(|(game, until)| Some((programs(game)?, until)))
 }
 
 /// The programs that count as `game`, if any are known.

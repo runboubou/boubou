@@ -106,6 +106,11 @@ pub(in crate::windows) trait Voice {
     fn offers(&mut self, _game: &str) -> bool {
         false
     }
+    /// The same for a conversation that begins. `game` may run as another program than
+    /// the one before it.
+    fn offers_first(&mut self, _game: &str) -> bool {
+        false
+    }
 }
 
 /// `None` is no talk key: typed input only.
@@ -137,6 +142,10 @@ impl<V: Voice> Voice for Option<V> {
 
     fn offers(&mut self, game: &str) -> bool {
         self.as_mut().is_some_and(|voice| voice.offers(game))
+    }
+
+    fn offers_first(&mut self, game: &str) -> bool {
+        self.as_mut().is_some_and(|voice| voice.offers_first(game))
     }
 
     fn discard(&mut self, now: Instant) {

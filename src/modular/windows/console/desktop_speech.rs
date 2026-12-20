@@ -21,6 +21,10 @@ use std::time::{Duration, Instant};
 /// anyway.
 const OPENING: Duration = Duration::from_secs(5);
 
+/// How long each offer looks for the game's program in front. Offers follow each other
+/// within moments while a game is linked.
+const LOOKING: Duration = Duration::from_secs(1);
+
 type Open<S> = Box<dyn FnMut() -> Result<Microphone<S>, MicError>>;
 type Check = Box<dyn FnMut() -> Option<Result<(), MicError>>>;
 
@@ -145,7 +149,14 @@ impl<S> Voice for Speech<S> {
     fn offers(&mut self, game: &str) -> bool {
         self.known = known(game);
         self.tell();
-        self.known && !self.stopped()
+        self.grant.look(Some((game, Instant::now() + LOOKING)));
+        // Until its program has been in front, it may be one whose key never counts (#620).
+        self.known && self.grant.seen() && !self.stopped()
+    }
+
+    fn offers_first(&mut self, game: &str) -> bool {
+        self.grant.forget();
+        self.offers(game)
     }
 }
 
