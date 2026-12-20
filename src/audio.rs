@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub mod devices;
 #[cfg(any(target_os = "linux", test))]
 mod linux;
 mod remote;
@@ -26,6 +28,45 @@ use std::{io::Read, time::Instant};
 #[cfg(target_os = "linux")]
 pub use linux::Audio;
 pub use remote::Remote;
+
+/// The devices of a local conversation. Without a choice, it uses the system's defaults.
+#[derive(clap::Args, Default)]
+pub struct Route {
+    /// Listen to this microphone, named as in `boubou devices`, instead of the default one.
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "NAME", conflicts_with = "input")]
+    microphone: Option<String>,
+    /// Speak through this speaker, named as in `boubou devices`, instead of the default one.
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "NAME", conflicts_with = "input")]
+    speaker: Option<String>,
+}
+
+impl Route {
+    /// The chosen devices in words, or why they cannot be used. Nothing without a choice.
+    pub fn check(&self) -> Result<Option<String>> {
+        #[cfg(target_os = "linux")]
+        if self.microphone.is_some() || self.speaker.is_some() {
+            return devices::describe(self).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// The options that repeat this choice.
+    pub fn options(&self) -> String {
+        #[cfg(target_os = "linux")]
+        return [("microphone", &self.microphone), ("speaker", &self.speaker)]
+            .into_iter()
+            .filter_map(|(option, name)| {
+                let name = name.as_ref()?;
+                let name = shlex::try_quote(name).map_or(name.into(), |name| name.into_owned());
+                Some(format!(" --{option} {name}"))
+            })
+            .collect();
+        #[cfg(not(target_os = "linux"))]
+        String::new()
+    }
+}
 
 pub struct CapturedAudio {
     pub samples: Vec<i16>,
@@ -220,6 +261,7 @@ impl Audio {
     pub fn start(
         cache_dir: &Path,
         detect_voice: bool,
+        _route: &Route,
         stopped: &AtomicBool,
     ) -> Result<(Self, Receiver<CaptureFrame>)> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -604,7 +646,8 @@ mod tests {
             .collect::<std::result::Result<_, _>>()
             .unwrap();
         let cache = dirs::cache_dir().unwrap().join("boubou");
-        let (mut audio, captured) = Audio::start(&cache, true, &AtomicBool::new(false)).unwrap();
+        let (mut audio, captured) =
+            Audio::start(&cache, true, &Route::default(), &AtomicBool::new(false)).unwrap();
         let mut voice = crate::voice::Voice::new();
         let mut frames = 0;
         let mut starts = 0;

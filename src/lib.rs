@@ -75,6 +75,9 @@ enum ServeApis {
 enum Action {
     /// List supported model IDs.
     List,
+    /// List the microphones and speakers that `run` can use instead of the default ones.
+    #[cfg(target_os = "linux")]
+    Devices,
     /// Start a local voice conversation with automatic context clearing.
     Run {
         #[arg(value_parser = profiles::value_parser())]
@@ -113,6 +116,8 @@ enum Action {
         /// Prepare the optional local action model (about 600 MB). Sessions must still opt in.
         #[arg(long, conflicts_with = "input")]
         decision_model: bool,
+        #[command(flatten)]
+        route: audio::Route,
         /// Speech-to-speech options that replace a modular model's own, such as
         /// `--stt mlx-audio-whisper`. Put them after Boubou's options.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -394,6 +399,7 @@ fn run() -> Result<()> {
                         language: selected.language,
                         game_folder: Vec::new(),
                         decision_model: false,
+                        route: audio::Route::default(),
                         pipeline: Vec::new(),
                     }
                 }
@@ -456,6 +462,11 @@ fn run() -> Result<()> {
             for model in profiles::Model::all() {
                 println!("{}", model.id());
             }
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Action::Devices => {
+            print!("{}", audio::devices::list()?);
             Ok(())
         }
         Action::Doctor {
@@ -592,6 +603,7 @@ fn run() -> Result<()> {
             language,
             game_folder,
             decision_model,
+            route,
             pipeline,
         } => {
             ensure!(
@@ -601,8 +613,22 @@ fn run() -> Result<()> {
                 }),
                 "Put --input and --output before pipeline options."
             );
+            ensure!(
+                !pipeline.iter().any(|arg| {
+                    let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+                    matches!(name, "--microphone" | "--speaker")
+                }),
+                if cfg!(target_os = "linux") {
+                    "Put --microphone and --speaker before pipeline options."
+                } else {
+                    "Choosing a microphone or speaker works only on Linux."
+                }
+            );
             // Check the files before downloading models or acquiring audio devices.
             let recordings = Recordings::open(&input, output.as_deref())?;
+            if let Some(devices) = route.check()? {
+                eprintln!("{devices}");
+            }
             // Only one BouBou per user answers games. Another one leaves their mailboxes alone.
             let writer = if recordings.is_none() {
                 owner::MailboxWriter::claim()?
@@ -616,9 +642,10 @@ fn run() -> Result<()> {
             }
             let mailboxes = writer.as_ref().map(|_| link::folders(game_folder));
             let command = format!(
-                "{program} run {}{}{}",
+                "{program} run {}{}{}{}",
                 model.id(),
                 voice_options(&voice, &language),
+                route.options(),
                 if offline { " --offline" } else { "" }
             );
             let (model, voice) = model.voiced(voice.as_deref(), language.as_deref(), &cache)?;
@@ -652,6 +679,7 @@ fn run() -> Result<()> {
                         &pipeline,
                         mailboxes,
                         recordings.as_ref(),
+                        &route,
                         &*interrupted()?,
                     );
                 }
@@ -665,6 +693,7 @@ fn run() -> Result<()> {
                         live::Model::liquid(chat),
                         stopped,
                         manual,
+                        &route,
                         model.voice_chat_language,
                         mailboxes
                             .map(|folders| link::Game::new(folders, link::Ready::liquid()))
@@ -759,6 +788,7 @@ fn run() -> Result<()> {
                     &pipeline,
                     None,
                     None,
+                    &audio::Route::default(),
                     &*interrupted()?,
                 )
                 // A service manager's stop request is how a service is meant to end.

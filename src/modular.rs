@@ -1877,6 +1877,7 @@ pub fn run(
     pipeline: &[String],
     mailboxes: Option<Vec<PathBuf>>,
     recordings: Option<&crate::Recordings>,
+    route: &crate::audio::Route,
     stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     if decision_model {
@@ -1976,6 +1977,7 @@ pub fn run(
             crate::live::Model::Modular(&mut server, &mut session),
             stopped,
             manual,
+            route,
             voices
                 .selected
                 .as_ref()

@@ -80,9 +80,12 @@ tokio = { version = "1", features = ["net", "rt", "time"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 
 # Linux plays and records through the default ALSA devices (PipeWire or PulseAudio)
-# and cancels the reply's echo with WebRTC AEC3, all in-process.
+# and cancels the reply's echo with WebRTC AEC3, all in-process. A device that a run chooses
+# by name opens through the sound server itself, which can keep the stream on that device.
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = "0.18"
+futures-executor = "0.3"
+pulseaudio = "0.3.2"
 sonora = "0.3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
