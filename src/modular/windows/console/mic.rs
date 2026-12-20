@@ -181,7 +181,7 @@ pub(in crate::windows) fn hold_config(rate: u32) -> SupportedStreamConfig {
 /// What a stream error does to the capture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Reaction {
-    /// Audio was dropped: leave a hole so a hold spanning it is lost.
+    /// Audio was dropped: leave a hole. `Feeder` decides what it does to a hold.
     Gap,
     /// The stream keeps running as it was.
     Ignore,

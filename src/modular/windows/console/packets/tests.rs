@@ -558,6 +558,122 @@ fn a_press_that_opened_the_stream_starts_at_its_first_packet() {
 }
 
 #[test]
+fn a_gap_while_the_stream_opens_does_not_lose_the_press_that_opened_it() {
+    // A reported gap, a time that jumps ahead, and both, as the stream settles.
+    for (reported, jump) in [(true, 0), (false, 100), (true, 100)] {
+        let capture = Capture::new(RATE, 1).unwrap();
+        record(&capture, 1_000, 1_040, false);
+        if reported {
+            capture.gap();
+        }
+        record(&capture, 1_040 + jump, 1_060 + jump, false);
+        if reported && jump != 0 {
+            // SoundWire had a gap and a jump on one open.
+            record(&capture, 1_200, 1_220, false);
+        }
+        record(&capture, 1_220, 1_500, false);
+        let mut take = begin_and_open(900);
+        take.release(1_400);
+        take.feed(&capture, Upto::Any, 1_450);
+        let taken = take.poll(1_450).expect("the hold goes on");
+        // It ends where the key went up, and holds only audio without a gap.
+        assert_eq!(taken.last(), pcm(0, 1_400 * 16).last());
+        assert!(taken.len() >= 180 * 16, "{}", taken.len());
+        let from = 1_400 * 16 - taken.len();
+        assert_eq!(taken, pcm(from, taken.len()), "{reported} {jump}");
+    }
+}
+
+#[test]
+fn a_second_press_while_the_stream_opens_goes_on_after_a_gap_too() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 1_000, 1_200, false);
+    let mut first = begin_and_open(900);
+    first.release(1_180);
+    first.feed(&capture, Upto::Any, 1_200);
+    assert_eq!(first.poll(1_200), Some(pcm(16_000, 180 * 16)));
+    capture.gap();
+    record(&capture, 1_240, 1_500, false);
+    let mut second = begin(1_210);
+    second.feeder = first.feeder;
+    second.release(1_400);
+    second.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(second.poll(1_450), Some(pcm(1_240 * 16, 160 * 16)));
+}
+
+#[test]
+fn a_time_that_jumps_back_while_the_stream_opens_does_not_lose_the_press() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    // The first packet is stamped 200 ms late.
+    capture.write(&pcm(0, PACKET), stamp(at(1_200_000_000), PACKET));
+    record(&capture, 1_020, 1_500, false);
+    let mut take = begin_and_open(900);
+    take.feed(&capture, Upto::Gate(at(1_300_000_000)), 1_310);
+    take.release(1_400);
+    take.feed(&capture, Upto::Any, 1_450);
+    assert_eq!(take.poll(1_450), Some(pcm(1_020 * 16, 380 * 16)));
+}
+
+#[test]
+fn a_gap_after_the_release_was_applied_keeps_the_release() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 1_000, 1_100, false);
+    let mut take = begin_and_open(900);
+    take.release(1_290);
+    take.feed(&capture, Upto::Any, 1_295);
+    capture.gap();
+    record(&capture, 1_120, 1_300, false);
+    take.feed(&capture, Upto::Any, 1_300);
+    assert_eq!(take.poll(1_300), Some(pcm(1_120 * 16, 170 * 16)));
+}
+
+#[test]
+fn a_later_gap_still_loses_the_press_that_opened_the_stream() {
+    let lost = |take: &mut Take| {
+        assert_eq!(
+            take.hold.poll(take.base + ms(1_950)),
+            Outcome::Discarded(take.press, Some(CaptureError::InputUnavailable))
+        );
+    };
+    for (gap, kept) in [(1_500, true), (1_520, false)] {
+        let capture = Capture::new(RATE, 1).unwrap();
+        record(&capture, 1_000, gap, false);
+        capture.gap();
+        record(&capture, gap + 20, 2_000, false);
+        let mut take = begin_and_open(900);
+        take.release(1_900);
+        take.feed(&capture, Upto::Any, 1_950);
+        if kept {
+            let from = (gap as usize + 20) * 16;
+            assert_eq!(take.poll(1_950), Some(pcm(from, 1_900 * 16 - from)));
+        } else {
+            lost(&mut take);
+        }
+    }
+    // A gap that swallows the release.
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 1_000, 1_100, false);
+    capture.gap();
+    record(&capture, 1_920, 2_000, false);
+    let mut take = begin_and_open(900);
+    take.release(1_900);
+    take.feed(&capture, Upto::Any, 1_950);
+    lost(&mut take);
+    // A stream that was already open gets no such grace.
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 100, false);
+    capture.gap();
+    record(&capture, 120, 400, false);
+    let mut take = begin(50);
+    take.release(300);
+    take.feed(&capture, Upto::Any, 320);
+    assert_eq!(
+        take.hold.poll(take.base + ms(320)),
+        Outcome::Discarded(take.press, Some(CaptureError::InputUnavailable))
+    );
+}
+
+#[test]
 fn only_the_first_packet_kept_may_start_after_the_press() {
     // An xrun and a malformed packet before it do not count.
     let capture = Capture::new(RATE, 1).unwrap();
@@ -578,12 +694,6 @@ fn only_the_first_packet_kept_may_start_after_the_press() {
             Outcome::Discarded(take.press, Some(CaptureError::InputUnavailable))
         );
     };
-    // A hole right after it.
-    let capture = Capture::new(RATE, 1).unwrap();
-    record(&capture, 520, 540, false);
-    capture.gap();
-    record(&capture, 540, 1_500, false);
-    lost(&capture, 300);
     // A hole where a later hold starts.
     let capture = Capture::new(RATE, 1).unwrap();
     record(&capture, 0, 1_000, false);
@@ -776,5 +886,13 @@ fn reported_gaps_and_jumps_are_counted_apart() {
     record(&capture, 160, 180, false);
     // The end of the stream is neither.
     capture.fail();
-    assert_eq!(capture.losses(), Losses { xruns: 2, jumps: 1 });
+    // The last was the jump, after three packets.
+    let losses = Losses {
+        xruns: 2,
+        jumps: 1,
+        after: 60,
+    };
+    assert_eq!(capture.losses(), losses);
+    capture.gap();
+    assert_eq!(capture.losses().after, 80);
 }

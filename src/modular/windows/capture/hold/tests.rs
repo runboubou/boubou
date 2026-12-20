@@ -772,6 +772,38 @@ fn malformed_packets_and_discontinuity_discard_filter_history_and_pcm() {
 }
 
 #[test]
+fn a_restarted_hold_keeps_nothing_from_before() {
+    let now = Instant::now();
+    for rate in [16_000, 48_000] {
+        // Loud audio before the gap ends inside a block of the filter.
+        let part = rate as usize / 1_000 * 37;
+        let rest = vec![0_i16; rate as usize / 10];
+        let gap = callback(60_000_000, 0);
+        let end = at(140_000_000);
+        for released in [false, true] {
+            let mut hold = hold(rate);
+            hold.begin(PRESS, now, at(0), at(CEILING_NS)).unwrap();
+            hold.push(
+                PRESS,
+                &vec![30_000_i16; part],
+                &callback(0, 0),
+                now + ms(37),
+            );
+            if released {
+                hold.release(PRESS, now + ms(141), end);
+            }
+            hold.restart(PRESS);
+            if !released {
+                hold.release(PRESS, now + ms(141), end);
+            }
+            hold.push(PRESS, &rest, &gap, now + ms(160));
+            // Only silence is left, and no sound of the filter's earlier input.
+            assert_eq!(hold.poll(now + ms(160)), Outcome::Empty(PRESS), "{rate}");
+        }
+    }
+}
+
+#[test]
 fn preserves_the_bounded_prefix_when_push_or_finish_runs_out_of_storage() {
     let base = Instant::now();
     let mut hold = hold(16_000);
