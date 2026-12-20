@@ -80,7 +80,12 @@ impl Capture {
 #[derive(Clone, Copy)]
 struct Slot {
     seq: u64,
+    /// The driver's times, with the capture time moved to `start`.
     stamp: InputStreamTimestamp,
+    /// When the packet starts on the ring's clock, as in `Clock`.
+    start: u128,
+    /// What the driver said, in the same unit.
+    observed: u128,
     at: usize,
     frames: usize,
 }
@@ -189,7 +194,7 @@ impl Ring {
             },
         };
         self.clock = Some(clock);
-        stamp.capture = StreamInstant::from_nanos((clock.start / u128::from(self.rate)) as u64);
+        stamp.capture = self.instant(clock.start);
         stamp.callback = stamp.callback.max(stamp.capture);
         self.first.get_or_insert(seq);
         while self.used + frames > self.samples.len() || self.slots.len() == SLOTS {
@@ -203,12 +208,51 @@ impl Ring {
         self.slots.push_back(Slot {
             seq,
             stamp,
+            start: clock.start,
+            observed,
             at: self.head,
             frames,
         });
         self.head = (self.head + frames) % length;
         self.used += frames;
         true
+    }
+
+    fn instant(&self, at: u128) -> StreamInstant {
+        StreamInstant::from_nanos((at / u128::from(self.rate)) as u64)
+    }
+
+    /// Moves the clock to the middle of what the driver said about the packets
+    /// since the last hole, so that one bad time, such as the first, does not stay
+    /// for long. Only before a hold takes a packet: the converter refuses a step.
+    /// A press that opened the stream may have only the first packet to go by.
+    fn align(&mut self) {
+        let Some(mut seq) = self.slots.back().map(|slot| slot.seq) else {
+            return;
+        };
+        let mut late = [0_i128; SLOTS];
+        let mut count = 0;
+        for slot in self.slots.iter().rev() {
+            if slot.seq != seq {
+                break;
+            }
+            late[count] = slot.observed as i128 - slot.start as i128;
+            count += 1;
+            seq = seq.wrapping_sub(1);
+        }
+        let (_, &mut middle, _) = late[..count].select_nth_unstable(count / 2);
+        let moved = |start: u128| start.saturating_add_signed(middle);
+        for index in self.slots.len() - count..self.slots.len() {
+            let start = moved(self.slots[index].start);
+            let capture = self.instant(start);
+            let slot = &mut self.slots[index];
+            slot.start = start;
+            slot.stamp.capture = capture;
+            slot.stamp.callback = slot.stamp.callback.max(capture);
+        }
+        if let Some(clock) = &mut self.clock {
+            clock.start = moved(clock.start);
+        }
     }
 
     /// The packet at `index`, oldest first, and the end of its last frame.
@@ -290,6 +334,9 @@ impl Feeder {
         if self.press != Some(press) {
             self.press = Some(press);
             self.last = None;
+        }
+        if self.last.is_none() {
+            capture.ring().align();
         }
         // The hold can end inside the loop, by its release or a discard.
         while let Some((start, end)) = hold.span(press) {

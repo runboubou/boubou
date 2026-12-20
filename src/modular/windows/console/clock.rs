@@ -3,7 +3,8 @@
 //! On Windows, `Instant` and cpal's WASAPI timestamps both come from QPC, but
 //! their origins can differ (see `Hold::begin`). One paired read anchors them.
 //! Every mapping is moved inward by the anchor's uncertainty, so a hold never
-//! takes audio from before the press or after the release.
+//! takes audio from before the press or after the release, as far as the packets'
+//! times are right. `packets` evens those out.
 
 use super::super::capture::hold::MAX_HOLD;
 use cpal::StreamInstant;

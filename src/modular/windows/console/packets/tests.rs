@@ -688,3 +688,46 @@ fn a_stamp_that_jumps_leaves_a_hole() {
     // So is a clock that goes back.
     assert_eq!(kept([100_000_000, 80_000_000])[1], (2, 80_000_000));
 }
+
+#[test]
+fn one_bad_first_time_does_not_shift_a_later_hold() {
+    for first in [987_000_000, 1_013_000_000] {
+        let capture = Capture::new(RATE, 1).unwrap();
+        for k in 50..100 {
+            let nanos = if k == 50 { first } else { k * 20_000_000 };
+            // Each sample says when it was captured, in 16ths of a millisecond.
+            let samples: Vec<i16> = (k as i16 * 320..).take(PACKET).collect();
+            capture.write(&samples, stamp(at(nanos), PACKET));
+        }
+        let mut take = begin(1_500);
+        take.feed(&capture, Upto::Gate(at(1_700_000_000)), 1_750);
+        take.release(1_800);
+        take.feed(&capture, Upto::Any, 1_850);
+        let taken = take.poll(1_850).unwrap();
+        // Half a millisecond is 8 samples. The clock moved less than that while the
+        // ring filled.
+        assert!(taken[0].abs_diff(24_000) <= 8, "{first}: {}", taken[0]);
+        let last = taken[taken.len() - 1];
+        assert!(last.abs_diff(28_799) <= 8, "{first}: {last}");
+    }
+}
+
+#[test]
+fn a_hole_keeps_the_packets_before_it_where_they_were() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 100, false);
+    capture.gap();
+    for (k, late) in [(5, 9_000_000), (6, 0), (7, 0)] {
+        capture.write(&pcm(0, PACKET), stamp(at(k * 20_000_000 + late), PACKET));
+    }
+    let mut ring = capture.ring();
+    ring.align();
+    let starts: Vec<u64> = (0..8)
+        .map(|index| ring.get(index).unwrap().0.stamp.capture.as_nanos() as u64)
+        .collect();
+    assert_eq!(starts[..5], [0, 20, 40, 60, 80].map(|ms| ms * 1_000_000));
+    // The clock has followed the later times by 5 microseconds a packet.
+    for (k, start) in (5..).zip(&starts[5..]) {
+        assert!(start.abs_diff(k * 20_000_000) <= 10_000, "{k}: {start}");
+    }
+}
