@@ -822,41 +822,125 @@ def _counting_model(unit):
 
 def _order_preparations(dispatch):
     import asyncio
-    from openai.types.realtime import ResponseCancelEvent
+    import logging
+    from collections import deque
+    from openai.types.realtime import ResponseCancelEvent, ResponseCreateEvent
 
     pending = {}
 
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
         key = (id(unit), session_id)
-        previous = pending.get(key)
-        if previous is not None:
+
+        def connected(entry):
+            owner = entry.owner
+            return (unit.session is owner and owner is not None and owner.released_at is None
+                    and owner.session_id == session_id and owner.transport is transport
+                    and unit.service._conns.get(session_id) is entry.state
+                    and pending.get(key) is entry)
+
+        while (entry := pending.get(key)) is not None:
+            if not connected(entry):
+                return
             kind = raw.get("type")
-            untargeted = False
+            cancel = None
             if kind == "response.cancel":
                 try:
-                    untargeted = ResponseCancelEvent.model_validate(raw).response_id is None
+                    cancel = ResponseCancelEvent.model_validate(raw)
                 except ValueError:
                     pass
-            if kind == "response.cancel" and previous.admitted:
-                return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-            if untargeted:
-                previous.abandoned.set()
-                return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-            await asyncio.shield(previous.task)
-        entry = await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-        if not isinstance(entry, _Preparation):
-            return entry
+            # One extra slot lets the reader signal a cancellation at the normal cap.
+            if len(entry.waiting) >= (5 if cancel is not None else 4):
+                await asyncio.shield(entry.task)
+                if not connected(entry) and pending.get(key) is not None:
+                    return
+                owner = entry.owner
+                if (unit.session is not owner or owner.released_at is not None
+                        or owner.session_id != session_id or owner.transport is not transport
+                        or unit.service._conns.get(session_id) is not entry.state):
+                    return
+                continue
+
+            item = SimpleNamespace(raw=raw, action=None, withdrawn=False)
+            reservation = entry.reservation
+            if cancel is not None and reservation is not None:
+                if isinstance(reservation, _Preparation) and reservation.admitted:
+                    # The SDK owns an admitted response, including its creation barrier.
+                    if not entry.waiting:
+                        return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+                elif cancel.response_id is None:
+                    if isinstance(reservation, _Preparation):
+                        reservation.abandoned.set()
+                    else:
+                        reservation.withdrawn = True
+                    entry.reservation = None
+                    item.action = "skip"
+                else:
+                    # An unadmitted create has no ID; the SDK ignores supplied IDs.
+                    item.action = "skip"
+            elif kind == "response.create":
+                try:
+                    ResponseCreateEvent.model_validate(raw)
+                except ValueError:
+                    pass
+                else:
+                    if reservation is not None:
+                        item.action = "overlap"
+                    else:
+                        entry.reservation = item
+            entry.waiting.append(item)
+            return
+
+        operation = await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        if not isinstance(operation, _Preparation):
+            return operation
+        state = unit.service._conns.get(session_id)
+        entry = SimpleNamespace(owner=operation.owner, state=state, waiting=deque(),
+                                reservation=operation, current=operation, task=None)
+        pending[key] = entry
 
         async def run_prepare():
+            current = operation
             try:
-                await entry.run()
+                while connected(entry):
+                    if isinstance(current, _Preparation):
+                        entry.current = current
+                        await current.run()
+                        current.abandoned.set()
+                        if entry.reservation is current:
+                            entry.reservation = None
+                        entry.current = None
+                    if not connected(entry) or not entry.waiting:
+                        return
+                    item = entry.waiting.popleft()
+                    if item.withdrawn or item.action == "skip":
+                        current = None
+                        continue
+                    if item.action == "overlap":
+                        event = unit.service.make_error(
+                            "Cannot create response while another response is in progress or pending.",
+                            "conversation_already_has_active_response")
+                        if isinstance(item.raw.get("event_id"), str):
+                            event.error.event_id = item.raw["event_id"]
+                        await transport.send_events([event])
+                        current = None
+                        continue
+                    current = await dispatch(unit, session_id, item.raw, transport, transport_kind=transport_kind)
+                    if entry.reservation is item:
+                        entry.reservation = current if isinstance(current, _Preparation) else None
             finally:
-                entry.abandoned.set()
+                if entry.current is not None:
+                    entry.current.abandoned.set()
+                entry.waiting.clear()
                 if pending.get(key) is entry:
                     del pending[key]
 
         entry.task = asyncio.create_task(run_prepare())
-        pending[key] = entry
+
+        def report(task):
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logging.getLogger(__name__).warning("Failed to dispatch queued event: %s", type(error).__name__)
+
+        entry.task.add_done_callback(report)
 
     return route
 
