@@ -110,5 +110,13 @@
     {"config": "italian", "language": "Italian", "voice": "giovanni"},
     {"config": "portuguese", "language": "Portuguese", "voice": "rafael"},
     {"config": "spanish", "language": "Spanish", "voice": "lola"}
+  ],
+  "noncommercial": [
+    {"model": "ChatTTS", "repo": "2Noise/ChatTTS", "license": "CC BY-NC 4.0",
+     "revision": "1a3c04a8b0651689bd9242fbb55b1f4b5a9aef84", "profiles": ["chattts:en", "chattts:whisper"]},
+    {"model": "MMS English", "repo": "facebook/mms-tts-eng", "license": "CC BY-NC 4.0",
+     "revision": "c71de0fe7204c83f1c10820a7d696d0b450048ba", "profiles": ["mms-tts:eng"]},
+    {"model": "OmniVoice", "repo": "k2-fsa/OmniVoice", "license": "CC BY-NC",
+     "revision": "c5fdb5ccb189668d56333f77ba2629f4cd7535f4", "profiles": ["omnivoice:0.6b", "omnivoice:clone"]}
   ]
 }

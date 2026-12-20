@@ -1198,6 +1198,29 @@ impl Voices {
         }
     }
 
+    /// Says on stderr which weights of the profile `id` and of the readers of cloned voices allow
+    /// noncommercial use only, before they are downloaded or loaded. It asks nothing.
+    pub fn show_terms(&self, id: &str) {
+        for notice in self.terms(id) {
+            eprintln!("{notice}");
+        }
+    }
+
+    fn terms(&self, id: &str) -> Vec<String> {
+        // The page fetches OmniVoice later, once a voice in one of its languages first speaks.
+        if id == CLONE {
+            return profiles::noncommercial(OMNIVOICE)
+                .map(|weights| format!("OmniVoice reads some languages. {}", weights.notice()))
+                .into_iter()
+                .collect();
+        }
+        std::iter::once(id)
+            .chain(self.readers.iter().map(|(_, profile)| *profile))
+            .filter_map(profiles::noncommercial)
+            .map(profiles::Weights::notice)
+            .collect()
+    }
+
     pub fn serve(
         model: profiles::Model,
         selected: Option<profiles::Voice>,
@@ -1362,6 +1385,9 @@ pub fn doctor(id: &str, cache: &Path) -> Result<()> {
         "Profile: {id} · {} voice chat · speech-to-speech",
         language(id)
     );
+    if let Some(weights) = profiles::noncommercial(id) {
+        println!("{}", weights.notice());
+    }
     let runner = runner(&dir)?;
     check_host(&runner)?;
     let root = cache.join("qwen");
@@ -3916,6 +3942,27 @@ assert runpy.run_path(entry)["cloned"]("sample") == expected
             ["Chinese", "Thai", "Cantonese"].map(reader),
             [Reader::Qwen, Reader::VoxCpm, Reader::OmniVoice]
         );
+        // A conversation that brings OmniVoice for a cloned voice shows its terms, like its profile.
+        let with_clone = Voices {
+            readers: vec![("BOUBOU_VOXCPM", VOXCPM), ("BOUBOU_OMNIVOICE", OMNIVOICE)],
+            ..Voices::default()
+        };
+        let stock = Voices::default().terms("omnivoice:0.6b");
+        assert_eq!(stock.len(), 1);
+        assert_eq!(with_clone.terms("qwen3-tts:0.6b-customvoice"), stock);
+        assert!(
+            Voices::default()
+                .terms("qwen3-tts:0.6b-customvoice")
+                .is_empty()
+        );
+        // The cloning page may need OmniVoice before any voice does.
+        for voices in [Voices::default(), with_clone] {
+            let shown = voices.terms(CLONE);
+            assert!(
+                shown.len() == 1 && shown[0].ends_with(&stock[0]),
+                "{shown:?}"
+            );
+        }
         // OmniVoice's voices speak once its noncommercial terms are accepted; the others always.
         assert!(!speaks_now("Cantonese", false) && speaks_now("Cantonese", true));
         assert!(speaks_now("Thai", false) && speaks_now("Chinese", false));
