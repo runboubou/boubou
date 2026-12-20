@@ -1904,6 +1904,7 @@ def read_aloud(*, whisper_model=None):
             tiny = isinstance(ears, WhisperSTTHandler) and ears.model.name_or_path == whisper_model
             if tiny:
                 reader = copy(ears)
+                # The English transcription prefix uses four of the decoder's 448 positions.
                 reader.gen_kwargs = dict(ears.gen_kwargs, max_new_tokens=ears.model.config.max_target_positions - 4,
                                          force_unique_generate_call=True)
                 reader.processor = copy(ears.processor)
@@ -2098,7 +2099,10 @@ def read_aloud(*, whisper_model=None):
             try:
                 if tiny:
                     reader.last_language = reader.start_language if reader.start_language != "auto" else None
-                parts = split_at_pauses(samples, longest=30 * 16000, search=6 * 16000) if tiny else (samples,)
+                # Preserve the single pass through 30s; shorter long-file windows give
+                # fast speech more decoder headroom, with 5s to search for a pause.
+                parts = (split_at_pauses(samples, longest=25 * 16000, search=5 * 16000)
+                         if tiny and len(samples) > 30 * 16000 else (samples,))
                 for part in parts:
                     if left.is_set():
                         raise Abandoned

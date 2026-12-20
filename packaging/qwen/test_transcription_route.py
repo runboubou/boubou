@@ -409,8 +409,11 @@ class FullServiceTranscription(unittest.TestCase):
                 self.assertEqual(response.json()["language"], "en")
                 self.assertEqual(response.json()["text"], " ".join(["marker"] * len(ears.calls)))
                 self.assertTrue(np.array_equal(np.concatenate([c[0] for c in ears.calls]), samples))
-                self.assertTrue(all(len(c[0]) <= 30 * 16000 and c[1]["max_new_tokens"] == 444
+                self.assertTrue(all(len(c[0]) <= (30 if size <= 30 * 16000 else 25) * 16000
+                                    and c[1]["max_new_tokens"] == 444
                                     and c[1]["force_unique_generate_call"] for c in ears.calls))
+                if size <= 30 * 16000:
+                    self.assertEqual(len(ears.calls), 1)
             self.assertEqual(ears.gen_kwargs["max_new_tokens"], 128)
             self.assertIs(ears.processor, original)
             list(ears.process(types.SimpleNamespace(audio=np.ones(10), mode="final")))
@@ -442,7 +445,7 @@ class FullServiceTranscription(unittest.TestCase):
             ears.calls.clear()
             stereo = np.full((42 * 8000, 2), 0.125, np.float32)
             result = self.post(client, stereo, rate=8000)
-            self.assertEqual(result.json(), {"text": "marker marker"})
+            self.assertEqual(result.json(), {"text": " ".join("marker" for _ in ears.calls)})
             joined = np.concatenate([call[0] for call in ears.calls])
             self.assertEqual(len(joined), 42 * 16000)
             self.assertTrue(np.allclose(joined[1000:-1000], 0.125, atol=1e-4))
@@ -451,7 +454,7 @@ class FullServiceTranscription(unittest.TestCase):
         import numpy as np
 
         with self.service() as (client, ears):
-            samples = np.full(42 * 16000, 0.125, np.float32)
+            samples = np.full(36 * 16000, 0.125, np.float32)
             for failure in ("raise", "failure", "missing", "log", "eos"):
                 ears.calls.clear()
                 ears.outcomes[:] = ["ok", failure]

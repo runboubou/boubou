@@ -100,13 +100,13 @@ class PrivateTranscription(unittest.TestCase):
         samples = np.random.default_rng(7).uniform(-1, 1, 600 * rate).astype(np.float32)
         for size in (30 * rate - 1, 30 * rate, 30 * rate + 1, 36 * rate, 42 * rate,
                      60 * rate + 160, 600 * rate):
-            parts = list(cuda.voice.split_at_pauses(samples[:size], longest=30 * rate, search=6 * rate))
+            parts = list(cuda.voice.split_at_pauses(samples[:size], longest=25 * rate, search=5 * rate))
             self.assertTrue(np.array_equal(np.concatenate(parts), samples[:size]))
-            self.assertTrue(all(9 * rate <= len(part) <= 30 * rate for part in parts))
+            self.assertTrue(all(7 * rate <= len(part) <= 25 * rate for part in parts))
         spoken = samples[:42 * rate].copy()
         spoken[17 * rate:17 * rate + 4800] = 0
         spoken[19 * rate:19 * rate + 1600] = 0
-        first, _ = cuda.voice.split_at_pauses(spoken, longest=30 * rate, search=6 * rate)
+        first, _ = cuda.voice.split_at_pauses(spoken, longest=25 * rate, search=5 * rate)
         self.assertAlmostEqual(len(first), 17 * rate + 2400, delta=1)
 
     def test_invalid_paths_and_failed_loading_close_listener_and_clean_temp(self):
