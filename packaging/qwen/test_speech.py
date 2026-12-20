@@ -460,6 +460,16 @@ async def check_transcriptions(app, unit):
     heard.clear()
     assert json.loads((await post(*multipart(recording)))[1]) == {"text": "Park Street."}
 
+    # Digital silence has no words and never reaches the recognizer, which may invent some.
+    heard.clear()
+    silence = io.BytesIO()
+    with wave.open(silence, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+        wav.writeframes(bytes(2 * 6 * 16000))
+    silent = multipart(("file", "a.wav", silence.getvalue()), ("response_format", "verbose_json"))
+    assert json.loads((await post(*silent))[1]) == {"task": "transcribe", "language": "", "duration": 6.0, "text": ""}
+    assert not heard
+
     # A voice still in use after the wait is reported before recognition, and the next request works.
     heard.clear()
     unit.session = object()

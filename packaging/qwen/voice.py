@@ -1566,6 +1566,12 @@ def _transcription_decoder(invalid, soundfile, soxr, np):
     return decode
 
 
+def _silent(samples):
+    """Whether no sample reaches the smallest step of 16-bit audio. Whisper invents words for such a
+    recording, and nobody can have said any."""
+    return max(samples.max(), -samples.min()) < 1 / 32768
+
+
 def _private_transcription_app(key, recognize):
     """Build an authenticated transcription-only ASGI app around a synchronous recognizer."""
     import threading
@@ -1595,7 +1601,7 @@ def _private_transcription_app(key, recognize):
             if left.is_set():
                 raise Abandoned
             try:
-                text, language = recognize(samples)
+                text, language = ("", None) if _silent(samples) else recognize(samples)
                 if not isinstance(text, str) or not (language is None or isinstance(language, str)):
                     raise TypeError("Invalid recognizer result")
             except Exception:
@@ -1993,6 +1999,7 @@ def read_aloud():
             samples = decode(recording, left)
             if not isinstance(samples, np.ndarray):
                 return samples
+            silent = _silent(samples)
             # Parakeet and MLX Whisper log a failed recognition and return empty text.
             errors = []
             listener = logging.Handler(logging.ERROR)
@@ -2009,7 +2016,7 @@ def read_aloud():
                 return unsettled()
             log.addHandler(listener)
             try:
-                heard = list(ears.process(VADAudio(audio=samples, mode="final")))
+                heard = [] if silent else list(ears.process(VADAudio(audio=samples, mode="final")))
             except Exception:
                 heard = None
             finally:
