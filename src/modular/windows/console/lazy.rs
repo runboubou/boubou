@@ -99,13 +99,14 @@ where
             return false;
         };
         let waited = self.waiting.take();
-        let Some(press) = keys.pressed(now) else {
+        let Some(down) = keys.pressed(now) else {
             return false;
         };
+        let press = down.at;
         let fresh = now.saturating_duration_since(press) < WAIT;
         let may = talk.may_hold(press, keys.previous());
         // One that is seen late for the first time still counts.
-        if may && (fresh || waited != Some(press)) {
+        if may && (fresh || !down.resumed || waited.is_none()) {
             return true;
         }
         if fresh {

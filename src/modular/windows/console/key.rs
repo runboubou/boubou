@@ -5,7 +5,6 @@
 
 use super::held::{Edge, trace_unsent};
 use super::packets::Losses;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -158,9 +157,10 @@ pub(in crate::windows) fn link() -> (Link, Keys) {
     let gone = Arc::new(AtomicBool::new(false));
     let keys = Keys {
         keys: rx,
-        read: VecDeque::new(),
+        read: None,
         gone: Arc::clone(&gone),
         pending: None,
+        parked: None,
         through: Through::Open,
         stays: false,
         away: false,
@@ -198,15 +198,25 @@ pub(in crate::windows) enum Through {
     Open,
 }
 
+/// A held candidate and the progress observed without applying audio watermarks.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::windows) struct Down {
+    pub at: Instant,
+    pub through: Instant,
+    pub resumed: bool,
+}
+
 /// The console's side of the key thread.
 pub(in crate::windows) struct Keys {
     keys: Receiver<Key>,
-    /// Messages `pressed` has looked at and left for `edge`.
-    read: VecDeque<Key>,
+    /// A mark or boundary `pressed` has left for `edge`.
+    read: Option<Key>,
     /// Tells the key thread to stop once the console is done with it.
     gone: Arc<AtomicBool>,
     /// An edge read from the thread but stamped after the last `now`.
     pending: Option<Edge>,
+    /// A press already counted by `edge` and parked by `pressed`.
+    parked: Option<Instant>,
     through: Through,
     /// Whether `edge` stops at an `Away`. Otherwise it skips them.
     stays: bool,
@@ -226,6 +236,9 @@ impl Keys {
         if self.away {
             return None;
         }
+        if let Some(at) = self.parked.take() {
+            return Some(Edge::Press(at));
+        }
         loop {
             if let Some(edge) = self.pending.take() {
                 let at = match edge {
@@ -239,21 +252,14 @@ impl Keys {
                 self.through = match edge {
                     // A release is never stamped before its press.
                     Edge::Press(at) => {
-                        // `pressed` puts a press back, which then comes a second time.
-                        if self.last != Some(at) {
-                            self.previous = self.last.replace(at);
-                        }
+                        self.previous = self.last.replace(at);
                         Through::Until(at)
                     }
                     Edge::Release(_) | Edge::Lost => Through::Open,
                 };
                 return Some(edge);
             }
-            match self
-                .read
-                .pop_front()
-                .map_or_else(|| self.keys.try_recv(), Ok)
-            {
+            match self.read.take().map_or_else(|| self.keys.try_recv(), Ok) {
                 Ok(Key::Edge(edge)) => self.pending = Some(edge),
                 Ok(Key::Through(at)) => {
                     if let Through::Until(known) = self.through {
@@ -281,30 +287,40 @@ impl Keys {
 
     /// The press by `now` that is still held, if any. It stays for `edge`. Earlier
     /// edges, which nobody held, are dropped. So is a press that has already ended.
-    pub(in crate::windows) fn pressed(&mut self, now: Instant) -> Option<Instant> {
+    pub(in crate::windows) fn pressed(&mut self, now: Instant) -> Option<Down> {
+        let mut resumed = self.parked.is_some();
         while let Some(edge) = self.edge(now) {
             if let Edge::Press(at) = edge {
-                if !self.over() {
-                    // `edge` has just emptied `pending`.
-                    self.pending = Some(edge);
-                    return Some(at);
+                let mut through = at;
+                loop {
+                    match self.read.take().map_or_else(|| self.keys.try_recv(), Ok) {
+                        Ok(Key::Through(mark)) => through = through.max(mark),
+                        Ok(boundary) => {
+                            self.read = Some(boundary);
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => {
+                            self.read = Some(Key::Through(through));
+                            self.parked = Some(at);
+                            return Some(Down {
+                                at,
+                                through: through.min(now),
+                                resumed,
+                            });
+                        }
+                        Err(TryRecvError::Disconnected) => break,
+                    }
                 }
                 trace_unsent("Ended", Losses::default());
             }
+            resumed = false;
         }
         None
     }
 
-    /// Whether the press that `edge` just returned has ended: the key went up, the thread
-    /// has lost it, or play was interrupted since.
-    fn over(&mut self) -> bool {
-        self.read.extend(self.keys.try_iter());
-        self.read.iter().any(|key| !matches!(key, Key::Through(_)))
-    }
-
     /// Drops the press that `pressed` has returned.
     pub(in crate::windows) fn drop_press(&mut self) {
-        self.pending.take_if(|edge| matches!(edge, Edge::Press(_)));
+        self.parked = None;
     }
 
     /// The press before the last one that `edge` or `pressed` has returned.
