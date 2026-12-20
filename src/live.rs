@@ -4,7 +4,7 @@
 
 use crate::{
     Conversation, Output, Terminal,
-    audio::{Audio, CaptureFrame, CapturedAudio, Device},
+    audio::{Audio, CaptureFrame, CapturedAudio, Device, Route},
     link::Game,
     modular::{Server, Session},
     next_event, progress,
@@ -274,12 +274,13 @@ pub(super) fn microphone(
     model: Model<'_>,
     stopped: &AtomicBool,
     manual: bool,
+    route: &Route,
     language: &str,
     mut game: Option<&mut Game>,
 ) -> Result<()> {
     let (mut audio, captured) = {
         let _progress = progress::opening_audio();
-        Audio::start(cache, !manual, stopped)?
+        Audio::start(cache, !manual, route, stopped)?
     };
     if !progress::finish(&progress::ready(language)) {
         eprintln!("Ready. Speak {language}.");

@@ -83,6 +83,18 @@ jobs:
         run: |
           cargo test --locked --all-targets --all-features
           cargo test --locked -p boubou-names
+      # A chosen microphone or speaker, on a private sound server with virtual devices.
+      - name: Chosen audio devices
+        run: |
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/sound"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          pulseaudio -n --daemonize=yes --exit-idle-time=-1 -L module-native-protocol-unix -L module-rescue-streams -L module-always-sink
+          set -o pipefail
+          test=audio::devices::tests::a_chosen_device_is_used_until_it_goes_away_and_never_replaced
+          cargo test --locked --lib --all-features -- --ignored --exact --nocapture "$test" | tee "$RUNNER_TEMP/devices.log"
+          # A renamed test must not pass by not running.
+          grep -q ' 1 passed' "$RUNNER_TEMP/devices.log"
 
   # The Linux voice runner with its pinned Python packages and a scripted model server.
   linux-realtime:

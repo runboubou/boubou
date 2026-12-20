@@ -120,6 +120,21 @@ The base runner and its model list exclude the [action model](https://huggingfac
 
 An [explicit session update](../../API.md#optional-decision-model) loads the encoder in the existing process. It uses CUDA FP16 on Linux, MPS FP32 on Mac and CPU FP32 on Windows. The R2-S1 threshold is 0.13. The latest request must fit in 256 tokens and each name plus description in 64 tokens, with at most 32 functions. Older context uses the remaining space. A failure never falls back to another provider. To evaluate a change to the weights, tokenization or tool policy, use the [paired checks](../../eval/actions/README.md).
 
+## Choose the microphone and speaker
+
+On Linux, a conversation can use other devices than the system's default ones. This needs
+PulseAudio or PipeWire on the same computer:
+
+```sh
+boubou devices
+boubou run pocket-tts:english_2026-10 --microphone NAME --speaker NAME
+```
+
+`boubou devices` lists the names. Either option works alone, and the other side keeps the
+default device. The system's own settings do not change. If a chosen device is missing or
+goes away, the run ends with an error instead of using another one. Put these options before
+any pipeline options.
+
 ## Talk from WAV files
 
 Any conversation model can answer recordings instead of the microphone. This needs no

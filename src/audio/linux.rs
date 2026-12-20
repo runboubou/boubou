@@ -1,11 +1,12 @@
 //! Linux audio through the default ALSA devices, which PipeWire or PulseAudio serve on
-//! desktops and convert to these rates. Like the macOS helper, it removes the reply's echo
-//! from the microphone with WebRTC AEC3 and marks frames that contain the person's own
-//! speech, so a conversation can keep listening while it speaks.
+//! desktops and convert to these rates, or through devices that the run chose by name. Like
+//! the macOS helper, it removes the reply's echo from the microphone with WebRTC AEC3 and
+//! marks frames that contain the person's own speech, so a conversation can keep listening
+//! while it speaks.
 
 use super::CapturedAudio;
 #[cfg(target_os = "linux")]
-use super::{Device, Gate, Speech};
+use super::{Device, Gate, Route, Speech, devices::Pinned};
 use anyhow::{Result, bail};
 use std::{
     collections::VecDeque,
@@ -39,7 +40,8 @@ const CAPTURE_CHUNK: usize = CAPTURE_RATE as usize / 100;
 /// Owns the microphone and speaker streams; dropping it closes both.
 #[cfg(target_os = "linux")]
 pub struct Audio {
-    _streams: [cpal::Stream; 2],
+    _defaults: Vec<cpal::Stream>,
+    chosen: Vec<Pinned>,
     playback: Arc<Mutex<Playback>>,
     error: Arc<Mutex<Option<String>>>,
 }
@@ -50,6 +52,7 @@ impl Audio {
     pub fn start(
         _cache_dir: &Path,
         _detect_voice: bool,
+        route: &Route,
         stopped: &AtomicBool,
     ) -> Result<(Self, Receiver<CaptureFrame>)> {
         crate::check_cancel(stopped)?;
@@ -70,58 +73,77 @@ impl Audio {
         let mut frames = Frames::default();
         let mut speech = Speech::default();
         let (cancelling, failure) = (Arc::clone(&echo), Arc::clone(&error));
-        let input = host
-            .default_input_device()
-            .context("No microphone found. Connect one and check the sound settings.")?
-            .build_input_stream(
-                config(CAPTURE_RATE),
-                move |pcm: &[i16], info: &cpal::InputCallbackInfo| {
-                    let time = info.timestamp();
-                    let first = Instant::now()
-                        .checked_sub(time.callback.duration_since(time.capture))
-                        .unwrap_or_else(Instant::now);
-                    frames.push(pcm, first, |mut frame| {
-                        let mut echo = cancelling.lock().expect("echo canceller lock");
-                        if let Err(cause) = echo.cancel(&mut frame.samples) {
-                            return fail(&failure, format!("Echo cancellation failed: {cause}"));
-                        }
-                        frame.near_end_speech = echo.gate.near_end(speech.push(&frame.samples));
-                        drop(echo);
-                        if let Err(TrySendError::Full(_)) =
-                            sender.try_send(CaptureFrame::Samples(frame))
-                        {
-                            fail(
-                                &failure,
-                                "Microphone processing fell behind by more than five seconds; restart Boubou.".into(),
-                            );
-                        }
-                    });
-                },
-                report(&error),
-                None,
-            )
-            .context("Cannot record 16 kHz mono audio from the default microphone")?;
+        let mut heard = move |pcm: &[i16], first: Instant| {
+            frames.push(pcm, first, |mut frame| {
+                let mut echo = cancelling.lock().expect("echo canceller lock");
+                if let Err(cause) = echo.cancel(&mut frame.samples) {
+                    return fail(&failure, format!("Echo cancellation failed: {cause}"));
+                }
+                frame.near_end_speech = echo.gate.near_end(speech.push(&frame.samples));
+                drop(echo);
+                if let Err(TrySendError::Full(_)) = sender.try_send(CaptureFrame::Samples(frame)) {
+                    fail(
+                        &failure,
+                        "Microphone processing fell behind by more than five seconds; restart Boubou.".into(),
+                    );
+                }
+            });
+        };
+        let gone = || {
+            let error = Arc::clone(&error);
+            move |message| fail(&error, message)
+        };
+        let (mut defaults, mut chosen) = (Vec::new(), Vec::new());
+        if let Some(name) = &route.microphone {
+            chosen.push(Pinned::record(name, CAPTURE_RATE, stopped, gone(), heard)?);
+        } else {
+            let input = host
+                .default_input_device()
+                .context("No microphone found. Connect one and check the sound settings.")?
+                .build_input_stream(
+                    config(CAPTURE_RATE),
+                    move |pcm: &[i16], info: &cpal::InputCallbackInfo| {
+                        let time = info.timestamp();
+                        let first = Instant::now()
+                            .checked_sub(time.callback.duration_since(time.capture))
+                            .unwrap_or_else(Instant::now);
+                        heard(pcm, first);
+                    },
+                    report(&error),
+                    None,
+                )
+                .context("Cannot record 16 kHz mono audio from the default microphone")?;
+            defaults.push((input, "Cannot start the microphone"));
+        }
         let playback = Arc::new(Mutex::new(Playback::default()));
         let (queue, failure) = (Arc::clone(&playback), Arc::clone(&error));
-        let output = host
-            .default_output_device()
-            .context("No speaker found. Connect one and check the sound settings.")?
-            .build_output_stream(
-                config(PLAYBACK_RATE),
-                move |pcm: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                    queue.lock().expect("audio playback lock").fill(pcm);
-                    if let Err(cause) = echo.lock().expect("echo canceller lock").render(pcm) {
-                        fail(&failure, format!("Echo cancellation failed: {cause}"));
-                    }
-                },
-                report(&error),
-                None,
-            )
-            .context("Cannot play 24 kHz mono audio on the default speaker")?;
-        input.play().context("Cannot start the microphone")?;
-        output.play().context("Cannot start the speaker")?;
+        let fill = move |pcm: &mut [i16]| {
+            queue.lock().expect("audio playback lock").fill(pcm);
+            if let Err(cause) = echo.lock().expect("echo canceller lock").render(pcm) {
+                fail(&failure, format!("Echo cancellation failed: {cause}"));
+            }
+        };
+        if let Some(name) = &route.speaker {
+            chosen.push(Pinned::play(name, PLAYBACK_RATE, stopped, gone(), fill)?);
+        } else {
+            let output = host
+                .default_output_device()
+                .context("No speaker found. Connect one and check the sound settings.")?
+                .build_output_stream(
+                    config(PLAYBACK_RATE),
+                    move |pcm: &mut [i16], _: &cpal::OutputCallbackInfo| fill(pcm),
+                    report(&error),
+                    None,
+                )
+                .context("Cannot play 24 kHz mono audio on the default speaker")?;
+            defaults.push((output, "Cannot start the speaker"));
+        }
+        for (stream, problem) in &defaults {
+            stream.play().context(*problem)?;
+        }
         let audio = Self {
-            _streams: [input, output],
+            _defaults: defaults.into_iter().map(|(stream, _)| stream).collect(),
+            chosen,
             playback,
             error,
         };
@@ -150,7 +172,7 @@ impl Device for Audio {
         if let Some(message) = self.error.lock().expect("audio error lock").as_ref() {
             bail!("{message}");
         }
-        Ok(())
+        self.chosen.iter().try_for_each(Pinned::check)
     }
 }
 
