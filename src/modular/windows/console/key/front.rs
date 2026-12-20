@@ -5,10 +5,14 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
-/// The programs of each game that can take held speech, by the `game` of its
-/// `hello`. List only a program that runs nothing but that game: `java.exe`
-/// runs any Java app.
-const GAMES: &[(&str, &[&str])] = &[("projectzomboid", &["ProjectZomboid64.exe"])];
+/// The name of each known game, and its programs that can take held speech, by
+/// the `game` of its `hello`. List only a program that runs nothing but that
+/// game: `java.exe` runs any Java app.
+const GAMES: &[(&str, &str, &[&str])] = &[(
+    "projectzomboid",
+    "Project Zomboid",
+    &["ProjectZomboid64.exe"],
+)];
 
 /// Until when the linked game takes held speech, and the programs that count as
 /// that game. The console keeps it up to date, and the key thread asks it at
@@ -48,8 +52,14 @@ impl Grant {
 
 /// The programs that count as `game`, if any are known.
 fn programs(game: &str) -> Option<&'static [&'static str]> {
-    let (_, programs) = GAMES.iter().find(|(known, _)| *known == game)?;
+    let (_, _, programs) = GAMES.iter().find(|(known, ..)| *known == game)?;
     Some(programs)
+}
+
+/// The name of `game` for people, if it is known.
+pub(in crate::windows) fn name(game: &str) -> Option<&'static str> {
+    let (_, name, _) = GAMES.iter().find(|(known, ..)| *known == game)?;
+    Some(name)
 }
 
 /// Whether the talk key can ever count for `game`.

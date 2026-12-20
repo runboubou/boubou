@@ -8,6 +8,7 @@ use crate::windows::console::{
 use crate::windows::turn::{Conversation, FakeSink, Output, Spoken};
 use cpal::{InputCallbackInfo, InputStreamTimestamp, SampleFormat, SupportedBufferSize};
 use std::net::Ipv4Addr;
+use std::sync::Mutex;
 
 const SOURCE: u64 = 2;
 const PERIOD_NS: u64 = 62_500;
@@ -390,6 +391,22 @@ fn speech_handoff_contains_only_port_key_and_socket_share() {
     let combined = endpoint.selected_handoff(SelectedMode::SpeechTranscription, [0xab; 628]);
     assert_eq!(&combined[..4], b"BBC1");
     assert_eq!(&combined[4..], &record[4..]);
+}
+
+#[test]
+fn an_owner_that_stops_or_goes_takes_its_state_out_of_the_menu() {
+    let menu: &'static Mutex<Option<console::State>> = Box::leak(Box::default());
+    let showing = || {
+        let mut owner = Owner::default();
+        owner.showing = Some(Showing::new(menu));
+        assert!(menu.lock().unwrap().is_some());
+        owner
+    };
+    let mut owner = showing();
+    owner.stop().unwrap();
+    assert!(menu.lock().unwrap().is_none());
+    drop(showing());
+    assert!(menu.lock().unwrap().is_none());
 }
 
 #[test]

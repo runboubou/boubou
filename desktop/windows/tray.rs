@@ -5,7 +5,7 @@ use super::{
     icon,
     startup::{self, Keys, Startup},
 };
-use crate::windows::console::{Trouble, VoiceOff};
+use crate::windows::console::{State, Trouble, VoiceOff};
 use std::{
     io, mem, ptr,
     sync::{
@@ -67,6 +67,8 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 pub(super) static TROUBLE: Mutex<Option<Trouble>> = Mutex::new(None);
 /// Why the connected game has no voice. The game link sets and clears it, and goes on meanwhile.
 pub(super) static VOICE_OFF: Mutex<Option<VoiceOff>> = Mutex::new(None);
+/// How far the game link is with a game, while it has a runner for one.
+pub(super) static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// What opened the menu decides where focus goes when it is dismissed.
 #[derive(Clone, Copy)]
@@ -222,20 +224,23 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
     MENU_OPEN.store(false, Ordering::Relaxed);
 }
 
-/// The rows: the name, what is wrong and what to do about it, Start with Windows, then Quit.
-/// Without an answer, a game has no use for voice, so `trouble` hides `voice_off`.
+/// The rows: the name and state, the connected game, what is wrong and what to do about it, Start
+/// with Windows, then Quit. While games get no answer, `trouble` hides `state` and `voice_off`.
 unsafe fn fill(
     menu: HMENU,
     trouble: Option<Trouble>,
+    state: Option<State>,
     voice_off: Option<VoiceOff>,
     startup: Startup,
 ) {
     // SAFETY: each text is NUL-terminated, and Windows copies it.
     unsafe {
         // The state goes in the column right of the tab, where other menus show shortcut keys.
-        let name = wide(match trouble {
-            Some(_) => "BouBou\tNeeds attention",
-            None => "BouBou",
+        let name = wide(match (trouble, state) {
+            (Some(_), _) => "BouBou\tNeeds attention",
+            (None, Some(State::Preparing)) => "BouBou\tPreparing",
+            (None, Some(State::Connected(_))) => "BouBou\tConnected",
+            (None, None) => "BouBou",
         });
         let quit = wide("Quit BouBou");
         let start = wide("Start with Windows");
@@ -245,22 +250,27 @@ unsafe fn fill(
             0
         };
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, name.as_ptr());
-        let say = |lines: [&str; 2]| {
+        let say = |lines: &[&str]| {
             for line in lines {
                 // Nothing to choose, but not grayed, so it stays easy to read.
                 AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, wide(line).as_ptr());
             }
         };
         if let Some(trouble) = trouble {
-            say([trouble.cause(), trouble.advice()]);
+            say(&[trouble.cause(), trouble.advice()]);
             if trouble.can_retry() {
                 AppendMenuW(menu, MF_STRING, TRY_AGAIN, wide("Try again").as_ptr());
             }
-        } else if let Some(voice_off) = voice_off {
-            say([voice_off.cause(), voice_off.advice()]);
-            if voice_off.opens_settings() {
-                let open = wide("Open Microphone settings");
-                AppendMenuW(menu, MF_STRING, MICROPHONE_SETTINGS, open.as_ptr());
+        } else {
+            if let Some(State::Connected(Some(game))) = state {
+                say(&[game]);
+            }
+            if let Some(voice_off) = voice_off {
+                say(&[voice_off.cause(), voice_off.advice()]);
+                if voice_off.opens_settings() {
+                    let open = wide("Open Microphone settings");
+                    AppendMenuW(menu, MF_STRING, MICROPHONE_SETTINGS, open.as_ptr());
+                }
             }
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -283,11 +293,12 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             return;
         }
         let trouble = *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = *STATE.lock().unwrap_or_else(PoisonError::into_inner);
         let voice_off = *VOICE_OFF.lock().unwrap_or_else(PoisonError::into_inner);
         // Read each time, so a change in Windows Startup apps shows at once.
         let keys = Keys::user();
         let startup = startup::state(&keys).unwrap_or(Startup::Off);
-        fill(menu, trouble, voice_off, startup);
+        fill(menu, trouble, state, voice_off, startup);
         // A notification-area menu must belong to the foreground window to close when the
         // person clicks elsewhere.
         let previous = GetForegroundWindow();
@@ -443,12 +454,16 @@ mod tests {
 
     /// The rows of a real menu, each with its text and what choosing it returns. That is 0 for a
     /// row that nobody can choose.
-    fn rows(trouble: Option<Trouble>, voice_off: Option<VoiceOff>) -> Vec<(String, usize)> {
+    fn rows(
+        trouble: Option<Trouble>,
+        state: Option<State>,
+        voice_off: Option<VoiceOff>,
+    ) -> Vec<(String, usize)> {
         // SAFETY: the menu is created, read and destroyed here, and the buffer has that length.
         unsafe {
             let menu = CreatePopupMenu();
             assert!(!menu.is_null());
-            fill(menu, trouble, voice_off, Startup::Off);
+            fill(menu, trouble, state, voice_off, Startup::Off);
             let row = |at: i32| {
                 let mut text = [0; 128];
                 let length = GetMenuStringW(menu, at as u32, text.as_mut_ptr(), 128, MF_BYPOSITION);
@@ -464,10 +479,13 @@ mod tests {
         }
     }
 
+    fn row(text: &str, id: usize) -> (String, usize) {
+        (text.to_owned(), id)
+    }
+
     #[test]
     fn the_menu_says_why_voice_is_off_unless_games_get_no_answer_at_all() {
-        let quiet = rows(None, None);
-        let row = |text: &str, id| (text.to_owned(), id);
+        let quiet = rows(None, None, None);
         assert_eq!(
             quiet,
             [
@@ -492,13 +510,47 @@ mod tests {
             }
             let mut expected = quiet.clone();
             expected.splice(1..1, said);
-            assert_eq!(rows(None, Some(voice_off)), expected);
+            assert_eq!(rows(None, None, Some(voice_off)), expected);
 
             let trouble = Some(Trouble::Sound);
-            assert_eq!(rows(trouble, Some(voice_off)), rows(trouble, None));
+            assert_eq!(
+                rows(trouble, None, Some(voice_off)),
+                rows(trouble, None, None)
+            );
         }
         // Or it would also clear a trouble that came while the menu was open.
         assert_ne!(MICROPHONE_SETTINGS, TRY_AGAIN);
+    }
+
+    #[test]
+    fn the_menu_says_how_far_a_game_is_unless_games_get_no_answer_at_all() {
+        let trouble = Some(Trouble::Sound);
+        let voice_off = Some(VoiceOff::Missing);
+        let voice = [
+            row(VoiceOff::Missing.cause(), 0),
+            row(VoiceOff::Missing.advice(), 0),
+        ];
+        for (state, said) in [
+            (State::Preparing, vec![row("BouBou\tPreparing", 0)]),
+            (State::Connected(None), vec![row("BouBou\tConnected", 0)]),
+            (
+                State::Connected(Some("Project Zomboid")),
+                vec![row("BouBou\tConnected", 0), row("Project Zomboid", 0)],
+            ),
+        ] {
+            let mut expected = rows(None, None, None);
+            let below = said.len();
+            expected.splice(..1, said);
+            assert_eq!(rows(None, Some(state), None), expected);
+            // Why the game has no voice comes after its name.
+            expected.splice(below..below, voice.clone());
+            assert_eq!(rows(None, Some(state), voice_off), expected);
+
+            assert_eq!(
+                rows(trouble, Some(state), voice_off),
+                rows(trouble, None, None)
+            );
+        }
     }
 
     #[test]

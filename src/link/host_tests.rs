@@ -1777,6 +1777,69 @@ fn every_conversation_asks_anew_whether_its_game_gets_voice() {
     }
 }
 
+/// The desktop's menu shows this.
+#[test]
+fn a_desktop_game_is_connected_from_its_answer_until_its_conversation_ends() {
+    for version in [1, 2] {
+        let mailbox = Mailbox::new();
+        let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()]).unwrap();
+        let mut host = Scripted::default();
+        let mut until = |group: &mut desktop::DesktopGroup,
+                         done: &dyn Fn(&desktop::DesktopGroup) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(group) {
+                assert!(Instant::now() < deadline, "{:?}", mailbox.host());
+                group_tick(group, &mut host, false).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let welcomed = |epoch: &str, ready: bool, after: u64| {
+            mailbox.host().iter().any(|m| {
+                m["e"] == epoch && m["s"].as_u64() > Some(after) && m["text"].is_null() != ready
+            })
+        };
+        let pause = |mut status: Value| {
+            status["paused"] = json!(true);
+            status
+        };
+        let paused =
+            |group: &desktop::DesktopGroup| matches!(group.selected_lease(), Some((_, false)));
+        // The second save takes over from the first.
+        for epoch in ["k3h9x0qa", "m4j0y1rb"] {
+            app(&mailbox, version, [hello(epoch)]);
+            until(&mut group, &|_| welcomed(epoch, false, 0));
+            assert_eq!(group.connected(), None, "told to wait");
+            app(&mailbox, version, [status(epoch, 2, 1)]);
+            until(&mut group, &|_| welcomed(epoch, true, 0));
+            assert_eq!(group.connected(), None, "ready, but no answer yet");
+            let s = ready(&mailbox).unwrap();
+            app(&mailbox, version, [pause(status(epoch, 3, s))]);
+            until(&mut group, &paused);
+            assert_eq!(group.connected(), None, "paused in its answer");
+            app(&mailbox, version, [status(epoch, 4, s)]);
+            until(&mut group, &|group| group.connected().is_some());
+            assert_eq!(group.connected(), Some("example"));
+
+            // Neither a pause nor a newer welcome undoes the answer, nor three silent seconds.
+            app(&mailbox, version, [pause(status(epoch, 5, s))]);
+            until(&mut group, &paused);
+            assert_eq!(group.connected(), Some("example"));
+            group
+                .poll(|game, _| {
+                    let epoch = game.link.epoch.as_mut().unwrap();
+                    epoch.queue(Body::Welcome(epoch.welcome.clone()));
+                    away(game, 3_000);
+                    Ok(None::<()>)
+                })
+                .unwrap();
+            until(&mut group, &|_| welcomed(epoch, true, s));
+            assert_eq!(group.connected(), Some("example"));
+        }
+        group_tick(&mut group, &mut host, true).unwrap();
+        assert_eq!(group.connected(), None, "silent for more than five seconds");
+    }
+}
+
 #[test]
 fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
     for version in [1, 2] {

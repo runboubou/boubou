@@ -104,6 +104,9 @@ impl<S: Sink> Guest<Owner, S> for Games {
                 {
                     Ok(Floor::Release)
                 } else {
+                    if let Some(showing) = &runner.showing {
+                        showing.tell(group.connected());
+                    }
                     Ok(match result {
                         Some(Floor::Game) => Floor::Game,
                         Some(Floor::Speech) => Floor::Speech,

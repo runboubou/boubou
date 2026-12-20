@@ -4,7 +4,8 @@ use super::*;
 #[cfg(any(windows, test))]
 pub(crate) struct DesktopGroup {
     games: Vec<Game>,
-    selected: Option<(usize, String)>,
+    /// The game that gets the runner, its epoch, and whether that has answered a ready welcome.
+    selected: Option<(usize, String, bool)>,
 }
 
 #[cfg(any(windows, test))]
@@ -33,17 +34,19 @@ impl DesktopGroup {
         let selected = &self.selected;
         let mut output = None;
         for (index, game) in self.games.iter_mut().enumerate() {
-            let epoch = selected.as_ref().filter(|(owner, _)| *owner == index);
+            let epoch = selected.as_ref().filter(|(owner, ..)| *owner == index);
             game.busy(selected.is_some() && epoch.is_none());
-            let result = tick(game, epoch.map(|(_, epoch)| epoch.as_str()))?;
+            let result = tick(game, epoch.map(|(_, epoch, _)| epoch.as_str()))?;
             if epoch.is_some() {
                 output = result;
             }
         }
-        if let Some((index, _)) = selected {
+        if let Some((index, last, answered)) = selected {
             let game = &self.games[*index];
             if let Some(epoch) = game.desktop_epoch() {
-                self.selected = Some((*index, epoch.to_owned()));
+                // A pause or a newer welcome does not undo the answer.
+                let answered = game.connected_app().is_some() || *answered && last == epoch;
+                self.selected = Some((*index, epoch.to_owned(), answered));
             } else if !game.linked() {
                 self.selected = None;
             }
@@ -51,22 +54,29 @@ impl DesktopGroup {
             self.selected = self.games.iter().enumerate().find_map(|(index, game)| {
                 game.reserved()
                     .filter(|_| game.eligible())
-                    .map(|epoch| (index, epoch.to_owned()))
+                    .map(|epoch| (index, epoch.to_owned(), false))
             });
         }
         Ok(output)
     }
 
     pub(crate) fn selected_lease(&self) -> Option<(&Path, bool)> {
-        let (index, _) = self.selected.as_ref()?;
+        let (index, ..) = self.selected.as_ref()?;
         let game = &self.games[*index];
         game.desktop_epoch()?;
         Some((game.folders.first()?.as_path(), game.eligible()))
     }
 
+    /// The app that has answered its welcome, until its conversation ends.
+    pub(crate) fn connected(&self) -> Option<&str> {
+        let (index, _, answered) = self.selected.as_ref()?;
+        let epoch = self.games[*index].link.epoch.as_ref()?;
+        answered.then_some(&epoch.hello.game)
+    }
+
     #[cfg(windows)]
     pub(crate) fn runner_failed(&mut self, now: Instant) {
-        if let Some((index, _)) = &self.selected {
+        if let Some((index, ..)) = &self.selected {
             self.games[*index].runner_failed(now);
         }
     }
