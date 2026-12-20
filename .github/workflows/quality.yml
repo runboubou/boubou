@@ -107,7 +107,13 @@ jobs:
         run: |
           set -o pipefail
           for tests in test_cuda test_transcription_route; do
-            python -I -B "packaging/qwen/$tests.py" -v 2>&1 | tee "$RUNNER_TEMP/tests.log"
-            # Python 3.11 also succeeds when it runs no test.
-            grep -q '^Ran [1-9]' "$RUNNER_TEMP/tests.log"
+            python -I -B "packaging/qwen/$tests.py" -v 2>&1 | tee "$RUNNER_TEMP/$tests.log"
+            # Python 3.11 also succeeds when it runs no test or skips some. Only a full run ends in a bare OK.
+            grep -q '^Ran [1-9]' "$RUNNER_TEMP/$tests.log" && grep -qx OK "$RUNNER_TEMP/$tests.log" ||
+              { echo "::error::$tests.py ran no tests or skipped some"; exit 1; }
+          done
+          # The other tests must not hide the loss of a class that needs the pinned packages.
+          for class in Pipeline Context; do
+            grep -q "(__main__\.$class\." "$RUNNER_TEMP/test_cuda.log" ||
+              { echo "::error::test_cuda.py ran no $class tests"; exit 1; }
           done
