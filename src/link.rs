@@ -1251,6 +1251,32 @@ impl Epoch {
         Some((line, not_after))
     }
 
+    /// What a game may still get once BouBou stops answering it: how its turns ended, and the
+    /// newest welcome, such as one that withdraws a capability. They keep their numbers.
+    fn last_messages(&self) -> String {
+        let view: Vec<_> = self
+            .sent
+            .iter()
+            .filter(|message| terminal(&message.body) || matches!(message.body, Body::Welcome(_)))
+            .collect();
+        ascii(&view) + "\n"
+    }
+
+    /// What the game's file may say once BouBou quits: all of it, unless it proposes an action.
+    fn last_view(&self) -> String {
+        if self.proposes() {
+            self.last_messages()
+        } else {
+            ascii(&self.sent) + "\n"
+        }
+    }
+
+    fn proposes(&self) -> bool {
+        self.sent
+            .iter()
+            .any(|message| matches!(message.body, Body::Act(_)))
+    }
+
     /// Finalize only after the writer resolves the exact staged packet.
     fn resolve_promotion(&mut self, receipt: writer::Receipt) {
         if matches!(
@@ -2473,28 +2499,14 @@ impl Game {
             let _ = epoch.file(now);
         }
 
-        let contents = if runner_failed.is_none()
-            && dirty
-            && !epoch
-                .sent
-                .iter()
-                .any(|message| matches!(message.body, Body::Act(_)))
-        {
-            ascii(&epoch.sent) + "\n"
+        let contents = if runner_failed.is_none() && dirty && !epoch.proposes() {
+            epoch.last_view()
         } else if epoch
             .sent
             .iter()
             .any(|message| terminal(&message.body) && (dirty || message.s >= before))
         {
-            // The game also needs the newest welcome, such as one that withdraws a capability.
-            let view: Vec<_> = epoch
-                .sent
-                .iter()
-                .filter(|message| {
-                    terminal(&message.body) || matches!(message.body, Body::Welcome(_))
-                })
-                .collect();
-            ascii(&view) + "\n"
+            epoch.last_messages()
         } else if clear_due {
             "[]\n".to_owned()
         } else {
