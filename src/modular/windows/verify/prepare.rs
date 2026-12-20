@@ -8,13 +8,22 @@ use reqwest::{
 };
 use std::{
     fs::{self, File},
-    io::{ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::Path,
+    thread,
     time::Duration,
 };
 
 #[path = "../../../assets/stream.rs"]
 mod stream;
+
+/// A connection that sends nothing for this long is lost.
+pub(super) const STALL: Duration = Duration::from_secs(30);
+
+// Seconds before each new try. A job has only these, for all its files together.
+const WAITS: [u32; 5] = [2, 4, 8, 16, 32];
+// Ten short steps per second, so that a cancelled job ends soon. Tests do not wait.
+const STEP: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 100 });
 
 // Never truncate or append to a pre-existing file before checking it for
 // links, aliases and non-local attributes just as we do for installed files.
@@ -40,6 +49,16 @@ fn present(path: &Path) -> Result<bool> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+// A full or failing drive does not recover by itself. An interrupted body is an `io::Error` as
+// well, but that one holds reqwest's error.
+fn drive_failed(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|error| {
+        error
+            .get_ref()
+            .is_none_or(|cause| !cause.is::<reqwest::Error>())
+    })
 }
 
 fn fetch(
@@ -96,6 +115,7 @@ pub(super) fn install(
     check: &dyn Fn() -> Result<()>,
     progress: &dyn Fn(u64, u64),
     url: impl Fn(&str, &str) -> String,
+    stall: Duration,
 ) -> Result<()> {
     check()?;
     #[cfg(windows)]
@@ -141,10 +161,12 @@ pub(super) fn install(
     progress(received, total);
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(600));
+        // Not for a whole file: the wait for the headers and for each read starts anew.
+        .timeout(stall);
     #[cfg(test)]
     let client = client.no_proxy();
     let client = client.https_only(!cfg!(test)).build()?;
+    let mut waits = WAITS.into_iter();
     for item in pending {
         check()?;
         let source = staging.join(&item.path);
@@ -163,19 +185,27 @@ pub(super) fn install(
             )
         };
         if !valid(&mut part)? {
-            let validator = work_file(&staging.join(format!("{}.etag", item.path)))?;
-            fetch(
+            let validator = staging.join(format!("{}.etag", item.path));
+            while let Err(error) = fetch(
                 &client,
                 &url(&package.revision, &item.path),
                 item,
                 &mut part,
-                validator,
+                work_file(&validator)?,
                 &|bytes| {
                     check()?;
                     progress(received + bytes, total);
                     Ok(())
                 },
-            )?;
+            ) {
+                let Some(seconds) = waits.next().filter(|_| !drive_failed(&error)) else {
+                    return Err(error);
+                };
+                for _ in 0..seconds * 10 {
+                    thread::sleep(STEP);
+                    check()?;
+                }
+            }
             ensure!(
                 valid(&mut part)?,
                 "The downloaded decision file failed verification."
