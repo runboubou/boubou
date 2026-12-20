@@ -32,6 +32,10 @@ pub(in crate::windows) trait Hands {
     fn edge(&mut self, now: Instant) -> Option<Edge>;
     /// The press before the last one that `edge` has returned.
     fn previous(&self) -> Option<Instant>;
+    /// Last observed down mark for the current press, if one is available.
+    fn down_through(&self) -> Option<Instant> {
+        None
+    }
     /// Conservative stream bounds for a press: its start and the press plus
     /// 30 seconds. `None` means the clocks cannot be mapped, and the press gets
     /// no hold.
@@ -98,16 +102,36 @@ enum State {
 
 /// A press that may not talk yet. Audio from its start stays in the capture ring.
 #[derive(Clone, Copy)]
-struct Waiting {
-    press: Instant,
-    previous: Option<Instant>,
-    release: Option<Instant>,
+pub(super) struct Waiting {
+    pub(super) press: Instant,
+    pub(super) previous: Option<Instant>,
+    pub(super) release: Option<Instant>,
+    pub(super) required: Option<Instant>,
 }
 
+const MAX_OBSERVATION: Duration = Duration::from_millis(500);
+
 impl Waiting {
-    fn expired(&self, now: Instant) -> bool {
+    pub(super) fn expired(&self, now: Instant) -> bool {
         let past = |at, wait| now.saturating_duration_since(at) >= wait;
         past(self.press, WAIT) || self.release.is_some_and(|at| past(at, WAIT_RELEASED))
+    }
+
+    pub(super) fn ask(&mut self, talk: &mut impl Talk) {
+        if self.required.is_none() {
+            self.required = talk.required_through(self.press, self.previous);
+        }
+    }
+
+    pub(super) fn covered(&self, now: Instant, through: Option<Instant>) -> bool {
+        let Some(required) = self.required else {
+            return false;
+        };
+        required
+            .checked_duration_since(self.press)
+            .is_some_and(|age| age <= MAX_OBSERVATION)
+            && required <= now
+            && through.is_some_and(|end| required <= end)
     }
 }
 
@@ -288,42 +312,43 @@ impl<H: Hands> Held<H> {
         sink: &mut impl Sink,
         now: Instant,
     ) -> Result<Option<Output>> {
-        // Before a newer press can replace it.
-        let mut cut = match self.waiting {
-            Some(waiting) if waiting.expired(now) => {
-                // It can no longer be recorded, so it cuts nothing off. It is still asked
-                // about, because each yes is for one press only.
-                if talk.may_hold(waiting.press, waiting.previous) {
-                    self.drop_waiting("Late");
-                    self.refused = false;
-                }
-                false
-            }
-            _ => self.admit(talk, runner, sink)?,
-        };
+        if let Some(waiting) = &mut self.waiting {
+            waiting.ask(talk);
+        }
+        let mut cut = false;
         while let Some(edge) = self.hands.edge(now) {
             match edge {
                 Edge::Press(press) => {
+                    cut |= self.resolve(talk, runner, sink, now, None)?;
                     self.refuse();
-                    self.waiting = Some(Waiting {
+                    let mut waiting = Waiting {
                         press,
                         previous: self.hands.previous(),
                         release: None,
-                    });
-                    cut |= self.admit(talk, runner, sink)?;
+                        required: None,
+                    };
+                    waiting.ask(talk);
+                    let immediate = waiting.required == Some(press);
+                    self.waiting = Some(waiting);
+                    if immediate {
+                        cut |= self.start_waiting(talk, runner, sink)?;
+                    }
                 }
                 Edge::Release(at) => match &mut self.waiting {
                     Some(waiting) => waiting.release = Some(at),
                     None => self.release(talk, at),
                 },
-                // An earlier recording has its release, so only the waiting press is lost.
                 Edge::Lost if self.drop_waiting("Lost") => {}
                 Edge::Lost => self.lost(talk, now),
             }
         }
-        if self.waiting.is_some_and(|waiting| waiting.expired(now)) {
-            self.refuse();
-        }
+        let through = self.waiting.map(|waiting| {
+            self.hands
+                .down_through()
+                .unwrap_or(waiting.press)
+                .max(waiting.press)
+        });
+        cut |= self.resolve(talk, runner, sink, now, through)?;
         if let State::Holding(permit) | State::Released(permit) = &self.state {
             self.hands.feed(&mut self.hold, permit.press(), now);
         }
@@ -331,17 +356,41 @@ impl<H: Hands> Held<H> {
         Ok(cut.then_some(Output::Interrupted))
     }
 
-    /// Starts the waiting press, and ends it if its key is already up, once it may talk.
-    fn admit(
+    /// Resolve only against this press's release or its own observed progress.
+    fn resolve(
+        &mut self,
+        talk: &mut impl Talk,
+        runner: &mut impl Holds,
+        sink: &mut impl Sink,
+        now: Instant,
+        through: Option<Instant>,
+    ) -> Result<bool> {
+        let Some(waiting) = self.waiting else {
+            return Ok(false);
+        };
+        let covered = waiting.covered(now, waiting.release.or(through));
+        if waiting.expired(now) {
+            if covered {
+                self.drop_waiting("Late");
+                self.refused = false;
+            } else {
+                self.refuse();
+            }
+            return Ok(false);
+        }
+        if covered {
+            return self.start_waiting(talk, runner, sink);
+        }
+        Ok(false)
+    }
+
+    fn start_waiting(
         &mut self,
         talk: &mut impl Talk,
         runner: &mut impl Holds,
         sink: &mut impl Sink,
     ) -> Result<bool> {
-        let Some(Waiting { press, release, .. }) = self
-            .waiting
-            .take_if(|waiting| talk.may_hold(waiting.press, waiting.previous))
-        else {
+        let Some(Waiting { press, release, .. }) = self.waiting.take() else {
             return Ok(false);
         };
         self.refused = false;

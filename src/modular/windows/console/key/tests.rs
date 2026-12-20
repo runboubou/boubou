@@ -358,6 +358,22 @@ fn keys_hand_over_edges_in_order_and_hold_back_later_ones() {
 }
 
 #[test]
+fn a_parked_future_press_and_its_marks_wait_for_their_time() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    link.keys
+        .send(Key::Edge(Edge::Press(base + us(100))))
+        .unwrap();
+    link.keys.send(Key::Through(base + us(200))).unwrap();
+    assert!(keys.pressed(base + us(200)).is_some());
+    assert!(keys.edge(base + us(99)).is_none());
+    assert_eq!(keys.through(), Through::Until(base + us(100)));
+    assert!(matches!(keys.edge(base + us(100)), Some(Edge::Press(at)) if at == base + us(100)));
+    assert!(keys.edge(base + us(200)).is_none());
+    assert_eq!(keys.through(), Through::Until(base + us(200)));
+}
+
+#[test]
 fn watermarks_behind_an_undelivered_edge_stay_unread() {
     let base = Instant::now();
     let (link, mut keys) = link();
@@ -456,8 +472,14 @@ fn a_waiting_press_is_seen_without_being_taken() {
     // The ends of earlier presses are dropped, and the press waits for its time.
     assert!(keys.pressed(base + us(99)).is_none());
     // Looking twice changes nothing, and reads nothing past the press.
-    assert_eq!(keys.pressed(base + us(100)), Some(base + us(100)));
-    assert_eq!(keys.pressed(base + us(100)), Some(base + us(100)));
+    assert_eq!(
+        keys.pressed(base + us(100)).map(|d| d.at),
+        Some(base + us(100))
+    );
+    assert_eq!(
+        keys.pressed(base + us(100)).map(|d| d.at),
+        Some(base + us(100))
+    );
     assert!(link.send(Key::Edge(Edge::Release(base + us(300)))));
     assert!(matches!(keys.edge(base + us(250)), Some(Edge::Press(at)) if at == base + us(100)));
     assert_eq!(keys.through(), Through::Until(base + us(100)));
@@ -470,20 +492,71 @@ fn a_waiting_press_is_seen_without_being_taken() {
 }
 
 #[test]
+fn cold_lookahead_stops_at_the_first_end_and_replays_its_marks() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    assert!(link.send(Key::Edge(Edge::Press(base))));
+    assert!(link.send(Key::Through(base + us(30))));
+    assert!(link.send(Key::Through(base + us(20))));
+    let down = keys.pressed(base + us(10)).unwrap();
+    assert_eq!(down.through, base + us(10));
+    assert!(!down.resumed);
+    assert_eq!(keys.through(), Through::Until(base));
+    assert!(keys.pressed(base + us(40)).unwrap().resumed);
+    assert!(matches!(keys.edge(base + us(40)), Some(Edge::Press(_))));
+    assert_eq!(keys.through(), Through::Until(base));
+    assert!(keys.edge(base + us(40)).is_none());
+    assert_eq!(keys.through(), Through::Until(base + us(30)));
+
+    assert!(link.send(Key::Edge(Edge::Release(base + us(100)))));
+    assert!(link.send(Key::Edge(Edge::Press(base + us(110)))));
+    assert!(link.send(Key::Through(base + us(120))));
+    assert!(keys.pressed(base + us(50)).is_none());
+    assert_eq!(keys.through(), Through::Until(base + us(30)));
+    assert_eq!(keys.pressed(base + us(120)).unwrap().at, base + us(110));
+}
+
+#[test]
+fn a_disconnected_key_cannot_supply_a_cold_press() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    assert!(link.send(Key::Edge(Edge::Press(base))));
+    assert!(link.send(Key::Through(base + us(10))));
+    drop(link);
+    assert!(keys.pressed(base + us(20)).is_none());
+    assert_eq!(keys.through(), Through::Open);
+    assert!(keys.edge(base + us(20)).is_none());
+}
+
+#[test]
+fn rechecking_a_parked_press_is_not_a_second_equal_time_edge() {
+    let base = Instant::now();
+    let (link, mut keys) = link();
+    assert!(link.send(Key::Edge(Edge::Press(base))));
+    assert!(!keys.pressed(base).unwrap().resumed);
+    assert!(keys.pressed(base).unwrap().resumed);
+    assert_eq!(keys.previous(), None);
+    assert!(link.send(Key::Edge(Edge::Release(base))));
+    assert!(link.send(Key::Edge(Edge::Press(base))));
+    assert!(!keys.pressed(base).unwrap().resumed);
+    assert_eq!(keys.previous(), Some(base));
+}
+
+#[test]
 fn every_press_is_remembered_once_even_if_nobody_held_it() {
     let base = Instant::now();
     let at = |k| base + POLL * k;
     let (link, mut keys) = link();
     let send = |key| assert!(link.send(key));
     send(Key::Edge(Edge::Press(at(1))));
-    assert_eq!(keys.pressed(at(1)), Some(at(1)));
-    assert_eq!(keys.pressed(at(1)), Some(at(1)));
+    assert_eq!(keys.pressed(at(1)).map(|d| d.at), Some(at(1)));
+    assert_eq!(keys.pressed(at(1)).map(|d| d.at), Some(at(1)));
     assert_eq!(keys.previous(), None);
     // It ends before anybody takes it.
     send(Key::Edge(Edge::Release(at(2))));
     assert_eq!(keys.pressed(at(2)), None);
     send(Key::Edge(Edge::Press(at(3))));
-    assert_eq!(keys.pressed(at(3)), Some(at(3)));
+    assert_eq!(keys.pressed(at(3)).map(|d| d.at), Some(at(3)));
     assert_eq!(keys.previous(), Some(at(1)));
     keys.drop_press();
     assert_eq!(keys.pressed(at(3)), None);
@@ -593,7 +666,7 @@ fn a_press_that_has_already_ended_is_not_reported() {
     send(Key::Edge(Edge::Release(at(4))));
     send(Key::Edge(Edge::Press(at(5))));
     send(Key::Through(at(6)));
-    assert_eq!(keys.pressed(at(9)), Some(at(5)));
+    assert_eq!(keys.pressed(at(9)).map(|d| d.at), Some(at(5)));
     assert!(matches!(keys.edge(at(9)), Some(Edge::Press(when)) if when == at(5)));
     assert!(keys.edge(at(9)).is_none());
 }
