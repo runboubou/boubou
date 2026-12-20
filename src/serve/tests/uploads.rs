@@ -682,7 +682,7 @@ impl Drop for QueuedRunner {
 }
 
 /// Waits until `count` audio POSTs hold or wait for a turn.
-fn line_holds(door: &Door, count: usize) {
+pub(super) fn line_holds(door: &Door, count: usize) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while door.desk.upgrade().unwrap().line.lock().unwrap().len() != count {
         assert!(Instant::now() < deadline, "The line never held {count}");

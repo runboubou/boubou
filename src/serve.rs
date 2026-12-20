@@ -111,6 +111,9 @@ const LEAVING: Duration = Duration::from_secs(1);
 const DRAIN: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const DRAIN: Duration = Duration::from_millis(500);
+/// How long a new conversation waits for the runner to finish with the last owner, which takes
+/// about a second after a conversation.
+const HANDOFF: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2000 });
 /// Audio POSTs that can wait behind the active one.
 const MAX_WAITING: usize = 8;
 /// How long an audio POST can wait for its turn. Tests wait out the limit.
@@ -136,6 +139,9 @@ struct Desk {
     seated: AtomicBool,
     /// Set while the seat belongs to a conversation, which no audio POST waits behind.
     visiting: AtomicBool,
+    /// Set while the seat has no owner, but the runner may still be busy with the last one's
+    /// work. Whoever comes next waits for it.
+    settling: AtomicBool,
     /// The texts to read aloud, by the thread that answers each, in the order they came. The
     /// first is being read. A program sends the sentences of a reply together.
     line: Mutex<VecDeque<ThreadId>>,
@@ -160,11 +166,33 @@ impl Desk {
         self.closing.load(Ordering::SeqCst)
     }
 
+    /// A visit does not go ahead of the texts in line.
     fn seat(self: &Arc<Self>, visit: bool) -> Option<Seat> {
+        let line = self.line.lock().unwrap();
+        if visit && !line.is_empty() {
+            return None;
+        }
         let seat =
             (!self.seated.swap(true, Ordering::SeqCst)).then(|| Seat(Arc::clone(self), None))?;
         self.visiting.store(visit, Ordering::SeqCst);
         Some(seat)
+    }
+
+    /// Gives the runner a moment to finish with the last owner, unless a text is next.
+    fn handoff(&self) {
+        let until = Instant::now() + HANDOFF;
+        while self.settling.load(Ordering::SeqCst)
+            && self.line.lock().unwrap().is_empty()
+            && !self.closing()
+            && Instant::now() < until
+        {
+            thread::sleep(ADMITTING);
+        }
+    }
+
+    fn vacate(&self) {
+        self.seated.store(false, Ordering::SeqCst);
+        self.settling.store(false, Ordering::SeqCst);
     }
 
     /// Keep the connection available for a final check when the person answers, even
@@ -251,7 +279,8 @@ impl Desk {
         let turn = Turn(self);
         let until = Instant::now() + QUEUE_WAIT;
         let mut buffer = [0; 1024];
-        while self.line.lock().unwrap().front() != Some(&me) {
+        while self.line.lock().unwrap().front() != Some(&me) || self.settling.load(Ordering::SeqCst)
+        {
             if self.closing() {
                 return Ok(Err(Refusal::ShuttingDown));
             }
@@ -310,6 +339,14 @@ impl Service {
         }
     }
 
+    fn runners(&self) -> impl Iterator<Item = &Api> {
+        let second = match self {
+            Self::SpeechTranscription { transcription, .. } => Some(transcription),
+            _ => None,
+        };
+        self.api().into_iter().chain(second)
+    }
+
     fn private_voice(&self) -> bool {
         matches!(self, Self::Modular(api) if api.voices.is_none())
     }
@@ -338,6 +375,8 @@ pub struct Api {
     /// The public list, default first. A private default disables every visitor's speech.
     pub voices: Option<String>,
     pub profile: Profile,
+    /// The runner says when the last owner's work is over.
+    pub confirms_idle: bool,
 }
 
 impl Api {
@@ -455,6 +494,45 @@ impl Api {
             .upgrade()
             .ok_or_else(|| io::Error::other("The voice runner stopped"))?;
         TcpStream::connect_timeout(&self.address, Duration::from_secs(2))
+    }
+
+    /// Waits until the runner has nothing left of the last owner's work, which no client waits
+    /// for any more. A runner that never says so stays busy, until it stops or Boubou does.
+    fn settle(&self, closing: &AtomicBool) {
+        let mut waited = false;
+        while self.runner_reserved() && !closing.load(Ordering::SeqCst) {
+            match self.idle(closing) {
+                Ok(true) => return,
+                Ok(false) if !waited && !closing.load(Ordering::SeqCst) => {
+                    waited = true;
+                    let note =
+                        "The voice runner is still finishing earlier work. New requests wait.";
+                    eprintln!("{}\r", Ink::detect().event('○', note));
+                }
+                _ => thread::sleep(WAITING),
+            }
+        }
+    }
+
+    /// Asks the runner, which takes up to ten seconds to say no.
+    fn idle(&self, closing: &AtomicBool) -> io::Result<bool> {
+        let mut runner = self.connect()?;
+        runner.set_read_timeout(Some(WAITING))?;
+        runner.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let mut request =
+            b"GET /private/idle HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n".to_vec();
+        self.authorize(&mut request);
+        request.extend_from_slice(b"\r\n");
+        runner.write_all(&request)?;
+        let (mut status, mut buffer) = (Vec::new(), [0; 64]);
+        while status.len() < b"HTTP/1.1 204".len() {
+            if closing.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            let bytes = receive(&mut runner, &mut buffer)?.ok_or(ErrorKind::UnexpectedEof)?;
+            status.extend_from_slice(bytes);
+        }
+        Ok(&status[9..12] == b"204")
     }
 
     fn authorize(&self, request: &mut Vec<u8>) {
@@ -608,14 +686,33 @@ impl Drop for Connection {
     }
 }
 
-/// Held by whoever has the model. Dropping it lets the next visitor in. A phone call keeps
-/// its connection counted here once the thread that answered it is done.
+/// Held by whoever has the model. Dropping it lets the next visitor in, once the runner has
+/// finished. A phone call keeps its connection counted here once the thread that answered it is
+/// done.
 struct Seat(Arc<Desk>, Option<Connection>);
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        self.0.visiting.store(false, Ordering::SeqCst);
-        self.0.seated.store(false, Ordering::SeqCst);
+        let desk = &self.0;
+        let confirms = desk.service.runners().any(|api| api.confirms_idle);
+        desk.settling.store(confirms, Ordering::SeqCst);
+        desk.visiting.store(false, Ordering::SeqCst);
+        if !confirms {
+            return desk.vacate();
+        }
+        // The last owner may still be waiting for the rest of its answer, so wait elsewhere.
+        let settling = Arc::clone(desk);
+        let waiting = thread::Builder::new()
+            .name("runner handoff".into())
+            .spawn(move || {
+                for api in settling.service.runners().filter(|api| api.confirms_idle) {
+                    api.settle(&settling.closing);
+                }
+                settling.vacate();
+            });
+        if waiting.is_err() {
+            desk.vacate();
+        }
     }
 }
 
@@ -983,8 +1080,11 @@ impl Drop for Door {
         // Let the audio POST at the runner finish, but not for long: then tell its program.
         if let Some(desk) = self.desk.upgrade() {
             let until = Instant::now() + DRAIN;
-            let posting =
-                || desk.seated.load(Ordering::SeqCst) && !desk.visiting.load(Ordering::SeqCst);
+            let posting = || {
+                desk.seated.load(Ordering::SeqCst)
+                    && !desk.visiting.load(Ordering::SeqCst)
+                    && !desk.settling.load(Ordering::SeqCst)
+            };
             if posting() {
                 // Someone may be waiting at the terminal: say why it has not returned yet.
                 eprintln!(
@@ -1040,6 +1140,11 @@ impl Door {
             options.require_key,
             headless,
         )?;
+        // The conversation that proved the runner ready can still be ending.
+        if let Some(desk) = door.desk.upgrade() {
+            drop(desk.seat(true));
+            desk.handoff();
+        }
         if headless {
             let note = links.ready(profile, network, cache);
             // End a startup checklist drawn on a terminal, so it does not draw over this.
@@ -1185,6 +1290,7 @@ impl Door {
             require_key,
             seated: AtomicBool::new(false),
             visiting: AtomicBool::new(false),
+            settling: AtomicBool::new(false),
             line: Mutex::default(),
             identity,
             service,
@@ -2315,7 +2421,8 @@ fn answer(
         if approval.as_ref().is_some_and(|a| !a.allows()) {
             return refuse(Refusal::DeviceDenied, &mut stream);
         }
-        // Boubou may have stopped while the robot waited for an answer.
+        desk.handoff();
+        // Boubou may have stopped while the robot waited.
         if desk.closing() {
             return refuse(Refusal::ShuttingDown, &mut stream);
         }
@@ -2390,6 +2497,7 @@ fn answer(
             return reason.send(&mut stream, cors, method == "HEAD");
         }
     };
+    desk.handoff();
     if desk.closing() {
         return Refusal::ShuttingDown.send(&mut stream, cors, false);
     }
@@ -2923,6 +3031,7 @@ mod tests {
                 tools: true,
                 decision_model: false,
             },
+            confirms_idle: false,
         })
     }
 
@@ -6935,6 +7044,158 @@ mod tests {
                 return sent;
             }
         }
+    }
+
+    /// A runner that says whether it is idle, and answers every text with "read".
+    fn runner_that_confirms(idle: Arc<AtomicBool>) -> Option<Api> {
+        use std::io::BufRead;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let idle = Arc::clone(&idle);
+                thread::spawn(move || {
+                    let mut reader = io::BufReader::new(stream.try_clone().unwrap());
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                    }
+                    assert!(head.contains(RUNNER_KEY));
+                    if head.starts_with("GET /private/idle ") {
+                        let status = match idle.load(Ordering::SeqCst) {
+                            true => "204 No Content",
+                            false => "503 Service Unavailable",
+                        };
+                        write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\n\r\n").unwrap();
+                    } else if head.starts_with("GET /v1/realtime") {
+                        stream
+                            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                            .unwrap();
+                        let _ = reader.read_to_end(&mut Vec::new());
+                    } else {
+                        // Read the whole text, "{}", then close as a runner does.
+                        reader.read_exact(&mut [0; 2]).unwrap();
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nread")
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        Some(Api {
+            confirms_idle: true,
+            ..offers(address).unwrap()
+        })
+    }
+
+    #[test]
+    fn the_runner_is_busy_until_it_confirms_that_the_last_owner_is_gone() {
+        let idle = Arc::new(AtomicBool::new(false));
+        let cache = cache();
+        let (door, links) = loopback(&cache, runner_that_confirms(Arc::clone(&idle)), true);
+        fs::remove_dir_all(cache).unwrap();
+        let link = links.here;
+        let auth = format!("Authorization: Bearer {}\r\n", key(&link));
+        let state = || {
+            let reply = request(
+                &link,
+                &format!("GET /v1/capabilities HTTP/1.1\r\n{auth}\r\n"),
+            );
+            let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            body["state"].as_str().unwrap().to_owned()
+        };
+        let becomes = |expected: &str| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while state() != expected {
+                assert!(Instant::now() < until, "never {expected}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // The relay takes a moment to notice that its visitor left.
+        let settles = || {
+            let desk = door.desk.upgrade().unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            while !desk.settling.load(Ordering::SeqCst) {
+                assert!(Instant::now() < until, "The visit never ended");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let visit = || {
+            let mut visitor = TcpStream::connect(address(&link)).unwrap();
+            visitor
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                visitor,
+                "GET /v1/realtime?model=boubou HTTP/1.1\r\n{UPGRADE}{auth}\r\n"
+            )
+            .unwrap();
+            let mut status = [0; 12];
+            visitor.read_exact(&mut status).unwrap();
+            (visitor, str::from_utf8(&status[9..]).unwrap().to_owned())
+        };
+        let read_aloud = || {
+            request(
+                &link,
+                &format!(
+                    "POST /v1/audio/speech HTTP/1.1\r\n{auth}Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                ),
+            )
+        };
+        assert_eq!(state(), "idle");
+        let (visitor, status) = visit();
+        assert_eq!((status.as_str(), state().as_str()), ("101", "busy"));
+        drop(visitor);
+        settles();
+        // The runner is still busy with the visit, so nobody gets in.
+        let started = Instant::now();
+        assert_eq!(visit().1, "409");
+        assert!(started.elapsed() >= HANDOFF);
+        assert_eq!(state(), "busy");
+        thread::scope(|scope| {
+            // A text waits for it. A conversation that comes later does not go first.
+            let text = scope.spawn(read_aloud);
+            uploads::line_holds(&door, 1);
+            let started = Instant::now();
+            assert_eq!(visit().1, "409");
+            assert!(started.elapsed() < HANDOFF && !text.is_finished());
+            idle.store(true, Ordering::SeqCst);
+            assert!(text.join().unwrap().ends_with("read"));
+        });
+        becomes("idle");
+        // One after another, as a program sends the sentences of a reply.
+        for _ in 0..5 {
+            assert!(read_aloud().ends_with("read"));
+        }
+        let (visitor, status) = visit();
+        assert_eq!(status, "101");
+        idle.store(false, Ordering::SeqCst);
+        drop(visitor);
+        settles();
+        // With no text in line, a conversation waits for a moment.
+        thread::scope(|scope| {
+            let next = scope.spawn(visit);
+            thread::sleep(HANDOFF / 5);
+            idle.store(true, Ordering::SeqCst);
+            assert_eq!(next.join().unwrap().1, "101");
+        });
+        becomes("idle");
+        // A text that has not sat down yet still goes first.
+        let desk = door.desk.upgrade().unwrap();
+        desk.line.lock().unwrap().push_back(thread::current().id());
+        assert!(desk.seat(true).is_none());
+        drop(desk.seat(false).unwrap());
+        desk.line.lock().unwrap().clear();
+        drop(desk);
+        becomes("idle");
+        // Stopping does not wait for a runner that never confirms.
+        idle.store(false, Ordering::SeqCst);
+        drop(visit());
+        settles();
+        let started = Instant::now();
+        drop(door);
+        assert!(started.elapsed() < LEAVING);
     }
 
     #[test]

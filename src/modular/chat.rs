@@ -293,6 +293,7 @@ exec "$@" </dev/null
             runner_key: channel.key.clone(),
             voices,
             profile,
+            confirms_idle: true,
         })
     }
 
