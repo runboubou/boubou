@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 const RING_SECONDS: usize = 2;
 /// Packets the ring keeps. WASAPI delivers about 100 a second.
 const SLOTS: usize = 512;
+/// Drivers stamp packets unevenly while no audio is missing: Wine was 13
+/// milliseconds off. WASAPI flags missing audio itself, and cpal reports it as an
+/// xrun. A stamp further off than this counts as missing audio without a report.
+const MAX_JITTER: Duration = Duration::from_millis(20);
+const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 /// The packets shared between the audio thread and the console.
 pub(in crate::windows) struct Capture {
@@ -44,7 +49,11 @@ impl Capture {
     {
         let mut ring = self.ring();
         let seq = self.next.fetch_add(1, Ordering::Relaxed);
-        ring.write(seq, pcm, stamp);
+        if !ring.write(seq, pcm, stamp) {
+            // The stamp jumped, so this packet goes after a hole.
+            let seq = self.next.fetch_add(1, Ordering::Relaxed);
+            ring.write(seq, pcm, stamp);
+        }
     }
 
     /// cpal reported an xrun: audio is missing here.
@@ -76,6 +85,37 @@ struct Slot {
     frames: usize,
 }
 
+/// The last packet kept, on a clock that counts samples. It follows the stamps
+/// slowly, so it drifts with the device and ignores uneven stamps. The converter
+/// takes 250 ppm between packets, at most a quarter of a sample.
+#[derive(Clone, Copy)]
+struct Clock {
+    seq: u64,
+    frames: usize,
+    /// Nanoseconds times the sample rate, so that frames add up exactly.
+    start: u128,
+}
+
+impl Clock {
+    /// The packet `seq` after this one, stamped `observed`. `None` if it does not
+    /// follow without a gap.
+    fn next(self, seq: u64, frames: usize, observed: u128, rate: u32) -> Option<Self> {
+        let length = self.frames as u128 * NANOS_PER_SECOND;
+        let due = self.start + length;
+        let off = observed.abs_diff(due);
+        if off > MAX_JITTER.as_nanos() * u128::from(rate) {
+            return None;
+        }
+        let step = off.min(length / 4_000).min(NANOS_PER_SECOND / 4);
+        let start = if observed < due {
+            due - step
+        } else {
+            due + step
+        };
+        Some(Self { seq, frames, start })
+    }
+}
+
 /// Mono `f32` packets in a fixed circular buffer.
 struct Ring {
     samples: Box<[f32]>,
@@ -86,6 +126,7 @@ struct Ring {
     channels: usize,
     /// The first packet kept since the stream opened.
     first: Option<u64>,
+    clock: Option<Clock>,
 }
 
 impl Ring {
@@ -104,13 +145,20 @@ impl Ring {
             rate,
             channels: usize::from(channels),
             first: None,
+            clock: None,
         })
     }
 
     /// Downmixes `pcm` into the ring as the converter does, dropping the oldest
     /// packets to make room. A malformed packet, or one longer than a second, is
-    /// not kept.
-    fn write<T: SizedSample>(&mut self, seq: u64, pcm: &[T], stamp: InputStreamTimestamp)
+    /// not kept. Stamps are evened out, see `Clock`. Returns false, and keeps
+    /// nothing, if the stamp jumped although `seq` follows the last packet.
+    fn write<T: SizedSample>(
+        &mut self,
+        seq: u64,
+        pcm: &[T],
+        mut stamp: InputStreamTimestamp,
+    ) -> bool
     where
         f64: FromSample<T>,
     {
@@ -123,8 +171,26 @@ impl Ring {
                 .chunks_exact(self.channels)
                 .any(|frame| mono(frame).is_err())
         {
-            return;
+            return true;
         }
+        let observed = stamp.capture.as_nanos() * u128::from(self.rate);
+        let clock = match self.clock {
+            Some(last) if last.seq + 1 == seq => {
+                match last.next(seq, frames, observed, self.rate) {
+                    Some(clock) => clock,
+                    None => return false,
+                }
+            }
+            // The first packet, or one after a hole, sets the clock.
+            _ => Clock {
+                seq,
+                frames,
+                start: observed,
+            },
+        };
+        self.clock = Some(clock);
+        stamp.capture = StreamInstant::from_nanos((clock.start / u128::from(self.rate)) as u64);
+        stamp.callback = stamp.callback.max(stamp.capture);
         self.first.get_or_insert(seq);
         while self.used + frames > self.samples.len() || self.slots.len() == SLOTS {
             let oldest = self.slots.pop_front().expect("a full ring holds packets");
@@ -142,9 +208,9 @@ impl Ring {
         });
         self.head = (self.head + frames) % length;
         self.used += frames;
+        true
     }
 
-    /// The oldest packet and where its last frame ends.
     /// The packet at `index`, oldest first, and the end of its last frame.
     fn get(&self, index: usize) -> Option<(Slot, StreamInstant)> {
         let slot = *self.slots.get(index)?;

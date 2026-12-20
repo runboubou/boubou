@@ -595,3 +595,96 @@ fn only_the_first_packet_kept_may_start_after_the_press() {
     record(&capture, 0, 3_000, false);
     lost(&capture, 500);
 }
+
+/// Real drivers stamp packets unevenly, while no audio is missing. Ten-millisecond
+/// packets at 48 kHz, each reported late by the next of `late`, in nanoseconds.
+fn uneven(late: &[u64]) -> Capture {
+    let capture = Capture::new(48_000, 1).unwrap();
+    for k in 0..150 {
+        let nanos = 1_000_000_000 + k * 10_000_000 + late[k as usize % late.len()];
+        let callback = at(1_000_000_000 + (k + 1) * 10_000_000);
+        let stamp = InputStreamTimestamp {
+            capture: at(nanos),
+            callback,
+        };
+        capture.write(&[1_000_i16; 480], stamp);
+    }
+    capture
+}
+
+#[test]
+fn uneven_timestamps_do_not_lose_a_hold() {
+    for late in [
+        &[0, 20_000, 5_000][..],
+        &[0, 400_000, 100_000, 900_000],
+        // Wine's clock, which reports a packet up to 13 ms off.
+        &[0, 13_000_000, 2_000_000, 7_000_000],
+    ] {
+        let capture = uneven(late);
+        let config =
+            SupportedStreamConfig::new(1, 48_000, SupportedBufferSize::Unknown, SampleFormat::F32);
+        let base = Instant::now();
+        let mut hold = Hold::new(SOURCE, &config).unwrap();
+        let press = Press::issue(1, SOURCE).unwrap();
+        let begun = hold.begin(
+            press,
+            base + ms(1_500),
+            at(1_500_000_000),
+            at(31_500_000_000),
+        );
+        assert_eq!(begun, Ok(true));
+        let mut feeder = Feeder::new(48_000).unwrap();
+        let gate = Upto::Gate(at(1_900_000_000));
+        feeder.feed(&capture, &mut hold, press, gate, base + ms(1_950));
+        hold.release(press, base + ms(2_000), at(2_000_000_000));
+        feeder.feed(&capture, &mut hold, press, Upto::Any, base + ms(2_010));
+        match hold.poll(base + ms(2_010)) {
+            // Uneven stamps may trim a frame at an edge, and never add one.
+            Outcome::Recording(recording) => {
+                let samples = recording.samples();
+                assert!((7_990..=8_000).contains(&samples), "{late:?}: {samples}");
+            }
+            other => panic!("{late:?}: {other:?}"),
+        };
+    }
+}
+
+/// The capture times of 48 kHz packets of 10 milliseconds, as the ring keeps them.
+fn kept(stamps: impl IntoIterator<Item = u64>) -> Vec<(u64, u64)> {
+    let mut ring = Ring::new(48_000, 1).unwrap();
+    let mut seq = 0;
+    let mut kept = Vec::new();
+    for nanos in stamps {
+        if !ring.write(seq, &[0_i16; 480], stamp(at(nanos), 480)) {
+            seq += 1;
+            assert!(ring.write(seq, &[0_i16; 480], stamp(at(nanos), 480)));
+        }
+        let capture = ring.slots.back().unwrap().stamp.capture;
+        kept.push((seq, capture.as_nanos() as u64));
+        seq += 1;
+    }
+    kept
+}
+
+#[test]
+fn even_stamps_stay_and_a_drifting_device_is_followed() {
+    let even = (0..100).map(|k| k * 10_000_000);
+    assert!(kept(even.clone()).into_iter().map(|(_, at)| at).eq(even));
+    // A device clock 200 ppm off for 30 seconds, which adds up to 6 ms.
+    for packet in [9_998_000, 10_002_000] {
+        for (k, (seq, at)) in kept((0..3_000).map(|k| k * packet)).into_iter().enumerate() {
+            assert_eq!(seq, k as u64);
+            assert!(at.abs_diff(k as u64 * packet) <= 1, "{k}: {at}");
+        }
+    }
+}
+
+#[test]
+fn a_stamp_that_jumps_leaves_a_hole() {
+    // 20 ms off is uneven, and one step more is missing audio.
+    let one = |off: u64| kept([0, 10_000_000, 20_000_000 + off]);
+    assert_eq!(one(20_000_000)[2], (2, 20_002_500));
+    assert_eq!(one(20_000_100)[2], (3, 40_000_100));
+    // So is a clock that goes back.
+    assert_eq!(kept([100_000_000, 80_000_000])[1], (2, 80_000_000));
+}
