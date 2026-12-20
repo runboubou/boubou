@@ -1398,7 +1398,7 @@
             ]
           },
           "503": {
-            "description": "Service Unavailable. `shutting_down`: boubou serve is stopping; `queue_timeout`: waited 30 seconds without a turn; `runner_unavailable`: voice runner unreachable, closed early, or still busy after 10 seconds. Voice runner errors use `Content-Type: application/json` without charset, and `param` names the field when one is at fault. `runner_unavailable` comes from the gateway (runner unreachable or closed before its status) or from the runner (still busy 10 seconds after the whole POST arrived).",
+            "description": "Service Unavailable. `shutting_down`: boubou serve stopped before it could return a result. Processing may have started, so do not retry automatically; `queue_timeout`: waited 30 seconds without a turn; `runner_unavailable`: voice runner unreachable, closed early, or still busy after 10 seconds. Voice runner errors use `Content-Type: application/json` without charset, and `param` names the field when one is at fault. `runner_unavailable` comes from the gateway (runner unreachable or closed before its status) or from the runner (still busy 10 seconds after the whole POST arrived).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -2018,7 +2018,7 @@
             ]
           },
           "503": {
-            "description": "Service Unavailable. `shutting_down`: boubou serve is stopping; `queue_timeout`: waited 30 seconds without a turn; `runner_unavailable`: voice runner unreachable, closed early, or still busy after 10 seconds. Voice runner errors use `Content-Type: application/json` without charset, and `param` names the field when one is at fault. `runner_unavailable` comes from the gateway (runner unreachable or closed before its status) or from the runner (still busy 10 seconds after the recording was decoded).",
+            "description": "Service Unavailable. `shutting_down`: boubou serve stopped before it could return a result. Processing may have started, so do not retry automatically; `queue_timeout`: waited 30 seconds without a turn; `runner_unavailable`: voice runner unreachable, closed early, or still busy after 10 seconds. Voice runner errors use `Content-Type: application/json` without charset, and `param` names the field when one is at fault. `runner_unavailable` comes from the gateway (runner unreachable or closed before its status) or from the runner (still busy 10 seconds after the recording was decoded).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
