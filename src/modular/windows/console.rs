@@ -2,8 +2,7 @@
 //! that the desktop app answers.
 
 mod clock;
-// Only tests use it until the app connects it (#634).
-#[cfg(test)]
+#[cfg(any(windows, test))]
 mod desktop_assistance;
 #[cfg(any(windows, test))]
 mod desktop_lifecycle;
@@ -24,6 +23,9 @@ pub(in crate::windows) mod packets;
 
 use super::turn::{Conversation, Holds, Output, STALL, Sink, playback, queue::Queue};
 use anyhow::{Result, bail, ensure};
+#[cfg(windows)]
+#[allow(unused_imports)] // Used only by the desktop app.
+pub(crate) use desktop_assistance::Actions;
 #[cfg(windows)]
 pub(crate) use desktop_state::State;
 #[cfg(windows)]
@@ -365,7 +367,7 @@ pub(crate) fn run(
 /// is one. Ends when `stop` is set or the sender of `typed`, which sends no lines, is dropped.
 /// Otherwise the error says why games get no answer, as when another BouBou already answers them.
 /// Meanwhile `voice_off` says why the connected game has no voice, and `state` how far the game
-/// with the runner has come.
+/// with the runner has come. `actions` gives a game that asks for it action assistance.
 #[cfg(windows)]
 #[allow(dead_code)] // Called only by the desktop app.
 #[allow(clippy::too_many_arguments)]
@@ -378,6 +380,7 @@ pub(crate) fn serve(
     typed: Receiver<io::Result<String>>,
     voice_off: &'static std::sync::Mutex<Option<VoiceOff>>,
     state: &'static std::sync::Mutex<Option<State>>,
+    actions: &mut Actions,
 ) -> Result<(), Trouble> {
     use crate::shared::owner::MailboxWriter;
 
@@ -396,6 +399,7 @@ pub(crate) fn serve(
         group: link::desktop::DesktopGroup::new(link::folders(game_folders))?,
         lease: None,
         stop: stop.clone(),
+        actions,
     };
     let mut lifecycle = Lifecycle::default();
     let mut out = io::sink();
@@ -421,11 +425,12 @@ pub(crate) fn serve(
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        if let game::Games::Desktop { lease, .. } = &mut game {
-            *lease = Some(folder);
-        }
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let mut owner = Owner::default();
+        if let game::Games::Desktop { lease, actions, .. } = &mut game {
+            *lease = Some(folder);
+            owner = actions.owner();
+        }
         owner.showing = Some(desktop_state::Showing::new(state));
         let startup = beside(
             &cancel,

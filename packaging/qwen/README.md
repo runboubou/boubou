@@ -109,7 +109,7 @@ boubou="$package/node_modules/.bin/boubou"
 
 ## Optional action decisions
 
-The base runner and its model list exclude the [action model](https://huggingface.co/runboubou/action-decider-149m). The CLI uses explicit selection. The [Mac desktop](../../docs/link.md#optional-decision-model) can prepare it for a live local app. The host chooses the directory and verifies the pinned revision, sizes, SHA-256 hashes and complete snapshot from [decision-model.json](decision-model.json) before allowing the runner to load it. The [private Windows host](windows/README.md) verifies the same files outside its base tree.
+The base runner and its model list exclude the [action model](https://huggingface.co/runboubou/action-decider-149m). The CLI uses explicit selection. The [desktop app](../../docs/link.md#optional-decision-model) on Apple silicon and Windows can prepare it for a live local app. The host chooses the directory and verifies the pinned revision, sizes, SHA-256 hashes and complete snapshot from [decision-model.json](decision-model.json) before allowing the runner to load it. The [Windows host](windows/README.md) keeps and verifies the same files outside its base tree.
 
 An [explicit session update](../../API.md#optional-decision-model) loads the encoder in the existing process. It uses CUDA FP16 on Linux, MPS FP32 on Mac and CPU FP32 on Windows. The R2-S1 threshold is 0.13. The latest request must fit in 256 tokens and each name plus description in 64 tokens, with at most 32 functions. Older context uses the remaining space. A failure never falls back to another provider. To evaluate a change to the weights, tokenization or tool policy, use the [paired checks](../../eval/actions/README.md).
 

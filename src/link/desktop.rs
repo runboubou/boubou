@@ -215,7 +215,7 @@ impl Game {
 
     /// None until this client acknowledges a live, usable conversation. Tools
     /// may legitimately be empty until we confirm the requested strategy.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn assistance(&self) -> Option<bool> {
         self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
@@ -227,7 +227,7 @@ impl Game {
     }
 
     /// Revoke permission immediately, even while an older load is completing.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn withdraw_assistance(&mut self) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
@@ -248,7 +248,7 @@ impl Game {
 
     /// Keep the same conversation. A decision receipt can change the next
     /// request, never a held input, an in-flight reply or a pending effect.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn configure_assistance(&mut self, enable: bool) -> bool {
         if !self.linked() || (enable && self.assistance() != Some(false)) {
             return false;
@@ -275,11 +275,18 @@ impl Game {
         true
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn assistance_pending(&self) -> bool {
         self.link
             .epoch
             .as_ref()
             .is_some_and(|epoch| epoch.receipts.iter().any(|r| r.kind == Write::Decision))
+    }
+
+    /// Whether held speech can go to the runner. It reads nothing while it loads the decision
+    /// model, so the write of a recording could time out, or its answer come too late.
+    #[cfg(any(windows, test))]
+    pub(crate) fn takes_speech(&self) -> bool {
+        self.linked() && !self.configuring() && !self.assistance_pending()
     }
 }

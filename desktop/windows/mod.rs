@@ -10,7 +10,7 @@ mod icon;
 mod startup;
 mod tray;
 
-use crate::windows::console::{self, Trouble};
+use crate::windows::console::{self, Actions, Trouble};
 use clap::Parser;
 use std::{
     fs::{self, File, OpenOptions},
@@ -37,10 +37,11 @@ pub fn main() -> ExitCode {
             None
         }
     };
-    let _owner = match data_folder().and_then(|folder| Owner::claim(&folder)) {
-        Ok(Some(owner)) => owner,
+    let claimed = data_folder().and_then(|folder| Ok((Owner::claim(&folder)?, folder)));
+    let (_owner, folder) = match claimed {
+        Ok((Some(owner), folder)) => (owner, folder),
         // Another BouBou already runs for this user: show it instead.
-        Ok(None) => {
+        Ok((None, _)) => {
             tray::reveal();
             return ExitCode::SUCCESS;
         }
@@ -53,7 +54,11 @@ pub fn main() -> ExitCode {
     let assistance = assistance::allowed(&startup::Keys::user());
     tray::ASSISTANCE.store(assistance, Ordering::Release);
     // Started after the claim, so a second launch never starts a runner.
-    let link = match runner.map(GameLink::start).transpose() {
+    let actions = Actions::new(folder.join("decision"), &tray::ASSISTANCE);
+    let link = match runner
+        .map(|runner| GameLink::start(runner, actions))
+        .transpose()
+    {
         Ok(link) => link,
         Err(_) => return ExitCode::FAILURE,
     };
@@ -116,7 +121,7 @@ struct GameLink {
 }
 
 impl GameLink {
-    fn start(runner: Runner) -> io::Result<Self> {
+    fn start(runner: Runner, mut actions: Actions) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = thread::Builder::new()
@@ -134,6 +139,7 @@ impl GameLink {
                         typed,
                         &tray::VOICE_OFF,
                         &tray::STATE,
+                        &mut actions,
                     )
                 });
             })?;

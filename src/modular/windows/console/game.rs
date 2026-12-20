@@ -3,24 +3,25 @@
 
 use super::super::runner::{Cancelled, Owner};
 use super::super::turn::{Runner, Sink, Talk, queue::Queue};
-use super::{Console, Floor, Guest, Output, Voice, plain};
+use super::{Actions, Console, Floor, Guest, Output, Voice, plain};
 use crate::shared::link::{Game, Host, Ready, Shown, desktop::DesktopGroup};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-pub(in crate::windows) enum Games {
+pub(in crate::windows) enum Games<'a> {
     None,
     Single(Box<Game>),
     Desktop {
         group: DesktopGroup,
         lease: Option<std::path::PathBuf>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        actions: &'a mut Actions,
     },
 }
 
-impl Games {
+impl Games<'_> {
     pub(in crate::windows) fn wait(&mut self, out: &mut impl Write) -> Result<()> {
         match self {
             Self::None => Ok(()),
@@ -59,7 +60,7 @@ impl Games {
     }
 }
 
-impl<S: Sink> Guest<Owner, S> for Games {
+impl<S: Sink> Guest<Owner, S> for Games<'_> {
     fn tick(
         &mut self,
         runner: &mut Owner,
@@ -73,7 +74,12 @@ impl<S: Sink> Guest<Owner, S> for Games {
             Self::Single(game) => {
                 <Game as Guest<Owner, S>>::tick(game.as_mut(), runner, sink, queue, voice, console)
             }
-            Self::Desktop { group, lease, stop } => {
+            Self::Desktop {
+                group,
+                lease,
+                stop,
+                actions,
+            } => {
                 if stop.load(std::sync::atomic::Ordering::Acquire) {
                     return Ok(Floor::Release);
                 }
@@ -95,9 +101,9 @@ impl<S: Sink> Guest<Owner, S> for Games {
                             .context("The T1 runner was started without a game link.")?;
                         game.activate_desktop(epoch, key, |app| voice.offers(app));
                     }
-                    Ok(Some(tick_game(
-                        game, runner, sink, queue, voice, console, true,
-                    )?))
+                    let floor = tick_game(game, runner, sink, queue, voice, console, true)?;
+                    actions.tick(game, runner);
+                    Ok(Some(floor))
                 })?;
                 if stop.load(std::sync::atomic::Ordering::Acquire)
                     || group.selected_lease().map(|(folder, _)| folder) != lease.as_deref()
@@ -292,7 +298,7 @@ fn tick_game<S: Sink>(
     let at = Instant::now();
     let pass = game.tick_with(&mut desk, voice.busy()).and_then(|changed| {
         // A press from before the link or during its setup must not reach the game.
-        let speech = game.linked() && !changed && !game.configuring();
+        let speech = !changed && game.takes_speech();
         if speech {
             voice.tick(game, desk.runner, desk.sink, Instant::now())?;
         }

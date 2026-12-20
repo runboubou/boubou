@@ -376,11 +376,9 @@ pub(super) struct DecisionTarget {
 }
 
 impl DecisionTarget {
-    pub(super) fn new(root: PathBuf) -> Result<Self> {
-        #[cfg(windows)]
-        local(&root)?;
-        ensure!(root.is_dir(), "Expected a local decision folder.");
-        Ok(Self { root, ready: None })
+    /// Every job checks the folder itself, so it does not have to be usable yet.
+    pub(super) fn new(root: PathBuf) -> Self {
+        Self { root, ready: None }
     }
 
     pub(super) fn root(&self) -> &Path {
@@ -397,6 +395,11 @@ impl DecisionTarget {
         move |package, progress| {
             let active = || ready.upgrade().context("Decision check cancelled.");
             let check = || active().map(drop);
+            if !offline {
+                check()?;
+                // It may be new, or someone may have deleted it since the runner started.
+                std::fs::create_dir_all(&root)?;
+            }
             let verified = decision_until(&root, package, check);
             if offline || verified.is_ok() {
                 verified?;
