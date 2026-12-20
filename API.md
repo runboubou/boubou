@@ -229,7 +229,7 @@ Separate [HTTP readings](#audio-posts) and the [local game link](docs/link.md#re
 
 ## Letting the assistant speak first
 
-On Linux, a `response.create` works before the first user message, for example with `instructions` that ask for a greeting. The same goes for a reply outside the conversation with an empty `input`. The Windows runner builds its requests with the same code, but this has not been tried there yet. On macOS such a reply still fails.
+A `response.create` works before the first user message, for example with `instructions` that ask for a greeting. The same goes for a reply outside the conversation with an empty `input`. The Windows runner builds its requests with the same code as Linux, but this has not been tried there yet.
 
 ## Realtime tool choice
 

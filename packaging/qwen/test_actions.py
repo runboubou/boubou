@@ -268,7 +268,7 @@ class Decisions(unittest.TestCase):
             ctx._boubou_finished = True
             chunks, _, _ = lm.BaseLanguageModelHandler._process_printable_text(None, text, None, [], ctx)
             return actions.mlx(None, lambda *_: chunks, [LOOKUP], "auto", lambda: False,
-                               None, None, None, ctx, None, None)
+                               SimpleNamespace(to_transformers_chat=list), None, None, ctx, None, None)
 
         first = "<code>lookup(1)</code>"
         second = '<tool_call>{"name":"lookup","arguments":{"n":2}}</tool_call>'
