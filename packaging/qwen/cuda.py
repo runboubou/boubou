@@ -375,6 +375,21 @@ def arguments(model_id, cache, manifest, work):
 run = partial(voice.run, prepare=arguments)
 
 
+def split_at_pauses(samples, longest=120 * 16000, search=30 * 16000, pause=4800):
+    """Cut a 16 kHz recording into parts of at most `longest` samples. Parakeet's memory grows with
+    the square of the length. Each cut is in the quietest 0.3 seconds near the end of its part."""
+    import numpy as np
+
+    while len(samples) > longest:
+        # Divide what is left evenly, so that the last part is not a scrap.
+        end = len(samples) // -(-len(samples) // longest)
+        power = np.cumsum(np.square(samples[end - search:end], dtype=np.float64))
+        cut = end - search + int(np.argmin(power[pause:] - power[:-pause])) + pause // 2
+        yield samples[:cut]
+        samples = samples[cut:]
+    yield samples
+
+
 def serve_transcription(cache, relative):
     """Serve the verified Parakeet asset on the inherited private listener."""
     import signal
@@ -419,7 +434,8 @@ def serve_transcription(cache, relative):
                         tempfile.tempdir = previous_tempdir
 
             def recognize(samples):
-                return model.transcribe(samples).strip(), None
+                texts = (model.transcribe(part).strip() for part in split_at_pauses(samples))
+                return " ".join(filter(None, texts)), None
 
             app = voice._private_transcription_app(key, recognize)
             uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
