@@ -144,20 +144,19 @@ impl Voice {
             self.awaiting_pause = false;
         }
         if !self.active {
+            // A full window that didn't open a turn was echo. Keep only its
+            // overlap with the next possible onset. A pause ends that overlap.
+            if self.speech == START_FRAMES {
+                self.speech = if voiced { START_FRAMES - 1 } else { 0 };
+                self.preroll.drain(..self.preroll.len() - self.speech);
+            }
             self.preroll.push_back(pcm);
             if self.preroll.len() > 10 {
                 self.preroll.pop_front();
             }
             self.speech = if voiced { self.speech + 1 } else { 0 };
-            if self.speech < START_FRAMES {
-                return Ok(None);
-            }
             // A false start cancels the reply locally and can also interrupt the runner.
-            if is_echo(&self.preroll) {
-                // Keep just the overlap with the next window. This lets a short
-                // interruption start mid-echo without replaying the rejected lead-in.
-                self.speech = START_FRAMES - 1;
-                self.preroll.drain(..self.preroll.len() - self.speech);
+            if self.speech < START_FRAMES || is_echo(&self.preroll) {
                 return Ok(None);
             }
             self.active = true;
@@ -194,6 +193,29 @@ mod tests {
     #[test]
     fn wrong_frame_size_is_an_explicit_error() {
         assert!(Voice::new().push(vec![0; 441], false).is_err());
+    }
+
+    #[test]
+    fn a_pause_after_echo_preserves_the_quiet_lead_in_of_the_next_word() {
+        let mut voice = Voice::new();
+        for _ in 0..START_FRAMES {
+            assert!(
+                voice
+                    .push_checked(vec![9; FRAME], true, |_| true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(voice.push(vec![1; FRAME], false).unwrap().is_none());
+        for _ in 1..START_FRAMES {
+            assert!(voice.push(vec![3; FRAME], true).unwrap().is_none());
+        }
+        let Some(Segment::Start(pcm)) = voice.push(vec![3; FRAME], true).unwrap() else {
+            panic!("the word should open a turn");
+        };
+        assert_eq!(pcm.len(), (START_FRAMES + 1) * FRAME);
+        assert_eq!(&pcm[..FRAME], &[1; FRAME]);
+        assert!(pcm[FRAME..].iter().all(|&s| s == 3));
     }
 
     #[test]
