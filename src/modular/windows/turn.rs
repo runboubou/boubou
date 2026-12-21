@@ -28,6 +28,7 @@ const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
 /// Where reply audio goes: the Windows speaker, or a recorder in tests.
 pub(in crate::windows) trait Sink {
+    #[cfg(windows)]
     fn available(&self) -> bool {
         true
     }
@@ -58,6 +59,7 @@ impl Sink for super::playback::Speaker {
 
 /// No output device: reply audio is dropped as it arrives, and only its text shows.
 impl<S: Sink> Sink for Option<S> {
+    #[cfg(windows)]
     fn available(&self) -> bool {
         self.as_ref().is_some_and(Sink::available)
     }
