@@ -178,16 +178,38 @@ def check_offline(executable, cwd, env, cache):
         print(f"Offline {'restart PCM' if stream else 'WAV'} passed; listener released", flush=True)
 
 
+def prepare(archive, destination, runner, platform, version, source, manifest_digests):
+    require(platform == "darwin-arm64", "inference preparation requires Apple Silicon")
+    require(manifest_digests is not None and len(manifest_digests) == 2
+            and all(re.fullmatch(HEX, digest) for digest in manifest_digests),
+            "inference preparation requires both manifest digests")
+    require(not destination.is_symlink() and not destination.exists(), "destination already exists or is a symlink")
+    parent = destination.parent.resolve(strict=True)
+    destination = parent / destination.name
+    require(not destination.is_relative_to(ROOT.resolve()), "destination must be outside the checkout")
+    with tempfile.TemporaryDirectory(prefix=".boubou-native-", dir=parent) as temporary:
+        root = verify(archive, Path(temporary), platform, version, source, manifest_digests)
+        runtime = json.loads((root / "qwen/runtime.json").read_bytes())
+        require(runner.is_file() and runner.stat().st_size == runtime["size"]
+                and sha256(runner) == runtime["sha256"], "runner size or SHA-256 mismatch")
+        root.rename(destination)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--manifest-sha256", nargs=2, metavar=("RUNTIME", "MODELS"))
-    parser.add_argument("--offline-cache", type=Path, help="already warmed Mac runner and Pocket model cache")
+    operations = parser.add_mutually_exclusive_group()
+    operations.add_argument("--offline-cache", type=Path, help="already warmed Mac runner and Pocket model cache")
+    operations.add_argument("--prepare-for-inference", nargs=2, type=Path, metavar=("DEST", "RUNNER"))
     args = parser.parse_args()
     platform = pocket.candidate_platform()
     require(args.offline_cache is None or platform == "darwin-arm64", "offline smoke requires Apple Silicon")
     source = BUILD["output"]("git", "rev-parse", "HEAD")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+    if args.prepare_for_inference:
+        prepare(args.archive, *args.prepare_for_inference, platform, version, source, args.manifest_sha256)
+        return
     with tempfile.TemporaryDirectory(prefix="boubou-native-") as temporary:
         work = Path(temporary).resolve()
         root = verify(args.archive, work, platform, version, source, args.manifest_sha256)

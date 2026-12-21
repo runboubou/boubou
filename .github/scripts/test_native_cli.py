@@ -140,6 +140,60 @@ esac
         with tempfile.TemporaryDirectory(dir=self.work) as destination, self.assertRaisesRegex(smoke.SmokeError, message):
             self.verify(Path(destination), manifest_digests)
 
+    def test_prepare_requires_verified_manifests_runner_and_fresh_destination(self):
+        (self.root / "packaging/package.json").unlink()
+        root = self.native()
+        locks = [smoke.sha256(root / "qwen" / name) for name in ("runtime.json", "models.json")]
+        runner = self.qwen / "runner.tar.gz"
+        dest = self.work / "prepared"
+        def prepare(digests=locks, platform=MAC, source=SOURCE):
+            with patch.dict(smoke.BUILD, LICENSES=LICENSES), patch.dict(os.environ, {"PATH": ""}):
+                smoke.prepare(self.archive, dest, runner, platform, VERSION, source, digests)
+        for digests, platform, source in ((None, MAC, SOURCE), (["0" * 64, locks[1]], MAC, SOURCE),
+                                          (locks, LINUX, SOURCE), (locks, MAC, "b" * 40)):
+            with self.subTest(digests=digests, platform=platform, source=source), self.assertRaises(smoke.SmokeError):
+                prepare(digests, platform, source)
+            self.assertFalse(dest.exists())
+        original = runner.read_bytes()
+        for data in (b"", b"x" * len(original)):
+            runner.write_bytes(data)
+            with self.assertRaises(smoke.SmokeError):
+                prepare()
+            self.assertFalse(dest.exists())
+        runner.unlink()
+        with self.assertRaises(smoke.SmokeError):
+            prepare()
+        runner.write_bytes(original)
+        prepare()
+        self.assertTrue((dest / "boubou").is_file())
+        self.assertTrue((dest / "qwen/models.json").is_file())
+        with self.assertRaises(smoke.SmokeError):
+            prepare()
+
+    def test_prepare_rejects_altered_manifests_and_missing_script(self):
+        root = self.native()
+        locks = [smoke.sha256(root / "qwen" / name) for name in ("runtime.json", "models.json")]
+        dest = self.work / "prepared"
+        for relative in ("qwen/runtime.json", "qwen/models.json", "qwen/voice.py"):
+            with self.subTest(relative=relative):
+                file = root / relative
+                original = file.read_bytes()
+                if relative.endswith(".json"):
+                    file.write_bytes(original + b"\n")
+                else:
+                    file.unlink()
+                self.repack(root)
+                with patch.dict(smoke.BUILD, LICENSES=LICENSES), self.assertRaises(smoke.SmokeError):
+                    smoke.prepare(self.archive, dest, self.qwen / "runner.tar.gz", MAC, VERSION, SOURCE, locks)
+                self.assertFalse(dest.exists())
+                file.write_bytes(original)
+
+    def test_prepare_and_offline_are_incompatible(self):
+        with patch.object(sys, "argv", ["smoke_native_cli.py", "archive", "--offline-cache", "cache",
+                                       "--prepare-for-inference", "dest", "runner"]), \
+             patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+            smoke.main()
+
     def test_native_requires_qwen(self):
         for format in ("native", "both"):
             with self.subTest(format=format), patch("sys.stderr", new_callable=io.StringIO) as stderr:

@@ -148,9 +148,11 @@ def checked_inference(workflow, step_name, inputs):
     runs = api(f"actions/workflows/{workflow}/runs?status=success&per_page=20")["workflow_runs"]
     for run in [run for run in runs if successful(run, workflow)][:5]:
         jobs = api(f"actions/runs/{run['id']}/jobs")["jobs"]
-        tested = [job for job in jobs if job.get("conclusion") == "success" and any(
-                step.get("name") == step_name and
-                step.get("conclusion") == "success" for step in job.get("steps", []))]
+        required = {step_name}
+        if workflow == "qwen-macos.yml":
+            required.add("Install the npm candidate outside the checkout")
+        tested = [job for job in jobs if job.get("conclusion") == "success" and required <= {
+            step.get("name") for step in job.get("steps", []) if step.get("conclusion") == "success"}]
         if not tested:
             continue
         source = job_source(run, tested[0])

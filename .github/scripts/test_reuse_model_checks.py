@@ -108,8 +108,9 @@ class LiquidReuseTests(unittest.TestCase):
     def test_qwen_requires_matching_cli_integration_even_when_models_are_reusable(self):
         run = {"id": 2, "head_sha": self.source, "html_url": "https://example.test/run/2",
                "path": ".github/workflows/qwen-macos.yml", "status": "completed", "conclusion": "success"}
-        job = {"conclusion": "success", "steps": [{
-            "name": "Check offline speech inference through the loopback service", "conclusion": "success"}]}
+        job = {"conclusion": "success", "steps": [
+            {"name": "Install the npm candidate outside the checkout", "conclusion": "success"},
+            {"name": "Check offline speech inference through the loopback service", "conclusion": "success"}]}
         candidate = {"name": "candidate", "conclusion": "success"}
         (self.root / "src/progress.rs").write_text("fn draw() { show_elapsed(); }\n")
         for name in ["Cargo.toml", "Cargo.lock"]:
@@ -119,6 +120,14 @@ class LiquidReuseTests(unittest.TestCase):
         with patch.object(checks, "api") as api, patch.object(checks, "job_source", return_value=self.source) as source:
             api.side_effect = [{"workflow_runs": [run]}, {"jobs": [job, candidate]}]
             self.assertTrue(checks.qwen())
+            for conclusion in (None, "skipped", "failure"):
+                changed = copy.deepcopy(job)
+                if conclusion is None:
+                    changed["steps"].pop(0)
+                else:
+                    changed["steps"][0]["conclusion"] = conclusion
+                api.side_effect = [{"workflow_runs": [run]}, {"jobs": [changed, candidate]}]
+                self.assertFalse(checks.qwen())
             api.side_effect = [{"workflow_runs": [run]}, {"jobs": [job, candidate]}]
             source.side_effect = [self.source, None]
             self.assertFalse(checks.qwen(), "Missing package checkout proof must not reuse integration")
@@ -128,6 +137,27 @@ class LiquidReuseTests(unittest.TestCase):
             api.side_effect = [{"workflow_runs": [run]}, {"jobs": [job, candidate]}]
             self.assertFalse(checks.qwen())
             self.assertEqual(api.call_args.args[0], "actions/runs/2/jobs")
+
+    def test_qwen_skips_native_and_requires_install_in_same_job(self):
+        def run(id):
+            return {"id": id, "head_sha": self.source, "html_url": f"https://example.test/{id}",
+                    "path": ".github/workflows/qwen-macos.yml", "status": "completed", "conclusion": "success"}
+        install = {"name": "Install the npm candidate outside the checkout", "conclusion": "success"}
+        infer = {"name": "Check offline speech inference through the loopback service", "conclusion": "success"}
+        candidate = {"name": "candidate", "conclusion": "success"}
+        def job(*steps):
+            return {"conclusion": "success", "steps": list(steps)}
+        with patch.object(checks, "api") as api, patch.object(checks, "job_source", return_value=self.source):
+            api.side_effect = [{"workflow_runs": [run(1)]}, {"jobs": [job(install), job(infer), candidate]}]
+            self.assertFalse(checks.qwen())
+            api.side_effect = [{"workflow_runs": [run(1), run(2)]},
+                               {"jobs": [job(infer), candidate]}, {"jobs": [job(install, infer), candidate]}]
+            self.assertTrue(checks.qwen())
+            api.side_effect = [{"workflow_runs": [run(1)]}, {"jobs": [job(install, infer)]}]
+            self.assertFalse(checks.qwen())
+        with patch.object(checks, "api") as api, patch.object(checks, "job_source", side_effect=[self.source, "b" * 40]):
+            api.side_effect = [{"workflow_runs": [run(1)]}, {"jobs": [job(install, infer), candidate]}]
+            self.assertFalse(checks.qwen())
 
     def test_qwen_smoke_or_workflow_changes_invalidate_integration_receipt(self):
         baseline = checks.qwen_inputs("HEAD")
