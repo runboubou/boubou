@@ -11,7 +11,7 @@ STAGES = ("route", "generated", "proposal", "effect")
 HISTORY_STAGES = ("route", "proposal")
 HISTORY_FIELDS = {
     "route": ("route", "score", "threshold", "checkpoint"),
-    "proposal": ("response_id", "done", "calls", "text", "asked_about"),
+    "proposal": ("response_id", "done", "asked_about"),
 }
 
 
@@ -130,21 +130,53 @@ def history_evidence(case, row, stage):
     if not isinstance(response, dict) or response.get("id") != response_id or response.get("status") != "completed":
         return {}
 
-    calls = row.get("calls")
-    if not isinstance(calls, list):
+    output = response.get("output")
+    if not isinstance(output, list):
         return {}
-    seen = {item["call_id"] for item in case["prefix"] if item["type"] == "function_call"}
-    new_calls = []
-    for call in calls:
-        if not (isinstance(call, dict) and call.get("status") == "completed"
-                and nonblank(call.get("name")) and nonblank(call.get("call_id"))
-                and call["call_id"] not in seen):
+    seen_calls = {item["call_id"] for item in case["prefix"] if item["type"] == "function_call"}
+    seen_items = set()
+    calls, text = [], []
+    complete = True
+    for item in output:
+        if not isinstance(item, dict) or item.get("status") != "completed":
+            complete = False
             continue
-        seen.add(call["call_id"])
-        new_calls.append(call)
-    # Reject contaminated observations, but still count any new completed calls they contain.
-    status = "completed" if len(new_calls) == len(calls) else "incomplete"
-    return dict(row, status=status, calls=new_calls, text=row["text"] if nonblank(row.get("text")) else "")
+        item_id = item.get("id")
+        if not nonblank(item_id) or item_id in seen_items:
+            complete = False
+            continue
+        seen_items.add(item_id)
+
+        if item.get("type") == "function_call":
+            call_id = item.get("call_id")
+            if not nonblank(call_id) or call_id in seen_calls or not nonblank(item.get("name")):
+                complete = False
+                continue
+            seen_calls.add(call_id)
+            calls.append(item)
+            # Count the observed call even if its arguments cannot be scored.
+            try:
+                args = item.get("arguments")
+                complete &= isinstance(args, str) and isinstance(
+                    json.loads(args, object_pairs_hook=unique, parse_float=finite_json_number,
+                               parse_constant=finite_json_number), dict)
+            except ValueError:
+                complete = False
+        elif item.get("type") == "message" and item.get("role") == "assistant":
+            content = item.get("content")
+            if not isinstance(content, list) or not content:
+                complete = False
+                continue
+            for part in content:
+                if (isinstance(part, dict) and part.get("type") == "output_text"
+                        and isinstance(part.get("text"), str)):
+                    text.append(part["text"])
+                else:
+                    complete = False
+        else:
+            complete = False
+    return dict(status="completed" if complete else "incomplete", calls=calls, text="".join(text),
+                asked_about=row.get("asked_about"))
 
 
 def wilson(k, n):

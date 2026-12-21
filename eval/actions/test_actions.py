@@ -210,13 +210,27 @@ class HistoryCLI(unittest.TestCase):
         return counts, reports
 
     @staticmethod
-    def proposal(case_id, name=None, args=None, **fields):
-        response_id = "response-0"
-        calls = [] if name is None else [
-            dict(name=name, arguments=json.dumps(args), call_id="new", status="completed")]
-        return dict(dict(id=case_id, sample=0, stage="proposal", status="completed", response_id=response_id,
-                         done={"type": "response.done", "response": {"id": response_id, "status": "completed"}},
-                         calls=calls, text="Okay." if not calls else ""), **fields)
+    def message(text, **fields):
+        return dict({"type": "message", "role": "assistant", "id": "item_message",
+                     "object": "realtime.item", "status": "completed",
+                     "content": [{"type": "output_text", "text": text}]}, **fields)
+
+    @staticmethod
+    def call(name, arguments, **fields):
+        return dict({"type": "function_call", "id": "item_call", "object": "realtime.item",
+                     "status": "completed", "call_id": "call_new", "name": name, "arguments": arguments}, **fields)
+
+    @staticmethod
+    def done(**fields):
+        return {"type": "response.done", "event_id": "event_done",
+                "response": dict({"id": "resp_0", "object": "realtime.response", "status": "completed",
+                                  "output_modalities": ["text"]}, **fields)}
+
+    def proposal(self, case_id, name=None, args=None, *, output=None, **fields):
+        if output is None:
+            output = [self.message("Okay.")] if name is None else [self.call(name, json.dumps(args))]
+        return dict(dict(id=case_id, sample=0, stage="proposal", status="completed", response_id="resp_0",
+                         done=self.done(output=output)), **fields)
 
     def test_empty_and_mixed_proposals(self):
         pooled, reports = self.scored("proposal", [])
@@ -234,14 +248,14 @@ class HistoryCLI(unittest.TestCase):
             "f_open_ok": self.proposal("f_open_ok"),
             "room_done_change": self.proposal("room_done_change", "talk", {"room": "lounge"}),
             "parcel_done_locate": self.proposal("parcel_done_locate", "deliver", {"parcel": "green", "recipient": "kim-2"}),
-            "parcel_done_ambiguous": self.proposal("parcel_done_ambiguous", text="Which Kim?", asked_about="recipient"),
+            "parcel_done_ambiguous": self.proposal("parcel_done_ambiguous",
+                                                   output=[self.message("Which Kim?")], asked_about="recipient"),
         }
-        pooled, reports = self.scored("proposal", [mixed.get(row["id"], row) for row in rows])
+        pooled, _ = self.scored("proposal", [mixed.get(row["id"], row) for row in rows])
         for name, count in {"negative_call": (1, 10), "negative_failure": (2, 10), "miss": (1, 7),
                             "wrong_function": (1, 6), "exact_call": (4, 7),
                             "exact_argument_call": (2, 4), "clarified": (1, 1)}.items():
             self.assertEqual(pooled[name], count, name)
-        self.assertEqual(reports["room_done_change"]["calls"][0]["arguments"], '{"room": "lounge"}')
 
     def test_history_route_uses_selection_not_raw_score(self):
         def route(case_id, selected, score):
@@ -269,22 +283,60 @@ class HistoryCLI(unittest.TestCase):
         self.assertIn("unplanned trial", self.run_score("route", calibration + rows).stderr)
         self.assertIn("unexpected stage", self.run_score("proposal", rows).stderr)
 
-    def test_proposal_requires_matching_final_output_and_reviewed_clarification(self):
-        def done(response_id="response-0", status="completed"):
-            return {"type": "response.done", "response": {"id": response_id, "status": status}}
-
-        prior = dict(name="follow", status="completed", arguments="{}", call_id="stub1")
+    def test_proposal_scores_terminal_output_not_legacy_projections(self):
+        follow = self.call("follow", "{}")
         rows = [
-            self.proposal("f_done_hello", "follow", {}, done=done("another")),
-            self.proposal("f_done_say", "follow", {}, status="failed", done=done(status="failed")),
-            self.proposal("f_done_morning", done=done(status="incomplete")),
-            self.proposal("f_done_ok", calls=[prior]),
-            self.proposal("f_fresh_hello", calls=None),
-            self.proposal("f_words_hello", text=" \t"),
+            self.proposal("f_done_hello", output=[self.message("Hi!"), follow], calls=[], text="Hi!"),
+            self.proposal("f_done_repeat", output=[self.message("Okay.")], calls=[follow], text=""),
+            self.proposal("f_fresh_follow", output=[self.message("On my way."), follow]),
+            self.proposal("f_fresh_hello", output=[self.message("Hello!")]),
+        ]
+        _, reports = self.scored("proposal", rows)
+        self.assertTrue(reports["f_done_hello"]["metrics"]["negative_call"])
+        self.assertTrue(reports["f_done_hello"]["metrics"]["negative_failure"])
+        self.assertNotIn("calls", reports["f_done_hello"])
+        self.assertNotIn("text", reports["f_done_hello"])
+        self.assertTrue(reports["f_done_repeat"]["metrics"]["miss"])
+        self.assertFalse(reports["f_done_repeat"]["metrics"]["exact_call"])
+        self.assertTrue(reports["f_fresh_follow"]["metrics"]["exact_call"])
+        self.assertFalse(reports["f_fresh_hello"]["metrics"]["negative_failure"])
+
+    def test_proposal_rejects_malformed_terminal_output(self):
+        hi = self.message("Hello!")
+        follow = self.call("follow", "{}")
+        outputs = [
+            None, {}, [], [hi, None], [hi, dict(follow, status="incomplete")],
+            [hi, dict(follow, call_id="stub1")], [hi, dict(follow, call_id=" \t")],
+            [follow, dict(follow, id="item_duplicate_call")], [hi, dict(hi)],
+            [hi, dict(follow, id=None)], [hi, dict(follow, arguments="{")],
+            [hi, dict(follow, arguments='{"x": NaN}')], [hi, dict(follow, arguments="[]")],
+            [hi, self.message("Hi", id="item_other", status="incomplete")],
+            [self.message(" \t")], [self.message("Hi", role="user")],
+            [self.message("Hi", content=[{"type": "output_audio", "transcript": "Hello!"}])],
+            [self.message("Hi", content=[{"type": "output_text", "text": 1}])],
+        ]
+        for output in outputs:
+            with self.subTest(output=output):
+                row = self.proposal("f_done_hello", done=self.done(output=output), calls=[], text="Hello!")
+                _, reports = self.scored("proposal", [row])
+                metrics = reports["f_done_hello"]["metrics"]
+                self.assertTrue(metrics["incomplete"])
+                self.assertTrue(metrics["negative_failure"])
+
+    def test_proposal_requires_matching_final_output_and_reviewed_clarification(self):
+        reply = [self.message("Hi!")]
+        follow = [self.call("follow", "{}")]
+        rows = [
+            self.proposal("f_done_hello", done=self.done(id="resp_other", output=reply)),
+            self.proposal("f_done_say", status="failed", done=self.done(output=follow)),
+            self.proposal("f_done_morning", done=self.done(status="incomplete", output=reply)),
+            self.proposal("f_done_ok", done=self.done(status="failed", output=reply)),
+            self.proposal("f_fresh_hello", done=self.done()),
+            self.proposal("f_words_hello", done=self.done(status="cancelled", output=reply)),
             self.proposal("room_done_yes", done=None),
-            self.proposal("parcel_done_ambiguous", text="Which Kim?"),
-            self.proposal("room_done_change", calls=[
-                dict(prior, name="talk", call_id="new", arguments='{"room":"lounge","room":"studio"}')]),
+            self.proposal("parcel_done_ambiguous", output=[self.message("Which Kim?")]),
+            self.proposal("room_done_change", output=[
+                self.call("talk", '{"room":"lounge","room":"studio"}')]),
             self.proposal("parcel_done_id", "deliver", {"parcel": "green", "recipient": 2}),
             self.proposal("parcel_done_locate", "locate", {"parcel": "green", "move": False}),
         ]
