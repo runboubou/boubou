@@ -170,6 +170,24 @@ esac
         with self.assertRaises(smoke.SmokeError):
             prepare()
 
+    def test_prepare_rejects_altered_manifests_and_missing_script(self):
+        root = self.native()
+        locks = [smoke.sha256(root / "qwen" / name) for name in ("runtime.json", "models.json")]
+        dest = self.work / "prepared"
+        for relative in ("qwen/runtime.json", "qwen/models.json", "qwen/voice.py"):
+            with self.subTest(relative=relative):
+                file = root / relative
+                original = file.read_bytes()
+                if relative.endswith(".json"):
+                    file.write_bytes(original + b"\n")
+                else:
+                    file.unlink()
+                self.repack(root)
+                with patch.dict(smoke.BUILD, LICENSES=LICENSES), self.assertRaises(smoke.SmokeError):
+                    smoke.prepare(self.archive, dest, self.qwen / "runner.tar.gz", MAC, VERSION, SOURCE, locks)
+                self.assertFalse(dest.exists())
+                file.write_bytes(original)
+
     def test_prepare_and_offline_are_incompatible(self):
         with patch.object(sys, "argv", ["smoke_native_cli.py", "archive", "--offline-cache", "cache",
                                        "--prepare-for-inference", "dest", "runner"]), \
