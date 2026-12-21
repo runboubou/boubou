@@ -279,6 +279,24 @@ class FullPackage(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, "UTF-8 manifest"):
                             stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
 
+    def test_utf8_bytes_require_a_matching_declaration_in_either_manifest(self):
+        with TemporaryDirectory() as folder, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
+            fixture = Fixture(folder)
+            for name, role in ((fixture.nuspec, "package-manifest"), (fixture.sq_version, "app-manifest")):
+                for encoding, accepted in ((None, True), ("utf-8", True), ("UtF-8", True),
+                                           ("UTF-16", False), ("ISO-8859-1", False)):
+                    with self.subTest(name=name, encoding=encoding):
+                        declaration = b"" if encoding is None else (
+                            f'<?xml version="1.0" encoding="{encoding}"?>\r\n'.encode("utf-8"))
+                        data = declaration + fixture.entries[name]
+                        fixture.pack((fixture.entries | {name: data}).items())
+                        if accepted:
+                            files = stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
+                            self.assertEqual(files[role]["sha256"], digest(data))
+                        else:
+                            with self.assertRaisesRegex(AssertionError, "UTF-8 manifest declaration"):
+                                stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
+
     def test_rejects_mismatched_bundle_bytes_and_invalid_ranges(self):
         with TemporaryDirectory() as folder:
             fixture = Fixture(folder)

@@ -95,6 +95,9 @@ def verify_manifest(xml, version):
         raise AssertionError("Expected a UTF-8 manifest") from error
     require("\0" not in text, "Expected a UTF-8 manifest without NUL characters")
     with minidom.parseString(text) as document:
+        # Parsing text ignores the declaration for decoding but retains its value.
+        require(document.encoding is None or document.encoding.lower() == "utf-8",
+                "Expected a UTF-8 manifest declaration or no encoding declaration")
         root = document.documentElement
         require(document.doctype is None and (root.namespaceURI, root.localName) == (ns, "package"),
                 "Unexpected manifest package")
