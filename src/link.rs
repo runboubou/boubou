@@ -755,7 +755,7 @@ impl Link {
                             && epoch.speaking.is_none()) =>
             {
                 epoch.see(event.r#gen, out, now);
-                let facts = serde_json::to_string(&event.facts).expect("facts serialize");
+                let facts = epoch.context(&event.facts);
                 let input = format!("[{}] {facts}", event.kind);
                 out.shown.push(Shown::Input(input.clone()));
                 out.record(&event.id, input, now);
@@ -1693,7 +1693,7 @@ impl Epoch {
         self.take_speech();
         out.shown.push(Shown::Input(turn.input.clone()));
         out.record(&turn.id, turn.input.clone(), now);
-        let state = serde_json::to_string(&turn.state).expect("state serializes");
+        let state = self.context(&turn.state);
         // The runner checks the newest item for a request. A call can still
         // arrive in the cancelled response, even before we send it to the app.
         let settling = matches!(
@@ -1709,6 +1709,16 @@ impl Epoch {
             self.write_input(&state, words, out, now);
         }
         self.next.push_back(next);
+    }
+
+    fn context(&self, facts: &Flat) -> String {
+        if self.welcome.decision_turns.is_some()
+            && facts.len() == 1
+            && let Some(Value::String(text)) = facts.get("boubou.context")
+        {
+            return text.clone();
+        }
+        serde_json::to_string(facts).expect("facts serialize")
     }
 
     fn write_input(&mut self, state: &str, words: Option<&str>, out: &mut Out, now: Instant) {
@@ -1743,10 +1753,10 @@ impl Epoch {
             .as_ref()
             .map_or_else(Vec::new, |game| self.offered(&game.offered));
         if self.welcome.decision_turns.is_none() || self.welcome.app_reply.is_none() {
-            let state = self.game.as_ref().map_or_else(
-                || "{}".to_owned(),
-                |game| serde_json::to_string(&game.state).expect("state serializes"),
-            );
+            let state = self
+                .game
+                .as_ref()
+                .map_or_else(|| "{}".to_owned(), |game| self.context(&game.state));
             self.write_input(&state, None, out, now);
         }
         let hold = self.request_id();
@@ -1810,7 +1820,7 @@ impl Epoch {
             if !matches!(next, Some(Next::Reply(_))) {
                 self.discard_transcript(speech.item.expect("transcribed speech"), out, now);
             } else if self.welcome.decision_turns.is_some() {
-                let state = serde_json::to_string(&game.state).expect("state serializes");
+                let state = self.context(&game.state);
                 self.write_input(&state, None, out, now);
             }
             // No event may insert a new item ahead of the reviewed turn.
@@ -2090,7 +2100,7 @@ impl Epoch {
                     return;
                 }
                 Next::Event(event) if event.r#gen >= self.r#gen => {
-                    let facts = serde_json::to_string(&event.facts).expect("facts serialize");
+                    let facts = self.context(&event.facts);
                     let mut item = format!("{EVENT_MARK} {} {facts}", event.kind);
                     if let Some(call) = &event.call {
                         item += &format!(" (call {call})");

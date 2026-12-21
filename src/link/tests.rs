@@ -1411,8 +1411,8 @@ fn decision_turns_require_both_peers_and_never_convert_an_event_into_user_speech
     );
     assert!(!file.contains("decision_turns"), "{file}");
 
-    let event =
-        json!({"t":"event","id":"g1","gen":0,"kind":"bell","facts":{"ferry":true},"offered":ALL});
+    let event = json!({"t":"event","id":"g1","gen":0,"kind":"bell",
+        "facts":{"boubou.context":"The ferry arrived."},"offered":ALL});
     let mut ordinary = Game::with_hello(
         talk(),
         vec![FOLLOW_CALL],
@@ -1430,7 +1430,7 @@ fn decision_turns_require_both_peers_and_never_convert_an_event_into_user_speech
     game.step(0);
     assert_eq!(
         game.runner.inputs,
-        [format!("{EVENT_MARK} bell {{\"ferry\":true}}")]
+        [format!("{EVENT_MARK} bell The ferry arrived.")]
     );
     assert!(
         game.mail()
@@ -1538,6 +1538,28 @@ fn decision_turns_give_each_final_line_of_a_turn_its_own_receipt() {
 }
 
 #[test]
+fn decision_turns_only_unwrap_a_standalone_context() {
+    let text = "The ferry arrived.\nGate \"A\".";
+    let state = json!({"boubou.context": text});
+    let mixed = json!({"boubou.context": text, "open": false});
+    let ordinary = vectors("v2/valid.json")[0].clone();
+    for (hello, state, expected) in [
+        (decision_hello(), &state, text.to_owned()),
+        (decision_hello(), &mixed, mixed.to_string()),
+        (ordinary, &state, state.to_string()),
+    ] {
+        let mut game = Game::with_hello(talk(), vec![text_reply("Hi.")], hello);
+        game.status(0, false);
+        game.send(json!({"t":"turn","id":"g1","gen":1,"input":"Hi","state":state,"offered":[]}));
+        game.step(0);
+        assert_eq!(
+            game.runner.inputs,
+            [format!("{STATE_MARK} {expected}"), "Hi".to_owned()]
+        );
+    }
+}
+
+#[test]
 fn decision_turns_use_reviewed_state_with_the_original_speech_offers() {
     let mut hello = decision_hello();
     hello["app_reply"] = json!(true);
@@ -1546,12 +1568,12 @@ fn decision_turns_use_reviewed_state_with_the_original_speech_offers() {
     game.speak(Some("Follow me."));
     assert!(game.runner.inputs.is_empty());
     let mut decision = review(&mut game);
-    decision["state"] = json!({"path":"east"});
+    decision["state"] = json!({"boubou.context":"The path goes east."});
     game.send(decision.clone());
     game.send(decision);
     assert_eq!(
         game.runner.inputs,
-        [format!("{STATE_MARK} {{\"path\":\"east\"}}")]
+        [format!("{STATE_MARK} The path goes east.")]
     );
     assert_eq!(game.runner.responses, 1);
     assert!(
