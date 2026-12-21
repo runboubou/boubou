@@ -410,7 +410,10 @@ def order_replies(unit, link_line=None):
     model_thread = None
     working = 0
     policy = prepared = live_chat = None
-    local = (getattr(model, "backend", None) == "mlx" or
+    track_finish = False
+    finish_reason = None
+    mlx = getattr(model, "backend", None) == "mlx"
+    local = (mlx or
              (getattr(model, "stream", False) and
               (getattr(model, "checks_call_stream", False) or
                hasattr(getattr(model, "client", None), "private_model_error"))))
@@ -435,6 +438,12 @@ def order_replies(unit, link_line=None):
                 else:
                     actions.snapshot(item, is_out_of_band(item.response), CONTEXT_MARK, EVENT_MARK,
                                      link_line is not None)
+                    # Explicit creates set response even when the client omits the body.
+                    if (mlx and link_line is None and "response" in item.model_fields_set
+                            and item._boubou_action[1] not in ("required", "assisted")):
+                        limit = getattr(item.response, "max_output_tokens", None)
+                        item._boubou_token_limit = (item.runtime_config.session.max_output_tokens
+                                                   if limit is None else limit)
         enqueue(item, *args, **kwargs)
 
     def stale(generation):
@@ -580,7 +589,7 @@ def order_replies(unit, link_line=None):
             args = active_chat, live_chat, turn, options
         if policy is not None:
             tools, choice = policy
-            if getattr(model, "backend", None) == "mlx":
+            if mlx:
                 return (yield from actions.mlx(model, generate, tools, choice, cancelled, *args, **kwargs))
             if local and hasattr(model, "_tool_call"):
                 return (yield from actions.responses(model, generate, tools, choice, cancelled, *args,
@@ -597,7 +606,7 @@ def order_replies(unit, link_line=None):
         return guarded
 
     def reply(request):
-        nonlocal model_thread, policy, prepared, live_chat
+        nonlocal model_thread, policy, prepared, live_chat, track_finish, finish_reason
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -627,6 +636,7 @@ def order_replies(unit, link_line=None):
                     and not response_wants_audio(request.response))
         if isolated:
             retries, provider.max_retries = provider.max_retries, 0
+        original_gen_kwargs = None
         try:
             runtime = request.runtime_config
             handoff = getattr(request, "_boubou_prepared", None)
@@ -641,6 +651,14 @@ def order_replies(unit, link_line=None):
                 request.response = prepared.response
             if cancelled():
                 raise RuntimeError("Cancelled before generation")
+            track_finish = hasattr(request, "_boubou_token_limit")
+            if track_finish:
+                limit = request._boubou_token_limit
+                ceiling = model.gen_kwargs["max_new_tokens"]
+                if type(limit) is int and limit > 0 and (ceiling == -1 or limit < ceiling):
+                    # Only this worker can generate or compact until the reply releases its key.
+                    original_gen_kwargs = model.gen_kwargs
+                    model.gen_kwargs = dict(original_gen_kwargs, max_new_tokens=limit)
             for output in process(request):
                 if isinstance(output, EndOfResponse):
                     end = output
@@ -654,9 +672,14 @@ def order_replies(unit, link_line=None):
                         # The output processor stores the detected reply language on the live session.
                         output.runtime_config = runtime
                     yield output
+            if end is not None and not end.error and finish_reason == "length" and not cancelled():
+                end.status, end.reason = "incomplete", "max_output_tokens"
         except Exception:
             end = None
         finally:
+            if original_gen_kwargs is not None:
+                model.gen_kwargs = original_gen_kwargs
+            track_finish, finish_reason = False, None
             if isolated:
                 provider.max_retries = retries
             policy = prepared = live_chat = None
@@ -733,19 +756,26 @@ def order_replies(unit, link_line=None):
 
     if isinstance(voice, PocketTTSHandler):
         finish_pocket_streams(voice, stop_speech, start_cleanup)
-    if getattr(model, "backend", None) == "mlx":
+    if mlx:
         consume = model._stream_tokens
 
         def stream(tokens, generation, language, context, *args, **kwargs):
+            nonlocal finish_reason
             # The prompt and MLX lock are ready. Check before the lazy iterator
             # runs its first inference.
             if not model._check_stop(generation, context):
+                reason = None
+
                 def tracked():
+                    nonlocal reason
                     for token in tokens:
-                        context._boubou_finished = getattr(token, "finish_reason", None) == "stop"
+                        reason = getattr(token, "finish_reason", None)
+                        context._boubou_finished = reason == "stop"
                         yield token
 
                 yield from consume(tracked(), generation, language, context, *args, **kwargs)
+                if track_finish and not context.interrupted:
+                    finish_reason = reason
 
         model._stream_tokens = stream
     provider = None

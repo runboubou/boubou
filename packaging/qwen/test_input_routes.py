@@ -760,6 +760,143 @@ def check_provider(voice):
         *_, end = run(tools=[lookup], tool_choice="required")
         assert end.error and [messages[-1]["content"] for messages in sent] == [""]
 
+    check_mlx_limits(voice, MLX, lookup)
+
+
+def check_mlx_limits(voice, handler, lookup):
+    from contextlib import contextmanager
+    from speech_to_speech.api.openai_realtime.reasoning import ResponseCreate
+    from speech_to_speech.LLM import language_model
+    from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
+    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, TTSInput
+
+    def wire(link=False):
+        stop, scope = Event(), CancelScope()
+        prompts, generated, sentences = Queue(), Queue(), Queue()
+        service = RealtimeService(text_prompt_queue=prompts)
+        session = service.register()
+        config = service._state(session).runtime_config
+        model = handler(stop, prompts, generated, setup_kwargs=dict(device="cpu", backend="mlx", cancel_scope=scope))
+        configured = model.gen_kwargs
+        configured["max_new_tokens"] = 512
+        processor = LMOutputProcessor(stop, generated, sentences, setup_kwargs=dict(cancel_scope=scope))
+        speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
+        unit = SimpleNamespace(handlers=[model, processor, speaker], text_prompt_queue=prompts, cancel_scope=scope)
+        voice["order_replies"](unit, SimpleNamespace(get=lambda: None) if link else None)
+
+        def run(cap, words, *, limit=None, session_limit=None, queued_update=None, modality="text",
+                status="incomplete", mode="length", bare=False, automatic=False, **fields):
+            config.session.max_output_tokens = session_limit
+            scope.new_response()
+            events, spoken, started, closed = [], [], [], []
+
+            def cancel():
+                scope.cancel()
+                events.extend(service.handle_response_cancel(session))
+
+            @contextmanager
+            def lock(**_):
+                if mode == "before inference":
+                    cancel()
+                yield
+
+            def tokens(*_, max_tokens, **options):
+                started.append(max_tokens)
+                try:
+                    if mode == "stop":
+                        yield SimpleNamespace(text="Echo", finish_reason="stop")
+                        return
+                    assert 0 < max_tokens <= 512
+                    for index in range(max_tokens):
+                        last = index == max_tokens - 1
+                        if mode == "midstream" and last:
+                            cancel()
+                        text = "<code>lookup()</code>" if mode == "native tool" else "Echo "
+                        yield SimpleNamespace(text=text, finish_reason="length" if last else None)
+                    if mode == "error":
+                        raise RuntimeError("The token source failed after the final token.")
+                finally:
+                    closed.append(max_tokens)
+
+            if automatic:
+                for event in (SpeechStartedEvent(), SpeechStoppedEvent(),
+                              TranscriptionCompletedEvent(transcript="Say something.")):
+                    events.extend(service.dispatch_pipeline_event(session, event))
+            else:
+                create = {"type": "response.create"}
+                if not bare:
+                    create["response"] = dict(output_modalities=[modality], **fields)
+                    if limit is not None:
+                        create["response"]["max_output_tokens"] = limit
+                created = service.handle_response_create(session, ResponseCreate.model_validate(create))
+                assert created.type == "response.created", created
+            if queued_update is not None:
+                config.session.max_output_tokens = queued_update
+            request = prompts.get_nowait()
+
+            with (patch.object(language_model, "MLXLockContext", lock),
+                  patch.object(language_model, "mlx_stream_generate", tokens, create=True)):
+                for output in model.process(request):
+                    if isinstance(output, EndOfResponse) and status in ("cancelled", "failed"):
+                        assert output.reason is None
+                    for item in processor.process(output):
+                        if isinstance(item, TTSInput):
+                            spoken.append(item.text)
+                        elif isinstance(item, EndOfResponse):
+                            assert list(speaker.process(item)) == [AUDIO_RESPONSE_DONE]
+                            events.extend(service.finish_response(session, response_key=item.response_key))
+                        else:
+                            events.extend(service.dispatch_pipeline_event(session, item))
+
+            expected = [] if cap is None else [cap]
+            assert started == closed == expected, (started, closed, expected)
+            assert model.gen_kwargs is configured
+            done, = (event.response for event in events if event.type == "response.done")
+            assert done.status == status, (mode, done)
+            audio = modality == "audio" or bare or automatic
+            kind = "response.output_audio_transcript.delta" if audio else "response.output_text.delta"
+            assert "".join(event.delta for event in events if event.type == kind).split() == ["Echo"] * words
+            assert " ".join(spoken).split() == ["Echo"] * (words if audio else 0)
+            if status == "incomplete":
+                assert done.status_details.reason == "max_output_tokens"
+            if mode == "native tool":
+                assert not any(item.type == "function_call" for item in done.output)
+
+        return config, configured, run
+
+    config, configured, run = wire()
+    run(3, 3, limit=3)
+    run(1, 1, limit=1, modality="audio", session_limit=7)
+    run(7, 7, session_limit=7, queued_update=2)
+    run(7, 7, session_limit=7, bare=True)
+    run(512, 512, limit="inf", session_limit=7)
+    run(512, 512, limit=600)
+    run(512, 512)
+    run(300, 300, limit=300, conversation="none", input=[])
+    run(3, 1, limit=3, mode="stop", status="completed")
+    run(None, 0, limit=3, mode="before inference", status="cancelled")
+    run(3, 2, limit=3, mode="midstream", status="cancelled")
+    run(3, 3, limit=3, mode="error", status="failed")
+    run(1, 0, limit=1, tools=[lookup], mode="native tool", status="failed")
+    with patch.object(voice["actions"], "mlx_keys", return_value=lambda tokens, logits: logits):
+        run(256, 0, limit=300, tools=[lookup], tool_choice="required", status="failed")
+    run(512, 1, mode="stop", status="completed")  # Same worker after cancellation and failure.
+    run(512, 512, session_limit=7, automatic=True, status="completed")
+
+    configured["max_new_tokens"] = -1
+    run(3, 3, limit=3)
+    run(-1, 1, mode="stop", status="completed")
+    configured["max_new_tokens"] = 512
+
+    # A rejected assisted decision falls back to ordinary text, but not to the public cap.
+    config.chat.add_item(make_user_message("Look it up."))
+    config.session.decision_model = "enabled"
+    decider = SimpleNamespace(threshold=0.5, score=lambda *args: (0.0, 0))
+    config._boubou_decider = lambda: decider
+    run(512, 512, limit=3, tools=[lookup], status="completed")
+    _, _, link = wire(link=True)
+    link(512, 512, limit=3, session_limit=7, status="completed")
+
 
 async def check_interruptions(outcome):
     """Run the pinned handlers and Realtime send loop with controlled model work."""
