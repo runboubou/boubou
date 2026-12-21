@@ -185,47 +185,89 @@ class PublicSpeechTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 2)
 
     async def test_burst_limits_admission_and_cancellation_releases_it(self):
-        started = asyncio.Event()
-        release = asyncio.Event()
-        scope = {"type": "http", "path": "/v1/audio/speech", "method": "POST",
-                 "headers": [(b"host", b"127.0.0.1:12345"),
-                             (b"authorization", b"Bearer synthetic-key")]}
+        speech = "/v1/audio/speech"
+        transcription = "/v1/audio/transcriptions"
+        good = [(b"authorization", b"Bearer synthetic-key")]
 
-        async def receive():
-            started.set()
-            await release.wait()
-            return {"type": "http.request", "body": b"{}", "more_body": False}
+        for profile, active_path, queued_path in (
+            ("speech", speech, speech),
+            ("transcription", transcription, transcription),
+            ("combined", speech, transcription),
+            ("combined", transcription, speech),
+        ):
+            with self.subTest(profile=profile, active=active_path, queued=queued_path):
+                entered = asyncio.Event()
+                release = asyncio.Event()
+                calls = []
+                tasks = []
 
-        responses = [[] for _ in range(10)]
+                async def private(scope, receive, send):
+                    calls.append((scope["path"], (await receive())["body"]))
+                    entered.set()
+                    await release.wait()
+                    await send({"type": "http.response.start", "status": 200, "headers": []})
+                    await send({"type": "http.response.body", "body": b"ok"})
 
-        async def request(index):
-            async def send(message):
-                responses[index].append(message)
-            await self.app(scope, receive, send)
+                if profile == "speech":
+                    self.app = boubou_speech.public_speech_app(private, b"synthetic-key", 12345)
+                elif profile == "transcription":
+                    self.app = boubou_speech.public_transcription_app(private, b"synthetic-key", 12345)
+                else:
+                    self.app = boubou_speech.public_speech_transcription_app(
+                        private, private, b"synthetic-key", 12345)
 
-        tasks = [asyncio.create_task(request(i)) for i in range(10)]
-        try:
-            await started.wait()
-            await tasks[9]
-            self.assertEqual(responses[9][0]["status"], 503)
-            self.assertEqual(json.loads(responses[9][1]["body"])["error"]["code"], "queue_full")
-            good = [(b"authorization", b"Bearer synthetic-key")]
-            status, _ = await self.request("/v1/capabilities", headers=good)
-            self.assertEqual(json.loads(status[1]["body"])["state"], "busy")
-            tasks[1].cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await tasks[1]
-            release.set()
-            await asyncio.gather(tasks[0], *tasks[2:9])
-            self.assertTrue(all(responses[i][0]["status"] == 200 for i in [0, *range(2, 9)]))
-            status, _ = await self.request("/v1/capabilities", headers=good)
-            self.assertEqual(json.loads(status[1]["body"])["state"], "idle")
-        finally:
-            release.set()
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+                async def start(path, body):
+                    started = asyncio.Event()
+
+                    async def run():
+                        started.set()
+                        return await self.request(path, method="POST", headers=good, body=body)
+
+                    task = asyncio.create_task(run())
+                    tasks.append(task)
+                    await started.wait()
+                    return task
+
+                try:
+                    first = await start(active_path, b"active")
+                    await entered.wait()
+                    waiters = [await start(queued_path, str(i).encode()) for i in range(8)]
+                    response, reads = await self.request(
+                        queued_path, method="POST", headers=good, body=b"rejected")
+                    self.assertFalse(reads)
+                    self.assertEqual(calls, [(active_path, b"active")])
+                    self.assertEqual(response[0]["status"], 429)
+                    headers = response[0]["headers"]
+                    self.assertEqual([v for k, v in headers if k.lower() == b"retry-after"], [b"1"])
+                    self.assertIn((b"content-type", b"application/json"), headers)
+                    self.assertIn((b"content-length", str(len(response[1]["body"])).encode()), headers)
+                    self.assertIn((b"cache-control", b"no-store"), headers)
+                    error = json.loads(response[1]["body"])["error"]
+                    self.assertEqual((error["code"], error["type"], error["param"]),
+                                     ("queue_full", "rate_limit_error", None))
+                    status, _ = await self.request("/v1/capabilities", headers=good)
+                    self.assertEqual(json.loads(status[1]["body"])["state"], "busy")
+                    waiters[0].cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await waiters[0]
+                    replacement = await start(queued_path, b"replacement")
+                    release.set()
+                    results = await asyncio.gather(first, *waiters[1:], replacement)
+                    self.assertTrue(all(result[0][0]["status"] == 200 for result in results))
+                    self.assertEqual(calls, [(active_path, b"active")] +
+                                     [(queued_path, str(i).encode()) for i in range(1, 8)] +
+                                     [(queued_path, b"replacement")])
+                    status, _ = await self.request("/v1/capabilities", headers=good)
+                    self.assertEqual(json.loads(status[1]["body"])["state"], "idle")
+                    response, _ = await self.request(queued_path, method="POST", headers=good, body=b"next")
+                    self.assertEqual(response[0]["status"], 200)
+                    self.assertEqual(calls[-1], (queued_path, b"next"))
+                finally:
+                    release.set()
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
     async def test_body_deadline_and_queue_timeout_release_admission(self):
         started = asyncio.Event()
@@ -250,9 +292,13 @@ class PublicSpeechTest(unittest.IsolatedAsyncioTestCase):
                                            headers=[(b"authorization", b"Bearer synthetic-key")])
             self.assertEqual(queued[0]["status"], 503)
             self.assertEqual(json.loads(queued[1]["body"])["error"]["code"], "queue_timeout")
+            self.assertEqual(json.loads(queued[1]["body"])["error"]["type"], "server_error")
+            self.assertFalse([v for k, v in queued[0]["headers"] if k.lower() == b"retry-after"])
             await first
         self.assertEqual(sent[0]["status"], 408)
         self.assertEqual(json.loads(sent[1]["body"])["error"]["code"], "upload_timeout")
+        self.assertEqual(json.loads(sent[1]["body"])["error"]["type"], "invalid_request_error")
+        self.assertFalse([v for k, v in sent[0]["headers"] if k.lower() == b"retry-after"])
         response, _ = await self.request("/v1/audio/speech", method="POST",
                                          headers=[(b"authorization", b"Bearer synthetic-key")], body=b"{}")
         self.assertEqual(response[0]["status"], 200)

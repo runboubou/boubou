@@ -183,19 +183,20 @@ def _public_selected_app(speech, transcription, key, port):
     seat = asyncio.Lock()
     admitted = 0
 
-    async def reply(send, status, value):
+    async def reply(send, status, value, *, extra_headers=()):
         body = json.dumps(value, separators=(",", ":")).encode("utf-8")
         await send({"type": "http.response.start", "status": status, "headers": [
             (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
-            (b"cache-control", b"no-store"),
+            (b"cache-control", b"no-store"), *extra_headers,
         ]})
         await send({"type": "http.response.body", "body": body})
 
     async def error(send, status, code, message):
         await reply(send, status, {"error": {
-            "type": "server_error" if status >= 500 else "invalid_request_error",
+            "type": ("rate_limit_error" if code == "queue_full" else
+                     "server_error" if status >= 500 else "invalid_request_error"),
             "code": code, "param": None, "message": message,
-        }})
+        }}, extra_headers=((b"retry-after", b"1"),) if code == "queue_full" else ())
 
     async def dispatch(scope, receive, send):
         nonlocal admitted
@@ -283,7 +284,7 @@ def _public_selected_app(speech, transcription, key, port):
             return await error(send, 404, "not_found", "Check the API path and access key.")
 
         if admitted >= 1 + SPEECH_MAX_WAITERS:
-            return await error(send, 503, "queue_full", "Wait for the current request to finish.")
+            return await error(send, 429, "queue_full", "Wait for the current request to finish.")
         admitted += 1
         acquired = False
         try:
