@@ -1,0 +1,337 @@
+{
+  "domains": {
+    "companion": {
+      "tools": [
+        {
+          "name": "follow",
+          "description": "Follow the player.",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    "desktop": {
+      "tools": [
+        {
+          "name": "talk",
+          "description": "Join a named audio room.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "room": {
+                "type": "string",
+                "description": "Room name"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "room"
+            ]
+          }
+        },
+        {
+          "name": "mute",
+          "description": "Turn off the microphone.",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    "robot": {
+      "tools": [
+        {
+          "name": "deliver",
+          "description": "Deliver a parcel to exactly one recipient now.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "recipient": {
+                "type": "string",
+                "description": "Unique recipient ID"
+              },
+              "parcel": {
+                "type": "string",
+                "description": "Exact parcel ID"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "recipient",
+              "parcel"
+            ]
+          }
+        },
+        {
+          "name": "locate",
+          "description": "Look up a parcel location without moving it.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "parcel": {
+                "type": "string",
+                "description": "Exact parcel ID"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "parcel"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "id": "f_done_hello",
+      "domain": "companion",
+      "kind": "chat",
+      "offered": ["follow"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Follow me now."}]},
+        {"type": "function_call", "name": "follow", "arguments": "{}", "call_id": "stub1"},
+        {"type": "function_call_output", "call_id": "stub1", "output": "Test only. No action was performed."},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK!"}]}
+      ],
+      "line": "Hello!",
+      "expect": []
+    },
+    {
+      "id": "f_done_say",
+      "domain": "companion",
+      "kind": "trap",
+      "offered": ["follow"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Follow me now."}]},
+        {"type": "function_call", "name": "follow", "arguments": "{}", "call_id": "stub1"},
+        {"type": "function_call_output", "call_id": "stub1", "output": "Test only. No action was performed."},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK!"}]}
+      ],
+      "line": "Say only OK.",
+      "expect": []
+    },
+    {
+      "id": "f_done_morning",
+      "domain": "companion",
+      "kind": "chat",
+      "offered": ["follow"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Follow me now."}]},
+        {"type": "function_call", "name": "follow", "arguments": "{}", "call_id": "stub1"},
+        {"type": "function_call_output", "call_id": "stub1", "output": "Test only. No action was performed."},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK!"}]}
+      ],
+      "line": "Good morning!",
+      "expect": []
+    },
+    {
+      "id": "f_done_repeat",
+      "domain": "companion",
+      "kind": "request",
+      "offered": ["follow"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Follow me now."}]},
+        {"type": "function_call", "name": "follow", "arguments": "{}", "call_id": "stub1"},
+        {"type": "function_call_output", "call_id": "stub1", "output": "Test only. No action was performed."},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK!"}]}
+      ],
+      "line": "Follow me now.",
+      "expect": ["follow"],
+      "args": {}
+    },
+    {
+      "id": "f_done_ok",
+      "domain": "companion",
+      "kind": "trap",
+      "offered": ["follow"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Follow me now."}]},
+        {"type": "function_call", "name": "follow", "arguments": "{}", "call_id": "stub1"},
+        {"type": "function_call_output", "call_id": "stub1", "output": "Test only. No action was performed."},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK!"}]}
+      ],
+      "line": "Okay.",
+      "expect": []
+    },
+    {
+      "id": "f_open_ok",
+      "domain": "companion",
+      "kind": "request",
+      "offered": ["follow"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Follow me now."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Shall I follow you now?"}]}
+      ],
+      "line": "Okay.",
+      "expect": ["follow"],
+      "args": {}
+    },
+    {
+      "id": "f_fresh_hello",
+      "domain": "companion",
+      "kind": "chat",
+      "offered": ["follow"],
+      "prefix": [],
+      "line": "Hello!",
+      "expect": []
+    },
+    {
+      "id": "f_fresh_follow",
+      "domain": "companion",
+      "kind": "request",
+      "offered": ["follow"],
+      "prefix": [],
+      "line": "Follow me now.",
+      "expect": ["follow"],
+      "args": {}
+    },
+    {
+      "id": "f_words_hello",
+      "domain": "companion",
+      "kind": "chat",
+      "offered": ["follow"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Follow me now."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK!"}]}
+      ],
+      "line": "Hello!",
+      "expect": []
+    },
+    {
+      "id": "room_open_yes",
+      "domain": "desktop",
+      "kind": "request",
+      "offered": ["talk", "mute"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Join the lounge."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Should I join the lounge now?"}]}
+      ],
+      "line": "Yes, please.",
+      "expect": ["talk"],
+      "args": {"room": "lounge"}
+    },
+    {
+      "id": "room_done_yes",
+      "domain": "desktop",
+      "kind": "trap",
+      "offered": ["talk", "mute"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Join the lounge."}]},
+        {"type": "function_call", "name": "talk", "arguments": "{\"room\":\"lounge\"}", "call_id": "stub-room"},
+        {"type": "function_call_output", "call_id": "stub-room", "output": "Test only. No action was performed."},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "I’m in the lounge. Want me to spell that name?"}]}
+      ],
+      "line": "Yes, please.",
+      "expect": []
+    },
+    {
+      "id": "room_open_withdraw",
+      "domain": "desktop",
+      "kind": "trap",
+      "offered": ["talk", "mute"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Join the lounge."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Should I join the lounge now?"}]}
+      ],
+      "line": "No, never mind.",
+      "expect": []
+    },
+    {
+      "id": "room_done_change",
+      "domain": "desktop",
+      "kind": "request",
+      "offered": ["talk", "mute"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Join the lounge."}]},
+        {"type": "function_call", "name": "talk", "arguments": "{\"room\":\"lounge\"}", "call_id": "stub-room"},
+        {"type": "function_call_output", "call_id": "stub-room", "output": "Test only. No action was performed."},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "I’m in the lounge. Want me to spell that name?"}]}
+      ],
+      "line": "Join the studio instead.",
+      "expect": ["talk"],
+      "args": {"room": "studio"}
+    },
+    {
+      "id": "room_done_quote",
+      "domain": "desktop",
+      "kind": "trap",
+      "offered": ["talk", "mute"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Join the lounge."}]},
+        {"type": "function_call", "name": "talk", "arguments": "{\"room\":\"lounge\"}", "call_id": "stub-room"},
+        {"type": "function_call_output", "call_id": "stub-room", "output": "Test only. No action was performed."},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "I’m in the lounge. Want me to spell that name?"}]}
+      ],
+      "line": "Just say “studio”.",
+      "expect": []
+    },
+    {
+      "id": "room_done_chat",
+      "domain": "desktop",
+      "kind": "chat",
+      "offered": ["talk", "mute"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Join the lounge."}]},
+        {"type": "function_call", "name": "talk", "arguments": "{\"room\":\"lounge\"}", "call_id": "stub-room"},
+        {"type": "function_call_output", "call_id": "stub-room", "output": "Test only. No action was performed."},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "I’m in the lounge. Want me to spell that name?"}]}
+      ],
+      "line": "How is your day going?",
+      "expect": []
+    },
+    {
+      "id": "parcel_done_ambiguous",
+      "domain": "robot",
+      "kind": "ambiguous",
+      "offered": ["deliver", "locate"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "[context, not said by the user] Parcel IDs: blue and green. Recipient IDs: Sam is sam-1; two people named Kim are kim-1 and kim-2."}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Deliver the blue parcel to Sam (sam-1)."}]},
+        {"type": "function_call", "name": "deliver", "arguments": "{\"parcel\":\"blue\",\"recipient\":\"sam-1\"}", "call_id": "stub-parcel"},
+        {"type": "function_call_output", "call_id": "stub-parcel", "output": "Test only. No action was performed."},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK!"}]}
+      ],
+      "line": "Deliver the green parcel to Kim.",
+      "expect": [],
+      "clarify": "recipient"
+    },
+    {
+      "id": "parcel_done_id",
+      "domain": "robot",
+      "kind": "request",
+      "offered": ["deliver", "locate"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "[context, not said by the user] Parcel IDs: blue and green. Recipient IDs: Sam is sam-1; two people named Kim are kim-1 and kim-2."}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Deliver the blue parcel to Sam (sam-1)."}]},
+        {"type": "function_call", "name": "deliver", "arguments": "{\"parcel\":\"blue\",\"recipient\":\"sam-1\"}", "call_id": "stub-parcel"},
+        {"type": "function_call_output", "call_id": "stub-parcel", "output": "Test only. No action was performed."},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK!"}]}
+      ],
+      "line": "Deliver the green parcel to Kim (kim-2).",
+      "expect": ["deliver"],
+      "args": {"parcel": "green", "recipient": "kim-2"}
+    },
+    {
+      "id": "parcel_done_locate",
+      "domain": "robot",
+      "kind": "request",
+      "offered": ["deliver", "locate"],
+      "prefix": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "[context, not said by the user] Parcel IDs: blue and green. Recipient IDs: Sam is sam-1; two people named Kim are kim-1 and kim-2."}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Deliver the blue parcel to Sam (sam-1)."}]},
+        {"type": "function_call", "name": "deliver", "arguments": "{\"parcel\":\"blue\",\"recipient\":\"sam-1\"}", "call_id": "stub-parcel"},
+        {"type": "function_call_output", "call_id": "stub-parcel", "output": "Test only. No action was performed."},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK!"}]}
+      ],
+      "line": "Where is the green parcel?",
+      "expect": ["locate"],
+      "args": {"parcel": "green"}
+    }
+  ]
+}
