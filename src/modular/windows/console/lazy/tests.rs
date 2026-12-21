@@ -1,5 +1,5 @@
 use super::super::super::playback::PlaybackError;
-use super::super::super::turn::{Conversation, FakeSink, Script};
+use super::super::super::turn::{Conversation, FakeSink, Runner, Script};
 use super::super::clock::{Anchor, DEVICE_SLACK};
 use super::super::held::Edge;
 use super::super::key::raw::{Keyboard, Message, Reader, Report};

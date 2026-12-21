@@ -9,7 +9,7 @@
 //! never opens one.
 
 use super::super::capture::hold::Hold;
-use super::super::turn::{Holds, Output, Requirement, Runner, Sink, Talk, playback};
+use super::super::turn::{Holds, Output, Requirement, Sink, Talk, playback};
 use super::desktop_trouble::VoiceOff;
 use super::held::{Held, UNSEEN, Voice, Waiting, trace_unsent};
 use super::key::Keys;
