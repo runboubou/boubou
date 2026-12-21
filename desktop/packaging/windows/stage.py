@@ -1,9 +1,13 @@
 """Build the private, unsigned Windows Setup fixture, not a release package."""
 
 import hashlib
+import json
+import mmap
 import os
 from pathlib import Path
 import shutil
+import stat
+import struct
 import subprocess
 import time
 import tomllib
@@ -11,17 +15,38 @@ from urllib.request import urlopen
 import xml.etree.ElementTree as ET
 import zipfile
 
+import pe
+
 ROOT = Path(__file__).resolve().parents[3]
 APP = "boubou-desktop.exe"
 PACKAGE = "BouBouSetupProof"
+SETUP = f"{PACKAGE}-win-Setup.exe"
+STUB = f"{PACKAGE}.exe"
+INVENTORY = "setup-payload-inventory.json"
 TOOL_VERSION = "1.2.161"
-# Velopack source: 92d6a1c91716729d449034df5c50307dcce39493
+TOOL_SOURCE = "92d6a1c91716729d449034df5c50307dcce39493"
 TOOL_URL = (f"https://github.com/velopack/velopack/releases/download/{TOOL_VERSION}/"
             f"vpk.{TOOL_VERSION}.nupkg")
 TOOL_SIZE = 146_884_263
 TOOL_SHA256 = "2b56ce117f803fc70c103cb423bd040e395e40370f6ff6e10818e9ff9c26a323"
 UPDATE_SHA256 = "acefb4a2cb46cc77ed3c2364db17f8bd2a25e2197cfeae56cd85e88a7ac21ac5"
 TOOL_DLL = "tools/net10.0/any/vpk.dll"
+
+# SetupBundle.cs in TOOL_SOURCE: two little-endian Int64s immediately before this
+# marker point to the full nupkg appended to the unsigned Setup image.
+BUNDLE_MARKER = hashlib.sha256(b"squirrel bundle").digest()
+NUSPEC = f"{PACKAGE}.nuspec"
+RELS = "_rels/.rels"
+TYPES = "[Content_Types].xml"
+MEMBERS = {
+    "desktop": (f"lib/app/{APP}", f"current/{APP}"),
+    "updater-uninstaller": ("lib/app/Squirrel.exe", "Update.exe"),
+    "launcher-stub": (f"lib/app/{PACKAGE}_ExecutionStub.exe", STUB),
+    "package-manifest": (NUSPEC, None),
+    "app-manifest": ("lib/app/sq.version", "current/sq.version"),
+    "opc-content-types": (TYPES, None),
+    "opc-relationships": (RELS, None),
+}
 
 
 def require(condition, message):
@@ -63,28 +88,111 @@ def verify_manifest(xml, version):
             require(not (len(item) or (item.text or "").strip()), f"Unexpected manifest {key}")
 
 
+def describe(file, size, path, *, executable=False, installed_path=None, image_size=None):
+    try:
+        info = pe.inspect(file, size if image_size is None else image_size)
+    except ValueError as error:
+        raise AssertionError(f"{path}: {error}") from error
+    if executable:
+        require(info is not None and info[0] == pe.AMD64, f"{path} is not an AMD64 PE image")
+    else:
+        require(info is None, f"Unexpected executable content in {path}")
+    file.seek(0)
+    entry = {"path": path, "size": size, "sha256": hashlib.file_digest(file, "sha256").hexdigest()}
+    if info is not None:
+        entry.update(pe_machine=info[0], embedded_certificate_present=info[1])
+    if installed_path is not None:
+        entry["installed_path"] = installed_path
+    return entry
+
+
 def verify_candidate(path, version, app_sha256):
-    prefix = "lib/app/"
     with zipfile.ZipFile(path) as archive:
-        names = archive.namelist()
-        nuspec = f"{PACKAGE}.nuspec"
-        require([name for name in names if name.endswith(".nuspec")] == [nuspec],
-                f"Expected one root manifest {nuspec}")
-        payload = sorted(n for n in names if n.startswith(prefix) and n != prefix)
-        require(payload == sorted(prefix + n for n in
-                                  (APP, "Squirrel.exe", "sq.version", f"{PACKAGE}_ExecutionStub.exe")),
-                f"Unexpected full package payload: {payload}")
-        # Velopack 1.2.161 BundleZip::extract_lib_contents_to_path first copies
-        # the root nuspec to current/sq.version, then overwrites it with lib/app/sq.version.
-        # The unsigned Setup embeds this full package verbatim, with no channel override.
-        verify_manifest(archive.read(nuspec), version)
-        manifest = archive.read(prefix + "sq.version")
-        verify_manifest(manifest, version)
-        for name, expected in ((APP, app_sha256), ("Squirrel.exe", UPDATE_SHA256)):
-            with archive.open(prefix + name) as file:
-                require(hashlib.file_digest(file, "sha256").hexdigest() == expected,
-                        f"Full package {name} differs from its input")
-        return hashlib.sha256(manifest).hexdigest()
+        members = archive.infolist()
+        # EasyZip emits only these seven files for this fixture: no directory
+        # records, optional icon/splash, extra payload or symlink markers.
+        names = [item.orig_filename for item in members]
+        expected = sorted(name for name, _ in MEMBERS.values())
+        require(sorted(names) == expected, f"Unexpected full package members: {names}")
+        by_name = dict(zip(names, members))
+        files = {}
+        for role, (name, installed_path) in MEMBERS.items():
+            item = by_name[name]
+            mode = stat.S_IFMT(item.external_attr >> 16)
+            require(mode in (0, stat.S_IFREG) and item.filename == name and not item.extra
+                    and not item.external_attr & (stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT),
+                    f"Unexpected full package member attributes: {name}")
+            executable = role in ("desktop", "updater-uninstaller", "launcher-stub")
+            if not executable:
+                require(item.file_size <= 64 * 1024, f"Oversized package metadata: {name}")
+            with archive.open(item) as file:
+                entry = describe(file, item.file_size, name, executable=executable, installed_path=installed_path)
+                files[role] = entry
+                if executable:
+                    continue
+                file.seek(0)
+                data = file.read()
+                if role in ("package-manifest", "app-manifest"):
+                    verify_manifest(data, version)
+                elif name == RELS:
+                    rels = ET.fromstring(data)
+                    ns = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+                    require(rels.tag == ns + "Relationships" and len(rels) == 1
+                            and rels[0].tag == ns + "Relationship" and rels[0].attrib == {
+                                "Type": "http://schemas.microsoft.com/packaging/2010/07/manifest",
+                                "Target": f"/{NUSPEC}", "Id": "R1",
+                            }, "Unexpected full package manifest relationship")
+                else:
+                    require(ET.fromstring(data).tag ==
+                            "{http://schemas.openxmlformats.org/package/2006/content-types}Types",
+                            "Unexpected full package content types")
+        for role, digest in (("desktop", app_sha256), ("updater-uninstaller", UPDATE_SHA256)):
+            entry = files[role]
+            require(entry["sha256"] == digest, f"Full package {entry['path']} differs from its input")
+        return files
+
+
+def verify_embedded_package(setup, package):
+    with setup.open("rb") as image, package.open("rb") as full:
+        size, length = os.fstat(image.fileno()).st_size, os.fstat(full.fileno()).st_size
+        offset = size - length
+        require(length > 0 and offset >= 16 + len(BUNDLE_MARKER), "Invalid Setup bundle size")
+        with mmap.mmap(image.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            marker = mapped.find(BUNDLE_MARKER, 0, offset)
+            require(marker >= 16 and mapped.find(BUNDLE_MARKER, marker + 1, offset) == -1,
+                    "Expected one Setup bundle marker in the native image")
+            require(struct.unpack_from("<qq", mapped, marker - 16) == (offset, length),
+                    "Setup bundle range does not match the appended full package")
+        image.seek(offset)
+        while block := full.read(1024 * 1024):
+            require(image.read(len(block)) == block, "Setup bundle bytes differ from the full package")
+    return offset
+
+
+def write_inventory(setup, package, scratch, version, app_sha256):
+    files = verify_candidate(package, version, app_sha256)
+    image_size = verify_embedded_package(setup, package)
+    with setup.open("rb") as file:
+        entry = describe(file, os.fstat(file.fileno()).st_size, setup.relative_to(scratch).as_posix(),
+                         executable=True, image_size=image_size)
+    require(not entry["embedded_certificate_present"], "Expected an unsigned Setup fixture")
+    files["setup"] = entry
+    with package.open("rb") as file:
+        files["full-package"] = describe(
+            file, os.fstat(file.fileno()).st_size, package.relative_to(scratch).as_posix(),
+            installed_path=f"packages/{PACKAGE}-{version}-full.nupkg")
+    inventory = {
+        "schema": 1,
+        "scope": "private-unsigned-setup-proof",
+        "review_status": "review-pending",
+        "package": PACKAGE,
+        "version": version,
+        "tool": {"name": "Velopack", "version": TOOL_VERSION, "source_commit": TOOL_SOURCE,
+                 "url": TOOL_URL, "size": TOOL_SIZE, "sha256": TOOL_SHA256},
+        "files": files,
+    }
+    (scratch / INVENTORY).write_bytes((json.dumps(inventory, indent=2, sort_keys=True) + "\n").encode())
+    return inventory
 
 
 def build(exe, scratch):
@@ -109,10 +217,6 @@ def build(exe, scratch):
                     "--mainExe", APP, "--runtime", "win-x64", "--shortcuts", "StartMenuRoot",
                     "--delta", "None", "--noPortable", "--outputDir", output],
                    cwd=scratch, env=env, check=True, timeout=120)
-    candidates = list(output.glob("*.nupkg"))
-    require(len(candidates) == 1 and candidates[0].name.endswith("-full.nupkg"),
-            f"Expected exactly one full package, got {candidates}")
-    manifest_sha256 = verify_candidate(candidates[0], version, app_sha256)
-    setup = output / f"{PACKAGE}-win-Setup.exe"
-    require(setup.is_file(), f"Pack did not produce {setup.name}")
-    return setup, version, app_sha256, manifest_sha256
+    package = output / f"{PACKAGE}-{version}-full.nupkg"
+    require(list(output.glob("*.nupkg")) == [package], f"Expected only the full package {package.name}")
+    return write_inventory(output / SETUP, package, scratch, version, app_sha256)

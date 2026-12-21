@@ -8,7 +8,7 @@ import ntpath
 import os
 from pathlib import Path
 import shutil
-import struct
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -23,7 +23,6 @@ UNINSTALL = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{PACKAGE}"
 APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 LOCAL_APP_DATA = "f1b32785-6fba-4fcf-9d55-7b8e7f157091"
 START_MENU = "625b53c3-ab48-4ec1-ba1f-a1ef4146fc19"
-MANIFEST_MISMATCH = "Installed sq.version differs from the packed manifest"
 
 
 def known_folder(guid):
@@ -85,21 +84,31 @@ def shortcut_target(shortcut):
         env=dict(os.environ, PROOF_SHORTCUT=str(shortcut)), encoding="utf-8-sig", timeout=15))
 
 
-def verify_installation(root, app_sha256, manifest_sha256):
-    exe, update = root / "current" / APP, root / "Update.exe"
-    manifest = exe.with_name("sq.version")
-    for path in (update, manifest, exe):
-        require(path.resolve(strict=True) == path, f"Proof installation path was redirected: {path}")
-    require(stage.digest_file(update) == stage.UPDATE_SHA256, "Installed Update.exe was not pinned")
-    require(stage.digest_file(manifest) == manifest_sha256, MANIFEST_MISMATCH)
-    require(stage.digest_file(exe) == app_sha256,
-            "Installed desktop differs from the original and packed desktop")
+def verify_file(root, relative, entry):
+    relative = Path(relative)
+    for parent in reversed(relative.parents):
+        folder = root / parent
+        info = folder.lstat()
+        require(stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0)
+                & stat.FILE_ATTRIBUTE_REPARSE_POINT, f"Proof directory was redirected: {folder}")
+    path = root / relative
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0)
+            & stat.FILE_ATTRIBUTE_REPARSE_POINT, f"Proof file was redirected: {path}")
+    require(info.st_size == entry["size"] and stage.digest_file(path) == entry["sha256"],
+            f"{relative.as_posix()} differs from the recorded payload bytes")
 
 
-def run_uninstaller(root, app_sha256, manifest_sha256, log, env):
+def verify_installation(root, files):
+    for entry in files.values():
+        if installed := entry.get("installed_path"):
+            verify_file(root, installed, entry)
+
+
+def run_uninstaller(root, files, log, env):
     # The pinned updater itself runs the installed desktop as its uninstall hook.
-    # Check all of its executable inputs, and never execute a registry command.
-    verify_installation(root, app_sha256, manifest_sha256)
+    # Check installed identity before invoking it, and never execute a registry command.
+    verify_installation(root, files)
     subprocess.run([root / "Update.exe", "--uninstall", "--silent", "--log", log],
                    env=env, check=True, timeout=90)
 
@@ -163,7 +172,11 @@ def uninstall_hook_result(hook):
             "Uninstall hook did not exit quietly and successfully")
 
 
-def check(setup, version, app_sha256, manifest_sha256, root, shortcut, scratch, mt, smoke, reg):
+def check(inventory, root, shortcut, scratch, mt, smoke, reg):
+    version, files = inventory["version"], inventory["files"]
+    setup = scratch / files["setup"]["path"]
+    desktop = files["desktop"]
+
     def key_exists(hive, view=0):
         try:
             with reg.OpenKey(hive, UNINSTALL, 0, reg.KEY_READ | view):
@@ -181,6 +194,7 @@ def check(setup, version, app_sha256, manifest_sha256, root, shortcut, scratch, 
 
     require(gone() and not registered_machine_wide(), "Proof package already exists")
     require(not smoke.user32.FindWindowW(smoke.CLASS, None), "Another desktop owner already runs")
+    verify_file(scratch, files["setup"]["path"], files["setup"])
     manifest_level(mt, setup, scratch)
     temp = scratch / "install-temp"
     temp.mkdir()
@@ -196,10 +210,14 @@ def check(setup, version, app_sha256, manifest_sha256, root, shortcut, scratch, 
     uninstalling = False
 
     def uninstall():
-        run_uninstaller(root, app_sha256, manifest_sha256, uninstall_log, env)
+        run_uninstaller(root, files, uninstall_log, env)
         smoke.wait(gone, "uninstall to remove the directory, shortcut and HKCU registration", 25)
 
+    def verify_desktop():
+        verify_file(root, desktop["installed_path"], desktop)
+
     def uninstall_hook():
+        verify_desktop()
         uninstall_hook_result(smoke.start(exe, env, "--veloapp-uninstall", version))
 
     def verify_no_desktop():
@@ -213,12 +231,7 @@ def check(setup, version, app_sha256, manifest_sha256, root, shortcut, scratch, 
         setup_log = log.read_text(encoding="utf-8", errors="replace")
         require("Running --veloapp-install hook..." in setup_log and
                 "Hook executed successfully" in setup_log, "Setup did not finish its install hook")
-        verify_installation(root, app_sha256, manifest_sha256)
-        with exe.open("rb") as file:
-            file.seek(0x3C)
-            (pe,) = struct.unpack("<I", file.read(4))
-            file.seek(pe + 4)
-            require(file.read(2) == b"\x64\x86", "Installed desktop is not AMD64")
+        verify_installation(root, files)
         require(smoke.subsystem(exe) == smoke.IMAGE_SUBSYSTEM_WINDOWS_GUI,
                 "Installed desktop is not a GUI executable")
         manifest_level(mt, update, scratch)
@@ -240,6 +253,7 @@ def check(setup, version, app_sha256, manifest_sha256, root, shortcut, scratch, 
 
         sibling_exe = scratch / APP
         shutil.copyfile(exe, sibling_exe)
+        verify_file(scratch, APP, desktop)
         sibling, window = smoke.launch(sibling_exe, env)
         disabled = (b"\x03" + b"\x00" * 11, reg.REG_BINARY)
         smoke.restore(APPROVED, name, disabled)
@@ -257,6 +271,7 @@ def check(setup, version, app_sha256, manifest_sha256, root, shortcut, scratch, 
                 # Give the GUI process an explicit stderr handle. The trace is emitted only
                 # after its nonblocking lock attempt reports contention.
                 with trace.open("wb") as stderr:
+                    verify_desktop()
                     waiting_hook = subprocess.Popen(
                         [exe, "--veloapp-uninstall", version], env=dict(env, BOUBOU_TRACE="1"),
                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
@@ -287,12 +302,14 @@ def check(setup, version, app_sha256, manifest_sha256, root, shortcut, scratch, 
         for key, entry in settings:
             smoke.restore(key, entry, None)
 
+        verify_desktop()
         owner, window = smoke.launch(exe, env)
         pid = wintypes.DWORD()
         smoke.user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
         require(pid.value == owner.pid and not smoke.user32.IsWindowVisible(window) and lock.is_file(),
                 "The installed process did not become the hidden desktop owner")
         smoke.wait(lambda: smoke.icon(window, smoke.NIM_MODIFY), "the installed notification icon")
+        verify_desktop()
         smoke.quiet(exe, env, owner, "when the installed app is opened again")
         require(owner.poll() is None and smoke.user32.FindWindowW(smoke.CLASS, None) == window,
                 "A second launch did not keep the installed owner")
@@ -307,22 +324,35 @@ def check(setup, version, app_sha256, manifest_sha256, root, shortcut, scratch, 
             path.write_bytes(contents)
         offered = smoke.value(own, smoke.OFFERED)
         smoke.restore(APPROVED, name, disabled)
-        verify_installation(root, app_sha256, manifest_sha256)
-        manifest = exe.with_name("sq.version")
-        original = manifest.read_bytes()
-        try:
-            manifest.write_bytes(original + b"\n")
+        # Change the disposable stub in place and keep the changed manifest valid XML.
+        for role in ("launcher-stub", "app-manifest"):
+            entry = files[role]
+            relative = entry["installed_path"]
+            verify_file(root, relative, entry)
+            path = root / relative
+            position = entry["size"] - (role == "launcher-stub")
+            with path.open("r+b") as file:
+                file.seek(position)
+                original = file.read(1)
+                file.seek(position)
+                file.write(bytes([original[0] ^ 1]) if original else b"\n")
             try:
-                run_uninstaller(root, app_sha256, manifest_sha256, uninstall_log, env)
-            except AssertionError as error:
-                if str(error) != MANIFEST_MISMATCH:
-                    raise
-            else:
-                raise AssertionError("Uninstaller accepted a byte-changed sq.version")
-        finally:
-            manifest.write_bytes(original)
-        require(not uninstall_log.exists() and smoke.value(run, name) == installed_command,
-                "Refused uninstall nevertheless started Update.exe")
+                try:
+                    run_uninstaller(root, files, uninstall_log, env)
+                except AssertionError as error:
+                    if str(error) != f"{relative} differs from the recorded payload bytes":
+                        raise
+                else:
+                    raise AssertionError(f"Uninstaller accepted a byte-changed {relative}")
+            finally:
+                with path.open("r+b") as file:
+                    file.seek(position)
+                    if original:
+                        file.write(original)
+                    else:
+                        file.truncate()
+            require(not uninstall_log.exists() and smoke.value(run, name) == installed_command,
+                    "Refused uninstall nevertheless started Update.exe")
         uninstalling = True
         uninstall()
         require(smoke.value(run, name) is None, "Uninstall left its Start with Windows command")
@@ -362,14 +392,15 @@ def main():
     sdk = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/bin"
     mt = max(sdk.glob("10.*/x64/mt.exe"), key=lambda path: tuple(map(int, path.parents[1].name.split("."))))
     with TemporaryDirectory(prefix="boubou-setup-proof-", dir=os.environ["RUNNER_TEMP"]) as folder:
-        scratch = Path(folder)
-        setup, version, app_sha256, manifest_sha256 = stage.build(exe, scratch)
+        scratch = Path(folder).resolve(strict=True)
+        inventory = stage.build(exe, scratch)
         with chdir(scratch):
-            check(setup, version, app_sha256, manifest_sha256, root, shortcut, scratch, mt, smoke, winreg)
+            check(inventory, root, shortcut, scratch, mt, smoke, winreg)
     print("CI verified the manifest declarations and per-user location and registration on the hosted"
           " Windows runner. This does not verify standard-user execution or interactive UAC behavior.")
-    print("Unsigned per-user Setup installed the verified desktop; one owner launched, and silent"
-          " removal cleared the installation and its startup registration without removing external data.")
+    print("Unsigned Setup matched its full package and installed the inventoried bytes;"
+          " one desktop owner launched, and silent removal cleared the installation"
+          " and its startup registration without removing external data.")
 
 
 if __name__ == "__main__":
