@@ -32,10 +32,10 @@ You can interrupt the reading like any other reply. If the link closes before pl
 
 ### Decision turns
 
-To let the model propose tools on its own initiative, use v2 and replace `fallback` in the example above with `"decision_turns":true`. Omit `decision_model` or set it to `"disabled"` for native tool selection. Wait for both `"decision_turns":true` and `"decision_model":"disabled"` in the successful welcome for this boot and epoch. This requires a matching host and speech runner. An older host may ignore the greeting.
+To let the model propose tools on its own initiative, use v2 and replace `fallback` in the example above with `"decision_turns":true`. Omit `decision_model` or set it to `"disabled"` for native tool selection. Wait for both `"decision_turns":true` and `"decision_model":"disabled"` in the successful welcome for this boot and epoch. This requires a matching host and speech runner. An older host may ignore the greeting. With an older speech runner, the successful welcome omits `decision_turns`. BouBou then answers as for other apps, without fallback lines, so a failed reply ends with an empty final `say`.
 
 - Use `turn` for typed words. With [held speech review](#answer-a-question-from-the-app), tools still bind at key-down and the model gets `state` from the status accepting the transcript. This lets the app choose context after hearing the words.
-- To initiate a decision without user speech, send an `event` at the current generation with a nonempty `offered` list and no `call` or `reply`. The model receives the marked event and its facts. An offer permits a proposal only. Check permissions and current state before executing it.
+- To initiate a decision without user speech, send an `event` at the current generation with a nonempty `offered` list and no `call` or `reply`. The model receives the marked event and its facts. BouBou ignores such an event while the talk key is held. An offer permits a proposal only. Check permissions and current state before executing it.
 - To let a tool-only decision end in silence, acknowledge the call with `"status":"silent"` and no `reply`. The host records the result, skips follow-up generation and sends an empty final line. A line already spoken keeps its own outcome. An empty answer without a tool, a failed response or an exhausted correction gets no scripted fallback.
 
 Each final `say` has its own `delivery` receipt. Match `e`, `b`, `turn`, `gen` and the final line’s sequence number `say`, even if the app has already acknowledged the line. Multiple lines can share a turn.
@@ -255,14 +255,14 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | `turn.input` or held speech | A user `message` with `input_text`, or input audio |
 | v2 `hello.app_reply` | The private link verifies `audio.input.turn_detection.create_response:false` before confirming support. When the app hands a spoken question back, BouBou sends `response.create` in the same conversation. |
 | v2 `hello.talk_key` and `key` | Mailbox only |
-| `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts and optional `(call ID)`. The mailbox offers tools only for negotiated [decision turns](#decision-turns). It handles `event.reply` through local voice playback. |
+| `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts and optional `(call ID)`. For generated replies, request a response with `tools:[]` and `tool_choice:"none"`. To let [decision turns](#decision-turns) choose an action, put the offered functions in `session.tools` and request the response without overrides. The mailbox handles `event.reply` through local voice playback. |
 | `say` | `response.output_audio_transcript.delta` or `response.output_text.delta`, with audio in `response.output_audio.delta` |
 | `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. For a `done` or `failed` follow-up, use the same response overrides as for an event. |
 | v2 `result` with `"status":"silent"`, and `delivery` | Mailbox only. Socket clients play the audio themselves and decide whether to request a follow-up. |
 | `cancel` | `response.cancel` |
 | `ask` and `answer` | An explicit text-only `response.create` outside the conversation, text deltas and `response.done` |
 
-The modular runner keeps its reply-language rule for speech and text. Spoken replies also keep the speaking rules, treat marked items as background and use the user's latest words to decide whether to call a tool.
+The modular runner keeps its reply-language rule for speech and text. Spoken replies also keep the speaking rules, treat marked items as background and use the user's latest words to decide whether to call a tool, unless [decision turns](#decision-turns) are confirmed.
 
 On a socket, wait for `session.updated`, each `conversation.item.created` receipt and the previous `response.done` before requesting a reply. To make an isolated request, send all six fields together.
 

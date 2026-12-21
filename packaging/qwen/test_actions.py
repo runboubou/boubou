@@ -96,7 +96,12 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.load.assert_not_called()
         self.assertTrue((await self.dispatch(decision_turns=False)).decision_turns_confirmed)
         self.assertTrue((await self.dispatch(decision_model="enabled")).decision_model_confirmed)
-        self.assertEqual((await self.dispatch(decision_turns=True)).type, "error")
+        receipt = await self.dispatch(decision_turns=False)
+        self.assertTrue(receipt.decision_turns_confirmed)
+        self.assertFalse(getattr(receipt, "decision_model_confirmed", False))
+        self.assertIsNotNone(self.cfg._boubou_decider)
+        self.assertEqual((await self.dispatch(decision_turns=True, instructions="must not stick")).type, "error")
+        self.assertNotEqual(self.cfg.session.instructions, "must not stick")
 
     async def test_only_the_connection_retains_the_model(self):
         import gc

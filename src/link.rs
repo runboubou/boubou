@@ -891,8 +891,9 @@ impl Link {
                 && (event["decision_turns_confirmed"] != true
                     || session["id"].as_str().is_none_or(str::is_empty))
             {
-                self.close("the runner did not confirm decision turns");
-                return None;
+                // An older runner keeps its usual tool rule. The welcome then confirms
+                // only the conversation, so the app can still talk.
+                epoch.hello.decision_turns = None;
             }
             if epoch.hello.app_reply.is_some() {
                 let detection = &session["audio"]["input"]["turn_detection"];

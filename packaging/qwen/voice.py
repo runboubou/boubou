@@ -1604,7 +1604,7 @@ DECISION_TOOLS = ("- Choose whether to speak or propose an offered tool based on
 
 
 def set_spoken_rules():
-    """Keep the speaking rules and replace upstream's tool guidance for all apps."""
+    """Keep the speaking rules and drop upstream's tool guidance. set_reply_language adds the tool rule."""
     from speech_to_speech.LLM import voice_prompt
 
     rules = voice_prompt.VOICE_SYSTEM_PROMPT_TAIL

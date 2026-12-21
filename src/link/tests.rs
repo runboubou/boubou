@@ -1404,7 +1404,12 @@ fn decision_turns_require_both_peers_and_never_convert_an_event_into_user_speech
         &json!({"type":"session.updated","session":{"id":"live","decision_turns":true}}),
         now,
     );
-    assert!(link.session().is_none());
+    let file = link.file(now);
+    assert!(
+        link.session().is_some() && file.contains(r#""t":"welcome""#),
+        "{file}"
+    );
+    assert!(!file.contains("decision_turns"), "{file}");
 
     let event =
         json!({"t":"event","id":"g1","gen":0,"kind":"bell","facts":{"ferry":true},"offered":ALL});
@@ -1444,6 +1449,54 @@ fn decision_turns_require_both_peers_and_never_convert_an_event_into_user_speech
     );
 }
 
+fn text_only(game: &mut Game) {
+    for event in &mut game.runner.events {
+        if event["type"] == "response.output_audio_transcript.delta" {
+            event["type"] = json!("response.output_text.delta");
+        }
+    }
+}
+
+#[test]
+fn decision_turns_give_each_final_line_of_a_turn_its_own_receipt() {
+    for (status, lines) in [("done", 2), ("silent", 1)] {
+        let first = Reply {
+            tools: ALL,
+            text: "On my way.",
+            calls: &[("c1", "follow", "{}")],
+        };
+        let mut replies = vec![first];
+        if status == "done" {
+            replies.push(text_reply("Here I am."));
+        }
+        let mut game = Game::with_hello(talk(), replies, decision_hello());
+        game.status(0, false);
+        game.send(
+            json!({"t":"turn","id":"g1","gen":1,"input":"Follow me","state":{},"offered":ALL}),
+        );
+        text_only(&mut game);
+        game.step(0);
+        game.send(json!({"t":"result","call":"c1","status":status}));
+        text_only(&mut game);
+        game.step(0);
+        text_only(&mut game);
+        game.step(0);
+        let mail = game.mail();
+        let finals: Vec<_> = mail
+            .iter()
+            .filter(|m| m["t"] == "say" && m["final"] == true)
+            .map(|m| (m["s"].clone(), "text_only"))
+            .collect();
+        let receipts: Vec<_> = mail
+            .iter()
+            .filter(|m| m["t"] == "delivery" && m["turn"] == "g1")
+            .map(|m| (m["say"].clone(), m["status"].as_str().unwrap()))
+            .collect();
+        assert_eq!(finals.len(), lines, "{status}");
+        assert_eq!(receipts, finals, "{status}");
+    }
+}
+
 #[test]
 fn decision_turns_use_reviewed_state_with_the_original_speech_offers() {
     let mut hello = decision_hello();
@@ -1479,11 +1532,7 @@ fn decision_turns_distinguish_empty_and_missing_audio_from_text_only() {
         let mut game = Game::with_hello(talk(), vec![text_reply(text)], decision_hello());
         game.send(json!({"t":"turn","id":"g1","gen":1,"input":"Hello","state":{},"offered":[]}));
         if expected == "text_only" {
-            for event in &mut game.runner.events {
-                if event["type"] == "response.output_audio_transcript.delta" {
-                    event["type"] = json!("response.output_text.delta");
-                }
-            }
+            text_only(&mut game);
         } else if text == "Incomplete stream" {
             let id = game.runner.active.as_deref().unwrap();
             let end = game.runner.events.pop_back().unwrap();
