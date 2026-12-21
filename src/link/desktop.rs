@@ -2,6 +2,9 @@
 use super::*;
 
 #[cfg(any(windows, test))]
+mod key;
+
+#[cfg(any(windows, test))]
 pub(crate) struct DesktopGroup {
     games: Vec<Game>,
     /// The game that gets the runner, its epoch, and whether that has answered a ready welcome.
