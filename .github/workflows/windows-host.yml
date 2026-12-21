@@ -22,12 +22,15 @@ on:
       - 'src/modular/chat/**'
       - 'tests/*.rs'
       - 'packaging/qwen/windows/build_archive.py'
+      - 'packaging/qwen/windows/build_runtime.py'
       - 'packaging/qwen/windows/boubou_runner.py'
+      - 'packaging/qwen/windows/boubou_speech.py'
       - 'packaging/qwen/windows/test_archive.py'
       - 'packaging/qwen/windows/requirements.lock'
       - '.github/scripts/check_windows_desktop.py'
       - '.github/scripts/check_windows_installer.py'
       - '.github/scripts/test_windows_installer.py'
+      - '.github/scripts/test_windows_signatures.py'
       - '.github/scripts/check_windows_host.py'
       - '.github/scripts/check_windows_runner.py'
       - '.github/scripts/stand_in_realtime.py'
@@ -63,6 +66,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      - name: Verify embedded Windows signatures with pinned CRT fixtures
+        timeout-minutes: 4
+        run: >
+          python -B .github/scripts/test_windows_signatures.py
+          --unsigned-desktop target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
       - name: Verify a relocated fixture from the T1 builder
         run: python -B .github/scripts/check_windows_host.py target/x86_64-pc-windows-msvc/debug/boubou.exe
       - name: Run one desktop owner in the notification area
