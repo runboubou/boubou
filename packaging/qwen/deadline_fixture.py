@@ -5,15 +5,90 @@ arrays. It arms after preflight and creates ``release`` only for the connected
 scenario. A claimed hold never succeeds merely because its watchdog expired.
 """
 
+import ast
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import time
 import uuid
 
 # Longer than the disconnect observation, recovery and owned-process cleanup budgets.
 WATCHDOG_SECONDS = 600
+
+
+def install(workspace, voice, expected_sha256, fingerprints, parent_pid):
+    """Instrument a receipt-verified voice.py inside the disposable cache only."""
+    workspace, voice = Path(workspace), Path(voice)
+    cache, evidence = workspace / "cache", workspace / "evidence"
+    if (not workspace.is_absolute() or workspace.resolve() != workspace
+            or not cache.is_dir() or cache.resolve() != cache
+            or not evidence.is_dir() or evidence.resolve() != evidence
+            or evidence.stat().st_mode & 0o077
+            or not voice.is_absolute() or voice.resolve() != voice
+            or not voice.is_relative_to(cache) or voice.name != "voice.py"
+            or not stat.S_ISREG(voice.lstat().st_mode)
+            or voice.stat().st_nlink != 1
+            or type(parent_pid) is not int or parent_pid <= 1):
+        raise ValueError("not a private disposable runner")
+    data = voice.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError("voice receipt mismatch")
+    # Validate the fingerprints before changing either file.
+    wrap(lambda samples: False, evidence, fingerprints, "validation")
+    text = data.decode("utf-8")
+    tree = ast.parse(text)
+    definitions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_silent"]
+    loader = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "local_module"]
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Name) and n.func.id == "_silent"]
+    marker = 'if __name__ == "__main__":'
+    if (len(definitions) != 1 or len(loader) != 1 or len(calls) != 2
+            or text.count(marker) != 1 or not isinstance(tree.body[-1], ast.If)
+            or tree.body[-1].lineno != text[:text.index(marker)].count("\n") + 1):
+        raise ValueError("unsupported voice call layout")
+    helper = voice.with_name("deadline_fixture.py")
+    with helper.open("xb") as target, Path(__file__).open("rb") as source:
+        shutil.copyfileobj(source, target)
+    setup = ("# Disposable deadline fixture, installed before the entry point.\n"
+             "_deadline_fixture = local_module('deadline_fixture')\n"
+             f"_silent = _deadline_fixture.initialize(_silent, {str(evidence)!r}, "
+             f"{fingerprints!r}, {parent_pid!r})\n\n")
+    try:
+        voice.write_text(text.replace(marker, setup + marker), encoding="utf-8")
+    except BaseException:
+        helper.unlink()
+        raise
+
+
+def initialize(original, directory, fingerprints, parent_pid):
+    """Register only the intended runner's process-group leader and wrap recognition."""
+    pid = os.getpid()
+    if os.getppid() != parent_pid or os.getpgrp() != pid:
+        return original
+    directory = Path(directory)
+    prior = []
+    for path in directory.glob("event-*.json"):
+        event = json.loads(path.read_text(encoding="ascii"))
+        if event.get("event") == "boot":
+            prior.append(event)
+    previous = max(prior, key=lambda event: event["monotonic_ns"], default=None)
+    gone = None
+    if previous is not None:
+        try:
+            os.killpg(previous["pid"], 0)
+        except ProcessLookupError:
+            gone = True
+        except PermissionError:
+            gone = False
+        else:
+            gone = False
+    generation = uuid.uuid4().hex
+    _event(directory, "boot", generation, None, ppid=os.getppid(),
+           sid=os.getsid(0), prior_group_gone=gone)
+    return wrap(original, directory, fingerprints, generation)
 
 
 def fingerprint(samples):
@@ -24,9 +99,9 @@ def fingerprint(samples):
     return hashlib.sha256(view.cast("B")).hexdigest()
 
 
-def _event(directory, kind, generation, label):
+def _event(directory, kind, generation, label, **extra):
     event = {"event": kind, "generation": generation, "pid": os.getpid(),
-             "fixture": label, "monotonic_ns": time.monotonic_ns()}
+             "fixture": label, "monotonic_ns": time.monotonic_ns(), **extra}
     # Each complete event has its own exclusive file; readers never see partial JSON.
     temporary = directory / (".event-" + uuid.uuid4().hex)
     target = directory / ("event-" + uuid.uuid4().hex + ".json")

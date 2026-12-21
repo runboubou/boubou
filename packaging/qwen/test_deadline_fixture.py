@@ -1,8 +1,10 @@
 """Exercise the disposable fixture in fresh isolated interpreters."""
 
 from array import array
+import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -63,6 +65,76 @@ class FixtureTest(unittest.TestCase):
                 return
             time.sleep(0.01)
         self.fail("event not recorded: " + kind)
+
+    def test_installed_runner_registration_and_generation(self):
+        cache = self.root / "cache"
+        cache.mkdir()
+        evidence = self.root / "evidence"
+        evidence.mkdir(mode=0o700)
+        voice = cache / "voice.py"
+        source = MODULE.with_name("voice.py")
+        shutil.copyfile(source, voice)
+        shutil.copyfile(MODULE.with_name("boubou_actions.py"), cache / "boubou_actions.py")
+        digest = hashlib.sha256(voice.read_bytes()).hexdigest()
+        a, b = array("f", [0.25, -0.5]), array("f", [0.5, -0.25])
+        fingerprints = {"A": fixture.fingerprint(a), "B": fixture.fingerprint(b)}
+        with self.assertRaises(ValueError):
+            fixture.install(self.root, voice, "0" * 64, fingerprints, os.getpid())
+        self.assertEqual(voice.read_bytes(), source.read_bytes())
+        fixture.install(self.root, voice, digest, fingerprints, os.getpid())
+        fixture.arm(evidence, 0)
+        code = """
+import array, runpy, sys
+m = runpy.run_path(sys.argv[1], run_name="fixture_test")
+class Samples(array.array):
+    def max(self): return max(self)
+    def min(self): return min(self)
+m["_silent"](Samples("f", [0.5, -0.25]))
+"""
+        def run(leader):
+            return subprocess.run([sys.executable, "-I", "-B", "-c", code, str(voice)],
+                                  start_new_session=leader, capture_output=True, text=True, timeout=3)
+        wrong = run(False)
+        self.assertEqual(wrong.returncode, 0, wrong.stderr)
+        first = run(True)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = run(True)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        events = sorted((json.loads(p.read_text()) for p in evidence.glob("event-*.json")),
+                        key=lambda e: e["monotonic_ns"])
+        self.assertEqual([e["event"] for e in events], ["arm", "boot", "enter", "boot", "enter"])
+        first_boot, second_boot = events[1], events[3]
+        self.assertIsNone(first_boot["prior_group_gone"])
+        self.assertTrue(second_boot["prior_group_gone"])
+        for boot, enter in ((first_boot, events[2]), (second_boot, events[4])):
+            self.assertEqual(boot["generation"], enter["generation"])
+            self.assertEqual(boot["pid"], enter["pid"])
+            self.assertEqual(boot["sid"], boot["pid"])
+            self.assertEqual(boot["ppid"], os.getpid())
+
+    def test_wrong_parent_and_unsupported_layout_do_not_register_or_modify(self):
+        cache = self.root / "cache"
+        cache.mkdir()
+        evidence = self.root / "evidence"
+        evidence.mkdir(mode=0o700)
+        voice = cache / "voice.py"
+        voice.write_text("def _silent(x): return x\n")
+        data = voice.read_bytes()
+        fingerprints = {"A": "a" * 64, "B": "b" * 64}
+        with self.assertRaisesRegex(ValueError, "layout"):
+            fixture.install(self.root, voice, hashlib.sha256(data).hexdigest(),
+                            fingerprints, os.getpid())
+        self.assertEqual(voice.read_bytes(), data)
+        self.assertFalse((cache / "deadline_fixture.py").exists())
+        code = ("import importlib.util,sys; "
+                "s=importlib.util.spec_from_file_location('fixture',sys.argv[1]); "
+                "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                "m.initialize(lambda x: x,sys.argv[2],{'A':'a'*64,'B':'b'*64},1)")
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(MODULE),
+                                 str(evidence)], start_new_session=True,
+                                capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(evidence.iterdir()), [])
 
     def test_release_and_single_claim_across_fresh_generations(self):
         fixture.arm(self.root, 0)
