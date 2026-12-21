@@ -272,7 +272,7 @@ impl Talk for Game {
 }
 
 /// Desktop speech requires a one-use observation from the current game epoch.
-struct ObservedGame<'a>(&'a mut Game);
+pub(super) struct ObservedGame<'a>(pub(super) &'a mut Game);
 
 impl Talk for ObservedGame<'_> {
     fn required_through(

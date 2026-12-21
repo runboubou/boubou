@@ -168,9 +168,17 @@ struct Rig {
 fn rig(
     down: &[(u64, u64)],
     front: &[(u64, u64)],
+    opening: impl FnMut(&mut Keyboard) -> Result<(), MicError> + 'static,
+) -> Rig {
+    rig_at(Instant::now(), down, front, opening)
+}
+
+fn rig_at(
+    base: Instant,
+    down: &[(u64, u64)],
+    front: &[(u64, u64)],
     mut opening: impl FnMut(&mut Keyboard) -> Result<(), MicError> + 'static,
 ) -> Rig {
-    let base = Instant::now();
     let keyboard = Rc::new(RefCell::new(Keyboard {
         base,
         started: None,
@@ -283,6 +291,84 @@ impl Rig {
 
     fn sent(&self) -> usize {
         self.runner.recordings.len()
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_mailbox_report_admits_only_the_matching_press() {
+    use super::super::game::ObservedGame;
+    use crate::shared::link::DesktopKeyFixture;
+
+    for (down, report, polls, accepted) in [
+        (&[(100, 480)][..], true, &[112, 200, 500][..], true),
+        (&[(100, 480)][..], false, &[112, 200, 500][..], false),
+        (
+            &[(92, 124), (200, 632)][..],
+            true,
+            &[104, 384, 652][..],
+            false,
+        ),
+    ] {
+        let mut fixture = DesktopKeyFixture::new();
+        let base = fixture.base();
+        let mut r = rig_at(base, down, &ALWAYS, |_| Ok(()));
+        r.sink.pending = 4500;
+        in_front(&mut r.speech);
+        r.speech
+            .tick(
+                &mut ObservedGame(&mut fixture.game),
+                &mut r.runner,
+                &mut r.sink,
+                base,
+            )
+            .unwrap();
+
+        for (index, &at) in polls.iter().enumerate() {
+            if index == 1 && report {
+                if accepted {
+                    fixture.key(32, 164);
+                } else {
+                    fixture.key(32, 348);
+                }
+            }
+            if index == 2 && accepted {
+                r.record(210, 500);
+            }
+            r.keyboard.borrow_mut().read_until(at);
+            r.speech
+                .tick(
+                    &mut ObservedGame(&mut fixture.game),
+                    &mut r.runner,
+                    &mut r.sink,
+                    base + ms(at),
+                )
+                .unwrap();
+            let count = |kind: &str| r.runner.sent.iter().filter(|e| e["type"] == kind).count();
+            let admitted = accepted && index >= 1;
+            assert_eq!(count("response.cancel"), usize::from(admitted));
+            assert_eq!(count("boubou.link.hold"), usize::from(admitted));
+            assert_eq!(r.opens.get(), usize::from(admitted));
+            assert_eq!(r.sink.pending, if admitted { 0 } else { 4500 });
+            assert_eq!(r.runner.expected.is_some(), admitted && index < 2);
+            assert_eq!(
+                r.runner.recordings.len(),
+                usize::from(admitted && index == 2)
+            );
+        }
+        r.speech
+            .tick(
+                &mut ObservedGame(&mut fixture.game),
+                &mut r.runner,
+                &mut r.sink,
+                base + ms(*polls.last().unwrap()),
+            )
+            .unwrap();
+        if accepted {
+            assert_eq!(r.runner.recordings[0].len(), 4239);
+            assert_eq!(r.runner.recordings.len(), 1);
+            assert!(r.runner.expected.is_none());
+        }
     }
 }
 
