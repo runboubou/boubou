@@ -418,9 +418,9 @@ fn leaving_the_game_while_the_microphone_opens_ends_the_hold() {
     // The player is back before the microphone is open, with the key still down.
     let front = [(0, 1_000), (2_000, 9_000)];
     let mut rig = pressed(&[(100, 3_600), (3_700, 4_100)], &front, 3_100);
-    assert!(rig.over());
     rig.status(3_120);
     rig.tick(3_120);
+    assert!(rig.over());
     rig.record(3_100, 3_610);
     rig.tick(3_610);
     assert_eq!(rig.sent(), 0);
@@ -452,7 +452,8 @@ fn a_pause_seen_after_the_microphone_opened_sends_nothing() {
 
 #[test]
 fn a_microphone_that_takes_too_long_loses_the_hold() {
-    let rig = pressed(&[(100, 90_000)], &ALWAYS, 60_000);
+    let mut rig = pressed(&[(100, 90_000)], &ALWAYS, 60_000);
+    rig.tick(60_000);
     assert!(rig.over());
 }
 

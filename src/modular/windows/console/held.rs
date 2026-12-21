@@ -480,13 +480,19 @@ impl<H: Hands> Held<H> {
         at: Instant,
     ) -> Result<bool> {
         let cut = talk.press(runner, sink)?;
+        self.accept(runner, at)?;
+        Ok(cut)
+    }
+
+    /// Starts a hold whose talk permission was already committed before opening.
+    pub(super) fn accept(&mut self, runner: &mut impl Holds, at: Instant) -> Result<()> {
         self.muted = true;
         let Some((start, ceiling)) = self.hands.interval(at) else {
             // A new press ends any earlier hold, as an accepted press would.
             self.trace_open("Superseded");
             trace_unsent("NoClockOrMicrophone", self.hands.losses());
             self.drop_hold();
-            return Ok(cut);
+            return Ok(());
         };
         // An accepted press supersedes the earlier hold, and the runner revokes
         // its permit. A press it does not accept leaves the state as it is.
@@ -494,7 +500,7 @@ impl<H: Hands> Held<H> {
             self.trace_open("Superseded");
             self.state = State::Holding(permit);
         }
-        Ok(cut)
+        Ok(())
     }
 
     fn release(&mut self, talk: &mut impl Talk, at: Instant) {

@@ -22,8 +22,6 @@ pub(in crate::windows) struct Live {
     lost: bool,
     /// The player has been told about the failure.
     told: bool,
-    /// The cold path already admitted this press before opening the stream.
-    committed_open: bool,
     close_on_loss: bool,
 }
 
@@ -42,7 +40,6 @@ impl Live {
             feeder,
             lost: false,
             told: false,
-            committed_open: false,
             close_on_loss: false,
         }
     }
@@ -51,7 +48,6 @@ impl Live {
     /// first captured packet instead of being lost for want of earlier audio.
     pub(in crate::windows) fn opened_by_press(mut self) -> Self {
         self.feeder.opened_by_press = true;
-        self.committed_open = true;
         self.close_on_loss = true;
         self
     }
@@ -89,8 +85,7 @@ impl Hands for Live {
     }
 
     fn ready(&mut self) -> bool {
-        let ready = self.keys.ready();
-        mem::take(&mut self.committed_open) || ready
+        self.keys.ready()
     }
 
     fn close_on_loss(&self) -> bool {

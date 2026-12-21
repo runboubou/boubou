@@ -46,6 +46,7 @@ struct Fake {
     slow: Cell<bool>,
     /// How often one was looked for.
     looks: Cell<usize>,
+    on_clear: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl Fake {
@@ -73,6 +74,9 @@ impl Sink for Speaker {
 
     fn clear(&mut self) -> Result<(), PlaybackError> {
         self.1.cleared.set(true);
+        if let Some(action) = self.1.on_clear.borrow_mut().take() {
+            action();
+        }
         self.0.clear()
     }
 
@@ -259,6 +263,7 @@ fn the_press_that_opens_the_microphone_also_cuts_the_reply() {
 #[derive(Default)]
 struct Listener {
     presses: usize,
+    releases: usize,
 }
 
 impl Talk for Listener {
@@ -278,7 +283,81 @@ impl Talk for Listener {
 
     fn take_sent(&mut self, _: Instant) {}
 
-    fn release(&mut self) {}
+    fn release(&mut self) {
+        self.releases += 1;
+    }
+}
+
+#[test]
+fn cold_open_rechecks_boundaries_after_clearing() {
+    for boundary in 0..6 {
+        let mut rig = plain();
+        let link = Rc::clone(&rig.link);
+        let at = rig.at(100);
+        *rig.mic.on_clear.borrow_mut() = Some(Box::new(move || {
+            let key = match boundary {
+                0 => Key::Edge(Edge::Release(at)),
+                1 => Key::Edge(Edge::Lost),
+                2 => Key::CheckingRelease(at),
+                3 => Key::Away,
+                4 => Key::Skipped {
+                    at,
+                    multiple: false,
+                },
+                _ => Key::Edge(Edge::Release(at)),
+            };
+            assert!(link.send(key));
+            if boundary == 5 {
+                assert!(link.send(Key::StartBounds(Some(at))));
+                assert!(link.send(Key::Edge(Edge::Press(at))));
+            }
+        }));
+        let mut talk = Listener::default();
+        rig.press(100);
+        rig.voice
+            .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+            .unwrap();
+        assert_eq!(
+            (rig.mic.opens.get(), talk.presses, talk.releases),
+            (0, 1, 1),
+            "boundary {boundary}"
+        );
+        rig.voice
+            .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+            .unwrap();
+        if boundary == 5 {
+            assert_eq!((rig.mic.opens.get(), talk.presses), (1, 2));
+        } else {
+            assert_eq!((rig.mic.opens.get(), talk.presses), (0, 1));
+        }
+    }
+}
+
+#[test]
+fn cold_open_defers_queued_release_until_next_tick() {
+    let mut rig = rig(|link, base| {
+        assert!(link.send(Key::Edge(Edge::Release(base + ms(120)))));
+        Ok(())
+    });
+    let mut talk = Listener::default();
+    rig.press(100);
+    let at = rig.at(200);
+    rig.voice
+        .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+        .unwrap();
+    assert_eq!(
+        (rig.mic.opens.get(), talk.presses, talk.releases),
+        (1, 1, 0)
+    );
+    rig.voice
+        .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+        .unwrap();
+    assert_eq!((talk.presses, talk.releases), (1, 0));
+    let drained = rig.at(230);
+    rig.voice
+        .tick(&mut talk, &mut rig.runner, &mut rig.sink, drained)
+        .unwrap();
+    assert_eq!((talk.presses, talk.releases), (1, 1));
 }
 
 #[test]
@@ -1318,6 +1397,7 @@ fn input_lost_while_the_microphone_opens_drops_the_hold() {
     rig.press(100);
     rig.tick(100);
     assert_eq!(rig.mic.opens.get(), 1);
+    rig.tick(101);
     assert!(!rig.voice.busy() && !rig.voice.stopped());
     // The lost stream closes; a fresh press opens another and records.
     assert!(rig.mic.closed.get());
