@@ -2423,17 +2423,28 @@ impl Game {
     /// change by a new welcome on its epoch, or by the one that ends its setup.
     #[cfg(any(windows, test))]
     pub(crate) fn offer_voice(&mut self, voice: impl FnOnce(&str) -> bool) {
+        self.update_voice(voice, false);
+    }
+
+    #[cfg(any(windows, test))]
+    fn update_voice(&mut self, voice: impl FnOnce(&str) -> bool, desktop: bool) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
         };
         let Some(before) = epoch.welcome.voice else {
             return;
         };
-        let voice = voice(&epoch.hello.game);
+        let offered = voice(&epoch.hello.game);
+        let desktop = desktop || epoch.guarded_promotion;
+        let voice =
+            offered && (!desktop || (epoch.version == 2 && epoch.hello.talk_key == Some(true)));
         if voice == before {
             return;
         }
         epoch.welcome.voice = Some(voice);
+        if desktop {
+            epoch.welcome.talk_key = voice.then_some(true);
+        }
         // A welcome held back for a paused game would still say the opposite.
         let held = epoch
             .waiting

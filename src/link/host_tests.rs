@@ -456,7 +456,11 @@ impl Stage {
 
 /// A desktop game whose ready welcome, which offers voice, is staged.
 fn staged(mailbox: &Mailbox, version: u64) -> (Game, Scripted, Stage) {
-    staged_by(mailbox, version, hello("k3h9x0qa"), |game, _| {
+    let mut greeting = hello("k3h9x0qa");
+    if version == 2 {
+        greeting["talk_key"] = json!(true);
+    }
+    staged_by(mailbox, version, greeting, |game, _| {
         game.activate_desktop("k3h9x0qa", "test-runner-key", |_| true);
     })
 }
@@ -719,7 +723,7 @@ fn a_lost_microphone_takes_back_a_ready_welcome_that_has_not_landed() {
         let (mut game, mut host, stage) = staged(&mailbox, version);
         game.voice_lost();
         game.tick_with(&mut host, false).unwrap();
-        assert!(!stage.replace());
+        assert_eq!(stage.replace(), version == 1);
         stage.record();
         // Fresh, so that a slow machine does not hold the next welcome back.
         app(&mailbox, version, [status("k3h9x0qa", 3, 1)]);
@@ -1681,15 +1685,17 @@ fn a_lost_microphone_is_withdrawn_from_a_welcome_that_waits_for_a_paused_game() 
 /// game's next message is its fourth.
 fn connected(mailbox: &Mailbox, voice: bool) -> (Game, Scripted, u64) {
     let (mut game, mut host) = waiting(mailbox);
-    mailbox.app(&[hello("k3h9x0qa")]);
+    let mut greeting = hello("k3h9x0qa");
+    greeting["talk_key"] = json!(true);
+    app(mailbox, 2, [greeting]);
     game.tick_with(&mut host, false).unwrap();
-    mailbox.app(&[status("k3h9x0qa", 2, 1)]);
+    app(mailbox, 2, [status("k3h9x0qa", 2, 1)]);
     game.tick_with(&mut host, false).unwrap();
     host.loading = false;
     game.activate_desktop("k3h9x0qa", "test-runner-key", |_| voice);
     let ready = until(&mut game, &mut host, mailbox, |m| m["text"] == true);
     let s = ready["s"].as_u64().unwrap();
-    mailbox.app(&[status("k3h9x0qa", 3, s)]);
+    app(mailbox, 2, [status("k3h9x0qa", 3, s)]);
     let deadline = Instant::now() + Duration::from_secs(5);
     while game.connected_app().is_none() {
         game.tick_with(&mut host, false).unwrap();
@@ -1782,6 +1788,9 @@ fn every_conversation_asks_anew_whether_its_game_gets_voice() {
         ] {
             let mut first = hello(epoch);
             first["game"] = json!(name);
+            if version == 2 {
+                first["talk_key"] = json!(true);
+            }
             app(&mailbox, version, [first]);
             game.tick_with(&mut host, false).unwrap();
             app(&mailbox, version, [status(epoch, 2, 1)]);
@@ -1802,7 +1811,11 @@ fn every_conversation_asks_anew_whether_its_game_gets_voice() {
             let welcome = until(&mut game, &mut host, &mailbox, |m| {
                 m["e"] == epoch && m["text"] == true
             });
-            assert_eq!(welcome["voice"], voice, "version {version}, {epoch}");
+            assert_eq!(
+                welcome["voice"],
+                voice && version == 2,
+                "version {version}, {epoch}"
+            );
         }
     }
 }
@@ -1879,7 +1892,11 @@ fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
             line["v"] = json!(version);
             mailbox.app(&[line]);
         };
-        app(hello("k3h9x0qa"));
+        let mut greeting = hello("k3h9x0qa");
+        if version == 2 {
+            greeting["talk_key"] = json!(true);
+        }
+        app(greeting);
         game.tick_with(&mut host, false).unwrap();
         assert_eq!(game.talk_until(), None);
         // The game is live, but has been told to wait.
@@ -1914,7 +1931,10 @@ fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
         game.tick_with(&mut host, false).unwrap();
         let epoch = game.link.epoch.as_ref().unwrap();
         let end = epoch.game.as_ref().unwrap().at + STALE;
-        assert_eq!(game.talk_until(), Some(("example", end)));
+        assert_eq!(
+            game.talk_until(),
+            (version == 2).then_some(("example", end))
+        );
     }
 }
 
@@ -1926,17 +1946,17 @@ fn held_speech_lasts_until_the_latest_status_goes_stale_or_pauses() {
     // A pass that reads no new status moves nothing.
     game.tick_with(&mut host, false).unwrap();
     assert_eq!(game.talk_until(), Some(("example", first)));
-    mailbox.app(&[status("k3h9x0qa", 4, s)]);
+    app(&mailbox, 2, [status("k3h9x0qa", 4, s)]);
     game.tick_with(&mut host, false).unwrap();
     assert!(game.talk_until().unwrap().1 > first);
 
     let mut paused = status("k3h9x0qa", 5, s);
     paused["paused"] = json!(true);
-    mailbox.app(&[paused]);
+    app(&mailbox, 2, [paused]);
     game.tick_with(&mut host, false).unwrap();
     assert!(game.linked());
     assert_eq!(game.talk_until(), None);
-    mailbox.app(&[status("k3h9x0qa", 6, s)]);
+    app(&mailbox, 2, [status("k3h9x0qa", 6, s)]);
     game.tick_with(&mut host, false).unwrap();
     assert!(game.talk_until().is_some());
 
@@ -1961,7 +1981,11 @@ fn held_speech_needs_a_welcome_that_offers_voice() {
     game.voice_lost();
     assert_eq!(game.talk_until(), None);
     let later = until(&mut game, &mut host, &mailbox, |m| m["voice"] == false);
-    mailbox.app(&[status("k3h9x0qa", 4, later["s"].as_u64().unwrap())]);
+    app(
+        &mailbox,
+        2,
+        [status("k3h9x0qa", 4, later["s"].as_u64().unwrap())],
+    );
     game.tick_with(&mut host, false).unwrap();
     assert_eq!(game.connected_app(), Some("example"));
     assert_eq!(game.talk_until(), None);
@@ -2011,14 +2035,14 @@ fn a_microphone_that_works_again_is_offered_on_the_same_conversation() {
     let (mut game, mut host, mut s) = connected(&mailbox, true);
     let restarts = host.restarts.clone();
     for (n, voice) in [(4, false), (5, true)] {
-        game.offer_voice(|_| voice);
+        game.offer_desktop_voice(|_| voice);
         // Saying it again changes nothing.
-        game.offer_voice(|_| voice);
+        game.offer_desktop_voice(|_| voice);
         let welcome = until(&mut game, &mut host, &mailbox, |m| m["voice"] == voice);
         let newer = welcome["s"].as_u64().unwrap();
         assert!(newer > s && welcome["e"] == "k3h9x0qa" && welcome["text"] == true);
         s = newer;
-        mailbox.app(&[status("k3h9x0qa", n, s)]);
+        app(&mailbox, 2, [status("k3h9x0qa", n, s)]);
         let deadline = Instant::now() + Duration::from_secs(5);
         while game.talk_until().is_some() != voice {
             game.tick_with(&mut host, false).unwrap();
@@ -2030,17 +2054,82 @@ fn a_microphone_that_works_again_is_offered_on_the_same_conversation() {
 }
 
 #[test]
+fn desktop_voice_requires_v2_opt_in_and_recovers_without_losing_text() {
+    for version in [1, 2] {
+        for wants in [false, true] {
+            for initially_ready in [false, true] {
+                let mailbox = Mailbox::new();
+                let (mut game, mut host) = waiting(&mailbox);
+                let mut greeting = hello("k3h9x0qa");
+                if wants {
+                    greeting["talk_key"] = json!(true);
+                }
+                app(&mailbox, version, [greeting]);
+                until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
+                app(&mailbox, version, [status("k3h9x0qa", 2, 1)]);
+                game.tick_with(&mut host, false).unwrap();
+                host.loading = false;
+                game.activate_desktop("k3h9x0qa", "test-runner-key", |_| initially_ready);
+                let welcome = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
+                let capable = version == 2 && wants;
+                assert_eq!(welcome["voice"], capable && initially_ready);
+                assert_eq!(
+                    welcome.get("talk_key"),
+                    (capable && initially_ready).then_some(&json!(true))
+                );
+                let mut ack = welcome["s"].as_u64().unwrap();
+                app(&mailbox, version, [status("k3h9x0qa", 3, ack)]);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while game.connected_app().is_none() {
+                    game.tick_with(&mut host, false).unwrap();
+                    assert!(Instant::now() < deadline);
+                }
+                let mut seq = 4;
+                let mut previous = initially_ready;
+                for ready in [!initially_ready, true] {
+                    game.offer_desktop_voice(|_| ready);
+                    game.offer_desktop_voice(|_| ready);
+                    if capable && ready != previous {
+                        let corrected = until(&mut game, &mut host, &mailbox, |m| {
+                            m["text"] == true && m["s"].as_u64().is_some_and(|s| s > ack)
+                        });
+                        assert_eq!(corrected["voice"], ready);
+                        assert_eq!(corrected.get("talk_key"), ready.then_some(&json!(true)));
+                        ack = corrected["s"].as_u64().unwrap();
+                        app(&mailbox, version, [status("k3h9x0qa", seq, ack)]);
+                        seq += 1;
+                        while game.connected_app().is_none() || game.talk_until().is_some() != ready
+                        {
+                            game.tick_with(&mut host, false).unwrap();
+                            assert!(Instant::now() < deadline);
+                        }
+                    }
+                    previous = ready;
+                }
+                assert_eq!(game.talk_until().is_some(), capable);
+                app(&mailbox, version, [turn(seq)]);
+                answered_once(&mut game, &mut host, &mailbox, seq);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_microphone_that_is_back_before_the_ready_welcome_lands_stays_offered() {
     for version in [1, 2] {
         let mailbox = Mailbox::new();
         let (mut game, mut host, stage) = staged(&mailbox, version);
-        game.offer_voice(|_| false);
-        game.offer_voice(|_| true);
+        game.offer_desktop_voice(|_| false);
+        game.offer_desktop_voice(|_| true);
         game.tick_with(&mut host, false).unwrap();
         stage.replace();
         stage.record();
         app(&mailbox, version, [status("k3h9x0qa", 3, 1)]);
         let welcome = until(&mut game, &mut host, &mailbox, |m| m["text"] == true);
-        assert_eq!(welcome["voice"], true);
+        assert_eq!(welcome["voice"], version == 2);
+        assert_eq!(
+            welcome.get("talk_key"),
+            (version == 2).then_some(&json!(true))
+        );
     }
 }

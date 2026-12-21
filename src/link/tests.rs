@@ -3938,7 +3938,7 @@ fn event_replies_need_their_own_confirmation_and_wait_for_the_event_receipt() {
 }
 
 #[test]
-fn key_reports_parse_but_are_not_confirmed_or_used_yet() {
+fn ordinary_hosts_parse_but_do_not_confirm_or_use_key_reports() {
     // Other versions of the greeting treat the request as an unknown field, whatever it holds.
     for (version, offer) in [(1, true), (1, false), (3, true), (3, false)] {
         let mut hello = vectors("valid.json")[0].clone();

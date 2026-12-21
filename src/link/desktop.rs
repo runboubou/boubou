@@ -189,8 +189,10 @@ impl Game {
         if current.version == 2 && current.hello.decision_model == Some(DecisionRequest::Enabled) {
             current.decision_gate = DecisionGate::WaitingForFiles;
         }
-        let voice = voice(&current.hello.game);
+        let offered = voice(&current.hello.game);
+        let voice = offered && current.version == 2 && current.hello.talk_key == Some(true);
         current.promote(&Ready::t1(voice), &mut self.link.out, Instant::now());
+        current.welcome.talk_key = voice.then_some(true);
     }
 
     #[cfg(target_os = "macos")]
@@ -204,6 +206,12 @@ impl Game {
         epoch.promote(&Ready::modular(profile), &mut self.link.out, Instant::now());
         // The desktop takes no held speech.
         epoch.welcome.voice = Some(false);
+    }
+
+    /// Update the desktop offer without granting voice to an unsupported client.
+    #[cfg(any(windows, test))]
+    pub(crate) fn offer_desktop_voice(&mut self, voice: impl FnOnce(&str) -> bool) {
+        self.update_voice(voice, true);
     }
 
     /// The app that has answered this conversation's welcome, while it is live and not paused.
