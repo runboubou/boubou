@@ -91,7 +91,7 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. BouBou ignores 
 
 `state` and `facts` are flat objects with string, number or boolean values. `offered` is an array of up to eight distinct tool names. Only matching functions from `hello.tools` are offered.
 
-On macOS and Linux, press Enter in BouBou to start speaking and Enter again to send. On Windows, hold Right Ctrl and release it to send, in the console window for the developer command or in the game for the desktop app. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
+On macOS and Linux, press Enter in BouBou to start speaking and Enter again to send. On Windows, hold Right Ctrl and release it to send, in the console window for the developer command or in the game for the desktop app. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. On the Windows developer desktop, that happens at confirmed admission rather than physical key-down and requires the current welcome and v2 `talk_key`. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
 
 Check the generation, function, arguments, permissions and current app state before acting. Execute each call at most once in an epoch. Return one `result` per `act`. BouBou forwards the result as a string, waits for its receipt, then handles the status as follows.
 
@@ -157,7 +157,7 @@ Set `turn.tool_choice` for typing or `status.review.tool_choice` for [held speec
 {"v":2,"e":"k3h9x0qa","s":2,"t":"turn","id":"g1","gen":1,"input":"Get a ticket for the next ferry.","state":{},"offered":["buy_ticket","look_up"],"tool_choice":{"type":"function","name":"buy_ticket"}}
 ```
 
-The name must be in `hello.tools` and the original offers. Speech uses the offers at key-down, even if the reviewing status has different ones. BouBou rejects an invalid choice without trying another tool. The model receives the user's words and generates the arguments. Check the proposed action and arguments against the request and live permissions before acting. The same restriction applies to the one permitted correction. It ends with this turn.
+The name must be in `hello.tools` and the original offers. Speech uses the offers at the start of the hold, even if the reviewing status has different ones. On the Windows developer desktop, the hold starts at confirmed admission. BouBou rejects an invalid choice without trying another tool. The model receives the user's words and generates the arguments. Check the proposed action and arguments against the request and live permissions before acting. The same restriction applies to the one permitted correction. It ends with this turn.
 
 ### Report the talk key
 
@@ -167,7 +167,7 @@ Request `"talk_key":true` in a v2 `hello`. Send `key` only after a successful `w
 
 The developer desktop requires one game-observed transition for each unambiguous Windows start and enough evidence that the same press remains down through the observation. Each report can authorize at most one press. A missed press requires a fresh press.
 
-The 500 ms ceiling applies to the delay from the Windows start to the game's first observation, not the width of the reported interval or the report's delivery time. For checks at 0, 316 and 632 ms, a press at 317 ms can yield `up` 0 and `at` 632, with an observation delay of 315 ms. Release timing is separate, with a 300 ms release-to-runner target.
+The 500 ms ceiling applies to the delay from the Windows start to the game's first observation, not the width of the reported interval or the report's delivery time. For checks at offsets of 0, 316 and 632 ms, a press at offset 317 ms can yield `up` at offset 0 and `at` at offset 632, with an observation delay of 315 ms. Release timing is separate, with a 300 ms release-to-runner target.
 
 ```json
 {"v":2,"e":"k3h9x0qa","s":41,"t":"key","up":1766224800104,"at":1766224800137}
