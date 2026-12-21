@@ -271,6 +271,38 @@ impl Talk for Game {
     }
 }
 
+/// Desktop speech requires a one-use observation from the current game epoch.
+struct ObservedGame<'a>(&'a mut Game);
+
+impl Talk for ObservedGame<'_> {
+    fn required_through(
+        &mut self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Requirement> {
+        self.0
+            .claim_talk_key(earliest, press, previous)
+            .map(Requirement::Observed)
+    }
+
+    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
+        Talk::press(self.0, runner, sink)
+    }
+
+    fn take_sent(&mut self, now: Instant) {
+        Talk::take_sent(self.0, now);
+    }
+
+    fn release(&mut self) {
+        Talk::release(self.0);
+    }
+
+    fn talk_until(&self) -> Option<(&str, Instant)> {
+        self.0.talk_until()
+    }
+}
+
 impl<S: Sink> Guest<Owner, S> for Game {
     fn tick(
         &mut self,
@@ -307,11 +339,38 @@ fn tick_game<S: Sink>(
         game.voice_lost();
     }
     let at = Instant::now();
+    let grant = voice.grant_until();
+    if desktop {
+        game.fence_expired_key(at, grant);
+    }
     let pass = game.tick_with(&mut desk, voice.busy()).and_then(|changed| {
+        if desktop {
+            // The previous grant can also expire during mailbox or runner I/O.
+            if grant.is_some_and(|until| Instant::now() >= until) {
+                game.fence_expired_key(Instant::now(), grant);
+            }
+            if game.take_key_reset() {
+                voice.discard(Instant::now());
+                game.unspoken();
+            }
+        }
         // A press from before the link or during its setup must not reach the game.
         let speech = !changed && game.takes_speech();
         if speech {
-            voice.tick(game, desk.runner, desk.sink, Instant::now())?;
+            if desktop {
+                voice.tick(
+                    &mut ObservedGame(game),
+                    desk.runner,
+                    desk.sink,
+                    Instant::now(),
+                )?;
+                if game.take_key_reset() {
+                    voice.discard(Instant::now());
+                    game.unspoken();
+                }
+            } else {
+                voice.tick(game, desk.runner, desk.sink, Instant::now())?;
+            }
         }
         Ok((changed, speech))
     });

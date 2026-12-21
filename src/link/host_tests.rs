@@ -1924,6 +1924,54 @@ fn desktop_key_survives_welcome_delivery_before_writer_records_it() {
 }
 
 #[test]
+fn desktop_grant_lapse_fences_before_status_recovery() {
+    for (extension, expired) in [(None, true), (Some(1), true), (Some(3), false)] {
+        let mailbox = Mailbox::new();
+        let (mut game, _host, welcome) = connected(&mailbox, true);
+        game.take_key_reset();
+        let now = Instant::now();
+        let base = now - Duration::from_secs(1);
+        let wall = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            - Duration::from_secs(1);
+        let wall_ms = wall.as_millis() as u64;
+        let sample = |ms| desktop::key::Sample {
+            before: base + Duration::from_millis(ms),
+            after: base + Duration::from_millis(ms),
+            wall: Duration::from_millis(wall_ms + ms),
+        };
+        let epoch = game.link.epoch.as_mut().unwrap();
+        epoch.game.as_mut().unwrap().at = now - Duration::from_secs(2);
+        assert!(epoch.key_matcher.arm(sample(0)));
+        assert!(
+            epoch
+                .key_matcher
+                .report(wall_ms + 10, wall_ms + 30, sample(40))
+        );
+        let grant =
+            extension.map(|seconds| now - Duration::from_secs(2) + Duration::from_secs(seconds));
+        game.fence_expired_key(now, grant);
+        assert_eq!(game.take_key_reset(), expired);
+
+        // A fresh status in the same mailbox pass cannot restore pre-fence evidence.
+        let mut fresh = status("k3h9x0qa", 4, welcome);
+        fresh["v"] = json!(2);
+        game.link
+            .handle(Message::parse(&fresh.to_string()).unwrap(), now);
+        let old_press = base + Duration::from_millis(20);
+        let claim = game
+            .link
+            .epoch
+            .as_mut()
+            .unwrap()
+            .key_matcher
+            .claim(old_press, old_press, None);
+        assert_eq!(claim.is_none(), expired);
+    }
+}
+
+#[test]
 fn desktop_key_pause_resume_invalidates_queued_and_claimed_permission() {
     let mailbox = Mailbox::new();
     let (mut game, _host, s) = connected(&mailbox, true);

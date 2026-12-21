@@ -188,6 +188,11 @@ pub(in crate::windows) trait Voice {
     fn stopped(&self) -> bool {
         false
     }
+    /// The effective desktop grant, including a microphone-opening extension.
+    #[cfg(windows)]
+    fn grant_until(&self) -> Option<Instant> {
+        None
+    }
     /// Whether to offer held speech to `game`. Only the desktop app asks.
     fn offers(&mut self, _game: &str) -> bool {
         false
@@ -224,6 +229,11 @@ impl<V: Voice> Voice for Option<V> {
 
     fn stopped(&self) -> bool {
         self.as_ref().is_some_and(V::stopped)
+    }
+
+    #[cfg(windows)]
+    fn grant_until(&self) -> Option<Instant> {
+        self.as_ref().and_then(V::grant_until)
     }
 
     fn offers(&mut self, game: &str) -> bool {

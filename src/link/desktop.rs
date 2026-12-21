@@ -241,6 +241,18 @@ impl Game {
             .then_some((app, status.at + STALE))
     }
 
+    /// Fence evidence when the old operating grant lapses, before a fresh status can hide it.
+    #[cfg(any(windows, test))]
+    pub(crate) fn fence_expired_key(&mut self, now: Instant, grant: Option<Instant>) {
+        if let Some(epoch) = &mut self.link.epoch
+            && epoch.guarded_promotion
+            && let Some(status) = &epoch.game
+            && now >= grant.unwrap_or(status.at + STALE)
+        {
+            epoch.reset_key();
+        }
+    }
+
     /// Take the sticky interruption of queued or already claimed key permission.
     #[cfg(any(windows, test))]
     pub(crate) fn take_key_reset(&mut self) -> bool {
