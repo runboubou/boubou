@@ -305,6 +305,7 @@ def disable_tool_prefetch():
 
     # Either the last result or the end of generation can trigger prefetch.
     # Both pinned runners also retry it when the session settings change.
+    # A bare or metadata-only create can otherwise claim work queued before admission.
     if not callable(getattr(ResponseHandler, "maybe_start_tool_followup_prefetch", None)):
         raise RuntimeError("The runner's tool prefetch hook changed.")
     ResponseHandler.maybe_start_tool_followup_prefetch = lambda self, conn_id: False
@@ -383,6 +384,93 @@ def finish_pocket_streams(voice, stop, on_failure):
     voice.process = speak
 
 
+def _public_mlx_token_limits(service):
+    """Keep client limits across retries and token exhaustion across audio resumption."""
+    response = service.response
+    create, suspend = service.handle_response_create, response._suspended_reply
+    reissue, resume = response.reissue_suspended, response.resume_suspended
+    finish = response.finish_response
+    admission = ContextVar("mlx_response_admission", default=None)
+    use_request_limit = object()
+
+    def admit(state, limit, call, *args):
+        token = admission.set((state, limit))
+        try:
+            return call(*args)
+        finally:
+            admission.reset(token)
+
+    def client_create(conn_id, event):
+        # The inbound router calls the service facade; server reissues call the handler directly.
+        return admit(service._state(conn_id), use_request_limit, create, conn_id, event)
+
+    def suspended_reply(conn_id, turn_id):
+        reply = suspend(conn_id, turn_id)
+        if reply is None:
+            return None
+        state = service._state(conn_id)
+        if reply.reissue:
+            key, limit = getattr(state, "_boubou_admission_limit", (None, None))
+            if key is not None and key == state.current_response_key:
+                reply._boubou_admission_limit = limit
+        elif (reply.response_key is not None and state.response_incomplete
+              and state.response_incomplete_reason == "max_output_tokens"):
+            # The ordered done event is not replayed if only audio is still draining.
+            reply._boubou_token_exhausted = True
+        return reply
+
+    def reissue_reply(conn_id):
+        state = service._state(conn_id)
+        if hasattr(state.suspended, "_boubou_admission_limit"):
+            return admit(state, state.suspended._boubou_admission_limit, reissue, conn_id)
+        return reissue(conn_id)
+
+    def resume_reply(conn_id):
+        state = service._state(conn_id)
+        reply = state.suspended
+        result = resume(conn_id)
+        if result is not None and getattr(reply, "_boubou_token_exhausted", False):
+            state.response_incomplete = True
+            state.response_incomplete_reason = "max_output_tokens"
+        return result
+
+    def finish_reply(conn_id, status="completed", reason=None, *, response_key=None, **kwargs):
+        state = service._state(conn_id)
+        if (status == "completed" and state.in_response and state.carries_on_reply and state.audio_output_started
+                and not state.response_failed and state.response_incomplete
+                and state.response_incomplete_reason == "max_output_tokens"):
+            # Replay starts a new audio stream, but the ordered event that
+            # normally flushes it has already passed. Drain it before the
+            # sentinel finishes the response as incomplete.
+            events = response.finish_audio_output(conn_id, response_key)
+            events.extend(finish(conn_id, status, reason, response_key=response_key, **kwargs))
+            return events
+        return finish(conn_id, status, reason, response_key=response_key, **kwargs)
+
+    def snapshot(request, *, ordinary):
+        source = admission.get()
+        if source is None:
+            return
+        state, limit = source
+        if state.current_response_key != request.response_key:
+            return
+        if limit is use_request_limit:
+            limit = getattr(request.response, "max_output_tokens", None)
+            if limit is None:
+                limit = request.runtime_config.session.max_output_tokens
+        # A forced or assisted attempt can be interrupted and retried as ordinary.
+        state._boubou_admission_limit = request.response_key, limit
+        if ordinary:
+            request._boubou_token_limit = limit
+
+    service.handle_response_create = client_create
+    response._suspended_reply = suspended_reply
+    response.reissue_suspended = reissue_reply
+    response.resume_suspended = resume_reply
+    response.finish_response = finish_reply
+    return snapshot
+
+
 def order_replies(unit, link_line=None):
     """Admit one reply at a time. Its model and voice can still stream together."""
     import threading
@@ -411,7 +499,11 @@ def order_replies(unit, link_line=None):
     model_thread = None
     working = 0
     policy = prepared = live_chat = None
-    local = (getattr(model, "backend", None) == "mlx" or
+    track_finish = False
+    finish_reason = None
+    mlx = getattr(model, "backend", None) == "mlx"
+    token_limit = _public_mlx_token_limits(unit.service) if mlx and link_line is None else None
+    local = (mlx or
              (getattr(model, "stream", False) and
               (getattr(model, "checks_call_stream", False) or
                hasattr(getattr(model, "client", None), "private_model_error"))))
@@ -428,14 +520,18 @@ def order_replies(unit, link_line=None):
             else:
                 item._queued_generation = scope.generation
                 handoff = _prepared_create.get()
-                if (handoff is not None and handoff[0].runtime_config is item.runtime_config
-                        and handoff[0].current_response_key == item.response_key):
+                assisted = (handoff is not None and handoff[0].runtime_config is item.runtime_config
+                            and handoff[0].current_response_key == item.response_key)
+                if assisted:
                     _prepared_create.set(None)
                     actions.latest(item.runtime_config, CONTEXT_MARK, EVENT_MARK, item.turn_id, item.turn_revision)
                     item._boubou_prepared = handoff[1], item.runtime_config.chat.copy(deep=True)
                 else:
                     actions.snapshot(item, is_out_of_band(item.response), CONTEXT_MARK, EVENT_MARK,
                                      link_line is not None)
+                if token_limit is not None:
+                    ordinary = not assisted and item._boubou_action[1] not in ("required", "assisted")
+                    token_limit(item, ordinary=ordinary)
         enqueue(item, *args, **kwargs)
 
     def stale(generation):
@@ -581,7 +677,7 @@ def order_replies(unit, link_line=None):
             args = active_chat, live_chat, turn, options
         if policy is not None:
             tools, choice = policy
-            if getattr(model, "backend", None) == "mlx":
+            if mlx:
                 return (yield from actions.mlx(model, generate, tools, choice, cancelled, *args, **kwargs))
             if local and hasattr(model, "_tool_call"):
                 return (yield from actions.responses(model, generate, tools, choice, cancelled, *args,
@@ -598,7 +694,7 @@ def order_replies(unit, link_line=None):
         return guarded
 
     def reply(request):
-        nonlocal model_thread, policy, prepared, live_chat
+        nonlocal model_thread, policy, prepared, live_chat, track_finish, finish_reason
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -628,6 +724,7 @@ def order_replies(unit, link_line=None):
                     and not response_wants_audio(request.response))
         if isolated:
             retries, provider.max_retries = provider.max_retries, 0
+        original_gen_kwargs = None
         token = _decision_turns.set(getattr(request.runtime_config, "_boubou_decision_turns", False))
         try:
             runtime = request.runtime_config
@@ -643,6 +740,14 @@ def order_replies(unit, link_line=None):
                 request.response = prepared.response
             if cancelled():
                 raise RuntimeError("Cancelled before generation")
+            track_finish = hasattr(request, "_boubou_token_limit")
+            if track_finish:
+                limit = request._boubou_token_limit
+                ceiling = model.gen_kwargs["max_new_tokens"]
+                if type(limit) is int and limit > 0 and (ceiling == -1 or limit < ceiling):
+                    # Only this worker can generate or compact until the reply releases its key.
+                    original_gen_kwargs = model.gen_kwargs
+                    model.gen_kwargs = dict(original_gen_kwargs, max_new_tokens=limit)
             for output in process(request):
                 if isinstance(output, EndOfResponse):
                     end = output
@@ -656,10 +761,15 @@ def order_replies(unit, link_line=None):
                         # The output processor stores the detected reply language on the live session.
                         output.runtime_config = runtime
                     yield output
+            if end is not None and not end.error and finish_reason == "length" and not cancelled():
+                end.status, end.reason = "incomplete", "max_output_tokens"
         except Exception:
             end = None
         finally:
             _decision_turns.reset(token)
+            if original_gen_kwargs is not None:
+                model.gen_kwargs = original_gen_kwargs
+            track_finish, finish_reason = False, None
             if isolated:
                 provider.max_retries = retries
             policy = prepared = live_chat = None
@@ -736,19 +846,26 @@ def order_replies(unit, link_line=None):
 
     if isinstance(voice, PocketTTSHandler):
         finish_pocket_streams(voice, stop_speech, start_cleanup)
-    if getattr(model, "backend", None) == "mlx":
+    if mlx:
         consume = model._stream_tokens
 
         def stream(tokens, generation, language, context, *args, **kwargs):
+            nonlocal finish_reason
             # The prompt and MLX lock are ready. Check before the lazy iterator
             # runs its first inference.
             if not model._check_stop(generation, context):
+                reason = None
+
                 def tracked():
+                    nonlocal reason
                     for token in tokens:
-                        context._boubou_finished = getattr(token, "finish_reason", None) == "stop"
+                        reason = getattr(token, "finish_reason", None)
+                        context._boubou_finished = reason == "stop"
                         yield token
 
                 yield from consume(tracked(), generation, language, context, *args, **kwargs)
+                if track_finish and not context.interrupted:
+                    finish_reason = reason
 
         model._stream_tokens = stream
     provider = None
