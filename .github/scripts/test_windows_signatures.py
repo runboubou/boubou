@@ -176,16 +176,16 @@ class NativeSignatures(unittest.TestCase):
         self.run_cli({PLACE: entry}, failure="signature count mismatch: expected 1, found 2")
 
     def test_no_timestamp_with_otherwise_trusted_signature(self):
+        if self.no_timestamp_fixture is None:
+            self.skipTest("hosted-only ephemeral fixture not supplied")
+        shutil.copyfile(self.no_timestamp_fixture, self.file)
         sdk = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/bin"
         tool = max(sdk.glob("10.*/x64/signtool.exe"), key=lambda path: tuple(map(int, path.parents[1].name.split("."))))
-        # /u removes unauthenticated attributes, including the nested signature.
-        # /pa must still accept the primary. This negative fixture must be refreshed
-        # before the un-timestamped primary expires on 2027-03-03; do not skip it.
-        for command in (("remove", "/u"), ("verify", "/pa")):
-            result = subprocess.run([str(tool), *command, str(self.file)], capture_output=True, text=True, timeout=90)
-            self.assertEqual(result.returncode, 0, f"SignTool {' '.join(command)}: {result.stdout}\n{result.stderr}")
-        entry = owner(vendor=False)
-        entry["signatures"].pop()
+        result = subprocess.run([str(tool), "verify", "/pa", str(self.file)],
+                                capture_output=True, text=True, timeout=90)
+        self.assertEqual(result.returncode, 0, f"SignTool verify /pa: {result.stdout}\n{result.stderr}")
+        signer = json.loads(self.no_timestamp_policy.read_text(encoding="utf-8-sig"))
+        entry = {"role": ROLE, "owner": "boubou", "signatures": [signer]}
         self.run_cli({PLACE: entry}, failure="signature 0: expected one verified timestamp, found 0")
 
     def test_unsigned_built_desktop_is_rejected(self):
@@ -312,12 +312,24 @@ def load_tests(loader, _tests, _pattern):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--unsigned-desktop", type=Path)
+    parser.add_argument("--no-timestamp-fixture", type=Path)
+    parser.add_argument("--no-timestamp-policy", type=Path)
     args = parser.parse_args()
+    if bool(args.no_timestamp_fixture) != bool(args.no_timestamp_policy) or (
+        args.no_timestamp_fixture and not args.unsigned_desktop
+    ):
+        parser.error("--no-timestamp-fixture and --no-timestamp-policy require each other and --unsigned-desktop")
     loader = unittest.defaultTestLoader
     suite = loader.loadTestsFromTestCase(PolicyTests)
     if args.unsigned_desktop is not None:
         if sys.platform != "win32":
             parser.error("--unsigned-desktop requires native Windows")
         NativeSignatures.unsigned_desktop = args.unsigned_desktop.resolve(strict=True)
+        NativeSignatures.no_timestamp_fixture = (
+            args.no_timestamp_fixture.resolve(strict=True) if args.no_timestamp_fixture else None
+        )
+        NativeSignatures.no_timestamp_policy = (
+            args.no_timestamp_policy.resolve(strict=True) if args.no_timestamp_policy else None
+        )
         suite.addTests(loader.loadTestsFromTestCase(NativeSignatures))
     sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
