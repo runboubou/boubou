@@ -1,6 +1,6 @@
 """Exercise the unsigned per-user Setup on a disposable Windows CI runner."""
 
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 import ctypes
 from ctypes import wintypes
 import json
@@ -23,6 +23,7 @@ UNINSTALL = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{PACKAGE}"
 APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 LOCAL_APP_DATA = "f1b32785-6fba-4fcf-9d55-7b8e7f157091"
 START_MENU = "625b53c3-ab48-4ec1-ba1f-a1ef4146fc19"
+MANIFEST_MISMATCH = "Installed sq.version differs from the packed manifest"
 
 
 def known_folder(guid):
@@ -84,26 +85,85 @@ def shortcut_target(shortcut):
         env=dict(os.environ, PROOF_SHORTCUT=str(shortcut)), encoding="utf-8-sig", timeout=15))
 
 
-def verify_installation(root, version, app_sha256):
+def verify_installation(root, app_sha256, manifest_sha256):
     exe, update = root / "current" / APP, root / "Update.exe"
     manifest = exe.with_name("sq.version")
     for path in (update, manifest, exe):
         require(path.resolve(strict=True) == path, f"Proof installation path was redirected: {path}")
     require(stage.digest_file(update) == stage.UPDATE_SHA256, "Installed Update.exe was not pinned")
-    stage.verify_manifest(manifest.read_bytes(), version)
+    require(stage.digest_file(manifest) == manifest_sha256, MANIFEST_MISMATCH)
     require(stage.digest_file(exe) == app_sha256,
             "Installed desktop differs from the original and packed desktop")
 
 
-def run_uninstaller(root, version, app_sha256, log, env):
+def run_uninstaller(root, app_sha256, manifest_sha256, log, env):
     # The pinned updater itself runs the installed desktop as its uninstall hook.
     # Check all of its executable inputs, and never execute a registry command.
-    verify_installation(root, version, app_sha256)
+    verify_installation(root, app_sha256, manifest_sha256)
     subprocess.run([root / "Update.exe", "--uninstall", "--silent", "--log", log],
                    env=env, check=True, timeout=90)
 
 
-def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
+def hold_startup_lock(ready):
+    import msvcrt
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("internal", ctypes.c_size_t), ("internal_high", ctypes.c_size_t),
+                    ("offset", wintypes.DWORD), ("offset_high", wintypes.DWORD),
+                    ("event", wintypes.HANDLE)]
+
+    lock_file = ctypes.WinDLL("kernel32", use_last_error=True).LockFileEx
+    lock_file.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                          wintypes.DWORD, ctypes.POINTER(Overlapped)]
+    lock_file.restype = wintypes.BOOL
+    folder = known_folder(LOCAL_APP_DATA) / "BouBou"
+    folder.mkdir(exist_ok=True)
+    fail_immediately, exclusive = 1, 2  # LockFileEx flags
+    with (folder / "startup.lock").open("ab") as lock:
+        # The same exclusive range as Rust File::lock(), starting at byte zero.
+        if not lock_file(msvcrt.get_osfhandle(lock.fileno()), fail_immediately | exclusive,
+                         0, 0xFFFFFFFF, 0xFFFFFFFF,
+                         ctypes.byref(Overlapped())):
+            raise ctypes.WinError(ctypes.get_last_error())
+        ready.touch()
+        require(sys.stdin.buffer.read(1) == b"", "Startup lock holder expected EOF")
+
+
+@contextmanager
+def startup_lock_held(scratch, env, wait):
+    ready = scratch / "startup-lock-ready"
+    holder_env = dict(env, LOCALAPPDATA=str(scratch / "holder-local-data"))
+    with subprocess.Popen(
+        [sys.executable, "-B", "-c",
+         "import sys; from pathlib import Path; from check_windows_installer import hold_startup_lock; "
+         "hold_startup_lock(Path(sys.argv[1]))",
+         ready],
+        cwd=Path(__file__).resolve().parent, env=holder_env, stdin=subprocess.PIPE,
+    ) as holder:
+        try:
+            def acquired():
+                require(holder.poll() is None, "Startup lock holder exited before release")
+                return ready.exists()
+
+            wait(acquired, "the other process to acquire startup.lock", 10)
+            yield
+            require(holder.poll() is None, "Startup lock holder exited before release")
+        finally:
+            try:
+                holder.communicate(timeout=5)  # EOF releases the lock before the holder exits.
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.communicate(timeout=5)
+                raise
+        require(holder.returncode == 0, "Startup lock holder did not exit successfully")
+
+
+def uninstall_hook_result(hook):
+    require(hook.communicate(timeout=10) == (b"", b"") and hook.returncode == 0,
+            "Uninstall hook did not exit quietly and successfully")
+
+
+def check(setup, version, app_sha256, manifest_sha256, root, shortcut, scratch, mt, smoke, reg):
     def key_exists(hive, view=0):
         try:
             with reg.OpenKey(hive, UNINSTALL, 0, reg.KEY_READ | view):
@@ -136,13 +196,11 @@ def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
     uninstalling = False
 
     def uninstall():
-        run_uninstaller(root, version, app_sha256, uninstall_log, env)
+        run_uninstaller(root, app_sha256, manifest_sha256, uninstall_log, env)
         smoke.wait(gone, "uninstall to remove the directory, shortcut and HKCU registration", 25)
 
     def uninstall_hook():
-        hook = smoke.start(exe, env, "--veloapp-uninstall", version)
-        require(hook.communicate(timeout=10) == (b"", b"") and hook.returncode == 0,
-                "Uninstall hook did not exit quietly and successfully")
+        uninstall_hook_result(smoke.start(exe, env, "--veloapp-uninstall", version))
 
     def verify_no_desktop():
         require(not smoke.user32.FindWindowW(smoke.CLASS, None) and not lock.exists(),
@@ -155,7 +213,7 @@ def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
         setup_log = log.read_text(encoding="utf-8", errors="replace")
         require("Running --veloapp-install hook..." in setup_log and
                 "Hook executed successfully" in setup_log, "Setup did not finish its install hook")
-        verify_installation(root, version, app_sha256)
+        verify_installation(root, app_sha256, manifest_sha256)
         with exe.open("rb") as file:
             file.seek(0x3C)
             (pe,) = struct.unpack("<I", file.read(4))
@@ -190,8 +248,24 @@ def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
         uninstall_hook()
         require(smoke.value(run, name) == sibling_command, "Uninstall hook changed the sibling command")
         # A live sibling is not using the installed command, even if Run still points there.
-        smoke.restore(run, name, (f'"{exe}"', reg.REG_SZ))
-        uninstall_hook()
+        installed_command = (f'"{exe}"', reg.REG_SZ)
+        smoke.restore(run, name, installed_command)
+        waiting_hook = None
+        try:
+            with startup_lock_held(scratch, env, smoke.wait):
+                waiting_hook = smoke.start(exe, env, "--veloapp-uninstall", version)
+                try:
+                    waiting_hook.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    require(smoke.value(run, name) == installed_command,
+                            "Uninstall hook changed Run while startup.lock was held")
+                else:
+                    raise AssertionError("Uninstall hook did not wait for the other startup writer")
+            uninstall_hook_result(waiting_hook)
+        finally:
+            if waiting_hook is not None and waiting_hook.poll() is None:
+                waiting_hook.kill()
+                waiting_hook.communicate(timeout=5)
         require(smoke.value(run, name) is None and smoke.value(APPROVED, name) == disabled
                 and smoke.value(own, smoke.OFFERED) == (1, reg.REG_DWORD),
                 "Uninstall hook did not remove only the installed command while the sibling ran")
@@ -211,7 +285,7 @@ def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
         smoke.quiet(exe, env, owner, "when the installed app is opened again")
         require(owner.poll() is None and smoke.user32.FindWindowW(smoke.CLASS, None) == window,
                 "A second launch did not keep the installed owner")
-        require(smoke.value(run, name) == (f'"{exe}"', reg.REG_SZ),
+        require(smoke.value(run, name) == installed_command,
                 "Start with Windows does not point to the installed app")
         smoke.close(owner, window)
 
@@ -222,6 +296,22 @@ def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
             path.write_bytes(contents)
         offered = smoke.value(own, smoke.OFFERED)
         smoke.restore(APPROVED, name, disabled)
+        verify_installation(root, app_sha256, manifest_sha256)
+        manifest = exe.with_name("sq.version")
+        original = manifest.read_bytes()
+        try:
+            manifest.write_bytes(original + b"\n")
+            try:
+                run_uninstaller(root, app_sha256, manifest_sha256, uninstall_log, env)
+            except AssertionError as error:
+                if str(error) != MANIFEST_MISMATCH:
+                    raise
+            else:
+                raise AssertionError("Uninstaller accepted a byte-changed sq.version")
+        finally:
+            manifest.write_bytes(original)
+        require(not uninstall_log.exists() and smoke.value(run, name) == installed_command,
+                "Refused uninstall nevertheless started Update.exe")
         uninstalling = True
         uninstall()
         require(smoke.value(run, name) is None, "Uninstall left its Start with Windows command")
@@ -262,9 +352,9 @@ def main():
     mt = max(sdk.glob("10.*/x64/mt.exe"), key=lambda path: tuple(map(int, path.parents[1].name.split("."))))
     with TemporaryDirectory(prefix="boubou-setup-proof-", dir=os.environ["RUNNER_TEMP"]) as folder:
         scratch = Path(folder)
-        setup, version, app_sha256 = stage.build(exe, scratch)
+        setup, version, app_sha256, manifest_sha256 = stage.build(exe, scratch)
         with chdir(scratch):
-            check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, winreg)
+            check(setup, version, app_sha256, manifest_sha256, root, shortcut, scratch, mt, smoke, winreg)
     print("CI verified the manifest declarations and per-user location and registration on the hosted"
           " Windows runner. This does not verify standard-user execution or interactive UAC behavior.")
     print("Unsigned per-user Setup installed the verified desktop; one owner launched, and silent"

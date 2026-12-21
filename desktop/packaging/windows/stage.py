@@ -66,15 +66,25 @@ def verify_manifest(xml, version):
 def verify_candidate(path, version, app_sha256):
     prefix = "lib/app/"
     with zipfile.ZipFile(path) as archive:
-        payload = sorted(n for n in archive.namelist() if n.startswith(prefix) and n != prefix)
+        names = archive.namelist()
+        nuspec = f"{PACKAGE}.nuspec"
+        require([name for name in names if name.endswith(".nuspec")] == [nuspec],
+                f"Expected one root manifest {nuspec}")
+        payload = sorted(n for n in names if n.startswith(prefix) and n != prefix)
         require(payload == sorted(prefix + n for n in
                                   (APP, "Squirrel.exe", "sq.version", f"{PACKAGE}_ExecutionStub.exe")),
                 f"Unexpected full package payload: {payload}")
-        verify_manifest(archive.read(prefix + "sq.version"), version)
+        # Velopack 1.2.161 BundleZip::extract_lib_contents_to_path first copies
+        # the root nuspec to current/sq.version, then overwrites it with lib/app/sq.version.
+        # The unsigned Setup embeds this full package verbatim, with no channel override.
+        verify_manifest(archive.read(nuspec), version)
+        manifest = archive.read(prefix + "sq.version")
+        verify_manifest(manifest, version)
         for name, expected in ((APP, app_sha256), ("Squirrel.exe", UPDATE_SHA256)):
             with archive.open(prefix + name) as file:
                 require(hashlib.file_digest(file, "sha256").hexdigest() == expected,
                         f"Full package {name} differs from its input")
+        return hashlib.sha256(manifest).hexdigest()
 
 
 def build(exe, scratch):
@@ -102,7 +112,7 @@ def build(exe, scratch):
     candidates = list(output.glob("*.nupkg"))
     require(len(candidates) == 1 and candidates[0].name.endswith("-full.nupkg"),
             f"Expected exactly one full package, got {candidates}")
-    verify_candidate(candidates[0], version, app_sha256)
+    manifest_sha256 = verify_candidate(candidates[0], version, app_sha256)
     setup = output / f"{PACKAGE}-win-Setup.exe"
     require(setup.is_file(), f"Pack did not produce {setup.name}")
-    return setup, version, app_sha256
+    return setup, version, app_sha256, manifest_sha256
