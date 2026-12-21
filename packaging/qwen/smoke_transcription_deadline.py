@@ -254,6 +254,29 @@ def capability(port, key, profile, platform, mode):
     return state
 
 
+def wait_recovery(port, key, profile, platform, mode, closed):
+    # Allow one polling interval and one discovery request beyond the 10s limit.
+    unavailable_deadline = closed + 10 + 0.05 + 2
+    recovery_deadline = closed + 360
+    unavailable = False
+    while time.monotonic() < recovery_deadline:
+        state = capability(port, key, profile, platform, mode)
+        observed = time.monotonic()
+        if not unavailable:
+            require(observed <= unavailable_deadline, "unavailable state timed out")
+            if state == "unavailable":
+                unavailable = True
+            elif state == "idle":
+                raise shared.SmokeError("missed unavailable state before recovery")
+        elif state == "idle":
+            require(observed <= recovery_deadline, "recovery timed out")
+            return
+        else:
+            require(state != "busy", "busy returned after unavailable")
+        time.sleep(0.05)
+    raise shared.SmokeError("recovery timed out")
+
+
 def group_gone(pid):
     try:
         os.killpg(pid, 0)
@@ -316,20 +339,8 @@ def run_scenario(port, key, cli_pid, directory, wavs, wordsets, profile, platfor
             markers(response(sock, entered + 365), wordsets["A"], wordsets["B"])
         else:
             sock.close()
-            deadline = time.monotonic() + 360
-            unavailable = False
-            while time.monotonic() < deadline:
-                state = capability(port, key, profile, platform, mode)
-                if state == "unavailable":
-                    unavailable = True
-                elif state == "idle":
-                    require(unavailable, "missed unavailable state before recovery")
-                    break
-                else:
-                    require(not unavailable, "busy returned after unavailable")
-                time.sleep(0.05)
-            else:
-                raise shared.SmokeError("recovery timed out")
+            closed = time.monotonic()
+            wait_recovery(port, key, profile, platform, mode, closed)
         deadline = time.monotonic() + 60
         while capability(port, key, profile, platform, mode) != "idle":
             require(time.monotonic() < deadline, "service did not become idle")

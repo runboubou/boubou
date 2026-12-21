@@ -43,6 +43,37 @@ class Fixtures(unittest.TestCase):
                     assay.fixture_wav(path)
 
 
+class RecoveryDeadline(unittest.TestCase):
+    def run_observations(self, observations):
+        clock = [100.0]
+        observations = iter(observations)
+
+        def capability(*_args):
+            elapsed, state = next(observations)
+            clock[0] = 100.0 + elapsed
+            return state
+
+        with patch.object(assay.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(assay.time, "sleep", side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)), \
+                patch.object(assay, "capability", side_effect=capability):
+            assay.wait_recovery(1, "key", "profile", "platform", "mode", 100.0)
+
+    def test_last_accepted_unavailable_and_late_recovery(self):
+        self.run_observations([(12.05, "unavailable"), (359.0, "idle")])
+
+    def test_unavailable_just_after_tolerance_is_rejected(self):
+        with self.assertRaisesRegex(shared.SmokeError, "unavailable state timed out"):
+            self.run_observations([(12.051, "unavailable")])
+
+    def test_late_idle_without_unavailable_is_rejected(self):
+        with self.assertRaisesRegex(shared.SmokeError, "unavailable state timed out"):
+            self.run_observations([(12.051, "idle")])
+
+    def test_busy_past_tolerance_is_rejected(self):
+        with self.assertRaisesRegex(shared.SmokeError, "unavailable state timed out"):
+            self.run_observations([(12.051, "busy")])
+
+
 class SocketAndTrace(unittest.TestCase):
     def exchange(self, reply):
         left, right = socket.socketpair()
