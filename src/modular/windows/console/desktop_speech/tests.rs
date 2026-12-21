@@ -1,4 +1,4 @@
-use super::super::super::turn::{FakeSink, Runner, Script, queue::Queue};
+use super::super::super::turn::{FakeSink, Requirement, Runner, Script, queue::Queue};
 use super::super::clock::{Anchor, DEVICE_SLACK};
 use super::super::key::raw::{self, Reader, Report};
 use super::super::key::{Gate, POLL, Sample, watch};
@@ -61,8 +61,13 @@ struct Linked {
 }
 
 impl Talk for Linked {
-    fn required_through(&mut self, press: Instant, _: Option<Instant>) -> Option<Instant> {
-        Some(press)
+    fn required_through(
+        &mut self,
+        _: Option<Instant>,
+        _: Instant,
+        _: Option<Instant>,
+    ) -> Option<Requirement> {
+        Some(Requirement::Local)
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
@@ -116,6 +121,11 @@ impl Keyboard {
                 skipped: 0,
                 checking_release: false,
                 pending: None,
+                up: if grant.allows(now, front) && !during(&self.down, self.at) {
+                    super::super::key::Up::Clean(now)
+                } else {
+                    super::super::key::Up::Unknown
+                },
                 before: now,
                 after: now,
             };
@@ -158,9 +168,17 @@ struct Rig {
 fn rig(
     down: &[(u64, u64)],
     front: &[(u64, u64)],
+    opening: impl FnMut(&mut Keyboard) -> Result<(), MicError> + 'static,
+) -> Rig {
+    rig_at(Instant::now(), down, front, opening)
+}
+
+fn rig_at(
+    base: Instant,
+    down: &[(u64, u64)],
+    front: &[(u64, u64)],
     mut opening: impl FnMut(&mut Keyboard) -> Result<(), MicError> + 'static,
 ) -> Rig {
-    let base = Instant::now();
     let keyboard = Rc::new(RefCell::new(Keyboard {
         base,
         started: None,
@@ -195,6 +213,7 @@ fn rig(
                 skipped: 0,
                 checking_release: false,
                 pending: None,
+                up: super::super::key::Up::Unknown,
                 before: base,
                 after: base,
             };
@@ -275,8 +294,86 @@ impl Rig {
     }
 }
 
+#[cfg(windows)]
 #[test]
-fn raw_disagreement_defers_desktop_speech_until_agreement() {
+fn desktop_mailbox_report_admits_only_the_matching_press() {
+    use super::super::game::ObservedGame;
+    use crate::shared::link::DesktopKeyFixture;
+
+    for (down, report, polls, accepted) in [
+        (&[(100, 480)][..], true, &[112, 200, 500][..], true),
+        (&[(100, 480)][..], false, &[112, 200, 500][..], false),
+        (
+            &[(92, 124), (200, 632)][..],
+            true,
+            &[104, 384, 652][..],
+            false,
+        ),
+    ] {
+        let mut fixture = DesktopKeyFixture::new();
+        let base = fixture.base();
+        let mut r = rig_at(base, down, &ALWAYS, |_| Ok(()));
+        r.sink.pending = 4500;
+        in_front(&mut r.speech);
+        r.speech
+            .tick(
+                &mut ObservedGame(&mut fixture.game),
+                &mut r.runner,
+                &mut r.sink,
+                base,
+            )
+            .unwrap();
+
+        for (index, &at) in polls.iter().enumerate() {
+            if index == 1 && report {
+                if accepted {
+                    fixture.key(32, 164);
+                } else {
+                    fixture.key(32, 348);
+                }
+            }
+            if index == 2 && accepted {
+                r.record(210, 500);
+            }
+            r.keyboard.borrow_mut().read_until(at);
+            r.speech
+                .tick(
+                    &mut ObservedGame(&mut fixture.game),
+                    &mut r.runner,
+                    &mut r.sink,
+                    base + ms(at),
+                )
+                .unwrap();
+            let count = |kind: &str| r.runner.sent.iter().filter(|e| e["type"] == kind).count();
+            let admitted = accepted && index >= 1;
+            assert_eq!(count("response.cancel"), usize::from(admitted));
+            assert_eq!(count("boubou.link.hold"), usize::from(admitted));
+            assert_eq!(r.opens.get(), usize::from(admitted));
+            assert_eq!(r.sink.pending, if admitted { 0 } else { 4500 });
+            assert_eq!(r.runner.expected.is_some(), admitted && index < 2);
+            assert_eq!(
+                r.runner.recordings.len(),
+                usize::from(admitted && index == 2)
+            );
+        }
+        r.speech
+            .tick(
+                &mut ObservedGame(&mut fixture.game),
+                &mut r.runner,
+                &mut r.sink,
+                base + ms(*polls.last().unwrap()),
+            )
+            .unwrap();
+        if accepted {
+            assert_eq!(r.runner.recordings[0].len(), 4239);
+            assert_eq!(r.runner.recordings.len(), 1);
+            assert!(r.runner.expected.is_none());
+        }
+    }
+}
+
+#[test]
+fn raw_disagreement_requires_a_fresh_desktop_press() {
     struct RawKey {
         reports: Rc<RefCell<VecDeque<Report>>>,
         held: Rc<Cell<bool>>,
@@ -352,6 +449,20 @@ fn raw_disagreement_defers_desktop_speech_until_agreement() {
             rig.base + ms(112),
         )
         .unwrap();
+    assert_eq!(rig.opens.get(), 0);
+    assert!(!rig.game.open);
+    held.set(false);
+    read(116, Some(Report::Up));
+    held.set(true);
+    read(120, Some(Report::Down));
+    rig.speech
+        .tick(
+            &mut rig.game,
+            &mut rig.runner,
+            &mut rig.sink,
+            rig.base + ms(120),
+        )
+        .unwrap();
     assert_eq!(rig.opens.get(), 1);
     assert!(rig.game.open);
 }
@@ -393,9 +504,9 @@ fn leaving_the_game_while_the_microphone_opens_ends_the_hold() {
     // The player is back before the microphone is open, with the key still down.
     let front = [(0, 1_000), (2_000, 9_000)];
     let mut rig = pressed(&[(100, 3_600), (3_700, 4_100)], &front, 3_100);
-    assert!(rig.over());
     rig.status(3_120);
     rig.tick(3_120);
+    assert!(rig.over());
     rig.record(3_100, 3_610);
     rig.tick(3_610);
     assert_eq!(rig.sent(), 0);
@@ -427,7 +538,8 @@ fn a_pause_seen_after_the_microphone_opened_sends_nothing() {
 
 #[test]
 fn a_microphone_that_takes_too_long_loses_the_hold() {
-    let rig = pressed(&[(100, 90_000)], &ALWAYS, 60_000);
+    let mut rig = pressed(&[(100, 90_000)], &ALWAYS, 60_000);
+    rig.tick(60_000);
     assert!(rig.over());
 }
 
@@ -850,6 +962,11 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
                         skipped: 0,
                         checking_release: false,
                         pending: None,
+                        up: if keys.counts() && !down {
+                            super::super::key::Up::Clean(now)
+                        } else {
+                            super::super::key::Up::Unknown
+                        },
                         before: now,
                         after: now,
                     }

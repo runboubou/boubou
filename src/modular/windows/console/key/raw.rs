@@ -3,7 +3,7 @@
 //! is in front. Right Ctrl is matched by its scan code and E0 prefix; every
 //! other key is dropped unread, and nothing is logged.
 
-use super::Sample;
+use super::{Sample, Up};
 use std::time::Instant;
 
 /// Ctrl's scan code. Right Ctrl has the E0 prefix; Left Ctrl, and the Left
@@ -26,8 +26,8 @@ const MISSED_RELEASE: u8 = 3;
 const REFUSED_STARTS: u8 = 20;
 const MESSAGES_PER_READ: usize = 64;
 
-#[derive(Default)]
 struct Scan {
+    before: Instant,
     down: bool,
     starts: u8,
     loss: bool,
@@ -138,6 +138,7 @@ impl<K: Keyboard> Reader<K> {
         let mut known = false;
         let mut skipped = 0;
         let mut pending = None;
+        let mut up = Up::Unknown;
         let mut meant = allowed();
         if !meant {
             self.invalidate_scan();
@@ -164,7 +165,7 @@ impl<K: Keyboard> Reader<K> {
                 }
             }
         } else {
-            (known, skipped, pending) = self.apply();
+            (known, skipped, pending, up) = self.apply(before);
         }
         meant = meant && allowed();
         if !meant {
@@ -180,6 +181,7 @@ impl<K: Keyboard> Reader<K> {
             checking_release: known && meant && self.up_reads != 0,
             skipped,
             pending,
+            up: if meant { up } else { Up::Unknown },
             before,
             after: Instant::now(),
         })
@@ -187,15 +189,34 @@ impl<K: Keyboard> Reader<K> {
 
     /// A new down is provisional until all currently available reports have
     /// been inspected. Established holds still return at their first release.
-    fn apply(&mut self) -> (bool, u8, Option<bool>) {
+    fn apply(&mut self, before: Instant) -> (bool, u8, Option<bool>, Up) {
         let established = self.down && !self.blocked;
         let mut scan = self.scan.take().unwrap_or(Scan {
+            before,
             down: self.down,
-            ..Scan::default()
+            starts: 0,
+            loss: false,
+            up_after_loss: false,
         });
         for _ in 0..MESSAGES_PER_READ {
             let Some(message) = self.keyboard.take() else {
-                return self.finish(scan, established);
+                let clean =
+                    !scan.loss && !self.blocked && !established && !scan.down && scan.starts == 0;
+                let before = scan.before;
+                let loss = scan.loss;
+                let (known, skipped, pending) = self.finish(scan, established);
+                return (
+                    known,
+                    skipped,
+                    pending,
+                    if clean {
+                        Up::Clean(before)
+                    } else if loss {
+                        Up::Loss
+                    } else {
+                        Up::Unknown
+                    },
+                );
             };
             if message.changed {
                 scan.loss = true;
@@ -207,11 +228,16 @@ impl<K: Keyboard> Reader<K> {
                     scan.up_after_loss = false;
                 }
                 Some(Report::Up) if self.down && !scan.loss => {
+                    let up = if self.blocked {
+                        Up::Unknown
+                    } else {
+                        Up::Release
+                    };
                     self.down = false;
                     self.blocked = false;
                     self.seen_down = false;
                     self.up_reads = 0;
-                    return (true, 0, None);
+                    return (true, 0, None, up);
                 }
                 Some(Report::Up) => {
                     scan.down = false;
@@ -226,7 +252,7 @@ impl<K: Keyboard> Reader<K> {
         }
         let loss = scan.loss;
         self.scan = Some(scan);
-        (false, 0, Some(loss))
+        (false, 0, Some(loss), Up::Unknown)
     }
 
     fn finish(&mut self, scan: Scan, established: bool) -> (bool, u8, Option<bool>) {

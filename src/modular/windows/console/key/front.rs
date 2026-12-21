@@ -61,6 +61,12 @@ impl Grant {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The actual deadline, including any temporary microphone-opening extension.
+    #[cfg(windows)]
+    pub(in crate::windows) fn until(&self) -> Option<Instant> {
+        self.state().talk.map(|(_, until)| until)
+    }
+
     /// Moves the end of the last grant, unless it was withdrawn.
     pub(in crate::windows) fn extend(&self, end: Instant) {
         if let Some((_, until)) = &mut self.state().talk {

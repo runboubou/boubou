@@ -4,7 +4,7 @@
 //! recording is sent once. The key and the microphone sit behind `Hands`.
 
 use super::super::capture::hold::{DRAIN_WAIT, Delivery, Hold, Outcome, Press, PressPermit};
-use super::super::turn::{Holds, Output, Sink, Talk};
+use super::super::turn::{Holds, Output, Requirement, Sink, Talk};
 use super::packets::Losses;
 use anyhow::Result;
 use cpal::StreamInstant;
@@ -32,6 +32,10 @@ pub(in crate::windows) trait Hands {
     fn edge(&mut self, now: Instant) -> Option<Edge>;
     /// The press before the last one that `edge` has returned.
     fn previous(&self) -> Option<Instant>;
+    /// Conservative lower bound of the last delivered press, if known.
+    fn earliest(&self) -> Option<Instant> {
+        None
+    }
     /// Last observed down mark for the current press, if one is available.
     fn down_through(&self) -> Option<Instant> {
         None
@@ -40,6 +44,18 @@ pub(in crate::windows) trait Hands {
     fn ready(&mut self) -> bool {
         true
     }
+    fn disconnected(&self) -> bool {
+        false
+    }
+    /// A desktop stream must close at an abandoned press.
+    fn close_on_loss(&self) -> bool {
+        false
+    }
+    fn away(&self) -> bool {
+        false
+    }
+    /// Return the last delivered press to the cold path.
+    fn park(&mut self, _at: Instant) {}
     /// Conservative stream bounds for a press: its start and the press plus
     /// 30 seconds. `None` means the clocks cannot be mapped, and the press gets
     /// no hold.
@@ -108,9 +124,10 @@ enum State {
 #[derive(Clone, Copy)]
 pub(super) struct Waiting {
     pub(super) press: Instant,
+    pub(super) earliest: Option<Instant>,
     pub(super) previous: Option<Instant>,
     pub(super) release: Option<Instant>,
-    pub(super) required: Option<Instant>,
+    pub(super) required: Option<Requirement>,
 }
 
 const MAX_OBSERVATION: Duration = Duration::from_millis(500);
@@ -123,19 +140,27 @@ impl Waiting {
 
     pub(super) fn ask(&mut self, talk: &mut impl Talk) {
         if self.required.is_none() {
-            self.required = talk.required_through(self.press, self.previous);
+            self.required = talk.required_through(self.earliest, self.press, self.previous);
         }
     }
 
     pub(super) fn covered(&self, now: Instant, through: Option<Instant>) -> bool {
-        let Some(required) = self.required else {
-            return false;
-        };
-        required
-            .checked_duration_since(self.press)
-            .is_some_and(|age| age <= MAX_OBSERVATION)
-            && required <= now
-            && through.is_some_and(|end| required <= end)
+        match self.required {
+            None => false,
+            Some(Requirement::Local) => {
+                self.press <= now && through.is_some_and(|end| self.press <= end)
+            }
+            Some(Requirement::Observed(required)) => {
+                self.earliest.is_some_and(|earliest| {
+                    earliest <= self.press
+                        && required >= self.press
+                        && required
+                            .checked_duration_since(earliest)
+                            .is_some_and(|age| age <= MAX_OBSERVATION)
+                }) && required <= now
+                    && through.is_some_and(|end| required <= end)
+            }
+        }
     }
 }
 
@@ -162,6 +187,11 @@ pub(in crate::windows) trait Voice {
     /// Held speech cannot work any more, as when the microphone has stopped for good.
     fn stopped(&self) -> bool {
         false
+    }
+    /// The effective desktop grant, including a microphone-opening extension.
+    #[cfg(windows)]
+    fn grant_until(&self) -> Option<Instant> {
+        None
     }
     /// Whether to offer held speech to `game`. Only the desktop app asks.
     fn offers(&mut self, _game: &str) -> bool {
@@ -199,6 +229,11 @@ impl<V: Voice> Voice for Option<V> {
 
     fn stopped(&self) -> bool {
         self.as_ref().is_some_and(V::stopped)
+    }
+
+    #[cfg(windows)]
+    fn grant_until(&self) -> Option<Instant> {
+        self.as_ref().and_then(V::grant_until)
     }
 
     fn offers(&mut self, game: &str) -> bool {
@@ -323,16 +358,30 @@ impl<H: Hands> Held<H> {
         while let Some(edge) = self.hands.edge(now) {
             match edge {
                 Edge::Press(press) => {
-                    cut |= self.resolve(talk, runner, sink, now, None)?;
+                    let boundary = self.hands.earliest();
+                    let can_resolve = self.waiting.is_some_and(|waiting| match waiting.required {
+                        Some(Requirement::Observed(required)) => {
+                            boundary.is_some_and(|at| required <= at)
+                        }
+                        _ => true,
+                    });
+                    if can_resolve {
+                        cut |= self.resolve(talk, runner, sink, now, None)?;
+                    }
                     self.refuse();
+                    if self.refused && self.hands.close_on_loss() {
+                        self.hands.park(press);
+                        break;
+                    }
                     let mut waiting = Waiting {
                         press,
+                        earliest: self.hands.earliest(),
                         previous: self.hands.previous(),
                         release: None,
                         required: None,
                     };
                     waiting.ask(talk);
-                    let immediate = waiting.required == Some(press);
+                    let immediate = waiting.required == Some(Requirement::Local);
                     self.waiting = Some(waiting);
                     if immediate && self.hands.ready() {
                         cut |= self.start_waiting(talk, runner, sink)?;
@@ -342,9 +391,22 @@ impl<H: Hands> Held<H> {
                     Some(waiting) => waiting.release = Some(at),
                     None => self.release(talk, at),
                 },
-                Edge::Lost if self.drop_waiting("Lost") => {}
-                Edge::Lost => self.lost(talk, now),
+                Edge::Lost => {
+                    let waiting = self.drop_waiting("Lost");
+                    if self.hands.close_on_loss() {
+                        self.refused = true;
+                    }
+                    if !waiting
+                        && (!self.hands.close_on_loss()
+                            || !matches!(self.state, State::Released(_)))
+                    {
+                        self.lost(talk, now);
+                    }
+                }
             }
+        }
+        if self.hands.close_on_loss() && self.hands.away() {
+            self.refuse();
         }
         let through = self.waiting.and_then(|waiting| {
             (waiting.release.is_none() && self.hands.ready()).then(|| {
@@ -354,7 +416,16 @@ impl<H: Hands> Held<H> {
                     .max(waiting.press)
             })
         });
-        cut |= self.resolve(talk, runner, sink, now, through)?;
+        let ready = self
+            .waiting
+            .is_none_or(|waiting| waiting.release.is_none() || self.hands.ready());
+        if self.hands.close_on_loss() && self.hands.disconnected() {
+            self.refuse();
+        } else if ready {
+            cut |= self.resolve(talk, runner, sink, now, through)?;
+        } else if self.waiting.is_some_and(|waiting| waiting.expired(now)) {
+            self.refuse();
+        }
         if let State::Holding(permit) | State::Released(permit) = &self.state {
             self.hands.feed(&mut self.hold, permit.press(), now);
         }
@@ -376,7 +447,7 @@ impl<H: Hands> Held<H> {
         };
         let covered = waiting.covered(now, waiting.release.or(through));
         if waiting.expired(now) {
-            if covered {
+            if covered && !self.hands.close_on_loss() {
                 self.drop_waiting("Late");
                 self.refused = false;
             } else {
@@ -429,13 +500,19 @@ impl<H: Hands> Held<H> {
         at: Instant,
     ) -> Result<bool> {
         let cut = talk.press(runner, sink)?;
+        self.accept(runner, at)?;
+        Ok(cut)
+    }
+
+    /// Starts a hold whose talk permission was already committed before opening.
+    pub(super) fn accept(&mut self, runner: &mut impl Holds, at: Instant) -> Result<()> {
         self.muted = true;
         let Some((start, ceiling)) = self.hands.interval(at) else {
             // A new press ends any earlier hold, as an accepted press would.
             self.trace_open("Superseded");
             trace_unsent("NoClockOrMicrophone", self.hands.losses());
             self.drop_hold();
-            return Ok(cut);
+            return Ok(());
         };
         // An accepted press supersedes the earlier hold, and the runner revokes
         // its permit. A press it does not accept leaves the state as it is.
@@ -443,7 +520,7 @@ impl<H: Hands> Held<H> {
             self.trace_open("Superseded");
             self.state = State::Holding(permit);
         }
-        Ok(cut)
+        Ok(())
     }
 
     fn release(&mut self, talk: &mut impl Talk, at: Instant) {
@@ -623,6 +700,10 @@ impl Hands for Scripted {
 
     fn previous(&self) -> Option<Instant> {
         self.presses.1
+    }
+
+    fn earliest(&self) -> Option<Instant> {
+        self.presses.0
     }
 
     fn interval(&self, at: Instant) -> Option<(StreamInstant, StreamInstant)> {

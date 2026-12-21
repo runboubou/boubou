@@ -9,7 +9,7 @@
 //! never opens one.
 
 use super::super::capture::hold::Hold;
-use super::super::turn::{Holds, Output, Runner, Sink, Talk, playback};
+use super::super::turn::{Holds, Output, Requirement, Sink, Talk, playback};
 use super::desktop_trouble::VoiceOff;
 use super::held::{Held, UNSEEN, Voice, Waiting, trace_unsent};
 use super::key::Keys;
@@ -94,20 +94,19 @@ where
     }
 
     /// Whether a held press may open the microphone. One that never may is dropped.
-    fn admitted(&mut self, talk: &mut impl Talk, now: Instant) -> bool {
+    fn admitted(&mut self, talk: &mut impl Talk, now: Instant) -> Option<Waiting> {
         let Some(keys) = &mut self.cold else {
-            return false;
+            return None;
         };
         let prior = self.waiting.take();
-        let Some(down) = keys.pressed(now) else {
-            return false;
-        };
+        let down = keys.pressed(now)?;
         let resumed = down.resumed && prior.is_some();
         let mut waiting = if resumed {
             prior.expect("a resumed wait exists")
         } else {
             Waiting {
                 press: down.at,
+                earliest: keys.earliest(),
                 previous: keys.previous(),
                 release: None,
                 required: None,
@@ -115,16 +114,14 @@ where
         };
         waiting.ask(talk);
         // Asking can enqueue an end or a different press.
-        let Some(checked) = keys.pressed(now) else {
-            return false;
-        };
+        let checked = keys.pressed(now)?;
         if !checked.resumed {
-            return false;
+            return None;
         }
         let covered = waiting.covered(now, checked.through);
-        let immediate = !resumed && waiting.required == Some(waiting.press);
+        let immediate = !resumed && waiting.required == Some(Requirement::Local);
         if covered && (!waiting.expired(now) || immediate) {
-            return true;
+            return Some(waiting);
         }
         if waiting.expired(now) {
             keys.drop_press();
@@ -132,7 +129,7 @@ where
         } else {
             self.waiting = Some(waiting);
         }
-        false
+        None
     }
 
     /// Looks for a microphone while held speech is off. The next press opens it.
@@ -162,39 +159,6 @@ where
             keys.go_on();
             self.cold = Some(keys);
         }
-    }
-}
-
-/// `talk` for the tick that opens the microphone. It has had the opening press,
-/// so it does not get it again: a game would take that for another turn.
-struct Told<'a, T> {
-    talk: &'a mut T,
-    press: bool,
-}
-
-impl<T: Talk> Talk for Told<'_, T> {
-    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
-        // The opening press already may, which its game says only once.
-        if self.press {
-            Some(press)
-        } else {
-            self.talk.required_through(press, previous)
-        }
-    }
-
-    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
-        if std::mem::take(&mut self.press) {
-            return Ok(false);
-        }
-        self.talk.press(runner, sink)
-    }
-
-    fn take_sent(&mut self, now: Instant) {
-        self.talk.take_sent(now);
-    }
-
-    fn release(&mut self) {
-        self.talk.release();
     }
 }
 
@@ -237,20 +201,38 @@ where
         sink: &mut impl Sink,
         now: Instant,
     ) -> Result<Option<Output>> {
-        let (mut cut, mut told) = (false, false);
+        let mut cut = false;
         if self.off.is_some() {
             self.drain(now);
         }
-        if self.off.is_none() && self.admitted(talk, now) {
+        if self.off.is_none()
+            && let Some(waiting) = self.admitted(talk, now)
+        {
             // Before the open, which can take long while the player already talks.
             cut = talk.press(runner, sink)?;
             // A game silences its reply only on the next pass, which the open delays.
             sink.clear().map_err(playback)?;
-            told = true;
+            // A boundary queued by the talker or speaker invalidates this exact press.
+            let keys = self.cold.as_mut().expect("cold key");
+            let checked = keys.pressed(now);
+            if !checked
+                .as_ref()
+                .is_some_and(|down| down.resumed && waiting.covered(now, down.through))
+            {
+                if checked.is_some_and(|down| down.resumed) {
+                    keys.drop_press();
+                }
+                talk.release();
+                return Ok(cut.then_some(Output::Interrupted));
+            }
+            keys.drop_press();
             match connect(&mut self.cold, &mut self.open) {
-                Ok(warm) => {
-                    self.warm = Some(warm);
+                Ok((stream, mut held)) => {
+                    held.accept(runner, waiting.press)?;
+                    self.warm = Some((stream, held));
                     self.unopened = None;
+                    // Refresh the mailbox before applying anything queued during open.
+                    return Ok(cut.then_some(Output::Interrupted));
                 }
                 Err(error) => {
                     crate::trace("hold.unsent", format_args!("reason={error:?}"));
@@ -262,9 +244,8 @@ where
                 }
             }
         }
-        // The press that opened the microphone is still queued and starts its hold here.
         let output = match &mut self.warm {
-            Some((_, held)) => held.tick(&mut Told { talk, press: told }, runner, sink, now)?,
+            Some((_, held)) => held.tick(talk, runner, sink, now)?,
             None => None,
         };
         self.close_stopped(now);

@@ -164,10 +164,11 @@ The desktop app can answer games with the same runner:
 .\target\x86_64-pc-windows-msvc\debug\boubou-desktop.exe --runner .\runner --index .\t1\index.json --index-sha256 $pin
 ```
 
-It stays in the notification area and starts the runner, out of sight, when a
-game says hello. The game is told to wait while the runner loads, then links.
-Replies play on the default output. `--game-folder <FOLDER>` works as for
-`boubou run`.
+This manually configured developer launch stays in the notification area and
+starts the runner, out of sight, when a game says hello. The game is told to
+wait while the runner loads, then links. Replies play on the default output.
+`--game-folder <FOLDER>` works as for `boubou run`. The ordinary tray launch
+without these runner arguments has no game host.
 
 Open the app's menu to see how far a game is. It says **Preparing** while the
 runner loads and the game links, then **Connected** until the game leaves, even
@@ -176,15 +177,18 @@ Project Zomboid. An open menu does not update itself.
 
 Type in the game, or hold Right Ctrl there to speak and release it when done.
 The 30-second limit, the sample rates and the note on shortcuts above apply
-here too. Voice works only in Project Zomboid running as
-`ProjectZomboid64.exe`, and BouBou offers it once that program has been in
-front. Started from a `.bat` file, the game runs as `java.exe`, which could be
-any Java program. You can type there, but the key does nothing and the game is
-not told that voice works.
+here too. Voice requires a mod that supports [talk-key reports](../../../docs/link.md#report-the-talk-key)
+and Project Zomboid running as `ProjectZomboid64.exe` with current foreground
+permission. BouBou offers voice once that program has been in front. Started
+from a `.bat` file, the game runs as `java.exe`, which could be any Java
+program. You can type there, but the key does nothing and the game is not told
+that voice works.
 
-The microphone opens when you press the key in the game. It then stays open
-between holds while you play, and Windows shows its microphone icon. It closes,
-and BouBou drops what you were saying, when any of these happens:
+The microphone opens after a press is confirmed. It then stays open between
+holds while you play, and Windows shows its microphone icon. An unconfirmed
+press leaves the current reply alone and closes a warm microphone. Press again
+after returning to the game. The microphone closes, and BouBou drops what you
+were saying, when any of these happens:
 
 - You switch to another window, lock the PC or pause the game.
 - You load another save, or the game has sent BouBou nothing for two seconds.
@@ -194,8 +198,14 @@ and BouBou drops what you were saying, when any of these happens:
 - You quit BouBou.
 
 BouBou can take a second to notice that you paused, or that you play again. Hold
-the key only after that. The microphone stays closed until you press the key,
-and takes a moment to open, so the first syllable can be lost.
+the key only after that. A cold microphone takes a moment to open after
+confirmation, so the first syllable can be lost.
+
+A confirmed press cannot prove continuous keyboard ownership. Steam can open
+and close entirely within one hold without BouBou noticing. This developer
+route can still record and send that hold. Public builds must leave this voice
+path off where continuous ownership cannot be verified. Typing and captions
+remain available.
 
 When a hold ends, its audio goes to the runner on this PC. All other sound
 passes through a two-second buffer in memory and is dropped. BouBou saves no

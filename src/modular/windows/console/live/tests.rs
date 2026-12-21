@@ -161,6 +161,11 @@ impl Bench {
                     skipped: 0,
                     checking_release: false,
                     pending: None,
+                    up: if eligible && !down {
+                        super::super::key::Up::Clean(self.base + now)
+                    } else {
+                        super::super::key::Up::Unknown
+                    },
                     before: self.base + now,
                     after: self.base + now + Duration::from_micros(20),
                 };
@@ -217,6 +222,32 @@ fn assert_inside(recording: &[i16], down: Duration, up: Duration) {
     assert!(span.end - end <= trim, "end trimmed by {}", span.end - end);
     for (i, value) in recording.iter().enumerate() {
         assert_eq!(*value, Bench::sample(start + i), "sample {i}");
+    }
+}
+
+#[test]
+fn local_queued_press_starts_before_release_and_loss() {
+    for loss in [false, true] {
+        let mut bench = Bench::new(Duration::ZERO);
+        let link = bench.link.as_ref().unwrap();
+        assert!(link.send(Key::Edge(Edge::Press(bench.base + ms(100)))));
+        assert!(link.send(Key::Edge(Edge::Release(bench.base + ms(400)))));
+        if loss {
+            assert!(link.send(Key::Edge(Edge::Lost)));
+        }
+        bench
+            .held
+            .tick(
+                &mut bench.talk,
+                &mut bench.runner,
+                &mut bench.sink,
+                bench.base + ms(400),
+            )
+            .unwrap();
+        assert!(bench.runner.expected.is_some());
+        if loss {
+            assert!(bench.runner.expected.as_ref().unwrap().revoked());
+        }
     }
 }
 

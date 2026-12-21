@@ -1,5 +1,5 @@
 use super::super::super::playback::PlaybackError;
-use super::super::super::turn::{Conversation, FakeSink, Script};
+use super::super::super::turn::{Conversation, FakeSink, Runner, Script};
 use super::super::clock::{Anchor, DEVICE_SLACK};
 use super::super::held::Edge;
 use super::super::key::raw::{Keyboard, Message, Reader, Report};
@@ -46,6 +46,7 @@ struct Fake {
     slow: Cell<bool>,
     /// How often one was looked for.
     looks: Cell<usize>,
+    on_clear: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl Fake {
@@ -73,6 +74,9 @@ impl Sink for Speaker {
 
     fn clear(&mut self) -> Result<(), PlaybackError> {
         self.1.cleared.set(true);
+        if let Some(action) = self.1.on_clear.borrow_mut().take() {
+            action();
+        }
         self.0.clear()
     }
 
@@ -164,6 +168,7 @@ impl Rig {
     }
 
     fn press(&self, at: u64) {
+        self.send(Key::StartBounds(Some(self.at(at))));
         self.send(Key::Edge(Edge::Press(self.at(at))));
     }
 
@@ -258,11 +263,17 @@ fn the_press_that_opens_the_microphone_also_cuts_the_reply() {
 #[derive(Default)]
 struct Listener {
     presses: usize,
+    releases: usize,
 }
 
 impl Talk for Listener {
-    fn required_through(&mut self, press: Instant, _: Option<Instant>) -> Option<Instant> {
-        Some(press)
+    fn required_through(
+        &mut self,
+        _: Option<Instant>,
+        _: Instant,
+        _: Option<Instant>,
+    ) -> Option<Requirement> {
+        Some(Requirement::Local)
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
@@ -272,7 +283,81 @@ impl Talk for Listener {
 
     fn take_sent(&mut self, _: Instant) {}
 
-    fn release(&mut self) {}
+    fn release(&mut self) {
+        self.releases += 1;
+    }
+}
+
+#[test]
+fn cold_open_rechecks_boundaries_after_clearing() {
+    for boundary in 0..6 {
+        let mut rig = plain();
+        let link = Rc::clone(&rig.link);
+        let at = rig.at(100);
+        *rig.mic.on_clear.borrow_mut() = Some(Box::new(move || {
+            let key = match boundary {
+                0 => Key::Edge(Edge::Release(at)),
+                1 => Key::Edge(Edge::Lost),
+                2 => Key::CheckingRelease(at),
+                3 => Key::Away,
+                4 => Key::Skipped {
+                    at,
+                    multiple: false,
+                },
+                _ => Key::Edge(Edge::Release(at)),
+            };
+            assert!(link.send(key));
+            if boundary == 5 {
+                assert!(link.send(Key::StartBounds(Some(at))));
+                assert!(link.send(Key::Edge(Edge::Press(at))));
+            }
+        }));
+        let mut talk = Listener::default();
+        rig.press(100);
+        rig.voice
+            .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+            .unwrap();
+        assert_eq!(
+            (rig.mic.opens.get(), talk.presses, talk.releases),
+            (0, 1, 1),
+            "boundary {boundary}"
+        );
+        rig.voice
+            .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+            .unwrap();
+        if boundary == 5 {
+            assert_eq!((rig.mic.opens.get(), talk.presses), (1, 2));
+        } else {
+            assert_eq!((rig.mic.opens.get(), talk.presses), (0, 1));
+        }
+    }
+}
+
+#[test]
+fn cold_open_defers_queued_release_until_next_tick() {
+    let mut rig = rig(|link, base| {
+        assert!(link.send(Key::Edge(Edge::Release(base + ms(120)))));
+        Ok(())
+    });
+    let mut talk = Listener::default();
+    rig.press(100);
+    let at = rig.at(200);
+    rig.voice
+        .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+        .unwrap();
+    assert_eq!(
+        (rig.mic.opens.get(), talk.presses, talk.releases),
+        (1, 1, 0)
+    );
+    rig.voice
+        .tick(&mut talk, &mut rig.runner, &mut rig.sink, at)
+        .unwrap();
+    assert_eq!((talk.presses, talk.releases), (1, 0));
+    let drained = rig.at(230);
+    rig.voice
+        .tick(&mut talk, &mut rig.runner, &mut rig.sink, drained)
+        .unwrap();
+    assert_eq!((talk.presses, talk.releases), (1, 1));
 }
 
 #[test]
@@ -349,6 +434,7 @@ fn a_slow_open_does_not_lose_the_hold() {
         let mut gate = Gate::Down {
             press: at,
             last_before: at,
+            checking: false,
         };
         while at < base + ms(900) {
             let previous = Some(at);
@@ -360,6 +446,7 @@ fn a_slow_open_does_not_lose_the_hold() {
                 skipped: 0,
                 checking_release: false,
                 pending: None,
+                up: super::super::key::Up::Unknown,
                 before: at,
                 after: at,
             };
@@ -435,18 +522,24 @@ struct Reports {
 }
 
 impl Talk for Reports {
-    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
+    fn required_through(
+        &mut self,
+        _: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Requirement> {
         self.asked.push((press, previous));
         if let Some(found) = self.requirements.iter().position(|(at, _)| *at == press) {
-            return Some(self.requirements.remove(found).1);
+            return Some(Requirement::Observed(self.requirements.remove(found).1));
         }
         if let Some(found) = self.seen.iter().position(|at| *at == press) {
-            return Some(self.seen.remove(found));
+            self.seen.remove(found);
+            return Some(Requirement::Local);
         }
         let found = self.observations.iter().position(|(up, at)| {
             *up <= press && press <= *at && previous.is_none_or(|previous| previous < *up)
         })?;
-        Some(self.observations.remove(found).1)
+        Some(Requirement::Observed(self.observations.remove(found).1))
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
@@ -465,6 +558,43 @@ impl Rig {
         self.voice
             .tick(talk, &mut self.runner, &mut self.sink, now)
             .unwrap();
+    }
+}
+
+#[test]
+fn released_desktop_candidate_is_refused_when_sender_disconnects() {
+    for disconnected in [false, true] {
+        let base = Instant::now();
+        let (link, keys) = link();
+        let capture = Arc::new(Capture::new(RATE, 1).unwrap());
+        let anchor = Anchor::sample(|| (base, StreamInstant::ZERO, base), 1, DEVICE_SLACK).unwrap();
+        let live = Live::new(anchor, capture, keys, Feeder::new(RATE).unwrap()).opened_by_press();
+        let hold = Hold::new(SOURCE, &hold_config(RATE)).unwrap();
+        let mut held = Held::new(live, hold, SOURCE);
+        let mut talk = Reports::default();
+        let mut runner = Script::default();
+        let mut sink = FakeSink::default();
+        let press = base + ms(140);
+        let release = base + ms(400);
+        talk.requirements.push((press, base + ms(200)));
+        assert!(link.send(Key::StartBounds(Some(press))));
+        assert!(link.send(Key::Edge(Edge::Press(press))));
+        assert!(link.send(Key::Edge(Edge::Release(release))));
+        let link = if disconnected {
+            drop(link);
+            None
+        } else {
+            Some(link)
+        };
+        held.tick(&mut talk, &mut runner, &mut sink, release)
+            .unwrap();
+        assert_eq!(held.refused(), disconnected);
+        assert_eq!(talk.presses, usize::from(!disconnected));
+        if disconnected {
+            assert!(runner.expected.is_none());
+            assert!(runner.recordings.is_empty());
+        }
+        drop(link);
     }
 }
 
@@ -526,6 +656,10 @@ impl RawPath {
         let sample = Sample {
             before: rig.at(at),
             after: rig.at(at),
+            up: match sample.up {
+                super::super::key::Up::Clean(_) => super::super::key::Up::Clean(rig.at(at)),
+                other => other,
+            },
             ..sample
         };
         assert!(
@@ -539,7 +673,7 @@ impl RawPath {
 }
 
 #[test]
-fn disputed_raw_hold_waits_for_agreement_even_with_prior_permission() {
+fn disputed_raw_hold_cannot_resume_on_agreement_even_with_prior_permission() {
     for warm in [false, true] {
         for required in [140, 400, 404] {
             for recover in [false, true] {
@@ -569,7 +703,11 @@ fn disputed_raw_hold_waits_for_agreement_even_with_prior_permission() {
                     raw.held.set(true);
                     raw.read(&rig, 416, &[]);
                     rig.tick_with(&mut talk, 420);
-                    assert_eq!(talk.presses, presses + 1);
+                    assert_eq!(talk.presses, presses);
+                    assert_eq!(rig.mic.opens.get(), opens);
+                    if warm {
+                        assert!(rig.mic.closed.get());
+                    }
                 } else {
                     raw.read(&rig, 416, &[Report::Up]);
                     rig.tick_with(&mut talk, 420);
@@ -740,6 +878,10 @@ fn rejected_raw_history_prevents_an_ambiguous_delayed_claim() {
             let presses = talk.presses;
             raw.read(&rig, 140, &[Report::Down, Report::Up]);
             rig.tick_with(&mut talk, 140);
+            raw.read(&rig, 200, &[]);
+            raw.read(&rig, 260, &[]);
+            raw.read(&rig, 330, &[]);
+            rig.tick_with(&mut talk, 330);
             raw.read(&rig, 345, &[Report::Down]);
             rig.tick_with(&mut talk, 345);
             talk.observations.push((rig.at(start), rig.at(396)));
@@ -747,6 +889,60 @@ fn rejected_raw_history_prevents_an_ambiguous_delayed_claim() {
             rig.tick_with(&mut talk, 400);
             assert_eq!(talk.presses, presses + usize::from(start == 330));
         }
+    }
+}
+
+#[test]
+fn raw_idle_loss_and_gap_fence_later_reports() {
+    for warm in [false, true] {
+        for gap in [false, true] {
+            for up in [130, 272] {
+                let (mut rig, mut talk) = primed(warm);
+                let mut raw = RawPath::new();
+                raw.read(&rig, 124, &[]);
+                raw.read(&rig, 128, &[]);
+                raw.read(&rig, 144, &[]);
+                if !gap {
+                    raw.read(&rig, 160, &[Report::Unknown]);
+                    raw.read(&rig, 214, &[]);
+                }
+                for at in [250, 260, 280, 296] {
+                    raw.read(&rig, at, &[]);
+                }
+                raw.held.set(true);
+                raw.read(&rig, 300, &[Report::Down]);
+                raw.read(&rig, 316, &[]);
+                talk.observations.push((rig.at(up), rig.at(316)));
+                let presses = talk.presses;
+                rig.tick_with(&mut talk, 338);
+                rig.tick_with(&mut talk, 342);
+                assert_eq!(talk.presses, presses + usize::from(up == 272));
+            }
+        }
+    }
+}
+
+#[test]
+fn idle_raw_loss_refuses_a_released_unconfirmed_press() {
+    for tick_after_release in [false, true] {
+        let (mut rig, mut talk) = primed(true);
+        let mut raw = RawPath::new();
+        raw.read(&rig, 124, &[]);
+        raw.read(&rig, 128, &[]);
+        raw.held.set(true);
+        raw.read(&rig, 140, &[Report::Down]);
+        raw.read(&rig, 160, &[]);
+        raw.held.set(false);
+        raw.read(&rig, 180, &[Report::Up]);
+        let presses = talk.presses;
+        if tick_after_release {
+            rig.tick_with(&mut talk, 180);
+        }
+        raw.read(&rig, 190, &[Report::Unknown]);
+        talk.requirements.push((rig.at(140), rig.at(160)));
+        rig.tick_with(&mut talk, 195);
+        assert_eq!(talk.presses, presses);
+        assert!(rig.mic.closed.get());
     }
 }
 
@@ -922,11 +1118,16 @@ struct CheckingDuringLookup {
 }
 
 impl Talk for CheckingDuringLookup {
-    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
+    fn required_through(
+        &mut self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Requirement> {
         if std::mem::take(&mut self.checking) {
             assert!(self.link.send(Key::CheckingRelease(press)));
         }
-        self.reports.required_through(press, previous)
+        self.reports.required_through(earliest, press, previous)
     }
 
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
@@ -1010,12 +1211,18 @@ struct Replacing {
 }
 
 impl Talk for Replacing {
-    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
+    fn required_through(
+        &mut self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Requirement> {
         if std::mem::take(&mut self.replace) {
             assert!(self.link.send(Key::Edge(Edge::Release(press))));
+            assert!(self.link.send(Key::StartBounds(Some(press))));
             assert!(self.link.send(Key::Edge(Edge::Press(press))));
         }
-        self.reports.required_through(press, previous)
+        self.reports.required_through(earliest, press, previous)
     }
 
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
@@ -1195,6 +1402,7 @@ fn the_opening_press_lets_no_later_press_talk() {
         let mut rig = rig(move |link, base| {
             let release = if second == 100 { 100 } else { 200 };
             assert!(link.send(Key::Edge(Edge::Release(base + ms(release)))));
+            assert!(link.send(Key::StartBounds(Some(base + ms(second)))));
             assert!(link.send(Key::Edge(Edge::Press(base + ms(second)))));
             Ok(())
         });
@@ -1241,31 +1449,30 @@ fn an_open_microphone_closes_after_a_press_that_never_may_talk() {
     rig.tick_with(&mut talk, 1_800);
     assert_eq!((rig.mic.opens.get(), talk.presses), (2, 2));
 
-    // A newer press replaced the one that was not seen, and is then lost.
+    // A newer press closes the stream before its own admission.
     let (mut rig, mut talk) = open();
     rig.press(600);
     rig.tick_with(&mut talk, 600);
     rig.release(650);
     rig.press(700);
     rig.tick_with(&mut talk, 710);
-    assert!(!rig.mic.closed.get());
+    assert!(rig.mic.closed.get());
     rig.send(Key::Edge(Edge::Lost));
     rig.tick_with(&mut talk, 720);
-    assert!(rig.mic.closed.get());
 
-    // One that is let go just before the player leaves the game may still get to talk.
+    // Leaving invalidates a press that has not yet been admitted.
     for seen in [true, false] {
         let (mut rig, mut talk) = open();
         rig.press(600);
         rig.release(900);
         rig.send(Key::Away);
         rig.tick_with(&mut talk, 910);
-        assert!(!rig.mic.closed.get());
+        assert!(rig.mic.closed.get());
         if seen {
             talk.seen.push(rig.at(600));
         }
         rig.tick_with(&mut talk, 950);
-        assert_eq!(rig.runner.recordings.len(), 1 + usize::from(seen));
+        assert_eq!(rig.runner.recordings.len(), 1);
         rig.tick_with(&mut talk, 1_000);
         assert!(rig.mic.closed.get());
     }
@@ -1273,19 +1480,27 @@ fn an_open_microphone_closes_after_a_press_that_never_may_talk() {
 
 #[test]
 fn input_lost_while_the_microphone_opens_drops_the_hold() {
-    let mut rig = rig(|link, _| {
-        assert!(link.send(Key::Edge(Edge::Lost)));
+    let mut first = true;
+    let mut rig = rig(move |link, _| {
+        if std::mem::take(&mut first) {
+            assert!(link.send(Key::Edge(Edge::Lost)));
+        }
         Ok(())
     });
     rig.press(100);
     rig.tick(100);
     assert_eq!(rig.mic.opens.get(), 1);
+    rig.tick(101);
     assert!(!rig.voice.busy() && !rig.voice.stopped());
-    // The microphone stays open, and a fresh press records.
-    rig.record(520, 1_210);
-    rig.hold(800, 1_200);
-    assert_eq!(rig.runner.recordings, [audio(12_817..19_183)]);
-    assert_eq!(rig.mic.opens.get(), 1);
+    // The lost stream closes; a fresh press opens another and records.
+    assert!(rig.mic.closed.get());
+    rig.press(800);
+    rig.tick(800);
+    rig.record(810, 1_210);
+    rig.release(1_200);
+    rig.tick(1_210);
+    assert_eq!(rig.runner.recordings, [audio(12_960..19_183)]);
+    assert_eq!(rig.mic.opens.get(), 2);
 }
 
 #[test]

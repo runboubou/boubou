@@ -7,6 +7,8 @@
 pub(crate) mod desktop;
 #[cfg(test)]
 mod host_tests;
+#[cfg(test)]
+pub(crate) use host_tests::DesktopKeyFixture;
 mod protocol;
 #[cfg(unix)]
 mod terminal;
@@ -193,6 +195,15 @@ struct Epoch {
     guarded_promotion: bool,
     provisional_welcome: Option<Message>,
     promotion_ticket: Option<writer::Ticket>,
+    #[cfg(any(windows, test))]
+    key_matcher: desktop::key::Matcher,
+    /// None means no hard fence; Some(None) awaits a new host status.
+    #[cfg(any(windows, test))]
+    key_fence: Option<Option<u64>>,
+    #[cfg(any(windows, test))]
+    key_welcome: Option<u64>,
+    #[cfg(any(windows, test))]
+    staged_key_sample: Option<desktop::key::Sample>,
     decision_gate: DecisionGate,
     /// The highest `s` handled from the game.
     handled: u64,
@@ -565,6 +576,14 @@ impl Link {
             guarded_promotion: false,
             provisional_welcome: None,
             promotion_ticket: None,
+            #[cfg(any(windows, test))]
+            key_matcher: desktop::key::Matcher::new(),
+            #[cfg(any(windows, test))]
+            key_fence: None,
+            #[cfg(any(windows, test))]
+            key_welcome: None,
+            #[cfg(any(windows, test))]
+            staged_key_sample: None,
             decision_gate: DecisionGate::Open,
             hello: *hello,
             welcome,
@@ -634,7 +653,9 @@ impl Link {
             return;
         };
         let talking = epoch.talking && !epoch.configuring();
-        epoch.expire_ask(out, now);
+        if !matches!(&message.body, Body::Key(_)) {
+            epoch.expire_ask(out, now);
+        }
         match message.body {
             Body::Status(status) if status.b.is_none() => {
                 let r#gen = status.r#gen.unwrap_or_default();
@@ -646,6 +667,21 @@ impl Link {
                     0
                 };
                 let paused = status.paused == Some(true);
+                #[cfg(any(windows, test))]
+                if !paused && epoch.key_fence.flatten().is_some_and(|s| ack >= s) {
+                    if let Some(sample) = desktop::key::Sample::now()
+                        && epoch.key_matcher.arm(sample)
+                    {
+                        epoch.key_fence = None;
+                    } else {
+                        epoch.hard_fence_key();
+                    }
+                }
+                #[cfg(any(windows, test))]
+                if epoch.guarded_promotion && (paused || epoch.key_welcome.is_some_and(|s| ack < s))
+                {
+                    epoch.reset_key();
+                }
                 if epoch.decision_gate == DecisionGate::WaitingForApp
                     && !paused
                     && epoch.welcome.decision_model == Some(DecisionStatus::Enabled)
@@ -667,6 +703,19 @@ impl Link {
                 }
                 epoch.sent.retain(|message| message.s > game.ack);
                 epoch.game = Some(game);
+            }
+            #[cfg(any(windows, test))]
+            Body::Key(key) => {
+                if epoch.key_eligible(now) {
+                    if let Some(sample) = desktop::key::Sample::now() {
+                        epoch.key_matcher.report(key.up, key.at, sample);
+                        if !epoch.key_matcher.armed() {
+                            epoch.hard_fence_key();
+                        }
+                    } else {
+                        epoch.hard_fence_key();
+                    }
+                }
             }
             Body::Cancel(cancel) => epoch.see(cancel.r#gen, out, now),
             Body::Turn(turn) if talking => epoch.turn(turn, out, now),
@@ -1126,6 +1175,10 @@ impl Epoch {
     }
 
     fn write(&mut self, kind: Write, mut body: Value, out: &mut Out, now: Instant) {
+        #[cfg(any(windows, test))]
+        if kind == Write::Decision && self.guarded_promotion {
+            self.reset_key();
+        }
         let id = self.request_id();
         out.runner
             .push(if matches!(kind, Write::Session | Write::Decision) {
@@ -1152,6 +1205,10 @@ impl Epoch {
 
     /// Keep only the latest welcome, status and say per turn.
     fn queue(&mut self, body: Body) {
+        #[cfg(any(windows, test))]
+        if self.guarded_promotion && matches!(body, Body::Welcome(_)) {
+            self.key_matcher.fence();
+        }
         let replaces = |old: &Body| match (old, &body) {
             (Body::Say(old), Body::Say(new)) => old.turn == new.turn,
             (Body::Status(_), Body::Status(_)) | (Body::Welcome(_), Body::Welcome(_)) => true,
@@ -1190,11 +1247,27 @@ impl Epoch {
             let immediate = matches!(body, Body::Status(_) | Body::Welcome(_));
             if immediate || (kept.is_empty() && !held && line.len() < FULL) {
                 let (v, e, s) = (self.version, self.e.clone(), self.next_s);
+                #[cfg(any(windows, test))]
+                if matches!(body, Body::Status(_)) && self.key_fence == Some(None) {
+                    self.key_fence = Some(Some(s));
+                }
                 if s == 1 {
                     // The game answers the welcome, which may wait for the session to open.
                     self.heard = now;
                 }
                 if let Body::Welcome(welcome) = &body {
+                    #[cfg(any(windows, test))]
+                    if self.guarded_promotion {
+                        self.key_welcome = (self.talking && welcome.error.is_none()).then_some(s);
+                        self.key_matcher.fence();
+                        if self.key_fence.is_none() && self.key_welcome.is_some() {
+                            if let Some(sample) = desktop::key::Sample::now() {
+                                self.key_matcher.arm(sample);
+                            } else {
+                                self.hard_fence_key();
+                            }
+                        }
+                    }
                     self.awaiting_state = (self.talking && welcome.error.is_none()).then_some(s);
                     if welcome.error.is_none() {
                         self.promoting = false;
@@ -1248,6 +1321,10 @@ impl Epoch {
         view.push(&message);
         let line = ascii(&view) + "\n";
         self.provisional_welcome = Some(message);
+        #[cfg(any(windows, test))]
+        {
+            self.staged_key_sample = desktop::key::Sample::now();
+        }
         Some((line, not_after))
     }
 
@@ -1293,11 +1370,25 @@ impl Epoch {
             .waiting
             .iter()
             .any(|body| matches!(body, Body::Welcome(_)));
+        #[cfg(any(windows, test))]
+        let staged_key_sample = self.staged_key_sample.take();
         match receipt {
             writer::Receipt::Delivered => {
                 self.sent
                     .retain(|sent| !matches!(sent.body, Body::Welcome(_)));
                 let s = message.s;
+                #[cfg(any(windows, test))]
+                if !newer {
+                    self.key_welcome = self.talking.then_some(s);
+                    self.key_matcher.fence();
+                    if self.key_fence.is_none() && self.key_welcome.is_some() {
+                        if let Some(sample) = staged_key_sample {
+                            self.key_matcher.arm(sample);
+                        } else {
+                            self.hard_fence_key();
+                        }
+                    }
+                }
                 if !newer && self.game.as_ref().is_none_or(|game| game.ack < s) {
                     self.sent.push(message);
                 }
@@ -1312,6 +1403,76 @@ impl Epoch {
             }
             writer::Receipt::Pending | writer::Receipt::Admitted => unreachable!(),
         }
+    }
+
+    #[cfg(any(windows, test))]
+    fn reset_key(&mut self) {
+        self.reset_key_with(desktop::key::Sample::now());
+    }
+
+    #[cfg(any(windows, test))]
+    fn reset_key_with(&mut self, sample: Option<desktop::key::Sample>) {
+        if self.key_fence.is_some() {
+            self.key_matcher.fence();
+            return;
+        }
+        let Some(sample) = sample else {
+            self.hard_fence_key();
+            return;
+        };
+        if self.key_matcher.armed() && !self.key_matcher.check(sample) {
+            self.hard_fence_key();
+            return;
+        }
+        self.key_matcher.fence();
+        if !self.key_matcher.arm(sample) {
+            self.hard_fence_key();
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn hard_fence_key(&mut self) {
+        self.key_matcher.fence();
+        self.key_fence = Some(None);
+    }
+
+    #[cfg(any(windows, test))]
+    fn check_key_clock(&mut self, sample: Option<desktop::key::Sample>) {
+        if self.key_fence.is_none()
+            && self.key_matcher.armed()
+            && !sample.is_some_and(|sample| self.key_matcher.check(sample))
+        {
+            self.hard_fence_key();
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn key_eligible(&self, now: Instant) -> bool {
+        self.key_fence.is_none()
+            && self.key_matcher.armed()
+            && self.guarded_promotion
+            && self.talking
+            && self.version == 2
+            && self.welcome.error.is_none()
+            && self.welcome.text == Some(true)
+            && self.welcome.voice == Some(true)
+            && self.welcome.talk_key == Some(true)
+            && !self.configuring()
+            && !self
+                .receipts
+                .iter()
+                .any(|receipt| receipt.kind == Write::Decision)
+            && !self.promoting
+            && self.provisional_welcome.is_none()
+            && !self
+                .waiting
+                .iter()
+                .any(|body| matches!(body, Body::Welcome(_)))
+            && self.key_welcome.is_some_and(|s| {
+                self.game.as_ref().is_some_and(|game| {
+                    !game.paused && game.ack >= s && now.saturating_duration_since(game.at) <= STALE
+                })
+            })
     }
 
     fn take_ready_status(&mut self, now: Instant) -> bool {
@@ -1336,6 +1497,10 @@ impl Epoch {
     /// playback.
     fn see(&mut self, r#gen: u64, out: &mut Out, now: Instant) {
         if r#gen > self.r#gen {
+            #[cfg(any(windows, test))]
+            if self.guarded_promotion {
+                self.reset_key();
+            }
             self.r#gen = r#gen;
             out.silence = true;
             self.cancel(out, now);
@@ -2423,17 +2588,28 @@ impl Game {
     /// change by a new welcome on its epoch, or by the one that ends its setup.
     #[cfg(any(windows, test))]
     pub(crate) fn offer_voice(&mut self, voice: impl FnOnce(&str) -> bool) {
+        self.update_voice(voice, false);
+    }
+
+    #[cfg(any(windows, test))]
+    fn update_voice(&mut self, voice: impl FnOnce(&str) -> bool, desktop: bool) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
         };
         let Some(before) = epoch.welcome.voice else {
             return;
         };
-        let voice = voice(&epoch.hello.game);
+        let offered = voice(&epoch.hello.game);
+        let desktop = desktop || epoch.guarded_promotion;
+        let voice =
+            offered && (!desktop || (epoch.version == 2 && epoch.hello.talk_key == Some(true)));
         if voice == before {
             return;
         }
         epoch.welcome.voice = Some(voice);
+        if desktop {
+            epoch.welcome.talk_key = voice.then_some(true);
+        }
         // A welcome held back for a paused game would still say the opposite.
         let held = epoch
             .waiting
@@ -2561,6 +2737,12 @@ impl Game {
         let was_configuring = self.configuring();
         let (link, mailbox) = (&mut self.link, &mut self.mailbox);
         resolve_promotion_ticket(link);
+        #[cfg(any(windows, test))]
+        if let Some(epoch) = &mut link.epoch
+            && epoch.guarded_promotion
+        {
+            epoch.check_key_clock(desktop::key::Sample::now());
+        }
         let mut changed = false;
         // The mailbox is the folder whose `to_boubou.txt` changed last.
         let newest = self

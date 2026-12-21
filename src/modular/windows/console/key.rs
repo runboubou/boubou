@@ -21,6 +21,19 @@ pub(in crate::windows) const MAX_GAP: Duration = Duration::from_millis(100);
 /// A span this long between two reads is a suspend, which interrupts play.
 const SUSPEND: Duration = Duration::from_secs(2);
 
+/// Evidence that a read observed the key up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::windows) enum Up {
+    /// An exhausted, loss-free scan that began at this time.
+    Clean(Instant),
+    /// An established release returned before the remaining reports were read.
+    Release,
+    /// No clean up observation is available.
+    Unknown,
+    /// Input was lost during this scan.
+    Loss,
+}
+
 /// One read of the key.
 #[derive(Clone, Copy)]
 pub(in crate::windows) struct Sample {
@@ -37,6 +50,7 @@ pub(in crate::windows) struct Sample {
     pub skipped: u8,
     /// An incomplete raw scan and whether it has seen input loss.
     pub pending: Option<bool>,
+    pub up: Up,
     /// Just before the read.
     pub before: Instant,
     /// Just after the read.
@@ -47,10 +61,14 @@ pub(in crate::windows) struct Sample {
 #[cfg_attr(test, derive(Clone, Copy, Debug))]
 pub(in crate::windows) enum Key {
     Edge(Edge),
+    /// Lower bound for the immediately following press.
+    StartBounds(Option<Instant>),
     /// The key stayed down at least until this time.
     Through(Instant),
     /// Release is being checked; this is the last trusted bound.
     CheckingRelease(Instant),
+    /// Input continuity is unknown through this time.
+    Barrier(Instant),
     /// History only: one or at least two suppressed starts at this upper bound.
     Skipped {
         at: Instant,
@@ -65,27 +83,31 @@ pub(in crate::windows) enum Key {
 /// while eligible, so a key already held at start, or held across a loss of
 /// focus, needs a fresh press.
 pub(in crate::windows) enum Gate {
+    Initial,
     Blocked {
         /// The key counted before, and no `Away` has been sent since.
         owes: bool,
     },
-    Armed,
+    Armed {
+        earliest: Option<Instant>,
+    },
     Down {
         press: Instant,
         last_before: Instant,
+        checking: bool,
     },
 }
 
 impl Gate {
     pub(in crate::windows) fn new() -> Self {
-        Self::Blocked { owes: false }
+        Self::Initial
     }
 
     /// How long to wait before the next read.
     pub(in crate::windows) fn period(&self) -> Duration {
         match self {
-            Self::Blocked { .. } => BLOCKED_POLL,
-            Self::Armed | Self::Down { .. } => POLL,
+            Self::Initial | Self::Blocked { .. } => BLOCKED_POLL,
+            Self::Armed { .. } | Self::Down { .. } => POLL,
         }
     }
 
@@ -105,15 +127,36 @@ impl Gate {
         let span = previous.map_or(Duration::ZERO, |previous| {
             sample.after.saturating_duration_since(previous)
         });
-        if (sample.away || span > SUSPEND) && !matches!(self, Self::Blocked { owes: false }) {
+        if (sample.away || span > SUSPEND)
+            && !matches!(self, Self::Initial | Self::Blocked { owes: false })
+        {
             let down = matches!(self, Self::Down { .. });
             *self = Self::Blocked { owes: false };
-            return (!down || send(Key::Edge(Edge::Lost))) && send(Key::Away);
+            return send(Key::Barrier(sample.after))
+                && (!down || send(Key::Edge(Edge::Lost)))
+                && send(Key::Away);
+        }
+        let interrupted = sample.pending == Some(true)
+            || sample.up == Up::Loss
+            || (span > MAX_GAP && matches!(self, Self::Armed { .. } | Self::Down { .. }))
+            || (!sample.eligible
+                && sample.pending.is_none()
+                && matches!(self, Self::Armed { .. } | Self::Down { .. }))
+            || (sample.down
+                && matches!(self, Self::Down { checking: true, .. })
+                && !sample.checking_release);
+        if interrupted && !send(Key::Barrier(sample.after)) {
+            return false;
         }
         if let Some(loss) = sample.pending {
             if matches!(self, Self::Down { .. }) && (loss || span > MAX_GAP) {
                 *self = Self::Blocked { owes: true };
                 return send(Key::Edge(Edge::Lost));
+            }
+            if (loss || span > MAX_GAP)
+                && let Self::Armed { earliest } = self
+            {
+                *earliest = None;
             }
             return true;
         }
@@ -125,7 +168,7 @@ impl Gate {
         }
         if sample.skipped != 0 && matches!(self, Self::Blocked { owes: true }) {
             if sample.eligible && !sample.down {
-                *self = Self::Armed;
+                *self = Self::Armed { earliest: None };
             }
             return send(Key::Skipped {
                 at: sample.after,
@@ -133,50 +176,95 @@ impl Gate {
             });
         }
         match *self {
-            Self::Down { press, last_before } => {
+            Self::Down {
+                press,
+                last_before,
+                checking,
+            } => {
                 if !sample.eligible || span > MAX_GAP {
                     *self = Self::Blocked { owes: true };
                     send(Key::Edge(Edge::Lost))
                 } else if sample.checking_release {
+                    *self = Self::Down {
+                        press,
+                        last_before,
+                        checking: true,
+                    };
                     send(Key::CheckingRelease(last_before.max(press)))
+                } else if sample.down && checking {
+                    // Renewed asynchronous agreement cannot prove that the
+                    // original physical hold survived the disagreement.
+                    *self = Self::Blocked { owes: true };
+                    send(Key::Edge(Edge::Lost))
                 } else if sample.down {
                     *self = Self::Down {
                         press,
                         last_before: sample.before,
+                        checking: false,
                     };
                     send(Key::Through(sample.before))
                 } else {
-                    *self = Self::Armed;
-                    send(Key::Edge(Edge::Release(last_before.max(press))))
+                    let end = last_before.max(press);
+                    *self = Self::Armed {
+                        earliest: match sample.up {
+                            Up::Clean(before) => Some(before),
+                            Up::Release => Some(end),
+                            Up::Unknown | Up::Loss => None,
+                        },
+                    };
+                    send(Key::Edge(Edge::Release(end)))
                 }
             }
-            Self::Armed if sample.skipped != 0 => {
+            Self::Armed { .. } if sample.skipped != 0 => {
                 if !sample.eligible || sample.down {
                     *self = Self::Blocked { owes: true };
+                } else {
+                    *self = Self::Armed { earliest: None };
                 }
                 send(Key::Skipped {
                     at: sample.after,
                     multiple: sample.skipped > 1,
                 })
             }
-            Self::Armed if !sample.eligible => {
+            Self::Armed { .. } if !sample.eligible => {
                 *self = Self::Blocked { owes: true };
                 true
             }
-            Self::Blocked { .. } => {
+            Self::Initial | Self::Blocked { .. } => {
                 if sample.eligible && !sample.down {
-                    *self = Self::Armed;
+                    let resumed = matches!(self, Self::Blocked { .. });
+                    *self = Self::Armed {
+                        earliest: match sample.up {
+                            Up::Clean(before) => Some(before),
+                            Up::Release | Up::Unknown | Up::Loss => None,
+                        },
+                    };
+                    if resumed {
+                        return send(Key::Barrier(sample.after));
+                    }
                 }
                 true
             }
-            Self::Armed => {
+            Self::Armed { earliest } => {
                 if sample.down {
                     *self = Self::Down {
                         press: sample.after,
                         last_before: sample.before,
+                        checking: false,
                     };
-                    send(Key::Edge(Edge::Press(sample.after)))
+                    send(Key::StartBounds(if span > MAX_GAP {
+                        None
+                    } else {
+                        earliest
+                    })) && send(Key::Edge(Edge::Press(sample.after)))
                 } else {
+                    *self = Self::Armed {
+                        earliest: match sample.up {
+                            Up::Clean(before) => Some(before),
+                            Up::Release if span <= MAX_GAP => earliest,
+                            Up::Release | Up::Unknown | Up::Loss => None,
+                        },
+                    };
                     true
                 }
             }
@@ -209,10 +297,13 @@ pub(in crate::windows) fn link() -> (Link, Keys) {
         parked: None,
         through: Through::Open,
         checking_release: false,
+        disconnected: false,
         stays: false,
         away: false,
         last: None,
         previous: None,
+        next_earliest: None,
+        earliest: None,
     };
     (Link { keys: tx, gone }, keys)
 }
@@ -270,6 +361,7 @@ pub(in crate::windows) struct Keys {
     parked: Option<Instant>,
     through: Through,
     checking_release: bool,
+    disconnected: bool,
     /// Whether `edge` stops when the key stops counting.
     stays: bool,
     /// It has stopped at one.
@@ -278,6 +370,10 @@ pub(in crate::windows) struct Keys {
     /// that were dropped.
     last: Option<Instant>,
     previous: Option<Instant>,
+    /// Bound attached to the next press, including a future press.
+    next_earliest: Option<Instant>,
+    /// Bound of the most recently delivered press.
+    earliest: Option<Instant>,
 }
 
 impl Keys {
@@ -310,6 +406,7 @@ impl Keys {
                     // A release is never stamped before its press.
                     Edge::Press(at) => {
                         self.previous = self.last.replace(at);
+                        self.earliest = self.next_earliest.take();
                         Through::Until(at)
                     }
                     Edge::Release(_) | Edge::Lost => Through::Open,
@@ -318,8 +415,21 @@ impl Keys {
             }
             match self.read.take().map_or_else(|| self.keys.try_recv(), Ok) {
                 Ok(Key::Edge(edge)) => self.pending = Some(edge),
+                Ok(Key::StartBounds(earliest)) => self.next_earliest = earliest,
                 Ok(Key::Through(at)) => self.mark(at, false),
                 Ok(Key::CheckingRelease(at)) => self.mark(at, true),
+                Ok(Key::Barrier(at)) => {
+                    if at > now {
+                        self.read = Some(Key::Barrier(at));
+                        return None;
+                    }
+                    self.last = Some(self.last.map_or(at, |last| last.max(at)));
+                    if self.stays {
+                        self.through = Through::Open;
+                        self.checking_release = false;
+                        return Some(Edge::Lost);
+                    }
+                }
                 Ok(Key::Skipped { at, multiple }) => {
                     if at > now {
                         self.read = Some(Key::Skipped { at, multiple });
@@ -344,6 +454,7 @@ impl Keys {
                 // A key thread gone while the key is down loses the hold. The
                 // loss opens the watermark, so it is reported once.
                 Err(TryRecvError::Disconnected) => {
+                    self.disconnected = true;
                     if self.through == Through::Open {
                         return None;
                     }
@@ -407,9 +518,9 @@ impl Keys {
     }
 
     /// Consume current-press marks without crossing the next edge.
-    pub(in crate::windows) fn ready(&mut self) -> bool {
+    pub(in crate::windows) fn ready(&mut self, strict: bool) -> bool {
         if self.pending.is_some() {
-            return !self.checking_release;
+            return !strict && !self.checking_release;
         }
         loop {
             match self.read.take().map_or_else(|| self.keys.try_recv(), Ok) {
@@ -417,17 +528,35 @@ impl Keys {
                 Ok(Key::CheckingRelease(at)) => self.mark(at, true),
                 Ok(boundary) => {
                     self.read = Some(boundary);
-                    break;
+                    return !strict && !self.checking_release;
                 }
-                Err(_) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.disconnected = true;
+                    return !strict && !self.checking_release;
+                }
+                Err(TryRecvError::Empty) => break,
             }
         }
         !self.checking_release
     }
 
+    pub(in crate::windows) fn disconnected(&self) -> bool {
+        self.disconnected
+    }
+
+    /// Park the last delivered press without changing its identity or history.
+    pub(in crate::windows) fn park(&mut self, at: Instant) {
+        self.parked = Some(at);
+    }
+
     /// Drops the press that `pressed` has returned.
     pub(in crate::windows) fn drop_press(&mut self) {
         self.parked = None;
+    }
+
+    /// The conservative lower bound of the last delivered press.
+    pub(in crate::windows) fn earliest(&self) -> Option<Instant> {
+        self.earliest
     }
 
     /// The press before the last one that `edge` or `pressed` has returned.

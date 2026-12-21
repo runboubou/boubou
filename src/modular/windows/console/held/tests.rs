@@ -446,13 +446,40 @@ fn discarding_after_the_limit_re_arms_the_key() {
     assert!(rig.held.busy() && rig.runner.expected.is_some());
 }
 
+#[test]
+fn observed_admission_requires_known_bounds_and_own_progress() {
+    let base = Instant::now();
+    let press = base + ms(500);
+    let mut waiting = Waiting {
+        press,
+        earliest: Some(base),
+        previous: None,
+        release: None,
+        required: Some(Requirement::Observed(press)),
+    };
+    assert!(waiting.covered(press, Some(press)));
+    assert!(!waiting.covered(press, None));
+    assert!(!waiting.covered(press - Duration::from_nanos(1), Some(press)));
+    waiting.earliest = Some(base - Duration::from_nanos(1));
+    assert!(!waiting.covered(press, Some(press)));
+    waiting.earliest = None;
+    assert!(!waiting.covered(press, Some(press)));
+    waiting.required = Some(Requirement::Local);
+    assert!(waiting.covered(press, Some(press)));
+}
+
 /// Records what the talk key tells its owner.
 #[derive(Default)]
 struct Log(Vec<&'static str>);
 
 impl Talk for Log {
-    fn required_through(&mut self, press: Instant, _: Option<Instant>) -> Option<Instant> {
-        Some(press)
+    fn required_through(
+        &mut self,
+        _: Option<Instant>,
+        _: Instant,
+        _: Option<Instant>,
+    ) -> Option<Requirement> {
+        Some(Requirement::Local)
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
@@ -555,6 +582,21 @@ fn the_trace_names_why_a_hold_sent_nothing() {
     }
 }
 
+#[test]
+fn observed_equal_to_press_does_not_take_local_immediate_path() {
+    let mut rig = rig();
+    let at = rig.base + ms(140);
+    let mut talk = Seen {
+        requirements: vec![(at, at)],
+        ..Seen::default()
+    };
+    rig.press(140);
+    rig.lose();
+    rig.tick_with(&mut talk, 140);
+    assert!(talk.log.0.is_empty());
+    assert!(!rig.held.busy());
+}
+
 /// Lets only the presses in `seen` talk, as a game does that reports the key.
 #[derive(Default)]
 struct Seen {
@@ -568,12 +610,17 @@ struct Seen {
 }
 
 impl Talk for Seen {
-    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
+    fn required_through(
+        &mut self,
+        _: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Requirement> {
         self.asked.push((press, previous));
         if let Some(index) = self.requirements.iter().position(|(at, _)| *at == press) {
-            return Some(self.requirements.remove(index).1);
+            return Some(Requirement::Observed(self.requirements.remove(index).1));
         }
-        self.seen.contains(&press).then_some(press)
+        self.seen.contains(&press).then_some(Requirement::Local)
     }
 
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {

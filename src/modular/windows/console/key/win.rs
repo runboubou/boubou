@@ -34,6 +34,11 @@ pub(in crate::windows) fn read() -> Sample {
         checking_release: false,
         skipped: 0,
         pending: None,
+        up: if eligible && !down {
+            super::Up::Clean(before)
+        } else {
+            super::Up::Unknown
+        },
         before,
         after,
     }

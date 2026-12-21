@@ -2,6 +2,9 @@
 use super::*;
 
 #[cfg(any(windows, test))]
+pub(super) mod key;
+
+#[cfg(any(windows, test))]
 pub(crate) struct DesktopGroup {
     games: Vec<Game>,
     /// The game that gets the runner, its epoch, and whether that has answered a ready welcome.
@@ -186,8 +189,10 @@ impl Game {
         if current.version == 2 && current.hello.decision_model == Some(DecisionRequest::Enabled) {
             current.decision_gate = DecisionGate::WaitingForFiles;
         }
-        let voice = voice(&current.hello.game);
+        let offered = voice(&current.hello.game);
+        let voice = offered && current.version == 2 && current.hello.talk_key == Some(true);
         current.promote(&Ready::t1(voice), &mut self.link.out, Instant::now());
+        current.welcome.talk_key = voice.then_some(true);
     }
 
     #[cfg(target_os = "macos")]
@@ -201,6 +206,12 @@ impl Game {
         epoch.promote(&Ready::modular(profile), &mut self.link.out, Instant::now());
         // The desktop takes no held speech.
         epoch.welcome.voice = Some(false);
+    }
+
+    /// Update the desktop offer without granting voice to an unsupported client.
+    #[cfg(any(windows, test))]
+    pub(crate) fn offer_desktop_voice(&mut self, voice: impl FnOnce(&str) -> bool) {
+        self.update_voice(voice, true);
     }
 
     /// The app that has answered this conversation's welcome, while it is live and not paused.
@@ -225,7 +236,63 @@ impl Game {
         let app = self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
         let status = epoch.game.as_ref()?;
-        (epoch.welcome.voice == Some(true)).then_some((app, status.at + STALE))
+        epoch
+            .key_eligible(Instant::now())
+            .then_some((app, status.at + STALE))
+    }
+
+    /// Fence evidence when the old operating grant lapses, before a fresh status can hide it.
+    #[cfg(any(windows, test))]
+    pub(crate) fn fence_expired_key(&mut self, now: Instant, grant: Option<Instant>) {
+        if let Some(epoch) = &mut self.link.epoch
+            && epoch.guarded_promotion
+            && let Some(status) = &epoch.game
+            && now >= grant.unwrap_or(status.at + STALE)
+        {
+            epoch.reset_key();
+        }
+    }
+
+    /// Check the clock after host I/O before desktop speech consumes key permission.
+    #[cfg(any(windows, test))]
+    pub(crate) fn check_desktop_key_clock(&mut self) {
+        if let Some(epoch) = &mut self.link.epoch
+            && epoch.guarded_promotion
+        {
+            epoch.check_key_clock(key::Sample::now());
+        }
+    }
+
+    /// Take the sticky interruption of queued or already claimed key permission.
+    #[cfg(any(windows, test))]
+    pub(crate) fn take_key_reset(&mut self) -> bool {
+        self.link
+            .epoch
+            .as_mut()
+            .is_some_and(|epoch| epoch.key_matcher.take_invalidated())
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn claim_talk_key(
+        &mut self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Instant> {
+        self.talk_until()?;
+        let epoch = self.link.epoch.as_mut()?;
+        if !epoch.key_eligible(Instant::now()) {
+            return None;
+        }
+        epoch.check_key_clock(key::Sample::now());
+        if !epoch.key_eligible(Instant::now()) {
+            return None;
+        }
+        let claim = epoch.key_matcher.claim(earliest?, press, previous);
+        if !epoch.key_matcher.armed() {
+            epoch.hard_fence_key();
+        }
+        claim
     }
 
     /// None until this client acknowledges a live, usable conversation. Tools

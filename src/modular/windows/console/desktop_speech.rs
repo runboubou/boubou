@@ -146,6 +146,11 @@ impl<S> Voice for Speech<S> {
         self.off().is_some()
     }
 
+    #[cfg(windows)]
+    fn grant_until(&self) -> Option<Instant> {
+        self.grant.until()
+    }
+
     fn offers(&mut self, game: &str) -> bool {
         self.known = known(game);
         self.tell();
