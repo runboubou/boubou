@@ -75,8 +75,15 @@ enum ServeApis {
 enum Action {
     /// List supported model IDs.
     List,
-    /// List the microphones and speakers that `run` can use instead of the default ones.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg_attr(
+        target_os = "linux",
+        doc = "List the microphones and speakers that `run` can use instead of the default ones."
+    )]
+    #[cfg_attr(
+        target_os = "macos",
+        doc = "List microphones, speakers and system defaults (diagnostic only; does not select devices)."
+    )]
     Devices,
     /// Start a local voice conversation with automatic context clearing.
     Run {
@@ -364,8 +371,10 @@ fn run() -> Result<()> {
         .cache_dir
         .or_else(|| dirs::cache_dir().map(|p| p.join("boubou")))
         .context("Cannot find a cache directory. Set BOUBOU_HOME or --cache-dir.")?;
-    // A built-in server has no reason to open or migrate anyone's recordings.
+    // Diagnostics and built-in servers have no reason to open or migrate recordings.
     let needs_library = match &cli.command {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Some(Action::Devices) => false,
         Some(Action::Serve { apis: Some(_), .. }) => false,
         Some(Action::Serve { model, voice, .. }) => model.library_voice(voice.as_deref()),
         _ => true,
@@ -464,9 +473,13 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Action::Devices => {
-            print!("{}", audio::devices::list()?);
+            #[cfg(target_os = "linux")]
+            let listing = audio::devices::list()?;
+            #[cfg(target_os = "macos")]
+            let listing = audio::macos_devices::list(&cache)?;
+            print!("{listing}");
             Ok(())
         }
         Action::Doctor {
