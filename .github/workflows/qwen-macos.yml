@@ -403,8 +403,7 @@ jobs:
           version="$VERSION"
           read -r runtime models <<< "$LOCKS"
           archive="$RUNNER_TEMP/native/boubou-$version-$PLATFORM.tar.gz"
-          extra=()
-          command_env=()
+          args=("$archive" --manifest-sha256 "$runtime" "$models")
           if [ "$COLD" = true ]; then
             test "$HOSTED" = github-hosted
             test "$(uname -m)" = x86_64
@@ -415,11 +414,10 @@ jobs:
             test ! -e /dev/nvidiactl
             test "$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')" -ge 12582912
             test "$(sha256sum packaging/qwen/runner-linux-x64.json | cut -d ' ' -f 1)" = "$runtime"
-            command_env=(TMPDIR="$RUNNER_TEMP")
-            extra=(--archive-sha256 "$ARCHIVE_SHA" --binary-sha256 "$BINARY_SHA" --cold-linux-pocket)
+            export TMPDIR="$RUNNER_TEMP"
+            args+=(--archive-sha256 "$ARCHIVE_SHA" --binary-sha256 "$BINARY_SHA" --cold-linux-pocket)
           fi
-          env "${command_env[@]}" python3 -B packaging/qwen/smoke_native_cli.py "$archive" \
-            --manifest-sha256 "$runtime" "$models" "${extra[@]}"
+          python3 -B packaging/qwen/smoke_native_cli.py "${args[@]}"
           if [ "$COLD" = true ]; then
             {
               echo '### Linux native cold Pocket and offline restart passed'
