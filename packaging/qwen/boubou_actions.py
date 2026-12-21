@@ -623,6 +623,15 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
             stream=True, max_output_tokens=cap, temperature=0, timeout=model.request_timeout,
         )
 
+    def native_request(_items, request_options):
+        if cancelled():
+            raise RuntimeError("The response was cancelled.")
+        generation = {key: request_options[key] for key in ("max_output_tokens", "temperature")
+                      if key in request_options and key not in prepared_body}
+        return model.client.responses.create(
+            **prepared_body, **generation, stream=model.stream, timeout=model.request_timeout,
+        )
+
     def private_events(stream):
         terminal = None
         for event in _checked_stream(stream, cap):
@@ -675,10 +684,13 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
         if "request_fn" in kwargs or not model.stream:
             raise ValueError("Action choices require the local streaming Responses backend")
         kwargs.update(request_fn=private_request, event_iterator_fn=private_events)
-    elif "event_iterator_fn" not in kwargs and model.stream and hasattr(model, "_tool_call"):
-        # Windows wraps its own stream to enforce its spoken length limit.
-        if not getattr(model, "checks_call_stream", False):
-            kwargs["event_iterator_fn"] = native_events
+    else:
+        if prepared_body is not None and "request_fn" not in kwargs:
+            kwargs["request_fn"] = native_request
+        if "event_iterator_fn" not in kwargs and model.stream and hasattr(model, "_tool_call"):
+            # Windows wraps its own stream to enforce its spoken length limit.
+            if not getattr(model, "checks_call_stream", False):
+                kwargs["event_iterator_fn"] = native_events
     return (yield from generate(chat, original, turn, options, **kwargs))
 
 

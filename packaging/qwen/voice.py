@@ -929,6 +929,21 @@ def keep_startup_voice(dispatch):
 COUNT_SECONDS = 5
 
 
+def _count_context(model, request):
+    client = model.client
+    return client.count_tokens(**request), client.context_tokens()
+
+
+def _context_overflow(result, reserve):
+    if result is None:
+        return None
+    tokens, context = result
+    if tokens + reserve <= context:
+        return None
+    return (f"The next model request would need {tokens} tokens plus {reserve} for the reply, but the context "
+            f"holds {context}. Send less, delete earlier items or lower max_output_tokens.")
+
+
 class _Preparation(SimpleNamespace):
     pass
 
@@ -1161,23 +1176,17 @@ def fit_context(dispatch):
             return None  # Invalid input. The runner and tool negotiation report it as before.
 
     async def count(model, request):
-        client = model.client
         try:
-            result = await asyncio.wait_for(asyncio.to_thread(
-                lambda: (client.count_tokens(**request), client.context_tokens())), COUNT_SECONDS)
+            result = await asyncio.wait_for(asyncio.to_thread(_count_context, model, request), COUNT_SECONDS)
             return result, None
         except Exception as error:
             return None, error
 
     def overflow(service, raw, param, result, reserve):
-        if result is None:
+        message = _context_overflow(result, reserve)
+        if message is None:
             return None
-        tokens, context = result
-        if tokens + reserve <= context:
-            return None
-        event = service.make_error(
-            f"The next model request would need {tokens} tokens plus {reserve} for the reply, but the context "
-            f"holds {context}. Send less, delete earlier items or lower max_output_tokens.", "invalid_request_error")
+        event = service.make_error(message, "invalid_request_error")
         event.error.code, event.error.param = "input_too_long", param
         if isinstance(raw.get("event_id"), str):
             event.error.event_id = raw["event_id"]

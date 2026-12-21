@@ -1149,6 +1149,27 @@ class Context(Fixture):
         self.assertTrue(any(event.type == "response.function_call_arguments.done" for event in events))
         self.assertEqual(decider.score.call_count, 3)
 
+    def test_selected_ordinary_count_body_is_frozen_until_generation(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.1, 0)
+        self.connect(load=Mock(return_value=decider))
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        tool = {"type": "function", "name": "follow", "parameters": {
+            "type": "object", "properties": {}, "additionalProperties": False}}
+        self.accept("response.create", "response.created", response={
+            "input": [self.user("Hello")], "tools": [tool], "output_modalities": ["text"]})
+        count = self.posts("/v1/responses/input_tokens")[-1]
+        self.model._extra_body = {"changed_after_count": True}
+        self.reply()
+        generation = self.posts("/v1/responses")[-1]
+        self.assertEqual(count, {key: value for key, value in generation.items()
+                                 if key not in ("stream", "temperature", "max_output_tokens")})
+        self.assertEqual((count["tools"], count["tool_choice"]), ([], "none"))
+        decider.score.assert_called_once()
+
     def test_assisted_count_matches_generation_with_history_and_preference(self):
         from unittest.mock import Mock
 
@@ -1168,6 +1189,7 @@ class Context(Fixture):
         self.accept("response.create", "response.created", response={
             "tools": tools, "tool_choice": "auto", "output_modalities": ["text"], "max_output_tokens": 1024})
         count = self.posts("/v1/responses/input_tokens")[-1]
+        self.model._extra_body = {"changed_after_count": True}
         events = self.events()
         self.assertEqual(events[-1].response.status, "completed")
         generation = self.posts("/v1/responses")[-1]
