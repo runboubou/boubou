@@ -204,7 +204,7 @@ def verify_embedded_package(setup, package):
     return offset
 
 
-def write_inventory(setup, package, scratch, version, app_sha256):
+def payload_inventory(setup, package, scratch, version, app_sha256):
     files = verify_candidate(package, version, app_sha256)
     image_size = verify_embedded_package(setup, package)
     with setup.open("rb") as file:
@@ -226,14 +226,20 @@ def write_inventory(setup, package, scratch, version, app_sha256):
                  "url": TOOL_URL, "size": TOOL_SIZE, "sha256": TOOL_SHA256},
         "files": files,
     }
-    (scratch / INVENTORY).write_bytes((json.dumps(inventory, indent=2, sort_keys=True) + "\n").encode())
     return inventory
 
 
-def build(exe, scratch):
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
-    require(exe.name == APP, f"Expected the built {APP}")
-    app_sha256 = digest_file(exe)
+def inventory_bytes(inventory):
+    return (json.dumps(inventory, indent=2, sort_keys=True) + "\n").encode()
+
+
+def write_inventory(setup, package, scratch, version, app_sha256):
+    inventory = payload_inventory(setup, package, scratch, version, app_sha256)
+    (scratch / INVENTORY).write_bytes(inventory_bytes(inventory))
+    return inventory
+
+
+def prepare_tool(scratch):
     tool_archive = scratch / "vpk.nupkg"
     with urlopen(TOOL_URL, timeout=15) as source:
         receive_tool(source, tool_archive, TOOL_SIZE, TOOL_SHA256)
@@ -241,6 +247,12 @@ def build(exe, scratch):
     with zipfile.ZipFile(tool_archive) as archive:
         archive.getinfo(TOOL_DLL)
         archive.extractall(tool)
+    return tool
+
+
+def pack(exe, scratch, *, version, tool):
+    require(exe.name == APP, f"Expected the built {APP}")
+    app_sha256 = digest_file(exe)
     source_dir, output, temp = (scratch / name for name in ("app", "pack", "temp"))
     for folder in (source_dir, output, temp):
         folder.mkdir()
@@ -255,3 +267,8 @@ def build(exe, scratch):
     package = output / f"{PACKAGE}-{version}-full.nupkg"
     require(list(output.glob("*.nupkg")) == [package], f"Expected only the full package {package.name}")
     return write_inventory(output / SETUP, package, scratch, version, app_sha256)
+
+
+def build(exe, scratch):
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+    return pack(exe, scratch, version=version, tool=prepare_tool(scratch))

@@ -81,3 +81,6 @@ jobs:
           if-no-files-found: error
       - name: Exercise private Realtime sessions and process ownership
         run: python -B .github/scripts/check_windows_runner.py
+      - name: Verify two unsigned Windows Setup fixtures without installing
+        timeout-minutes: 9
+        run: python -B desktop/packaging/windows/pair.py
