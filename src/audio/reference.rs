@@ -7,9 +7,8 @@ use std::collections::VecDeque;
 // 240 ms of device and room delay for a copy of the 100 ms speech onset.
 const ONSET: usize = START_FRAMES * FRAME / 2;
 const DELAY: usize = 240 * 8;
-// After cancellation a faint echo under independent speech should pass.
-// A tenth of the onset energy corresponds to a correlation of about 0.32.
-const ECHO_FRACTION: f64 = 0.10;
+// Leave room for a faint copy under independent speech after cancellation.
+const ECHO_CORRELATION: f64 = 0.32;
 
 #[derive(Clone)]
 pub(crate) struct Reference([i16; ONSET + DELAY]);
@@ -41,32 +40,58 @@ impl Reference {
         {
             *sample = ((i32::from(pair[0]) + i32::from(pair[1])) / 2) as i16;
         }
-        // Estimate how much of the onset a delayed copy of playback explains.
-        // Use a common delay across the five frames, allowing AEC to change
-        // the residual gain and polarity in each. Silence explains nothing.
-        let energy = |pcm: &[i16]| pcm.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>();
-        let threshold = ECHO_FRACTION * energy(&mic) as f64;
+        // Weight each frame's signed correlation by its microphone energy.
+        // AEC can change the gain between frames. The delay and polarity must
+        // stay consistent, otherwise two different pitches can look like echo.
+        let energy = |pcm: &[i16]| pcm.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>() as f64;
+        let frames = mic.as_chunks::<{ FRAME / 2 }>().0;
+        let powers: [_; START_FRAMES] = std::array::from_fn(|i| energy(&frames[i]));
+        let threshold = ECHO_CORRELATION * powers.iter().sum::<f64>();
         self.0.windows(ONSET).rev().any(|window| {
-            let mut explained = 0.0;
-            for (voice, played) in mic
-                .as_chunks::<{ FRAME / 2 }>()
-                .0
+            let mut score = 0.0;
+            for ((voice, played), power) in frames
                 .iter()
                 .zip(window.as_chunks::<{ FRAME / 2 }>().0)
+                .zip(powers)
             {
-                let power = energy(played);
-                if power > 0 {
-                    let dot = voice
-                        .iter()
-                        .zip(played)
-                        .map(|(&m, &s)| i64::from(m) * i64::from(s))
-                        .sum::<i64>();
-                    explained += (dot as f64).powi(2) / power as f64;
-                }
+                let dot = voice
+                    .iter()
+                    .zip(played)
+                    .map(|(&m, &s)| i64::from(m) * i64::from(s))
+                    .sum::<i64>();
+                // Limit amplification of quiet playback between words to 6 dB.
+                score += dot as f64 * (power / energy(played).max(1.0)).sqrt().min(2.0);
             }
-            explained > threshold
+            score.abs() > threshold
         })
     }
+}
+
+#[test]
+fn nearby_pitches_and_inaudible_playback_do_not_veto_speech() {
+    let tone = |frequency: f64, time: f64| {
+        let phase = std::f64::consts::TAU * frequency * time;
+        (3000.0 * (phase.sin() + 0.5 * (2.0 * phase).sin() + 0.25 * (3.0 * phase).sin())) as i16
+    };
+    let mut reference = Reference::new();
+    for block in 0..34 {
+        reference.render(&std::array::from_fn::<_, 240, _>(|i| {
+            tone(150.0, (block * 240 + i) as f64 / 24_000.0)
+        }));
+    }
+    let mic = |frequency| {
+        (0..START_FRAMES)
+            .map(|block| {
+                (0..FRAME)
+                    .map(|i| tone(frequency, (block * FRAME + i) as f64 / 16_000.0))
+                    .collect()
+            })
+            .collect()
+    };
+    assert!(!reference.matches(&mic(165.0)));
+    assert!(reference.matches(&mic(150.0)));
+    reference.0.iter_mut().for_each(|s| *s /= 100);
+    assert!(!reference.matches(&mic(150.0)));
 }
 
 #[test]

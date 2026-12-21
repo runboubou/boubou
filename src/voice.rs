@@ -102,8 +102,6 @@ pub struct Voice {
 }
 
 impl Voice {
-    const PREROLL: usize = 10;
-
     pub fn new() -> Self {
         Self {
             preroll: VecDeque::new(),
@@ -121,21 +119,19 @@ impl Voice {
 
     #[cfg(test)]
     pub fn push(&mut self, samples: Vec<i16>, near_end_speech: bool) -> Result<Option<Segment>> {
-        self.capture(crate::audio::CapturedAudio {
-            samples,
-            near_end_speech,
-            captured_at: std::time::Instant::now(),
-            playback: None,
-        })
+        self.push_checked(samples, near_end_speech, |_| false)
     }
 
-    pub fn capture(&mut self, frame: crate::audio::CapturedAudio) -> Result<Option<Segment>> {
-        let pcm = frame.samples;
+    pub fn push_checked(
+        &mut self,
+        pcm: Vec<i16>,
+        voiced: bool,
+        is_echo: impl FnOnce(&VecDeque<Vec<i16>>) -> bool,
+    ) -> Result<Option<Segment>> {
         ensure!(
             pcm.len() == FRAME,
             "Audio capture did not produce a 20 ms frame"
         );
-        let voiced = frame.near_end_speech;
         self.silence = if voiced {
             0
         } else {
@@ -149,15 +145,7 @@ impl Voice {
         }
         if !self.active {
             self.preroll.push_back(pcm);
-            // During playback keep the usual 200 ms before the onset being checked.
-            // A soft first syllable can precede confident speech detection.
-            let keep = Self::PREROLL
-                + if frame.playback.is_some() {
-                    START_FRAMES
-                } else {
-                    0
-                };
-            while self.preroll.len() > keep {
+            if self.preroll.len() > 10 {
                 self.preroll.pop_front();
             }
             self.speech = if voiced { self.speech + 1 } else { 0 };
@@ -165,9 +153,11 @@ impl Voice {
                 return Ok(None);
             }
             // A false start cancels the reply locally and can also interrupt the runner.
-            if frame.playback.is_some_and(|r| r.matches(&self.preroll)) {
-                // Slide by one frame. A short interruption may start mid-echo.
+            if is_echo(&self.preroll) {
+                // Keep just the overlap with the next window. This lets a short
+                // interruption start mid-echo without replaying the rejected lead-in.
                 self.speech = START_FRAMES - 1;
+                self.preroll.drain(..self.preroll.len() - self.speech);
                 return Ok(None);
             }
             self.active = true;

@@ -164,7 +164,11 @@ impl Input {
 
     fn frame(&mut self, frame: CapturedAudio, panel: &mut Panel) -> Result<Option<Segment>> {
         match self {
-            Self::Automatic(voice) => voice.capture(frame),
+            Self::Automatic(voice) => {
+                voice.push_checked(frame.samples, frame.near_end_speech, |preroll| {
+                    frame.playback.is_some_and(|r| r.matches(preroll))
+                })
+            }
             Self::Manual(Some(recording)) if frame.captured_at >= recording.since => {
                 if recording
                     .submit_at

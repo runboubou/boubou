@@ -348,11 +348,10 @@ fn queued_echo_keeps_playing_and_a_short_interruption_gets_through() {
     .unwrap();
     let log = log.borrow();
     assert_eq!(log.interrupted, 1);
-    assert_eq!(
-        log.appended.len(),
-        15 * FRAME,
-        "preserve the onset and pre-roll"
-    );
+    let interruption: Vec<_> = (0..5 * FRAME)
+        .map(|i| tone(i, 16) - 3 * tone(i, 40) / 10)
+        .collect();
+    assert_eq!(log.appended, interruption, "exclude the rejected lead-in");
 }
 
 #[test]
