@@ -15,7 +15,7 @@ import tempfile
 import tomllib
 import unicodedata
 
-from build_runner import APP, HERE, TARGETS
+from build_runner import APP, HERE, TARGETS, tree_digest
 import smoke_speech_api as pocket
 from smoke_transcription_api import SmokeError, require, service
 
@@ -178,6 +178,33 @@ def check_offline(executable, cwd, env, cache):
         print(f"Offline {'restart PCM' if stream else 'WAV'} passed; listener released", flush=True)
 
 
+def check_cold_cache(cache):
+    require(not cache.is_symlink() and cache.is_dir()
+            and cache.stat().st_mode & 0o777 == 0o700 and not any(cache.iterdir()),
+            "cold cache must be a private empty real directory")
+
+
+def check_installed_runner(cache, runtime):
+    root = cache
+    for part in ("qwen", "runtimes", runtime["sha256"], "installed"):
+        root = root / part
+        require(not root.is_symlink() and root.is_dir(), "runner directory is missing or a symlink")
+    engine = root.parent
+    require({p.name for p in engine.parent.iterdir()} == {runtime["sha256"]},
+            "unexpected runtime directory or residue")
+    require({p.name for p in engine.iterdir()} == {"installed"}, "runtime archive or installation residue remains")
+    require((root / "bin/python3").is_file(), "installed interpreter is missing")
+    require(tree_digest(root) == runtime["tree_sha256"], "installed runner tree digest mismatch")
+
+
+def check_cold(executable, cwd, env, cache):
+    runtime = json.loads((executable.parent / "qwen/runtime.json").read_bytes())
+    expected = pocket.selected_models(json.loads((executable.parent / "qwen/models.json").read_bytes()))
+    check_cold_cache(cache)
+    pocket.check_speech(executable, cache, expected, env=env, cwd=cwd,
+                        check_runner=lambda: check_installed_runner(cache, runtime), cold_timeout=1800)
+
+
 def prepare(archive, destination, runner, platform, version, source, manifest_digests):
     require(platform == "darwin-arm64", "inference preparation requires Apple Silicon")
     require(manifest_digests is not None and len(manifest_digests) == 2
@@ -202,8 +229,21 @@ def main():
     operations = parser.add_mutually_exclusive_group()
     operations.add_argument("--offline-cache", type=Path, help="already warmed Mac runner and Pocket model cache")
     operations.add_argument("--prepare-for-inference", nargs=2, type=Path, metavar=("DEST", "RUNNER"))
+    operations.add_argument("--cold-linux-pocket", action="store_true")
+    parser.add_argument("--archive-sha256")
+    parser.add_argument("--binary-sha256")
     args = parser.parse_args()
     platform = pocket.candidate_platform()
+    if args.cold_linux_pocket:
+        require(platform == "linux-x64", "cold Pocket smoke requires Linux x86-64")
+        require(args.manifest_sha256 is not None
+                and all(re.fullmatch(HEX, digest) for digest in args.manifest_sha256)
+                and all(re.fullmatch(HEX, digest or "") for digest in (args.archive_sha256, args.binary_sha256)),
+                "cold Pocket smoke requires manifest, archive and binary digests")
+        require(sha256(args.archive) == args.archive_sha256, "producer archive digest mismatch")
+    else:
+        require(args.archive_sha256 is None and args.binary_sha256 is None,
+                "producer digests require cold Linux Pocket mode")
     require(args.offline_cache is None or platform == "darwin-arm64", "offline smoke requires Apple Silicon")
     source = BUILD["output"]("git", "rev-parse", "HEAD")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
@@ -213,10 +253,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="boubou-native-") as temporary:
         work = Path(temporary).resolve()
         root = verify(args.archive, work, platform, version, source, args.manifest_sha256)
+        if args.cold_linux_pocket:
+            require(sha256(root / "boubou") == args.binary_sha256, "producer binary digest mismatch")
         cwd, home, cache, voices = (work / name for name in ("cwd", "home", "cache", "voices"))
-        for path in (cwd, home, cache, voices):
+        for path in (cwd, home, voices):
             path.mkdir()
         env = {"PATH": "", "HOME": str(home), "BOUBOU_HOME": str(cache), "BOUBOU_VOICES_DIR": str(voices)}
+        if not args.cold_linux_pocket:
+            cache.mkdir()
+        else:
+            tmp = work / "tmp"
+            tmp.mkdir(mode=0o700)
+            env.update(TMPDIR=str(tmp), CUDA_VISIBLE_DEVICES="")
         profiles = catalog(platform)
         check_cli(root / "boubou", cwd, env, version, profiles)
         moved = root.rename(work / "BouBou déplacé 原生")
@@ -224,6 +272,9 @@ def main():
         print(f"{args.archive.name}: verified archive and CLI before/after relocation", flush=True)
         if args.offline_cache is not None:
             check_offline(moved / "boubou", cwd, env, args.offline_cache.resolve(strict=True))
+        if args.cold_linux_pocket:
+            cache.mkdir(mode=0o700)
+            check_cold(moved / "boubou", cwd, env, cache)
 
 
 if __name__ == "__main__":

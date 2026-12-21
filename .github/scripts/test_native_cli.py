@@ -38,6 +38,91 @@ def sums(files):
     return {f"{hashlib.sha256(data).hexdigest()}  {name}" for name, data in files.items() if name != "SHA256SUMS"}
 
 
+class ColdLinux(unittest.TestCase):
+    def test_cold_mode_rejects_host_locks_archive_and_incompatible_options(self):
+        digest = "a" * 64
+        base = ["smoke", "/unused", "--cold-linux-pocket"]
+        cases = [
+            (base, "linux-x64", "requires manifest"),
+            (base + ["--manifest-sha256", digest, digest, "--archive-sha256", digest,
+                     "--binary-sha256", digest], "darwin-arm64", "Linux x86-64"),
+            (base + ["--manifest-sha256", digest, digest, "--archive-sha256", digest,
+                     "--binary-sha256", digest], "linux-x64", "producer archive"),
+        ]
+        for argv, host, message in cases:
+            with self.subTest(message=message), patch.object(sys, "argv", argv), \
+                 patch.object(smoke.pocket, "candidate_platform", return_value=host), \
+                 patch.object(smoke, "sha256", return_value="b" * 64), \
+                 self.assertRaisesRegex(smoke.SmokeError, message):
+                smoke.main()
+        with patch.object(sys, "argv", base + ["--offline-cache", "/cache"]), \
+             redirect_stdout(io.StringIO()), patch("sys.stderr", new_callable=io.StringIO), \
+             self.assertRaises(SystemExit):
+            smoke.main()
+
+    def test_cold_mode_rejects_wrong_binary_before_execution(self):
+        digest = "a" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "boubou").write_bytes(b"binary")
+            args = ["smoke", "/archive", "--cold-linux-pocket", "--manifest-sha256", digest, digest,
+                    "--archive-sha256", digest, "--binary-sha256", digest]
+            with patch.object(sys, "argv", args), \
+                 patch.object(smoke.pocket, "candidate_platform", return_value="linux-x64"), \
+                 patch.object(smoke, "sha256", side_effect=[digest, "b" * 64]), \
+                 patch.object(smoke, "verify", return_value=root), \
+                 patch.dict(smoke.BUILD, output=lambda *args: SOURCE), \
+                 patch.object(smoke, "check_cli") as cli, \
+                 self.assertRaisesRegex(smoke.SmokeError, "producer binary"):
+                smoke.main()
+            cli.assert_not_called()
+
+    def test_cache_rejects_residue_and_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "cache"
+            cache.mkdir(mode=0o700)
+            smoke.check_cold_cache(cache)
+            (cache / "residue").mkdir()
+            with self.assertRaises(smoke.SmokeError):
+                smoke.check_cold_cache(cache)
+            (cache / "residue").rmdir()
+            link = root / "link"
+            link.symlink_to(cache)
+            with self.assertRaises(smoke.SmokeError):
+                smoke.check_cold_cache(link)
+
+    def test_runner_digest_covers_files_modes_and_links_and_rejects_residue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)
+            runtime = {"sha256": "a" * 64}
+            installed = cache / "qwen/runtimes" / runtime["sha256"] / "installed"
+            (installed / "bin").mkdir(parents=True)
+            interpreter = installed / "bin/python3"
+            interpreter.write_bytes(b"python")
+            link = installed / "link"
+            link.symlink_to("bin/python3")
+            runtime["tree_sha256"] = smoke.tree_digest(installed)
+            smoke.check_installed_runner(cache, runtime)
+            interpreter.write_bytes(b"changed")
+            with self.assertRaises(smoke.SmokeError):
+                smoke.check_installed_runner(cache, runtime)
+            interpreter.write_bytes(b"python")
+            interpreter.chmod(0o755)
+            with self.assertRaises(smoke.SmokeError):
+                smoke.check_installed_runner(cache, runtime)
+            interpreter.chmod(0o644)
+            link.unlink()
+            link.symlink_to("bin/other")
+            with self.assertRaises(smoke.SmokeError):
+                smoke.check_installed_runner(cache, runtime)
+            link.unlink()
+            link.symlink_to("bin/python3")
+            (installed.parent / "runner.tar.gz").touch()
+            with self.assertRaises(smoke.SmokeError):
+                smoke.check_installed_runner(cache, runtime)
+
+
 class Candidate(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

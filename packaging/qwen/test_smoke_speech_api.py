@@ -1,5 +1,6 @@
 """Check the public speech smoke's fail-closed fixture helpers without a model."""
 
+import contextlib
 import hashlib
 import io
 import struct
@@ -14,6 +15,31 @@ import smoke_transcription_api as shared
 
 
 class SpeechSmoke(unittest.TestCase):
+    def test_speech_lifecycle_checks_inventory_and_runner_after_shutdown(self):
+        events = []
+        @contextlib.contextmanager
+        def service(executable, cache, offline, **kwargs):
+            events.append(("start", offline))
+            yield 1234, "key"
+            events.append(("stop", offline))
+        def exercise(port, key, *, stream):
+            events.append(("exercise", stream))
+        with patch.object(shared, "service", service), \
+             patch.object(smoke, "exercise", exercise), \
+             patch.object(smoke, "inventory", return_value={"model": "same"}):
+            smoke.check_speech(Path("/boubou"), Path("/cache"), {}, check_runner=lambda: events.append(("runner",)))
+        self.assertEqual(events, [("start", False), ("exercise", False), ("stop", False), ("runner",),
+                                  ("start", True), ("exercise", True), ("stop", True), ("runner",)])
+
+    def test_speech_rejects_inventory_change_on_shutdown(self):
+        @contextlib.contextmanager
+        def service(*args, **kwargs):
+            yield 1234, "key"
+        with patch.object(shared, "service", service), patch.object(smoke, "exercise"), \
+             patch.object(smoke, "inventory", side_effect=[1, 1, 2]):
+            with self.assertRaisesRegex(smoke.SmokeError, "cold shutdown"):
+                smoke.check_speech(Path("/boubou"), Path("/cache"), {})
+
     def test_host_platform_selection_is_exact(self):
         for system, machine, expected in [("darwin", "arm64", "darwin-arm64"), ("linux", "x86_64", "linux-x64")]:
             with self.subTest(system=system, machine=machine), \
