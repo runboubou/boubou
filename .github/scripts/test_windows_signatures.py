@@ -102,28 +102,14 @@ class PolicyTests(unittest.TestCase):
             verifier.read_policy(duplicate)
 
 
-class NativeSignatures(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        scratch = tempfile.TemporaryDirectory(prefix="boubou-signatures-", dir=os.environ.get("RUNNER_TEMP"))
-        cls.addClassCleanup(scratch.cleanup)
-        cls.scratch = Path(scratch.name).resolve(strict=True)
-        archive = cls.scratch / "redist.vsix"
-        print("Downloading pinned CRT fixture", flush=True)
-        download(REDIST_URL, REDIST_SHA256, archive)
-        with zipfile.ZipFile(archive) as source:
-            cls.fixture = source.read(f"{REDIST_DIR}.CRT/{DLL}")
-        if len(cls.fixture) != SIZE or digest(cls.fixture) != REDIST[DLL]:
-            raise ValueError(f"pinned {DLL} does not match the reviewed fixture size/hash")
-
+class NativeSignatureCase(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(dir=self.scratch)
+        scratch = tempfile.TemporaryDirectory(prefix="boubou-signatures-", dir=os.environ.get("RUNNER_TEMP"))
         self.addCleanup(scratch.cleanup)
         self.base = Path(scratch.name)
         self.root = self.base / "stage"
         self.file = self.root / PLACE
         self.file.parent.mkdir(parents=True)
-        self.file.write_bytes(self.fixture)
         self.policy = self.base / "policy.json"
         self.output = self.base / "inventory.json"
 
@@ -142,6 +128,24 @@ class NativeSignatures(unittest.TestCase):
         self.assertIn(failure, result.stderr)
         self.assertFalse(output.exists(), result.stderr)
         self.assertEqual(list(self.base.glob(".signature-inventory-*.tmp")), [])
+
+
+class NativeSignatures(NativeSignatureCase):
+    @classmethod
+    def setUpClass(cls):
+        scratch = tempfile.TemporaryDirectory(prefix="boubou-signatures-", dir=os.environ.get("RUNNER_TEMP"))
+        cls.addClassCleanup(scratch.cleanup)
+        archive = Path(scratch.name) / "redist.vsix"
+        print("Downloading pinned CRT fixture", flush=True)
+        download(REDIST_URL, REDIST_SHA256, archive)
+        with zipfile.ZipFile(archive) as source:
+            cls.fixture = source.read(f"{REDIST_DIR}.CRT/{DLL}")
+        if len(cls.fixture) != SIZE or digest(cls.fixture) != REDIST[DLL]:
+            raise ValueError(f"pinned {DLL} does not match the reviewed fixture size/hash")
+
+    def setUp(self):
+        super().setUp()
+        self.file.write_bytes(self.fixture)
 
     def test_verified_inventory_carries_exact_bytes_and_both_timestamps(self):
         other = "another.exe"
@@ -175,19 +179,6 @@ class NativeSignatures(unittest.TestCase):
         entry = owner()
         entry["signatures"].pop()
         self.run_cli({PLACE: entry}, failure="signature count mismatch: expected 1, found 2")
-
-    def test_no_timestamp_with_otherwise_trusted_signature(self):
-        if self.no_timestamp_fixture is None:
-            self.skipTest("hosted-only ephemeral fixture not supplied")
-        shutil.copyfile(self.no_timestamp_fixture, self.file)
-        sdk = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/bin"
-        tool = max(sdk.glob("10.*/x64/signtool.exe"), key=lambda path: tuple(map(int, path.parents[1].name.split("."))))
-        result = subprocess.run([str(tool), "verify", "/pa", str(self.file)],
-                                capture_output=True, text=True, timeout=90)
-        self.assertEqual(result.returncode, 0, f"SignTool verify /pa: {result.stdout}\n{result.stderr}")
-        signer = json.loads(self.no_timestamp_policy.read_text(encoding="utf-8-sig"))
-        entry = {"role": ROLE, "owner": "boubou", "signatures": [signer]}
-        self.run_cli({PLACE: entry}, failure="signature 0: expected one verified timestamp, found 0")
 
     def test_unsigned_built_desktop_is_rejected(self):
         shutil.copyfile(self.unsigned_desktop, self.file)
@@ -304,6 +295,19 @@ class NativeSignatures(unittest.TestCase):
         self.assertEqual(list(self.base.glob(".signature-inventory-*.tmp")), [])
 
 
+class NativeNoTimestamp(NativeSignatureCase):
+    def test_no_timestamp_with_otherwise_trusted_signature(self):
+        shutil.copyfile(self.no_timestamp_fixture, self.file)
+        sdk = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/bin"
+        tool = max(sdk.glob("10.*/x64/signtool.exe"), key=lambda path: tuple(map(int, path.parents[1].name.split("."))))
+        result = subprocess.run([str(tool), "verify", "/pa", str(self.file)],
+                                capture_output=True, text=True, timeout=90)
+        self.assertEqual(result.returncode, 0, f"SignTool verify /pa: {result.stdout}\n{result.stderr}")
+        signer = json.loads(self.no_timestamp_policy.read_text(encoding="utf-8-sig"))
+        entry = {"role": ROLE, "owner": "boubou", "signatures": [signer]}
+        self.run_cli({PLACE: entry}, failure="signature 0: expected one verified timestamp, found 0")
+
+
 def load_tests(loader, _tests, _pattern):
     # The cross-platform quality job exercises the same policy tests. Native CI
     # opts into the real trust tests by supplying the built unsigned executable.
@@ -332,17 +336,11 @@ if __name__ == "__main__":
     if args.unsigned_desktop is not None:
         if sys.platform != "win32":
             parser.error("--unsigned-desktop requires native Windows")
-        NativeSignatures.unsigned_desktop = args.unsigned_desktop.resolve(strict=True)
-        NativeSignatures.no_timestamp_fixture = (
-            args.no_timestamp_fixture.resolve(strict=True) if args.no_timestamp_fixture else None
-        )
-        NativeSignatures.no_timestamp_policy = (
-            args.no_timestamp_policy.resolve(strict=True) if args.no_timestamp_policy else None
-        )
-        names = loader.getTestCaseNames(NativeSignatures)
         if args.native_lane == "no-timestamp":
-            names = [name for name in names if name == "test_no_timestamp_with_otherwise_trusted_signature"]
+            NativeNoTimestamp.no_timestamp_fixture = args.no_timestamp_fixture.resolve(strict=True)
+            NativeNoTimestamp.no_timestamp_policy = args.no_timestamp_policy.resolve(strict=True)
+            suite.addTests(loader.loadTestsFromTestCase(NativeNoTimestamp))
         else:
-            names = [name for name in names if name != "test_no_timestamp_with_otherwise_trusted_signature"]
-        suite.addTests(NativeSignatures(name) for name in names)
+            NativeSignatures.unsigned_desktop = args.unsigned_desktop.resolve(strict=True)
+            suite.addTests(loader.loadTestsFromTestCase(NativeSignatures))
     sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

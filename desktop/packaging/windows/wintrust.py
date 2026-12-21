@@ -190,7 +190,8 @@ class FILE_RENAME_INFO(C.Structure):
 def rename_file(handle, output):
     name = str(output).encode("utf-16-le")
     offset = FILE_RENAME_INFO.FileName.offset
-    buffer = C.create_string_buffer(max(C.sizeof(FILE_RENAME_INFO), offset + len(name)))
+    # Win32 consumes a NUL-terminated path; FileNameLength excludes the NUL.
+    buffer = C.create_string_buffer(max(C.sizeof(FILE_RENAME_INFO), offset + len(name) + 2))
     info = C.cast(buffer, C.POINTER(FILE_RENAME_INFO)).contents
     info.ReplaceIfExists = 0
     info.RootDirectory = None
