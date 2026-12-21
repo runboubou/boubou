@@ -90,39 +90,51 @@ def negotiate(dispatch, load, *, link=False):
             tools, choice = effective(cfg.session, settings)
         except ValueError as exc:
             return await reject(str(exc), "Invalid tools or tool choice.")
-        if "decision_model_confirmed" in settings or "decision_model_confirmed" in raw:
-            return await reject("decision_model_confirmed", "Confirmation is server-only.")
-        if "decision_model" not in settings:
+        for confirmation in ("decision_model_confirmed", "decision_turns_confirmed"):
+            if confirmation in settings or confirmation in raw:
+                return await reject(confirmation, "Confirmation is server-only.")
+        if "decision_model" not in settings and "decision_turns" not in settings:
             if field == "response" and isinstance(settings.get("tool_choice"), dict):
                 raw = dict(raw, response=dict(settings, tools=tools, tool_choice=choice))
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
 
-        strategy = settings["decision_model"]
-        if field != "session" or strategy not in ("enabled", "disabled"):
-            return await reject("decision_model", "Choose enabled or disabled on the session.")
-        if (settings.get("tools", cfg.session.tools) or cfg.session.tools
-                or choice == "required" or not idle(state)):
-            return await reject("decision_model", "Clear tools and finish outstanding work first.")
+        turns = settings.get("decision_turns", getattr(cfg.session, "decision_turns", False))
+        if "decision_turns" in settings and (field != "session" or type(turns) is not bool):
+            return await reject("decision_turns", "Choose true or false on the session.")
+        strategy = settings.get("decision_model", getattr(cfg.session, "decision_model", "disabled"))
+        if turns and strategy == "enabled":
+            return await reject("decision_turns" if "decision_turns" in settings else "decision_model",
+                                "Decision turns use native selection.")
         model = None
-        if strategy == "enabled":
-            try:
-                model = getattr(state, "_boubou_decider", None)
-                if model is None:
-                    # Link must free the old socket within the host's 15-second reconnect window.
-                    model = await asyncio.wait_for(asyncio.to_thread(prepare), timeout=10 if link else 30)
-                if model is None:
-                    raise RuntimeError("No local model")
-            except Exception:
-                return await reject("decision_model", "The local decision model is unavailable.",
-                                    "decision_model_unavailable")
-            if not idle(state) or unit.service._state(session_id) is not state:
-                return await reject("decision_model", "The session changed while preparing the model.")
+        if "decision_model" in settings:
+            if field != "session" or strategy not in ("enabled", "disabled"):
+                return await reject("decision_model", "Choose enabled or disabled on the session.")
+            if (settings.get("tools", cfg.session.tools) or cfg.session.tools
+                    or choice == "required" or not idle(state)):
+                return await reject("decision_model", "Clear tools and finish outstanding work first.")
+            if strategy == "enabled":
+                try:
+                    model = getattr(state, "_boubou_decider", None)
+                    if model is None:
+                        # Link must free the old socket within the host's 15-second reconnect window.
+                        model = await asyncio.wait_for(asyncio.to_thread(prepare), timeout=10 if link else 30)
+                    if model is None:
+                        raise RuntimeError("No local model")
+                except Exception:
+                    return await reject("decision_model", "The local decision model is unavailable.",
+                                        "decision_model_unavailable")
+                if not idle(state) or unit.service._state(session_id) is not state:
+                    return await reject("decision_model", "The session changed while preparing the model.")
 
         class Receipt:
             async def send_events(self, events):
                 for event in events:
-                    if event.type == "session.updated" and getattr(event.session, "decision_model", None) == strategy:
-                        # Legacy handlers echo unknown session fields. They cannot emit this outer receipt.
+                    if event.type != "session.updated":
+                        continue
+                    # Legacy handlers echo unknown session fields. They cannot emit these outer receipts.
+                    if "decision_turns" in settings and getattr(event.session, "decision_turns", None) == turns:
+                        event.decision_turns_confirmed = True
+                    if "decision_model" in settings and getattr(event.session, "decision_model", None) == strategy:
                         # Enabling after interruption must not revive an old request.
                         cfg._boubou_handled = handled(cfg.chat.copy().buffer)
                         # Pipeline workers retain their last input. Only the connection owns weights.

@@ -247,6 +247,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | --- | --- |
 | `hello.instructions` | `session.update` with `session.instructions` |
 | v2 `hello.decision_model` | Explicit changes use `tools:[]` and `tool_choice:"auto"`. Wait for `session.updated` with both the matching `session.decision_model` and server-only top-level `decision_model_confirmed:true`. Older runners can echo arbitrary settings. |
+| v2 `hello.decision_turns` | [`session.decision_turns:true`](../API.md#decision-turns) in the first `session.update`. Wait for server-only top-level `decision_turns_confirmed:true` in `session.updated`. |
 | v2 `turn.tool_choice` or `status.review.tool_choice` | `response.create` sets the choice and the matching single function or empty tool list for this response. Explicit choices skip automatic scoring. Session settings stay unchanged. |
 | `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. Explicit requests with no eligible tools send `tools:[]` and `tool_choice:"none"` for one response, leaving session tools unchanged. |
 | `hello.voices` and `hello.fallback` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |
@@ -257,6 +258,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts and optional `(call ID)`. The mailbox offers tools only for negotiated [decision turns](#decision-turns). It handles `event.reply` through local voice playback. |
 | `say` | `response.output_audio_transcript.delta` or `response.output_text.delta`, with audio in `response.output_audio.delta` |
 | `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. For a `done` or `failed` follow-up, use the same response overrides as for an event. |
+| v2 `result` with `"status":"silent"`, and `delivery` | Mailbox only. Socket clients play the audio themselves and decide whether to request a follow-up. |
 | `cancel` | `response.cancel` |
 | `ask` and `answer` | An explicit text-only `response.create` outside the conversation, text deltas and `response.done` |
 

@@ -1348,14 +1348,10 @@ async def check_interruptions(outcome):
         unit.handlers.pop()
 
         # A normal response with the same metadata still runs the model.
-        settings = {"type": "realtime", "audio": {"output": {
-            "voice": "Luna", "format": {"type": "audio/pcm", "rate": 24000}}}}
-        await send("boubou.link.decisions", key="wrong", event_id="invalid", session=settings)
-        error, = await until("error")
-        assert error["error"]["event_id"] == "invalid"
-        await send("boubou.link.decisions", key=LINK_KEY, event_id="setup", session=settings)
+        await send("session.update", session={"type": "realtime", "decision_turns": True, "audio": {"output": {
+            "voice": "Luna", "format": {"type": "audio/pcm", "rate": 24000}}}})
         receipt, = await until("session.updated")
-        assert receipt["decision_turns_confirmed"] is True and LINK_KEY not in str(receipt)
+        assert receipt["decision_turns_confirmed"] is True
         await send("session.update", session={"type": "realtime", "tools": []})
         await until("session.updated")
         normal = await done(await create("normal", input=[message]), "completed")

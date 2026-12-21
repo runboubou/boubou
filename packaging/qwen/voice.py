@@ -725,7 +725,7 @@ def order_replies(unit, link_line=None):
         if isolated:
             retries, provider.max_retries = provider.max_retries, 0
         original_gen_kwargs = None
-        token = _decision_turns.set(getattr(request.runtime_config, "_boubou_decision_turns", False))
+        token = _decision_turns.set(getattr(request.runtime_config.session, "decision_turns", False))
         try:
             runtime = request.runtime_config
             handoff = getattr(request, "_boubou_prepared", None)
@@ -1358,7 +1358,7 @@ def fit_context(dispatch):
 
 
 def link_speech(key):
-    """Authenticate the local link's session policy, held inputs and direct readings."""
+    """Authenticate the local game link's held inputs and direct readings."""
     from contextvars import ContextVar
     from hmac import compare_digest
     from speech_to_speech.api.openai_realtime import websocket_router as router
@@ -1424,22 +1424,11 @@ def link_speech(key):
             state = unit.service._state(session_id)
             if hasattr(state, "_boubou_hold"):
                 state._boubou_hold = None
-        if kind not in ("boubou.link.speak", "boubou.link.hold", "boubou.link.decisions"):
+        if kind not in ("boubou.link.speak", "boubou.link.hold"):
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
         supplied, text, request = raw.get("key"), raw.get("text"), raw.get("event_id")
         valid = (transport_kind == "websocket" and isinstance(supplied, str) and supplied.isascii()
                  and compare_digest(supplied, key) and isinstance(request, str) and request)
-        if valid and kind == "boubou.link.decisions":
-            class Receipt:
-                async def send_events(self, events):
-                    for event in events:
-                        if event.type == "session.updated":
-                            unit.service._state(session_id).runtime_config._boubou_decision_turns = True
-                            event.decision_turns_confirmed = True
-                    await transport.send_events(events)
-
-            update = {"type": "session.update", "event_id": request, "session": raw.get("session")}
-            return await dispatch(unit, session_id, update, Receipt(), transport_kind=transport_kind)
         if (valid and kind == "boubou.link.hold"
                 and not unit.service._state(session_id).runtime_config.create_response_enabled):
             hold = Hold(session=session_id, request=request)

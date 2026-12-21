@@ -59,7 +59,6 @@ const STATE_MARK: &str = "[context, not said by the user]";
 const EVENT_MARK: &str = "[event, not said by the user]";
 const SPEAK: &str = "boubou.link.speak";
 const HOLD: &str = "boubou.link.hold";
-const DECISIONS: &str = "boubou.link.decisions";
 
 /// What BouBou answers a `hello` with.
 pub(crate) enum Ready {
@@ -378,6 +377,9 @@ fn session_settings(hello: &Hello, engine: &str) -> Value {
     // Link interrupts at key-down and requests a reply after transcription.
     // A delayed speech event must neither cancel nor start a newer reply.
     session["audio"]["input"]["turn_detection"] = reviewed_detection();
+    if hello.decision_turns.is_some() {
+        session["decision_turns"] = json!(true);
+    }
     session
 }
 
@@ -1005,7 +1007,7 @@ impl Link {
 impl Out {
     fn send(&mut self, key: &str, mut send: impl FnMut(Value) -> Result<()>) -> Result<()> {
         for mut event in self.runner.drain(..) {
-            if matches!(event["type"].as_str(), Some(SPEAK | HOLD | DECISIONS)) {
+            if matches!(event["type"].as_str(), Some(SPEAK | HOLD)) {
                 event["key"] = json!(key);
             }
             send(event)?;
@@ -1230,9 +1232,7 @@ impl Epoch {
         let id = self.request_id();
         out.runner
             .push(if matches!(kind, Write::Session | Write::Decision) {
-                let setup = self.hello.decision_turns.is_some() && self.runner_session.is_none();
-                let update = if setup { DECISIONS } else { "session.update" };
-                json!({"type": update, "event_id": id, "session": body})
+                json!({"type": "session.update", "event_id": id, "session": body})
             } else {
                 body["id"] = json!(id);
                 json!({"type": "conversation.item.create", "event_id": id, "item": body})

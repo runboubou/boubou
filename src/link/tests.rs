@@ -410,11 +410,11 @@ impl Runner {
                     .push_back(json!({"type": "conversation.item.created", "item": event["item"]}));
             }
             match event["type"].as_str().unwrap() {
-                "session.update" | DECISIONS => {
+                "session.update" => {
                     self.sessions.push(event["session"].clone());
                     let mut receipt =
                         json!({"type": "session.updated", "session": event["session"]});
-                    if event["type"] == DECISIONS && !self.unconfirmed {
+                    if event["session"]["decision_turns"] == true && !self.unconfirmed {
                         receipt["decision_turns_confirmed"] = json!(true);
                     }
                     receipt["session"]["id"] = json!("live");

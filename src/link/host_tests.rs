@@ -40,12 +40,11 @@ impl Host for Scripted {
 
     fn send_event(&mut self, event: Value) -> Result<()> {
         match event["type"].as_str().unwrap() {
-            "session.update" | DECISIONS => {
+            "session.update" => {
                 let mut session = event["session"].clone();
                 session["id"] = json!("session");
                 let mut receipt = json!({"type": "session.updated", "session": session});
-                if event["type"] == DECISIONS {
-                    assert!(event["key"].as_str().is_some_and(|key| !key.is_empty()));
+                if session["decision_turns"] == true {
                     receipt["decision_turns_confirmed"] = json!(true);
                 }
                 if self.decides && session.get("decision_model").is_some() {
