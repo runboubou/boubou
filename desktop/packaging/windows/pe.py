@@ -5,7 +5,7 @@ import struct
 AMD64 = 0x8664
 
 
-def inspect(file, size):
+def inspect(file, size, *, authenticode=False):
     """Return (COFF machine, certificate table present), or None for non-PE data."""
     def read(offset, length):
         if offset < 0 or offset + length > size:
@@ -54,6 +54,14 @@ def inspect(file, size):
         return machine, False
     if offset % 8 or length % 8 or not image_end <= offset <= size - length or length < 8:
         raise ValueError("Invalid PE certificate table range")
+
+    # WinTrust selects nested signatures within the PKCS#7 record, not arbitrary
+    # WIN_CERTIFICATE records. The verifier rejects ambiguous outer framing.
+    if authenticode:
+        entry_size, revision, kind = struct.unpack("<IHH", read(offset, 8))
+        if entry_size <= 8 or ((entry_size + 7) & ~7) != length or (revision, kind) != (0x0200, 2):
+            raise ValueError("Expected one Authenticode WIN_CERTIFICATE record")
+        return machine, True
 
     # Check WIN_CERTIFICATE framing without reading or interpreting certificate data.
     end = offset + length

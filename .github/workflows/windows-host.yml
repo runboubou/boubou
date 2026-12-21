@@ -22,12 +22,16 @@ on:
       - 'src/modular/chat/**'
       - 'tests/*.rs'
       - 'packaging/qwen/windows/build_archive.py'
+      - 'packaging/qwen/windows/build_runtime.py'
       - 'packaging/qwen/windows/boubou_runner.py'
+      - 'packaging/qwen/windows/boubou_speech.py'
       - 'packaging/qwen/windows/test_archive.py'
       - 'packaging/qwen/windows/requirements.lock'
       - '.github/scripts/check_windows_desktop.py'
       - '.github/scripts/check_windows_installer.py'
       - '.github/scripts/test_windows_installer.py'
+      - '.github/scripts/test_windows_signatures.py'
+      - '.github/scripts/test_windows_signatures_fixture.ps1'
       - '.github/scripts/check_windows_host.py'
       - '.github/scripts/check_windows_runner.py'
       - '.github/scripts/stand_in_realtime.py'
@@ -55,14 +59,28 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the Windows x64 executables
+        id: build
         run: cargo build --locked --target x86_64-pc-windows-msvc --bin boubou --bin boubou-desktop
       - name: Clippy
         run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --target x86_64-pc-windows-msvc --all-targets
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
         with:
           python-version: '3.11'
+      - name: Verify embedded Windows signatures with pinned CRT fixtures
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.python.outcome == 'success' }}
+        timeout-minutes: 4
+        run: >
+          python -u -B .github/scripts/test_windows_signatures.py --native-lane pinned
+          --unsigned-desktop target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
+      - name: Verify trusted signature without a timestamp
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.python.outcome == 'success' }}
+        timeout-minutes: 4
+        run: >
+          ./.github/scripts/test_windows_signatures_fixture.ps1
+          -UnsignedDesktop target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
       - name: Verify a relocated fixture from the T1 builder
         run: python -B .github/scripts/check_windows_host.py target/x86_64-pc-windows-msvc/debug/boubou.exe
       - name: Run one desktop owner in the notification area
