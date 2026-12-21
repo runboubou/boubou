@@ -7,7 +7,7 @@ from unittest.mock import patch
 import warnings
 import zipfile
 
-from check_windows_installer import APP, PACKAGE, stage, verify_receipt
+from check_windows_installer import APP, PACKAGE, run_uninstaller, stage, verify_receipt
 
 VERSION = "1.2.3-beta.4"
 MANIFEST = f"""<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
@@ -64,6 +64,32 @@ class FullPackage(unittest.TestCase):
         ]:
             with self.subTest(field=field), self.assertRaisesRegex(AssertionError, field):
                 stage.verify_manifest(xml, VERSION)
+
+
+class Uninstaller(unittest.TestCase):
+    def test_refuses_to_run_pinned_updater_with_changed_or_redirected_hook(self):
+        app, updater = b"desktop", b"update"
+        with TemporaryDirectory() as folder, patch.object(stage, "UPDATE_SHA256", digest(updater)):
+            scratch = Path(folder).resolve()
+            root = scratch / PACKAGE
+            current = root / "current"
+            current.mkdir(parents=True)
+            update, exe = root / "Update.exe", current / APP
+            update.write_bytes(updater)
+            (current / "sq.version").write_bytes(MANIFEST)
+            exe.write_bytes(b"changed")
+            target = scratch / APP
+            target.write_bytes(app)
+            for problem, message in [("changed", "differs"), ("redirected", "redirected")]:
+                if problem == "redirected":
+                    exe.unlink()
+                    exe.symlink_to(target)
+                with self.subTest(problem=problem), patch("check_windows_installer.subprocess.run") as run:
+                    with self.assertRaisesRegex(AssertionError, message):
+                        run_uninstaller(root, VERSION, digest(app), scratch / "uninstall.log", {})
+                    run.assert_not_called()
+                    self.assertTrue(update.is_file())
+                    self.assertTrue(exe.is_file())
 
 
 class Receipt(unittest.TestCase):

@@ -67,7 +67,8 @@ jobs:
         run: python -B .github/scripts/check_windows_host.py target/x86_64-pc-windows-msvc/debug/boubou.exe
       - name: Run one desktop owner in the notification area
         run: python -B .github/scripts/check_windows_desktop.py target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
-      - name: Prove unsigned per-user Setup and removal
+      # Hosted runner only: no standard-user or interactive UAC proof (W6, runboubou/boubou#181).
+      - name: Verify unsigned Setup manifest, per-user registration and removal on CI
         timeout-minutes: 9
         run: python -B .github/scripts/check_windows_installer.py target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
       - name: Exercise private Realtime sessions and process ownership

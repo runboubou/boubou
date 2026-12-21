@@ -7,6 +7,7 @@ import json
 import ntpath
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -83,6 +84,25 @@ def shortcut_target(shortcut):
         env=dict(os.environ, PROOF_SHORTCUT=str(shortcut)), encoding="utf-8-sig", timeout=15))
 
 
+def verify_installation(root, version, app_sha256):
+    exe, update = root / "current" / APP, root / "Update.exe"
+    manifest = exe.with_name("sq.version")
+    for path in (update, manifest, exe):
+        require(path.resolve(strict=True) == path, f"Proof installation path was redirected: {path}")
+    require(stage.digest_file(update) == stage.UPDATE_SHA256, "Installed Update.exe was not pinned")
+    stage.verify_manifest(manifest.read_bytes(), version)
+    require(stage.digest_file(exe) == app_sha256,
+            "Installed desktop differs from the original and packed desktop")
+
+
+def run_uninstaller(root, version, app_sha256, log, env):
+    # The pinned updater itself runs the installed desktop as its uninstall hook.
+    # Check all of its executable inputs, and never execute a registry command.
+    verify_installation(root, version, app_sha256)
+    subprocess.run([root / "Update.exe", "--uninstall", "--silent", "--log", log],
+                   env=env, check=True, timeout=90)
+
+
 def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
     def key_exists(hive, view=0):
         try:
@@ -107,24 +127,22 @@ def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
     data = scratch / "local-data"
     env = dict(os.environ, LOCALAPPDATA=str(data), TEMP=str(temp), TMP=str(temp))
     exe, update = root / "current" / APP, root / "Update.exe"
-    manifest = exe.with_name("sq.version")
     lock = data / "BouBou/desktop.lock"
     run, own, name = smoke.RUN, smoke.OWN, "BouBou"
     settings = [(run, name), (own, smoke.OFFERED), (own, smoke.ASSISTANCE), (APPROVED, name)]
     saved = [(key, name, smoke.value(key, name)) for key, name in settings]
     log = scratch / "setup.log"
+    uninstall_log = scratch / "uninstall.log"
     uninstalling = False
 
-    def verify_installation():
-        require(update.resolve(strict=True) == update and manifest.resolve(strict=True) == manifest,
-                "Proof installation paths were redirected")
-        require(stage.digest_file(update) == stage.UPDATE_SHA256, "Installed Update.exe was not pinned")
-        stage.verify_manifest(manifest.read_bytes(), version)
-
     def uninstall():
-        # Never execute a registry command, even after comparing the receipt.
-        subprocess.run([update, "--uninstall", "--silent"], env=env, check=True, timeout=90)
+        run_uninstaller(root, version, app_sha256, uninstall_log, env)
         smoke.wait(gone, "uninstall to remove the directory, shortcut and HKCU registration", 25)
+
+    def uninstall_hook():
+        hook = smoke.start(exe, env, "--veloapp-uninstall", version)
+        require(hook.communicate(timeout=10) == (b"", b"") and hook.returncode == 0,
+                "Uninstall hook did not exit quietly and successfully")
 
     def verify_no_desktop():
         require(not smoke.user32.FindWindowW(smoke.CLASS, None) and not lock.exists(),
@@ -137,9 +155,7 @@ def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
         setup_log = log.read_text(encoding="utf-8", errors="replace")
         require("Running --veloapp-install hook..." in setup_log and
                 "Hook executed successfully" in setup_log, "Setup did not finish its install hook")
-        verify_installation()
-        require(exe.resolve(strict=True) == exe and stage.digest_file(exe) == app_sha256,
-                "Installed desktop differs from the original and packed desktop")
+        verify_installation(root, version, app_sha256)
         with exe.open("rb") as file:
             file.seek(0x3C)
             (pe,) = struct.unpack("<I", file.read(4))
@@ -160,11 +176,31 @@ def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
 
         foreign = (f'"{scratch / "other boubou.exe"}"', reg.REG_SZ)
         smoke.restore(run, name, foreign)
-        hook = smoke.start(exe, env, "--veloapp-uninstall", version)
-        require(hook.communicate(timeout=10) == (b"", b"") and hook.returncode == 0
-                and smoke.value(run, name) == foreign, "Uninstall hook changed a foreign Run command")
+        uninstall_hook()
+        require(smoke.value(run, name) == foreign, "Uninstall hook changed a foreign Run command")
         verify_no_desktop()
-        smoke.restore(run, name, None)
+
+        sibling_exe = scratch / APP
+        shutil.copyfile(exe, sibling_exe)
+        sibling, window = smoke.launch(sibling_exe, env)
+        disabled = (b"\x03" + b"\x00" * 11, reg.REG_BINARY)
+        smoke.restore(APPROVED, name, disabled)
+        sibling_command = (f'"{sibling_exe}"', reg.REG_SZ)
+        require(smoke.value(run, name) == sibling_command, "Sibling did not register its own command")
+        uninstall_hook()
+        require(smoke.value(run, name) == sibling_command, "Uninstall hook changed the sibling command")
+        # A live sibling is not using the installed command, even if Run still points there.
+        smoke.restore(run, name, (f'"{exe}"', reg.REG_SZ))
+        uninstall_hook()
+        require(smoke.value(run, name) is None and smoke.value(APPROVED, name) == disabled
+                and smoke.value(own, smoke.OFFERED) == (1, reg.REG_DWORD),
+                "Uninstall hook did not remove only the installed command while the sibling ran")
+        require(sibling.poll() is None and not smoke.menu_of(sibling.pid)
+                and smoke.user32.FindWindowW(smoke.CLASS, None) == window,
+                "Uninstall hook revealed or stopped the sibling owner")
+        smoke.close(sibling, window)
+        for key, entry in settings:
+            smoke.restore(key, entry, None)
 
         owner, window = smoke.launch(exe, env)
         pid = wintypes.DWORD()
@@ -185,9 +221,7 @@ def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(contents)
         offered = smoke.value(own, smoke.OFFERED)
-        disabled = (b"\x03" + b"\x00" * 11, reg.REG_BINARY)
         smoke.restore(APPROVED, name, disabled)
-        verify_installation()
         uninstalling = True
         uninstall()
         require(smoke.value(run, name) is None, "Uninstall left its Start with Windows command")
@@ -203,10 +237,14 @@ def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
         smoke.end_launched()
         if not uninstalling and not gone():
             try:
-                verify_installation()
                 uninstall()
             except (OSError, AssertionError, ET.ParseError, subprocess.SubprocessError) as error:
                 print(f"Proof cleanup could not safely finish: {error}", file=sys.stderr)
+        if uninstall_log.is_file():
+            print(uninstall_log.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
+        if not gone():
+            print(f"Proof installation residue ({root}, Start Menu or HKCU receipt) left for "
+                  "disposable VM teardown; no manual removal was attempted.", file=sys.stderr)
         raise
     finally:
         for key, entry, previous in saved:
@@ -227,6 +265,8 @@ def main():
         setup, version, app_sha256 = stage.build(exe, scratch)
         with chdir(scratch):
             check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, winreg)
+    print("CI verified the manifest declarations and per-user location and registration on the hosted"
+          " Windows runner. This does not verify standard-user execution or interactive UAC behavior.")
     print("Unsigned per-user Setup installed the verified desktop; one owner launched, and silent"
           " removal cleared the installation and its startup registration without removing external data.")
 

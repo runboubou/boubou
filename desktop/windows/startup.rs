@@ -2,7 +2,12 @@
 //! later launches never turn it back on. Windows Startup apps can disable the entry without
 //! removing it; then the choice belongs to Windows settings.
 
-use std::{io, mem, ptr};
+use std::{
+    fs::{self, File, OpenOptions},
+    io, mem,
+    path::PathBuf,
+    ptr,
+};
 use windows_sys::Win32::{
     Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE, WIN32_ERROR,
@@ -23,6 +28,7 @@ pub(super) struct Keys {
     run: String,
     approved: String,
     pub(super) own: String,
+    lock_folder: Option<PathBuf>,
 }
 
 impl Keys {
@@ -32,7 +38,25 @@ impl Keys {
             run: format!(r"{VERSION}\Run"),
             approved: format!(r"{VERSION}\Explorer\StartupApproved\Run"),
             own: r"Software\BouBou".into(),
+            // HKCU is shared even when desktop owners use different LOCALAPPDATA overrides.
+            lock_folder: dirs::data_local_dir().map(|dir| dir.join("BouBou")),
         }
+    }
+
+    /// Serializes BouBou's mutations, not writes by other programs. Held only for the
+    /// registry operation, so uninstall need not wait for or reveal the desktop owner.
+    fn lock_run(&self) -> io::Result<File> {
+        let folder = self.lock_folder.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "Local AppData is unavailable")
+        })?;
+        fs::create_dir_all(folder)?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(folder.join("startup.lock"))?;
+        file.lock()?;
+        Ok(file)
     }
 }
 
@@ -52,13 +76,14 @@ pub(super) fn command() -> io::Result<String> {
 /// Turns Start with Windows on at this user's first launch. Later, while it stays registered,
 /// points it at `command`, so a moved or updated copy still starts.
 pub(super) fn launch(keys: &Keys, command: &str) -> io::Result<()> {
+    let _lock = keys.lock_run()?;
     let first = read(&keys.own, OFFERED, RRF_RT_ANY)?.is_none();
     if first {
         // Remember the offer before making it: if this fails, no later launch can repeat it.
         write(&keys.own, OFFERED, REG_DWORD, &1u32.to_ne_bytes())?;
     }
     if first || read(&keys.run, NAME, RRF_RT_REG_SZ)?.is_some() {
-        turn_on(keys, command)?;
+        set_run(keys, command)?;
     }
     Ok(())
 }
@@ -75,6 +100,16 @@ pub(super) fn state(keys: &Keys) -> io::Result<Startup> {
 }
 
 pub(super) fn turn_on(keys: &Keys, command: &str) -> io::Result<()> {
+    let _lock = keys.lock_run()?;
+    set_run(keys, command)
+}
+
+pub(super) fn turn_off(keys: &Keys) -> io::Result<()> {
+    let _lock = keys.lock_run()?;
+    delete_run(keys)
+}
+
+fn set_run(keys: &Keys, command: &str) -> io::Result<()> {
     let text: Vec<u8> = wide(command)
         .iter()
         .flat_map(|unit| unit.to_ne_bytes())
@@ -82,7 +117,7 @@ pub(super) fn turn_on(keys: &Keys, command: &str) -> io::Result<()> {
     write(&keys.run, NAME, REG_SZ, &text)
 }
 
-pub(super) fn turn_off(keys: &Keys) -> io::Result<()> {
+fn delete_run(keys: &Keys) -> io::Result<()> {
     // SAFETY: both names are NUL-terminated and outlive the call.
     let status = unsafe {
         RegDeleteKeyValueW(
@@ -100,6 +135,7 @@ pub(super) fn turn_off(keys: &Keys) -> io::Result<()> {
 /// On uninstall, remove only this executable's registration. Leave the offer and
 /// Windows Startup apps' approval intact, including a decision to disable BouBou.
 pub(super) fn remove_if_current(keys: &Keys, command: &str) -> io::Result<()> {
+    let _lock = keys.lock_run()?;
     match read(&keys.run, NAME, RRF_RT_REG_SZ | RRF_NOEXPAND) {
         Ok(Some(data))
             if data
@@ -107,7 +143,7 @@ pub(super) fn remove_if_current(keys: &Keys, command: &str) -> io::Result<()> {
                 .copied()
                 .eq(wide(command).into_iter().flat_map(u16::to_ne_bytes)) =>
         {
-            turn_off(keys)
+            delete_run(keys)
         }
         Ok(_) => Ok(()),
         Err(error) if error.raw_os_error() == Some(ERROR_UNSUPPORTED_TYPE as i32) => Ok(()),
@@ -203,12 +239,14 @@ pub(super) mod tests {
 
     impl Scratch {
         pub(in super::super) fn new(test: &str) -> Self {
-            let root = format!(r"Software\BouBou-test-{}-{test}", std::process::id());
+            let name = format!("BouBou-test-{}-{test}", std::process::id());
+            let root = format!(r"Software\{name}");
             let scratch = Self {
                 keys: Keys {
                     run: format!(r"{root}\Run"),
                     approved: format!(r"{root}\Approved"),
                     own: format!(r"{root}\Own"),
+                    lock_folder: Some(std::env::temp_dir().join(name)),
                 },
                 root,
             };
@@ -243,6 +281,9 @@ pub(super) mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             self.remove();
+            let folder = self.keys.lock_folder.as_ref().unwrap();
+            let _ = fs::remove_file(folder.join("startup.lock"));
+            let _ = fs::remove_dir(folder);
         }
     }
 
