@@ -23,6 +23,10 @@ on:
         description: Run model acceptance on native CLI archives without npm
         type: boolean
         default: false
+      native_candidate_tag:
+        description: Intended Cargo version tag for a fresh main candidate ledger
+        type: string
+        default: ''
       all_profiles:
         description: Realtime profiles - check all, not only the pull request's two. Skipped if a box below is ticked
         type: boolean
@@ -81,14 +85,26 @@ jobs:
           WHISPER: ${{ inputs.whisper_only == true }}
           SPEECH: ${{ inputs.speech_only == true }}
           COMBINED: ${{ inputs.speech_transcription == true }}
+          TAG: ${{ github.event.inputs.native_candidate_tag }}
         run: |
           if [ "$NATIVE" = true ] && { [ "$REUSE" = true ] || [ "$WHISPER" = true ] || [ "$SPEECH" = true ] || [ "$COMBINED" = true ]; }; then
             echo "native cannot be combined with reuse, whisper_only, speech_only or speech_transcription" >&2
             exit 1
           fi
+          if [ -n "$TAG" ] && { [ "$NATIVE" != true ] || [ "$GITHUB_REF" != refs/heads/main ] || [ "$GITHUB_RUN_ATTEMPT" != 1 ]; }; then
+            echo "native candidate tag requires native=true and a fresh main dispatch" >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Reject incorrect native candidate tag
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.native_candidate_tag != ''
+        env:
+          TAG: ${{ github.event.inputs.native_candidate_tag }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$TAG" = "v$version"
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -690,3 +706,59 @@ jobs:
             "| Standalone speech and transcription APIs | "
               + standalone("speech_transcription_acceptance"; env.COMBINED) + " |"
           ' <<< "$NEEDS" >> "$GITHUB_STEP_SUMMARY"
+
+  native_evidence:
+    needs: [linux, candidate, native_cli, inference, summary]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.native == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require successful prerequisites and native artifact identity
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          ARTIFACT_ID: ${{ needs.candidate.outputs.native-id }}
+        run: |
+          set -euo pipefail
+          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null
+          test -n "$ARTIFACT_ID"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.native-id }}
+          path: ${{ runner.temp }}/native-evidence-archives
+      - name: Verify native candidate evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          TAG: ${{ github.event.inputs.native_candidate_tag }}
+        run: |
+          set -euo pipefail
+          jq -n --argjson needs "$NEEDS" \
+            --arg tag "$TAG" --arg archives "$RUNNER_TEMP/native-evidence-archives" '
+            $needs.candidate.outputs as $c | $needs.linux.outputs as $l |
+            {
+              tag: $tag, archives: $archives,
+              version: $c.version, format: $c.format, shards: $c.shards, reused: $c.reused,
+              linux_binary_sha256: $l["binary-sha256"],
+              artifacts: {
+                linux: {id: ($l["artifact-id"] | tonumber), digest: $l["artifact-digest"]},
+                native: {id: ($c["native-id"] | tonumber), digest: $c["native-digest"]},
+                runner: {id: ($c["runner-id"] | tonumber), digest: $c["runner-digest"]}
+              },
+              platforms: {
+                "darwin-arm64": {archive_sha256: $c["darwin-arm64-sha256"], locks: $c["darwin-arm64-locks"]},
+                "linux-x64": {archive_sha256: $c["linux-x64-sha256"], locks: $c["linux-x64-locks"]}
+              }
+            }' > "$RUNNER_TEMP/native-evidence-config.json"
+          python3 -B .github/scripts/native_candidate_evidence.py \
+            --config "$RUNNER_TEMP/native-evidence-config.json" \
+            --output "$RUNNER_TEMP/native-candidate-evidence.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event.inputs.native_candidate_tag != ''
+        with:
+          name: native-candidate-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: error
+          path: ${{ runner.temp }}/native-candidate-evidence.json
