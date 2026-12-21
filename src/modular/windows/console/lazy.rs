@@ -99,9 +99,7 @@ where
             return None;
         };
         let prior = self.waiting.take();
-        let Some(down) = keys.pressed(now) else {
-            return None;
-        };
+        let down = keys.pressed(now)?;
         let resumed = down.resumed && prior.is_some();
         let mut waiting = if resumed {
             prior.expect("a resumed wait exists")
@@ -116,9 +114,7 @@ where
         };
         waiting.ask(talk);
         // Asking can enqueue an end or a different press.
-        let Some(checked) = keys.pressed(now) else {
-            return None;
-        };
+        let checked = keys.pressed(now)?;
         if !checked.resumed {
             return None;
         }

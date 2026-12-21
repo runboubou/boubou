@@ -561,6 +561,43 @@ impl Rig {
     }
 }
 
+#[test]
+fn released_desktop_candidate_is_refused_when_sender_disconnects() {
+    for disconnected in [false, true] {
+        let base = Instant::now();
+        let (link, keys) = link();
+        let capture = Arc::new(Capture::new(RATE, 1).unwrap());
+        let anchor = Anchor::sample(|| (base, StreamInstant::ZERO, base), 1, DEVICE_SLACK).unwrap();
+        let live = Live::new(anchor, capture, keys, Feeder::new(RATE).unwrap()).opened_by_press();
+        let hold = Hold::new(SOURCE, &hold_config(RATE)).unwrap();
+        let mut held = Held::new(live, hold, SOURCE);
+        let mut talk = Reports::default();
+        let mut runner = Script::default();
+        let mut sink = FakeSink::default();
+        let press = base + ms(140);
+        let release = base + ms(400);
+        talk.requirements.push((press, base + ms(200)));
+        assert!(link.send(Key::StartBounds(Some(press))));
+        assert!(link.send(Key::Edge(Edge::Press(press))));
+        assert!(link.send(Key::Edge(Edge::Release(release))));
+        let link = if disconnected {
+            drop(link);
+            None
+        } else {
+            Some(link)
+        };
+        held.tick(&mut talk, &mut runner, &mut sink, release)
+            .unwrap();
+        assert_eq!(held.refused(), disconnected);
+        assert_eq!(talk.presses, usize::from(!disconnected));
+        if disconnected {
+            assert!(runner.expected.is_none());
+            assert!(runner.recordings.is_empty());
+        }
+        drop(link);
+    }
+}
+
 fn primed(warm: bool) -> (Rig, Reports) {
     let mut rig = plain();
     let mut talk = Reports::default();

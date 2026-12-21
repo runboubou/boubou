@@ -272,6 +272,7 @@ pub(in crate::windows) fn link() -> (Link, Keys) {
         parked: None,
         through: Through::Open,
         checking_release: false,
+        disconnected: false,
         stays: false,
         away: false,
         last: None,
@@ -335,6 +336,7 @@ pub(in crate::windows) struct Keys {
     parked: Option<Instant>,
     through: Through,
     checking_release: bool,
+    disconnected: bool,
     /// Whether `edge` stops when the key stops counting.
     stays: bool,
     /// It has stopped at one.
@@ -415,6 +417,7 @@ impl Keys {
                 // A key thread gone while the key is down loses the hold. The
                 // loss opens the watermark, so it is reported once.
                 Err(TryRecvError::Disconnected) => {
+                    self.disconnected = true;
                     if self.through == Through::Open {
                         return None;
                     }
@@ -478,9 +481,9 @@ impl Keys {
     }
 
     /// Consume current-press marks without crossing the next edge.
-    pub(in crate::windows) fn ready(&mut self) -> bool {
+    pub(in crate::windows) fn ready(&mut self, strict: bool) -> bool {
         if self.pending.is_some() {
-            return false;
+            return !strict && !self.checking_release;
         }
         loop {
             match self.read.take().map_or_else(|| self.keys.try_recv(), Ok) {
@@ -488,13 +491,20 @@ impl Keys {
                 Ok(Key::CheckingRelease(at)) => self.mark(at, true),
                 Ok(boundary) => {
                     self.read = Some(boundary);
-                    return false;
+                    return !strict && !self.checking_release;
                 }
-                Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Disconnected) => {
+                    self.disconnected = true;
+                    return !strict && !self.checking_release;
+                }
                 Err(TryRecvError::Empty) => break,
             }
         }
         !self.checking_release
+    }
+
+    pub(in crate::windows) fn disconnected(&self) -> bool {
+        self.disconnected
     }
 
     /// Park the last delivered press without changing its identity or history.

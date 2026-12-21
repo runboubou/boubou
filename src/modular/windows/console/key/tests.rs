@@ -4,6 +4,29 @@ fn us(value: u64) -> Duration {
     Duration::from_micros(value)
 }
 
+#[test]
+fn readiness_distinguishes_console_boundaries_and_desktop_disconnects() {
+    let now = Instant::now();
+    for strict in [false, true] {
+        let (link, mut keys) = link();
+        assert!(link.send(Key::Edge(Edge::Press(now))));
+        assert!(link.send(Key::Edge(Edge::Release(now))));
+        assert!(matches!(keys.edge(now), Some(Edge::Press(_))));
+        assert_eq!(keys.ready(strict), !strict);
+        assert!(matches!(keys.edge(now), Some(Edge::Release(_))));
+        drop(link);
+        assert_eq!(keys.ready(strict), !strict);
+        assert!(keys.disconnected());
+    }
+
+    let (link, mut keys) = link();
+    assert!(link.send(Key::Edge(Edge::Press(now))));
+    assert!(link.send(Key::CheckingRelease(now)));
+    assert!(link.send(Key::Edge(Edge::Release(now))));
+    assert!(matches!(keys.edge(now), Some(Edge::Press(_))));
+    assert!(!keys.ready(false));
+}
+
 /// A sample read at `at`, taking 10 microseconds either side.
 fn sample(base: Instant, at: Duration, eligible: bool, down: bool) -> Sample {
     Sample {

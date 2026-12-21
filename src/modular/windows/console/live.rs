@@ -85,7 +85,11 @@ impl Hands for Live {
     }
 
     fn ready(&mut self) -> bool {
-        self.keys.ready()
+        self.keys.ready(self.close_on_loss)
+    }
+
+    fn disconnected(&self) -> bool {
+        self.keys.disconnected()
     }
 
     fn close_on_loss(&self) -> bool {

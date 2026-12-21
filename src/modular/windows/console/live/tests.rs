@@ -225,6 +225,32 @@ fn assert_inside(recording: &[i16], down: Duration, up: Duration) {
     }
 }
 
+#[test]
+fn local_queued_press_starts_before_release_and_loss() {
+    for loss in [false, true] {
+        let mut bench = Bench::new(Duration::ZERO);
+        let link = bench.link.as_ref().unwrap();
+        assert!(link.send(Key::Edge(Edge::Press(bench.base + ms(100)))));
+        assert!(link.send(Key::Edge(Edge::Release(bench.base + ms(400)))));
+        if loss {
+            assert!(link.send(Key::Edge(Edge::Lost)));
+        }
+        bench
+            .held
+            .tick(
+                &mut bench.talk,
+                &mut bench.runner,
+                &mut bench.sink,
+                bench.base + ms(400),
+            )
+            .unwrap();
+        assert!(bench.runner.expected.is_some());
+        if loss {
+            assert!(bench.runner.expected.as_ref().unwrap().revoked());
+        }
+    }
+}
+
 fn created(id: &str) -> Value {
     json!({"type":"response.created","response":{"id":id,"status":"in_progress"}})
 }

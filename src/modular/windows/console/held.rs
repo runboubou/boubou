@@ -44,6 +44,9 @@ pub(in crate::windows) trait Hands {
     fn ready(&mut self) -> bool {
         true
     }
+    fn disconnected(&self) -> bool {
+        false
+    }
     /// A desktop stream must close at an abandoned press.
     fn close_on_loss(&self) -> bool {
         false
@@ -383,7 +386,10 @@ impl<H: Hands> Held<H> {
                     if self.hands.close_on_loss() {
                         self.refused = true;
                     }
-                    if !waiting && !matches!(self.state, State::Released(_)) {
+                    if !waiting
+                        && (!self.hands.close_on_loss()
+                            || !matches!(self.state, State::Released(_)))
+                    {
                         self.lost(talk, now);
                     }
                 }
@@ -400,11 +406,15 @@ impl<H: Hands> Held<H> {
                     .max(waiting.press)
             })
         });
-        if self
+        let ready = self
             .waiting
-            .is_none_or(|waiting| waiting.release.is_none() || self.hands.ready())
-        {
+            .is_none_or(|waiting| waiting.release.is_none() || self.hands.ready());
+        if self.hands.close_on_loss() && self.hands.disconnected() {
+            self.refuse();
+        } else if ready {
             cut |= self.resolve(talk, runner, sink, now, through)?;
+        } else if self.waiting.is_some_and(|waiting| waiting.expired(now)) {
+            self.refuse();
         }
         if let State::Holding(permit) | State::Released(permit) = &self.state {
             self.hands.feed(&mut self.hold, permit.press(), now);
