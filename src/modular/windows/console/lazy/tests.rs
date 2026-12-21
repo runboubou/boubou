@@ -540,6 +540,10 @@ impl RawPath {
         let sample = Sample {
             before: rig.at(at),
             after: rig.at(at),
+            up: match sample.up {
+                super::super::key::Up::Clean(_) => super::super::key::Up::Clean(rig.at(at)),
+                other => other,
+            },
             ..sample
         };
         assert!(
@@ -585,6 +589,9 @@ fn disputed_raw_hold_cannot_resume_on_agreement_even_with_prior_permission() {
                     rig.tick_with(&mut talk, 420);
                     assert_eq!(talk.presses, presses);
                     assert_eq!(rig.mic.opens.get(), opens);
+                    if warm {
+                        assert!(rig.mic.closed.get());
+                    }
                 } else {
                     raw.read(&rig, 416, &[Report::Up]);
                     rig.tick_with(&mut talk, 420);
@@ -1270,31 +1277,30 @@ fn an_open_microphone_closes_after_a_press_that_never_may_talk() {
     rig.tick_with(&mut talk, 1_800);
     assert_eq!((rig.mic.opens.get(), talk.presses), (2, 2));
 
-    // A newer press replaced the one that was not seen, and is then lost.
+    // A newer press closes the stream before its own admission.
     let (mut rig, mut talk) = open();
     rig.press(600);
     rig.tick_with(&mut talk, 600);
     rig.release(650);
     rig.press(700);
     rig.tick_with(&mut talk, 710);
-    assert!(!rig.mic.closed.get());
+    assert!(rig.mic.closed.get());
     rig.send(Key::Edge(Edge::Lost));
     rig.tick_with(&mut talk, 720);
-    assert!(rig.mic.closed.get());
 
-    // One that is let go just before the player leaves the game may still get to talk.
+    // Leaving invalidates a press that has not yet been admitted.
     for seen in [true, false] {
         let (mut rig, mut talk) = open();
         rig.press(600);
         rig.release(900);
         rig.send(Key::Away);
         rig.tick_with(&mut talk, 910);
-        assert!(!rig.mic.closed.get());
+        assert!(rig.mic.closed.get());
         if seen {
             talk.seen.push(rig.at(600));
         }
         rig.tick_with(&mut talk, 950);
-        assert_eq!(rig.runner.recordings.len(), 1 + usize::from(seen));
+        assert_eq!(rig.runner.recordings.len(), 1);
         rig.tick_with(&mut talk, 1_000);
         assert!(rig.mic.closed.get());
     }
@@ -1302,19 +1308,26 @@ fn an_open_microphone_closes_after_a_press_that_never_may_talk() {
 
 #[test]
 fn input_lost_while_the_microphone_opens_drops_the_hold() {
-    let mut rig = rig(|link, _| {
-        assert!(link.send(Key::Edge(Edge::Lost)));
+    let mut first = true;
+    let mut rig = rig(move |link, _| {
+        if std::mem::take(&mut first) {
+            assert!(link.send(Key::Edge(Edge::Lost)));
+        }
         Ok(())
     });
     rig.press(100);
     rig.tick(100);
     assert_eq!(rig.mic.opens.get(), 1);
     assert!(!rig.voice.busy() && !rig.voice.stopped());
-    // The microphone stays open, and a fresh press records.
-    rig.record(520, 1_210);
-    rig.hold(800, 1_200);
-    assert_eq!(rig.runner.recordings, [audio(12_817..19_183)]);
-    assert_eq!(rig.mic.opens.get(), 1);
+    // The lost stream closes; a fresh press opens another and records.
+    assert!(rig.mic.closed.get());
+    rig.press(800);
+    rig.tick(800);
+    rig.record(810, 1_210);
+    rig.release(1_200);
+    rig.tick(1_210);
+    assert_eq!(rig.runner.recordings, [audio(12_960..19_183)]);
+    assert_eq!(rig.mic.opens.get(), 2);
 }
 
 #[test]

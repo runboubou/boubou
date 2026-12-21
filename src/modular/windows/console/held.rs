@@ -44,6 +44,15 @@ pub(in crate::windows) trait Hands {
     fn ready(&mut self) -> bool {
         true
     }
+    /// A desktop stream must close at an abandoned press.
+    fn close_on_loss(&self) -> bool {
+        false
+    }
+    fn away(&self) -> bool {
+        false
+    }
+    /// Return the last delivered press to the cold path.
+    fn park(&mut self, _at: Instant) {}
     /// Conservative stream bounds for a press: its start and the press plus
     /// 30 seconds. `None` means the clocks cannot be mapped, and the press gets
     /// no hold.
@@ -336,8 +345,21 @@ impl<H: Hands> Held<H> {
         while let Some(edge) = self.hands.edge(now) {
             match edge {
                 Edge::Press(press) => {
-                    cut |= self.resolve(talk, runner, sink, now, None)?;
+                    let boundary = self.hands.earliest();
+                    let can_resolve = self.waiting.is_some_and(|waiting| match waiting.required {
+                        Some(Requirement::Observed(required)) => {
+                            boundary.is_some_and(|at| required <= at)
+                        }
+                        _ => true,
+                    });
+                    if can_resolve {
+                        cut |= self.resolve(talk, runner, sink, now, None)?;
+                    }
                     self.refuse();
+                    if self.refused && self.hands.close_on_loss() {
+                        self.hands.park(press);
+                        break;
+                    }
                     let mut waiting = Waiting {
                         press,
                         earliest: self.hands.earliest(),
@@ -356,9 +378,19 @@ impl<H: Hands> Held<H> {
                     Some(waiting) => waiting.release = Some(at),
                     None => self.release(talk, at),
                 },
-                Edge::Lost if self.drop_waiting("Lost") => {}
-                Edge::Lost => self.lost(talk, now),
+                Edge::Lost => {
+                    let waiting = self.drop_waiting("Lost");
+                    if self.hands.close_on_loss() {
+                        self.refused = true;
+                    }
+                    if !waiting && !matches!(self.state, State::Released(_)) {
+                        self.lost(talk, now);
+                    }
+                }
             }
+        }
+        if self.hands.close_on_loss() && self.hands.away() {
+            self.refuse();
         }
         let through = self.waiting.and_then(|waiting| {
             (waiting.release.is_none() && self.hands.ready()).then(|| {
@@ -368,7 +400,12 @@ impl<H: Hands> Held<H> {
                     .max(waiting.press)
             })
         });
-        cut |= self.resolve(talk, runner, sink, now, through)?;
+        if self
+            .waiting
+            .is_none_or(|waiting| waiting.release.is_none() || self.hands.ready())
+        {
+            cut |= self.resolve(talk, runner, sink, now, through)?;
+        }
         if let State::Holding(permit) | State::Released(permit) = &self.state {
             self.hands.feed(&mut self.hold, permit.press(), now);
         }
@@ -390,7 +427,7 @@ impl<H: Hands> Held<H> {
         };
         let covered = waiting.covered(now, waiting.release.or(through));
         if waiting.expired(now) {
-            if covered {
+            if covered && !self.hands.close_on_loss() {
                 self.drop_waiting("Late");
                 self.refused = false;
             } else {

@@ -480,7 +480,7 @@ impl Keys {
     /// Consume current-press marks without crossing the next edge.
     pub(in crate::windows) fn ready(&mut self) -> bool {
         if self.pending.is_some() {
-            return !self.checking_release;
+            return false;
         }
         loop {
             match self.read.take().map_or_else(|| self.keys.try_recv(), Ok) {
@@ -488,12 +488,18 @@ impl Keys {
                 Ok(Key::CheckingRelease(at)) => self.mark(at, true),
                 Ok(boundary) => {
                     self.read = Some(boundary);
-                    break;
+                    return false;
                 }
-                Err(_) => break,
+                Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => break,
             }
         }
         !self.checking_release
+    }
+
+    /// Park the last delivered press without changing its identity or history.
+    pub(in crate::windows) fn park(&mut self, at: Instant) {
+        self.parked = Some(at);
     }
 
     /// Drops the press that `pressed` has returned.

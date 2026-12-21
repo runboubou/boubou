@@ -24,6 +24,7 @@ pub(in crate::windows) struct Live {
     told: bool,
     /// The cold path already admitted this press before opening the stream.
     committed_open: bool,
+    close_on_loss: bool,
 }
 
 impl Live {
@@ -42,6 +43,7 @@ impl Live {
             lost: false,
             told: false,
             committed_open: false,
+            close_on_loss: false,
         }
     }
 
@@ -50,6 +52,7 @@ impl Live {
     pub(in crate::windows) fn opened_by_press(mut self) -> Self {
         self.feeder.opened_by_press = true;
         self.committed_open = true;
+        self.close_on_loss = true;
         self
     }
 
@@ -88,6 +91,18 @@ impl Hands for Live {
     fn ready(&mut self) -> bool {
         let ready = self.keys.ready();
         mem::take(&mut self.committed_open) || ready
+    }
+
+    fn close_on_loss(&self) -> bool {
+        self.close_on_loss
+    }
+
+    fn away(&self) -> bool {
+        self.keys.away()
+    }
+
+    fn park(&mut self, at: Instant) {
+        self.keys.park(at);
     }
 
     fn interval(&self, at: Instant) -> Option<(StreamInstant, StreamInstant)> {
