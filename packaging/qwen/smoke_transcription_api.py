@@ -280,7 +280,7 @@ def transcribe(port, key, wav):
 
 
 @contextlib.contextmanager
-def service(executable, cache, offline, *, profile=PROFILE, api="transcription", env=None, cwd=None, include_pid=False):
+def service(executable, cache, offline, *, profile=PROFILE, api="transcription", env=None, cwd=None, include_pid=False, on_spawn=None):
     args = [str(executable), "--cache-dir", str(cache), "serve", profile]
     if api is not None:
         args.extend(["--apis", api])
@@ -290,6 +290,8 @@ def service(executable, cache, offline, *, profile=PROFILE, api="transcription",
     env = (os.environ if env is None else env).copy()
     env.update(BOUBOU_HOME=str(cache), BOUBOU_NO_UPDATE_CHECK="1", BOUBOU_UPDATE_CHECKED="1")
     process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, cwd=cwd, start_new_session=True)
+    if on_spawn is not None:
+        on_spawn(process.pid)
     events = queue.Queue()
     finish_reading = threading.Event()
     def read_stderr():

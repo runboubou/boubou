@@ -3,8 +3,11 @@
 import hashlib
 import json
 from pathlib import Path
+import socket
 import tempfile
+import time
 import unittest
+import wave
 from unittest.mock import patch
 
 import smoke_transcription_deadline as assay
@@ -13,6 +16,99 @@ import smoke_transcription_api as shared
 
 def receipt(path, content, **fields):
     return {"path": path, "size": len(content), "sha256": hashlib.sha256(content).hexdigest(), **fields}
+
+
+class Fixtures(unittest.TestCase):
+    def test_pcm_fingerprint_and_invalid_inputs(self):
+        import array
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "fixture.wav"
+
+            def write(samples, *, channels=1, rate=16000):
+                with wave.open(str(path), "wb") as wav:
+                    wav.setnchannels(channels)
+                    wav.setsampwidth(2)
+                    wav.setframerate(rate)
+                    wav.writeframes(samples)
+
+            write(b"\x00\x40\x00\xc0")
+            data, digest = assay.fixture_wav(path)
+            self.assertEqual(data, path.read_bytes())
+            self.assertEqual(digest, hashlib.sha256(array.array("f", [0.5, -0.5]).tobytes()).hexdigest())
+            for samples, channels, rate in ((b"\0\0", 1, 16000),
+                                             (b"\0\x40" * 2, 2, 16000),
+                                             (b"\0\x40", 1, 8000)):
+                write(samples, channels=channels, rate=rate)
+                with self.assertRaises(shared.SmokeError):
+                    assay.fixture_wav(path)
+
+
+class SocketAndTrace(unittest.TestCase):
+    def exchange(self, reply):
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        right.sendall(reply)
+        right.shutdown(socket.SHUT_WR)
+        return left
+
+    def test_no_reply_rejects_headers_and_eof(self):
+        for payload in (b"", b"HTTP/1.1 200 OK\r\n"):
+            sock = self.exchange(payload)
+            with self.assertRaises(shared.SmokeError):
+                assay.no_reply(sock)
+
+    def test_response_requires_complete_single_bounded_reply(self):
+        body = b'{"text":"hello"}'
+        prefix = b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n"
+        self.assertEqual(assay.response(self.exchange(prefix + body), time.monotonic() + 1), "hello")
+        for reply in (prefix + body[:-1], prefix + body + prefix + body,
+                      b"HTTP/1.1 200 OK\r\n\r\n" + body,
+                      b"HTTP/1.1 500 Error\r\nContent-Length: 16\r\n\r\n" + body):
+            with self.assertRaises(shared.SmokeError):
+                assay.response(self.exchange(reply), time.monotonic() + 1)
+
+    def test_response_has_absolute_deadline(self):
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        with self.assertRaises(shared.SmokeError):
+            assay.response(left, time.monotonic() - 1)
+
+    def test_cleanup_rejects_forced_kill(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(assay, "trace", return_value=([], [{"pid": 123}])), \
+             patch.object(assay, "group_gone", side_effect=[False, True]), \
+             patch.object(assay.time, "monotonic", side_effect=[0, 21, 21, 21]), \
+             patch.object(assay.os, "killpg") as kill:
+            with self.assertRaises(shared.SmokeError):
+                assay.cleanup_groups(Path(temporary), 50)
+            kill.assert_called_once()
+
+    def test_marker_check_excludes_other_fixture(self):
+        assay.markers("Hello, dinner is ready.", ["hello", "dinner"], ["purple"])
+        with self.assertRaises(shared.SmokeError):
+            assay.markers("hello dinner purple", ["hello", "dinner"], ["purple"])
+
+    def test_trace_rejects_replay_and_surviving_worker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            def emit(index, kind, generation, label=None, **extra):
+                event = dict(event=kind, generation=generation, fixture=label,
+                             pid=100 + index, monotonic_ns=index, **extra)
+                (directory / f"event-{index}.json").write_text(json.dumps(event))
+            emit(1, "boot", "old", ppid=50, sid=50)
+            emit(2, "enter", "old", "A")
+            emit(3, "boot", "new", ppid=50, sid=50, prior_group_gone=True)
+            emit(4, "enter", "new", "B")
+            assay.check_trace(directory, 50, "disconnect", "old", final=True)
+            emit(5, "enter", "new", "A")
+            with self.assertRaises(shared.SmokeError):
+                assay.check_trace(directory, 50, "disconnect", "old", final=True)
+            (directory / "event-5.json").unlink()
+            emit(3, "boot", "new", ppid=50, sid=50, prior_group_gone=False)
+            with self.assertRaises(shared.SmokeError):
+                assay.check_trace(directory, 50, "disconnect", "old", final=True)
 
 
 class Staging(unittest.TestCase):
