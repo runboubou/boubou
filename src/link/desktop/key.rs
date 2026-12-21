@@ -226,14 +226,14 @@ mod tests {
         let base = Instant::now();
         let mut m = Matcher::new();
         assert!(m.arm(sample(base, 0)));
-        assert!(m.report(stamp(10), stamp(510), sample(base, 520)));
+        assert!(m.report(stamp(5), stamp(510), sample(base, 520)));
         let press = base + Duration::from_millis(12);
         assert_eq!(
             m.claim(press, press, None),
             Some(press + Duration::from_millis(500))
         );
         assert_eq!(m.claim(press, press, None), None);
-        assert!(m.report(stamp(10), stamp(510), sample(base, 520)));
+        assert!(m.report(stamp(5), stamp(510), sample(base, 520)));
         assert_eq!(m.claim(press - Duration::from_nanos(1), press, None), None);
     }
 
