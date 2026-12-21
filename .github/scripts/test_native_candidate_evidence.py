@@ -1,7 +1,11 @@
 import copy
 import datetime as dt
 import json
+from pathlib import Path
+import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import native_candidate_evidence as e
 
@@ -109,6 +113,72 @@ class EvidenceTests(unittest.TestCase):
                 check_jobs(case)
         with self.assertRaises(e.EvidenceError):
             e.validate_jobs(pages(), run_id=10, attempt=1, checkout_sha=SHA, shards=SHARDS, reused='true')
+
+
+class AssemblyTests(unittest.TestCase):
+    def test_real_archives_and_controlled_rest(self):
+        import test_native_cli as native
+        fixture = native.Candidate('runTest')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.build('--format', 'native', '--qwen', str(fixture.qwen), '--linux', str(fixture.linux), node=False)
+        version = native.VERSION
+        config = {'version': version, 'tag': 'v' + version, 'format': 'native', 'shards': SHARDS,
+                  'reused': 'false', 'archives': str(fixture.archives),
+                  'linux_binary_sha256': native.smoke.sha256(fixture.linux / 'boubou'),
+                  'artifacts': {key: {'id': i, 'digest': ZIP}
+                                for i, key in enumerate(('linux', 'native', 'runner'), 20)},
+                  'platforms': {}}
+        for platform, source in [('darwin-arm64', fixture.qwen), ('linux-x64', fixture.linux / 'qwen')]:
+            archive = fixture.archives / f'boubou-{version}-{platform}.tar.gz'
+            config['platforms'][platform] = {'archive_sha256': native.smoke.sha256(archive),
+                'locks': ' '.join(native.smoke.sha256(source / name) for name in ('runtime.json', 'models.json'))}
+        env = {'GITHUB_REPOSITORY': 'a/b', 'GITHUB_RUN_ID': '10', 'GITHUB_RUN_ATTEMPT': '1',
+               'GITHUB_SHA': SHA, 'GITHUB_REF': 'refs/heads/main'}
+        run = {'id': 10, 'run_attempt': 1, 'repository': {'full_name': 'a/b', 'id': 7},
+               'path': e.WORKFLOW, 'event': 'workflow_dispatch', 'head_sha': SHA, 'head_branch': 'main'}
+        metadata = {'actions/runs/10/attempts/1': run,
+                    'actions/runs/10/attempts/1/jobs?per_page=100&page=1':
+                        {'total_count': 7, 'jobs': sum((p['jobs'] for p in pages()), [])},
+                    'git/ref/heads/main': {'object': {'sha': TIP}},
+                    f'compare/{SHA}...{TIP}': {'status': 'ahead', 'merge_base_commit': {'sha': SHA}}}
+        for key, name in [('linux', 'boubou-linux-x64'), ('native', 'boubou-native-cli'),
+                          ('runner', 'qwen-native-runner')]:
+            id = config['artifacts'][key]['id']
+            metadata[f'actions/artifacts/{id}'] = {'id': id, 'name': name, 'digest': ZIP, 'size_in_bytes': 123,
+                'expired': False, 'expires_at': '2099-01-01T00:00:00Z',
+                'workflow_run': {'id': 10, 'head_sha': SHA, 'repository_id': 7, 'head_repository_id': 7}}
+        with patch.object(e.subprocess, 'check_output', return_value=SHA + '\n'), \
+             patch.dict(native.smoke.BUILD, LICENSES=native.LICENSES):
+            result = e.collect(config, fetch=metadata.__getitem__, root=native.ROOT, environ=env)
+            self.assertEqual(result['mac_runner'], {'artifact_id': 22, 'sha256': fixture.runtime['sha256'],
+                                                     'size': fixture.runtime['size']})
+            for field, value in [('linux_binary_sha256', '0' * 64), ('version', '0.0.0')]:
+                bad = dict(config, **{field: value})
+                with self.subTest(field=field), self.assertRaises(e.EvidenceError):
+                    e.collect(bad, fetch=metadata.__getitem__, root=native.ROOT, environ=env)
+            bad = copy.deepcopy(config)
+            bad['platforms']['darwin-arm64']['locks'] = '0' * 64 + ' ' + '1' * 64
+            with self.assertRaises(e.EvidenceError):
+                e.collect(bad, fetch=metadata.__getitem__, root=native.ROOT, environ=env)
+
+    def test_cli_writes_only_successful_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            config = directory / 'config.json'
+            output = directory / 'ledger.json'
+            argv = ['evidence', '--config', str(config), '--output', str(output)]
+            for tag, fail in [('', False), ('v1.0.0', True), ('v1.0.0', False)]:
+                config.write_text(json.dumps({'tag': tag}))
+                with patch.object(sys, 'argv', argv), patch.object(e, 'collect',
+                        side_effect=e.EvidenceError('bad') if fail else None,
+                        return_value={'schema': 'test'}):
+                    if fail:
+                        with self.assertRaises(e.EvidenceError):
+                            e.main()
+                    else:
+                        e.main()
+                self.assertEqual(output.exists(), bool(tag and not fail))
 
 
 if __name__ == '__main__':

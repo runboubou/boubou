@@ -1,13 +1,15 @@
-"""Validate already-fetched REST metadata for native candidate evidence.
+"""Verify same-run native candidate evidence and optionally issue a ledger."""
 
-This module does not fetch metadata or inspect artifact bytes. Callers must obtain
-attempt-specific jobs and compare producer outputs with independently verified bytes.
-Validation errors are fatal; returned dictionaries contain only ledger-safe fields.
-"""
-
+import argparse
 import datetime as dt
 import json
+import os
+from pathlib import Path
 import re
+import subprocess
+import sys
+import tempfile
+import tomllib
 
 WORKFLOW = '.github/workflows/qwen-macos.yml'
 POCKET = 'pocket-tts:english_2026-10'
@@ -192,3 +194,137 @@ def validate_jobs(pages, *, run_id, attempt, checkout_sha, shards, reused):
         records['inference'].append(record)
     require(len({j['id'] for j in records['inference']}) == len(selected), 'multiple shards in one job')
     return records
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def api(path):
+    """Fetch one exact repository-scoped GitHub REST endpoint with gh's authentication."""
+    return json.loads(subprocess.check_output(
+        ['gh', 'api', f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"]))
+
+
+def collect(config, *, fetch=api, root=ROOT, environ=None):
+    """Validate producer outputs and downloaded archives; return only ledger-safe data.
+
+    config keys: version, format, shards, reused, linux_binary_sha256;
+    artifacts maps linux/native/runner to {id, digest}; platforms maps
+    darwin-arm64/linux-x64 to {archive_sha256, locks}, where locks is the
+    two space-separated runtime and models SHA-256 producer outputs.
+    archives is the directory downloaded by the native artifact ID.
+    """
+    env = os.environ if environ is None else environ
+    repository = env['GITHUB_REPOSITORY']
+    run_id = int(env['GITHUB_RUN_ID'])
+    attempt = int(env['GITHUB_RUN_ATTEMPT'])
+    checkout = sha(env['GITHUB_SHA'])
+    actual = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+    require(actual == checkout, 'checked-out HEAD mismatch')
+    cargo_version = tomllib.loads((root / 'Cargo.toml').read_text())['package']['version']
+    tag = config.get('tag', '')
+    require(isinstance(tag, str), 'invalid tag')
+    version = validate_version(cargo_version, config['version'], tag or 'v' + cargo_version)
+    require(config['format'] == 'native', 'candidate format is not native')
+    run = fetch(f'actions/runs/{run_id}/attempts/{attempt}')
+    identity = validate_run(run, repository=repository, run_id=run_id, attempt=attempt,
+                            checkout_sha=checkout, ref=env['GITHUB_REF'], candidate=bool(tag))
+    repository_id = positive(run.get('repository', {}).get('id'), 'repository id')
+    pages = []
+    page = 1
+    while True:
+        response = fetch(f'actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page={page}')
+        pages.append(response)
+        require(isinstance(response, dict) and isinstance(response.get('jobs'), list), 'invalid job page')
+        require(type(response.get('total_count')) is int and response['total_count'] >= 0, 'invalid job count')
+        count = sum(len(p['jobs']) for p in pages)
+        if count >= response['total_count']:
+            break
+        require(response['jobs'], 'incomplete jobs')
+        page += 1
+    jobs = validate_jobs(pages, run_id=run_id, attempt=attempt, checkout_sha=checkout,
+                         shards=config['shards'], reused=config['reused'])
+    names = {'linux': 'boubou-linux-x64', 'native': 'boubou-native-cli', 'runner': 'qwen-native-runner'}
+    artifacts = {}
+    now = dt.datetime.now(dt.timezone.utc)
+    for key, name in names.items():
+        producer = config['artifacts'][key]
+        artifact_id = positive(producer['id'], 'artifact id')
+        artifacts[key] = validate_artifact(fetch(f'actions/artifacts/{artifact_id}'),
+                                           artifact_id=artifact_id, name=name,
+                                           zip_digest=producer['digest'], run_id=run_id,
+                                           checkout_sha=checkout, repository_id=repository_id, now=now)
+    require(len({a['id'] for a in artifacts.values()}) == len(names), 'duplicate artifact id')
+
+    sys.path.insert(0, str(root / 'packaging/qwen'))
+    import smoke_native_cli as smoke
+
+    archive_dir = Path(config['archives']).resolve(strict=True)
+    platforms = ('darwin-arm64', 'linux-x64')
+    filenames = {f'boubou-{cargo_version}-{platform}.tar.gz' for platform in platforms}
+    require({p.name for p in archive_dir.iterdir()} == filenames | {f + '.sha256' for f in filenames},
+            'native artifact must contain exactly two archives and sidecars')
+    payloads = {}
+    runner = None
+    with tempfile.TemporaryDirectory() as temporary:
+        for platform in platforms:
+            producer = config['platforms'][platform]
+            locks = producer['locks'].split()
+            require(len(locks) == 2, 'missing manifest locks')
+            for lock in locks:
+                sha(lock, 64)
+            archive = archive_dir / f'boubou-{cargo_version}-{platform}.tar.gz'
+            digest = sha(producer['archive_sha256'], 64)
+            require(smoke.sha256(archive) == digest, 'archive producer digest mismatch')
+            destination = Path(temporary) / platform
+            destination.mkdir()
+            try:
+                extracted = smoke.verify(archive, destination, platform, cargo_version, checkout, locks)
+            except smoke.SmokeError as error:
+                raise EvidenceError(str(error)) from error
+            binary = smoke.sha256(extracted / 'boubou')
+            runtime = json.loads((extracted / 'qwen/runtime.json').read_bytes())
+            if platform == 'linux-x64':
+                require(binary == sha(config['linux_binary_sha256'], 64), 'Linux binary mismatch')
+            else:
+                runner = {'artifact_id': artifacts['runner']['id'], 'sha256': sha(runtime['sha256'], 64),
+                          'size': positive(runtime['size'], 'runner size')}
+            payloads[platform] = {'archive_sha256': digest, 'binary_sha256': binary,
+                                  'runtime_sha256': locks[0], 'models_sha256': locks[1]}
+    ancestry = None
+    if tag:
+        tip = sha(fetch('git/ref/heads/main')['object']['sha'])
+        ancestry = validate_ancestry(fetch(f'compare/{checkout}...{tip}'),
+                                     checkout_sha=checkout, main_tip_sha=tip)
+    return {'schema': 'native-candidate-evidence-v1', **identity, **version,
+            'ancestry': ancestry, 'artifacts': artifacts, 'platforms': payloads,
+            'mac_runner': runner, 'jobs': jobs,
+            'scope': ['development candidate', 'unsigned', 'unpublished',
+                      'selected macOS inference', 'Linux relocation only',
+                      'Linux runner manifest declared only']}
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Validate native evidence; issue a ledger only when tag is nonempty.')
+    parser.add_argument('--config', required=True, type=Path, help='JSON producer outputs and downloaded archive directory')
+    parser.add_argument('--output', required=True, type=Path, help='new ledger path outside the checkout')
+    args = parser.parse_args()
+    output = args.output.resolve()
+    require(not output.is_relative_to(ROOT.resolve()), 'ledger must be outside checkout')
+    require(not output.exists(), 'output already exists')
+    config = json.loads(args.config.read_text())
+    ledger = collect(config)
+    if config.get('tag'):
+        with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
+            staged = Path(temporary) / 'ledger.json'
+            with staged.open('x') as stream:
+                json.dump(ledger, stream, sort_keys=True, indent=2)
+                stream.write('\n')
+            os.link(staged, output)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (EvidenceError, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(f'Native candidate evidence failed: {error}')
