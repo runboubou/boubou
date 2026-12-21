@@ -249,10 +249,15 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
         atomic_fetch_add_explicit(&markerBuffers, 1, memory_order_relaxed);
     }];
     dispatch_queue_t sampler = dispatch_queue_create("audio-route-probe.sampler", DISPATCH_QUEUE_SERIAL);
+    // Only the main queue owns the engine. Defer notification readback until the
+    // stable running phase, never reenter it during prepare/start/stop.
+    __block BOOL readbackAllowed = NO;
     id observer = [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioEngineConfigurationChangeNotification object:engine queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         (void)note;
         printf("notification host_ticks=%llu\n", (unsigned long long)mach_absolute_time());
-        dispatch_async(sampler, ^{ graphState("notification-state", engine, snapshot); });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (readbackAllowed) graphState("notification-state-deferred", engine, snapshot);
+        });
         fflush(stdout);
     }];
     [engine prepare];
@@ -260,14 +265,12 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     if (!pinned(engine.inputNode.audioUnit, engine.outputNode.audioUnit, inputID, outputID, snapshot)) {
         [[NSNotificationCenter defaultCenter] removeObserver:observer];
         [engine.inputNode removeTapOnBus:0];
-        dispatch_sync(sampler, ^{});
         return 1;
     }
     if (![engine startAndReturnError:&error]) {
         fprintf(stderr, "engine start failed\n");
         [[NSNotificationCenter defaultCenter] removeObserver:observer];
         [engine.inputNode removeTapOnBus:0];
-        dispatch_sync(sampler, ^{});
         return 1;
     }
     graphState("after-start", engine, snapshot);
@@ -275,7 +278,6 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
         [engine stop];
         [[NSNotificationCenter defaultCenter] removeObserver:observer];
         [engine.inputNode removeTapOnBus:0];
-        dispatch_sync(sampler, ^{});
         return 1;
     }
     atomic_store_explicit(&captureEnabled, true, memory_order_release);
@@ -287,7 +289,6 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
         [engine stop];
         [[NSNotificationCenter defaultCenter] removeObserver:observer];
         [engine.inputNode removeTapOnBus:0];
-        dispatch_sync(sampler, ^{});
         return 1;
     }
     tone.frameLength = tone.frameCapacity;
@@ -298,15 +299,23 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     [player play];
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, sampler);
     dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(timer, ^{ graphState("sample", engine, snapshot); markerState(); });
+    // The main queue may be deliberately blocked: sample HAL only here.
+    dispatch_source_set_event_handler(timer, ^{
+        printf("sample-hal host_ticks=%llu census_same=%d\n",
+               (unsigned long long)mach_absolute_time(), sameCensus(snapshot));
+        markerState();
+        fflush(stdout);
+    });
     dispatch_semaphore_t cancelled = dispatch_semaphore_create(0);
     dispatch_source_set_cancel_handler(timer, ^{ dispatch_semaphore_signal(cancelled); });
     dispatch_resume(timer);
+    readbackAllowed = YES;
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(NSTimeInterval)seconds];
     if (delay) [NSThread sleepForTimeInterval:(NSTimeInterval)delay];
     while (until.timeIntervalSinceNow > 0) {
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
     }
+    readbackAllowed = NO;
     dispatch_source_cancel(timer);
     [[NSNotificationCenter defaultCenter] removeObserver:observer];
     dispatch_semaphore_wait(cancelled, DISPATCH_TIME_FOREVER);
