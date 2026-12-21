@@ -34,6 +34,10 @@ def local_module(name):
 actions = local_module("boubou_actions")
 
 
+class _AutomaticOverflow(Exception):
+    pass
+
+
 class _PreparedCreate(NamedTuple):
     # Private settings from the resolved probe, and the exact counted provider body.
     policy: tuple
@@ -501,6 +505,7 @@ def order_replies(unit, link_line=None):
     policy = prepared = live_chat = None
     track_finish = False
     finish_reason = None
+    automatic = False
     mlx = getattr(model, "backend", None) == "mlx"
     token_limit = _public_mlx_token_limits(unit.service) if mlx and link_line is None else None
     local = (mlx or
@@ -529,6 +534,13 @@ def order_replies(unit, link_line=None):
                 else:
                     actions.snapshot(item, is_out_of_band(item.response), CONTEXT_MARK, EVENT_MARK,
                                      link_line is not None)
+                    service = getattr(unit, "service", None)
+                    if (link_line is None and _counting_model(unit) is model
+                            and item.audio is None and item.prefetch_transaction is None
+                            and any(state.runtime_config is item.runtime_config
+                                    and item.response_key in state.pending_response_keys
+                                    for state in getattr(service, "_conns", {}).values())):
+                        item._boubou_automatic_session = item.runtime_config.session.model_copy(deep=True)
                 if token_limit is not None:
                     ordinary = not assisted and item._boubou_action[1] not in ("required", "assisted")
                     token_limit(item, ordinary=ordinary)
@@ -669,6 +681,20 @@ def order_replies(unit, link_line=None):
         # Prompt preparation can outlast the response it belongs to.
         if cancelled():
             return
+        body = None
+        if automatic and "serialize_fn" not in kwargs and "request_fn" not in kwargs:
+            active_chat, _, turn, _ = args
+            body, reserve = actions.preview(model, active_chat, turn.runtime_config, turn.response,
+                                            False, selected=policy)
+            if cancelled():
+                return
+            result = _count_context(model, body)
+            if cancelled():
+                return
+            if message := _context_overflow(result, reserve):
+                raise _AutomaticOverflow(message)
+        if cancelled():
+            return
         if prepared is not None:
             active_chat, _, turn, options = args
             turn = turn.model_copy(update={
@@ -679,9 +705,9 @@ def order_replies(unit, link_line=None):
             tools, choice = policy
             if mlx:
                 return (yield from actions.mlx(model, generate, tools, choice, cancelled, *args, **kwargs))
-            if local and hasattr(model, "_tool_call"):
+            if (local or automatic) and hasattr(model, "_tool_call"):
                 return (yield from actions.responses(model, generate, tools, choice, cancelled, *args,
-                                                     prepared_body=prepared.body if prepared else None, **kwargs))
+                                                     prepared_body=prepared.body if prepared else body, **kwargs))
             if choice in ("assisted", "required"):
                 raise RuntimeError("The selected provider does not support action decisions")
         return (yield from generate(*args, **kwargs))
@@ -694,7 +720,7 @@ def order_replies(unit, link_line=None):
         return guarded
 
     def reply(request):
-        nonlocal model_thread, policy, prepared, live_chat, track_finish, finish_reason
+        nonlocal model_thread, policy, prepared, live_chat, track_finish, finish_reason, automatic
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -725,10 +751,19 @@ def order_replies(unit, link_line=None):
         if isolated:
             retries, provider.max_retries = provider.max_retries, 0
         original_gen_kwargs = None
-        token = _decision_turns.set(getattr(request.runtime_config.session, "decision_turns", False))
+        token = _decision_turns.set(getattr(
+            getattr(request, "_boubou_automatic_session", request.runtime_config.session),
+            "decision_turns", False))
         try:
             runtime = request.runtime_config
             handoff = getattr(request, "_boubou_prepared", None)
+            session = getattr(request, "_boubou_automatic_session", None)
+            automatic = session is not None
+            if automatic:
+                del request._boubou_automatic_session
+                request.runtime_config = runtime.model_copy(update={"session": session})
+            if cancelled():
+                raise RuntimeError("Cancelled before scoring")
             if handoff is None:
                 policy = actions.resolve(request)
             else:
@@ -763,6 +798,12 @@ def order_replies(unit, link_line=None):
                     yield output
             if end is not None and not end.error and finish_reason == "length" and not cancelled():
                 end.status, end.reason = "incomplete", "max_output_tokens"
+        except _AutomaticOverflow as exc:
+            if not cancelled():
+                end = EndOfResponse(response_key=key, cancel_generation=generation,
+                                    turn_id=request.turn_id, turn_revision=request.turn_revision,
+                                    error=str(exc))
+                end._boubou_context_overflow = True
         except Exception:
             end = None
         finally:
@@ -773,6 +814,7 @@ def order_replies(unit, link_line=None):
             if isolated:
                 provider.max_retries = retries
             policy = prepared = live_chat = None
+            automatic = False
             model_thread = None
             model.cancel_scope = scope
         if not stopped.is_set():
@@ -798,6 +840,10 @@ def order_replies(unit, link_line=None):
                 yield from prepare(item)
                 return
             terminal = tuple(prepare(item))
+            if getattr(item, "_boubou_context_overflow", False):
+                for event in terminal:
+                    if isinstance(event, ResponseFailedEvent):
+                        event._boubou_context_overflow = True
             if (terminal and isinstance(terminal[-1], EndOfResponse)) or item.response_key is None or stopped.is_set():
                 yield from terminal
                 return
@@ -891,6 +937,19 @@ def order_replies(unit, link_line=None):
         model.compactor = compact_when_idle
     if isinstance(processor, LMOutputProcessor):
         prepare, processor.process = processor.process, track(prepare_output)
+    service = getattr(unit, "service", None)
+    if service is not None and link_line is None and _counting_model(unit) is model:
+        dispatch_pipeline = service.dispatch_pipeline_event
+
+        def dispatch_with_context_error(conn_id, event):
+            events = dispatch_pipeline(conn_id, event)
+            if isinstance(event, ResponseFailedEvent) and getattr(event, "_boubou_context_overflow", False):
+                for emitted in events:
+                    if emitted.type == "error" and emitted.error.type == "response_failed":
+                        emitted.error.code, emitted.error.param = "input_too_long", "response"
+            return events
+
+        service.dispatch_pipeline_event = dispatch_with_context_error
     model.process, model._generate, voice.process = track(reply), generate_if_current, track(synthesize)
     return local
 
@@ -927,6 +986,21 @@ def keep_startup_voice(dispatch):
 
 # Seconds the Linux runner waits for its model server to count the request an event leads to.
 COUNT_SECONDS = 5
+
+
+def _count_context(model, request):
+    client = model.client
+    return client.count_tokens(**request), client.context_tokens()
+
+
+def _context_overflow(result, reserve):
+    if result is None:
+        return None
+    tokens, context = result
+    if tokens + reserve <= context:
+        return None
+    return (f"The next model request would need {tokens} tokens plus {reserve} for the reply, but the context "
+            f"holds {context}. Send less, delete earlier items or lower max_output_tokens.")
 
 
 class _Preparation(SimpleNamespace):
@@ -1161,23 +1235,17 @@ def fit_context(dispatch):
             return None  # Invalid input. The runner and tool negotiation report it as before.
 
     async def count(model, request):
-        client = model.client
         try:
-            result = await asyncio.wait_for(asyncio.to_thread(
-                lambda: (client.count_tokens(**request), client.context_tokens())), COUNT_SECONDS)
+            result = await asyncio.wait_for(asyncio.to_thread(_count_context, model, request), COUNT_SECONDS)
             return result, None
         except Exception as error:
             return None, error
 
     def overflow(service, raw, param, result, reserve):
-        if result is None:
+        message = _context_overflow(result, reserve)
+        if message is None:
             return None
-        tokens, context = result
-        if tokens + reserve <= context:
-            return None
-        event = service.make_error(
-            f"The next model request would need {tokens} tokens plus {reserve} for the reply, but the context "
-            f"holds {context}. Send less, delete earlier items or lower max_output_tokens.", "invalid_request_error")
+        event = service.make_error(message, "invalid_request_error")
         event.error.code, event.error.param = "input_too_long", param
         if isinstance(raw.get("event_id"), str):
             event.error.event_id = raw["event_id"]
