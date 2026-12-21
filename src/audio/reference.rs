@@ -47,7 +47,8 @@ impl Reference {
         let energy = |pcm: &[i16]| pcm.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>() as f64;
         let frames = mic.as_chunks::<{ FRAME / 2 }>().0;
         let powers: [_; START_FRAMES] = std::array::from_fn(|i| energy(&frames[i]));
-        let mut best = ECHO_CORRELATION * powers.iter().sum::<f64>();
+        let total = powers.iter().sum::<f64>();
+        let mut best = ECHO_CORRELATION * total;
         let mut echo = 0;
         for window in self.0.windows(ONSET).rev() {
             let speaker = window.as_chunks::<{ FRAME / 2 }>().0;
@@ -64,11 +65,12 @@ impl Reference {
             let score = scores.iter().sum::<f64>();
             if score.abs() > best {
                 best = score.abs();
-                // At the best delay, don't count the same echo twice. A different
-                // voice may already have started in the last few frames.
+                // A mixed frame can be a word's first syllable. Trim only through
+                // frames as correlated as the whole onset or mostly echo (r² >= 0.5).
+                let cutoff = (best / total).min(std::f64::consts::FRAC_1_SQRT_2);
                 echo = (0..START_FRAMES)
-                    .rfind(|&i| scores[i] * score.signum() > ECHO_CORRELATION * powers[i])
-                    .map_or(0, |i| i + 1);
+                    .rfind(|&i| powers[i] > 0.0 && scores[i] * score.signum() >= cutoff * powers[i])
+                    .map_or(1, |i| i + 1);
             }
         }
         echo

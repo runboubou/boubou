@@ -304,10 +304,16 @@ fn queued_echo_keeps_playing_and_a_short_interruption_gets_through() {
     device.enqueue(&[7; 480]).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let mut reference = Reference::new();
-    // A 400 Hz reply and an independent 1 kHz voice. Model the small residual
-    // left in the microphone by echo cancellation when the second voice starts.
+    // A 400 Hz reply and an independent 1 kHz voice. The residual echo is
+    // slightly stronger in the first frame of the interruption.
     let tone = |i: usize, period: usize| if i % period < period / 2 { 2000 } else { -2000 };
     let speaker: Vec<i16> = (0..240).map(|i| tone(i, 60)).collect();
+    let interruption: Vec<_> = (0..5 * FRAME)
+        .map(|i| {
+            let gain = if i < FRAME { 4 } else { 3 };
+            tone(i, 16) - gain * tone(i, 40) / 10
+        })
+        .collect();
     let mut controls = script(|pass| {
         match pass {
             0 | 1 => {
@@ -316,17 +322,15 @@ fn queued_echo_keeps_playing_and_a_short_interruption_gets_through() {
                 let at = Instant::now();
                 // The short interruption starts off the original five-frame boundary.
                 let count = if pass == 0 { 11 } else { 5 };
-                for _ in 0..count {
+                for block in 0..count {
                     reference.render(&speaker);
                     reference.render(&speaker);
                     let mut f = frame(at, 0);
-                    for (i, s) in f.samples.iter_mut().enumerate() {
-                        let echo = -tone(i, 40);
-                        *s = if pass == 0 {
-                            echo
-                        } else {
-                            3 * echo / 10 + tone(i, 16)
-                        };
+                    if pass == 0 {
+                        f.samples = (0..FRAME).map(|i| -tone(i, 40)).collect();
+                    } else {
+                        f.samples
+                            .copy_from_slice(&interruption[block * FRAME..][..FRAME]);
                     }
                     f.playback = Some(Box::new(reference.clone()));
                     tx.send(CaptureFrame::Samples(f)).unwrap();
@@ -348,9 +352,6 @@ fn queued_echo_keeps_playing_and_a_short_interruption_gets_through() {
     .unwrap();
     let log = log.borrow();
     assert_eq!(log.interrupted, 1);
-    let interruption: Vec<_> = (0..5 * FRAME)
-        .map(|i| tone(i, 16) - 3 * tone(i, 40) / 10)
-        .collect();
     assert_eq!(log.appended, interruption, "exclude the rejected lead-in");
 }
 
