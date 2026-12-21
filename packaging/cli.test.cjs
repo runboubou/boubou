@@ -46,25 +46,26 @@ if (args[0] === "view") {
 } else throw new Error("Unexpected npm command: " + args.join(" "));
 `;
 
-function binaryOf(root) { return path.join(root, "node_modules", platform, "boubou"); }
+function binaryOf(root, platformPackage = platform) { return path.join(root, "node_modules", platformPackage, "boubou"); }
 
-async function packageAt(root, version, nativeVersion = version) {
-  await fs.mkdir(path.dirname(binaryOf(root)), { recursive: true });
+async function packageAt(root, version, nativeVersion = version, platformPackage = platform) {
+  const binary = binaryOf(root, platformPackage);
+  await fs.mkdir(path.dirname(binary), { recursive: true });
   await fs.copyFile(launcher, path.join(root, "cli.cjs"));
   await fs.writeFile(path.join(root, "package.json"), JSON.stringify({ name: "boubou", version }));
-  await fs.writeFile(path.join(path.dirname(binaryOf(root)), "package.json"), JSON.stringify({ name: platform, version: nativeVersion }));
-  await fs.writeFile(binaryOf(root), native, { mode: 0o755 });
+  await fs.writeFile(path.join(path.dirname(binary), "package.json"), JSON.stringify({ name: platformPackage, version: nativeVersion }));
+  await fs.writeFile(binary, native, { mode: 0o755 });
 }
 
-async function fixture(t, version = "0.1.0-beta.10") {
+async function fixture(t, version = "0.1.0-beta.10", platformPackage = platform) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "boubou-cli-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const original = path.join(root, "original");
   const newer = path.join(root, "newer");
   const bin = path.join(root, "bin");
   const cache = path.join(root, "cache");
-  await packageAt(original, version);
-  await packageAt(newer, "0.1.0-beta.11");
+  await packageAt(original, version, version, platformPackage);
+  await packageAt(newer, "0.1.0-beta.11", undefined, platformPackage);
   await fs.mkdir(bin);
   await fs.writeFile(path.join(bin, "npm"), npm, { mode: 0o755 });
   const env = { ...process.env };
@@ -197,6 +198,21 @@ test("inspecting a voice skips npm and leaves the cache untouched", async (t) =>
   // Listing the library still checks for updates.
   assert.equal(result(await f.run(["--voices-dir", folder, "voices", "--json"])).version, "0.1.0-beta.11");
   assert.deepEqual((await f.calls()).map((args) => args[0]), ["view", "install"]);
+});
+
+test("packaged macOS devices runs without npm or writing a check stamp", async (t) => {
+  const f = await fixture(t, "0.1.0-beta.10", "boubou-darwin-arm64");
+  // Exercise the real packaged launcher on Linux CI without running a macOS binary.
+  const preload = path.join(f.root, "darwin.cjs");
+  await fs.writeFile(preload, `
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    Object.defineProperty(process, "arch", { value: "arm64" });
+  `);
+  const args = ["--cache-dir", f.cache, `--voices-dir=${path.join(f.root, "voices")}`, "devices"];
+  assert.deepEqual(result(await f.start(args, { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }).done),
+    { version: "0.1.0-beta.10", args, noCheck: "1" });
+  assert.deepEqual(await f.calls(), []);
+  await assert.rejects(fs.stat(path.join(f.cache, "npm", "checked")), { code: "ENOENT" });
 });
 
 // Runs the launcher on a pseudo-terminal through Python's pty module, typing `input`.

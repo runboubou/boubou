@@ -139,7 +139,8 @@ async function selectPackage() {
   }
   // A previously updated launcher owns all future checks, including fixes to this updater.
   if (selected.directory !== __dirname) return { ...selected, checked: false };
-  const inspecting = voiceArgs[0] === "voices" && voiceArgs.some((arg) => arg === "--inspect" || arg.startsWith("--inspect="));
+  const inspecting = (voiceArgs[0] === "voices" && voiceArgs.some((arg) => arg === "--inspect" || arg.startsWith("--inspect=")))
+    || (process.platform === "darwin" && voiceArgs[0] === "devices");
   // A service never updates, even when nobody is there to be asked.
   const service = serveApis || (commandArgs[0] === "serve" && commandArgs.includes("--headless"));
   if (process.env.BOUBOU_NO_UPDATE_CHECK || process.env.npm_config_offline === "true" || args.includes("--offline") || commandArgs[0] === "doctor" || inspecting || service) return selected;
