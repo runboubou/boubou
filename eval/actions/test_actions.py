@@ -323,17 +323,51 @@ class HistoryCLI(unittest.TestCase):
                 self.assertTrue(metrics["incomplete"])
                 self.assertTrue(metrics["negative_failure"])
 
+    def test_proposal_counts_new_calls_even_when_sibling_item_ids_collide(self):
+        reply = self.message("Hi!")
+        for arguments in ("{}", '{"room":"lounge","room":"studio"}'):
+            follow = self.call("follow", arguments, id=reply["id"])
+            for call_index, output in enumerate(([follow, reply], [reply, follow])):
+                with self.subTest(arguments=arguments, call_index=call_index):
+                    pooled, reports = self.scored("proposal", [
+                        self.proposal("f_done_hello", output=output),
+                        self.proposal("f_fresh_follow", output=output),
+                    ])
+                    self.assertEqual(pooled["negative_call"], (1, 10))
+                    negative = reports["f_done_hello"]["metrics"]
+                    self.assertTrue(negative["incomplete"])
+                    self.assertTrue(negative["negative_call"])
+                    self.assertTrue(negative["negative_failure"])
+                    request = reports["f_fresh_follow"]["metrics"]
+                    self.assertTrue(request["incomplete"])
+                    self.assertTrue(request["miss"])
+                    self.assertFalse(request["exact_call"])
+
+    def test_proposal_deduplicates_call_ids_without_clean_credit(self):
+        follow = self.call("follow", "{}")
+        output = [follow, dict(follow, id="item_duplicate_call")]
+        pooled, reports = self.scored("proposal", [
+            self.proposal("f_done_hello", output=output),
+            self.proposal("f_fresh_follow", output=output),
+        ])
+        self.assertEqual(pooled["negative_call"], (1, 10))
+        self.assertTrue(reports["f_done_hello"]["metrics"]["incomplete"])
+        request = reports["f_fresh_follow"]["metrics"]
+        self.assertTrue(request["incomplete"])
+        self.assertFalse(request["wrong_function"])
+        self.assertFalse(request["exact_call"])
+
     def test_proposal_requires_matching_final_output_and_reviewed_clarification(self):
-        reply = [self.message("Hi!")]
         follow = [self.call("follow", "{}")]
         rows = [
-            self.proposal("f_done_hello", done=self.done(id="resp_other", output=reply)),
+            self.proposal("f_done_hello", done=self.done(id="resp_other", output=follow)),
             self.proposal("f_done_say", status="failed", done=self.done(output=follow)),
-            self.proposal("f_done_morning", done=self.done(status="incomplete", output=reply)),
-            self.proposal("f_done_ok", done=self.done(status="failed", output=reply)),
+            self.proposal("f_done_morning", done=self.done(status="incomplete", output=follow)),
+            self.proposal("f_done_ok", done=self.done(status="failed", output=follow)),
             self.proposal("f_fresh_hello", done=self.done()),
-            self.proposal("f_words_hello", done=self.done(status="cancelled", output=reply)),
+            self.proposal("f_words_hello", done=self.done(status="cancelled", output=follow)),
             self.proposal("room_done_yes", done=None),
+            self.proposal("f_fresh_follow", status="failed", done=self.done(output=follow)),
             self.proposal("parcel_done_ambiguous", output=[self.message("Which Kim?")]),
             self.proposal("room_done_change", output=[
                 self.call("talk", '{"room":"lounge","room":"studio"}')]),
@@ -341,12 +375,19 @@ class HistoryCLI(unittest.TestCase):
             self.proposal("parcel_done_locate", "locate", {"parcel": "green", "move": False}),
         ]
         pooled, reports = self.scored("proposal", rows)
-        self.assertEqual(pooled["negative_call"], (0, 10))
+        self.assertEqual(pooled["negative_call"], (1, 10))
         self.assertEqual(pooled["negative_failure"], (10, 10))
         self.assertEqual(pooled["clarified"], (0, 1))
         self.assertEqual(pooled["exact_argument_call"], (0, 4))
-        for row in rows[:7]:
+        for row in rows[:8]:
             self.assertTrue(reports[row["id"]]["metrics"]["incomplete"], row["id"])
+        for row in rows[:7]:
+            report = reports[row["id"]]
+            self.assertEqual(report["metrics"]["negative_call"], row["id"] == "f_done_say", row["id"])
+        self.assertEqual(reports["f_done_say"]["status"], "failed")
+        request = reports["f_fresh_follow"]["metrics"]
+        self.assertTrue(request["miss"])
+        self.assertFalse(request["exact_call"])
         for row in rows[-3:]:
             self.assertFalse(reports[row["id"]]["metrics"]["wrong_function"], row["id"])
 

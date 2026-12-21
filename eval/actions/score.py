@@ -113,10 +113,9 @@ def finite_json_number(value):
 
 
 def history_evidence(case, row, stage):
-    if row.get("status") != "completed":
-        return {}
+    complete = row.get("status") == "completed"
     if stage == "route":
-        if ("route" in row and (row["route"] is None or row["route"] in case["offered"])
+        if (complete and "route" in row and (row["route"] is None or row["route"] in case["offered"])
                 and finite(row.get("score")) and finite(row.get("threshold"))
                 and nonblank(row.get("checkpoint"))):
             return row
@@ -136,15 +135,16 @@ def history_evidence(case, row, stage):
     seen_calls = {item["call_id"] for item in case["prefix"] if item["type"] == "function_call"}
     seen_items = set()
     calls, text = [], []
-    complete = True
     for item in output:
         if not isinstance(item, dict) or item.get("status") != "completed":
             complete = False
             continue
         item_id = item.get("id")
-        if not nonblank(item_id) or item_id in seen_items:
+        if not nonblank(item_id):
             complete = False
             continue
+        # A duplicate item ID invalidates the trial, not the evidence for a new call ID.
+        complete &= item_id not in seen_items
         seen_items.add(item_id)
 
         if item.get("type") == "function_call":
