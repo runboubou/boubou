@@ -12,6 +12,7 @@ import zipfile
 import zlib
 
 from check_windows_installer import APP, PACKAGE, run_uninstaller, stage, verify_file, verify_receipt
+import pair
 
 VERSION = "1.2.3-beta.4"
 MANIFEST = f"""<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
@@ -75,12 +76,18 @@ class Fixture:
         "[Content_Types].xml": b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
     }
 
-    def __init__(self, path):
+    def __init__(self, path, version=VERSION, app=None):
         self.scratch = Path(path).resolve()
+        self.version = version
+        self.app = self.app if app is None else app
+        self.entries = dict(self.entries)
+        self.entries[self.app_member] = self.app
+        for name in (self.nuspec, self.sq_version):
+            self.entries[name] = self.entries[name].replace(VERSION.encode(), version.encode())
         output = self.scratch / "pack"
         output.mkdir()
         self.setup = output / f"{PACKAGE}-win-Setup.exe"
-        self.package = output / f"{PACKAGE}-{VERSION}-full.nupkg"
+        self.package = output / f"{PACKAGE}-{version}-full.nupkg"
 
     def pack(self, entries):
         with zipfile.ZipFile(self.package, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -102,7 +109,7 @@ class Fixture:
 
     def inventory(self):
         with patch.object(stage, "UPDATE_SHA256", digest(self.update)):
-            return stage.write_inventory(self.setup, self.package, self.scratch, VERSION, digest(self.app))
+            return stage.write_inventory(self.setup, self.package, self.scratch, self.version, digest(self.app))
 
     def install(self):
         self.pack(self.entries.items())
@@ -424,6 +431,126 @@ class Receipt(unittest.TestCase):
         ]:
             with self.subTest(corrupt=corrupt), self.assertRaisesRegex(AssertionError, key):
                 verify_receipt((fields | {key: corrupt}).get, root, exe, update, VERSION)
+
+
+class Pair(unittest.TestCase):
+    def make_pair(self, root):
+        fixtures = []
+        for slot, version, tag in zip(pair.SLOTS, pair.VERSIONS, (7, 8)):
+            directory = Path(root) / slot
+            directory.mkdir()
+            fixture = Fixture(directory, version, pe_image(tag=tag))
+            fixture.pack(fixture.entries.items())
+            fixture.bundle()
+            fixture.inventory()
+            fixtures.append(fixture)
+        receipts = [{"version": f.version, "sha256": digest(f.app)} for f in fixtures]
+        return fixtures, receipts
+
+    def test_valid_pair_and_wrong_receipt_order(self):
+        with TemporaryDirectory() as root, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
+            fixtures, receipts = self.make_pair(root)
+            records = pair.verify_pair(Path(root), receipts)
+            self.assertEqual(records[0]["files"]["updater-uninstaller"]["sha256"],
+                             records[1]["files"]["updater-uninstaller"]["sha256"])
+            for bad in ([receipts[1], receipts[0]], [receipts[0], receipts[0]]):
+                with self.assertRaises(AssertionError):
+                    pair.verify_pair(Path(root), bad)
+
+    def test_bad_manifests_and_wrong_compiler_output(self):
+        with TemporaryDirectory() as root, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
+            fixtures, receipts = self.make_pair(root)
+            for fixture in fixtures:
+                for name in (fixture.nuspec, fixture.sq_version):
+                    for old, new in ((PACKAGE.encode(), b"WrongPackage"),
+                                     (f"velopack.{PACKAGE}".encode(), b"wrong.aumid"),
+                                     (fixture.version.encode(), b"0.0.1-old")):
+                        with self.subTest(slot=fixture.version, name=name, old=old):
+                            entries = fixture.entries | {name: fixture.entries[name].replace(old, new)}
+                            fixture.pack(entries.items())
+                            fixture.bundle()
+                            with self.assertRaises(AssertionError):
+                                pair.verify_pair(Path(root), receipts)
+                fixture.pack(fixture.entries.items())
+                fixture.bundle()
+            a, b = fixtures
+            b.pack((b.entries | {b.app_member: a.app}).items())
+            b.bundle()
+            stage.write_inventory(b.setup, b.package, b.scratch, b.version, digest(a.app))
+            with self.assertRaisesRegex(AssertionError, "differs from its input"):
+                pair.verify_pair(Path(root), receipts)
+
+    def test_exchanged_and_altered_files_are_rejected_without_rewriting_inventory(self):
+        with TemporaryDirectory() as root, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
+            fixtures, receipts = self.make_pair(root)
+            a, b = fixtures
+            for attr in ("package", "setup"):
+                left, right = getattr(a, attr), getattr(b, attr)
+                original = left.read_bytes()
+                left.write_bytes(right.read_bytes())
+                before = (a.scratch / stage.INVENTORY).read_bytes()
+                with self.assertRaises((AssertionError, zipfile.BadZipFile)):
+                    pair.verify_pair(Path(root), receipts)
+                self.assertEqual((a.scratch / stage.INVENTORY).read_bytes(), before)
+                left.write_bytes(original)
+            report = a.scratch / stage.INVENTORY
+            original = report.read_bytes()
+            for bad in ((b.scratch / stage.INVENTORY).read_bytes(), b"broken",
+                        original.replace(b"current/boubou-desktop.exe", b"current/other.exe"),
+                        original.replace(receipts[0]["sha256"].encode(), b"0" * 64),
+                        original.replace(b'"pe_machine": 34404', b'"pe_machine": 332')):
+                report.write_bytes(bad)
+                with self.assertRaises(AssertionError):
+                    pair.verify_pair(Path(root), receipts)
+                self.assertEqual(report.read_bytes(), bad)
+            report.unlink()
+            with self.assertRaises(FileNotFoundError):
+                pair.verify_pair(Path(root), receipts)
+            report.write_bytes(original)
+            data = bytearray(a.setup.read_bytes())
+            data[0x205] ^= 1
+            a.setup.write_bytes(data)
+            with self.assertRaises(AssertionError):
+                pair.verify_pair(Path(root), receipts)
+
+    def test_fixture_rejects_signed_payload_roles(self):
+        with TemporaryDirectory() as root, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
+            fixtures, receipts = self.make_pair(root)
+            fixture = fixtures[0]
+            for member in (fixture.app_member, fixture.update_member, fixture.stub_member):
+                signed = pe_image(certificate=True, tag=1)
+                fixture.pack((fixture.entries | {member: signed}).items())
+                fixture.bundle()
+                with self.assertRaises(AssertionError):
+                    pair.verify_pair(Path(root), receipts)
+            fixture.pack(fixture.entries.items())
+            fixture.bundle()
+            image = bytearray(fixture.setup.read_bytes())
+            struct.pack_into("<II", image, 0x98 + 112 + 32, 1024, 16)
+            fixture.setup.write_bytes(image)
+            with self.assertRaises(AssertionError):
+                pair.verify_pair(Path(root), receipts)
+
+    def test_rewrites_real_repository_templates(self):
+        manifest = (stage.ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        lock = (stage.ROOT / "Cargo.lock").read_text(encoding="utf-8")
+        with TemporaryDirectory() as folder:
+            pair.set_fixture_version(Path(folder), manifest, lock, pair.VERSIONS[0])
+
+    def test_scoped_version_rewrite(self):
+        manifest = '[package]\nname = "boubou"\nversion = "1.0.0"\n\n[workspace]\nmembers = []\n'
+        lock = ('version = 4\n\n[[package]]\nname = "boubou"\nversion = "1.0.0"\n'
+                '\n[[package]]\nname = "unrelated"\nversion = "1.0.0"\n')
+        with TemporaryDirectory() as folder:
+            source = Path(folder)
+            pair.set_fixture_version(source, manifest, lock, pair.VERSIONS[0])
+            self.assertIn('name = "unrelated"\nversion = "1.0.0"',
+                          (source / "Cargo.lock").read_text())
+            for bad in (lock.replace('name = "boubou"', 'name = "missing"'),
+                        lock + '\n[[package]]\nname = "boubou"\nversion = "1.0.0"\n',
+                        lock.replace('version = "1.0.0"', 'version = "1.0.1"', 1)):
+                with self.assertRaises(AssertionError):
+                    pair.set_fixture_version(source, manifest, bad, pair.VERSIONS[0])
 
 
 if __name__ == "__main__":

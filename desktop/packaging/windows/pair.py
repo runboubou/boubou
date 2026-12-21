@@ -1,0 +1,160 @@
+"""Build and inspect two disposable, unsigned Windows Setup fixtures; never install them."""
+
+import copy
+import json
+import mmap
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+import zipfile
+
+import stage
+
+VERSIONS = ("0.0.10-boubouproof", "0.0.11-boubouproof")
+SLOTS = ("A", "B")
+TARGET = "x86_64-pc-windows-msvc"
+
+
+def export_source(scratch):
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=stage.ROOT, check=True,
+                            capture_output=True, text=True, timeout=15).stdout.strip()
+    stage.require(re.fullmatch(r"[0-9a-f]{40,64}", commit), "Invalid commit identity")
+    archive = scratch / "source.zip"
+    with archive.open("wb") as out:
+        subprocess.run(["git", "archive", "--format=zip", "-0", commit], cwd=stage.ROOT,
+                       stdout=out, check=True, timeout=120)
+    source = scratch / "src"
+    source.mkdir()
+    with zipfile.ZipFile(archive) as contents:
+        contents.extractall(source)
+    return source, commit
+
+
+def set_fixture_version(source, manifest_template, lock_template, version):
+    manifest = tomllib.loads(manifest_template)
+    lock = tomllib.loads(lock_template)
+    stage.require(manifest["package"]["name"] == "boubou", "Unexpected root package")
+    original = manifest["package"]["version"]
+    local = [p for p in lock["package"] if p["name"] == "boubou" and "source" not in p]
+    stage.require(len(local) == 1 and local[0]["version"] == original,
+                  "Expected one matching local lock package")
+    # Restrict substitutions to the root package table and the selected lock entry.
+    pattern = r'(?m)^\[package\]\s*\n(?:(?!\[).*(?:\n|$))*'
+    tables = list(re.finditer(pattern, manifest_template))
+    stage.require(len(tables) == 1, "Expected one root package table")
+    def replace_version(text):
+        updated, count = re.subn(r'(?m)^(version\s*=\s*)"[^"]*"',
+                                 lambda m: m.group(1) + json.dumps(version), text)
+        stage.require(count == 1, "Expected one package version")
+        return updated
+    table = tables[0]
+    updated_manifest = (manifest_template[:table.start()] + replace_version(table.group())
+                        + manifest_template[table.end():])
+    blocks = list(re.finditer(r'(?ms)^\[\[package\]\]\s*\n.*?(?=^\[\[package\]\]|\Z)', lock_template))
+    matching = [m for m in blocks if (lambda p: p.get("name") == "boubou" and "source" not in p)(
+        tomllib.loads(m.group())["package"][0])]
+    stage.require(len(matching) == 1, "Expected one local lock package")
+    block = matching[0]
+    updated_lock = lock_template[:block.start()] + replace_version(block.group()) + lock_template[block.end():]
+    expected_manifest, expected_lock = copy.deepcopy(manifest), copy.deepcopy(lock)
+    expected_manifest["package"]["version"] = version
+    next(p for p in expected_lock["package"] if p["name"] == "boubou" and "source" not in p)["version"] = version
+    stage.require(tomllib.loads(updated_manifest) == expected_manifest and tomllib.loads(updated_lock) == expected_lock,
+                  "Version rewrite changed other metadata")
+    (source / "Cargo.toml").write_text(updated_manifest, encoding="utf-8", newline="\n")
+    (source / "Cargo.lock").write_text(updated_lock, encoding="utf-8", newline="\n")
+
+
+def build_desktop(source, target, version, other_version):
+    env = os.environ.copy()
+    env.update(CARGO_BUILD_BUILD_DIR=str(target), RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="",
+               CARGO_PROFILE_DEV_DEBUG="0")
+    result = subprocess.run(["cargo", "build", "--frozen", "--target", TARGET, "--target-dir", str(target),
+                             "-p", f"boubou@{version}", "--bin", "boubou-desktop",
+                             "--message-format=json-render-diagnostics"],
+                            cwd=source, env=env, stdout=subprocess.PIPE, text=True, timeout=420)
+    exe = target / TARGET / "debug" / stage.APP
+    artifacts = []
+    for line in result.stdout.splitlines():
+        message = json.loads(line)
+        if message.get("reason") == "compiler-message":
+            print(message.get("message", {}).get("rendered") or "", end="", file=sys.stderr)
+        if (message.get("reason") == "compiler-artifact" and
+                Path(message.get("manifest_path", "")).resolve() == (source / "Cargo.toml").resolve() and
+                message.get("target", {}).get("name") == "boubou-desktop" and
+                message.get("target", {}).get("kind") == ["bin"] and
+                not message.get("profile", {}).get("test")):
+            artifacts.append(message)
+    result.check_returncode()
+    stage.require(len(artifacts) == 1, "Expected exactly one desktop compiler artifact")
+    artifact = artifacts[0]
+    stage.require(artifact.get("fresh") is False and artifact.get("executable") and
+                  Path(artifact["executable"]).resolve() == exe.resolve() and
+                  artifact["package_id"].endswith(f"#boubou@{version}"),
+                  "Unexpected desktop compiler artifact")
+    with exe.open("rb") as file:
+        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            stage.require(data.find(version.encode()) >= 0 and data.find(other_version.encode()) < 0,
+                          "Desktop version literals differ from build")
+    return {"version": version, "sha256": stage.digest_file(exe)}
+
+
+def build_pair(scratch):
+    source, commit = export_source(scratch)
+    manifest = (source / "Cargo.toml").read_text(encoding="utf-8")
+    lock = (source / "Cargo.lock").read_text(encoding="utf-8")
+    tool = stage.prepare_tool(scratch)
+    receipts = []
+    for slot, version, other in zip(SLOTS, VERSIONS, reversed(VERSIONS)):
+        set_fixture_version(source, manifest, lock, version)
+        receipt = build_desktop(source, scratch / "target", version, other)
+        directory = scratch / slot
+        directory.mkdir()
+        stage.pack(scratch / "target" / TARGET / "debug" / stage.APP, directory, version=version, tool=tool)
+        receipts.append(receipt)
+    return commit, receipts
+
+
+def verify_pair(scratch, receipts):
+    stage.require(len(receipts) == 2 and [r["version"] for r in receipts] == list(VERSIONS),
+                  "Unexpected fixture versions")
+    stage.require(tuple(int(v.split("-", 1)[0].split(".")[-1]) for v in VERSIONS) == (10, 11),
+                  "Expected ordered fixture versions")
+    records = []
+    for slot, version, receipt in zip(SLOTS, VERSIONS, receipts):
+        directory = scratch / slot
+        setup = directory / "pack" / stage.SETUP
+        package = directory / "pack" / f"{stage.PACKAGE}-{version}-full.nupkg"
+        inventory = stage.payload_inventory(setup, package, directory, version, receipt["sha256"])
+        stage.require((directory / stage.INVENTORY).read_bytes() == stage.inventory_bytes(inventory),
+                      "Inventory differs from inspected payload")
+        for role in ("setup", "desktop", "updater-uninstaller", "launcher-stub"):
+            stage.require(not inventory["files"][role]["embedded_certificate_present"],
+                          f"Expected unsigned {role}")
+        records.append(inventory)
+    for role in ("desktop", "full-package", "setup"):
+        stage.require(records[0]["files"][role]["sha256"] != records[1]["files"][role]["sha256"],
+                      f"Expected distinct {role} fixtures")
+    return records
+
+
+def main():
+    root = os.environ["RUNNER_TEMP"]
+    with tempfile.TemporaryDirectory(prefix="bp-", dir=root) as folder:
+        scratch = Path(folder).resolve()
+        stage.require(len(str(scratch)) <= 100, "RUNNER_TEMP path is too long for Windows builds")
+        commit, receipts = build_pair(scratch)
+        records = verify_pair(scratch, receipts)
+        print(f"source commit: {commit}")
+        for slot, record in zip(SLOTS, records):
+            print(f"{slot}: {record['version']}")
+            for role in ("desktop", "full-package", "setup"):
+                print(f"  {role}: {record['files'][role]['sha256']}")
+
+
+if __name__ == "__main__":
+    main()
