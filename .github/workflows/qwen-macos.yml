@@ -23,6 +23,10 @@ on:
         description: Run model acceptance on native CLI archives without npm
         type: boolean
         default: false
+      linux_cold_pocket:
+        description: Verify cold Linux native Pocket runtime and offline restart
+        type: boolean
+        default: false
       native_candidate_tag:
         description: Intended Cargo version tag for a fresh main candidate ledger
         type: string
@@ -87,7 +91,12 @@ jobs:
           SPEECH: ${{ inputs.speech_only == true }}
           COMBINED: ${{ inputs.speech_transcription == true }}
           TAG: ${{ github.event.inputs.native_candidate_tag }}
+          COLD: ${{ inputs.linux_cold_pocket == true }}
         run: |
+          if [ "$COLD" = true ] && { [ "$NATIVE" != true ] || [ -n "$TAG" ]; }; then
+            echo "linux_cold_pocket requires native=true and no candidate tag" >&2
+            exit 1
+          fi
           if [ "$NATIVE" = true ] && { [ "$REUSE" = true ] || [ "$WHISPER" = true ] || [ "$SPEECH" = true ] || [ "$COMBINED" = true ]; }; then
             echo "native cannot be combined with reuse, whisper_only, speech_only or speech_transcription" >&2
             exit 1
@@ -350,10 +359,10 @@ jobs:
           path: ${{ runner.temp }}/qwen/runner.tar.gz
 
   native_cli:
-    needs: candidate
+    needs: [candidate, linux]
     if: needs.candidate.outputs.format != 'npm'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: ${{ inputs.linux_cold_pocket == true && matrix.platform == 'linux-x64' && 60 || 5 }}
     strategy:
       matrix:
         include:
@@ -385,12 +394,34 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           LOCKS: ${{ needs.candidate.outputs[format('{0}-locks', matrix.platform)] }}
           VERSION: ${{ needs.candidate.outputs.version }}
+          COLD: ${{ github.event_name == 'workflow_dispatch' && inputs.linux_cold_pocket == true && matrix.platform == 'linux-x64' }}
+          HOSTED: ${{ runner.environment }}
+          ARCHIVE_SHA: ${{ needs.candidate.outputs.linux-x64-sha256 }}
+          BINARY_SHA: ${{ needs.linux.outputs.binary-sha256 }}
         run: |
           set -euo pipefail
           version="$VERSION"
           read -r runtime models <<< "$LOCKS"
-          python3 -B packaging/qwen/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$version-$PLATFORM.tar.gz" \
-            --manifest-sha256 "$runtime" "$models"
+          archive="$RUNNER_TEMP/native/boubou-$version-$PLATFORM.tar.gz"
+          extra=()
+          if [ "$COLD" = true ]; then
+            test "$HOSTED" = github-hosted
+            test "$(uname -m)" = x86_64
+            . /etc/os-release
+            test "$ID" = ubuntu && test "$VERSION_ID" = 24.04
+            test ! -e /proc/driver/nvidia && test ! -e /dev/nvidiactl
+            test "$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')" -ge 12582912
+            extra=(--archive-sha256 "$ARCHIVE_SHA" --binary-sha256 "$BINARY_SHA" --cold-linux-pocket)
+          fi
+          python3 -B packaging/qwen/smoke_native_cli.py "$archive" \
+            --manifest-sha256 "$runtime" "$models" "${extra[@]}"
+          if [ "$COLD" = true ]; then
+            {
+              echo '### Linux native cold Pocket and offline restart passed'
+              printf 'Commit: `%s`  \nArchive SHA-256: `%s`  \nBinary SHA-256: `%s`  \nRuntime manifest SHA-256: `%s`  \nModels manifest SHA-256: `%s`  \n' "$GITHUB_SHA" "$ARCHIVE_SHA" "$BINARY_SHA" "$runtime" "$models"
+              python3 -c 'import json; r=json.load(open("packaging/qwen/runner-linux-x64.json")); print("Runner URL: `%s`  \nRunner SHA-256: `%s`  \nRunner tree SHA-256: `%s`  \nPlatform: Ubuntu 24.04 x86-64  \nProfile: `pocket-tts:english_2026-10`" % (r["url"], r["sha256"], r["tree_sha256"]))'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   whisper_acceptance:
     needs: candidate
