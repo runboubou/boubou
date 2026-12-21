@@ -3,7 +3,7 @@
 //! removing it; then the choice belongs to Windows settings.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io, mem,
     path::PathBuf,
     ptr,
@@ -55,7 +55,14 @@ impl Keys {
             .create(true)
             .truncate(false)
             .open(folder.join("startup.lock"))?;
-        file.lock()?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                crate::trace("startup.lock.contended", format_args!(""));
+                file.lock()?;
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
         Ok(file)
     }
 }

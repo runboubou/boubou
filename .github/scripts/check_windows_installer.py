@@ -250,22 +250,33 @@ def check(setup, version, app_sha256, manifest_sha256, root, shortcut, scratch, 
         # A live sibling is not using the installed command, even if Run still points there.
         installed_command = (f'"{exe}"', reg.REG_SZ)
         smoke.restore(run, name, installed_command)
+        trace = scratch / "startup-lock.stderr"
         waiting_hook = None
         try:
             with startup_lock_held(scratch, env, smoke.wait):
-                waiting_hook = smoke.start(exe, env, "--veloapp-uninstall", version)
-                try:
-                    waiting_hook.communicate(timeout=2)
-                except subprocess.TimeoutExpired:
-                    require(smoke.value(run, name) == installed_command,
-                            "Uninstall hook changed Run while startup.lock was held")
-                else:
-                    raise AssertionError("Uninstall hook did not wait for the other startup writer")
-            uninstall_hook_result(waiting_hook)
+                # Give the GUI process an explicit stderr handle. The trace is emitted only
+                # after its nonblocking lock attempt reports contention.
+                with trace.open("wb") as stderr:
+                    waiting_hook = subprocess.Popen(
+                        [exe, "--veloapp-uninstall", version], env=dict(env, BOUBOU_TRACE="1"),
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
+                    )
+
+                def contended():
+                    require(waiting_hook.poll() is None, "Uninstall hook exited before lock release")
+                    return b"] startup.lock.contended \r\n" in trace.read_bytes()
+
+                smoke.wait(contended, "the uninstall hook to contend for startup.lock", 10)
+                require(smoke.value(run, name) == installed_command,
+                        "Uninstall hook changed Run while startup.lock was held")
+            require(waiting_hook.communicate(timeout=10) == (b"", None) and waiting_hook.returncode == 0,
+                    "Uninstall hook did not exit successfully after lock release")
         finally:
-            if waiting_hook is not None and waiting_hook.poll() is None:
-                waiting_hook.kill()
-                waiting_hook.communicate(timeout=5)
+            if waiting_hook is not None:
+                if waiting_hook.poll() is None:
+                    waiting_hook.kill()
+                    waiting_hook.wait(timeout=5)
+                waiting_hook.stdout.close()
         require(smoke.value(run, name) is None and smoke.value(APPROVED, name) == disabled
                 and smoke.value(own, smoke.OFFERED) == (1, reg.REG_DWORD),
                 "Uninstall hook did not remove only the installed command while the sibling ran")
