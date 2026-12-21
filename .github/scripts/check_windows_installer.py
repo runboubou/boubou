@@ -1,5 +1,6 @@
 """Exercise the unsigned per-user Setup on a disposable Windows CI runner."""
 
+import argparse
 from contextlib import chdir, contextmanager
 import ctypes
 from ctypes import wintypes
@@ -227,6 +228,9 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
     try:
         for key, entry in settings:
             smoke.restore(key, entry, None)
+        # The embedded package was checked before Setup. Setup itself runs the
+        # install hook before returning, so installed bytes cannot be checked
+        # before that hook; check them before the harness launches anything.
         subprocess.run([setup, "--silent", "--log", log], env=env, check=True, timeout=75)
         setup_log = log.read_text(encoding="utf-8", errors="replace")
         require("Running --veloapp-install hook..." in setup_log and
@@ -383,10 +387,15 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe", type=Path)
+    parser.add_argument("--inventory-output", type=Path, help="copy only the verified payload inventory JSON here")
+    args = parser.parse_args()
+
     import winreg
     import check_windows_desktop as smoke
 
-    exe = Path(sys.argv[1]).resolve(strict=True)
+    exe = args.exe.resolve(strict=True)
     root = known_folder(LOCAL_APP_DATA).resolve(strict=True) / PACKAGE
     shortcut = known_folder(START_MENU) / "Programs" / f"{PACKAGE}.lnk"
     sdk = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/bin"
@@ -396,11 +405,14 @@ def main():
         inventory = stage.build(exe, scratch)
         with chdir(scratch):
             check(inventory, root, shortcut, scratch, mt, smoke, winreg)
+        if args.inventory_output is not None:
+            shutil.copyfile(scratch / stage.INVENTORY, args.inventory_output)
     print("CI verified the manifest declarations and per-user location and registration on the hosted"
           " Windows runner. This does not verify standard-user execution or interactive UAC behavior.")
-    print("Unsigned Setup matched its full package and installed the inventoried bytes;"
-          " one desktop owner launched, and silent removal cleared the installation"
-          " and its startup registration without removing external data.")
+    print("Verified the unsigned Setup's embedded package before Setup ran, and installed bytes before"
+          " harness launches or uninstall. Setup's own install hook ran before installed-byte verification.")
+    print("One desktop owner launched, and silent removal cleared the installation and its startup"
+          " registration without removing external data.")
 
 
 if __name__ == "__main__":

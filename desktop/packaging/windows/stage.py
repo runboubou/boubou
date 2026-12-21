@@ -12,6 +12,7 @@ import subprocess
 import time
 import tomllib
 from urllib.request import urlopen
+from xml.dom import minidom
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -76,16 +77,41 @@ def digest_file(path):
 
 
 def verify_manifest(xml, version):
-    metadata = ET.fromstring(xml).find("{*}metadata")
-    require(metadata is not None, "Missing Velopack manifest metadata")
-    for key, expected in {"id": PACKAGE, "title": PACKAGE, "version": version,
-                          "mainExe": APP, "shortcutLocations": "StartMenuRoot"}.items():
-        found = metadata.findall(f"{{*}}{key}")
-        require(len(found) == 1 and found[0].text == expected, f"Unexpected manifest {key}")
-    for item in metadata:
-        key = item.tag.rsplit("}", 1)[-1].lower()
-        if key in ("dependencies", "runtimedependencies") or "feed" in key or "updateurl" in key:
-            require(not (len(item) or (item.text or "").strip()), f"Unexpected manifest {key}")
+    # TOOL_SOURCE's bundle.rs consumes local names at any depth and assigns
+    # character/CDATA events separately. Only accept the pinned fixture shape:
+    # one metadata container, unique scalar fields, and no nested elements.
+    ns = "http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd"
+    expected = {
+        "id": PACKAGE, "title": PACKAGE, "description": PACKAGE, "authors": PACKAGE,
+        "version": version, "channel": "win", "mainExe": APP, "os": "win",
+        "rid": "win-x64", "shortcutLocations": "StartMenuRoot",
+        "shortcutAumid": f"velopack.{PACKAGE}", "machineArchitecture": "x64",
+    }
+    empty = {"dependencies", "runtimeDependencies"}
+    with minidom.parseString(xml) as document:
+        root = document.documentElement
+        require(document.doctype is None and (root.namespaceURI, root.localName) == (ns, "package"),
+                "Unexpected manifest package")
+        children = [node for node in root.childNodes if node.nodeType == node.ELEMENT_NODE]
+        require(len(children) == 1 and (children[0].namespaceURI, children[0].localName) == (ns, "metadata"),
+                "Unexpected manifest metadata")
+
+        seen = set()
+        for item in children[0].childNodes:
+            if item.nodeType != item.ELEMENT_NODE:
+                continue
+            key = item.localName
+            message = f"Unexpected manifest {key.lower()}"
+            require(item.namespaceURI == ns and key not in seen and (key in expected or key in empty),
+                    message)
+            nodes = item.childNodes
+            require(not item.hasAttributes() and
+                    (not nodes or (len(nodes) == 1 and nodes[0].nodeType == item.TEXT_NODE)), message)
+            text = nodes[0].data if nodes else ""
+            require(text == expected[key] if key in expected else not text.strip(" \t\r\n"), message)
+            seen.add(key)
+        for key in expected:
+            require(key in seen, f"Missing manifest {key.lower()}")
 
 
 def describe(file, size, path, *, executable=False, installed_path=None, image_size=None):

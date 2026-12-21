@@ -14,9 +14,11 @@ import zlib
 from check_windows_installer import APP, PACKAGE, run_uninstaller, stage, verify_file, verify_receipt
 
 VERSION = "1.2.3-beta.4"
-MANIFEST = f"""<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
-<metadata><id>{PACKAGE}</id><title>{PACKAGE}</title><version>{VERSION}</version>
-<mainExe>{APP}</mainExe><shortcutLocations>StartMenuRoot</shortcutLocations>
+MANIFEST = f"""<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
+<metadata><id>{PACKAGE}</id><title>{PACKAGE}</title><description>{PACKAGE}</description>
+<authors>{PACKAGE}</authors><version>{VERSION}</version><channel>win</channel>
+<mainExe>{APP}</mainExe><os>win</os><rid>win-x64</rid><machineArchitecture>x64</machineArchitecture>
+<shortcutLocations>StartMenuRoot</shortcutLocations><shortcutAumid>velopack.{PACKAGE}</shortcutAumid>
 <runtimeDependencies /></metadata></package>""".encode()
 
 
@@ -285,6 +287,27 @@ class FullPackage(unittest.TestCase):
                     fixture.bundle(**args)
                     with self.assertRaisesRegex(AssertionError, message):
                         stage.verify_embedded_package(fixture.setup, fixture.package)
+
+    def test_rejects_ambiguous_or_noncanonical_metadata_in_each_manifest(self):
+        title = f"<title>{PACKAGE}</title>".encode()
+        with TemporaryDirectory() as folder, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
+            fixture = Fixture(folder)
+            for original, replacement, field in (
+                (title, title * 2, "title"),
+                (title, b"<description>" + title + b"</description>", "description"),
+                (b"</metadata>", b"</metadata><metadata/>", "metadata"),
+                (b"</metadata>", b"</metadata>" + title, "metadata"),
+                (title, title + b'<other:title xmlns:other="urn:other">Example</other:title>', "title"),
+                (b"StartMenuRoot", b"Start<![CDATA[Menu]]>Root", "shortcutlocations"),
+                (b"</metadata>", b"<shortcutAmuid>velopack.Example</shortcutAmuid></metadata>", "shortcutamuid"),
+                (b"<os>win</os>", b"<os>linux</os>", "os"),
+                (b"<machineArchitecture>x64</machineArchitecture>", b"", "machinearchitecture"),
+            ):
+                for name in (fixture.nuspec, fixture.sq_version):
+                    with self.subTest(name=name, replacement=replacement):
+                        fixture.pack((fixture.entries | {name: MANIFEST.replace(original, replacement)}).items())
+                        with self.assertRaisesRegex(AssertionError, f"manifest {field}"):
+                            stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
 
     def test_rejects_wrong_manifest_and_nonempty_dependencies_or_feed(self):
         for xml, field in [
