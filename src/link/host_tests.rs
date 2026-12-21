@@ -1884,6 +1884,87 @@ fn a_desktop_game_is_connected_from_its_answer_until_its_conversation_ends() {
 }
 
 #[test]
+fn desktop_key_survives_welcome_delivery_before_writer_records_it() {
+    let mailbox = Mailbox::new();
+    let (mut game, mut host, stage) = staged(&mailbox, 2);
+    assert!(stage.replace());
+    let s = ready(&mailbox).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let millis = || {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let up = millis();
+    std::thread::sleep(Duration::from_millis(5));
+    let earliest = Instant::now();
+    let press = Instant::now();
+    std::thread::sleep(Duration::from_millis(5));
+    let at = millis();
+    std::thread::sleep(Duration::from_millis(5));
+    app(
+        &mailbox,
+        2,
+        [
+            status("k3h9x0qa", 3, s),
+            json!({"e": "k3h9x0qa", "s": 4, "t": "key", "up": up, "at": at}),
+        ],
+    );
+    game.tick_with(&mut host, false).unwrap();
+    assert_eq!(game.link.epoch.as_ref().unwrap().handled, 2);
+    stage.record();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while game.link.epoch.as_ref().unwrap().handled < 4 {
+        game.tick_with(&mut host, false).unwrap();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(game.claim_talk_key(Some(earliest), press, None).is_some());
+}
+
+#[test]
+fn desktop_key_requires_preceding_ack_and_is_consumed_once() {
+    for status_first in [true, false] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host, s) = connected(&mailbox, true);
+        let epoch = game.link.epoch.as_mut().unwrap();
+        epoch.game.as_mut().unwrap().ack = s - 1;
+        epoch.awaiting_state = Some(s);
+
+        std::thread::sleep(Duration::from_millis(5));
+        let millis = || {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        };
+        let up = millis();
+        std::thread::sleep(Duration::from_millis(5));
+        let earliest = Instant::now();
+        let press = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        let at = millis();
+        std::thread::sleep(Duration::from_millis(5));
+
+        let (status_s, key_s) = if status_first { (4, 5) } else { (5, 4) };
+        let status = status("k3h9x0qa", status_s, s);
+        let key = json!({"e": "k3h9x0qa", "s": key_s, "t": "key", "up": up, "at": at});
+        if status_first {
+            app(&mailbox, 2, [status, key.clone()]);
+        } else {
+            app(&mailbox, 2, [key.clone(), status]);
+        }
+        game.tick_with(&mut host, false).unwrap();
+        let claim = game.claim_talk_key(Some(earliest), press, None);
+        assert_eq!(claim.is_some(), status_first);
+        app(&mailbox, 2, [key]);
+        game.tick_with(&mut host, false).unwrap();
+        assert_eq!(game.claim_talk_key(Some(earliest), press, None), None);
+    }
+}
+
+#[test]
 fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
     for version in [1, 2] {
         let mailbox = Mailbox::new();

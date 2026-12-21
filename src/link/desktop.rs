@@ -2,7 +2,7 @@
 use super::*;
 
 #[cfg(any(windows, test))]
-mod key;
+pub(super) mod key;
 
 #[cfg(any(windows, test))]
 pub(crate) struct DesktopGroup {
@@ -236,7 +236,27 @@ impl Game {
         let app = self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
         let status = epoch.game.as_ref()?;
-        (epoch.welcome.voice == Some(true)).then_some((app, status.at + STALE))
+        (epoch.version == 2
+            && epoch.welcome.text == Some(true)
+            && epoch.welcome.voice == Some(true)
+            && epoch.welcome.talk_key == Some(true)
+            && epoch.decision_gate == DecisionGate::Open)
+            .then_some((app, status.at + STALE))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn claim_talk_key(
+        &mut self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Instant> {
+        self.talk_until()?;
+        let epoch = self.link.epoch.as_mut()?;
+        if !epoch.key_eligible(Instant::now()) {
+            return None;
+        }
+        epoch.key_matcher.claim(earliest?, press, previous)
     }
 
     /// None until this client acknowledges a live, usable conversation. Tools
