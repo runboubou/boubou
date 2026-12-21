@@ -53,6 +53,15 @@ jobs:
         run: |
           clang -O2 -fobjc-arc -mmacosx-version-min=13.0 -framework AVFoundation -framework Foundation -framework CoreAudio native/audio_tests.m -o "$RUNNER_TEMP/boubou-audio-tests"
           "$RUNNER_TEMP/boubou-audio-tests"
+      - name: Compile native route probe
+        run: |
+          clang -O2 -fobjc-arc -mmacosx-version-min=13.0 -framework AVFoundation -framework Foundation -framework CoreAudio -framework AudioToolbox native/audio_route_probe.m -o "$RUNNER_TEMP/audio-route-probe"
+          "$RUNNER_TEMP/audio-route-probe" --help
+          for args in '' '--engine' '--raw 1' '--engine 1 2 0' '--engine 1 2 301' '--engine 1 2 1 2' '--engine -1 2 1' '--raw 1x 2' '--help extra'; do
+            status=0
+            "$RUNNER_TEMP/audio-route-probe" $args >/dev/null 2>&1 || status=$?
+            test "$status" -eq 2
+          done
 
   linux:
     runs-on: ubuntu-24.04
