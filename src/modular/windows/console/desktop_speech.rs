@@ -25,7 +25,7 @@ const OPENING: Duration = Duration::from_secs(5);
 /// within moments while a game is linked.
 const LOOKING: Duration = Duration::from_secs(1);
 
-type Open<S> = Box<dyn FnMut() -> Result<Microphone<S>, MicError>>;
+type Open<S> = Box<dyn FnMut() -> Result<Option<Microphone<S>>, MicError>>;
 type Check = Box<dyn FnMut() -> Option<Result<(), MicError>>>;
 
 pub(super) struct Speech<S = cpal::Stream> {
@@ -52,6 +52,7 @@ impl Speech {
             |link, grant| key::raw::win::spawn(link, key::front::win::allowed(grant)),
             Microphone::open_unless_denied,
             super::mic::aside(Microphone::check),
+            Instant::now,
         )
     }
 }
@@ -65,6 +66,7 @@ impl<S> Speech<S> {
         spawn: impl FnOnce(Link, Arc<Grant>) -> io::Result<JoinHandle<()>>,
         mut open: impl FnMut() -> Result<Microphone<S>, MicError> + 'static,
         check: impl FnMut() -> Option<Result<(), MicError>> + 'static,
+        clock: impl Fn() -> Instant + 'static,
     ) -> Self {
         let grant = Arc::new(Grant::default());
         let (link, keys) = key::link();
@@ -75,8 +77,10 @@ impl<S> Speech<S> {
         };
         let opening = Arc::clone(&grant);
         let open: Open<S> = Box::new(move || {
-            opening.extend(Instant::now() + OPENING);
-            open()
+            if !opening.extend_if_live(OPENING, &clock) {
+                return Ok(None);
+            }
+            open().map(Some)
         });
         Self {
             grant,

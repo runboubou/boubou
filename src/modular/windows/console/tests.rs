@@ -1081,11 +1081,11 @@ fn a_game_that_takes_speech_keeps_the_hold_and_a_notice_still_prints() {
 }
 
 /// What the console prints when the talk key goes down, then "Hello." is typed.
-fn press_then_type(open: impl FnMut() -> Result<mic::Microphone<()>, mic::MicError>) -> String {
+fn press_then_type(mut open: impl FnMut() -> Result<mic::Microphone<()>, mic::MicError>) -> String {
     let base = Instant::now();
     let (link, keys) = key::link();
     assert!(link.send(key::Key::Edge(Edge::Press(base))));
-    let mut voice = lazy::Lazy::new(keys, open, || Some(Ok(())));
+    let mut voice = lazy::Lazy::new(keys, || open().map(Some), || Some(Ok(())));
     let mut runner = Script::default();
     runner.events.extend(reply("a", &["Hi."], &[]));
     let mut out = Vec::new();

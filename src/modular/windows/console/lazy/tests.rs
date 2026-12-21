@@ -89,7 +89,7 @@ impl Sink for Speaker {
     }
 }
 
-type Open = Box<dyn FnMut() -> Result<Microphone<Stream>, MicError>>;
+type Open = Box<dyn FnMut() -> Result<Option<Microphone<Stream>>, MicError>>;
 type Check = Box<dyn FnMut() -> Option<Result<(), MicError>>>;
 
 /// The voice, with the key thread and the microphone played by the test. Times
@@ -121,13 +121,13 @@ fn rig(mut opening: impl FnMut(&Link, Instant) -> Result<(), MicError> + 'static
         let at = fake.anchored.get();
         let (instant, stream) = (base + ms(at), StreamInstant::from_millis(at));
         let anchor = Anchor::sample(|| (instant, stream, instant), 1, DEVICE_SLACK);
-        Ok(Microphone {
+        Ok(Some(Microphone {
             stream: Stream(Rc::clone(&fake)),
             capture,
             anchor: anchor.unwrap(),
             rate: RATE,
             source: SOURCE,
-        })
+        }))
     });
     let seen = Rc::clone(&mic);
     let check: Check = Box::new(move || {
@@ -1089,7 +1089,7 @@ fn a_disconnected_sender_drops_a_cached_cold_claim() {
     let opens = Cell::new(0);
     let mut voice = Lazy::new(
         keys,
-        || -> Result<Microphone<()>, MicError> {
+        || -> Result<Option<Microphone<()>>, MicError> {
             opens.set(opens.get() + 1);
             Err(MicError::NoDevice)
         },
@@ -1829,7 +1829,7 @@ fn the_real_microphone_fits() {
     let (_link, keys) = link();
     let voice = Lazy::new(
         keys,
-        Microphone::open_unless_denied,
+        || Microphone::open_unless_denied().map(Some),
         aside(Microphone::check),
     );
     assert!(!voice.busy() && !voice.stopped());
