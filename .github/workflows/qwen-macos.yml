@@ -1,7 +1,7 @@
 name: Qwen Mac runtime
 
 # Pull requests that change the modular runtime build the package and check two
-# guided profiles. Quality covers the Rust side of every pull request. The
+# guided profiles, unless all changes are Windows-only. Quality covers the Rust side of every pull request. The
 # weekly run and manual runs check every profile. So does a release, unless an
 # earlier release already checked every profile on the same runner and model files.
 # A manual run that selects standalone APIs checks only those. The run's summary says what ran.
@@ -77,6 +77,7 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
       binary-sha256: ${{ steps.binary.outputs.sha256 }}
+      windows_only: ${{ steps.scope.outcome == 'success' && steps.scope.outputs.windows_only == 'true' }}
     steps:
       - name: Reject incompatible native inputs
         env:
@@ -98,6 +99,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Identify Windows-only pull requests
+        id: scope
+        if: >-
+          github.event_name == 'pull_request' &&
+          startsWith(github.workflow_ref, format('{0}/.github/workflows/qwen-macos.yml@', github.repository))
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git fetch --quiet --no-tags --no-recurse-submodules --unshallow origin "$GITHUB_SHA"
+          python3 -I -B .github/scripts/qwen_macos_paths.py >> "$GITHUB_OUTPUT"
       - name: Reject incorrect native candidate tag
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.native_candidate_tag != ''
         env:
@@ -134,6 +150,7 @@ jobs:
 
   candidate:
     needs: linux
+    if: github.event_name != 'pull_request' || needs.linux.outputs.windows_only != 'true'
     runs-on: macos-15
     timeout-minutes: 30
     outputs:
@@ -670,7 +687,7 @@ jobs:
 
   # A skipped job looks the same whether it was not selected, reused or never reached.
   summary:
-    needs: [candidate, whisper_acceptance, speech_acceptance, speech_transcription_acceptance, inference]
+    needs: [linux, candidate, whisper_acceptance, speech_acceptance, speech_transcription_acceptance, inference]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -682,8 +699,13 @@ jobs:
           SPEECH: ${{ github.event_name == 'workflow_dispatch' && inputs.speech_only == true }}
           COMBINED: ${{ github.event_name == 'workflow_dispatch' && inputs.speech_transcription == true }}
           NATIVE: ${{ inputs.native == true }}
+          WINDOWS_ONLY_SKIP: ${{ github.event_name == 'pull_request' && needs.linux.result == 'success' && needs.linux.outputs.windows_only == 'true' && needs.candidate.result == 'skipped' }}
         run: |
           set -euo pipefail
+          if [ "$WINDOWS_ONLY_SKIP" = true ]; then
+            echo 'Qwen Mac packaging and model checks skipped: every changed path is under `src/modular/windows/` or `packaging/qwen/windows/`.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           jq -r '
             def ran($job; $unselected):
               .[$job].result as $result
