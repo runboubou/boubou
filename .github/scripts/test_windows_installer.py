@@ -268,6 +268,17 @@ class FullPackage(unittest.TestCase):
                     with self.assertRaisesRegex(AssertionError, message):
                         stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
 
+    def test_rejects_utf16_in_either_manifest(self):
+        with TemporaryDirectory() as folder, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
+            fixture = Fixture(folder)
+            for name in (fixture.nuspec, fixture.sq_version):
+                for encoding in ("utf-16", "utf-16-le"):
+                    with self.subTest(name=name, encoding=encoding):
+                        data = fixture.entries[name].decode("utf-8").encode(encoding)
+                        fixture.pack((fixture.entries | {name: data}).items())
+                        with self.assertRaisesRegex(AssertionError, "UTF-8 manifest"):
+                            stage.verify_candidate(fixture.package, VERSION, digest(fixture.app))
+
     def test_rejects_mismatched_bundle_bytes_and_invalid_ranges(self):
         with TemporaryDirectory() as folder:
             fixture = Fixture(folder)

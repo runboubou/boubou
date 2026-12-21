@@ -88,7 +88,13 @@ def verify_manifest(xml, version):
         "shortcutAumid": f"velopack.{PACKAGE}", "machineArchitecture": "x64",
     }
     empty = {"dependencies", "runtimeDependencies"}
-    with minidom.parseString(xml) as document:
+    # Velopack reads the manifest as UTF-8 rather than autodetecting XML encodings.
+    try:
+        text = xml.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise AssertionError("Expected a UTF-8 manifest") from error
+    require("\0" not in text, "Expected a UTF-8 manifest without NUL characters")
+    with minidom.parseString(text) as document:
         root = document.documentElement
         require(document.doctype is None and (root.namespaceURI, root.localName) == (ns, "package"),
                 "Unexpected manifest package")
