@@ -19,19 +19,20 @@ import uuid
 WATCHDOG_SECONDS = 600
 
 
-def install(workspace, voice, expected_sha256, fingerprints, parent_pid):
-    """Instrument a receipt-verified voice.py inside the disposable cache only."""
+def install(workspace, voice, expected_sha256, fingerprints):
+    """Instrument the receipt-verified voice.py in the staged native candidate."""
     workspace, voice = Path(workspace), Path(voice)
-    cache, evidence = workspace / "cache", workspace / "evidence"
+    candidate, evidence = workspace / "candidate", workspace / "evidence"
     if (not workspace.is_absolute() or workspace.resolve() != workspace
-            or not cache.is_dir() or cache.resolve() != cache
+            or not candidate.is_dir() or candidate.resolve() != candidate
+            or candidate.stat().st_mode & 0o077
             or not evidence.is_dir() or evidence.resolve() != evidence
             or evidence.stat().st_mode & 0o077
             or not voice.is_absolute() or voice.resolve() != voice
-            or not voice.is_relative_to(cache) or voice.name != "voice.py"
+            or voice.name != "voice.py" or voice.parent.name != "qwen"
+            or voice.parent.parent.parent != candidate
             or not stat.S_ISREG(voice.lstat().st_mode)
-            or voice.stat().st_nlink != 1
-            or type(parent_pid) is not int or parent_pid <= 1):
+            or voice.stat().st_nlink != 1):
         raise ValueError("not a private disposable runner")
     data = voice.read_bytes()
     if hashlib.sha256(data).hexdigest() != expected_sha256:
@@ -55,7 +56,7 @@ def install(workspace, voice, expected_sha256, fingerprints, parent_pid):
     setup = ("# Disposable deadline fixture, installed before the entry point.\n"
              "_deadline_fixture = local_module('deadline_fixture')\n"
              f"_silent = _deadline_fixture.initialize(_silent, {str(evidence)!r}, "
-             f"{fingerprints!r}, {parent_pid!r})\n\n")
+             f"{fingerprints!r})\n\n")
     try:
         voice.write_text(text.replace(marker, setup + marker), encoding="utf-8")
     except BaseException:
@@ -63,10 +64,10 @@ def install(workspace, voice, expected_sha256, fingerprints, parent_pid):
         raise
 
 
-def initialize(original, directory, fingerprints, parent_pid):
-    """Register only the intended runner's process-group leader and wrap recognition."""
-    pid = os.getpid()
-    if os.getppid() != parent_pid or os.getpgrp() != pid:
+def initialize(original, directory, fingerprints):
+    """Register a runner process-group leader directly parented by its CLI session leader."""
+    pid, parent, sid = os.getpid(), os.getppid(), os.getsid(0)
+    if os.getpgrp() != pid or parent != sid or sid == pid:
         return original
     directory = Path(directory)
     prior = []
@@ -86,8 +87,8 @@ def initialize(original, directory, fingerprints, parent_pid):
         else:
             gone = False
     generation = uuid.uuid4().hex
-    _event(directory, "boot", generation, None, ppid=os.getppid(),
-           sid=os.getsid(0), prior_group_gone=gone)
+    _event(directory, "boot", generation, None, ppid=parent,
+           sid=sid, prior_group_gone=gone)
     return wrap(original, directory, fingerprints, generation)
 
 

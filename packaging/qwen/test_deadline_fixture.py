@@ -67,21 +67,23 @@ class FixtureTest(unittest.TestCase):
         self.fail("event not recorded: " + kind)
 
     def test_installed_runner_registration_and_generation(self):
-        cache = self.root / "cache"
-        cache.mkdir()
+        candidate = self.root / "candidate"
+        candidate.mkdir(mode=0o700)
+        qwen = candidate / "native" / "qwen"
+        qwen.mkdir(parents=True)
         evidence = self.root / "evidence"
         evidence.mkdir(mode=0o700)
-        voice = cache / "voice.py"
+        voice = qwen / "voice.py"
         source = MODULE.with_name("voice.py")
         shutil.copyfile(source, voice)
-        shutil.copyfile(MODULE.with_name("boubou_actions.py"), cache / "boubou_actions.py")
+        shutil.copyfile(MODULE.with_name("boubou_actions.py"), qwen / "boubou_actions.py")
         digest = hashlib.sha256(voice.read_bytes()).hexdigest()
         a, b = array("f", [0.25, -0.5]), array("f", [0.5, -0.25])
         fingerprints = {"A": fixture.fingerprint(a), "B": fixture.fingerprint(b)}
         with self.assertRaises(ValueError):
-            fixture.install(self.root, voice, "0" * 64, fingerprints, os.getpid())
+            fixture.install(self.root, voice, "0" * 64, fingerprints)
         self.assertEqual(voice.read_bytes(), source.read_bytes())
-        fixture.install(self.root, voice, digest, fingerprints, os.getpid())
+        fixture.install(self.root, voice, digest, fingerprints)
         fixture.arm(evidence, 0)
         code = """
 import array, runpy, sys
@@ -91,15 +93,23 @@ class Samples(array.array):
     def min(self): return min(self)
 m["_silent"](Samples("f", [0.5, -0.25]))
 """
-        def run(leader):
-            return subprocess.run([sys.executable, "-I", "-B", "-c", code, str(voice)],
-                                  start_new_session=leader, capture_output=True, text=True, timeout=3)
-        wrong = run(False)
+        wrong = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(voice)],
+                               start_new_session=True, capture_output=True, text=True, timeout=3)
         self.assertEqual(wrong.returncode, 0, wrong.stderr)
-        first = run(True)
-        self.assertEqual(first.returncode, 0, first.stderr)
-        second = run(True)
-        self.assertEqual(second.returncode, 0, second.stderr)
+        cli = """
+import os, subprocess, sys
+for _ in range(2):
+    child = subprocess.run([sys.executable, "-I", "-B", "-c", sys.argv[1], sys.argv[2]],
+                           preexec_fn=os.setpgrp, capture_output=True, text=True)
+    if child.returncode:
+        sys.stderr.write(child.stderr)
+        sys.exit(child.returncode)
+print(os.getpid())
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", cli, code, str(voice)],
+                                start_new_session=True, capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cli_pid = int(result.stdout.strip())
         events = sorted((json.loads(p.read_text()) for p in evidence.glob("event-*.json")),
                         key=lambda e: e["monotonic_ns"])
         self.assertEqual([e["event"] for e in events], ["arm", "boot", "enter", "boot", "enter"])
@@ -109,32 +119,89 @@ m["_silent"](Samples("f", [0.5, -0.25]))
         for boot, enter in ((first_boot, events[2]), (second_boot, events[4])):
             self.assertEqual(boot["generation"], enter["generation"])
             self.assertEqual(boot["pid"], enter["pid"])
-            self.assertEqual(boot["sid"], boot["pid"])
-            self.assertEqual(boot["ppid"], os.getpid())
+            self.assertEqual(boot["sid"], cli_pid)
+            self.assertEqual(boot["ppid"], cli_pid)
+            self.assertNotEqual(boot["pid"], cli_pid)
 
     def test_wrong_parent_and_unsupported_layout_do_not_register_or_modify(self):
-        cache = self.root / "cache"
-        cache.mkdir()
+        candidate = self.root / "candidate"
+        candidate.mkdir(mode=0o700)
+        qwen = candidate / "native" / "qwen"
+        qwen.mkdir(parents=True)
         evidence = self.root / "evidence"
         evidence.mkdir(mode=0o700)
-        voice = cache / "voice.py"
+        voice = qwen / "voice.py"
         voice.write_text("def _silent(x): return x\n")
         data = voice.read_bytes()
         fingerprints = {"A": "a" * 64, "B": "b" * 64}
         with self.assertRaisesRegex(ValueError, "layout"):
             fixture.install(self.root, voice, hashlib.sha256(data).hexdigest(),
-                            fingerprints, os.getpid())
+                            fingerprints)
         self.assertEqual(voice.read_bytes(), data)
-        self.assertFalse((cache / "deadline_fixture.py").exists())
+        self.assertFalse((qwen / "deadline_fixture.py").exists())
         code = ("import importlib.util,sys; "
                 "s=importlib.util.spec_from_file_location('fixture',sys.argv[1]); "
                 "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
-                "m.initialize(lambda x: x,sys.argv[2],{'A':'a'*64,'B':'b'*64},1)")
+                "m.initialize(lambda x: x,sys.argv[2],{'A':'a'*64,'B':'b'*64})")
         result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(MODULE),
                                  str(evidence)], start_new_session=True,
                                 capture_output=True, text=True, timeout=3)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(list(evidence.iterdir()), [])
+
+    def test_rejects_non_candidate_and_linked_voice(self):
+        candidate = self.root / "candidate"
+        candidate.mkdir(mode=0o700)
+        qwen = candidate / "native" / "qwen"
+        qwen.mkdir(parents=True)
+        (self.root / "evidence").mkdir(mode=0o700)
+        source = MODULE.with_name("voice.py")
+        voice = qwen / "voice.py"
+        shutil.copyfile(source, voice)
+        digest = hashlib.sha256(voice.read_bytes()).hexdigest()
+        fingerprints = {"A": "a" * 64, "B": "b" * 64}
+        outside = self.root / "voice.py"
+        shutil.copyfile(source, outside)
+        with self.assertRaises(ValueError):
+            fixture.install(self.root, outside, digest, fingerprints)
+        link = self.root / "hardlink"
+        os.link(voice, link)
+        with self.assertRaises(ValueError):
+            fixture.install(self.root, voice, digest, fingerprints)
+        link.unlink()
+        voice.unlink()
+        voice.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            fixture.install(self.root, voice, digest, fingerprints)
+        self.assertFalse((qwen / "deadline_fixture.py").exists())
+
+    def test_both_host_imports_install_the_wrapper(self):
+        candidate = self.root / "candidate"
+        candidate.mkdir(mode=0o700)
+        qwen = candidate / "native" / "qwen"
+        qwen.mkdir(parents=True)
+        evidence = self.root / "evidence"
+        evidence.mkdir(mode=0o700)
+        for name in ("voice.py", "boubou_actions.py", "mac.py", "cuda.py"):
+            shutil.copyfile(MODULE.with_name(name), qwen / name)
+        voice = qwen / "voice.py"
+        fixture.install(self.root, voice, hashlib.sha256(voice.read_bytes()).hexdigest(),
+                        {"A": "a" * 64, "B": "b" * 64})
+        child = ("import runpy,sys; m=runpy.run_path(sys.argv[1],run_name='host_import'); "
+                 "assert m['voice']._silent.__module__ == 'deadline_fixture'")
+        cli = ("import os,subprocess,sys; "
+               "p=subprocess.run([sys.executable,'-I','-B','-c',sys.argv[1],sys.argv[2]],"
+               "preexec_fn=os.setpgrp); sys.exit(p.returncode)")
+        for host in ("mac.py", "cuda.py"):
+            with self.subTest(host=host):
+                result = subprocess.run([sys.executable, "-I", "-B", "-c", cli, child, str(qwen / host)],
+                                        start_new_session=True, capture_output=True, text=True, timeout=3)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([e for e in self.events_in(evidence) if e["event"] == "boot"]), 2)
+
+    @staticmethod
+    def events_in(directory):
+        return [json.loads(p.read_text()) for p in directory.glob("event-*.json")]
 
     def test_release_and_single_claim_across_fresh_generations(self):
         fixture.arm(self.root, 0)

@@ -103,6 +103,27 @@ class Staging(unittest.TestCase):
                    receipt("ignored2", b"x", profile=shared.LINUX_PROFILE, profiles=["other"])]
         self.assertEqual(set(assay.full_models(records, shared.LINUX_PROFILE)), {"smart-turn/data"})
 
+    def test_service_can_expose_cli_pid_without_changing_default(self):
+        import os
+        import socket
+        import sys
+
+        executable = self.root / "fake-service"
+        executable.write_text(f"#!{sys.executable}\nimport sys,time\n"
+                              "print('Ready. Serving', file=sys.stderr, flush=True)\n"
+                              "time.sleep(30)\n")
+        executable.chmod(0o755)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        with patch.object(shared, "ready_port", return_value=port), \
+             patch.object(shared, "private_key", return_value="key"):
+            with shared.service(executable, self.root, True, include_pid=True) as result:
+                self.assertEqual(result[:2], (port, "key"))
+                self.assertEqual(os.getsid(result[2]), result[2])
+            with shared.service(executable, self.root, True) as result:
+                self.assertEqual(result, (port, "key"))
+
     def test_service_api_argument_is_optional_without_starting_process(self):
         for api, expected in ((None, False), ("transcription", True)):
             with self.subTest(api=api), patch.object(shared.subprocess, "Popen", side_effect=RuntimeError("stop")) as popen:

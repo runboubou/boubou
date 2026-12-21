@@ -280,7 +280,7 @@ def transcribe(port, key, wav):
 
 
 @contextlib.contextmanager
-def service(executable, cache, offline, *, profile=PROFILE, api="transcription", env=None, cwd=None):
+def service(executable, cache, offline, *, profile=PROFILE, api="transcription", env=None, cwd=None, include_pid=False):
     args = [str(executable), "--cache-dir", str(cache), "serve", profile]
     if api is not None:
         args.extend(["--apis", api])
@@ -322,7 +322,8 @@ def service(executable, cache, offline, *, profile=PROFILE, api="transcription",
         except queue.Empty:
             raise SmokeError("startup timed out") from None
         require(port is not None, "service failed before a valid ready line")
-        yield port, private_key(cache)
+        key = private_key(cache)
+        yield (port, key, process.pid) if include_pid else (port, key)
     finally:
         forced = False
         premature = process.poll() is not None
