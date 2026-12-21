@@ -30,6 +30,8 @@ pub(in crate::windows) enum Up {
     Release,
     /// No clean up observation is available.
     Unknown,
+    /// Input was lost during this scan.
+    Loss,
 }
 
 /// One read of the key.
@@ -65,6 +67,8 @@ pub(in crate::windows) enum Key {
     Through(Instant),
     /// Release is being checked; this is the last trusted bound.
     CheckingRelease(Instant),
+    /// Input continuity is unknown through this time.
+    Barrier(Instant),
     /// History only: one or at least two suppressed starts at this upper bound.
     Skipped {
         at: Instant,
@@ -79,6 +83,7 @@ pub(in crate::windows) enum Key {
 /// while eligible, so a key already held at start, or held across a loss of
 /// focus, needs a fresh press.
 pub(in crate::windows) enum Gate {
+    Initial,
     Blocked {
         /// The key counted before, and no `Away` has been sent since.
         owes: bool,
@@ -95,13 +100,13 @@ pub(in crate::windows) enum Gate {
 
 impl Gate {
     pub(in crate::windows) fn new() -> Self {
-        Self::Blocked { owes: false }
+        Self::Initial
     }
 
     /// How long to wait before the next read.
     pub(in crate::windows) fn period(&self) -> Duration {
         match self {
-            Self::Blocked { .. } => BLOCKED_POLL,
+            Self::Initial | Self::Blocked { .. } => BLOCKED_POLL,
             Self::Armed { .. } | Self::Down { .. } => POLL,
         }
     }
@@ -122,10 +127,26 @@ impl Gate {
         let span = previous.map_or(Duration::ZERO, |previous| {
             sample.after.saturating_duration_since(previous)
         });
-        if (sample.away || span > SUSPEND) && !matches!(self, Self::Blocked { owes: false }) {
+        if (sample.away || span > SUSPEND)
+            && !matches!(self, Self::Initial | Self::Blocked { owes: false })
+        {
             let down = matches!(self, Self::Down { .. });
             *self = Self::Blocked { owes: false };
-            return (!down || send(Key::Edge(Edge::Lost))) && send(Key::Away);
+            return send(Key::Barrier(sample.after))
+                && (!down || send(Key::Edge(Edge::Lost)))
+                && send(Key::Away);
+        }
+        let interrupted = sample.pending == Some(true)
+            || sample.up == Up::Loss
+            || (span > MAX_GAP && matches!(self, Self::Armed { .. } | Self::Down { .. }))
+            || (!sample.eligible
+                && sample.pending.is_none()
+                && matches!(self, Self::Armed { .. } | Self::Down { .. }))
+            || (sample.down
+                && matches!(self, Self::Down { checking: true, .. })
+                && !sample.checking_release);
+        if interrupted && !send(Key::Barrier(sample.after)) {
+            return false;
         }
         if let Some(loss) = sample.pending {
             if matches!(self, Self::Down { .. }) && (loss || span > MAX_GAP) {
@@ -188,7 +209,7 @@ impl Gate {
                         earliest: match sample.up {
                             Up::Clean(before) => Some(before),
                             Up::Release => Some(end),
-                            Up::Unknown => None,
+                            Up::Unknown | Up::Loss => None,
                         },
                     };
                     send(Key::Edge(Edge::Release(end)))
@@ -209,14 +230,18 @@ impl Gate {
                 *self = Self::Blocked { owes: true };
                 true
             }
-            Self::Blocked { .. } => {
+            Self::Initial | Self::Blocked { .. } => {
                 if sample.eligible && !sample.down {
+                    let resumed = matches!(self, Self::Blocked { .. });
                     *self = Self::Armed {
                         earliest: match sample.up {
                             Up::Clean(before) => Some(before),
-                            Up::Release | Up::Unknown => None,
+                            Up::Release | Up::Unknown | Up::Loss => None,
                         },
                     };
+                    if resumed {
+                        return send(Key::Barrier(sample.after));
+                    }
                 }
                 true
             }
@@ -237,7 +262,7 @@ impl Gate {
                         earliest: match sample.up {
                             Up::Clean(before) => Some(before),
                             Up::Release if span <= MAX_GAP => earliest,
-                            Up::Release | Up::Unknown => None,
+                            Up::Release | Up::Unknown | Up::Loss => None,
                         },
                     };
                     true
@@ -393,6 +418,18 @@ impl Keys {
                 Ok(Key::StartBounds(earliest)) => self.next_earliest = earliest,
                 Ok(Key::Through(at)) => self.mark(at, false),
                 Ok(Key::CheckingRelease(at)) => self.mark(at, true),
+                Ok(Key::Barrier(at)) => {
+                    if at > now {
+                        self.read = Some(Key::Barrier(at));
+                        return None;
+                    }
+                    self.last = Some(self.last.map_or(at, |last| last.max(at)));
+                    if self.stays {
+                        self.through = Through::Open;
+                        self.checking_release = false;
+                        return Some(Edge::Lost);
+                    }
+                }
                 Ok(Key::Skipped { at, multiple }) => {
                     if at > now {
                         self.read = Some(Key::Skipped { at, multiple });

@@ -89,6 +89,7 @@ impl Run {
                 Key::StartBounds(_)
                 | Key::Through(_)
                 | Key::CheckingRelease(_)
+                | Key::Barrier(_)
                 | Key::Away
                 | Key::Skipped { .. } => None,
             })
@@ -131,7 +132,14 @@ fn early_release_and_stale_or_unknown_history_bound_the_next_start() {
     let mut stale = Run::new();
     stale.step(sample(base, us(100), true, false));
     stale.step(sample(base, MAX_GAP + us(200), true, true));
-    assert!(matches!(stale.sent[0], Key::StartBounds(None)));
+    assert!(matches!(
+        stale.sent[..],
+        [
+            Key::Barrier(_),
+            Key::StartBounds(None),
+            Key::Edge(Edge::Press(_))
+        ]
+    ));
 
     let mut unknown = Run::new();
     unknown.step(sample(base, us(100), true, false));
@@ -169,7 +177,7 @@ fn loss_and_skipped_starts_clear_bounds_until_a_clean_up() {
     run.step(sample(base, us(300), true, false));
     run.step(sample(base, us(400), true, true));
     assert!(
-        matches!(run.sent.as_slice(), [Key::Away, Key::StartBounds(Some(t)), Key::Edge(Edge::Press(_))]
+        matches!(run.sent.as_slice(), [Key::Barrier(_), Key::Away, Key::Barrier(_), Key::StartBounds(Some(t)), Key::Edge(Edge::Press(_))]
         if *t == base + us(290))
     );
 }
@@ -304,6 +312,7 @@ fn autorepeat_never_makes_edges() {
             Key::StartBounds(_)
             | Key::Edge(_)
             | Key::CheckingRelease(_)
+            | Key::Barrier(_)
             | Key::Away
             | Key::Skipped { .. } => None,
         })
@@ -334,11 +343,16 @@ fn focus_loss_mid_hold_is_lost_and_needs_a_fresh_press() {
     run.step(sample(base, POLL, true, false));
     run.step(sample(base, POLL * 2, true, true));
     run.step(sample(base, POLL * 3, false, true));
-    let lost = [Key::Edge(Edge::Lost), Key::Away];
-    assert!(
-        matches!(run.sent[..], [Key::StartBounds(_), Key::Edge(Edge::Press(_)), ref rest @ ..]
-        if format!("{rest:?}") == format!("{lost:?}"))
-    );
+    assert!(matches!(
+        run.sent[..],
+        [
+            Key::StartBounds(_),
+            Key::Edge(Edge::Press(_)),
+            Key::Barrier(_),
+            Key::Edge(Edge::Lost),
+            Key::Away
+        ]
+    ));
     // Focus comes back with the key still down: nothing until it is let go.
     run.step(sample(base, POLL * 4, true, true));
     run.step(sample(base, POLL * 5, true, true));
@@ -357,11 +371,23 @@ fn a_press_without_focus_does_not_count() {
     run.step(sample(base, POLL * 3, true, true));
     run.step(sample(base, POLL * 4, true, false));
     // Losing focus while up is told once, and needs the key to be seen up again.
-    assert!(matches!(run.sent[..], [Key::Away]));
+    assert!(matches!(
+        run.sent[..],
+        [Key::Barrier(_), Key::Away, Key::Barrier(_)]
+    ));
     run.step(sample(base, POLL * 5, false, false));
     run.step(sample(base, POLL * 6, false, false));
     run.step(sample(base, POLL * 7, true, true));
-    assert!(matches!(run.sent[..], [Key::Away, Key::Away]));
+    assert!(matches!(
+        run.sent[..],
+        [
+            Key::Barrier(_),
+            Key::Away,
+            Key::Barrier(_),
+            Key::Barrier(_),
+            Key::Away
+        ]
+    ));
 }
 
 #[test]
@@ -858,23 +884,29 @@ fn an_unclear_read_needs_a_fresh_press_but_is_no_interruption() {
     let mut run = Run::new();
     run.step(sample(base, POLL, true, false));
     run.step(unclear(base, POLL * 2));
-    assert!(run.sent.is_empty());
+    assert!(matches!(run.sent[..], [Key::Barrier(_)]));
     // Leaving after it is still told, and only once.
     run.step(unclear(base, POLL * 3));
     run.step(sample(base, POLL * 4, false, false));
     run.step(sample(base, POLL * 5, false, false));
-    assert!(matches!(run.sent[..], [Key::Away]));
+    assert!(matches!(
+        run.sent[..],
+        [Key::Barrier(_), Key::Barrier(_), Key::Away]
+    ));
     // With the key down, the hold is lost, and again nothing more.
     run.step(sample(base, POLL * 6, true, false));
     run.step(sample(base, POLL * 7, true, true));
     run.step(unclear(base, POLL * 8));
     run.step(sample(base, POLL * 9, true, false));
     assert!(matches!(
-        run.sent[1..],
+        run.sent[3..],
         [
+            Key::Barrier(_),
             Key::StartBounds(_),
             Key::Edge(Edge::Press(_)),
-            Key::Edge(Edge::Lost)
+            Key::Barrier(_),
+            Key::Edge(Edge::Lost),
+            Key::Barrier(_)
         ]
     ));
 }
@@ -889,11 +921,34 @@ fn a_suspend_is_an_interruption_even_if_the_game_is_still_in_front() {
         let before = run.sent.len();
         run.step(sample(base, POLL * 2 + SUSPEND + us(1), true, down));
         assert!(matches!(run.sent[run.sent.len() - 1], Key::Away));
-        let lost = matches!(run.sent[before], Key::Edge(Edge::Lost));
+        let lost = matches!(run.sent.get(before + 1), Some(Key::Edge(Edge::Lost)));
         assert_eq!(
             (lost, run.sent.len() - before),
-            (down, 1 + usize::from(down))
+            (down, 2 + usize::from(down))
         );
+    }
+}
+
+#[test]
+fn continuity_barrier_fences_history_without_a_start() {
+    let base = Instant::now();
+    for desktop in [false, true] {
+        let (link, mut keys) = link();
+        if desktop {
+            keys.stop_when_away();
+        }
+        assert!(link.send(Key::Barrier(base + us(20))));
+        assert!(link.send(Key::StartBounds(Some(base + us(30)))));
+        assert!(link.send(Key::Edge(Edge::Press(base + us(40)))));
+        assert!(keys.edge(base + us(19)).is_none());
+        if desktop {
+            assert!(matches!(keys.edge(base + us(20)), Some(Edge::Lost)));
+        } else {
+            assert!(keys.edge(base + us(20)).is_none());
+        }
+        assert!(matches!(keys.edge(base + us(40)), Some(Edge::Press(_))));
+        assert_eq!(keys.previous(), Some(base + us(20)));
+        assert_eq!(keys.earliest(), Some(base + us(30)));
     }
 }
 

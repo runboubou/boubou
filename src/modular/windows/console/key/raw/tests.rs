@@ -143,7 +143,7 @@ fn up_evidence_tracks_complete_scans_releases_and_loss() {
         .keyboard
         .queue
         .extend([Report::Unknown.into(), Report::Up.into()]);
-    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
+    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Loss);
     assert!(matches!(
         reader.read(&mut || true).unwrap().up,
         Up::Clean(_)
@@ -163,7 +163,7 @@ fn loss_in_an_earlier_chunk_never_proves_up() {
             report: None,
         }));
     assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
-    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Unknown);
+    assert_eq!(reader.read(&mut || true).unwrap().up, Up::Loss);
 }
 
 #[test]

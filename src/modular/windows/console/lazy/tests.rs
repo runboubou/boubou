@@ -878,6 +878,8 @@ fn rejected_raw_history_prevents_an_ambiguous_delayed_claim() {
             let presses = talk.presses;
             raw.read(&rig, 140, &[Report::Down, Report::Up]);
             rig.tick_with(&mut talk, 140);
+            raw.read(&rig, 200, &[]);
+            raw.read(&rig, 260, &[]);
             raw.read(&rig, 330, &[]);
             rig.tick_with(&mut talk, 330);
             raw.read(&rig, 345, &[Report::Down]);
@@ -887,6 +889,60 @@ fn rejected_raw_history_prevents_an_ambiguous_delayed_claim() {
             rig.tick_with(&mut talk, 400);
             assert_eq!(talk.presses, presses + usize::from(start == 330));
         }
+    }
+}
+
+#[test]
+fn raw_idle_loss_and_gap_fence_later_reports() {
+    for warm in [false, true] {
+        for gap in [false, true] {
+            for up in [130, 272] {
+                let (mut rig, mut talk) = primed(warm);
+                let mut raw = RawPath::new();
+                raw.read(&rig, 124, &[]);
+                raw.read(&rig, 128, &[]);
+                raw.read(&rig, 144, &[]);
+                if !gap {
+                    raw.read(&rig, 160, &[Report::Unknown]);
+                    raw.read(&rig, 214, &[]);
+                }
+                for at in [250, 260, 280, 296] {
+                    raw.read(&rig, at, &[]);
+                }
+                raw.held.set(true);
+                raw.read(&rig, 300, &[Report::Down]);
+                raw.read(&rig, 316, &[]);
+                talk.observations.push((rig.at(up), rig.at(316)));
+                let presses = talk.presses;
+                rig.tick_with(&mut talk, 338);
+                rig.tick_with(&mut talk, 342);
+                assert_eq!(talk.presses, presses + usize::from(up == 272));
+            }
+        }
+    }
+}
+
+#[test]
+fn idle_raw_loss_refuses_a_released_unconfirmed_press() {
+    for tick_after_release in [false, true] {
+        let (mut rig, mut talk) = primed(true);
+        let mut raw = RawPath::new();
+        raw.read(&rig, 124, &[]);
+        raw.read(&rig, 128, &[]);
+        raw.held.set(true);
+        raw.read(&rig, 140, &[Report::Down]);
+        raw.read(&rig, 160, &[]);
+        raw.held.set(false);
+        raw.read(&rig, 180, &[Report::Up]);
+        let presses = talk.presses;
+        if tick_after_release {
+            rig.tick_with(&mut talk, 180);
+        }
+        raw.read(&rig, 190, &[Report::Unknown]);
+        talk.requirements.push((rig.at(140), rig.at(160)));
+        rig.tick_with(&mut talk, 195);
+        assert_eq!(talk.presses, presses);
+        assert!(rig.mic.closed.get());
     }
 }
 

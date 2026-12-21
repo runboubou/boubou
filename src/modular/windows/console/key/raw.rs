@@ -203,6 +203,7 @@ impl<K: Keyboard> Reader<K> {
                 let clean =
                     !scan.loss && !self.blocked && !established && !scan.down && scan.starts == 0;
                 let before = scan.before;
+                let loss = scan.loss;
                 let (known, skipped, pending) = self.finish(scan, established);
                 return (
                     known,
@@ -210,6 +211,8 @@ impl<K: Keyboard> Reader<K> {
                     pending,
                     if clean {
                         Up::Clean(before)
+                    } else if loss {
+                        Up::Loss
                     } else {
                         Up::Unknown
                     },
