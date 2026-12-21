@@ -962,6 +962,86 @@ def check_mlx_limits(voice, handler, lookup):
     link(512, 512, limit=3, session_limit=7, status="completed")
 
 
+async def check_exhausted_audio_replay(voice):
+    """The client gets one complete audio stream on success, even after replay."""
+    from starlette.websockets import WebSocketState
+    from speech_to_speech.api.openai_realtime.pipeline_unit import NotifyingQueue, OutputSignal, PipelineUnit, SessionState
+    from speech_to_speech.api.openai_realtime.transports import WebSocketTransport
+    from speech_to_speech.pipeline.events import AssistantResponseDoneEvent, ResponseFailedEvent
+    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, AudioOutput
+
+    for outcome in ("ordinary", "resumed", "cancelled", "failed"):
+        signal, scope, prompts, listen = OutputSignal(), CancelScope(), Queue(), Event()
+        output, text = NotifyingQueue(signal=signal), NotifyingQueue(signal=signal)
+        service = RealtimeService(text_prompt_queue=prompts, min_interruption_words=2, should_listen=listen)
+        voice["_public_mlx_token_limits"](service)
+        session = service.register()
+        wire = asyncio.Queue()
+        # Hold the playback clock still so all 512 original samples are replayed.
+        transport = WebSocketTransport(SimpleNamespace(application_state=WebSocketState.CONNECTED, send_json=wire.put),
+                                       clock=lambda: 0.0)
+        unit = PipelineUnit(index=0, service=service, cancel_scope=scope, should_listen=listen,
+                            response_playing=Event(), input_queue=Queue(), output_queue=output, text_output_queue=text,
+                            text_prompt_queue=prompts, output_signal=signal, handlers=[],
+                            session=SessionState(transport=transport, session_id=session))
+        app = websocket_router.create_app(pool=[unit], stop_event=Event())
+
+        async def send(kind, **fields):
+            await websocket_router._dispatch_client_event(unit, session, dict(type=kind, **fields), transport)
+
+        async def until(kind):
+            events = []
+            while not events or events[-1]["type"] != kind:
+                events.append(await asyncio.wait_for(wire.get(), 3))
+            return events
+
+        async with app.router.lifespan_context(app):
+            await send("session.update", session={"type": "realtime", "audio": {
+                "output": {"format": {"type": "audio/pcm", "rate": 24000}}}})
+            await until("session.updated")
+            await send("response.create", response={"output_modalities": ["audio"], "max_output_tokens": 1})
+            original = (await until("response.created"))[-1]["response"]["id"]
+            request = prompts.get_nowait()
+            tags = dict(response_key=request.response_key, cancel_generation=scope.generation)
+            output.put(AssistantOutputEvent(text="Echo", **tags))
+            output.put(AudioOutput(audio=b"\x01\x00" * 512, **tags))
+            output.put(AssistantResponseDoneEvent(status="incomplete", reason="max_output_tokens", **tags))
+
+            if outcome == "ordinary":
+                response_id = original
+                events = []
+            else:
+                await until("response.output_audio.done")
+                text.put(SpeechStartedEvent(turn_id="noise", interrupt_response=True))
+                assert (await until("response.done"))[-1]["response"]["status"] == "cancelled"
+                text.put(SpeechStoppedEvent(turn_id="noise", discarded=True))
+                response_id = (await until("response.created"))[-1]["response"]["id"]
+                assert response_id != original
+                events = await until("response.output_audio.delta")
+                replay_delta = events[-1]
+                if outcome == "cancelled":
+                    await send("response.cancel")
+                elif outcome == "failed":
+                    output.put(ResponseFailedEvent(message="Speech synthesis failed.", **tags))
+
+            output.put(AudioOutput(audio=AUDIO_RESPONSE_DONE, **tags))
+            events += await until("response.done")
+            done = events[-1]["response"]
+            success = outcome in ("ordinary", "resumed")
+            assert (done["id"], done["status"]) == (response_id, "incomplete" if success else outcome)
+            audio = [event for event in events if event["type"].startswith("response.output_audio.")]
+            assert all(event["response_id"] == response_id for event in audio)
+            assert audio[-1]["type"] == "response.output_audio.done"
+            assert all(event["type"] == "response.output_audio.delta" for event in audio[:-1])
+            count = sum(len(base64.b64decode(event["delta"])) // 2 for event in audio[:-1])
+            if success:
+                assert done["status_details"]["reason"] == "max_output_tokens"
+                assert count == 768, (outcome, count)
+            else:
+                assert audio[:-1] == [replay_delta], (outcome, count)
+                assert 0 < count < 768, (outcome, count)
+
+
 async def check_interruptions(outcome):
     """Run the pinned handlers and Realtime send loop with controlled model work."""
     from starlette.websockets import WebSocketState
@@ -1511,6 +1591,7 @@ if __name__ == "__main__":
     asyncio.run(automatic_completions_still_reply())
     asyncio.run(manual_limit())
     check_provider(voice)
+    asyncio.run(check_exhausted_audio_replay(voice))
     from speech_to_speech.api.openai_realtime import server
     with (patch.object(server, "create_app", server.create_app),
           patch.object(websocket_router, "create_app", websocket_router.create_app),

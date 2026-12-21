@@ -388,6 +388,7 @@ def _public_mlx_token_limits(service):
     response = service.response
     create, suspend = service.handle_response_create, response._suspended_reply
     reissue, resume = response.reissue_suspended, response.resume_suspended
+    finish = response.finish_response
     admission = ContextVar("mlx_response_admission", default=None)
     use_request_limit = object()
 
@@ -432,6 +433,19 @@ def _public_mlx_token_limits(service):
             state.response_incomplete_reason = "max_output_tokens"
         return result
 
+    def finish_reply(conn_id, status="completed", reason=None, *, response_key=None, **kwargs):
+        state = service._state(conn_id)
+        if (status == "completed" and state.in_response and state.carries_on_reply and state.audio_output_started
+                and not state.response_failed and state.response_incomplete
+                and state.response_incomplete_reason == "max_output_tokens"):
+            # Replay starts a new audio stream, but the ordered event that
+            # normally flushes it has already passed. Drain it before the
+            # sentinel finishes the response as incomplete.
+            events = response.finish_audio_output(conn_id, response_key)
+            events.extend(finish(conn_id, status, reason, response_key=response_key, **kwargs))
+            return events
+        return finish(conn_id, status, reason, response_key=response_key, **kwargs)
+
     def snapshot(request, *, ordinary):
         source = admission.get()
         if source is None:
@@ -452,6 +466,7 @@ def _public_mlx_token_limits(service):
     response._suspended_reply = suspended_reply
     response.reissue_suspended = reissue_reply
     response.resume_suspended = resume_reply
+    response.finish_response = finish_reply
     return snapshot
 
 
