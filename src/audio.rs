@@ -2,6 +2,7 @@
 pub mod devices;
 #[cfg(any(target_os = "linux", test))]
 mod linux;
+pub(crate) mod reference;
 mod remote;
 
 #[cfg(target_os = "macos")]
@@ -73,6 +74,8 @@ pub struct CapturedAudio {
     pub captured_at: Instant,
     /// Speech from the person at the microphone rather than the reply's echo.
     pub near_end_speech: bool,
+    /// The speaker history when this frame was captured, if this device can supply it.
+    pub playback: Option<Box<reference::Reference>>,
 }
 
 pub enum CaptureFrame {
@@ -543,6 +546,7 @@ impl HostClock {
             samples,
             captured_at,
             near_end_speech,
+            playback: None,
         })
     }
 }

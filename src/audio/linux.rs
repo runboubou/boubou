@@ -6,7 +6,7 @@
 
 use super::CapturedAudio;
 #[cfg(target_os = "linux")]
-use super::{Device, Gate, Route, Speech, devices::Pinned};
+use super::{Device, Gate, Route, Speech, devices::Pinned, reference::Reference};
 use anyhow::{Result, bail};
 use std::{
     collections::VecDeque,
@@ -51,7 +51,7 @@ impl Audio {
     /// Echo cancellation and speech detection always run; manual turns ignore the detector.
     pub fn start(
         _cache_dir: &Path,
-        _detect_voice: bool,
+        detect_voice: bool,
         route: &Route,
         stopped: &AtomicBool,
     ) -> Result<(Self, Receiver<CaptureFrame>)> {
@@ -68,7 +68,7 @@ impl Audio {
             }
         };
         // Both callbacks share the canceller: the speaker's output is its reference signal.
-        let echo = Arc::new(Mutex::new(Echo::new()));
+        let echo = Arc::new(Mutex::new(Echo::new(detect_voice)));
         let (sender, receiver) = mpsc::sync_channel(super::CAPTURE_QUEUE);
         let mut frames = Frames::default();
         let mut speech = Speech::default();
@@ -80,6 +80,11 @@ impl Audio {
                     return fail(&failure, format!("Echo cancellation failed: {cause}"));
                 }
                 frame.near_end_speech = echo.gate.near_end(speech.push(&frame.samples));
+                // A callback can queue several frames before the conversation runs.
+                // Keep the matching reference with the frame and compare off the callback.
+                if frame.near_end_speech && echo.gate.quiet < Gate::SETTLED {
+                    frame.playback = echo.reference.clone();
+                }
                 drop(echo);
                 if let Err(TrySendError::Full(_)) = sender.try_send(CaptureFrame::Samples(frame)) {
                     fail(
@@ -201,11 +206,12 @@ struct Echo {
     canceller: sonora::AudioProcessing,
     rendered: Vec<i16>,
     gate: Gate,
+    reference: Option<Box<Reference>>,
 }
 
 #[cfg(target_os = "linux")]
 impl Echo {
-    fn new() -> Self {
+    fn new(detect_voice: bool) -> Self {
         let config = sonora::Config {
             echo_canceller: Some(Default::default()),
             noise_suppression: Some(Default::default()),
@@ -220,6 +226,7 @@ impl Echo {
                 .build(),
             rendered: Vec::with_capacity(RENDER_CHUNK),
             gate: Gate::default(),
+            reference: detect_voice.then(|| Box::new(Reference::new())),
         }
     }
 
@@ -229,6 +236,9 @@ impl Echo {
         for &sample in pcm {
             self.rendered.push(sample);
             if self.rendered.len() == RENDER_CHUNK {
+                if let Some(reference) = &mut self.reference {
+                    reference.render(&self.rendered);
+                }
                 self.gate
                     .render(self.rendered.iter().any(|&sample| sample != 0));
                 self.canceller
@@ -269,6 +279,7 @@ impl Frames {
                     samples: std::mem::take(&mut self.samples),
                     captured_at: started,
                     near_end_speech: false,
+                    playback: None,
                 });
             }
         }
@@ -352,7 +363,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_canceller_removes_a_delayed_copy_of_the_speaker_signal() {
+    fn the_canceller_removes_delayed_playback_and_keeps_quieter_double_talk() {
         // Twenty unrelated tones across the speech band, evaluated at both device rates.
         let mut seed = 7_u64;
         let mut random = || {
@@ -372,7 +383,7 @@ mod tests {
             (value * gain * 300.0) as i16
         };
         let energy = |pcm: &[i16]| pcm.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
-        let mut echo = Echo::new();
+        let mut echo = Echo::new(true);
         let (mut before, mut after) = (0.0, 0.0);
         // Five seconds in 20 ms device periods; the microphone hears half the speaker 40 ms later.
         for step in 0..250 {
@@ -396,5 +407,28 @@ mod tests {
             "only {:.1} dB of echo removed",
             10.0 * (before / after).log10()
         );
+
+        // Add independent sound 6 dB below the speaker echo. The microphone
+        // still resembles the reply, but its cancelled signal must not.
+        let mut raw = VecDeque::new();
+        let mut clean = VecDeque::new();
+        for step in 250..250 + crate::voice::START_FRAMES {
+            let speaker: Vec<_> = (0..2 * RENDER_CHUNK)
+                .map(|n| signal((step * 2 * RENDER_CHUNK + n) as f64 / 24_000.0, 1.0))
+                .collect();
+            echo.render(&speaker).unwrap();
+            let mut mic: Vec<_> = (0..FRAME)
+                .map(|n| {
+                    let t = (step * FRAME + n) as f64 / 16_000.0;
+                    signal(t - 0.04, 0.5) + signal(t * 0.77, 0.25)
+                })
+                .collect();
+            raw.push_back(mic.clone());
+            echo.cancel(&mut mic).unwrap();
+            clean.push_back(mic);
+        }
+        let reference = echo.reference.unwrap();
+        assert!(reference.echo_frames(&raw) > 0);
+        assert_eq!(reference.echo_frames(&clean), 0);
     }
 }

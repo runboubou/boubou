@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 
 /// Mono PCM16 at 16 kHz, captured in 20 ms frames.
 pub const FRAME: usize = 320;
+pub const START_FRAMES: usize = 5;
 pub const MAX_TURN_SAMPLES: usize = 16_000 * 30;
 pub const QUIET_FRAMES: usize = 30;
 const MAX_PENDING_SAMPLES: usize = 16_000 * 120;
@@ -116,12 +117,21 @@ impl Voice {
         self.active
     }
 
-    pub fn push(&mut self, pcm: Vec<i16>, near_end_speech: bool) -> Result<Option<Segment>> {
+    #[cfg(test)]
+    pub fn push(&mut self, samples: Vec<i16>, near_end_speech: bool) -> Result<Option<Segment>> {
+        self.push_checked(samples, near_end_speech, |_| 0)
+    }
+
+    pub fn push_checked(
+        &mut self,
+        pcm: Vec<i16>,
+        voiced: bool,
+        echo_frames: impl FnOnce(&VecDeque<Vec<i16>>) -> usize,
+    ) -> Result<Option<Segment>> {
         ensure!(
             pcm.len() == FRAME,
             "Audio capture did not produce a 20 ms frame"
         );
-        let voiced = near_end_speech;
         self.silence = if voiced {
             0
         } else {
@@ -139,7 +149,14 @@ impl Voice {
                 self.preroll.pop_front();
             }
             self.speech = if voiced { self.speech + 1 } else { 0 };
-            if self.speech < 5 {
+            // A false start cancels the reply locally and can also interrupt the runner.
+            if self.speech < START_FRAMES {
+                return Ok(None);
+            }
+            let echo = echo_frames(&self.preroll);
+            if echo > 0 {
+                self.speech -= echo;
+                self.preroll.drain(..self.preroll.len() - self.speech);
                 return Ok(None);
             }
             self.active = true;
@@ -176,6 +193,44 @@ mod tests {
     #[test]
     fn wrong_frame_size_is_an_explicit_error() {
         assert!(Voice::new().push(vec![0; 441], false).is_err());
+    }
+
+    #[test]
+    fn rejected_echo_cannot_complete_a_later_short_noise() {
+        let mut voice = Voice::new();
+        for _ in 0..START_FRAMES {
+            let segment = voice.push_checked(vec![9; FRAME], true, |_| START_FRAMES);
+            assert!(segment.unwrap().is_none());
+        }
+        // A fading tail can lose its correlation while the detector still fires.
+        for _ in 1..START_FRAMES {
+            assert!(voice.push(vec![1; FRAME], true).unwrap().is_none());
+        }
+        assert!(voice.push(vec![0; FRAME], false).unwrap().is_none());
+        assert!(!voice.is_active());
+    }
+
+    #[test]
+    fn a_pause_after_echo_preserves_the_quiet_lead_in_of_the_next_word() {
+        let mut voice = Voice::new();
+        for _ in 0..START_FRAMES {
+            assert!(
+                voice
+                    .push_checked(vec![9; FRAME], true, |_| START_FRAMES)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(voice.push(vec![1; FRAME], false).unwrap().is_none());
+        for _ in 1..START_FRAMES {
+            assert!(voice.push(vec![3; FRAME], true).unwrap().is_none());
+        }
+        let Some(Segment::Start(pcm)) = voice.push(vec![3; FRAME], true).unwrap() else {
+            panic!("the word should open a turn");
+        };
+        assert_eq!(pcm.len(), (START_FRAMES + 1) * FRAME);
+        assert_eq!(&pcm[..FRAME], &[1; FRAME]);
+        assert!(pcm[FRAME..].iter().all(|&s| s == 3));
     }
 
     #[test]
