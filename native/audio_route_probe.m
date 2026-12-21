@@ -146,7 +146,7 @@ static void unitState(const char *stage, const char *node, AudioUnit unit, NSDat
 }
 
 static void graphState(const char *stage, AVAudioEngine *engine, NSData *snapshot) {
-    printf("%s host_ticks=%llu census_same=%d\n", stage,
+    printf("%s readback_host_ticks=%llu census_same=%d\n", stage,
            (unsigned long long)mach_absolute_time(), sameCensus(snapshot));
     AVAudioInputNode *input = engine.inputNode;
     AVAudioOutputNode *output = engine.outputNode;
@@ -249,16 +249,21 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
         atomic_fetch_add_explicit(&markerBuffers, 1, memory_order_relaxed);
     }];
     dispatch_queue_t sampler = dispatch_queue_create("audio-route-probe.sampler", DISPATCH_QUEUE_SERIAL);
-    // Only the main queue owns the engine. Defer notification readback until the
-    // stable running phase, never reenter it during prepare/start/stop.
-    __block BOOL readbackAllowed = NO;
-    id observer = [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioEngineConfigurationChangeNotification object:engine queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+    // Only the main queue owns the engine. A notification must both originate
+    // and be read back in the running generation, never across a phase boundary.
+    __block _Atomic uint64_t runningGeneration = 0;
+    id observer = [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioEngineConfigurationChangeNotification object:engine queue:nil usingBlock:^(NSNotification *note) {
         (void)note;
-        printf("notification host_ticks=%llu\n", (unsigned long long)mach_absolute_time());
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (readbackAllowed) graphState("notification-state-deferred", engine, snapshot);
+        uint64_t posted = mach_absolute_time();
+        uint64_t generation = atomic_load_explicit(&runningGeneration, memory_order_acquire);
+        dispatch_async(sampler, ^{
+            printf("notification posting_host_ticks=%llu\n", (unsigned long long)posted);
+            fflush(stdout);
         });
-        fflush(stdout);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation && generation == atomic_load_explicit(&runningGeneration, memory_order_acquire))
+                graphState("notification-state-deferred", engine, snapshot);
+        });
     }];
     [engine prepare];
     graphState("after-prepare", engine, snapshot);
@@ -309,13 +314,13 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     dispatch_semaphore_t cancelled = dispatch_semaphore_create(0);
     dispatch_source_set_cancel_handler(timer, ^{ dispatch_semaphore_signal(cancelled); });
     dispatch_resume(timer);
-    readbackAllowed = YES;
+    atomic_store_explicit(&runningGeneration, 1, memory_order_release);
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(NSTimeInterval)seconds];
     if (delay) [NSThread sleepForTimeInterval:(NSTimeInterval)delay];
     while (until.timeIntervalSinceNow > 0) {
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
     }
-    readbackAllowed = NO;
+    atomic_store_explicit(&runningGeneration, 0, memory_order_release);
     dispatch_source_cancel(timer);
     [[NSNotificationCenter defaultCenter] removeObserver:observer];
     dispatch_semaphore_wait(cancelled, DISPATCH_TIME_FOREVER);
