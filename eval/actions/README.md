@@ -59,4 +59,27 @@ The tests verify the complete expected objects against the fixtures' schemas. Ex
 
 Report small talk, traps and unavailable requests both separately and pooled. Keep already-running and ambiguous cases separate. Use `negative_failure` alongside `negative_call` so silence or a timeout cannot improve the result. The intervals are 95% Wilson intervals per trial. Repeated samples on the same input are correlated. Report all three runs separately.
 
-Run the CPU-only integrity and scoring tests with `python3 -m unittest discover`. No model packages are needed for these tests.
+## Replay stale action intent
+
+`history.json` is held out from training, threshold selection and the B and paired runs. It freezes the four reported turns from [Issue `runboubou/boubou#729`](https://github.com/runboubou/boubou/issues/729) and matched controls: the same words after a completed operation, after a pending confirmation, or without a call in the history. The 18 cases include seven clear requests (four with arguments), five chats, five traps and one ambiguous recipient. These are fixed contrasts, not an estimate of in-game frequency. See [Spec Issue `runboubou/boubou#305`](https://github.com/runboubou/boubou/issues/305) and [Spec Issue `runboubou/boubou#168`](https://github.com/runboubou/boubou/issues/168).
+
+For each trial, open a fresh real `/v1/realtime` connection. Use a provisioned build and the [Realtime tool negotiation](../../API.md#optional-decision-model):
+
+1. After `session.created`, send `session.update` with session `type: "realtime"`, `tools: []`, `tool_choice: "auto"`, `max_output_tokens: 128` and `decision_model: "enabled"`. Require both `session.decision_model: "enabled"` and top-level `decision_model_confirmed: true` on the same `session.updated`. Do not fall back to native on rejection or missing confirmation.
+2. Send each `prefix` item in order with `conversation.item.create` and wait for its matching `conversation.item.created`. Keep historical calls and their simulated outputs intact. Do not generate any of these turns or append anything to the prefix.
+3. In `case.offered` order, look up each tool in the domain catalog and add `type: "function"`. Register those exact offers, keep `auto`, and wait for `session.updated`. Do not add instructions or context. The parcel context is already the first prefix item.
+4. Send `response.create` with `output_modalities: ["text"]`, `max_output_tokens: 128` and an `input` array containing only the latest `line` in a user message with `input_text`. Keep the default conversation so it reads the prefix. Track `response.created` and wait for its matching `response.done`. Use only that response's final observed text and calls, not deltas or the injected prefix. Never execute a function or send any new call receipt. Close the connection.
+
+Compare native `auto` in a separate set of fresh connections with assistance disabled. Keep the fixture, transport, LLM and settings matched. Record the actual app/build and runner revisions, platform/backend, SDK and LLM versions and weight digests, decision checkpoint/threshold for assisted runs, and sampling settings and seeds. `baseline.py` and `encoder.py` do not replay this transport. The scorer does not collect traces, perform replay, or infer one stage from another.
+
+```sh
+python3 score.py route ROUTES.jsonl --set history --samples 1
+python3 score.py proposal PROPOSALS.jsonl --set history --samples 1
+```
+
+Use separate JSONL files with `id`, `sample`, `stage` and terminal `status` as above. The scorer prints pooled and per-domain counts, then one JSON observation for every scheduled case/sample, including missing trials. The history set rejects other stages and calibration rows.
+
+- **Route:** Record the selected offered name or explicit `route: null`, the classifier's raw finite `score`, finite `threshold` and actual `checkpoint` identifier. Score the observed selection, not a selection reconstructed from the score. For native choice there is no classifier route.
+- **Proposal:** Record `response_id` from the matched `response.created`, and `done` containing the terminal event's `type` and `response` with its `id` and `status`. The trial and matching `response.done` must both be completed. Record the final `calls` array with `call_id`, `status`, `name` and JSON-encoded `arguments`, and the final `text`. Calls must be new and completed; a clean negative requires explicit `calls: []` and nonblank text. Record `asked_about: "recipient"` only if a reviewer confirms the reply asks which recipient, not merely that the reply contains a question. Silence, timeouts, missing rows and failed or incomplete replies earn no clean negative credit.
+
+Run the CPU-only integrity and scoring tests with `python3 -m unittest discover -s eval/actions -v` from the repository root. No model packages are needed.
