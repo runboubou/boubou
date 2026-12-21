@@ -121,8 +121,7 @@ def finish_archive(path, destination):
     checksum = sha256(path)
     os.replace(path, archive)
     (destination / f"{archive.name}.sha256").write_text(f"{checksum}  {archive.name}\n")
-    print(f"Development candidate: {archive}")
-    print(f"SHA-256: {checksum}")
+    return archive, checksum
 
 
 def pack(folder, temporary, destination):
@@ -130,7 +129,7 @@ def pack(folder, temporary, destination):
                                "--pack-destination", str(temporary)))
     # npm 12 keys the result by package name; earlier npm versions return a list.
     receipt, = packed.values() if isinstance(packed, dict) else packed
-    finish_archive(temporary / receipt["filename"], destination)
+    return finish_archive(temporary / receipt["filename"], destination)
 
 
 def native_name(version, key):
@@ -143,7 +142,7 @@ def pack_native(folder, temporary, destination, name):
         archive.add(folder, arcname=name, recursive=False)
         for file in sorted(p for p in folder.rglob("*") if p.is_file()):
             archive.add(file, arcname=f"{name}/{file.relative_to(folder).as_posix()}", recursive=False)
-    finish_archive(path, destination)
+    return finish_archive(path, destination)
 
 
 def npm_platform_manifest(folder, key, manifest):
@@ -196,6 +195,40 @@ def write_build(folder, build):
     checksums(folder)
 
 
+def _check_destination(destination, candidates, native):
+    directories = [destination, destination / "native"] if native else [destination]
+    for folder in directories:
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise SystemExit(f"Candidate output path is not a directory: {folder}")
+    for path in candidates:
+        if path.exists() or path.is_symlink():
+            raise SystemExit(f"Candidate already exists; preserve its receipt: {path}")
+
+
+def _publish(staged, destination, candidates, native):
+    _check_destination(destination, candidates, native)
+    if not destination.exists():
+        staged.rename(destination)
+        return
+    # Another format (or a saved output) can already occupy the commit directory.
+    # Publish only our files, without replacing anything created since preflight.
+    published = []
+    native_dir = destination / "native"
+    created_native = native and not native_dir.exists()
+    if created_native:
+        native_dir.mkdir()
+    try:
+        for path in candidates:
+            path.hardlink_to(staged / path.relative_to(destination))
+            published.append(path)
+    except OSError:
+        for path in reversed(published):
+            path.unlink()
+        if created_native:
+            native_dir.rmdir()
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -235,7 +268,6 @@ def main():
         if manifest["version"] != version:
             raise SystemExit("Cargo and npm package versions must match.")
     destination = ROOT / "target/dist" / source[:7]
-    destination.mkdir(parents=True, exist_ok=True)
     platforms = {"darwin-arm64": (binary, args.qwen)}
     if args.linux:
         platforms["linux-x64"] = (args.linux / "boubou", args.linux / "qwen")
@@ -246,9 +278,8 @@ def main():
                           for name in ["boubou", *(PLATFORMS[key] for key in platforms)])
     if native:
         candidates.extend(native_destination / f"{native_name(version, key)}.tar.gz" for key in platforms)
-    for path in candidates:
-        if path.exists() or path.with_name(path.name + ".sha256").exists():
-            raise SystemExit(f"Candidate already exists; preserve its receipt: {path}")
+    files = [file for path in candidates for file in (path, path.with_name(path.name + ".sha256"))]
+    _check_destination(destination, files, native)
     if args.qwen:
         runtime = json.loads((args.qwen / "runtime.json").read_text())
         # npm cannot publish the runner (about 650 MB); users download it on first pull.
@@ -289,41 +320,47 @@ def main():
         "notarization": "NOT RUN",
         "another_mac_acceptance": "NOT RUN",
     }
-    with tempfile.TemporaryDirectory(prefix="boubou-package-", dir=destination) as temporary:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".boubou-package-", dir=destination.parent) as temporary:
         temporary = Path(temporary)
+        staged = temporary / "output"
+        staged.mkdir()
+        packed = []
         receipts = {key: stage_platform(temporary / key, key, executable, qwen)
                     for key, (executable, qwen) in platforms.items()}
         if native:
-            native_destination.mkdir(exist_ok=True)
+            (staged / "native").mkdir()
             for key, receipt in receipts.items():
                 toolchain = {"rustc": rustc, **mac_build} if key == "darwin-arm64" else cargo_lock
                 folder = temporary / key
                 write_build(folder, {**build, "format": "native", **toolchain, **receipt})
-                pack_native(folder, temporary, native_destination, native_name(version, key))
-        if not npm:
-            return
-
-        npm_tools = {"node": output("node", "--version"), "npm": output("npm", "--version")}
-        for key, receipt in receipts.items():
-            toolchain = {"rustc": rustc, **npm_tools, **mac_build} if key == "darwin-arm64" else cargo_lock
-            folder = temporary / key
-            npm_platform_manifest(folder, key, manifest)
-            write_build(folder, {**build, **toolchain, **receipt})
-        # The launcher package. npm installs only the platform package whose os and cpu match.
-        launcher = temporary / "boubou"
-        launcher.mkdir()
-        for file in ["cli.cjs", "README.md", "LICENSE"]:
-            shutil.copy2(ROOT / ("packaging" if file == "cli.cjs" else "") / file, launcher / file)
-        manifest["optionalDependencies"] = {PLATFORMS[p]: version for p in platforms}
-        (launcher / "package.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        # Launchers before the split accept an update only when its binary paths are executable,
-        # then run the update's cli.cjs. These stubs keep that path working.
-        for stub, launch in [("boubou", "cli.cjs"), ("linux-x64/boubou", "../cli.cjs")]:
-            (launcher / stub).parent.mkdir(exist_ok=True)
-            (launcher / stub).write_text(f'#!/bin/sh\nexec node "$(dirname "$0")/{launch}" "$@"\n')
-            (launcher / stub).chmod(0o755)
-        for folder in [temporary / p for p in platforms] + [launcher]:
-            pack(folder, temporary, destination)
+                packed.append(pack_native(folder, temporary, staged / "native", native_name(version, key)))
+        if npm:
+            npm_tools = {"node": output("node", "--version"), "npm": output("npm", "--version")}
+            for key, receipt in receipts.items():
+                toolchain = {"rustc": rustc, **npm_tools, **mac_build} if key == "darwin-arm64" else cargo_lock
+                folder = temporary / key
+                npm_platform_manifest(folder, key, manifest)
+                write_build(folder, {**build, **toolchain, **receipt})
+            # The launcher package. npm installs only the platform package whose os and cpu match.
+            launcher = temporary / "boubou"
+            launcher.mkdir()
+            for file in ["cli.cjs", "README.md", "LICENSE"]:
+                shutil.copy2(ROOT / ("packaging" if file == "cli.cjs" else "") / file, launcher / file)
+            manifest["optionalDependencies"] = {PLATFORMS[p]: version for p in platforms}
+            (launcher / "package.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            # Launchers before the split accept an update only when its binary paths are executable,
+            # then run the update's cli.cjs. These stubs keep that path working.
+            for stub, launch in [("boubou", "cli.cjs"), ("linux-x64/boubou", "../cli.cjs")]:
+                (launcher / stub).parent.mkdir(exist_ok=True)
+                (launcher / stub).write_text(f'#!/bin/sh\nexec node "$(dirname "$0")/{launch}" "$@"\n')
+                (launcher / stub).chmod(0o755)
+            for folder in [temporary / p for p in platforms] + [launcher]:
+                packed.append(pack(folder, temporary, staged))
+        _publish(staged, destination, files, native)
+        for archive, checksum in packed:
+            print(f"Development candidate: {destination / archive.relative_to(staged)}")
+            print(f"SHA-256: {checksum}")
 
 
 if __name__ == "__main__":

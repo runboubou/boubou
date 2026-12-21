@@ -198,6 +198,44 @@ esac
             self.assertEqual(native_build.pop("format"), "native")
             self.assertEqual(native_build, {k: v for k, v in npm_build.items() if k not in {"npm", "node"}})
 
+    @unittest.skipUnless(shutil.which("node") and shutil.which("npm"), "requires real npm pack")
+    def test_failed_linux_pack_does_not_publish_and_same_input_can_retry(self):
+        args = ("--qwen", str(self.qwen), "--linux", str(self.linux))
+        pack = BUILDER["pack"]
+
+        def fail_linux(folder, temporary, destination):
+            if folder.name == LINUX:
+                raise subprocess.CalledProcessError(1, ["npm", "pack", str(folder)])
+            return pack(folder, temporary, destination)
+
+        with patch.dict(BUILDER, pack=fail_linux), self.assertRaises(subprocess.CalledProcessError):
+            self.build("--format", "both", *args)
+        self.assertEqual(list(self.dest.parent.iterdir()), [])
+        self.build("--format", "both", *args)
+        self.assertEqual(len(list(self.dest.glob("*.tgz.sha256"))), 3)
+        self.assertEqual(len(list(self.archives.glob("*.tar.gz.sha256"))), 2)
+        with self.assertRaisesRegex(SystemExit, "Candidate already exists"):
+            self.build(*args)
+
+    @unittest.skipUnless(shutil.which("node") and shutil.which("npm"), "requires real npm pack")
+    def test_default_npm_retry_preserves_existing_native_output(self):
+        self.build("--format", "native", "--qwen", str(self.qwen), node=False)
+        native = {path.name: path.read_bytes() for path in self.archives.iterdir()}
+        args = ("--qwen", str(self.qwen), "--linux", str(self.linux))
+        pack = BUILDER["pack"]
+
+        def fail_launcher(folder, temporary, destination):
+            if folder.name == "boubou":
+                raise subprocess.CalledProcessError(1, ["npm", "pack", str(folder)])
+            return pack(folder, temporary, destination)
+
+        with patch.dict(BUILDER, pack=fail_launcher), self.assertRaises(subprocess.CalledProcessError):
+            self.build(*args)
+        self.assertEqual(list(self.dest.iterdir()), [self.archives])
+        self.build(*args)
+        self.assertEqual(len(list(self.dest.glob("*.tgz.sha256"))), 3)
+        self.assertEqual({path.name: path.read_bytes() for path in self.archives.iterdir()}, native)
+
     def test_missing_app_or_license_with_rebuilt_sums(self):
         root = self.native()
         for relative, error in (("qwen/voice.py", "missing required files"),

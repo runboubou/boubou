@@ -14,6 +14,7 @@ on:
       - 'src/modular.rs'
       - 'src/modular/**'
       - '.github/workflows/qwen-macos.yml'
+      - '.github/scripts/check_native_pocket.sh'
   schedule:
     - cron: '23 4 * * 1'
   workflow_dispatch:
@@ -336,8 +337,14 @@ jobs:
         with:
           name: qwen-mac-candidate
           path: ${{ runner.temp }}/speech-candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: boubou-native-cli
+          path: ${{ runner.temp }}/native
       - name: Check public Pocket cold and warm speech
         shell: bash
+        env:
+          LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
         run: |
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/speech-acceptance.XXXXXX")
@@ -363,6 +370,7 @@ jobs:
           uname -m
           python3 -B packaging/qwen/smoke_speech_api.py \
             --boubou "$cli" --cache "$work/cache"
+          bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$LOCKS" "$work/cache"
 
   speech_transcription_acceptance:
     needs: candidate
@@ -377,8 +385,14 @@ jobs:
         with:
           name: qwen-mac-candidate
           path: ${{ runner.temp }}/speech-transcription-candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: boubou-native-cli
+          path: ${{ runner.temp }}/native
       - name: Check public combined cold and warm speech and transcription
         shell: bash
+        env:
+          LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
         run: |
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/speech-transcription-acceptance.XXXXXX")
@@ -406,6 +420,7 @@ jobs:
           uname -m
           python3 -B packaging/qwen/smoke_speech_transcription_api.py \
             --boubou "$cli" --cache "$work/cache" --wav "$work/speech.wav"
+          bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$LOCKS" "$work/cache"
 
   # Each profile spends most of its two minutes loading the speech recognizer and the language model,
   # so the profiles are split across Macs. Every Mac downloads only its own profiles' model files.
@@ -500,12 +515,7 @@ jobs:
         if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && contains(matrix.profiles, 'pocket-tts:english_2026-10')
         env:
           LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
-        run: |
-          set -euo pipefail
-          version=$(jq -er .version packaging/package.json)
-          read -r runtime models <<< "$LOCKS"
-          python3 -B packaging/qwen/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$version-darwin-arm64.tar.gz" \
-            --manifest-sha256 "$runtime" "$models" --offline-cache "$RUNNER_TEMP/qwen-cache"
+        run: bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$LOCKS" "$RUNNER_TEMP/qwen-cache"
 
   # A skipped job looks the same whether it was not selected, reused or never reached.
   summary:
