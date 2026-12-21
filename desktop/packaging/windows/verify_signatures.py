@@ -23,7 +23,6 @@ import sys
 import unicodedata
 from contextlib import ExitStack
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import pe
 
@@ -170,20 +169,14 @@ def require_new(path):
 
 
 def publish(output, inventory, before_rename):
-    # Windows os.rename is atomic within this directory and does not replace an existing target.
-    temporary = None
-    try:
-        with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=output.parent,
-                                prefix=".signature-inventory-", suffix=".tmp", delete=False) as stream:
-            temporary = Path(stream.name)
-            json.dump(inventory, stream, indent=2, sort_keys=True)
-            stream.write("\n")
+    import wintrust
+
+    with wintrust.inventory_file(output.parent) as (handle, stream):
+        json.dump(inventory, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
         before_rename()
-        os.rename(temporary, output)
-    except BaseException:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-        raise
+        wintrust.rename_file(handle, output)
 
 
 def make_inventory(root, policy, output, source):

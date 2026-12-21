@@ -13,6 +13,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 WINDOWS = REPO / "desktop/packaging/windows"
@@ -252,27 +253,53 @@ class NativeSignatures(unittest.TestCase):
             self.run_cli(failure="Cannot lock")
 
     def test_file_stays_locked_and_output_is_not_replaced_at_publication(self):
+        import wintrust
+
         self.policy.write_bytes(policy_bytes({PLACE: owner()}))
         target = self.output
+        rename = wintrust.rename_file
         attempted = []
 
-        def at_rename(event, args):
-            if event == "os.rename" and Path(args[1]) == target:
-                attempted.append(True)
-                with self.assertRaises(PermissionError), self.file.open("r+b"):
-                    pass
-                with self.assertRaises(PermissionError):
-                    self.file.rename(self.base / "moved.dll")
-                target.write_bytes(b"competing inventory")
+        def at_rename(handle, output):
+            attempted.append(True)
+            temporary, = self.base.glob(".signature-inventory-*.tmp")
+            with self.assertRaises(PermissionError), self.file.open("r+b"):
+                pass
+            with self.assertRaises(PermissionError):
+                self.file.rename(self.base / "moved.dll")
+            with self.assertRaises(PermissionError), temporary.open("r+b"):
+                pass
+            with self.assertRaises(PermissionError):
+                temporary.rename(self.base / "moved.tmp")
+            target.write_bytes(b"competing inventory")
+            rename(handle, output)
 
-        # Exercise real write/delete sharing and a real competing output, exactly
-        # when Python calls the native rename. The hook changes no verifier API.
-        sys.addaudithook(at_rename)
-        with self.assertRaises(FileExistsError):
-            verifier.make_inventory(self.root, self.policy, target, SOURCE)
+        with patch.object(wintrust, "rename_file", side_effect=at_rename):
+            with self.assertRaises(FileExistsError):
+                verifier.make_inventory(self.root, self.policy, target, SOURCE)
         self.assertEqual(attempted, [True])
         self.assertEqual(target.read_bytes(), b"competing inventory")
         self.assertEqual(self.file.read_bytes(), self.fixture)
+        self.assertEqual(list(self.base.glob(".signature-inventory-*.tmp")), [])
+
+    def test_published_inventory_is_the_locked_temporary_file(self):
+        import wintrust
+
+        rename = wintrust.rename_file
+        identities = []
+
+        def at_rename(handle, output):
+            before = wintrust.metadata(handle)
+            rename(handle, output)
+            after = output.stat()
+            identities.append(((before.dwVolumeSerialNumber, before.nFileIndexHigh << 32 | before.nFileIndexLow),
+                               (after.st_dev, after.st_ino)))
+
+        with patch.object(wintrust, "rename_file", side_effect=at_rename):
+            self.policy.write_bytes(policy_bytes({PLACE: owner()}))
+            verifier.make_inventory(self.root, self.policy, self.output, SOURCE)
+        self.assertEqual(len(identities), 1)
+        self.assertEqual(*identities[0])
         self.assertEqual(list(self.base.glob(".signature-inventory-*.tmp")), [])
 
 

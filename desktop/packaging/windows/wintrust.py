@@ -86,6 +86,7 @@ def bind(dll, name, result, *args):
 
 create = bind(kernel, "CreateFileW", HANDLE, LPCWSTR, DWORD, DWORD, PTR, DWORD, DWORD, HANDLE)
 close = bind(kernel, "CloseHandle", BOOL, HANDLE)
+set_file_info = bind(kernel, "SetFileInformationByHandle", BOOL, HANDLE, C.c_int, PTR, DWORD)
 file_info = bind(kernel, "GetFileInformationByHandle", BOOL, HANDLE, C.POINTER(BY_HANDLE_FILE_INFORMATION))
 final_path = bind(kernel, "GetFinalPathNameByHandleW", DWORD, HANDLE, LPWSTR, DWORD, DWORD)
 verify_trust = bind(trust, "WinVerifyTrust", LONG, HANDLE, C.POINTER(GUID), C.POINTER(WINTRUST_DATA))
@@ -101,6 +102,9 @@ FILE_SHARE_READ = 1
 FILE_SHARE_WRITE = 2
 FILE_LIST_DIRECTORY = 1
 GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+DELETE = 0x00010000
+CREATE_NEW = 1
 OPEN_EXISTING = 3
 FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
@@ -176,6 +180,48 @@ def locked_file(path):
     # The descriptor owns the handle. Unbuffered, because WinTrust also seeks it.
     with os.fdopen(fd, "rb", buffering=0) as stream:
         yield handle, stream, size
+
+
+class FILE_RENAME_INFO(C.Structure):
+    _fields_ = [("ReplaceIfExists", C.c_ubyte), ("RootDirectory", HANDLE),
+                ("FileNameLength", DWORD), ("FileName", C.c_wchar * 1)]
+
+
+def rename_file(handle, output):
+    name = str(output).encode("utf-16-le")
+    offset = FILE_RENAME_INFO.FileName.offset
+    buffer = C.create_string_buffer(max(C.sizeof(FILE_RENAME_INFO), offset + len(name)))
+    info = C.cast(buffer, C.POINTER(FILE_RENAME_INFO)).contents
+    info.ReplaceIfExists = 0
+    info.RootDirectory = None
+    info.FileNameLength = len(name)
+    C.memmove(C.addressof(buffer) + offset, name, len(name))
+    if not set_file_info(handle, 3, buffer, len(buffer)):  # FileRenameInfo
+        raise C.WinError(C.get_last_error())
+
+
+@contextmanager
+def inventory_file(directory):
+    path = directory / f".signature-inventory-{uuid.uuid4().hex}.tmp"
+    handle = create(str(path), GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ,
+                    None, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, None)
+    if handle == INVALID_HANDLE_VALUE:
+        raise C.WinError(C.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+    except BaseException:
+        disposition = BOOL(True)
+        set_file_info(handle, 4, C.byref(disposition), C.sizeof(disposition))
+        close(handle)
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+        try:
+            yield handle, stream
+        except BaseException:
+            disposition = BOOL(True)
+            if not set_file_info(handle, 4, C.byref(disposition), C.sizeof(disposition)):
+                raise C.WinError(C.get_last_error())
+            raise
 
 
 def certificate(signer, index):
