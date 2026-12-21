@@ -1407,11 +1407,7 @@ impl Epoch {
 
     #[cfg(any(windows, test))]
     fn reset_key(&mut self) {
-        if self.key_fence.is_none() {
-            self.reset_key_with(desktop::key::Sample::now());
-        } else {
-            self.key_matcher.fence();
-        }
+        self.reset_key_with(desktop::key::Sample::now());
     }
 
     #[cfg(any(windows, test))]

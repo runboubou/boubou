@@ -345,6 +345,7 @@ fn tick_game<S: Sink>(
     }
     let pass = game.tick_with(&mut desk, voice.busy()).and_then(|changed| {
         if desktop {
+            game.check_desktop_key_clock();
             // The previous grant can also expire during mailbox or runner I/O.
             if grant.is_some_and(|until| Instant::now() >= until) {
                 game.fence_expired_key(Instant::now(), grant);

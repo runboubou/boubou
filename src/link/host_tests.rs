@@ -2229,6 +2229,39 @@ fn desktop_key_reset_checks_the_old_clock_before_rearming() {
 }
 
 #[test]
+fn desktop_post_io_clock_check_fences_claimed_permission_before_grant_expires() {
+    for fault in [false, true] {
+        let mailbox = Mailbox::new();
+        let (mut game, _host, _) = connected(&mailbox, true);
+        game.take_key_reset();
+        let mut sample = past_key_sample();
+        if fault {
+            sample.wall += Duration::from_secs(1);
+        }
+        let (up, earliest, press, at) = key_times(sample);
+        let epoch = game.link.epoch.as_mut().unwrap();
+        assert!(epoch.key_matcher.arm(sample));
+        let receipt = desktop::key::Sample {
+            before: sample.before + Duration::from_millis(450),
+            after: sample.after + Duration::from_millis(450),
+            wall: sample.wall + Duration::from_millis(450),
+        };
+        assert!(epoch.key_matcher.report(up, at, receipt));
+        assert!(epoch.key_matcher.claim(earliest, press, None).is_some());
+        assert!(game.talk_until().is_some());
+
+        // Model the post-read sample while the earlier grant remains live.
+        game.check_desktop_key_clock();
+        assert_eq!(game.take_key_reset(), fault);
+        assert_eq!(game.talk_until().is_none(), fault);
+        assert_eq!(
+            game.link.epoch.as_ref().unwrap().key_fence,
+            fault.then_some(None)
+        );
+    }
+}
+
+#[test]
 fn desktop_clock_fault_requires_a_new_status_acknowledgement() {
     for unavailable in [false, true] {
         let mailbox = Mailbox::new();

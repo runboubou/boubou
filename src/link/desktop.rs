@@ -253,6 +253,16 @@ impl Game {
         }
     }
 
+    /// Check the clock after host I/O before desktop speech consumes key permission.
+    #[cfg(any(windows, test))]
+    pub(crate) fn check_desktop_key_clock(&mut self) {
+        if let Some(epoch) = &mut self.link.epoch
+            && epoch.guarded_promotion
+        {
+            epoch.check_key_clock(key::Sample::now());
+        }
+    }
+
     /// Take the sticky interruption of queued or already claimed key permission.
     #[cfg(any(windows, test))]
     pub(crate) fn take_key_reset(&mut self) -> bool {
