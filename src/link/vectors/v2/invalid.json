@@ -125,6 +125,13 @@
   {"why": "An event with offers cannot also reply", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": ["wait"], "reply": "Ah."}},
   {"why": "An event with offers is independent of earlier calls", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": ["wait"], "call": "c1"}},
   {"why": "Omit an empty event offer", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": []}},
+  {"why": "Offer a tool only once", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": ["book", {"name": "book", "parameter": "seat", "values": ["aisle"]}]}},
+  {"why": "A restriction is an object", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": [["book", "seat", ["aisle"]]]}},
+  {"why": "Use a valid tool name in a restriction", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": [{"name": "bad name", "parameter": "seat", "values": ["aisle"]}]}},
+  {"why": "Name the restricted parameter", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": [{"name": "book", "parameter": "", "values": ["aisle"]}]}},
+  {"why": "Select at least one value", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": [{"name": "book", "parameter": "seat", "values": []}]}},
+  {"why": "Selected values cannot be empty", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": [{"name": "book", "parameter": "seat", "values": [""]}]}},
+  {"why": "Select each value once", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": [{"name": "book", "parameter": "seat", "values": ["aisle", "aisle"]}]}},
   {"why": "A silent result cannot also reply", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "result", "call": "c1", "status": "silent", "reply": "Ah."}},
   {"why": "A receipt must follow its final say", "message": {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "delivery", "b": "m2p7r4tz", "turn": "g1", "gen": 0, "say": 4, "status": "completed"}},
   {"why": "Idle is not a delivery outcome", "message": {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "delivery", "b": "m2p7r4tz", "turn": "g1", "gen": 0, "say": 4, "status": "idle"}}

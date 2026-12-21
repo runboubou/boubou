@@ -3,7 +3,10 @@
 
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, ser::CharEscape};
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io,
+};
 
 /// The protocol version this side speaks.
 pub const VERSION: u64 = 2;
@@ -131,6 +134,36 @@ pub struct Tool {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Offer {
+    Name(String),
+    Subset {
+        name: String,
+        parameter: String,
+        values: Vec<String>,
+    },
+}
+
+impl Offer {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Name(name) | Self::Subset { name, .. } => name,
+        }
+    }
+
+    pub fn allows(&self, args: &Map<String, Value>) -> bool {
+        match self {
+            Self::Name(_) => true,
+            Self::Subset {
+                parameter, values, ..
+            } => args
+                .get(parameter)
+                .is_some_and(|value| values.iter().any(|choice| value == choice)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Welcome {
     pub b: String,
@@ -202,7 +235,7 @@ pub struct Turn {
     pub r#gen: u64,
     pub input: String,
     pub state: Flat,
-    pub offered: Vec<String>,
+    pub offered: Vec<Offer>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -335,7 +368,7 @@ pub struct Event {
     pub kind: String,
     pub facts: Flat,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub offered: Option<Vec<String>>,
+    pub offered: Option<Vec<Offer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -383,7 +416,7 @@ pub struct Status {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<Flat>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub offered: Option<Vec<String>>,
+    pub offered: Option<Vec<Offer>>,
     /// The app's decision on the speech input covered by this acknowledgement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<Review>,
@@ -664,7 +697,10 @@ impl Message {
                         "a tool choice requires a v2 input with words and no app reply",
                     )?;
                     if let ToolChoice::Function(name) = choice {
-                        rule(turn.offered.contains(name), "choose an offered function")?;
+                        rule(
+                            turn.offered.iter().any(|offer| offer.name() == name),
+                            "choose an offered function",
+                        )?;
                     }
                 }
                 if let Some(line) = &turn.reply {
@@ -675,7 +711,7 @@ impl Message {
                     reply_line(line)?;
                 }
                 flat(&turn.state)?;
-                offered(&turn.offered)
+                offered(self.v, &turn.offered)
             }
             Body::Say(say) => {
                 rule(turn_id(&say.turn), "a turn id is g1, b1, ...")?;
@@ -742,7 +778,7 @@ impl Message {
                             && !names.is_empty(),
                         "only a new v2 event without a reply can offer tools",
                     )?;
-                    offered(names)?;
+                    offered(self.v, names)?;
                 }
                 if let Some(reply) = &event.reply {
                     rule(self.v == 2, "only v2 events can supply a reply")?;
@@ -783,7 +819,7 @@ impl Message {
                     rule(token(status.b.as_ref().unwrap()), "b is a token")
                 } else if shape(&boubou, false) && shape(&game, true) {
                     flat(status.state.as_ref().unwrap())?;
-                    offered(status.offered.as_ref().unwrap())
+                    offered(self.v, status.offered.as_ref().unwrap())
                 } else {
                     Err("a status is BouBou's or the game's, whole".into())
                 }
@@ -936,16 +972,32 @@ fn tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn offered(names: &[String]) -> Result<(), String> {
-    let unique = names
-        .iter()
-        .enumerate()
-        .all(|(i, name)| !names[..i].contains(name));
-    if names.len() <= 8 && unique {
-        Ok(())
-    } else {
-        Err("at most 8 offered tools, each once".into())
+fn offered(version: u64, offers: &[Offer]) -> Result<(), String> {
+    for (i, offer) in offers.iter().enumerate() {
+        if i >= 8 || offers[..i].iter().any(|other| other.name() == offer.name()) {
+            return Err("at most 8 offered tools, each once".into());
+        }
+        if let Offer::Subset {
+            name,
+            parameter,
+            values,
+        } = offer
+        {
+            let mut seen = HashSet::new();
+            if version != 2
+                || !tool_name(name)
+                || parameter.is_empty()
+                || values.is_empty()
+                || !values.iter().all(|v| !v.is_empty() && seen.insert(v))
+            {
+                return Err(
+                    "a restricted v2 offer needs a tool, parameter and distinct nonempty values"
+                        .into(),
+                );
+            }
+        }
     }
+    Ok(())
 }
 
 /// A plain-name fragment: `^[A-Za-z_][-A-Za-z0-9._]*$` with no line break before the end.

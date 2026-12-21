@@ -1390,8 +1390,55 @@ fn decision_hello() -> Value {
     hello["v"] = json!(2);
     hello["decision_turns"] = json!(true);
     hello["decision_model"] = json!("disabled");
+    hello["tools"][4]["parameters"]["properties"]["item"]["enum"] = json!(["apple", "pear", "tea"]);
     hello.as_object_mut().unwrap().remove("fallback");
     hello
+}
+
+#[test]
+fn decision_turns_update_the_same_tool_in_declared_enum_order() {
+    let reply = || Reply {
+        tools: &["give_item"],
+        ..text_reply("OK.")
+    };
+    let mut game = Game::with_hello(talk(), vec![reply(), reply()], decision_hello());
+    game.status(0, false);
+    game.send(
+        json!({"t":"turn","id":"g1","gen":1,"input":"Fruit?","state":{},
+        "offered":[{"name":"give_item","parameter":"item","values":["pear","apple"]}]}),
+    );
+    game.step(0);
+    game.send(
+        json!({"t":"event","id":"g2","gen":1,"kind":"break","facts":{},
+        "offered":[{"name":"give_item","parameter":"item","values":["tea"]}]}),
+    );
+    game.step(0);
+    let updates = &game.runner.sessions;
+    let items = |i: usize| &updates[i]["tools"][0]["parameters"]["properties"]["item"]["enum"];
+    assert_eq!(items(1), &json!(["apple", "pear"]));
+    assert_eq!(items(2), &json!(["tea"]));
+}
+
+#[test]
+fn decision_turns_never_widen_an_invalid_or_unconfirmed_offer() {
+    for (confirmed, parameter, values) in [
+        (true, "item", json!(["apple", "unknown"])),
+        (true, "missing", json!(["apple"])),
+        (false, "item", json!(["apple"])),
+    ] {
+        let mut hello = decision_hello();
+        if !confirmed {
+            hello.as_object_mut().unwrap().remove("decision_turns");
+            hello["fallback"] = vectors("valid.json")[0]["fallback"].clone();
+        }
+        let mut game = Game::with_hello(talk(), vec![text_reply("Hi.")], hello);
+        game.status(0, false);
+        game.send(
+            json!({"t":"turn","id":"g1","gen":1,"input":"Fruit?","state":{},
+            "offered":[{"name":"give_item","parameter":parameter,"values":values}]}),
+        );
+        assert_eq!(game.runner.responses, 1);
+    }
 }
 
 #[test]
@@ -1411,8 +1458,8 @@ fn decision_turns_require_both_peers_and_never_convert_an_event_into_user_speech
     );
     assert!(!file.contains("decision_turns"), "{file}");
 
-    let event =
-        json!({"t":"event","id":"g1","gen":0,"kind":"bell","facts":{"ferry":true},"offered":ALL});
+    let event = json!({"t":"event","id":"g1","gen":0,"kind":"bell",
+        "facts":{"boubou.context":"The ferry arrived."},"offered":ALL});
     let mut ordinary = Game::with_hello(
         talk(),
         vec![FOLLOW_CALL],
@@ -1430,7 +1477,7 @@ fn decision_turns_require_both_peers_and_never_convert_an_event_into_user_speech
     game.step(0);
     assert_eq!(
         game.runner.inputs,
-        [format!("{EVENT_MARK} bell {{\"ferry\":true}}")]
+        [format!("{EVENT_MARK} bell The ferry arrived.")]
     );
     assert!(
         game.mail()
@@ -1458,16 +1505,48 @@ fn text_only(game: &mut Game) {
 }
 
 #[test]
+fn decision_turns_report_only_the_correction_still_available() {
+    for stale in [false, true] {
+        let again = Reply {
+            calls: &[("c2", "follow", "{}")],
+            ..FOLLOW_CALL
+        };
+        let mut game = Game::with_hello(talk(), vec![FOLLOW_CALL, again], decision_hello());
+        game.status(0, false);
+        game.turn("g1", 1, "Follow me.");
+        game.step(0);
+        if stale {
+            game.status(2, false);
+        }
+        let reason = "Missing \"target\".";
+        for call in ["c1", "c2"] {
+            game.send(json!({"t":"result","call":call,"status":"refused","reason":reason}));
+            let can_retry = !stale && call == "c1";
+            let output = &game.runner.outputs.last().unwrap().1;
+            assert_eq!(
+                serde_json::from_str::<Value>(output).unwrap(),
+                json!({"status":"refused","reason":reason,"can_retry":can_retry})
+            );
+            game.step(0);
+            if !can_retry {
+                break;
+            }
+        }
+        assert_eq!(game.runner.responses, if stale { 1 } else { 2 });
+    }
+}
+
+#[test]
 fn decision_turns_give_each_final_line_of_a_turn_its_own_receipt() {
-    for (status, lines) in [("done", 2), ("silent", 1)] {
+    for (status, lines) in [("done", 2), ("failed", 2), ("silent", 1)] {
         let first = Reply {
             tools: ALL,
             text: "On my way.",
             calls: &[("c1", "follow", "{}")],
         };
         let mut replies = vec![first];
-        if status == "done" {
-            replies.push(text_reply("Here I am."));
+        if status != "silent" {
+            replies.push(text_reply("Understood."));
         }
         let mut game = Game::with_hello(talk(), replies, decision_hello());
         game.status(0, false);
@@ -1476,7 +1555,15 @@ fn decision_turns_give_each_final_line_of_a_turn_its_own_receipt() {
         );
         text_only(&mut game);
         game.step(0);
-        game.send(json!({"t":"result","call":"c1","status":status}));
+        let mut result = json!({"t":"result","call":"c1","status":status});
+        let mut expected = json!({"status":status});
+        if status == "failed" {
+            result["reason"] = json!("Path blocked.");
+            expected = json!({"status":"failed","reason":"Path blocked.","can_retry":false});
+        }
+        game.send(result);
+        let output = &game.runner.outputs[0].1;
+        assert_eq!(serde_json::from_str::<Value>(output).unwrap(), expected);
         text_only(&mut game);
         game.step(0);
         text_only(&mut game);
@@ -1498,26 +1585,69 @@ fn decision_turns_give_each_final_line_of_a_turn_its_own_receipt() {
 }
 
 #[test]
+fn decision_turns_only_unwrap_a_standalone_context() {
+    let text = "The ferry arrived.\nGate \"A\".";
+    let state = json!({"boubou.context": text});
+    let mixed = json!({"boubou.context": text, "open": false});
+    let ordinary = vectors("v2/valid.json")[0].clone();
+    for (hello, state, expected) in [
+        (decision_hello(), &state, text.to_owned()),
+        (decision_hello(), &mixed, mixed.to_string()),
+        (ordinary, &state, state.to_string()),
+    ] {
+        let mut game = Game::with_hello(talk(), vec![text_reply("Hi.")], hello);
+        game.status(0, false);
+        game.send(json!({"t":"turn","id":"g1","gen":1,"input":"Hi","state":state,"offered":[]}));
+        game.step(0);
+        assert_eq!(
+            game.runner.inputs,
+            [format!("{STATE_MARK} {expected}"), "Hi".to_owned()]
+        );
+    }
+}
+
+#[test]
 fn decision_turns_use_reviewed_state_with_the_original_speech_offers() {
     let mut hello = decision_hello();
     hello["app_reply"] = json!(true);
-    let mut game = Game::with_hello(talk(), vec![FOLLOW_CALL], hello);
-    game.status(1, false);
-    game.speak(Some("Follow me."));
+    let give = |calls| Reply {
+        tools: &["give_item"],
+        text: "",
+        calls,
+    };
+    let replies = vec![
+        give(&[("c1", "give_item", r#"{"item":"apple"}"#)]),
+        give(&[("c2", "give_item", r#"{"item":"pear"}"#)]),
+    ];
+    let mut game = Game::with_hello(talk(), replies, hello);
+    game.send(
+        json!({"t":"status","ack":0,"gen":1,"paused":false,"state":{},
+        "offered":[{"name":"give_item","parameter":"item","values":["apple"]}]}),
+    );
+    game.speak(Some("Fruit?"));
     assert!(game.runner.inputs.is_empty());
     let mut decision = review(&mut game);
-    decision["state"] = json!({"path":"east"});
+    decision["offered"] = json!([{"name":"give_item","parameter":"item","values":["pear"]}]);
+    decision["state"] = json!({"boubou.context":"The path goes east."});
     game.send(decision.clone());
     game.send(decision);
     assert_eq!(
         game.runner.inputs,
-        [format!("{STATE_MARK} {{\"path\":\"east\"}}")]
+        [format!("{STATE_MARK} The path goes east.")]
     );
     assert_eq!(game.runner.responses, 1);
     assert!(
         game.mail()
             .iter()
-            .any(|m| m["t"] == "act" && m["turn"] == "b1")
+            .any(|m| m["t"] == "act" && m["turn"] == "b1" && m["call"] == "c1")
+    );
+    game.send(json!({"t":"result","call":"c1","status":"refused","reason":"Missing quantity."}));
+    game.step(0);
+    assert_eq!(game.runner.outputs[1].1, "refused: value was not offered");
+    assert!(
+        game.mail()
+            .iter()
+            .all(|m| m["t"] != "act" || m["call"] != "c2")
     );
 }
 

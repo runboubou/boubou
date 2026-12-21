@@ -35,6 +35,7 @@ You can interrupt the reading like any other reply. If the link closes before pl
 To let the model propose tools on its own initiative, use v2 and replace `fallback` in the example above with `"decision_turns":true`. Omit `decision_model` or set it to `"disabled"` for native tool selection. Wait for both `"decision_turns":true` and `"decision_model":"disabled"` in the successful welcome for this boot and epoch. This requires a matching host and speech runner. An older host may ignore the greeting. With an older speech runner, the successful welcome omits `decision_turns`. BouBou then answers as for other apps, without fallback lines, so a failed reply ends with an empty final `say`.
 
 - Use `turn` for typed words. With [held speech review](#answer-a-question-from-the-app), tools still bind at key-down and the model gets `state` from the status accepting the transcript. This lets the app choose context after hearing the words.
+- To supply background text, use `boubou.context` as the only field in `state` or event `facts`, e.g. `{"boubou.context":"The ferry arrived.\nGate A is open."}`. With confirmed decision turns, BouBou sends the string verbatim after the usual app marker and any event kind. Keep the player's words in their own message. Other objects and sessions retain JSON.
 - To initiate a decision without user speech, send an `event` at the current generation with a nonempty `offered` list and no `call` or `reply`. The model receives the marked event and its facts. BouBou ignores such an event while the talk key is held. An offer permits a proposal only. Check permissions and current state before executing it.
 - To let a tool-only decision end in silence, acknowledge the call with `"status":"silent"` and no `reply`. The host records the result, skips follow-up generation and sends an empty final line. A line already spoken keeps its own outcome. An empty answer without a tool, a failed response or an exhausted correction gets no scripted fallback.
 
@@ -114,7 +115,9 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. BouBou ignores 
 | BouBou → `act` | `turn`, `gen`, `call` (the runner's call ID), function `name` and `args` (an object). |
 | App → `result` | `call`, `status` and an optional non-empty `reason`. A reason is required for `failed`, `refused` and `cancelled`. In v2, `done` and `failed` can include a [spoken `reply`](#an-exact-reply-to-a-result). |
 
-`state` and `facts` are flat objects with string, number or boolean values. `offered` is an array of up to eight distinct tool names. Only matching functions from `hello.tools` are offered.
+`state` and `facts` are flat objects with string, number or boolean values. `offered` lists up to eight tools, each name once. A string offers the matching function from `hello.tools` unchanged.
+
+With confirmed [decision turns](#decision-turns), a `turn`, app `status` or `event` can narrow one string argument per function. For example, `"offered":["look_up",{"name":"book","parameter":"seat","values":["aisle","window"]}]` limits `book` to those seats. Name a property under `parameters.properties` with `type: "string"` and select one or more distinct nonempty strings from its `enum`. BouBou omits the function if the property or any value is unknown. It keeps the original enum order and forwards a proposal only if the argument has an offered value. The same restriction applies to the one correction.
 
 On macOS and Linux, press Enter in BouBou to start speaking and Enter again to send. On Windows, hold Right Ctrl and release it to send, in the console window for the developer command or in the game for the desktop app. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. On the Windows developer desktop the hold starts when BouBou matches the press to the game report. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
 
@@ -122,7 +125,9 @@ Check the generation, function, arguments, permissions and current app state bef
 
 - `started` or `cancelled` ends the exchange. Report later outcomes in an event with the original call ID.
 - `done` or `failed` prompts a follow-up without tools. Use `done` with a reason when already active and `failed` with a reason for a decline or unavailable action. In v2 the app can supply the exact follow-up below.
-- Use `refused` only for a correctable proposal before any effect. BouBou offers the same tools for one correction of the same intent and target. A second refusal ends the turn with a fallback line.
+- Use `refused` only for a correctable proposal before any effect. BouBou offers the same tools for one correction of the same intent and target. A second refusal ends the turn.
+
+With confirmed `decision_turns`, BouBou sends the model a JSON string containing `status` and any supplied `reason`. For `failed` and `refused`, BouBou adds `can_retry`. Only the first refusal on a current turn allows a correction. A blocked path could yield `{"status":"failed","reason":"Path blocked.","can_retry":false}`. Other sessions keep the plain status and optional reason.
 
 BouBou considers only the first call in a completed reply. Within a reply, it handles each call ID once and refuses conflicting proposals for the same ID. It also refuses extra calls, unoffered tools and arguments that are not a JSON object. A reply with no text whose first call is ambiguous, or names a tool when none was offered, ends like an empty reply, as described under `fallback`. A later generation suppresses stale events. Always return results for outstanding calls. After a higher generation or new held speech those results no longer trigger follow-ups or retries.
 
@@ -134,7 +139,7 @@ Use `reply` on a v2 `done` or `failed` result when the wording matters. A schedu
 {"v":2,"e":"k3x9m2p7","s":12,"t":"result","call":"c1","status":"done","reason":"Proposed 6 PM, awaiting confirmation.","reply":"Does 6 PM work for you?"}
 ```
 
-The app supplies one nonblank line of up to 256 Unicode characters, without ASCII control characters or line separators. Choose text that is safe to read aloud. The normal reason rules still apply. Only the status and reason go into the tool result. After its receipt, a current turn gets one final `say` and the local voice reads that line without another model decision. An interruption stops playback. Failed synthesis leaves the subtitle in place. If `reply` is absent, the model answers as usual.
+The app supplies one nonblank line of up to 256 Unicode characters, without ASCII control characters or line separators. Choose text that is safe to read aloud. The normal reason rules still apply. The tool result omits `reply`. After its receipt, a current turn gets one final `say` and the local voice reads that line without another model decision. An interruption stops playback. Failed synthesis leaves the subtitle in place. If `reply` is absent, the model answers as usual.
 
 This option does not require the decision model. It cannot start a turn, speak for an unknown call or control another session. v1 and Realtime clients keep their existing result formats.
 
@@ -251,11 +256,11 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | v2 `turn.tool_choice` or `status.review.tool_choice` | `response.create` sets the choice and the matching single function or empty tool list for this response. Explicit choices skip automatic scoring. Session settings stay unchanged. |
 | `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. Explicit requests with no eligible tools send `tools:[]` and `tool_choice:"none"` for one response, leaving session tools unchanged. |
 | `hello.voices` and `hello.fallback` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |
-| `state` | A separate user `input_text` starting with `[context, not said by the user]` followed by the JSON object |
+| `state` | A separate user `input_text` starting with `[context, not said by the user]` followed by the JSON object or [app text](#decision-turns) |
 | `turn.input` or held speech | A user `message` with `input_text`, or input audio |
 | v2 `hello.app_reply` | The private link verifies `audio.input.turn_detection.create_response:false` before confirming support. When the app hands a spoken question back, BouBou sends `response.create` in the same conversation. |
 | v2 `hello.talk_key` and `key` | Mailbox only |
-| `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts and optional `(call ID)`. For generated replies, request a response with `tools:[]` and `tool_choice:"none"`. To let [decision turns](#decision-turns) choose an action, put the offered functions in `session.tools` and request the response without overrides. The mailbox handles `event.reply` through local voice playback. |
+| `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts or [app text](#decision-turns) and optional `(call ID)`. For generated replies, request a response with `tools:[]` and `tool_choice:"none"`. To let [decision turns](#decision-turns) choose an action, put the offered functions in `session.tools` and request the response without overrides. The mailbox handles `event.reply` through local voice playback. |
 | `say` | `response.output_audio_transcript.delta` or `response.output_text.delta`, with audio in `response.output_audio.delta` |
 | `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. For a `done` or `failed` follow-up, use the same response overrides as for an event. |
 | v2 `result` with `"status":"silent"`, and `delivery` | Mailbox only. Socket clients play the audio themselves and decide whether to request a follow-up. |
