@@ -6,13 +6,15 @@
 #include <math.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stddef.h>
+#include <string.h>
 #include <unistd.h>
 
 // Private pipe protocol: byte kind, UInt32 LE payload length, then payload.
 // Commands: 1 playback (UInt64 epoch + PCM16/24k), 2 clear (epoch), 3 quit.
 // Events: 1 ready, 2 capture (UInt64 host ticks + flags + PCM16/16k),
 // 3 played (epoch + count), 4 error, 5 clear applied (epoch),
-// 6 route discontinuity (epoch + discarded playback count).
+// 6 route discontinuity (epoch + discarded playback count), 7 device inventory (JSON, --devices only).
 enum { SPEECH_PRESENT = 1, SPEECH_UNAVAILABLE = 2, PLAYBACK_QUEUED = 4 };
 
 typedef struct {
@@ -51,6 +53,133 @@ static BOOL writeData(NSData *data) {
         offset += (size_t)written;
     }
     return YES;
+}
+
+// The one-shot inventory only reads HAL properties. It does not construct an AudioHost.
+enum { InventoryEvent = 7, InventoryLimit = 65536, InventoryTextLimit = 1024 };
+
+static BOOL inventoryUInt32(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32 *value) {
+    UInt32 size = sizeof *value;
+    return AudioObjectGetPropertyData(object, address, 0, NULL, &size, value) == noErr &&
+        size == sizeof *value;
+}
+
+static NSString *inventoryString(AudioObjectID device, AudioObjectPropertySelector selector) {
+    AudioObjectPropertyAddress address = {
+        selector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
+    CFStringRef value = NULL;
+    UInt32 size = sizeof value;
+    if (AudioObjectGetPropertyData(device, &address, 0, NULL, &size, &value) != noErr) return nil;
+    NSString *text = CFBridgingRelease(value);
+    if (size != sizeof value || text.length == 0 || text.length > InventoryTextLimit) return nil;
+    NSUInteger bytes = [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    return bytes > 0 && bytes <= InventoryTextLimit ? text : nil;
+}
+
+// -1: unreadable, 0: no channels, 1: at least one channel. Never inspect a buffer's data pointer.
+static int channelLayout(const AudioBufferList *list, UInt32 size) {
+    const size_t header = offsetof(AudioBufferList, mBuffers);
+    if (size < header || list->mNumberBuffers > (size - header) / sizeof(AudioBuffer)) return -1;
+    const AudioBuffer *buffers = list->mBuffers;
+    for (UInt32 i = 0; i < list->mNumberBuffers; i++) {
+        if (buffers[i].mNumberChannels > 0) return 1;
+    }
+    return 0;
+}
+
+static int deviceChannels(AudioObjectID device, AudioObjectPropertyScope scope) {
+    AudioObjectPropertyAddress address = {
+        kAudioDevicePropertyStreamConfiguration, scope, kAudioObjectPropertyElementMain
+    };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(device, &address, 0, NULL, &size) != noErr ||
+        size < offsetof(AudioBufferList, mBuffers) || size > InventoryLimit) return -1;
+    NSMutableData *storage = [NSMutableData dataWithLength:size];
+    if (AudioObjectGetPropertyData(device, &address, 0, NULL, &size, storage.mutableBytes) != noErr ||
+        size > storage.length) return -1;
+    return channelLayout(storage.bytes, size);
+}
+
+static int writeInventory(void) {
+    const AudioObjectPropertyAddress devicesAddress = {
+        kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
+    const AudioObjectPropertyAddress defaultOutputAddress = {
+        kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
+    const AudioObjectPropertyAddress aliveAddress = {
+        kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devicesAddress, 0, NULL, &size) != noErr ||
+        size > InventoryLimit || size % sizeof(AudioObjectID) != 0) return 1;
+    NSMutableData *ids = [NSMutableData dataWithLength:size];
+    if (size != 0 &&
+        (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devicesAddress, 0, NULL, &size, ids.mutableBytes) != noErr ||
+         size > ids.length || size % sizeof(AudioObjectID) != 0)) return 1;
+
+    UInt32 inputID, outputID;
+    NSString *defaultInput = inventoryUInt32(kAudioObjectSystemObject, &defaultInputAddress, &inputID)
+        ? [@(inputID) stringValue] : @"null";
+    NSString *defaultOutput = inventoryUInt32(kAudioObjectSystemObject, &defaultOutputAddress, &outputID)
+        ? [@(outputID) stringValue] : @"null";
+
+    NSMutableData *payload = [NSMutableData data];
+    const char opening[] = "{\"devices\":[";
+    [payload appendBytes:opening length:sizeof opening - 1];
+    const AudioObjectID *devices = ids.bytes;
+    unsigned unavailable = 0;
+    BOOL truncated = NO;
+    BOOL comma = NO;
+    // Keep room for the closing bracket and scalar metadata, including full 32-bit IDs.
+    const NSUInteger trailerLimit = 128;
+    for (size_t i = 0; i < size / sizeof(AudioObjectID); i++) {
+        @autoreleasepool {
+            AudioObjectID device = devices[i];
+            UInt32 alive;
+            if (device == kAudioObjectUnknown || !inventoryUInt32(device, &aliveAddress, &alive) || !alive) {
+                unavailable++;
+                continue;
+            }
+
+            int input = deviceChannels(device, kAudioDevicePropertyScopeInput);
+            int output = deviceChannels(device, kAudioDevicePropertyScopeOutput);
+            if (input <= 0 && output <= 0) {
+                if (input < 0 || output < 0) unavailable++;
+                continue;
+            }
+
+            NSString *uid = inventoryString(device, kAudioDevicePropertyDeviceUID);
+            NSString *name = inventoryString(device, kAudioObjectPropertyName);
+            if (!uid || !name) {
+                unavailable++;
+                continue;
+            }
+            NSData *row = [NSJSONSerialization dataWithJSONObject:@{
+                @"id": @(device), @"uid": uid, @"name": name,
+                @"input": input < 0 ? (id)[NSNull null] : (input ? @YES : @NO),
+                @"output": output < 0 ? (id)[NSNull null] : (output ? @YES : @NO)
+            } options:0 error:NULL];
+            if (!row) {
+                unavailable++;
+                continue;
+            }
+            if (payload.length + comma + row.length + trailerLimit > InventoryLimit) {
+                truncated = YES;
+                break;
+            }
+            if (comma) [payload appendBytes:"," length:1];
+            [payload appendData:row];
+            comma = YES;
+        }
+    }
+
+    NSString *trailer = [NSString stringWithFormat:
+        @"],\"default_input\":%@,\"default_output\":%@,\"unavailable\":%u,\"truncated\":%@}",
+        defaultInput, defaultOutput, unavailable, truncated ? @"true" : @"false"];
+    [payload appendData:[trailer dataUsingEncoding:NSUTF8StringEncoding]];
+    return payload.length <= InventoryLimit && writeData(packet(InventoryEvent, payload)) ? 0 : 1;
 }
 
 static NSData *readExactly(size_t count, BOOL *eof, NSString **error) {
@@ -531,16 +660,29 @@ static BOOL microphonePermission(void) {
     return allowed;
 }
 
+typedef enum { AudioInvalidArgs, AudioAutomatic, AudioManual, AudioInventory } AudioMode;
+
+static AudioMode audioMode(int argc, const char *argv[]) {
+    if (argc == 1) return AudioAutomatic;
+    if (argc != 2) return AudioInvalidArgs;
+    if (strcmp(argv[1], "--manual") == 0) return AudioManual;
+    if (strcmp(argv[1], "--devices") == 0) return AudioInventory;
+    return AudioInvalidArgs;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
+        AudioMode mode = audioMode(argc, argv);
+        if (mode == AudioInvalidArgs) return 2;
+        if (mode == AudioInventory) return writeInventory();
         if (!microphonePermission()) {
             NSString *message = @"Microphone access was denied. Enable Boubou or your terminal in System Settings > Privacy & Security > Microphone, then retry.";
             writeData(packet(4, [message dataUsingEncoding:NSUTF8StringEncoding]));
             return 1;
         }
         AudioHost *host = [AudioHost new];
-        host.manualRecording = argc == 2 && strcmp(argv[1], "--manual") == 0;
+        host.manualRecording = mode == AudioManual;
         NSError *startupError = nil;
         if (![host start:&startupError]) {
             [host stop];

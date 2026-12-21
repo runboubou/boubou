@@ -6,7 +6,7 @@
 
 static void require(AudioHost *host, BOOL condition, const char *message) {
     if (!condition) {
-        fprintf(stderr, "Native playback regression: %s (%s)\n", message, host.failure.UTF8String ?: "no native error");
+        fprintf(stderr, "Native audio regression: %s (%s)\n", message, host.failure.UTF8String ?: "no native error");
         [host stop];
         exit(1);
     }
@@ -78,8 +78,41 @@ static void checkRecovery(OutputHost *host, NSData *payload) {
     });
 }
 
+static void checkInventory(void) {
+    const char *automatic[] = {"audio"};
+    const char *manual[] = {"audio", "--manual"};
+    const char *inventory[] = {"audio", "--devices"};
+    const char *mixed[] = {"audio", "--devices", "--manual"};
+    const char *manualExtra[] = {"audio", "--manual", "extra"};
+    const char *prefix[] = {"audio", "--device"};
+    const char *value[] = {"audio", "--devices=true"};
+    require(nil, audioMode(1, automatic) == AudioAutomatic, "normal capture mode changed");
+    require(nil, audioMode(2, manual) == AudioManual, "manual capture mode changed");
+    require(nil, audioMode(2, inventory) == AudioInventory, "inventory routed to capture");
+    require(nil, audioMode(3, mixed) == AudioInvalidArgs, "inventory accepted extra arguments");
+    require(nil, audioMode(3, manualExtra) == AudioInvalidArgs, "manual capture accepted extra arguments");
+    require(nil, audioMode(2, prefix) == AudioInvalidArgs, "inventory accepted an abbreviated flag");
+    require(nil, audioMode(2, value) == AudioInvalidArgs, "inventory accepted a flag value");
+
+    const UInt32 header = offsetof(AudioBufferList, mBuffers);
+    const UInt32 size = header + 2 * sizeof(AudioBuffer);
+    NSMutableData *storage = [NSMutableData dataWithLength:size];
+    AudioBufferList *layout = storage.mutableBytes;
+    AudioBuffer *buffers = layout->mBuffers;
+    require(nil, channelLayout(layout, header - 1) == -1, "accepted a short stream header");
+    require(nil, channelLayout(layout, header) == 0, "empty stream layout has channels");
+    layout->mNumberBuffers = 2;
+    require(nil, channelLayout(layout, size) == 0, "zero-channel buffers have channels");
+    buffers[1].mNumberChannels = 2;
+    require(nil, channelLayout(layout, size - 1) == -1, "accepted a truncated stream buffer");
+    require(nil, channelLayout(layout, size) == 1, "missed channels in a later stream buffer");
+    layout->mNumberBuffers = UINT32_MAX;
+    require(nil, channelLayout(layout, size) == -1, "accepted an oversized stream buffer count");
+}
+
 int main(void) {
     @autoreleasepool {
+        checkInventory();
         OutputHost *host = [OutputHost new];
         NSError *error = nil;
         require(host, [host start:&error], "output device did not start");

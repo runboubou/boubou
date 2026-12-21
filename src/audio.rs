@@ -2,6 +2,8 @@
 pub mod devices;
 #[cfg(any(target_os = "linux", test))]
 mod linux;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos_devices;
 pub(crate) mod reference;
 mod remote;
 
@@ -14,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -259,44 +261,49 @@ fn playback_event(payload: &[u8]) -> Result<(u64, u64)> {
 }
 
 #[cfg(target_os = "macos")]
+fn prepare_helper(cache_dir: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/boubou-audio"));
+    let digest = Sha256::digest(bytes);
+    let hash = crate::assets::hex(&digest);
+    let directory = cache_dir.join("native").join(&hash[..16]);
+    fs::create_dir_all(&directory).context("Could not create the native audio cache")?;
+    let executable = directory.join("boubou-audio");
+    if !executable.exists() {
+        let temporary = directory.join(format!("audio-{}.part", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&temporary)
+            .context("Could not extract the native audio helper")?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, &executable)?;
+    }
+    let actual = fs::read(&executable).context("Could not read the native audio helper")?;
+    if Sha256::digest(&actual) != digest {
+        bail!(
+            "The cached native audio helper is damaged. Remove {} and retry.",
+            directory.display()
+        );
+    }
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+    Ok(executable)
+}
+
+#[cfg(target_os = "macos")]
 impl Audio {
-    #[cfg(target_os = "macos")]
     pub fn start(
         cache_dir: &Path,
         detect_voice: bool,
         _route: &Route,
         stopped: &AtomicBool,
     ) -> Result<(Self, Receiver<CaptureFrame>)> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
         crate::check_cancel(stopped)?;
         let clock = HostClock::new()?;
-        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/boubou-audio"));
-        let hash = crate::assets::hex(&Sha256::digest(bytes));
-        let directory = cache_dir.join("native").join(&hash[..16]);
-        fs::create_dir_all(&directory).context("Could not create the native audio cache")?;
-        let executable = directory.join("boubou-audio");
-        if !executable.exists() {
-            let temporary = directory.join(format!("audio-{}.part", std::process::id()));
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o700)
-                .open(&temporary)
-                .context("Could not extract the native audio helper")?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            fs::rename(&temporary, &executable)?;
-        }
-        let actual = fs::read(&executable).context("Could not read the native audio helper")?;
-        if Sha256::digest(&actual) != Sha256::digest(bytes) {
-            bail!(
-                "The cached native audio helper is damaged. Remove {} and retry.",
-                directory.display()
-            );
-        }
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
-        let mut command = Command::new(&executable);
+        let mut command = Command::new(prepare_helper(cache_dir)?);
         if !detect_voice {
             command.arg("--manual");
         }
@@ -551,16 +558,23 @@ impl HostClock {
     }
 }
 
+const MAX_NATIVE_EVENT: usize = 65_536;
+
+fn packet_header(header: &[u8; 5]) -> Result<(u8, usize)> {
+    let length = u32::from_le_bytes(header[1..].try_into().expect("four bytes")) as usize;
+    if length > MAX_NATIVE_EVENT {
+        return Err(anyhow!("Native audio event exceeds the protocol limit"));
+    }
+    Ok((header[0], length))
+}
+
 fn read_packet(reader: &mut impl Read) -> Result<(u8, Vec<u8>)> {
     let mut header = [0; 5];
     reader.read_exact(&mut header)?;
-    let length = u32::from_le_bytes(header[1..].try_into().expect("four bytes")) as usize;
-    if length > 65_536 {
-        return Err(anyhow!("Native audio event exceeds the protocol limit"));
-    }
+    let (kind, length) = packet_header(&header)?;
     let mut payload = vec![0; length];
     reader.read_exact(&mut payload)?;
-    Ok((header[0], payload))
+    Ok((kind, payload))
 }
 
 #[cfg(test)]
