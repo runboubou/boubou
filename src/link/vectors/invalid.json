@@ -276,5 +276,6 @@
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "answer", "id": "a2", "status": "failed", "reason": "unavailable"}
   },
   {"why": "App replies require version 2", "message": {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "failed", "reply": "The path is closed.", "reason": "path closed"}},
-  {"why": "Talk key reports require version 2", "message": {"v": 1, "e": "k3h9x0qa", "s": 41, "t": "key", "up": 1766224800104, "at": 1766224800137}}
+  {"why": "Talk key reports require version 2", "message": {"v": 1, "e": "k3h9x0qa", "s": 41, "t": "key", "up": 1766224800104, "at": 1766224800137}},
+  {"why": "Restricted offers require version 2", "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Book a seat.", "state": {}, "offered": [{"name": "book", "parameter": "seat", "values": ["aisle"]}]}}
 ]

@@ -231,7 +231,7 @@ struct Epoch {
     /// Outstanding actions and the speech count when they were sent.
     calls: HashMap<String, (ReplyTo, u64)>,
     /// The tools the session offers now.
-    tools: Vec<String>,
+    tools: Vec<Offer>,
     /// The next fallback lines to use: no answer, refused.
     lines: [usize; 2],
     speeches: u64,
@@ -254,7 +254,7 @@ struct Speech {
     hold: String,
     item: Option<String>,
     r#gen: u64,
-    tools: Vec<String>,
+    tools: Vec<Offer>,
     released: Option<Instant>,
     /// Sequence and deadline of this hold's published transcript.
     review: Option<(u64, Instant)>,
@@ -265,7 +265,7 @@ struct GameStatus {
     ack: u64,
     paused: bool,
     state: Flat,
-    offered: Vec<String>,
+    offered: Vec<Offer>,
 }
 
 /// Items echo their ID. Session updates are acknowledged in order without a client ID.
@@ -347,7 +347,7 @@ struct ReplyTo {
     r#gen: u64,
     /// State and words waiting for the preceding action's result.
     pending_input: Option<(String, String)>,
-    tools: Vec<String>,
+    tools: Vec<Offer>,
     choice: Option<ToolChoice>,
     correction: bool,
     /// Whether this answers an event the app reported rather than the player.
@@ -1622,18 +1622,44 @@ impl Epoch {
         }
     }
 
-    fn offered(&self, names: &[String]) -> Vec<String> {
+    fn offered(&self, offers: &[Offer]) -> Vec<Offer> {
         if self.configuring()
             || self.welcome.decision_model == Some(DecisionStatus::Unavailable)
             || self.decision_gate != DecisionGate::Open
         {
             return Vec::new();
         }
-        let table = &self.hello.tools;
-        names
+        offers
             .iter()
-            .filter(|name| table.iter().any(|tool| &tool.name == *name))
-            .cloned()
+            .filter_map(|offer| {
+                let tool = self.hello.tools.iter().find(|t| t.name == offer.name())?;
+                let Offer::Subset {
+                    parameter, values, ..
+                } = offer
+                else {
+                    return Some(offer.clone());
+                };
+                self.welcome.decision_turns?;
+                let property = tool.parameters.get("properties")?.get(parameter)?;
+                let declared = property["enum"].as_array()?;
+                if property["type"] != "string" || values.len() > declared.len() {
+                    return None;
+                }
+                // Keep the schema order, and drop the tool if any value was not declared.
+                let mut wanted: HashSet<_> = values.iter().map(String::as_str).collect();
+                let mut selected = Vec::new();
+                for option in declared {
+                    let value = option.as_str()?;
+                    if wanted.remove(value) {
+                        selected.push(value.to_owned());
+                    }
+                }
+                (selected.len() == values.len()).then(|| Offer::Subset {
+                    name: tool.name.clone(),
+                    parameter: parameter.clone(),
+                    values: selected,
+                })
+            })
             .collect()
     }
 
@@ -1641,7 +1667,7 @@ impl Epoch {
         &self,
         turn: String,
         r#gen: u64,
-        mut tools: Vec<String>,
+        mut tools: Vec<Offer>,
         reply: Option<String>,
         choice: Option<ToolChoice>,
     ) -> Option<Next> {
@@ -1657,8 +1683,12 @@ impl Epoch {
             self.welcome.tool_choice?;
             match selection {
                 ToolChoice::None => tools.clear(),
-                ToolChoice::Function(name) if tools.contains(name) => tools.retain(|t| t == name),
-                ToolChoice::Function(_) => return None,
+                ToolChoice::Function(name) => {
+                    tools.retain(|offer| offer.name() == name);
+                    if tools.is_empty() {
+                        return None;
+                    }
+                }
             }
         }
         Some(Next::Reply(ReplyTo {
@@ -1830,22 +1860,29 @@ impl Epoch {
         }
     }
 
-    fn entries(&self, tools: &[String]) -> Vec<Value> {
+    fn entries(&self, tools: &[Offer]) -> Vec<Value> {
         tools
             .iter()
-            .filter_map(|name| self.hello.tools.iter().find(|a| &a.name == name))
-            .map(|tool| {
-                json!({
+            .filter_map(|offer| {
+                let tool = self.hello.tools.iter().find(|t| t.name == offer.name())?;
+                let mut entry = json!({
                     "type": "function",
                     "name": tool.name,
                     "description": tool.description,
                     "parameters": tool.parameters,
-                })
+                });
+                if let Offer::Subset {
+                    parameter, values, ..
+                } = offer
+                {
+                    entry["parameters"]["properties"][parameter]["enum"] = json!(values);
+                }
+                Some(entry)
             })
             .collect()
     }
 
-    fn offer(&mut self, tools: &[String], out: &mut Out, now: Instant) {
+    fn offer(&mut self, tools: &[Offer], out: &mut Out, now: Instant) {
         if self.tools != tools {
             self.write(
                 Write::Session,
@@ -2523,12 +2560,13 @@ impl Epoch {
         let mut left = Some(reply);
         if let Some((call, name, arguments)) = calls.next() {
             let reply = left.take().expect("the reply is still open");
-            match serde_json::from_str(&arguments) {
+            let offer = reply.tools.iter().find(|offer| offer.name() == name);
+            match (offer, serde_json::from_str(&arguments)) {
                 _ if ambiguous => {
                     self.output(&call, "refused: ambiguous call ID", out, now);
                     left = Some(reply);
                 }
-                _ if !reply.tools.contains(&name) => {
+                (None, _) => {
                     self.output(&call, "refused: tool was not offered", out, now);
                     if reply.tools.is_empty() {
                         left = Some(reply);
@@ -2536,7 +2574,11 @@ impl Epoch {
                         self.refused(reply);
                     }
                 }
-                Ok(Value::Object(args)) => {
+                (Some(offer), Ok(Value::Object(args))) if !offer.allows(&args) => {
+                    self.output(&call, "refused: value was not offered", out, now);
+                    self.refused(reply);
+                }
+                (_, Ok(Value::Object(args))) => {
                     if let Some(record) = out.turn(&reply.turn) {
                         record.act = format!("{name} {arguments}");
                     }
