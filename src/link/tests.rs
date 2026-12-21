@@ -410,10 +410,13 @@ impl Runner {
                     .push_back(json!({"type": "conversation.item.created", "item": event["item"]}));
             }
             match event["type"].as_str().unwrap() {
-                "session.update" => {
+                "session.update" | DECISIONS => {
                     self.sessions.push(event["session"].clone());
                     let mut receipt =
                         json!({"type": "session.updated", "session": event["session"]});
+                    if event["type"] == DECISIONS && !self.unconfirmed {
+                        receipt["decision_turns_confirmed"] = json!(true);
+                    }
                     receipt["session"]["id"] = json!("live");
                     if let Some(strategy) = event["session"].get("decision_model") {
                         self.decision_model = Some(strategy.clone());
@@ -1380,6 +1383,127 @@ fn a_turn_that_does_not_raise_the_generation_is_ignored() {
     assert_eq!(game.says(), ["Hello."]);
     let say = game.mail().into_iter().find(|m| m["t"] == "say").unwrap();
     assert_eq!(say["heard"], "Hello?");
+}
+
+fn decision_hello() -> Value {
+    let mut hello = vectors("valid.json")[0].clone();
+    hello["v"] = json!(2);
+    hello["decision_turns"] = json!(true);
+    hello["decision_model"] = json!("disabled");
+    hello.as_object_mut().unwrap().remove("fallback");
+    hello
+}
+
+#[test]
+fn decision_turns_require_both_peers_and_never_convert_an_event_into_user_speech() {
+    let mut link = Link::new("m2p7r4tz".into(), talk());
+    let now = Instant::now();
+    link.read(&format!("{}\n", decision_hello()), now);
+    assert!(!link.file(now).contains("decision_turns"));
+    link.runner_event(
+        &json!({"type":"session.updated","session":{"id":"live","decision_turns":true}}),
+        now,
+    );
+    assert!(link.session().is_none());
+
+    let event =
+        json!({"t":"event","id":"g1","gen":0,"kind":"bell","facts":{"ferry":true},"offered":ALL});
+    let mut ordinary = Game::with_hello(
+        talk(),
+        vec![FOLLOW_CALL],
+        vectors("v2/valid.json")[0].clone(),
+    );
+    ordinary.send(event.clone());
+    assert!(ordinary.runner.inputs.is_empty());
+
+    let mut game = Game::with_hello(talk(), vec![FOLLOW_CALL], decision_hello());
+    let mut future = event.clone();
+    future["gen"] = json!(1);
+    game.send(future);
+    assert!(game.runner.inputs.is_empty());
+    game.send(event);
+    game.step(0);
+    assert_eq!(
+        game.runner.inputs,
+        [format!("{EVENT_MARK} bell {{\"ferry\":true}}")]
+    );
+    assert!(
+        game.mail()
+            .iter()
+            .any(|m| m["t"] == "act" && m["turn"] == "g1" && m["gen"] == 0)
+    );
+    game.send(json!({"t":"result","call":"c1","status":"silent"}));
+    assert_eq!(game.runner.responses, 1);
+    assert!(game.runner.readings.is_empty());
+    assert_eq!(game.says(), [""]);
+    let mail = game.mail();
+    let say = mail.iter().find(|m| m["t"] == "say").unwrap();
+    assert!(
+        mail.iter()
+            .any(|m| m["status"] == "silent" && m["say"] == say["s"])
+    );
+}
+
+#[test]
+fn decision_turns_use_reviewed_state_with_the_original_speech_offers() {
+    let mut hello = decision_hello();
+    hello["app_reply"] = json!(true);
+    let mut game = Game::with_hello(talk(), vec![FOLLOW_CALL], hello);
+    game.status(1, false);
+    game.speak(Some("Follow me."));
+    assert!(game.runner.inputs.is_empty());
+    let mut decision = review(&mut game);
+    decision["state"] = json!({"path":"east"});
+    game.send(decision.clone());
+    game.send(decision);
+    assert_eq!(
+        game.runner.inputs,
+        [format!("{STATE_MARK} {{\"path\":\"east\"}}")]
+    );
+    assert_eq!(game.runner.responses, 1);
+    assert!(
+        game.mail()
+            .iter()
+            .any(|m| m["t"] == "act" && m["turn"] == "b1")
+    );
+}
+
+#[test]
+fn decision_turns_distinguish_empty_and_missing_audio_from_text_only() {
+    for (text, expected) in [
+        ("", "failed"),
+        ("Transcript without samples", "failed"),
+        ("Incomplete stream", "failed"),
+        ("Written answer", "text_only"),
+    ] {
+        let mut game = Game::with_hello(talk(), vec![text_reply(text)], decision_hello());
+        game.send(json!({"t":"turn","id":"g1","gen":1,"input":"Hello","state":{},"offered":[]}));
+        if expected == "text_only" {
+            for event in &mut game.runner.events {
+                if event["type"] == "response.output_audio_transcript.delta" {
+                    event["type"] = json!("response.output_text.delta");
+                }
+            }
+        } else if text == "Incomplete stream" {
+            let id = game.runner.active.as_deref().unwrap();
+            let end = game.runner.events.pop_back().unwrap();
+            game.runner.events.extend([
+                json!({"type":"response.output_audio.delta","response_id":id,"delta":"AQI="}),
+                json!({"type":"response.output_audio.done","response_id":"previous"}),
+                end,
+            ]);
+        }
+        game.status(1, true);
+        assert!(game.says().is_empty());
+        game.status(1, false);
+        assert_eq!(game.says(), [text]);
+        assert!(game.runner.readings.is_empty());
+        assert!(
+            game.mail()
+                .iter()
+                .any(|m| m["t"] == "delivery" && m["status"] == expected)
+        );
+    }
 }
 
 #[test]

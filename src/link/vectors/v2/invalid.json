@@ -116,5 +116,16 @@
   {"why": "Key times are whole numbers", "message": {"v": 2, "e": "k3h9x0qa", "s": 41, "t": "key", "up": 1766224800104, "at": 1766224800137.5}},
   {"why": "Key times are numbers", "message": {"v": 2, "e": "k3h9x0qa", "s": 41, "t": "key", "up": 1766224800104, "at": "1766224800137"}},
   {"why": "A key report has no other fields", "message": {"v": 2, "e": "k3h9x0qa", "s": 41, "t": "key", "up": 1766224800104, "at": 1766224800137, "down": true}},
-  {"why": "A key report requires version 2", "message": {"v": 1, "e": "k3h9x0qa", "s": 41, "t": "key", "up": 1766224800104, "at": 1766224800137}}
+  {"why": "A key report requires version 2", "message": {"v": 1, "e": "k3h9x0qa", "s": 41, "t": "key", "up": 1766224800104, "at": 1766224800137}},
+  {"why": "Decision turns require true", "message": {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "decision_turns": false}},
+  {"why": "Decision turns use native tools", "message": {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "decision_turns": true, "decision_model": "enabled"}},
+  {"why": "A welcome cannot confirm decision turns without native tools", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "unavailable", "decision_turns": true}},
+  {"why": "A decision turn has no fallback", "message": {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "decision_turns": true, "fallback": {"no_answer": ["Pardon?"], "refused": ["Sorry."]}}},
+  {"why": "Pending welcomes cannot grant decision turns", "message": {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "not_ready", "fix": "Wait."}, "decision_turns": true}},
+  {"why": "An event with offers cannot also reply", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": ["wait"], "reply": "Ah."}},
+  {"why": "An event with offers is independent of earlier calls", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": ["wait"], "call": "c1"}},
+  {"why": "Omit an empty event offer", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": []}},
+  {"why": "A silent result cannot also reply", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "result", "call": "c1", "status": "silent", "reply": "Ah."}},
+  {"why": "A receipt must follow its final say", "message": {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "delivery", "b": "m2p7r4tz", "turn": "g1", "gen": 0, "say": 4, "status": "completed"}},
+  {"why": "Idle is not a delivery outcome", "message": {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "delivery", "b": "m2p7r4tz", "turn": "g1", "gen": 0, "say": 4, "status": "idle"}}
 ]

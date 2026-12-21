@@ -30,6 +30,30 @@ You can interrupt the reading like any other reply. If the link closes before pl
 
 `not_ready` can clear by itself. Keep sending `status`, not another `hello`. Once the models have loaded, a successful `welcome` with a higher `s` follows on the same boot and epoch. A paused game gets it when it resumes, or sooner if BouBou was only setting up a v2 session.
 
+### Decision turns
+
+To let the model propose tools on its own initiative, use v2 and replace `fallback` in the example above with `"decision_turns":true`. Omit `decision_model` or set it to `"disabled"` for native tool selection. Wait for both `"decision_turns":true` and `"decision_model":"disabled"` in the successful welcome for this boot and epoch. This requires a matching host and speech runner. An older host may ignore the greeting.
+
+- Use `turn` for typed words. With [held speech review](#answer-a-question-from-the-app), tools still bind at key-down and the model gets `state` from the status accepting the transcript. This lets the app choose context after hearing the words.
+- To initiate a decision without user speech, send an `event` at the current generation with a nonempty `offered` list and no `call` or `reply`. The model receives the marked event and its facts. An offer permits a proposal only. Check permissions and current state before executing it.
+- To let a tool-only decision end in silence, acknowledge the call with `"status":"silent"` and no `reply`. The host records the result, skips follow-up generation and sends an empty final line. A line already spoken keeps its own outcome. An empty answer without a tool, a failed response or an exhausted correction gets no scripted fallback.
+
+Each final `say` has its own `delivery` receipt. Match `e`, `b`, `turn`, `gen` and the final line’s sequence number `say`, even if the app has already acknowledged the line. Multiple lines can share a turn.
+
+```json
+{"v":2,"e":"k3h9x0qa","s":7,"t":"delivery","b":"m2p7r4tz","turn":"b1","gen":0,"say":6,"status":"completed"}
+```
+
+| Status | Evidence |
+| --- | --- |
+| `text_only` | The response was text or the host had no output device. The app controls display. |
+| `completed` | The host received PCM, the audio stream and response finished successfully, and the playback queue drained. |
+| `interrupted` | Cancellation, new input or a device change cut the line short. |
+| `silent` | The app accepted an explicit silent decision. |
+| `failed` | Generation, synthesis or the audio stream failed, or the response gave no usable answer. |
+
+Playback completion cannot establish what a person heard. A heartbeat, an idle session, a final subtitle or a disconnection alone gives no delivery evidence. Discard unresolved lines when the link ends.
+
 ### Optional decision model
 
 To request assistance, change the example hello to `"v":2` and add `"decision_model":"enabled"`. Omitting the field or requesting `"disabled"` keeps native choice without the extra model. An empty `offered` array disables all actions for that turn under either strategy.
@@ -82,7 +106,8 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. BouBou ignores 
 | Message | Fields and handling |
 | --- | --- |
 | App → `turn` | `id`, raised `gen`, non-empty `input` (the user's words), `state` and `offered`. Use one counter `g1`, `g2`, … for all turns and events in the epoch. A negotiated v2 session can add a [typed reply](#answer-a-question-from-the-app) or a [tool choice](#choose-a-tool-for-one-turn). |
-| App → `event` | `id`, current `gen`, `kind` matching `[a-z0-9_]{1,64}`, `facts` and optionally the non-empty `call` it concerns. Explain event names in the instructions. A negotiated v2 session can include an [exact reply](#an-exact-reply-to-an-event). The reply offers no tools. Unless cancelled or interrupted by a newer generation, held speech or the loss of the runner, it ends with a final `say`, empty when there is nothing to say. |
+| App → `event` | `id`, current `gen`, `kind` matching `[a-z0-9_]{1,64}`, `facts` and optionally the non-empty `call` it concerns. Explain event names in the instructions. A negotiated v2 session can include an [exact reply](#an-exact-reply-to-an-event) or [offer tools](#decision-turns). Ordinary events have no tools. |
+| BouBou → `delivery` | [Decision turns](#decision-turns) only. A receipt for one final `say`. |
 | App → `cancel` | Raised `gen`. Use it when the user stops a reply or gives a new command outside the conversation. |
 | App → `key` | `up` and `at`, v2 only, once [confirmed](#report-the-talk-key). |
 | BouBou → `say` | `turn`, `gen`, cumulative `text` and boolean `final`. Replace the subtitle as text grows. A cancelled reply can end without a final subtitle, and so can a turn whose only answer was an action when the follow-up has nothing to say. Only speech turns include `heard`, the transcript available so far. A speech reply containing only an action sends `say` with empty text and `final: false` before `act` so the app can check the request. |
@@ -229,7 +254,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | `turn.input` or held speech | A user `message` with `input_text`, or input audio |
 | v2 `hello.app_reply` | The private link verifies `audio.input.turn_detection.create_response:false` before confirming support. When the app hands a spoken question back, BouBou sends `response.create` in the same conversation. |
 | v2 `hello.talk_key` and `key` | Mailbox only |
-| `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts and optional `(call ID)`. For generated replies, request a response with `tools:[]` and `tool_choice:"none"`. The mailbox handles `event.reply` through local voice playback. |
+| `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts and optional `(call ID)`. The mailbox offers tools only for negotiated [decision turns](#decision-turns). It handles `event.reply` through local voice playback. |
 | `say` | `response.output_audio_transcript.delta` or `response.output_text.delta`, with audio in `response.output_audio.delta` |
 | `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. For a `done` or `failed` follow-up, use the same response overrides as for an event. |
 | `cancel` | `response.cancel` |

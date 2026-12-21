@@ -17,6 +17,8 @@ struct Scripted {
     withheld: bool,
     /// Has a decision model to enable.
     decides: bool,
+    playing: bool,
+    no_speaker: bool,
     restarts: Vec<bool>,
     sent: Vec<Value>,
     events: VecDeque<Value>,
@@ -38,10 +40,14 @@ impl Host for Scripted {
 
     fn send_event(&mut self, event: Value) -> Result<()> {
         match event["type"].as_str().unwrap() {
-            "session.update" => {
+            "session.update" | DECISIONS => {
                 let mut session = event["session"].clone();
                 session["id"] = json!("session");
                 let mut receipt = json!({"type": "session.updated", "session": session});
+                if event["type"] == DECISIONS {
+                    assert!(event["key"].as_str().is_some_and(|key| !key.is_empty()));
+                    receipt["decision_turns_confirmed"] = json!(true);
+                }
                 if self.decides && session.get("decision_model").is_some() {
                     receipt["decision_model_confirmed"] = json!(true);
                 }
@@ -60,6 +66,7 @@ impl Host for Scripted {
                         "response.output_audio.delta",
                         &STANDARD.encode([1i16, -2].map(i16::to_le_bytes).concat()),
                     ),
+                    json!({"type":"response.output_audio.done","response_id":"reply"}),
                     json!({"type": "response.done", "response": response("completed")}),
                 ]);
             }
@@ -77,7 +84,15 @@ impl Host for Scripted {
     }
 
     fn playing(&self) -> bool {
-        false
+        self.playing
+    }
+
+    fn playback_outcome(&mut self) -> DeliveryStatus {
+        if self.no_speaker {
+            DeliveryStatus::TextOnly
+        } else {
+            DeliveryStatus::Completed
+        }
     }
 
     fn play(&mut self, pcm: Vec<i16>) {
@@ -215,6 +230,57 @@ fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
     // Neither the launcher secret nor an old message reaches the next game.
     let file = fs::read_to_string(mailbox.0.join("to_game.json")).unwrap();
     assert!(!file.contains(&game.runner_key) && !file.contains("Hello."));
+}
+
+#[test]
+fn decision_turns_report_only_the_matched_line_after_playback_drains_or_is_cut() {
+    for expected in ["completed", "interrupted", "text_only"] {
+        let mailbox = Mailbox::new();
+        let mut host = Scripted {
+            playing: true,
+            no_speaker: expected == "text_only",
+            ..Scripted::default()
+        };
+        let mut game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+        let epoch = "k3h9x0qa";
+        let mut greeting = hello(epoch);
+        greeting.as_object_mut().unwrap().remove("fallback");
+        greeting["decision_turns"] = json!(true);
+        app(&mailbox, 2, [greeting]);
+        let welcome = until(&mut game, &mut host, &mailbox, |m| {
+            m["decision_turns"] == true
+        });
+        assert_eq!(welcome["decision_model"], "disabled");
+        app(
+            &mailbox,
+            2,
+            [status(epoch, 2, welcome["s"].as_u64().unwrap()), turn(3)],
+        );
+        let say = until(&mut game, &mut host, &mailbox, |m| {
+            m["t"] == "say" && m["final"] == true
+        });
+        assert_eq!(host.played, [1, -2]);
+        let mut ack = status(epoch, 4, say["s"].as_u64().unwrap());
+        ack["gen"] = json!(1);
+        app(&mailbox, 2, [ack]);
+        game.beat = Instant::now();
+        until(&mut game, &mut host, &mailbox, |m| {
+            m["t"] == "status" && m["ack"] == 4
+        });
+        assert!(mailbox.host().iter().all(|m| m["t"] != "delivery"));
+        if expected == "interrupted" {
+            app(&mailbox, 2, [json!({"e":epoch,"s":5,"t":"cancel","gen":2})]);
+        } else {
+            host.playing = false;
+        }
+        let delivery = until(&mut game, &mut host, &mailbox, |m| m["t"] == "delivery");
+        assert_eq!(delivery["status"], expected);
+        assert_eq!(delivery["b"], welcome["b"]);
+        assert_eq!(delivery["say"], say["s"]);
+        for key in ["turn", "e", "gen"] {
+            assert_eq!(delivery[key], say[key]);
+        }
+    }
 }
 
 fn waiting(mailbox: &Mailbox) -> (Game, Scripted) {

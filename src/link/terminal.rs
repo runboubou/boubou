@@ -43,7 +43,15 @@ impl Host for Terminal<'_> {
     }
 
     fn playing(&self) -> bool {
-        self.speaker.playing(self.audio)
+        self.speaker.playing(self.audio) || self.audio.check_error().is_err()
+    }
+
+    fn playback_outcome(&mut self) -> DeliveryStatus {
+        if self.audio.take_discarded() {
+            DeliveryStatus::Interrupted
+        } else {
+            DeliveryStatus::Completed
+        }
     }
 
     fn play(&mut self, pcm: Vec<i16>) {

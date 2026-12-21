@@ -95,6 +95,10 @@ pub trait Device {
     /// Discards scheduled audio that has not played yet.
     fn clear(&mut self) -> Result<()>;
     fn pending_samples(&self) -> usize;
+    /// A route change can retire queued samples without playing them.
+    fn take_discarded(&mut self) -> bool {
+        false
+    }
     /// Must be checked by the session loop even when the capture channel is full.
     fn check_error(&self) -> Result<()>;
 }
@@ -179,6 +183,7 @@ pub struct Audio {
 struct Playback {
     epoch: u64,
     pending: usize,
+    discarded: bool,
 }
 
 impl Playback {
@@ -191,6 +196,7 @@ impl Playback {
     fn clear(&mut self) -> u64 {
         self.epoch = self.epoch.wrapping_add(1);
         self.pending = 0;
+        self.discarded = false;
         self.epoch
     }
 }
@@ -233,6 +239,7 @@ impl NativeCapture {
 
     fn route_changed(&mut self, payload: &[u8], playback: &mut Playback) -> Result<CaptureFrame> {
         let (epoch, count) = playback_event(payload)?;
+        playback.discarded |= epoch == playback.epoch && count > 0;
         playback.acknowledge(epoch, count as usize);
         *self = Self::default();
         Ok(CaptureFrame::Discontinuity)
@@ -452,6 +459,10 @@ impl Device for Audio {
 
     fn pending_samples(&self) -> usize {
         self.playback.lock().expect("audio playback lock").pending
+    }
+
+    fn take_discarded(&mut self) -> bool {
+        std::mem::take(&mut self.playback.lock().expect("audio playback lock").discarded)
     }
 
     fn check_error(&self) -> Result<()> {
@@ -714,6 +725,7 @@ mod tests {
         let mut playback = Playback {
             epoch: 0,
             pending: 2400,
+            discarded: false,
         };
         let epoch = playback.clear();
         assert_eq!(playback.pending, 0);
@@ -797,6 +809,7 @@ mod tests {
         let mut playback = Playback {
             epoch: 7,
             pending: 960,
+            discarded: false,
         };
         let mut event = [0; 16];
         event[..8].copy_from_slice(&7_u64.to_le_bytes());
@@ -806,6 +819,7 @@ mod tests {
             CaptureFrame::Discontinuity
         ));
         assert_eq!(playback.pending, 480, "new playback must remain pending");
+        assert!(playback.discarded);
         capture.near_end(6, &[0; 320]);
         assert!(
             !capture.gate.near_end(0.9),
@@ -815,6 +829,7 @@ mod tests {
         let epoch = playback.clear();
         playback.pending = 240;
         capture.route_changed(&event, &mut playback).unwrap();
+        assert!(!playback.discarded);
         assert_eq!(
             playback.pending, 240,
             "a late route event cannot retire a newer epoch"

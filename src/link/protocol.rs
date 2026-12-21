@@ -34,6 +34,7 @@ pub enum Body {
     Welcome(Welcome),
     Turn(Turn),
     Say(Say),
+    Delivery(Delivery),
     Act(Act),
     Result(Outcome),
     Cancel(Cancel),
@@ -56,7 +57,10 @@ pub struct Hello {
     pub instructions: String,
     pub tools: Vec<Tool>,
     pub voices: BTreeMap<String, String>,
-    pub fallback: Fallback,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Fallback>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_turns: Option<bool>,
     /// Omit this request for native selection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_model: Option<DecisionRequest>,
@@ -91,10 +95,8 @@ impl Hello {
             instructions: String::new(),
             tools: Vec::new(),
             voices: BTreeMap::new(),
-            fallback: Fallback {
-                no_answer: Vec::new(),
-                refused: Vec::new(),
-            },
+            fallback: None,
+            decision_turns: None,
             decision_model: None,
             app_reply: None,
             event_reply: None,
@@ -146,6 +148,8 @@ pub struct Welcome {
     /// A ready v2 welcome confirms the decision status. Pending and failed welcomes omit it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_model: Option<DecisionStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_turns: Option<bool>,
     /// Only after the runner has confirmed manual response creation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply: Option<bool>,
@@ -266,6 +270,26 @@ pub struct Say {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Delivery {
+    pub b: String,
+    pub turn: String,
+    pub r#gen: u64,
+    pub say: u64,
+    pub status: DeliveryStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    TextOnly,
+    Completed,
+    Interrupted,
+    Silent,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Act {
     pub call: String,
     pub turn: String,
@@ -290,6 +314,7 @@ pub struct Outcome {
 #[serde(rename_all = "snake_case")]
 pub enum Ending {
     Started,
+    Silent,
     Done,
     Failed,
     Refused,
@@ -309,6 +334,8 @@ pub struct Event {
     pub r#gen: u64,
     pub kind: String,
     pub facts: Flat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offered: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -449,12 +476,13 @@ impl Message {
             object.remove("decision_model");
         }
         if hello && (reader == 1 || v != 2) {
+            object.remove("decision_turns");
             object.remove("app_reply");
             object.remove("event_reply");
             object.remove("talk_key");
             object.remove("tool_choice");
         }
-        for key in ["app_reply", "event_reply", "talk_key"] {
+        for key in ["decision_turns", "app_reply", "event_reply", "talk_key"] {
             if object.get(key).is_some_and(|flag| flag != true) {
                 return Err(format!(
                     "request or confirm {key} with true, otherwise omit it"
@@ -476,13 +504,18 @@ impl Message {
             return Err("decision_model must be a string".into());
         }
         if hello {
-            if !object.get("fallback").is_some_and(Value::is_object)
+            if object.contains_key("decision_turns") == object.contains_key("fallback")
+                || object
+                    .get("fallback")
+                    .is_some_and(|value| !value.is_object())
                 || !object
                     .get("tools")
                     .and_then(Value::as_array)
                     .is_some_and(|tools| tools.iter().all(Value::is_object))
             {
-                return Err("fallback and each tool must be objects".into());
+                return Err(
+                    "provide decision_turns or a fallback object, and a list of tools".into(),
+                );
             }
         } else if object.values().any(Value::is_null) {
             return Err("omit optional fields instead of sending null".into());
@@ -528,6 +561,11 @@ impl Message {
         )?;
         match &self.body {
             Body::Hello(hello) => {
+                rule(
+                    hello.decision_turns.is_none()
+                        || hello.decision_model != Some(DecisionRequest::Enabled),
+                    "decision turns use native selection",
+                )?;
                 rule(self.s == 1, "hello is always s 1")?;
                 let names = [
                     &hello.game,
@@ -548,11 +586,13 @@ impl Message {
                         .all(|(engine, voice)| !engine.is_empty() && !voice.is_empty()),
                     "each voice names an engine and a voice",
                 )?;
-                for lines in [&hello.fallback.no_answer, &hello.fallback.refused] {
-                    rule(
-                        !lines.is_empty() && lines.iter().all(|line| !line.is_empty()),
-                        "each fallback needs at least one non-empty line",
-                    )?;
+                if let Some(fallback) = &hello.fallback {
+                    for lines in [&fallback.no_answer, &fallback.refused] {
+                        rule(
+                            !lines.is_empty() && lines.iter().all(|line| !line.is_empty()),
+                            "each fallback needs at least one non-empty line",
+                        )?;
+                    }
                 }
                 for (i, tool) in hello.tools.iter().enumerate() {
                     rule(
@@ -577,17 +617,23 @@ impl Message {
             }
             Body::Welcome(welcome) => {
                 rule(token(&welcome.b), "b is 8 to 16 characters from 0-9a-z")?;
+                rule(
+                    welcome.decision_turns.is_none()
+                        || welcome.decision_model == Some(DecisionStatus::Disabled),
+                    "decision turns use native selection",
+                )?;
                 rule(!welcome.boubou.is_empty(), "boubou names a version")?;
                 rule(
                     welcome.decision_model.is_some() == (self.v == 2 && welcome.error.is_none()),
                     "only a successful v2 welcome carries decision_model",
                 )?;
                 rule(
-                    (welcome.app_reply.is_none()
+                    (welcome.decision_turns.is_none()
+                        && welcome.app_reply.is_none()
                         && welcome.event_reply.is_none()
                         && welcome.talk_key.is_none())
                         || self.v == 2 && welcome.error.is_none(),
-                    "only a successful v2 welcome can confirm app_reply, event_reply or talk_key",
+                    "only a successful v2 welcome can confirm capabilities",
                 )?;
                 let ready = [
                     welcome.voice.is_some(),
@@ -638,6 +684,13 @@ impl Message {
                     "heard is on every say of a speech turn and on no other",
                 )
             }
+            Body::Delivery(delivery) => rule(
+                self.v == 2
+                    && token(&delivery.b)
+                    && turn_id(&delivery.turn)
+                    && (1..self.s).contains(&delivery.say),
+                "a v2 delivery identifies a boot, turn and earlier final say",
+            ),
             Body::Act(act) => {
                 rule(
                     !act.call.is_empty() && !act.name.is_empty(),
@@ -647,6 +700,10 @@ impl Message {
             }
             Body::Result(outcome) => {
                 rule(!outcome.call.is_empty(), "result names its call")?;
+                rule(
+                    self.v == 2 || outcome.status != Ending::Silent,
+                    "silent requires v2",
+                )?;
                 if let Some(reply) = &outcome.reply {
                     rule(
                         self.v == 2 && matches!(outcome.status, Ending::Done | Ending::Failed),
@@ -656,7 +713,7 @@ impl Message {
                 }
                 let reason = outcome.reason.as_ref().map(|reason| !reason.is_empty());
                 match outcome.status {
-                    Ending::Started | Ending::Done => {
+                    Ending::Started | Ending::Done | Ending::Silent => {
                         rule(reason != Some(false), "a reason is not empty")
                     }
                     _ => rule(reason == Some(true), "this result needs a reason"),
@@ -677,6 +734,16 @@ impl Message {
                     event.call.as_ref().is_none_or(|call| !call.is_empty()),
                     "an event call is not empty",
                 )?;
+                if let Some(names) = &event.offered {
+                    rule(
+                        self.v == 2
+                            && event.call.is_none()
+                            && event.reply.is_none()
+                            && !names.is_empty(),
+                        "only a new v2 event without a reply can offer tools",
+                    )?;
+                    offered(names)?;
+                }
                 if let Some(reply) = &event.reply {
                     rule(self.v == 2, "only v2 events can supply a reply")?;
                     reply_line(reply)?;
