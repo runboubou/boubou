@@ -1710,6 +1710,25 @@ fn connected_game(mailbox: &Mailbox, voice: bool, name: &str) -> (Game, Scripted
     (game, host, s)
 }
 
+fn past_key_sample() -> desktop::key::Sample {
+    let mut sample = desktop::key::Sample::now().unwrap();
+    let past = Duration::from_millis(850);
+    sample.before -= past;
+    sample.after -= past;
+    sample.wall -= past;
+    sample
+}
+
+fn key_times(sample: desktop::key::Sample) -> (u64, Instant, Instant, u64) {
+    let stamp = |ms| (sample.wall + Duration::from_millis(ms)).as_millis() as u64;
+    (
+        stamp(100),
+        sample.before + Duration::from_millis(200),
+        sample.before + Duration::from_millis(250),
+        stamp(400),
+    )
+}
+
 /// A negotiated desktop connection with a typed reply waiting to be interrupted.
 pub(crate) struct DesktopKeyFixture {
     pub(crate) game: Game,
@@ -1735,11 +1754,7 @@ impl DesktopKeyFixture {
             assert!(Instant::now() < deadline);
         }
 
-        let mut sample = desktop::key::Sample::now().unwrap();
-        let past = Duration::from_millis(850);
-        sample.before -= past;
-        sample.after -= past;
-        sample.wall -= past;
+        let sample = past_key_sample();
         assert!(game.link.epoch.as_mut().unwrap().key_matcher.arm(sample));
         game.take_key_reset();
         Self {
@@ -1765,6 +1780,87 @@ impl DesktopKeyFixture {
         );
         self.next_s += 1;
         self.game.tick_with(&mut self.host, false).unwrap();
+    }
+}
+
+#[test]
+fn desktop_key_does_not_refresh_heartbeat() {
+    let mut fixture = DesktopKeyFixture::new();
+    let epoch = fixture.game.link.epoch.as_ref().unwrap();
+    let heard = epoch.heard;
+    let at = epoch.game.as_ref().unwrap().at;
+    fixture.key(100, 400);
+    let epoch = fixture.game.link.epoch.as_ref().unwrap();
+    assert_eq!(epoch.heard, heard);
+    assert_eq!(epoch.game.as_ref().unwrap().at, at);
+    let (_, earliest, press, _) = key_times(fixture.sample);
+    assert!(
+        fixture
+            .game
+            .claim_talk_key(Some(earliest), press, None)
+            .is_some()
+    );
+}
+
+#[test]
+fn desktop_key_barriers_invalidate_queued_and_claimed_reports() {
+    for barrier in ["ack", "generation", "decision", "clock"] {
+        for claimed in [false, true] {
+            let mut f = DesktopKeyFixture::new();
+            let (_, earliest, press, _) = key_times(f.sample);
+            f.key(100, 400);
+            if claimed {
+                assert!(f.game.claim_talk_key(Some(earliest), press, None).is_some());
+                f.key(100, 400);
+            }
+            match barrier {
+                "ack" | "generation" => {
+                    let epoch = f.game.link.epoch.as_ref().unwrap();
+                    let welcome = epoch.key_welcome.unwrap();
+                    let mut first = status("k3h9x0qa", f.next_s, welcome);
+                    if barrier == "ack" {
+                        first["ack"] = json!(welcome - 1);
+                    } else {
+                        first["gen"] = json!(epoch.r#gen + 1);
+                    }
+                    app(
+                        &f.mailbox,
+                        2,
+                        [first, status("k3h9x0qa", f.next_s + 1, welcome)],
+                    );
+                    f.game.tick_with(&mut f.host, false).unwrap();
+                }
+                "decision" => {
+                    let epoch = f.game.link.epoch.as_mut().unwrap();
+                    epoch.request_decision(
+                        DecisionStatus::Enabled,
+                        &mut Out::default(),
+                        Instant::now(),
+                    );
+                }
+                "clock" => {
+                    let epoch = f.game.link.epoch.as_mut().unwrap();
+                    let mut offset = f.sample;
+                    offset.wall -= Duration::from_secs(2);
+                    assert!(epoch.key_matcher.arm(offset));
+                    let (up, _, _, at) = key_times(offset);
+                    let mut receipt = offset;
+                    receipt.before += Duration::from_millis(500);
+                    receipt.after += Duration::from_millis(500);
+                    receipt.wall += Duration::from_millis(500);
+                    assert!(epoch.key_matcher.report(up, at, receipt));
+                    f.game.tick_with(&mut f.host, false).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(f.game.take_key_reset(), "{barrier}, claimed={claimed}");
+            assert!(!f.game.take_key_reset(), "{barrier}, claimed={claimed}");
+            assert_eq!(
+                f.game.claim_talk_key(Some(earliest), press, None),
+                None,
+                "{barrier}, claimed={claimed}"
+            );
+        }
     }
 }
 
@@ -1974,22 +2070,11 @@ fn a_desktop_game_is_connected_from_its_answer_until_its_conversation_ends() {
 fn desktop_key_survives_welcome_delivery_before_writer_records_it() {
     let mailbox = Mailbox::new();
     let (mut game, mut host, stage) = staged(&mailbox, 2);
+    let sample = past_key_sample();
+    game.link.epoch.as_mut().unwrap().staged_key_sample = Some(sample);
     assert!(stage.replace());
     let s = ready(&mailbox).unwrap();
-    std::thread::sleep(Duration::from_millis(5));
-    let millis = || {
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-    };
-    let up = millis();
-    std::thread::sleep(Duration::from_millis(5));
-    let earliest = Instant::now();
-    let press = Instant::now();
-    std::thread::sleep(Duration::from_millis(5));
-    let at = millis();
-    std::thread::sleep(Duration::from_millis(5));
+    let (up, earliest, press, at) = key_times(sample);
     app(
         &mailbox,
         2,
@@ -2008,6 +2093,13 @@ fn desktop_key_survives_welcome_delivery_before_writer_records_it() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(game.claim_talk_key(Some(earliest), press, None).is_some());
+    app(
+        &mailbox,
+        2,
+        [json!({"e": "k3h9x0qa", "s": 4, "t": "key", "up": up, "at": at})],
+    );
+    game.tick_with(&mut host, false).unwrap();
+    assert_eq!(game.claim_talk_key(Some(earliest), press, None), None);
 }
 
 #[test]
@@ -2176,20 +2268,9 @@ fn desktop_key_requires_preceding_ack_and_is_consumed_once() {
         epoch.game.as_mut().unwrap().ack = s - 1;
         epoch.awaiting_state = Some(s);
 
-        std::thread::sleep(Duration::from_millis(5));
-        let millis = || {
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64
-        };
-        let up = millis();
-        std::thread::sleep(Duration::from_millis(5));
-        let earliest = Instant::now();
-        let press = Instant::now();
-        std::thread::sleep(Duration::from_millis(5));
-        let at = millis();
-        std::thread::sleep(Duration::from_millis(5));
+        let sample = past_key_sample();
+        assert!(epoch.key_matcher.arm(sample));
+        let (up, earliest, press, at) = key_times(sample);
 
         let (status_s, key_s) = if status_first { (4, 5) } else { (5, 4) };
         let status = status("k3h9x0qa", status_s, s);
