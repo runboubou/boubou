@@ -304,6 +304,7 @@ def disable_tool_prefetch():
 
     # Either the last result or the end of generation can trigger prefetch.
     # Both pinned runners also retry it when the session settings change.
+    # A bare or metadata-only create can otherwise claim work queued before admission.
     if not callable(getattr(ResponseHandler, "maybe_start_tool_followup_prefetch", None)):
         raise RuntimeError("The runner's tool prefetch hook changed.")
     ResponseHandler.maybe_start_tool_followup_prefetch = lambda self, conn_id: False
@@ -383,9 +384,10 @@ def finish_pocket_streams(voice, stop, on_failure):
 
 
 def _public_mlx_token_limits(service):
-    """Snapshot at client admission; only a retry of that reply inherits its cap."""
+    """Keep client limits across retries and token exhaustion across audio resumption."""
     response = service.response
-    create, suspend, reissue = service.handle_response_create, response._suspended_reply, response.reissue_suspended
+    create, suspend = service.handle_response_create, response._suspended_reply
+    reissue, resume = response.reissue_suspended, response.resume_suspended
     admission = ContextVar("mlx_response_admission", default=None)
     use_request_limit = object()
 
@@ -402,22 +404,37 @@ def _public_mlx_token_limits(service):
 
     def suspended_reply(conn_id, turn_id):
         reply = suspend(conn_id, turn_id)
-        if reply is not None and reply.reissue:
-            state = service._state(conn_id)
-            key, limit = getattr(state, "_boubou_token_limit", (None, None))
+        if reply is None:
+            return None
+        state = service._state(conn_id)
+        if reply.reissue:
+            key, limit = getattr(state, "_boubou_admission_limit", (None, None))
             if key is not None and key == state.current_response_key:
-                reply._boubou_token_limit = limit
+                reply._boubou_admission_limit = limit
+        elif (reply.response_key is not None and state.response_incomplete
+              and state.response_incomplete_reason == "max_output_tokens"):
+            # The ordered done event is not replayed if only audio is still draining.
+            reply._boubou_token_exhausted = True
         return reply
 
     def reissue_reply(conn_id):
         state = service._state(conn_id)
-        if hasattr(state.suspended, "_boubou_token_limit"):
-            return admit(state, state.suspended._boubou_token_limit, reissue, conn_id)
+        if hasattr(state.suspended, "_boubou_admission_limit"):
+            return admit(state, state.suspended._boubou_admission_limit, reissue, conn_id)
         return reissue(conn_id)
 
-    def snapshot(request):
+    def resume_reply(conn_id):
+        state = service._state(conn_id)
+        reply = state.suspended
+        result = resume(conn_id)
+        if result is not None and getattr(reply, "_boubou_token_exhausted", False):
+            state.response_incomplete = True
+            state.response_incomplete_reason = "max_output_tokens"
+        return result
+
+    def snapshot(request, *, ordinary):
         source = admission.get()
-        if source is None or request._boubou_action[1] in ("required", "assisted"):
+        if source is None:
             return
         state, limit = source
         if state.current_response_key != request.response_key:
@@ -426,11 +443,15 @@ def _public_mlx_token_limits(service):
             limit = getattr(request.response, "max_output_tokens", None)
             if limit is None:
                 limit = request.runtime_config.session.max_output_tokens
-        request._boubou_token_limit = limit
-        state._boubou_token_limit = request.response_key, limit
+        # A forced or assisted attempt can be interrupted and retried as ordinary.
+        state._boubou_admission_limit = request.response_key, limit
+        if ordinary:
+            request._boubou_token_limit = limit
 
     service.handle_response_create = client_create
-    response._suspended_reply, response.reissue_suspended = suspended_reply, reissue_reply
+    response._suspended_reply = suspended_reply
+    response.reissue_suspended = reissue_reply
+    response.resume_suspended = resume_reply
     return snapshot
 
 
@@ -483,16 +504,18 @@ def order_replies(unit, link_line=None):
             else:
                 item._queued_generation = scope.generation
                 handoff = _prepared_create.get()
-                if (handoff is not None and handoff[0].runtime_config is item.runtime_config
-                        and handoff[0].current_response_key == item.response_key):
+                assisted = (handoff is not None and handoff[0].runtime_config is item.runtime_config
+                            and handoff[0].current_response_key == item.response_key)
+                if assisted:
                     _prepared_create.set(None)
                     actions.latest(item.runtime_config, CONTEXT_MARK, EVENT_MARK, item.turn_id, item.turn_revision)
                     item._boubou_prepared = handoff[1], item.runtime_config.chat.copy(deep=True)
                 else:
                     actions.snapshot(item, is_out_of_band(item.response), CONTEXT_MARK, EVENT_MARK,
                                      link_line is not None)
-                    if token_limit is not None:
-                        token_limit(item)
+                if token_limit is not None:
+                    ordinary = not assisted and item._boubou_action[1] not in ("required", "assisted")
+                    token_limit(item, ordinary=ordinary)
         enqueue(item, *args, **kwargs)
 
     def stale(generation):

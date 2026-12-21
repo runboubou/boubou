@@ -566,9 +566,12 @@ async def check_tool_followups(results, order, *, followup=None):
         assert wire[-1].type == "conversation.item.created", wire[-1]
         assert wire[-1].item.id == item_id
 
-    async def create(**options):
+    async def create(*, bare=False, **options):
         assert requests.empty()
-        await runner.dispatch({"type": "response.create", "response": options})
+        event = {"type": "response.create"}
+        if not bare:
+            event["response"] = options
+        await runner.dispatch(event)
         assert wire[-1].type == "response.created", wire[-1]
         request = requests.get_nowait()
         assert request.prefetch_transaction is None and requests.empty()
@@ -612,8 +615,15 @@ async def check_tool_followups(results, order, *, followup=None):
     await runner.dispatch({"type": "session.update", "session": {"type": "realtime", "instructions": "Be brief."}})
     assert wire[-1].type == "session.updated" and requests.empty()
     if followup:
-        reply = await create(output_modalities=[followup], tools=[])
-        assert reply.response.tools == [] and reply.response.output_modalities == [followup]
+        if followup == "bare":
+            reply = await create(bare=True)
+            assert reply.response is None
+        elif followup == "metadata":
+            reply = await create(metadata={"tag": "followup"})
+            assert reply.response.metadata == {"tag": "followup"}
+        else:
+            reply = await create(output_modalities=[followup], tools=[])
+            assert reply.response.tools == [] and reply.response.output_modalities == [followup]
         assert reply.runtime_config.session.instructions == "Be brief."
         service.finish_response(session, response_key=reply.response_key)
 
@@ -783,11 +793,12 @@ def check_mlx_limits(voice, handler, lookup):
         speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
         unit = SimpleNamespace(index=0, handlers=[model, processor, speaker], text_prompt_queue=prompts,
                                cancel_scope=scope, service=service, output_queue=Queue(), text_output_queue=Queue(),
-                               response_playing=Event(), session=SimpleNamespace(session_id=session, released_at=None))
+                               response_playing=Event(), session=SimpleNamespace(
+                                   session_id=session, released_at=None, pending_output_item=None))
         voice["order_replies"](unit, SimpleNamespace(get=lambda: None) if link else None)
 
         def run(cap, words, *, limit=None, session_limit=None, queued_update=None, modality="text",
-                status="incomplete", mode="length", bare=False, automatic=False, reissue=False, **fields):
+                status="incomplete", mode="length", bare=False, automatic=False, reissues=(), resume=False, **fields):
             config.session.max_output_tokens = session_limit
             scope.new_response()
             events, spoken, started, closed = [], [], [], []
@@ -833,36 +844,60 @@ def check_mlx_limits(voice, handler, lookup):
                         create["response"]["max_output_tokens"] = limit
                 asyncio.run(websocket_router._dispatch_client_event(unit, session, create, transport))
                 assert [event.type for event in events] == ["response.created"], events
-            if reissue:
-                interrupt = SpeechStartedEvent(turn_id="false-interruption", interrupt_response=True)
+
+            def interrupt_reply(turn_id):
                 was_active = state.in_response
-                events.extend(service.dispatch_pipeline_event(session, interrupt))
+                onset = SpeechStartedEvent(turn_id=turn_id, interrupt_response=True)
+                events.extend(service.dispatch_pipeline_event(session, onset))
                 if not was_active:
-                    service.response.suspend_idle_reply(session, interrupt)
-                websocket_router._cancel_response_pipeline(unit, session)
-                assert [event.response.status for event in events if event.type == "response.done"] == (
-                    [] if automatic else ["cancelled"])
-                assert prompts.empty()
-                events.clear()
-            if queued_update is not None:
-                config.session.max_output_tokens = queued_update
-            if reissue:
-                # The send loop dismisses the discarded turn before calling the real reissue path.
-                discarded = SpeechStoppedEvent(turn_id=interrupt.turn_id, discarded=True)
+                    service.response.suspend_idle_reply(session, onset)
+                cancelled = [event for event in events if event.type == "response.done"]
+                assert [event.response.status for event in cancelled] == (["cancelled"] if was_active else [])
+                for event in cancelled:
+                    events.remove(event)
+
+            def dismiss(turn_id):
+                discarded = SpeechStoppedEvent(turn_id=turn_id, discarded=True)
                 assert not service.response.note_interrupting_event(session, discarded)
                 asyncio.run(websocket_router._settle_suspended_reply(unit, unit.session, transport))
                 assert any(event.type == "response.created" for event in events)
+
+            for attempt, settings in enumerate(reissues):
+                turn_id = f"reissue-{attempt}"
+                interrupt_reply(turn_id)
+                websocket_router._cancel_response_pipeline(unit, session)
+                assert prompts.empty()
+                events.clear()
+                if settings:
+                    update = {"type": "session.update", "session": {"type": "realtime", **settings}}
+                    asyncio.run(websocket_router._dispatch_client_event(unit, session, update, transport))
+                    assert events[-1].type == "session.updated"
+                dismiss(turn_id)
+            if queued_update is not None:
+                config.session.max_output_tokens = queued_update
             request = prompts.get_nowait()
 
             with (patch.object(language_model, "MLXLockContext", lock),
                   patch.object(language_model, "mlx_stream_generate", tokens, create=True)):
                 for output in model.process(request):
-                    if isinstance(output, EndOfResponse) and status in ("cancelled", "failed"):
+                    if isinstance(output, EndOfResponse) and status in ("cancelled", "failed") and not resume:
                         assert output.reason is None
                     for item in processor.process(output):
                         if isinstance(item, TTSInput):
                             spoken.append(item.text)
+                            if resume:
+                                events.extend(service.encode_audio_chunk(session, b"\x01\x00" * 512, item.response_key))
                         elif isinstance(item, EndOfResponse):
+                            if resume:
+                                # The ordered done event arrived, but TTS has not sent its terminal.
+                                original = next(event.response.id for event in events if event.type == "response.created")
+                                events[:] = [event for event in events if event.type != "response.created"]
+                                interrupt_reply("during-drain")
+                                dismiss("during-drain")
+                                reopened, = (event.response.id for event in events if event.type == "response.created")
+                                assert reopened != original and prompts.empty()
+                                if status == "cancelled":
+                                    cancel()
                             assert list(speaker.process(item)) == [AUDIO_RESPONSE_DONE]
                             events.extend(service.finish_response(session, response_key=item.response_key))
                         else:
@@ -885,9 +920,15 @@ def check_mlx_limits(voice, handler, lookup):
         return config, configured, run
 
     config, configured, run = wire()
-    run(3, 3, limit=3, modality="audio", session_limit=7, queued_update=2, reissue=True)
-    run(512, 512, session_limit=7, automatic=True, reissue=True, status="completed")
-    run(7, 7, session_limit=7, queued_update=2, bare=True, reissue=True)
+    run(3, 3, limit=3, modality="audio", session_limit=7, reissues=({"max_output_tokens": 2},))
+    run(512, 512, session_limit=7, automatic=True, reissues=({},), status="completed")
+    run(7, 7, session_limit=7, bare=True, reissues=({"max_output_tokens": 2},))
+    run(7, 7, session_limit=7, bare=True, reissues=(
+        {"tool_choice": "required", "tools": [lookup], "max_output_tokens": 2},
+        {"tool_choice": "auto", "tools": [], "max_output_tokens": 4},
+    ))
+    run(3, 3, limit=3, modality="audio", resume=True)
+    run(3, 3, limit=3, modality="audio", resume=True, status="cancelled")
     run(3, 3, limit=3)
     run(1, 1, limit=1, modality="audio", session_limit=7)
     run(7, 7, session_limit=7, queued_update=2)
@@ -1454,8 +1495,8 @@ if __name__ == "__main__":
     for order in permutations(("results", "generation", "response.done")):
         asyncio.run(check_tool_followups({"call_a": "started"}, order))
         asyncio.run(check_tool_followups({"call_b": "cancelled"}, order))
-        for modality in ("text", "audio"):
-            asyncio.run(check_tool_followups({"call_c": '{"value":7}', "call_d": "failed"}, order, followup=modality))
+        for followup in ("text", "audio", "bare", "metadata"):
+            asyncio.run(check_tool_followups({"call_c": '{"value":7}', "call_d": "failed"}, order, followup=followup))
     for soft_ended in (False, True):
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
