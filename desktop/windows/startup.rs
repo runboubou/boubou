@@ -4,10 +4,12 @@
 
 use std::{io, mem, ptr};
 use windows_sys::Win32::{
-    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR},
+    Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE, WIN32_ERROR,
+    },
     System::Registry::{
-        HKEY_CURRENT_USER, REG_DWORD, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_ANY, RRF_RT_REG_BINARY,
-        RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+        HKEY_CURRENT_USER, REG_DWORD, REG_ROUTINE_FLAGS, REG_SZ, RRF_NOEXPAND, RRF_RT_ANY,
+        RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
     },
 };
 
@@ -92,6 +94,24 @@ pub(super) fn turn_off(keys: &Keys) -> io::Result<()> {
     match status {
         ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
         error => Err(os(error)),
+    }
+}
+
+/// On uninstall, remove only this executable's registration. Leave the offer and
+/// Windows Startup apps' approval intact, including a decision to disable BouBou.
+pub(super) fn remove_if_current(keys: &Keys, command: &str) -> io::Result<()> {
+    match read(&keys.run, NAME, RRF_RT_REG_SZ | RRF_NOEXPAND) {
+        Ok(Some(data))
+            if data
+                .iter()
+                .copied()
+                .eq(wide(command).into_iter().flat_map(u16::to_ne_bytes)) =>
+        {
+            turn_off(keys)
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(ERROR_UNSUPPORTED_TYPE as i32) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -252,6 +272,38 @@ pub(super) mod tests {
         assert_eq!(scratch.command(), None);
         turn_on(keys, "boubou").unwrap();
         assert_eq!(state(keys).unwrap(), Startup::On);
+    }
+
+    #[test]
+    fn uninstall_removes_only_its_command_and_keeps_startup_choices() {
+        let scratch = Scratch::new("remove");
+        let keys = &scratch.keys;
+        let installed = r#""C:\setup proof\current\boubou-desktop.exe""#;
+        let other = r#""C:\elsewhere\boubou-desktop.exe""#;
+        remove_if_current(keys, installed).unwrap();
+        assert_eq!(state(keys).unwrap(), Startup::Off);
+        launch(keys, other).unwrap();
+        scratch.approve(0x03);
+        remove_if_current(keys, installed).unwrap();
+        assert_eq!(scratch.command().as_deref(), Some(other));
+        assert_eq!(state(keys).unwrap(), Startup::Disabled);
+        let expanded: Vec<_> = wide(installed)
+            .into_iter()
+            .flat_map(u16::to_ne_bytes)
+            .collect();
+        let kind = windows_sys::Win32::System::Registry::REG_EXPAND_SZ;
+        write(&keys.run, NAME, kind, &expanded).unwrap();
+        remove_if_current(keys, installed).unwrap();
+        assert_eq!(
+            read(&keys.run, NAME, RRF_RT_ANY | RRF_NOEXPAND).unwrap(),
+            Some(expanded)
+        );
+        turn_on(keys, installed).unwrap();
+        remove_if_current(keys, installed).unwrap();
+        launch(keys, installed).unwrap();
+        assert_eq!(state(keys).unwrap(), Startup::Off);
+        turn_on(keys, installed).unwrap();
+        assert_eq!(state(keys).unwrap(), Startup::Disabled);
     }
 
     #[test]

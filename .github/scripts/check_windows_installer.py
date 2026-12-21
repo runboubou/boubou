@@ -1,0 +1,235 @@
+"""Exercise the unsigned per-user Setup on a disposable Windows CI runner."""
+
+from contextlib import chdir
+import ctypes
+from ctypes import wintypes
+import json
+import ntpath
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import uuid
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging/windows"))
+import stage
+from stage import APP, PACKAGE, require
+
+UNINSTALL = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{PACKAGE}"
+APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+LOCAL_APP_DATA = "f1b32785-6fba-4fcf-9d55-7b8e7f157091"
+START_MENU = "625b53c3-ab48-4ec1-ba1f-a1ef4146fc19"
+
+
+def known_folder(guid):
+    shell = ctypes.WinDLL("shell32")
+    get_folder = shell.SHGetKnownFolderPath
+    get_folder.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE,
+                           ctypes.POINTER(ctypes.c_wchar_p)]
+    get_folder.restype = ctypes.HRESULT
+    free = ctypes.WinDLL("ole32").CoTaskMemFree
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = None
+    path = ctypes.c_wchar_p()
+    folder_id = (ctypes.c_ubyte * 16).from_buffer_copy(uuid.UUID(guid).bytes_le)
+    result = get_folder(folder_id, 0, None, ctypes.byref(path))
+    if result != 0:
+        raise OSError(f"SHGetKnownFolderPath({guid}) failed: {result & 0xFFFFFFFF:#x}")
+    try:
+        return Path(path.value)
+    finally:
+        free(path)
+
+
+def manifest_level(mt, exe, scratch):
+    manifest = scratch / "application.manifest"
+    manifest.unlink(missing_ok=True)
+    subprocess.run([mt, "-nologo", f"-inputresource:{exe};#1", f"-out:{manifest}"],
+                   check=True, timeout=15)
+    levels = ET.parse(manifest).findall(".//{urn:schemas-microsoft-com:asm.v3}requestedExecutionLevel")
+    require(len(levels) == 1 and levels[0].get("level") == "asInvoker"
+            and levels[0].get("uiAccess") == "false", f"{exe.name} must declare asInvoker/uiAccess=false")
+
+
+def verify_receipt(read, root, exe, update, version):
+    # Windows registry type IDs: REG_SZ=1, REG_DWORD=4. DisplayVersion is intentionally
+    # shortened by Velopack; the installed sq.version keeps the prerelease version.
+    for key, expected in {"DisplayName": (PACKAGE, 1), "Publisher": (PACKAGE, 1),
+                          "DisplayVersion": (version.split("-", 1)[0].split("+", 1)[0], 1),
+                          "NoModify": (1, 4), "NoRepair": (1, 4)}.items():
+        require(read(key) == expected, f"Unexpected HKCU uninstall {key}")
+    for key, expected in {"InstallLocation": root, "DisplayIcon": exe}.items():
+        received, kind = read(key) or (None, None)
+        require(kind == 1 and ntpath.normcase(received) == ntpath.normcase(expected),
+                f"Unexpected HKCU uninstall {key}: {received}")
+    for key, args in {"QuietUninstallString": "--uninstall --silent",
+                      "UninstallString": "--uninstall"}.items():
+        received, kind = read(key) or (None, None)
+        command, sep, options = received.partition('" ') if kind == 1 else ("", "", "")
+        require(sep and ntpath.normcase(command) == ntpath.normcase(f'"{update}') and options == args,
+                f"Unexpected HKCU uninstall {key}: {received}")
+
+
+def shortcut_target(shortcut):
+    # Load the link without resolving or launching its target.
+    script = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+              "$lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($env:PROOF_SHORTCUT); "
+              "@($lnk.TargetPath, $lnk.WorkingDirectory, $lnk.Arguments) | ConvertTo-Json -Compress")
+    return json.loads(subprocess.check_output(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        env=dict(os.environ, PROOF_SHORTCUT=str(shortcut)), encoding="utf-8-sig", timeout=15))
+
+
+def check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, reg):
+    def key_exists(hive, view=0):
+        try:
+            with reg.OpenKey(hive, UNINSTALL, 0, reg.KEY_READ | view):
+                return True
+        except FileNotFoundError:
+            return False
+
+    def registered_machine_wide():
+        return any(key_exists(reg.HKEY_LOCAL_MACHINE, view)
+                   for view in (reg.KEY_WOW64_32KEY, reg.KEY_WOW64_64KEY))
+
+    def gone():
+        return not any((os.path.lexists(root), os.path.lexists(shortcut),
+                        key_exists(reg.HKEY_CURRENT_USER)))
+
+    require(gone() and not registered_machine_wide(), "Proof package already exists")
+    require(not smoke.user32.FindWindowW(smoke.CLASS, None), "Another desktop owner already runs")
+    manifest_level(mt, setup, scratch)
+    temp = scratch / "install-temp"
+    temp.mkdir()
+    data = scratch / "local-data"
+    env = dict(os.environ, LOCALAPPDATA=str(data), TEMP=str(temp), TMP=str(temp))
+    exe, update = root / "current" / APP, root / "Update.exe"
+    manifest = exe.with_name("sq.version")
+    lock = data / "BouBou/desktop.lock"
+    run, own, name = smoke.RUN, smoke.OWN, "BouBou"
+    settings = [(run, name), (own, smoke.OFFERED), (own, smoke.ASSISTANCE), (APPROVED, name)]
+    saved = [(key, name, smoke.value(key, name)) for key, name in settings]
+    log = scratch / "setup.log"
+    uninstalling = False
+
+    def verify_installation():
+        require(update.resolve(strict=True) == update and manifest.resolve(strict=True) == manifest,
+                "Proof installation paths were redirected")
+        require(stage.digest_file(update) == stage.UPDATE_SHA256, "Installed Update.exe was not pinned")
+        stage.verify_manifest(manifest.read_bytes(), version)
+
+    def uninstall():
+        # Never execute a registry command, even after comparing the receipt.
+        subprocess.run([update, "--uninstall", "--silent"], env=env, check=True, timeout=90)
+        smoke.wait(gone, "uninstall to remove the directory, shortcut and HKCU registration", 25)
+
+    def verify_no_desktop():
+        require(not smoke.user32.FindWindowW(smoke.CLASS, None) and not lock.exists(),
+                "Installer hook started the desktop owner")
+
+    try:
+        for key, entry in settings:
+            smoke.restore(key, entry, None)
+        subprocess.run([setup, "--silent", "--log", log], env=env, check=True, timeout=75)
+        setup_log = log.read_text(encoding="utf-8", errors="replace")
+        require("Running --veloapp-install hook..." in setup_log and
+                "Hook executed successfully" in setup_log, "Setup did not finish its install hook")
+        verify_installation()
+        require(exe.resolve(strict=True) == exe and stage.digest_file(exe) == app_sha256,
+                "Installed desktop differs from the original and packed desktop")
+        with exe.open("rb") as file:
+            file.seek(0x3C)
+            (pe,) = struct.unpack("<I", file.read(4))
+            file.seek(pe + 4)
+            require(file.read(2) == b"\x64\x86", "Installed desktop is not AMD64")
+        require(smoke.subsystem(exe) == smoke.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                "Installed desktop is not a GUI executable")
+        manifest_level(mt, update, scratch)
+        verify_receipt(lambda key: smoke.value(UNINSTALL, key), root, exe, update, version)
+        require(not registered_machine_wide(), "Proof install registered machine-wide")
+        require(shortcut.is_file(), "The per-user Start Menu shortcut is missing")
+        target, working, arguments = shortcut_target(shortcut)
+        require(Path(target) == exe and Path(working) == exe.parent and arguments == "",
+                "Start Menu shortcut does not launch the installed desktop directly")
+        require(all(smoke.value(key, entry) is None for key, entry in settings),
+                "Silent Setup changed desktop settings")
+        verify_no_desktop()
+
+        foreign = (f'"{scratch / "other boubou.exe"}"', reg.REG_SZ)
+        smoke.restore(run, name, foreign)
+        hook = smoke.start(exe, env, "--veloapp-uninstall", version)
+        require(hook.communicate(timeout=10) == (b"", b"") and hook.returncode == 0
+                and smoke.value(run, name) == foreign, "Uninstall hook changed a foreign Run command")
+        verify_no_desktop()
+        smoke.restore(run, name, None)
+
+        owner, window = smoke.launch(exe, env)
+        pid = wintypes.DWORD()
+        smoke.user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+        require(pid.value == owner.pid and not smoke.user32.IsWindowVisible(window) and lock.is_file(),
+                "The installed process did not become the hidden desktop owner")
+        smoke.wait(lambda: smoke.icon(window, smoke.NIM_MODIFY), "the installed notification icon")
+        smoke.quiet(exe, env, owner, "when the installed app is opened again")
+        require(owner.poll() is None and smoke.user32.FindWindowW(smoke.CLASS, None) == window,
+                "A second launch did not keep the installed owner")
+        require(smoke.value(run, name) == (f'"{exe}"', reg.REG_SZ),
+                "Start with Windows does not point to the installed app")
+        smoke.close(owner, window)
+
+        sentinels = {data / "BouBou/models/proof.gguf": b"model", data / "BouBou/NOTICE": b"notice",
+                     scratch / "game/save/proof.sav": b"save", scratch / "game/mailbox/proof": b"game"}
+        for path, contents in sentinels.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(contents)
+        offered = smoke.value(own, smoke.OFFERED)
+        disabled = (b"\x03" + b"\x00" * 11, reg.REG_BINARY)
+        smoke.restore(APPROVED, name, disabled)
+        verify_installation()
+        uninstalling = True
+        uninstall()
+        require(smoke.value(run, name) is None, "Uninstall left its Start with Windows command")
+        require(offered == (1, reg.REG_DWORD) and smoke.value(own, smoke.OFFERED) == offered and
+                smoke.value(APPROVED, name) == disabled, "Uninstall did not preserve the startup choice")
+        require(not registered_machine_wide() and not smoke.user32.FindWindowW(smoke.CLASS, None),
+                "Uninstall left a desktop owner or machine-wide registration")
+        for path, contents in sentinels.items():
+            require(path.read_bytes() == contents, f"Uninstall changed external data: {path.name}")
+    except Exception:
+        if log.is_file():
+            print(log.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
+        smoke.end_launched()
+        if not uninstalling and not gone():
+            try:
+                verify_installation()
+                uninstall()
+            except (OSError, AssertionError, ET.ParseError, subprocess.SubprocessError) as error:
+                print(f"Proof cleanup could not safely finish: {error}", file=sys.stderr)
+        raise
+    finally:
+        for key, entry, previous in saved:
+            smoke.restore(key, entry, previous)
+
+
+def main():
+    import winreg
+    import check_windows_desktop as smoke
+
+    exe = Path(sys.argv[1]).resolve(strict=True)
+    root = known_folder(LOCAL_APP_DATA).resolve(strict=True) / PACKAGE
+    shortcut = known_folder(START_MENU) / "Programs" / f"{PACKAGE}.lnk"
+    sdk = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/bin"
+    mt = max(sdk.glob("10.*/x64/mt.exe"), key=lambda path: tuple(map(int, path.parents[1].name.split("."))))
+    with TemporaryDirectory(prefix="boubou-setup-proof-", dir=os.environ["RUNNER_TEMP"]) as folder:
+        scratch = Path(folder)
+        setup, version, app_sha256 = stage.build(exe, scratch)
+        with chdir(scratch):
+            check(setup, version, app_sha256, root, shortcut, scratch, mt, smoke, winreg)
+    print("Unsigned per-user Setup installed the verified desktop; one owner launched, and silent"
+          " removal cleared the installation and its startup registration without removing external data.")
+
+
+if __name__ == "__main__":
+    main()

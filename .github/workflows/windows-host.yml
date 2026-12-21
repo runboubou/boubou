@@ -26,6 +26,8 @@ on:
       - 'packaging/qwen/windows/test_archive.py'
       - 'packaging/qwen/windows/requirements.lock'
       - '.github/scripts/check_windows_desktop.py'
+      - '.github/scripts/check_windows_installer.py'
+      - '.github/scripts/test_windows_installer.py'
       - '.github/scripts/check_windows_host.py'
       - '.github/scripts/check_windows_runner.py'
       - '.github/scripts/stand_in_realtime.py'
@@ -42,7 +44,7 @@ concurrency:
 jobs:
   verify:
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,5 +67,8 @@ jobs:
         run: python -B .github/scripts/check_windows_host.py target/x86_64-pc-windows-msvc/debug/boubou.exe
       - name: Run one desktop owner in the notification area
         run: python -B .github/scripts/check_windows_desktop.py target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
+      - name: Prove unsigned per-user Setup and removal
+        timeout-minutes: 9
+        run: python -B .github/scripts/check_windows_installer.py target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
       - name: Exercise private Realtime sessions and process ownership
         run: python -B .github/scripts/check_windows_runner.py

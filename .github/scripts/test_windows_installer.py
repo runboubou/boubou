@@ -1,0 +1,91 @@
+import hashlib
+from io import BytesIO
+from pathlib import Path, PureWindowsPath
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+import warnings
+import zipfile
+
+from check_windows_installer import APP, PACKAGE, stage, verify_receipt
+
+VERSION = "1.2.3-beta.4"
+MANIFEST = f"""<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
+<metadata><id>{PACKAGE}</id><title>{PACKAGE}</title><version>{VERSION}</version>
+<mainExe>{APP}</mainExe><shortcutLocations>StartMenuRoot</shortcutLocations>
+<runtimeDependencies /></metadata></package>""".encode()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class ToolArchive(unittest.TestCase):
+    def test_rejects_bad_tool_bytes_before_extraction(self):
+        expected = b"pinned"
+        with TemporaryDirectory() as folder:
+            for i, contents in enumerate((b"pinned+", b"pin", b"PINNED")):
+                with self.subTest(contents=contents), self.assertRaisesRegex(AssertionError, "archive"):
+                    stage.receive_tool(BytesIO(contents), Path(folder) / str(i),
+                                       len(expected), digest(expected))
+
+
+class FullPackage(unittest.TestCase):
+    def test_rejects_changed_updater_app_or_payload(self):
+        app, updater = b"desktop", b"update"
+        correct = [(APP, app), ("Squirrel.exe", updater), ("sq.version", MANIFEST),
+                   (f"{PACKAGE}_ExecutionStub.exe", b"stub")]
+        variants = [([], None), ([(APP, b"other")], APP),
+                    ([("Squirrel.exe", b"other")], "Squirrel.exe"),
+                    ([("feed.json", b"extra")], "payload"),
+                    ([(APP, app), (APP, app)], "payload")]
+        with TemporaryDirectory() as folder, patch.object(stage, "UPDATE_SHA256", digest(updater)):
+            archive = Path(folder) / "candidate.nupkg"
+            for changes, error in variants:
+                unchanged = [(name, data) for name, data in correct if name not in dict(changes)]
+                with self.subTest(changes=changes), warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
+                    with zipfile.ZipFile(archive, "w") as z:
+                        for name, data in unchanged + changes:
+                            z.writestr(f"lib/app/{name}", data)
+                    if error:
+                        with self.assertRaisesRegex(AssertionError, error):
+                            stage.verify_candidate(archive, VERSION, digest(app))
+                    else:
+                        stage.verify_candidate(archive, VERSION, digest(app))
+
+    def test_rejects_wrong_manifest_and_nonempty_dependencies_or_feed(self):
+        for xml, field in [
+            (MANIFEST.replace(VERSION.encode(), b"1.2.3"), "version"),
+            (MANIFEST.replace(b"<runtimeDependencies />", b"<runtimeDependencies>net10</runtimeDependencies>"),
+             "runtimedependencies"),
+            (MANIFEST.replace(b"</metadata>", b"<updateFeed>https://example.test</updateFeed></metadata>"),
+             "updatefeed"),
+        ]:
+            with self.subTest(field=field), self.assertRaisesRegex(AssertionError, field):
+                stage.verify_manifest(xml, VERSION)
+
+
+class Receipt(unittest.TestCase):
+    def test_checks_per_user_paths_and_exact_quiet_command(self):
+        root = PureWindowsPath(r"C:\Users\Runner\AppData\Local") / PACKAGE
+        exe, update = root / "current" / APP, root / "Update.exe"
+        fields = {"DisplayName": (PACKAGE, 1), "Publisher": (PACKAGE, 1),
+                  "DisplayVersion": ("1.2.3", 1), "NoModify": (1, 4), "NoRepair": (1, 4),
+                  "InstallLocation": (str(root).lower(), 1), "DisplayIcon": (str(exe), 1),
+                  "UninstallString": (f'"{update}" --uninstall', 1),
+                  "QuietUninstallString": (f'"{update}" --uninstall --silent', 1)}
+        verify_receipt(fields.get, root, exe, update, VERSION)
+        for key, corrupt in [
+            ("InstallLocation", (r"C:\Program Files\BouBouSetupProof", 1)),
+            ("QuietUninstallString", (f'"{update}" --uninstall --silent --extra', 1)),
+            ("QuietUninstallString", (f'"{update}" --uninstall --SILENT', 1)),
+            ("QuietUninstallString", (r'"C:\Other\Update.exe" --uninstall --silent', 1)),
+            ("QuietUninstallString", (fields["QuietUninstallString"][0], 2)),
+        ]:
+            with self.subTest(corrupt=corrupt), self.assertRaisesRegex(AssertionError, key):
+                verify_receipt((fields | {key: corrupt}).get, root, exe, update, VERSION)
+
+
+if __name__ == "__main__":
+    unittest.main()

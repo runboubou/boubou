@@ -13,6 +13,7 @@ mod tray;
 use crate::windows::console::{self, Actions, Trouble};
 use clap::Parser;
 use std::{
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io,
     os::windows::fs::OpenOptionsExt,
@@ -28,6 +29,19 @@ use std::{
 };
 
 pub fn main() -> ExitCode {
+    // Velopack waits for its hooks to exit. Neither hook starts or reveals the desktop.
+    match installer_hook(std::env::args_os().skip(1)) {
+        Some(InstallerHook::Install) => return ExitCode::SUCCESS,
+        Some(InstallerHook::Uninstall) => {
+            return match startup::command()
+                .and_then(|command| startup::remove_if_current(&startup::Keys::user(), &command))
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        None => {}
+    }
     // No console: standard handles may be closed, so failures only set the exit code.
     // With options that don't parse the app still starts, and its menu says how to correct them.
     let runner = match Developer::try_parse() {
@@ -75,6 +89,25 @@ pub fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InstallerHook {
+    Install,
+    Uninstall,
+}
+
+fn installer_hook(mut args: impl Iterator<Item = OsString>) -> Option<InstallerHook> {
+    let hook = args.next()?;
+    let parsed = if hook == "--veloapp-install" {
+        InstallerHook::Install
+    } else if hook == "--veloapp-uninstall" {
+        InstallerHook::Uninstall
+    } else {
+        return None;
+    };
+    (args.next().as_deref() == Some(OsStr::new(env!("CARGO_PKG_VERSION"))) && args.next().is_none())
+        .then_some(parsed)
 }
 
 /// Options for a developer who installed a T1 runner by hand. Start with Windows passes none.
@@ -201,6 +234,30 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_install_and_uninstall_hooks_bypass_the_desktop() {
+        let version = env!("CARGO_PKG_VERSION");
+        let parse = |args: &[&str]| installer_hook(args.iter().map(OsString::from));
+        assert_eq!(
+            parse(&["--veloapp-install", version]),
+            Some(InstallerHook::Install)
+        );
+        assert_eq!(
+            parse(&["--veloapp-uninstall", version]),
+            Some(InstallerHook::Uninstall)
+        );
+        for args in [
+            &[][..],
+            &["--veloapp-uninstall"],
+            &["--veloapp-uninstall", "0.0.0"],
+            &["--veloapp-uninstall", version, "--extra"],
+            &[version, "--veloapp-install"],
+            &["--veloapp-updated", version],
+        ] {
+            assert_eq!(parse(args), None, "{args:?}");
+        }
+    }
 
     #[test]
     fn without_options_no_runner_starts() {
