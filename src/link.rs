@@ -195,6 +195,9 @@ struct Epoch {
     promotion_ticket: Option<writer::Ticket>,
     #[cfg(any(windows, test))]
     key_matcher: desktop::key::Matcher,
+    /// None means no hard fence; Some(None) awaits a new host status.
+    #[cfg(any(windows, test))]
+    key_fence: Option<Option<u64>>,
     #[cfg(any(windows, test))]
     key_welcome: Option<u64>,
     #[cfg(any(windows, test))]
@@ -574,6 +577,8 @@ impl Link {
             #[cfg(any(windows, test))]
             key_matcher: desktop::key::Matcher::new(),
             #[cfg(any(windows, test))]
+            key_fence: None,
+            #[cfg(any(windows, test))]
             key_welcome: None,
             #[cfg(any(windows, test))]
             staged_key_sample: None,
@@ -661,6 +666,16 @@ impl Link {
                 };
                 let paused = status.paused == Some(true);
                 #[cfg(any(windows, test))]
+                if !paused && epoch.key_fence.flatten().is_some_and(|s| ack >= s) {
+                    if let Some(sample) = desktop::key::Sample::now()
+                        && epoch.key_matcher.arm(sample)
+                    {
+                        epoch.key_fence = None;
+                    } else {
+                        epoch.hard_fence_key();
+                    }
+                }
+                #[cfg(any(windows, test))]
                 if epoch.guarded_promotion && (paused || epoch.key_welcome.is_some_and(|s| ack < s))
                 {
                     epoch.reset_key();
@@ -689,10 +704,15 @@ impl Link {
             }
             #[cfg(any(windows, test))]
             Body::Key(key) => {
-                if epoch.key_eligible(now)
-                    && let Some(sample) = desktop::key::Sample::now()
-                {
-                    epoch.key_matcher.report(key.up, key.at, sample);
+                if epoch.key_eligible(now) {
+                    if let Some(sample) = desktop::key::Sample::now() {
+                        epoch.key_matcher.report(key.up, key.at, sample);
+                        if !epoch.key_matcher.armed() {
+                            epoch.hard_fence_key();
+                        }
+                    } else {
+                        epoch.hard_fence_key();
+                    }
                 }
             }
             Body::Cancel(cancel) => epoch.see(cancel.r#gen, out, now),
@@ -1225,6 +1245,10 @@ impl Epoch {
             let immediate = matches!(body, Body::Status(_) | Body::Welcome(_));
             if immediate || (kept.is_empty() && !held && line.len() < FULL) {
                 let (v, e, s) = (self.version, self.e.clone(), self.next_s);
+                #[cfg(any(windows, test))]
+                if matches!(body, Body::Status(_)) && self.key_fence == Some(None) {
+                    self.key_fence = Some(Some(s));
+                }
                 if s == 1 {
                     // The game answers the welcome, which may wait for the session to open.
                     self.heard = now;
@@ -1234,10 +1258,12 @@ impl Epoch {
                     if self.guarded_promotion {
                         self.key_welcome = (self.talking && welcome.error.is_none()).then_some(s);
                         self.key_matcher.fence();
-                        if self.key_welcome.is_some()
-                            && let Some(sample) = desktop::key::Sample::now()
-                        {
-                            self.key_matcher.arm(sample);
+                        if self.key_fence.is_none() && self.key_welcome.is_some() {
+                            if let Some(sample) = desktop::key::Sample::now() {
+                                self.key_matcher.arm(sample);
+                            } else {
+                                self.hard_fence_key();
+                            }
                         }
                     }
                     self.awaiting_state = (self.talking && welcome.error.is_none()).then_some(s);
@@ -1353,10 +1379,12 @@ impl Epoch {
                 if !newer {
                     self.key_welcome = self.talking.then_some(s);
                     self.key_matcher.fence();
-                    if self.key_welcome.is_some()
-                        && let Some(sample) = staged_key_sample
-                    {
-                        self.key_matcher.arm(sample);
+                    if self.key_fence.is_none() && self.key_welcome.is_some() {
+                        if let Some(sample) = staged_key_sample {
+                            self.key_matcher.arm(sample);
+                        } else {
+                            self.hard_fence_key();
+                        }
                     }
                 }
                 if !newer && self.game.as_ref().is_none_or(|game| game.ack < s) {
@@ -1378,14 +1406,36 @@ impl Epoch {
     #[cfg(any(windows, test))]
     fn reset_key(&mut self) {
         self.key_matcher.fence();
-        if let Some(sample) = desktop::key::Sample::now() {
-            self.key_matcher.arm(sample);
+        if self.key_fence.is_none() {
+            if let Some(sample) = desktop::key::Sample::now() {
+                self.key_matcher.arm(sample);
+            } else {
+                self.hard_fence_key();
+            }
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn hard_fence_key(&mut self) {
+        self.key_matcher.fence();
+        self.key_fence = Some(None);
+    }
+
+    #[cfg(any(windows, test))]
+    fn check_key_clock(&mut self, sample: Option<desktop::key::Sample>) {
+        if self.key_fence.is_none()
+            && self.key_matcher.armed()
+            && !sample.is_some_and(|sample| self.key_matcher.check(sample))
+        {
+            self.hard_fence_key();
         }
     }
 
     #[cfg(any(windows, test))]
     fn key_eligible(&self, now: Instant) -> bool {
-        self.guarded_promotion
+        self.key_fence.is_none()
+            && self.key_matcher.armed()
+            && self.guarded_promotion
             && self.talking
             && self.version == 2
             && self.welcome.error.is_none()
@@ -2672,6 +2722,12 @@ impl Game {
         let was_configuring = self.configuring();
         let (link, mailbox) = (&mut self.link, &mut self.mailbox);
         resolve_promotion_ticket(link);
+        #[cfg(any(windows, test))]
+        if let Some(epoch) = &mut link.epoch
+            && epoch.guarded_promotion
+        {
+            epoch.check_key_clock(desktop::key::Sample::now());
+        }
         let mut changed = false;
         // The mailbox is the folder whose `to_boubou.txt` changed last.
         let newest = self

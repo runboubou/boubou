@@ -1961,6 +1961,64 @@ fn desktop_key_pause_resume_invalidates_queued_and_claimed_permission() {
 }
 
 #[test]
+fn desktop_clock_fault_requires_a_new_status_acknowledgement() {
+    for unavailable in [false, true] {
+        let mailbox = Mailbox::new();
+        let (mut game, _host, welcome) = connected(&mailbox, true);
+        game.take_key_reset();
+        let now = Instant::now();
+        let sample = desktop::key::Sample {
+            before: now,
+            after: now,
+            wall: Duration::from_secs(1_700_000_000),
+        };
+        let epoch = game.link.epoch.as_mut().unwrap();
+        assert!(epoch.key_matcher.arm(sample));
+        let bad = desktop::key::Sample {
+            wall: sample.wall + Duration::from_secs(2),
+            ..sample
+        };
+        epoch.check_key_clock((!unavailable).then_some(bad));
+        assert_eq!(epoch.key_fence, Some(None));
+        epoch.reset_key();
+        assert!(!epoch.key_matcher.armed());
+        assert!(game.take_key_reset());
+        assert!(game.talk_until().is_none());
+
+        let send_status = |game: &mut Game, seq, ack, paused| {
+            let mut line = status("k3h9x0qa", seq, ack);
+            line["v"] = json!(2);
+            line["paused"] = json!(paused);
+            game.link
+                .handle(Message::parse(&line.to_string()).unwrap(), Instant::now());
+        };
+        send_status(&mut game, 4, welcome, true);
+        send_status(&mut game, 5, welcome, false);
+        assert!(game.talk_until().is_none());
+
+        let epoch = game.link.epoch.as_mut().unwrap();
+        let body = Message::parse(
+            r#"{"v":2,"e":"k3h9x0qa","s":1,"t":"status","ack":0,"b":"k3h9x0qa","mode":"idle"}"#,
+        )
+        .unwrap()
+        .body;
+        epoch.queue(body);
+        let host_status = epoch.next_s;
+        epoch.file(Instant::now());
+        assert_eq!(epoch.key_fence, Some(Some(host_status)));
+        send_status(&mut game, 6, welcome, false);
+        assert!(game.talk_until().is_none());
+        send_status(&mut game, 7, host_status, false);
+        assert!(game.talk_until().is_some());
+        assert!(
+            game.take_key_reset(),
+            "recovery must not consume the sticky reset"
+        );
+        assert_eq!(game.claim_talk_key(Some(now), now, None), None);
+    }
+}
+
+#[test]
 fn desktop_voice_does_not_depend_on_assistance_gate() {
     let mailbox = Mailbox::new();
     let (mut game, _host, _) = connected(&mailbox, true);

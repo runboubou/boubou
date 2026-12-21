@@ -262,7 +262,15 @@ impl Game {
         if !epoch.key_eligible(Instant::now()) {
             return None;
         }
-        epoch.key_matcher.claim(earliest?, press, previous)
+        epoch.check_key_clock(key::Sample::now());
+        if !epoch.key_eligible(Instant::now()) {
+            return None;
+        }
+        let claim = epoch.key_matcher.claim(earliest?, press, previous);
+        if !epoch.key_matcher.armed() {
+            epoch.hard_fence_key();
+        }
+        claim
     }
 
     /// None until this client acknowledges a live, usable conversation. Tools

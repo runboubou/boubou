@@ -100,6 +100,10 @@ impl Matcher {
         }
     }
 
+    pub(crate) fn armed(&self) -> bool {
+        self.anchor.is_some()
+    }
+
     pub(crate) fn fence(&mut self) {
         self.anchor = None;
         self.last = None;
@@ -155,6 +159,7 @@ impl Matcher {
             return false;
         };
         let (Some(up), Some(at)) = (anchor.bucket(up), anchor.bucket(at)) else {
+            self.fence();
             return false;
         };
         // A report entirely in the future at receipt cannot become evidence later.
