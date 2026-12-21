@@ -2188,6 +2188,47 @@ fn desktop_key_pause_resume_invalidates_queued_and_claimed_permission() {
 }
 
 #[test]
+fn desktop_key_reset_checks_the_old_clock_before_rearming() {
+    for fault in [false, true] {
+        let mailbox = Mailbox::new();
+        let (mut game, _host, welcome) = connected(&mailbox, true);
+        game.take_key_reset();
+        let now = Instant::now();
+        let sample = desktop::key::Sample {
+            before: now,
+            after: now,
+            wall: Duration::from_secs(1_700_000_000),
+        };
+        let next = desktop::key::Sample {
+            before: now + Duration::from_secs(2),
+            after: now + Duration::from_secs(2),
+            wall: sample.wall + Duration::from_secs(if fault { 1 } else { 2 }),
+        };
+        let epoch = game.link.epoch.as_mut().unwrap();
+        assert!(epoch.key_matcher.arm(sample));
+        epoch.reset_key_with(Some(next));
+        assert_eq!(epoch.key_fence, fault.then_some(None));
+        assert_eq!(epoch.key_matcher.armed(), !fault);
+        assert!(game.take_key_reset());
+
+        if fault {
+            let epoch = game.link.epoch.as_mut().unwrap();
+            epoch.key_fence = Some(Some(welcome + 1));
+            epoch.reset_key_with(Some(next));
+            assert_eq!(epoch.key_fence, Some(Some(welcome + 1)));
+            assert!(!epoch.key_matcher.armed());
+        }
+    }
+
+    let mailbox = Mailbox::new();
+    let (mut game, _host, _) = connected(&mailbox, true);
+    let epoch = game.link.epoch.as_mut().unwrap();
+    epoch.reset_key_with(None);
+    assert_eq!(epoch.key_fence, Some(None));
+    assert!(!epoch.key_matcher.armed());
+}
+
+#[test]
 fn desktop_clock_fault_requires_a_new_status_acknowledgement() {
     for unavailable in [false, true] {
         let mailbox = Mailbox::new();

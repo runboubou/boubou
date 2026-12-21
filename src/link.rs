@@ -1407,13 +1407,30 @@ impl Epoch {
 
     #[cfg(any(windows, test))]
     fn reset_key(&mut self) {
-        self.key_matcher.fence();
         if self.key_fence.is_none() {
-            if let Some(sample) = desktop::key::Sample::now() {
-                self.key_matcher.arm(sample);
-            } else {
-                self.hard_fence_key();
-            }
+            self.reset_key_with(desktop::key::Sample::now());
+        } else {
+            self.key_matcher.fence();
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn reset_key_with(&mut self, sample: Option<desktop::key::Sample>) {
+        if self.key_fence.is_some() {
+            self.key_matcher.fence();
+            return;
+        }
+        let Some(sample) = sample else {
+            self.hard_fence_key();
+            return;
+        };
+        if self.key_matcher.armed() && !self.key_matcher.check(sample) {
+            self.hard_fence_key();
+            return;
+        }
+        self.key_matcher.fence();
+        if !self.key_matcher.arm(sample) {
+            self.hard_fence_key();
         }
     }
 
