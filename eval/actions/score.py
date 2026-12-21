@@ -132,28 +132,28 @@ def history_evidence(case, row, stage):
     output = response.get("output")
     if not isinstance(output, list):
         return {}
-    seen_calls = {item["call_id"] for item in case["prefix"] if item["type"] == "function_call"}
+    prefix_calls = {item["call_id"] for item in case["prefix"] if item["type"] == "function_call"}
     seen_items = set()
-    calls, text = [], []
+    call_groups = defaultdict(list)
+    text = []
     for item in output:
         if not isinstance(item, dict) or item.get("status") != "completed":
             complete = False
             continue
         item_id = item.get("id")
-        if not nonblank(item_id):
+        # Item identity affects completeness, not whether a completed call was observed.
+        if nonblank(item_id):
+            complete &= item_id not in seen_items
+            seen_items.add(item_id)
+        else:
             complete = False
-            continue
-        # A duplicate item ID invalidates the trial, not the evidence for a new call ID.
-        complete &= item_id not in seen_items
-        seen_items.add(item_id)
 
         if item.get("type") == "function_call":
             call_id = item.get("call_id")
-            if not nonblank(call_id) or call_id in seen_calls or not nonblank(item.get("name")):
+            if not nonblank(call_id) or call_id in prefix_calls or not nonblank(item.get("name")):
                 complete = False
                 continue
-            seen_calls.add(call_id)
-            calls.append(item)
+            call_groups[call_id].append(item)
             # Count the observed call even if its arguments cannot be scored.
             try:
                 args = item.get("arguments")
@@ -175,6 +175,17 @@ def history_evidence(case, row, stage):
                     complete = False
         else:
             complete = False
+
+    calls = []
+    for call_id, items in call_groups.items():
+        if len(items) == 1:
+            calls.append(items[0])
+        else:
+            complete = False
+            names = {item["name"] for item in items}
+            # One observed call per ID; a name conflict is always a wrong function.
+            name = names.pop() if len(names) == 1 else None
+            calls.append(dict(call_id=call_id, status="completed", name=name))
     return dict(status="completed" if complete else "incomplete", calls=calls, text="".join(text),
                 asked_about=row.get("asked_about"))
 

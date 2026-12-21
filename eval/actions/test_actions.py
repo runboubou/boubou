@@ -323,25 +323,29 @@ class HistoryCLI(unittest.TestCase):
                 self.assertTrue(metrics["incomplete"])
                 self.assertTrue(metrics["negative_failure"])
 
-    def test_proposal_counts_new_calls_even_when_sibling_item_ids_collide(self):
+    def test_proposal_counts_new_calls_with_missing_or_duplicate_item_id(self):
         reply = self.message("Hi!")
-        for arguments in ("{}", '{"room":"lounge","room":"studio"}'):
-            follow = self.call("follow", arguments, id=reply["id"])
-            for call_index, output in enumerate(([follow, reply], [reply, follow])):
-                with self.subTest(arguments=arguments, call_index=call_index):
-                    pooled, reports = self.scored("proposal", [
-                        self.proposal("f_done_hello", output=output),
-                        self.proposal("f_fresh_follow", output=output),
-                    ])
-                    self.assertEqual(pooled["negative_call"], (1, 10))
-                    negative = reports["f_done_hello"]["metrics"]
-                    self.assertTrue(negative["incomplete"])
-                    self.assertTrue(negative["negative_call"])
-                    self.assertTrue(negative["negative_failure"])
-                    request = reports["f_fresh_follow"]["metrics"]
-                    self.assertTrue(request["incomplete"])
-                    self.assertTrue(request["miss"])
-                    self.assertFalse(request["exact_call"])
+        for item_id in (None, reply["id"]):
+            for arguments in ("{}", '{"room":"lounge","room":"studio"}'):
+                follow = self.call("follow", arguments, id=item_id)
+                if item_id is None:
+                    del follow["id"]
+                for output in ([follow, reply], [reply, follow]):
+                    with self.subTest(output=output):
+                        pooled, reports = self.scored("proposal", [
+                            self.proposal("f_done_hello", output=output),
+                            self.proposal("f_fresh_follow", output=output),
+                        ])
+                        self.assertEqual(pooled["negative_call"], (1, 10))
+                        negative = reports["f_done_hello"]["metrics"]
+                        self.assertTrue(negative["incomplete"])
+                        self.assertTrue(negative["negative_call"])
+                        self.assertTrue(negative["negative_failure"])
+                        request = reports["f_fresh_follow"]["metrics"]
+                        self.assertTrue(request["incomplete"])
+                        self.assertTrue(request["miss"])
+                        self.assertFalse(request["wrong_function"])
+                        self.assertFalse(request["exact_call"])
 
     def test_proposal_deduplicates_call_ids_without_clean_credit(self):
         follow = self.call("follow", "{}")
@@ -356,6 +360,50 @@ class HistoryCLI(unittest.TestCase):
         self.assertTrue(request["incomplete"])
         self.assertFalse(request["wrong_function"])
         self.assertFalse(request["exact_call"])
+
+    def test_proposal_conflicting_call_names_are_wrong_in_both_orders(self):
+        talk = self.call("talk", '{"room":"studio"}')
+        mute = self.call("mute", "{}", id="item_conflict")
+        for output in ([talk, mute], [mute, talk]):
+            with self.subTest(output=output):
+                pooled, reports = self.scored("proposal", [
+                    self.proposal("room_done_yes", output=output),
+                    self.proposal("room_done_change", output=output),
+                ])
+                self.assertEqual(pooled["negative_call"], (1, 10))
+                self.assertTrue(reports["room_done_yes"]["metrics"]["incomplete"])
+                request = reports["room_done_change"]["metrics"]
+                self.assertTrue(request["incomplete"])
+                self.assertTrue(request["miss"])
+                self.assertTrue(request["wrong_function"])
+                self.assertFalse(request["exact_call"])
+                self.assertFalse(request["exact_argument_call"])
+
+    def test_proposal_non_evidence_does_not_hide_completed_sibling(self):
+        follow = self.call("follow", "{}")
+        wrong = self.call("talk", "{}", id="item_wrong")
+        for invalid in (
+            dict(wrong, name=None),
+            dict(wrong, call_id=None),
+            dict(wrong, status="incomplete"),
+            dict(wrong, call_id="stub1"),
+        ):
+            for output in ([invalid, self.message("Hi!")], [invalid, follow], [follow, invalid]):
+                with self.subTest(output=output):
+                    _, reports = self.scored("proposal", [
+                        self.proposal("f_done_hello", output=output),
+                        self.proposal("f_done_repeat", output=output),
+                    ])
+                    observed = follow in output
+                    negative = reports["f_done_hello"]["metrics"]
+                    self.assertEqual(negative["negative_call"], observed)
+                    self.assertTrue(negative["incomplete"])
+                    self.assertTrue(negative["negative_failure"])
+                    request = reports["f_done_repeat"]["metrics"]
+                    self.assertTrue(request["incomplete"])
+                    self.assertTrue(request["miss"])
+                    self.assertFalse(request.get("wrong_function", False))
+                    self.assertFalse(request["exact_call"])
 
     def test_proposal_requires_matching_final_output_and_reviewed_clarification(self):
         follow = [self.call("follow", "{}")]
