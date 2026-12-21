@@ -1877,18 +1877,32 @@ impl Epoch {
         let Some((call, speeches)) = self.calls.remove(&outcome.call) else {
             return out.note(format!("A result for an unknown call {}", outcome.call));
         };
-        let status = serde_json::to_value(outcome.status).expect("statuses serialize");
-        let status = status.as_str().expect("a status is a string");
-        let output = match &outcome.reason {
-            Some(reason) => format!("{status}: {reason}"),
-            None => status.to_owned(),
+        let current = call.r#gen >= self.r#gen && speeches == self.speeches;
+        let output = if self.welcome.decision_turns.is_some() {
+            let mut result = json!({"status": outcome.status});
+            if let Some(reason) = outcome.reason {
+                result["reason"] = reason.into();
+            }
+            match outcome.status {
+                Ending::Refused => result["can_retry"] = json!(current && !call.correction),
+                Ending::Failed => result["can_retry"] = json!(false),
+                _ => {}
+            }
+            result.to_string()
+        } else {
+            let status = serde_json::to_value(outcome.status).expect("statuses serialize");
+            let status = status.as_str().expect("a status is a string");
+            match outcome.reason {
+                Some(reason) => format!("{status}: {reason}"),
+                None => status.to_owned(),
+            }
         };
         self.output(&outcome.call, &output, out, now);
         if let Some(record) = out.turn(&call.turn) {
             record.result = output;
         }
         // Still settle the action, but never retry it or speak for an interrupted turn.
-        if call.r#gen < self.r#gen || speeches != self.speeches {
+        if !current {
             return;
         }
         if let Some(text) = outcome.reply {

@@ -1458,16 +1458,48 @@ fn text_only(game: &mut Game) {
 }
 
 #[test]
+fn decision_turns_report_only_the_correction_still_available() {
+    for stale in [false, true] {
+        let again = Reply {
+            calls: &[("c2", "follow", "{}")],
+            ..FOLLOW_CALL
+        };
+        let mut game = Game::with_hello(talk(), vec![FOLLOW_CALL, again], decision_hello());
+        game.status(0, false);
+        game.turn("g1", 1, "Follow me.");
+        game.step(0);
+        if stale {
+            game.status(2, false);
+        }
+        let reason = "Missing \"target\".";
+        for call in ["c1", "c2"] {
+            game.send(json!({"t":"result","call":call,"status":"refused","reason":reason}));
+            let can_retry = !stale && call == "c1";
+            let output = &game.runner.outputs.last().unwrap().1;
+            assert_eq!(
+                serde_json::from_str::<Value>(output).unwrap(),
+                json!({"status":"refused","reason":reason,"can_retry":can_retry})
+            );
+            game.step(0);
+            if !can_retry {
+                break;
+            }
+        }
+        assert_eq!(game.runner.responses, if stale { 1 } else { 2 });
+    }
+}
+
+#[test]
 fn decision_turns_give_each_final_line_of_a_turn_its_own_receipt() {
-    for (status, lines) in [("done", 2), ("silent", 1)] {
+    for (status, lines) in [("done", 2), ("failed", 2), ("silent", 1)] {
         let first = Reply {
             tools: ALL,
             text: "On my way.",
             calls: &[("c1", "follow", "{}")],
         };
         let mut replies = vec![first];
-        if status == "done" {
-            replies.push(text_reply("Here I am."));
+        if status != "silent" {
+            replies.push(text_reply("Understood."));
         }
         let mut game = Game::with_hello(talk(), replies, decision_hello());
         game.status(0, false);
@@ -1476,7 +1508,15 @@ fn decision_turns_give_each_final_line_of_a_turn_its_own_receipt() {
         );
         text_only(&mut game);
         game.step(0);
-        game.send(json!({"t":"result","call":"c1","status":status}));
+        let mut result = json!({"t":"result","call":"c1","status":status});
+        let mut expected = json!({"status":status});
+        if status == "failed" {
+            result["reason"] = json!("Path blocked.");
+            expected = json!({"status":"failed","reason":"Path blocked.","can_retry":false});
+        }
+        game.send(result);
+        let output = &game.runner.outputs[0].1;
+        assert_eq!(serde_json::from_str::<Value>(output).unwrap(), expected);
         text_only(&mut game);
         game.step(0);
         text_only(&mut game);

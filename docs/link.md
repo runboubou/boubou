@@ -122,7 +122,9 @@ Check the generation, function, arguments, permissions and current app state bef
 
 - `started` or `cancelled` ends the exchange. Report later outcomes in an event with the original call ID.
 - `done` or `failed` prompts a follow-up without tools. Use `done` with a reason when already active and `failed` with a reason for a decline or unavailable action. In v2 the app can supply the exact follow-up below.
-- Use `refused` only for a correctable proposal before any effect. BouBou offers the same tools for one correction of the same intent and target. A second refusal ends the turn with a fallback line.
+- Use `refused` only for a correctable proposal before any effect. BouBou offers the same tools for one correction of the same intent and target. A second refusal ends the turn.
+
+With confirmed `decision_turns`, BouBou sends the model a JSON string containing `status` and any supplied `reason`. For `failed` and `refused`, BouBou adds `can_retry`. Only the first refusal on a current turn allows a correction. A blocked path could yield `{"status":"failed","reason":"Path blocked.","can_retry":false}`. Other sessions keep the plain status and optional reason.
 
 BouBou considers only the first call in a completed reply. Within a reply, it handles each call ID once and refuses conflicting proposals for the same ID. It also refuses extra calls, unoffered tools and arguments that are not a JSON object. A reply with no text whose first call is ambiguous, or names a tool when none was offered, ends like an empty reply, as described under `fallback`. A later generation suppresses stale events. Always return results for outstanding calls. After a higher generation or new held speech those results no longer trigger follow-ups or retries.
 
@@ -134,7 +136,7 @@ Use `reply` on a v2 `done` or `failed` result when the wording matters. A schedu
 {"v":2,"e":"k3x9m2p7","s":12,"t":"result","call":"c1","status":"done","reason":"Proposed 6 PM, awaiting confirmation.","reply":"Does 6 PM work for you?"}
 ```
 
-The app supplies one nonblank line of up to 256 Unicode characters, without ASCII control characters or line separators. Choose text that is safe to read aloud. The normal reason rules still apply. Only the status and reason go into the tool result. After its receipt, a current turn gets one final `say` and the local voice reads that line without another model decision. An interruption stops playback. Failed synthesis leaves the subtitle in place. If `reply` is absent, the model answers as usual.
+The app supplies one nonblank line of up to 256 Unicode characters, without ASCII control characters or line separators. Choose text that is safe to read aloud. The normal reason rules still apply. The tool result omits `reply`. After its receipt, a current turn gets one final `say` and the local voice reads that line without another model decision. An interruption stops playback. Failed synthesis leaves the subtitle in place. If `reply` is absent, the model answers as usual.
 
 This option does not require the decision model. It cannot start a turn, speak for an unknown call or control another session. v1 and Realtime clients keep their existing result formats.
 
