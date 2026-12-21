@@ -281,7 +281,10 @@ def transcribe(port, key, wav):
 
 @contextlib.contextmanager
 def service(executable, cache, offline, *, profile=PROFILE, api="transcription", env=None, cwd=None):
-    args = [str(executable), "--cache-dir", str(cache), "serve", profile, "--apis", api, "--headless", "--require-key", "--local", "--port", "0"]
+    args = [str(executable), "--cache-dir", str(cache), "serve", profile]
+    if api is not None:
+        args.extend(["--apis", api])
+    args.extend(["--headless", "--require-key", "--local", "--port", "0"])
     if offline:
         args.append("--offline")
     env = (os.environ if env is None else env).copy()
