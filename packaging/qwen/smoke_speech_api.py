@@ -134,6 +134,30 @@ def candidate_platform():
     return "darwin-arm64" if host[0] == "darwin" else "linux-x64"
 
 
+def check_speech(executable, cache, expected, *, env=None, cwd=None, check_runner=None, cold_timeout=shared.START_TIMEOUT):
+    print("cold speech launch", flush=True)
+    with shared.service(executable, cache, False, profile=PROFILE, api="speech", env=env, cwd=cwd, start_timeout=cold_timeout) as (port, key):
+        initial = inventory(cache, expected)
+        print("cold inventory: 3 pinned Pocket model files verified", flush=True)
+        exercise(port, key, stream=False)
+        require(inventory(cache, expected) == initial, "model inventory changed after cold requests")
+        print("cold public WAV and route checks passed", flush=True)
+    require(inventory(cache, expected) == initial, "model inventory changed during cold shutdown")
+    if check_runner is not None:
+        check_runner()
+    print("cold public listener released", flush=True)
+    print("warm offline speech launch", flush=True)
+    with shared.service(executable, cache, True, profile=PROFILE, api="speech", env=env, cwd=cwd) as (port, key):
+        require(inventory(cache, expected) == initial, "model inventory changed after warm restart")
+        exercise(port, key, stream=True)
+        require(inventory(cache, expected) == initial, "model inventory changed after warm requests")
+        print("warm public streaming PCM and route checks passed", flush=True)
+    require(inventory(cache, expected) == initial, "model inventory changed during warm shutdown")
+    if check_runner is not None:
+        check_runner()
+    print("warm public listener released; model inventory unchanged", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--boubou", required=True, type=Path)
@@ -144,23 +168,7 @@ def main():
     qwen = shared.package(args.boubou, platform=target)
     expected = selected_models(shared.read_json(qwen / "models.json"))
     cache = shared.cold_cache(args.cache, shared.read_json(qwen / "runtime.json"), platform=target)
-    print("cold speech launch", flush=True)
-    with shared.service(args.boubou, cache, False, profile=PROFILE, api="speech") as (port, key):
-        initial = inventory(cache, expected)
-        print("cold inventory: 3 pinned Pocket model files verified", flush=True)
-        exercise(port, key, stream=False)
-        require(inventory(cache, expected) == initial, "model inventory changed after cold requests")
-        print("cold public WAV and route checks passed", flush=True)
-    require(inventory(cache, expected) == initial, "model inventory changed during cold shutdown")
-    print("cold public listener released", flush=True)
-    print("warm offline speech launch", flush=True)
-    with shared.service(args.boubou, cache, True, profile=PROFILE, api="speech") as (port, key):
-        require(inventory(cache, expected) == initial, "model inventory changed after warm restart")
-        exercise(port, key, stream=True)
-        require(inventory(cache, expected) == initial, "model inventory changed after warm requests")
-        print("warm public streaming PCM and route checks passed", flush=True)
-    require(inventory(cache, expected) == initial, "model inventory changed during warm shutdown")
-    print("warm public listener released; model inventory unchanged", flush=True)
+    check_speech(args.boubou, cache, expected)
 
 
 if __name__ == "__main__":
