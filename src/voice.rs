@@ -119,14 +119,14 @@ impl Voice {
 
     #[cfg(test)]
     pub fn push(&mut self, samples: Vec<i16>, near_end_speech: bool) -> Result<Option<Segment>> {
-        self.push_checked(samples, near_end_speech, |_| false)
+        self.push_checked(samples, near_end_speech, |_| 0)
     }
 
     pub fn push_checked(
         &mut self,
         pcm: Vec<i16>,
         voiced: bool,
-        is_echo: impl FnOnce(&VecDeque<Vec<i16>>) -> bool,
+        echo_frames: impl FnOnce(&VecDeque<Vec<i16>>) -> usize,
     ) -> Result<Option<Segment>> {
         ensure!(
             pcm.len() == FRAME,
@@ -144,19 +144,19 @@ impl Voice {
             self.awaiting_pause = false;
         }
         if !self.active {
-            // A full window that didn't open a turn was echo. Keep only its
-            // overlap with the next possible onset. A pause ends that overlap.
-            if self.speech == START_FRAMES {
-                self.speech = if voiced { START_FRAMES - 1 } else { 0 };
-                self.preroll.drain(..self.preroll.len() - self.speech);
-            }
             self.preroll.push_back(pcm);
             if self.preroll.len() > 10 {
                 self.preroll.pop_front();
             }
             self.speech = if voiced { self.speech + 1 } else { 0 };
             // A false start cancels the reply locally and can also interrupt the runner.
-            if self.speech < START_FRAMES || is_echo(&self.preroll) {
+            if self.speech < START_FRAMES {
+                return Ok(None);
+            }
+            let echo = echo_frames(&self.preroll);
+            if echo > 0 {
+                self.speech -= echo;
+                self.preroll.drain(..self.preroll.len() - self.speech);
                 return Ok(None);
             }
             self.active = true;
@@ -196,12 +196,27 @@ mod tests {
     }
 
     #[test]
+    fn rejected_echo_cannot_complete_a_later_short_noise() {
+        let mut voice = Voice::new();
+        for _ in 0..START_FRAMES {
+            let segment = voice.push_checked(vec![9; FRAME], true, |_| START_FRAMES);
+            assert!(segment.unwrap().is_none());
+        }
+        // A fading tail can lose its correlation while the detector still fires.
+        for _ in 1..START_FRAMES {
+            assert!(voice.push(vec![1; FRAME], true).unwrap().is_none());
+        }
+        assert!(voice.push(vec![0; FRAME], false).unwrap().is_none());
+        assert!(!voice.is_active());
+    }
+
+    #[test]
     fn a_pause_after_echo_preserves_the_quiet_lead_in_of_the_next_word() {
         let mut voice = Voice::new();
         for _ in 0..START_FRAMES {
             assert!(
                 voice
-                    .push_checked(vec![9; FRAME], true, |_| true)
+                    .push_checked(vec![9; FRAME], true, |_| START_FRAMES)
                     .unwrap()
                     .is_none()
             );

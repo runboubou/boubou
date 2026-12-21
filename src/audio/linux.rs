@@ -428,7 +428,7 @@ mod tests {
             clean.push_back(mic);
         }
         let reference = echo.reference.unwrap();
-        assert!(reference.matches(&raw));
-        assert!(!reference.matches(&clean));
+        assert!(reference.echo_frames(&raw) > 0);
+        assert_eq!(reference.echo_frames(&clean), 0);
     }
 }

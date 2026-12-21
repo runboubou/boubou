@@ -31,7 +31,8 @@ impl Reference {
         }
     }
 
-    pub(crate) fn matches(&self, preroll: &VecDeque<Vec<i16>>) -> bool {
+    /// Number of onset frames through the last confirmed echo, or zero for speech.
+    pub(crate) fn echo_frames(&self, preroll: &VecDeque<Vec<i16>>) -> usize {
         let mut mic = [0i16; ONSET];
         let frames = preroll.iter().skip(preroll.len() - START_FRAMES);
         for (sample, pair) in mic
@@ -46,24 +47,31 @@ impl Reference {
         let energy = |pcm: &[i16]| pcm.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>() as f64;
         let frames = mic.as_chunks::<{ FRAME / 2 }>().0;
         let powers: [_; START_FRAMES] = std::array::from_fn(|i| energy(&frames[i]));
-        let threshold = ECHO_CORRELATION * powers.iter().sum::<f64>();
-        self.0.windows(ONSET).rev().any(|window| {
-            let mut score = 0.0;
-            for ((voice, played), power) in frames
-                .iter()
-                .zip(window.as_chunks::<{ FRAME / 2 }>().0)
-                .zip(powers)
-            {
+        let mut best = ECHO_CORRELATION * powers.iter().sum::<f64>();
+        let mut echo = 0;
+        for window in self.0.windows(ONSET).rev() {
+            let speaker = window.as_chunks::<{ FRAME / 2 }>().0;
+            let scores: [_; START_FRAMES] = std::array::from_fn(|i| {
+                let (voice, played) = (&frames[i], &speaker[i]);
                 let dot = voice
                     .iter()
                     .zip(played)
                     .map(|(&m, &s)| i64::from(m) * i64::from(s))
                     .sum::<i64>();
                 // Limit amplification of quiet playback between words to 6 dB.
-                score += dot as f64 * (power / energy(played).max(1.0)).sqrt().min(2.0);
+                dot as f64 * (powers[i] / energy(played).max(1.0)).sqrt().min(2.0)
+            });
+            let score = scores.iter().sum::<f64>();
+            if score.abs() > best {
+                best = score.abs();
+                // At the best delay, don't count the same echo twice. A different
+                // voice may already have started in the last few frames.
+                echo = (0..START_FRAMES)
+                    .rfind(|&i| scores[i] * score.signum() > ECHO_CORRELATION * powers[i])
+                    .map_or(0, |i| i + 1);
             }
-            score.abs() > threshold
-        })
+        }
+        echo
     }
 }
 
@@ -88,10 +96,10 @@ fn nearby_pitches_and_inaudible_playback_do_not_veto_speech() {
             })
             .collect()
     };
-    assert!(!reference.matches(&mic(165.0)));
-    assert!(reference.matches(&mic(150.0)));
+    assert_eq!(reference.echo_frames(&mic(165.0)), 0);
+    assert_eq!(reference.echo_frames(&mic(150.0)), START_FRAMES);
     reference.0.iter_mut().for_each(|s| *s /= 100);
-    assert!(!reference.matches(&mic(150.0)));
+    assert_eq!(reference.echo_frames(&mic(150.0)), 0);
 }
 
 #[test]
@@ -111,7 +119,7 @@ fn matches_a_delayed_inverted_reply_until_it_leaves_the_history() {
         .map(|chunk| chunk.iter().flat_map(|s| [s / -4; 2]).collect())
         .collect();
     let mut reference = Reference::new();
-    assert!(!reference.matches(&mic));
+    assert_eq!(reference.echo_frames(&mic), 0);
     for chunk in wave.as_chunks::<80>().0 {
         reference.render(&chunk.iter().flat_map(|&s| [s; 3]).collect::<Vec<_>>());
     }
@@ -120,6 +128,6 @@ fn matches_a_delayed_inverted_reply_until_it_leaves_the_history() {
     }
     let queued = reference.clone();
     reference.render(&[0; 240]);
-    assert!(queued.matches(&mic));
-    assert!(!reference.matches(&mic));
+    assert_eq!(queued.echo_frames(&mic), START_FRAMES);
+    assert_eq!(reference.echo_frames(&mic), 0);
 }

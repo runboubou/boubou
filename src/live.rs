@@ -166,7 +166,7 @@ impl Input {
         match self {
             Self::Automatic(voice) => {
                 voice.push_checked(frame.samples, frame.near_end_speech, |preroll| {
-                    frame.playback.is_some_and(|r| r.matches(preroll))
+                    frame.playback.map_or(0, |r| r.echo_frames(preroll))
                 })
             }
             Self::Manual(Some(recording)) if frame.captured_at >= recording.since => {
