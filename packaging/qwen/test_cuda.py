@@ -681,7 +681,7 @@ class Context(Fixture):
                 self.assertEqual(model.client.context_tokens(), context)
                 model.cleanup()
 
-    def connect(self, mode="context", load=None, instructions=None):
+    def connect(self, mode="context", load=None, instructions=None, tracker=None):
         from queue import Queue
         from threading import Event
         from unittest.mock import AsyncMock, Mock
@@ -689,6 +689,7 @@ class Context(Fixture):
         from speech_to_speech.api.openai_realtime.service import RealtimeService
         from speech_to_speech.LLM import base_openai_compatible_language_model as llm
         from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
+        from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
         from speech_to_speech.pipeline.cancel_scope import CancelScope
         from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE
 
@@ -696,17 +697,18 @@ class Context(Fixture):
         self.enterContext(patch.object(llm, "sent_tokenize", lambda text: [text]))
         self.record = self.dir / mode
         prompts, generated, sentences = Queue(), Queue(), Queue()
-        self.service = RealtimeService(text_prompt_queue=prompts, default_instructions=instructions)
+        self.service = RealtimeService(text_prompt_queue=prompts, default_instructions=instructions,
+                                       speculative_turns=tracker)
         self.session = self.service.register()
         self.state = self.service._state(self.session)
         scope = CancelScope()
         self.enterContext(cuda.local_model(self.record))
         self.model = ResponsesApiModelHandler(Event(), prompts, generated, setup_kwargs=dict(
-            base_url=cuda.MODEL_URL, model_name="qwen", cancel_scope=scope))
+            base_url=cuda.MODEL_URL, model_name="qwen", cancel_scope=scope, speculative_turns=tracker))
         self.addCleanup(self.model.cleanup)
         self.speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
-        processor = SimpleNamespace(queue_in=generated, queue_out=sentences)
-        self.unit = SimpleNamespace(service=self.service, handlers=[self.model, processor, self.speaker],
+        self.processor = LMOutputProcessor(Event(), generated, sentences, setup_kwargs={"speculative_turns": tracker})
+        self.unit = SimpleNamespace(service=self.service, handlers=[self.model, self.processor, self.speaker],
                                     text_prompt_queue=prompts, cancel_scope=scope)
         cuda.voice.order_replies(self.unit)
         self.prompts, self.wire = prompts, AsyncMock()
@@ -761,18 +763,264 @@ class Context(Fixture):
 
     def events(self):
         """Generate the queued reply and return the events the app gets for it."""
+        from speech_to_speech.pipeline.events import PipelineEvent
+        from speech_to_speech.pipeline.messages import EndOfResponse
+
+        events, terminal = [], None
+        for output in self.model.process(self.prompts.get_nowait()):
+            for event in self.processor.process(output):
+                if isinstance(event, PipelineEvent):
+                    events += self.service.dispatch_pipeline_event(self.session, event)
+                elif isinstance(event, EndOfResponse):
+                    terminal = event
+        list(self.speaker.process(terminal))
+        return events + self.service.finish_response(self.session, response_key=terminal.response_key)
+
+    def automatic(self, text):
+        from speech_to_speech.pipeline.events import TranscriptionCompletedEvent
+
+        self.service.dispatch_pipeline_event(self.session, TranscriptionCompletedEvent(transcript=text))
+
+    def test_automatic_boundaries_and_same_connection_recovery(self):
+        self.connect()
+        for context, failed in ((357, False), (356, False), (355, True), (357, False)):
+            with self.subTest(context=context):
+                self.automatic("Hello")
+                with patch.object(self.model.client, "count_tokens", return_value=100) as count, \
+                     patch.object(self.model.client, "context_tokens", return_value=context):
+                    events = self.events()
+                count.assert_called_once()
+                done = next(event for event in events if event.type == "response.done")
+                self.assertEqual(done.response.status, "failed" if failed else "completed")
+                errors = [event for event in events if event.type == "error"]
+                if failed:
+                    error, = errors
+                    self.assertEqual((error.error.type, error.error.code, error.error.param),
+                                     ("response_failed", "input_too_long", "response"))
+                    self.assertEqual(done.response.output, [])
+                    self.assertEqual(sum(event.type == "response.created" for event in events), 1)
+                else:
+                    self.assertEqual(errors, [])
+                self.assertFalse(self.state.pending_response_keys)
+        self.assertIn("Hello", json.dumps(self.state.runtime_config.chat.to_responses_api_chat()))
+
+    def test_automatic_uses_enqueued_settings_and_counts_the_generated_body(self):
+        self.connect(instructions="Original rules")
+        self.automatic("Hello 字")
+        self.state.runtime_config.session.instructions = "Changed rules"
+        before = len(self.posts("/v1/responses/input_tokens"))
+        events = self.events()
+        self.assertEqual(events[-1].response.status, "completed")
+        count = self.posts("/v1/responses/input_tokens")[before]
+        generation = self.posts("/v1/responses")[-1]
+        self.assertEqual(count, {key: value for key, value in generation.items()
+                                 if key not in ("stream", "temperature", "max_output_tokens")})
+        self.assertIn("Original rules", json.dumps(count))
+        self.assertNotIn("Changed rules", json.dumps(count))
+
+    def test_automatic_decision_counts_only_selected_policy(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        self.connect("action", load=Mock(return_value=decider))
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        tool = {"type": "function", "name": "follow", "description": "Follow",
+                "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}
+        self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [tool]})
+        for probability in (0.1, 0.9):
+            with self.subTest(probability=probability):
+                decider.score.return_value = (probability, 0)
+                decider.score.reset_mock()
+                self.automatic("Follow me")
+                counts = len(self.posts("/v1/responses/input_tokens"))
+                events = self.events()
+                self.assertEqual(events[-1].response.status, "completed")
+                decider.score.assert_called_once()
+                self.assertEqual(len(self.posts("/v1/responses/input_tokens")), counts + 1)
+                count = self.posts("/v1/responses/input_tokens")[-1]
+                sent = self.posts("/v1/responses")[-1]
+                self.assertEqual(count, {key: value for key, value in sent.items()
+                                         if key not in ("stream", "temperature", "max_output_tokens")})
+                self.assertEqual("json_schema" in count, probability > 0.5)
+
+    def test_automatic_count_failure_is_not_an_overflow(self):
+        self.connect()
+        self.automatic("Hello")
+        with patch.object(self.model.client, "count_tokens", side_effect=RuntimeError("PRIVATE")):
+            events = self.events()
+        error, = [event for event in events if event.type == "error"]
+        self.assertNotEqual(error.error.code, "input_too_long")
+        self.assertNotIn("PRIVATE", error.error.message)
+        self.assertEqual(events[-1].response.status, "failed")
+        self.assertEqual(events[-1].response.output, [])
+
+    def test_automatic_revision_during_count_discards_old_terminal(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from speech_to_speech.pipeline.events import SpeechStartedEvent, TranscriptionCompletedEvent
+        from speech_to_speech.pipeline.messages import EndOfResponse
+        from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+
+        tracker = SpeculativeTurnTracker()
+        self.connect(tracker=tracker)
+        turn, revision = tracker.start_turn()
+        self.service.dispatch_pipeline_event(self.session, SpeechStartedEvent(turn_id=turn, turn_revision=revision))
+        self.service.dispatch_pipeline_event(self.session, TranscriptionCompletedEvent(
+            transcript="First", turn_id=turn, turn_revision=revision))
+        request = self.prompts.get_nowait()
+        entered, release = Event(), Event()
+
+        def count(**body):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("count timed out")
+            return 100
+
+        with patch.object(self.model.client, "count_tokens", side_effect=count), \
+             patch.object(self.model.client, "context_tokens", return_value=1), \
+             ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(lambda: list(self.model.process(request)))
+            try:
+                self.assertTrue(entered.wait(3))
+                tracker.segment_finalized(100)
+                reopened, newer, is_reopen = tracker.speech_started(101)
+                self.assertEqual((reopened, is_reopen), (turn, True))
+                self.service.dispatch_pipeline_event(self.session, SpeechStartedEvent(
+                    turn_id=turn, turn_revision=newer, reopened=True))
+                self.service.dispatch_pipeline_event(self.session, TranscriptionCompletedEvent(
+                    transcript="Corrected", turn_id=turn, turn_revision=newer))
+            finally:
+                release.set()
+            outputs = future.result(timeout=5)
+        self.assertEqual(len(outputs), 1)
+        terminal, = list(self.processor.process(outputs[0]))
+        self.assertIsInstance(terminal, EndOfResponse)
+        self.assertTrue(terminal.cleanup_only)
+        list(self.speaker.process(terminal))
+        self.service.close_response_key(self.session, terminal.response_key)
+        events = self.events()
+        self.assertEqual(events[-1].response.status, "completed")
+        history = json.dumps(self.state.runtime_config.chat.to_responses_api_chat())
+        self.assertIn("Corrected", history)
+        self.assertNotIn("First", history)
+
+    def test_automatic_cancel_during_count_discards_late_error(self):
+        from concurrent.futures import ThreadPoolExecutor
         from queue import Queue
         from threading import Event
-        from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
+        from unittest.mock import Mock
+        from speech_to_speech.api.openai_realtime.websocket_router import _generation_is_discardable
         from speech_to_speech.pipeline.events import PipelineEvent
+        from speech_to_speech.pipeline.messages import EndOfResponse
 
-        processor, events = LMOutputProcessor(Event(), Queue(), Queue()), []
-        for output in self.model.process(self.prompts.get_nowait()):
-            for event in processor.process(output):
-                if isinstance(event, PipelineEvent):  # The rest is for the voice.
-                    events += self.service.dispatch_pipeline_event(self.session, event)
-        list(self.speaker.process(output))  # Releases the reply slot.
-        return events + self.service.finish_response(self.session)
+        self.connect()
+        self.unit.output_queue, self.unit.text_output_queue = Queue(), Queue()
+        self.unit.response_playing = Event()
+        self.wire.discard_pending_audio = Mock()
+        self.automatic("Hello")
+        request = self.prompts.get_nowait()
+        entered, release = Event(), Event()
+
+        def count(**body):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("count timed out")
+            raise RuntimeError("PRIVATE late error")
+
+        with patch.object(self.model.client, "count_tokens", side_effect=count), \
+             ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(lambda: list(self.model.process(request)))
+            try:
+                self.assertTrue(entered.wait(3))
+                self.send("response.cancel")
+            finally:
+                release.set()
+            outputs = future.result(timeout=5)
+        self.assertEqual(len(outputs), 1)
+        processed = list(self.processor.process(outputs[0]))
+        for event in processed:
+            if isinstance(event, PipelineEvent):
+                self.assertTrue(_generation_is_discardable(self.unit, event.cancel_generation))
+        terminal = next(event for event in processed if isinstance(event, EndOfResponse))
+        list(self.speaker.process(terminal))
+        self.unit.cancel_scope.response_done(terminal.cancel_generation)
+        self.automatic("Try again")
+        self.assertEqual(self.events()[-1].response.status, "completed")
+
+    def test_automatic_cancel_during_score_skips_count_and_recovers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from queue import Queue
+        from threading import Event
+        from unittest.mock import Mock
+        from speech_to_speech.pipeline.messages import EndOfResponse
+
+        decider = Mock(threshold=0.5)
+        self.connect(load=Mock(return_value=decider))
+        self.unit.output_queue, self.unit.text_output_queue = Queue(), Queue()
+        self.unit.response_playing = Event()
+        self.wire.discard_pending_audio = Mock()
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
+        self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [tool]})
+        self.automatic("Follow")
+        request = self.prompts.get_nowait()
+        entered, release = Event(), Event()
+
+        def score(*args):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("score timed out")
+            return 0.9, 0
+
+        with patch.object(decider, "score", side_effect=score), \
+             patch.object(self.model.client, "count_tokens") as count, \
+             ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(lambda: list(self.model.process(request)))
+            try:
+                self.assertTrue(entered.wait(3))
+                self.send("response.cancel")
+            finally:
+                release.set()
+            outputs = future.result(timeout=5)
+            count.assert_not_called()
+        terminal = next(event for event in self.processor.process(outputs[-1]) if isinstance(event, EndOfResponse))
+        list(self.speaker.process(terminal))
+        self.unit.cancel_scope.response_done(terminal.cancel_generation)
+        decider.score.return_value = (0.1, 0)
+        self.automatic("Hello")
+        self.assertEqual(self.events()[-1].response.status, "completed")
+
+    def test_automatic_reserves_for_native_and_required_choices(self):
+        self.connect("action")
+        tool = {"type": "function", "name": "follow", "parameters": {
+            "type": "object", "properties": {}, "additionalProperties": False}}
+        self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [tool]})
+        session = self.state.runtime_config.session
+        for choice, requested, reserve in (("auto", 64, 64), ("auto", 1024, 1024),
+                                           ("auto", None, 256), ("required", 64, 64),
+                                           ("required", 1024, 256)):
+            with self.subTest(choice=choice, requested=requested):
+                session.tool_choice = choice
+                session.max_output_tokens = requested
+                self.automatic("Hello")
+                with patch.object(self.model.client, "count_tokens", return_value=100), \
+                     patch.object(self.model.client, "context_tokens", return_value=99 + reserve):
+                    events = self.events()
+                error, = [event for event in events if event.type == "error"]
+                self.assertEqual(error.error.code, "input_too_long")
+                self.assertIn(f"plus {reserve} for the reply", error.error.message)
+                self.assertEqual(events[-1].response.output, [])
+
+    def test_bare_explicit_create_after_speech_is_not_recounted(self):
+        self.connect()
+        self.automatic("Hello")
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        self.accept("response.create", "response.created")
+        before = len(self.posts("/v1/responses/input_tokens"))
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        self.assertEqual(len(self.posts("/v1/responses/input_tokens")), before)
 
     @staticmethod
     def user(text, item_id=None):

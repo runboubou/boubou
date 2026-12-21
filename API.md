@@ -337,7 +337,9 @@ A `session.update` is checked only when it sets `instructions`, `tools`, `tool_c
 
 If the request and its reply do not fit the model's context, Boubou rejects the entire event. The `error` event carries `input_too_long` in `error.code`, `session`, `item` or `response` in `error.param` and your `event_id` in `error.event_id` if you supplied a string. No settings or conversation items change and no reply or function call starts. Send less, delete earlier items with `conversation.item.delete` or lower `max_output_tokens`, then retry on the same connection.
 
-This is separate from the `max_message_bytes` limit on one event. Replies to speech are not checked in advance. If counting fails, the event applies unchecked. The macOS and Windows runners do not check yet.
+Automatic replies to speech are checked after transcription and tool selection, before generation. If the selected request does not fit, Boubou sends `response.created`, then an `error` with type `response_failed`, code `input_too_long` and param `response`, then a matching `response.done` with status `failed` and empty output. No assistant message or function call starts. The user transcript and earlier conversation remain available; reduce the context and retry on the same connection. The final transcription event can arrive after the failed response. If this automatic count fails, the reply fails without reporting an unmeasured overflow.
+
+This is separate from the `max_message_bytes` limit on one event. If counting an explicit event fails, the event applies unchecked. The macOS and Windows runners do not check yet.
 
 ## Request errors
 
