@@ -14,15 +14,37 @@ $leaf = $null
     New-Item -ItemType Directory -Path $dir | Out-Null
     Write-Host 'Creating test CA'
     $root = New-SelfSignedCertificate -Subject "CN=BouBou Test CA $id" `
-        -CertStoreLocation Cert:\CurrentUser\My -KeyAlgorithm RSA -KeyLength 2048 `
+        -Type Custom -CertStoreLocation Cert:\CurrentUser\My -KeyAlgorithm RSA -KeyLength 2048 `
         -HashAlgorithm SHA256 -KeyUsage CertSign, CRLSign, DigitalSignature `
-        -TextExtension @('2.5.29.19={critical}{text}ca=1&pathlength=0') `
+        -TextExtension @('2.5.29.19={critical}{text}ca=1&pathlength=0',
+                         '2.5.29.37={text}1.3.6.1.5.5.7.3.3') `
         -NotAfter (Get-Date).AddDays(2)
     Write-Host 'Creating test code-signing certificate'
     $leaf = New-SelfSignedCertificate -Subject "CN=BouBou Test Signer $id" `
         -CertStoreLocation Cert:\CurrentUser\My -Type CodeSigningCert -Signer $root `
         -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
         -NotAfter (Get-Date).AddDays(1)
+    Write-Host 'Checking fixture certificate constraints, issuers, and EKUs'
+    $constraints = @($root.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' })
+    if ($constraints.Count -ne 1 -or -not $constraints[0].Critical -or
+        -not $constraints[0].CertificateAuthority -or
+        -not $constraints[0].HasPathLengthConstraint -or $constraints[0].PathLengthConstraint -ne 0) {
+        throw 'Test CA must have critical CA basic constraints with path length zero'
+    }
+    $leafConstraints = @($leaf.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' })
+    if ($leafConstraints.Count -gt 1 -or ($leafConstraints.Count -eq 1 -and $leafConstraints[0].CertificateAuthority)) {
+        throw 'Test signer must not be a CA'
+    }
+    if ($root.Issuer -ne $root.Subject -or $leaf.Issuer -ne $root.Subject) {
+        throw 'Unexpected fixture certificate issuer'
+    }
+    foreach ($cert in @($root, $leaf)) {
+        $eku = @($cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.37' })
+        if ($eku.Count -ne 1 -or $eku[0].EnhancedKeyUsages.Count -ne 1 -or
+            $eku[0].EnhancedKeyUsages[0].Value -ne '1.3.6.1.5.5.7.3.3') {
+            throw "Unexpected fixture certificate EKU: $($cert.Subject)"
+        }
+    }
     $rootFile = Join-Path $dir 'root.cer'
     Write-Host 'Exporting test CA'
     Export-Certificate -Cert $root -FilePath $rootFile | Out-Null
