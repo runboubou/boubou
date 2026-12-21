@@ -140,6 +140,46 @@ default device. The system's own settings do not change. If a chosen device is m
 goes away, the run ends with an error instead of using another one. Put these options before
 any pipeline options.
 
+## Manual transcription deadline characterization
+
+This opt-in assay uses a verified native development archive, its `.sha256`
+sidecar, the matching runner archive and a read-only model seed cache. It copies
+them into a private temporary directory and runs offline. Run on the supported
+native host with sufficient disk, memory and, for full Linux service, NVIDIA
+resources. Gate the command with `~/.omp/bin/heavy-gate` where available. It
+does not run in normal CI and does not establish a production deadline.
+
+Create two different short synthetic English recordings. For example, on Linux
+with `espeak-ng` and SoX:
+
+```sh
+espeak-ng -w /tmp/a-source.wav 'Hello dinner is ready.'
+espeak-ng -w /tmp/b-source.wav 'Purple bicycle travels north.'
+sox /tmp/a-source.wav -r 16000 -c 1 -b 16 -e signed-integer /tmp/a.wav
+sox /tmp/b-source.wav -r 16000 -c 1 -b 16 -e signed-integer /tmp/b.wav
+```
+
+The assay validates mono PCM16, 16 kHz, non-silence and duration under 25
+seconds, and preflights the disjoint marker words. Run one scenario per
+invocation; choose `connected` or `disconnect`, and `transcription` or `full`.
+Use the candidate's actual version, full source commit and trusted SHA-256
+digests of its `runtime.json` and `models.json`, in that order:
+
+```sh
+~/.omp/bin/heavy-gate -- python3 -B packaging/qwen/smoke_transcription_deadline.py \
+  --scenario connected --service transcription \
+  --archive /absolute/path/to/native.tar.gz --runner /absolute/path/to/runner.tar.gz \
+  --seed /absolute/path/to/model-cache --version VERSION --source FULL_COMMIT \
+  --manifest-sha256 RUNTIME_SHA256 MODELS_SHA256 \
+  --wav-a /tmp/a.wav --markers-a hello dinner ready \
+  --wav-b /tmp/b.wav --markers-b purple bicycle north
+```
+
+Connected holds the first recognition for over five minutes, then releases it.
+Disconnect closes the first request while held and requires recovery and a new
+worker. Both check a fresh second request and the private recognition trace.
+Failures deliberately suppress transcript text, response bodies and service logs.
+
 ## Talk from WAV files
 
 Any conversation model can answer recordings instead of the microphone. This needs no

@@ -280,13 +280,18 @@ def transcribe(port, key, wav):
 
 
 @contextlib.contextmanager
-def service(executable, cache, offline, *, profile=PROFILE, api="transcription", env=None, cwd=None):
-    args = [str(executable), "--cache-dir", str(cache), "serve", profile, "--apis", api, "--headless", "--require-key", "--local", "--port", "0"]
+def service(executable, cache, offline, *, profile=PROFILE, api="transcription", env=None, cwd=None, include_pid=False, on_spawn=None):
+    args = [str(executable), "--cache-dir", str(cache), "serve", profile]
+    if api is not None:
+        args.extend(["--apis", api])
+    args.extend(["--headless", "--require-key", "--local", "--port", "0"])
     if offline:
         args.append("--offline")
     env = (os.environ if env is None else env).copy()
     env.update(BOUBOU_HOME=str(cache), BOUBOU_NO_UPDATE_CHECK="1", BOUBOU_UPDATE_CHECKED="1")
     process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, cwd=cwd, start_new_session=True)
+    if on_spawn is not None:
+        on_spawn(process.pid)
     events = queue.Queue()
     finish_reading = threading.Event()
     def read_stderr():
@@ -319,7 +324,8 @@ def service(executable, cache, offline, *, profile=PROFILE, api="transcription",
         except queue.Empty:
             raise SmokeError("startup timed out") from None
         require(port is not None, "service failed before a valid ready line")
-        yield port, private_key(cache)
+        key = private_key(cache)
+        yield (port, key, process.pid) if include_pid else (port, key)
     finally:
         forced = False
         premature = process.poll() is not None
