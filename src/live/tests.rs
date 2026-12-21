@@ -77,6 +77,7 @@ fn frame(captured_at: Instant, sample: i16) -> CapturedAudio {
         samples: vec![sample; FRAME],
         captured_at,
         near_end_speech: true,
+        playback: None,
     }
 }
 
@@ -181,6 +182,7 @@ fn a_route_change_ends_captured_speech_but_never_submits_an_empty_turn() {
 #[derive(Default)]
 struct Log {
     appended: Vec<i16>,
+    interrupted: usize,
     finished: usize,
     paused: usize,
     outputs: VecDeque<Output>,
@@ -207,6 +209,7 @@ impl Conversation for Chat {
         Ok(())
     }
     fn interrupt(&mut self) -> Result<bool> {
+        self.0.borrow_mut().interrupted += 1;
         Ok(false)
     }
     fn poll(&mut self) -> Result<Option<Output>> {
@@ -290,6 +293,66 @@ fn the_terminal_maps_only_ctrl_c_esc_and_enter() {
     assert_eq!(intent(key(KeyCode::Char('x'), ctrl)), None);
     assert_eq!(intent(key(KeyCode::Char(' '), none)), None);
     assert_eq!(intent(Event::Resize(80, 24)), None);
+}
+
+#[test]
+fn queued_echo_keeps_playing_and_a_short_interruption_gets_through() {
+    use crate::audio::reference::Reference;
+
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
+    let mut device = Speakers::default();
+    device.enqueue(&[7; 480]).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut reference = Reference::new();
+    // A 400 Hz reply and an independent 1 kHz voice. Model the small residual
+    // left in the microphone by echo cancellation when the second voice starts.
+    let tone = |i: usize, period: usize| if i % period < period / 2 { 2000 } else { -2000 };
+    let speaker: Vec<i16> = (0..240).map(|i| tone(i, 60)).collect();
+    let mut controls = script(|pass| {
+        match pass {
+            0 | 1 => {
+                assert_eq!(log.borrow().interrupted, 0);
+                assert!(log.borrow().appended.is_empty());
+                let at = Instant::now();
+                // The short interruption starts off the original five-frame boundary.
+                let count = if pass == 0 { 11 } else { 5 };
+                for _ in 0..count {
+                    reference.render(&speaker);
+                    reference.render(&speaker);
+                    let mut f = frame(at, 0);
+                    for (i, s) in f.samples.iter_mut().enumerate() {
+                        let echo = -tone(i, 40);
+                        *s = if pass == 0 {
+                            echo
+                        } else {
+                            3 * echo / 10 + tone(i, 16)
+                        };
+                    }
+                    f.playback = Some(Box::new(reference.clone()));
+                    tx.send(CaptureFrame::Samples(f)).unwrap();
+                }
+            }
+            _ => return Some(Intent::Stop),
+        }
+        None
+    });
+    drive(
+        Model::liquid(&mut Chat(log.clone())),
+        &mut device,
+        &rx,
+        &AtomicBool::new(false),
+        false,
+        None,
+        &mut controls,
+    )
+    .unwrap();
+    let log = log.borrow();
+    assert_eq!(log.interrupted, 1);
+    assert_eq!(
+        log.appended.len(),
+        15 * FRAME,
+        "preserve the onset and pre-roll"
+    );
 }
 
 #[test]

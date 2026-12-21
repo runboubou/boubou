@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 
 /// Mono PCM16 at 16 kHz, captured in 20 ms frames.
 pub const FRAME: usize = 320;
+pub const START_FRAMES: usize = 5;
 pub const MAX_TURN_SAMPLES: usize = 16_000 * 30;
 pub const QUIET_FRAMES: usize = 30;
 const MAX_PENDING_SAMPLES: usize = 16_000 * 120;
@@ -101,6 +102,8 @@ pub struct Voice {
 }
 
 impl Voice {
+    const PREROLL: usize = 10;
+
     pub fn new() -> Self {
         Self {
             preroll: VecDeque::new(),
@@ -116,12 +119,23 @@ impl Voice {
         self.active
     }
 
-    pub fn push(&mut self, pcm: Vec<i16>, near_end_speech: bool) -> Result<Option<Segment>> {
+    #[cfg(test)]
+    pub fn push(&mut self, samples: Vec<i16>, near_end_speech: bool) -> Result<Option<Segment>> {
+        self.capture(crate::audio::CapturedAudio {
+            samples,
+            near_end_speech,
+            captured_at: std::time::Instant::now(),
+            playback: None,
+        })
+    }
+
+    pub fn capture(&mut self, frame: crate::audio::CapturedAudio) -> Result<Option<Segment>> {
+        let pcm = frame.samples;
         ensure!(
             pcm.len() == FRAME,
             "Audio capture did not produce a 20 ms frame"
         );
-        let voiced = near_end_speech;
+        let voiced = frame.near_end_speech;
         self.silence = if voiced {
             0
         } else {
@@ -135,11 +149,25 @@ impl Voice {
         }
         if !self.active {
             self.preroll.push_back(pcm);
-            if self.preroll.len() > 10 {
+            // During playback keep the usual 200 ms before the onset being checked.
+            // A soft first syllable can precede confident speech detection.
+            let keep = Self::PREROLL
+                + if frame.playback.is_some() {
+                    START_FRAMES
+                } else {
+                    0
+                };
+            while self.preroll.len() > keep {
                 self.preroll.pop_front();
             }
             self.speech = if voiced { self.speech + 1 } else { 0 };
-            if self.speech < 5 {
+            if self.speech < START_FRAMES {
+                return Ok(None);
+            }
+            // A false start cancels the reply locally and can also interrupt the runner.
+            if frame.playback.is_some_and(|r| r.matches(&self.preroll)) {
+                // Slide by one frame. A short interruption may start mid-echo.
+                self.speech = START_FRAMES - 1;
                 return Ok(None);
             }
             self.active = true;

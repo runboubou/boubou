@@ -146,6 +146,7 @@ fn exchange<S: Read + Write>(
                     near_end_speech: gate.near_end(speech.push(&samples)),
                     samples,
                     captured_at: heard,
+                    playback: None,
                 };
                 match frames.try_send(CaptureFrame::Samples(frame)) {
                     Ok(()) => {}
