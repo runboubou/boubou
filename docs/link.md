@@ -161,15 +161,19 @@ The name must be in `hello.tools` and the original offers. Speech uses the offer
 
 ### Report the talk key
 
-BouBou on Windows sees the talk key, Right Ctrl, even while an overlay, such as Steam's, takes the app's keys. An app can report each press it saw itself, so that BouBou can ignore the others. **No BouBou version confirms this yet.**
+BouBou on Windows sees the talk key, Right Ctrl, even while an overlay, such as Steam's, takes the app's keys. An app can report each press it saw itself. The manually configured Windows developer-runner desktop confirms `talk_key` for an eligible v2 game that requests it. The ordinary tray launch has no game host. Other hosts retain their existing key behavior. Older mods can still use typing and captions.
 
-Request `"talk_key":true` in a v2 `hello`. Send `key` only after a successful `welcome` confirms `"talk_key":true` on this boot and epoch, and only while `voice` is true and the app is not paused. Older hosts can ignore the request. A host that confirms it ignores every press the app did not report.
+Request `"talk_key":true` in a v2 `hello`. Send `key` only after a successful `welcome` confirms `"talk_key":true` on this boot and epoch, and only while `voice` is true and the app is not paused. Acknowledge the current welcome in a fresh unpaused `status`. Older hosts can ignore the request.
+
+The developer desktop requires one game-observed transition for each unambiguous Windows start and enough evidence that the same press remains down through the observation. Each report can authorize at most one press. A missed press requires a fresh press.
+
+The 500 ms ceiling applies to the delay from the Windows start to the game's first observation, not the width of the reported interval or the report's delivery time. For checks at 0, 316 and 632 ms, a press at 317 ms can yield `up` 0 and `at` 632, with an observation delay of 315 ms. Release timing is separate, with a 300 ms release-to-runner target.
 
 ```json
 {"v":2,"e":"k3h9x0qa","s":41,"t":"key","up":1766224800104,"at":1766224800137}
 ```
 
-Check the key on every tick and send one `key` each time it goes from up to down. `at` is the time of the first check that found it down. `up` is the time of the check just before the last one that found it up. Both are positive integers, in milliseconds since 1970-01-01 00:00 UTC on the computer's clock. The message's `s` identifies the press.
+Check the key on every tick and send one `key` each time it goes from up to down. `at` is the time of the first check that found it down. `up` is the time of the check just before the last one that found it up, or that first up check when there was no earlier check. Both are positive integers, in milliseconds since 1970-01-01 00:00 UTC on the computer's clock. The message's `s` identifies the press.
 
 Start over after every `welcome`, after a pause, when `voice` turns on and in a new epoch. Forget the earlier checks and see the key up before you report a press. If the first check since then found the key up and the next one finds it down, `up` is the time of that first check.
 
