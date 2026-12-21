@@ -643,7 +643,7 @@ def check_provider(voice):
         model = handler(Event(), prompts, generated, setup_kwargs=dict(device="cpu", cancel_scope=scope, **setup))
         processor = SimpleNamespace(queue_in=generated, queue_out=sentences)
         speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
-        voice["order_replies"](SimpleNamespace(handlers=[model, processor, speaker],
+        voice["order_replies"](SimpleNamespace(handlers=[model, processor, speaker], service=service,
                                                text_prompt_queue=prompts, cancel_scope=scope))
 
         def run(**options):
@@ -765,7 +765,6 @@ def check_provider(voice):
 
 def check_mlx_limits(voice, handler, lookup):
     from contextlib import contextmanager
-    from speech_to_speech.api.openai_realtime.reasoning import ResponseCreate
     from speech_to_speech.LLM import language_model
     from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
     from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, TTSInput
@@ -773,22 +772,26 @@ def check_mlx_limits(voice, handler, lookup):
     def wire(link=False):
         stop, scope = Event(), CancelScope()
         prompts, generated, sentences = Queue(), Queue(), Queue()
-        service = RealtimeService(text_prompt_queue=prompts)
+        service = RealtimeService(text_prompt_queue=prompts, min_interruption_words=2)
         session = service.register()
-        config = service._state(session).runtime_config
+        state = service._state(session)
+        config = state.runtime_config
         model = handler(stop, prompts, generated, setup_kwargs=dict(device="cpu", backend="mlx", cancel_scope=scope))
         configured = model.gen_kwargs
         configured["max_new_tokens"] = 512
         processor = LMOutputProcessor(stop, generated, sentences, setup_kwargs=dict(cancel_scope=scope))
         speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
-        unit = SimpleNamespace(handlers=[model, processor, speaker], text_prompt_queue=prompts, cancel_scope=scope)
+        unit = SimpleNamespace(index=0, handlers=[model, processor, speaker], text_prompt_queue=prompts,
+                               cancel_scope=scope, service=service, output_queue=Queue(), text_output_queue=Queue(),
+                               response_playing=Event(), session=SimpleNamespace(session_id=session, released_at=None))
         voice["order_replies"](unit, SimpleNamespace(get=lambda: None) if link else None)
 
         def run(cap, words, *, limit=None, session_limit=None, queued_update=None, modality="text",
-                status="incomplete", mode="length", bare=False, automatic=False, **fields):
+                status="incomplete", mode="length", bare=False, automatic=False, reissue=False, **fields):
             config.session.max_output_tokens = session_limit
             scope.new_response()
             events, spoken, started, closed = [], [], [], []
+            transport = AsyncMock(send_events=AsyncMock(side_effect=events.extend))
 
             def cancel():
                 scope.cancel()
@@ -828,10 +831,27 @@ def check_mlx_limits(voice, handler, lookup):
                     create["response"] = dict(output_modalities=[modality], **fields)
                     if limit is not None:
                         create["response"]["max_output_tokens"] = limit
-                created = service.handle_response_create(session, ResponseCreate.model_validate(create))
-                assert created.type == "response.created", created
+                asyncio.run(websocket_router._dispatch_client_event(unit, session, create, transport))
+                assert [event.type for event in events] == ["response.created"], events
+            if reissue:
+                interrupt = SpeechStartedEvent(turn_id="false-interruption", interrupt_response=True)
+                was_active = state.in_response
+                events.extend(service.dispatch_pipeline_event(session, interrupt))
+                if not was_active:
+                    service.response.suspend_idle_reply(session, interrupt)
+                websocket_router._cancel_response_pipeline(unit, session)
+                assert [event.response.status for event in events if event.type == "response.done"] == (
+                    [] if automatic else ["cancelled"])
+                assert prompts.empty()
+                events.clear()
             if queued_update is not None:
                 config.session.max_output_tokens = queued_update
+            if reissue:
+                # The send loop dismisses the discarded turn before calling the real reissue path.
+                discarded = SpeechStoppedEvent(turn_id=interrupt.turn_id, discarded=True)
+                assert not service.response.note_interrupting_event(session, discarded)
+                asyncio.run(websocket_router._settle_suspended_reply(unit, unit.session, transport))
+                assert any(event.type == "response.created" for event in events)
             request = prompts.get_nowait()
 
             with (patch.object(language_model, "MLXLockContext", lock),
@@ -865,6 +885,9 @@ def check_mlx_limits(voice, handler, lookup):
         return config, configured, run
 
     config, configured, run = wire()
+    run(3, 3, limit=3, modality="audio", session_limit=7, queued_update=2, reissue=True)
+    run(512, 512, session_limit=7, automatic=True, reissue=True, status="completed")
+    run(7, 7, session_limit=7, queued_update=2, bare=True, reissue=True)
     run(3, 3, limit=3)
     run(1, 1, limit=1, modality="audio", session_limit=7)
     run(7, 7, session_limit=7, queued_update=2)

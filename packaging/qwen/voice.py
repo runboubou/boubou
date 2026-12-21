@@ -382,6 +382,58 @@ def finish_pocket_streams(voice, stop, on_failure):
     voice.process = speak
 
 
+def _public_mlx_token_limits(service):
+    """Snapshot at client admission; only a retry of that reply inherits its cap."""
+    response = service.response
+    create, suspend, reissue = service.handle_response_create, response._suspended_reply, response.reissue_suspended
+    admission = ContextVar("mlx_response_admission", default=None)
+    use_request_limit = object()
+
+    def admit(state, limit, call, *args):
+        token = admission.set((state, limit))
+        try:
+            return call(*args)
+        finally:
+            admission.reset(token)
+
+    def client_create(conn_id, event):
+        # The inbound router calls the service facade; server reissues call the handler directly.
+        return admit(service._state(conn_id), use_request_limit, create, conn_id, event)
+
+    def suspended_reply(conn_id, turn_id):
+        reply = suspend(conn_id, turn_id)
+        if reply is not None and reply.reissue:
+            state = service._state(conn_id)
+            key, limit = getattr(state, "_boubou_token_limit", (None, None))
+            if key is not None and key == state.current_response_key:
+                reply._boubou_token_limit = limit
+        return reply
+
+    def reissue_reply(conn_id):
+        state = service._state(conn_id)
+        if hasattr(state.suspended, "_boubou_token_limit"):
+            return admit(state, state.suspended._boubou_token_limit, reissue, conn_id)
+        return reissue(conn_id)
+
+    def snapshot(request):
+        source = admission.get()
+        if source is None or request._boubou_action[1] in ("required", "assisted"):
+            return
+        state, limit = source
+        if state.current_response_key != request.response_key:
+            return
+        if limit is use_request_limit:
+            limit = getattr(request.response, "max_output_tokens", None)
+            if limit is None:
+                limit = request.runtime_config.session.max_output_tokens
+        request._boubou_token_limit = limit
+        state._boubou_token_limit = request.response_key, limit
+
+    service.handle_response_create = client_create
+    response._suspended_reply, response.reissue_suspended = suspended_reply, reissue_reply
+    return snapshot
+
+
 def order_replies(unit, link_line=None):
     """Admit one reply at a time. Its model and voice can still stream together."""
     import threading
@@ -413,6 +465,7 @@ def order_replies(unit, link_line=None):
     track_finish = False
     finish_reason = None
     mlx = getattr(model, "backend", None) == "mlx"
+    token_limit = _public_mlx_token_limits(unit.service) if mlx and link_line is None else None
     local = (mlx or
              (getattr(model, "stream", False) and
               (getattr(model, "checks_call_stream", False) or
@@ -438,12 +491,8 @@ def order_replies(unit, link_line=None):
                 else:
                     actions.snapshot(item, is_out_of_band(item.response), CONTEXT_MARK, EVENT_MARK,
                                      link_line is not None)
-                    # Explicit creates set response even when the client omits the body.
-                    if (mlx and link_line is None and "response" in item.model_fields_set
-                            and item._boubou_action[1] not in ("required", "assisted")):
-                        limit = getattr(item.response, "max_output_tokens", None)
-                        item._boubou_token_limit = (item.runtime_config.session.max_output_tokens
-                                                   if limit is None else limit)
+                    if token_limit is not None:
+                        token_limit(item)
         enqueue(item, *args, **kwargs)
 
     def stale(generation):
