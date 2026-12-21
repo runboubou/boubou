@@ -164,6 +164,7 @@ impl Rig {
     }
 
     fn press(&self, at: u64) {
+        self.send(Key::StartBounds(Some(self.at(at))));
         self.send(Key::Edge(Edge::Press(self.at(at))));
     }
 
@@ -261,8 +262,13 @@ struct Listener {
 }
 
 impl Talk for Listener {
-    fn required_through(&mut self, press: Instant, _: Option<Instant>) -> Option<Instant> {
-        Some(press)
+    fn required_through(
+        &mut self,
+        _: Option<Instant>,
+        _: Instant,
+        _: Option<Instant>,
+    ) -> Option<Requirement> {
+        Some(Requirement::Local)
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
@@ -437,18 +443,24 @@ struct Reports {
 }
 
 impl Talk for Reports {
-    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
+    fn required_through(
+        &mut self,
+        _: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Requirement> {
         self.asked.push((press, previous));
         if let Some(found) = self.requirements.iter().position(|(at, _)| *at == press) {
-            return Some(self.requirements.remove(found).1);
+            return Some(Requirement::Observed(self.requirements.remove(found).1));
         }
         if let Some(found) = self.seen.iter().position(|at| *at == press) {
-            return Some(self.seen.remove(found));
+            self.seen.remove(found);
+            return Some(Requirement::Local);
         }
         let found = self.observations.iter().position(|(up, at)| {
             *up <= press && press <= *at && previous.is_none_or(|previous| previous < *up)
         })?;
-        Some(self.observations.remove(found).1)
+        Some(Requirement::Observed(self.observations.remove(found).1))
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
@@ -743,6 +755,8 @@ fn rejected_raw_history_prevents_an_ambiguous_delayed_claim() {
             let presses = talk.presses;
             raw.read(&rig, 140, &[Report::Down, Report::Up]);
             rig.tick_with(&mut talk, 140);
+            raw.read(&rig, 330, &[]);
+            rig.tick_with(&mut talk, 330);
             raw.read(&rig, 345, &[Report::Down]);
             rig.tick_with(&mut talk, 345);
             talk.observations.push((rig.at(start), rig.at(396)));
@@ -925,11 +939,16 @@ struct CheckingDuringLookup {
 }
 
 impl Talk for CheckingDuringLookup {
-    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
+    fn required_through(
+        &mut self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Requirement> {
         if std::mem::take(&mut self.checking) {
             assert!(self.link.send(Key::CheckingRelease(press)));
         }
-        self.reports.required_through(press, previous)
+        self.reports.required_through(earliest, press, previous)
     }
 
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
@@ -1013,12 +1032,18 @@ struct Replacing {
 }
 
 impl Talk for Replacing {
-    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
+    fn required_through(
+        &mut self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Requirement> {
         if std::mem::take(&mut self.replace) {
             assert!(self.link.send(Key::Edge(Edge::Release(press))));
+            assert!(self.link.send(Key::StartBounds(Some(press))));
             assert!(self.link.send(Key::Edge(Edge::Press(press))));
         }
-        self.reports.required_through(press, previous)
+        self.reports.required_through(earliest, press, previous)
     }
 
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
@@ -1198,6 +1223,7 @@ fn the_opening_press_lets_no_later_press_talk() {
         let mut rig = rig(move |link, base| {
             let release = if second == 100 { 100 } else { 200 };
             assert!(link.send(Key::Edge(Edge::Release(base + ms(release)))));
+            assert!(link.send(Key::StartBounds(Some(base + ms(second)))));
             assert!(link.send(Key::Edge(Edge::Press(base + ms(second)))));
             Ok(())
         });

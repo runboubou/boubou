@@ -1,4 +1,4 @@
-use super::super::super::turn::{FakeSink, Runner, Script, queue::Queue};
+use super::super::super::turn::{FakeSink, Requirement, Runner, Script, queue::Queue};
 use super::super::clock::{Anchor, DEVICE_SLACK};
 use super::super::key::raw::{self, Reader, Report};
 use super::super::key::{Gate, POLL, Sample, watch};
@@ -61,8 +61,13 @@ struct Linked {
 }
 
 impl Talk for Linked {
-    fn required_through(&mut self, press: Instant, _: Option<Instant>) -> Option<Instant> {
-        Some(press)
+    fn required_through(
+        &mut self,
+        _: Option<Instant>,
+        _: Instant,
+        _: Option<Instant>,
+    ) -> Option<Requirement> {
+        Some(Requirement::Local)
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {

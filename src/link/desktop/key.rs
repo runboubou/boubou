@@ -21,14 +21,22 @@ impl Sample {
             let before = Instant::now();
             let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
             let after = Instant::now();
-            let sample = Self { before, wall, after };
-            if sample.valid() { return Some(sample); }
+            let sample = Self {
+                before,
+                wall,
+                after,
+            };
+            if sample.valid() {
+                return Some(sample);
+            }
         }
         None
     }
 
     fn valid(self) -> bool {
-        self.after.checked_duration_since(self.before).is_some_and(|d| d <= SPREAD)
+        self.after
+            .checked_duration_since(self.before)
+            .is_some_and(|d| d <= SPREAD)
     }
 
     fn consistent(self, next: Self) -> bool {
@@ -37,7 +45,9 @@ impl Sample {
         }
         let wall = next.wall - self.wall;
         let earliest = next.before.saturating_duration_since(self.after);
-        let Some(latest) = next.after.checked_duration_since(self.before) else { return false };
+        let Some(latest) = next.after.checked_duration_since(self.before) else {
+            return false;
+        };
         wall.checked_add(GUARD).is_some_and(|d| d >= earliest)
             && latest.checked_add(GUARD).is_some_and(|d| wall <= d)
     }
@@ -55,7 +65,11 @@ fn shift(at: Instant, nanos: i128) -> Option<Instant> {
     let magnitude = nanos.unsigned_abs();
     let seconds = u64::try_from(magnitude / 1_000_000_000).ok()?;
     let duration = Duration::new(seconds, (magnitude % 1_000_000_000) as u32);
-    if nanos < 0 { at.checked_sub(duration) } else { at.checked_add(duration) }
+    if nanos < 0 {
+        at.checked_sub(duration)
+    } else {
+        at.checked_add(duration)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -77,7 +91,13 @@ pub(crate) struct Matcher {
 
 impl Matcher {
     pub(crate) fn new() -> Self {
-        Self { anchor: None, last: None, cutoff: None, reports: VecDeque::new(), invalidated: false }
+        Self {
+            anchor: None,
+            last: None,
+            cutoff: None,
+            reports: VecDeque::new(),
+            invalidated: false,
+        }
     }
 
     pub(crate) fn fence(&mut self) {
@@ -94,7 +114,10 @@ impl Matcher {
     }
 
     pub(crate) fn arm(&mut self, sample: Sample) -> bool {
-        if !sample.valid() { self.fence(); return false; }
+        if !sample.valid() {
+            self.fence();
+            return false;
+        }
         self.reports.clear();
         self.anchor = Some(sample);
         self.last = Some(sample);
@@ -111,34 +134,70 @@ impl Matcher {
             return false;
         }
         self.last = Some(sample);
-        self.reports.retain(|report| sample.after.checked_duration_since(report.received)
-            .is_some_and(|age| age <= LIFETIME));
+        self.reports.retain(|report| {
+            sample
+                .after
+                .checked_duration_since(report.received)
+                .is_some_and(|age| age <= LIFETIME)
+        });
         true
     }
 
     /// Sequence replay is filtered by the epoch before calling this method.
     pub(crate) fn report(&mut self, up: u64, at: u64, receipt: Sample) -> bool {
-        if !self.check(receipt) { return false; }
-        if up == 0 || up >= at { return false; }
-        let Some(anchor) = self.anchor else { return false };
-        let (Some(up), Some(at)) = (anchor.bucket(up), anchor.bucket(at)) else { return false };
+        if !self.check(receipt) {
+            return false;
+        }
+        if up == 0 || up >= at {
+            return false;
+        }
+        let Some(anchor) = self.anchor else {
+            return false;
+        };
+        let (Some(up), Some(at)) = (anchor.bucket(up), anchor.bucket(at)) else {
+            return false;
+        };
         // A report entirely in the future at receipt cannot become evidence later.
-        if at.0 > receipt.after || up.0 < self.cutoff.unwrap() { return false; }
-        if self.reports.len() == LIMIT { self.fence(); return false; }
-        self.reports.push_back(Report { up, at, received: receipt.after });
+        if at.0 > receipt.after || up.0 < self.cutoff.unwrap() {
+            return false;
+        }
+        if self.reports.len() == LIMIT {
+            self.fence();
+            return false;
+        }
+        self.reports.push_back(Report {
+            up,
+            at,
+            received: receipt.after,
+        });
         true
     }
 
     /// Returns the exclusive end of the observation bucket, consumed exactly once.
-    pub(crate) fn claim(&mut self, lo: Instant, hi: Instant, previous: Option<Instant>) -> Option<Instant> {
-        if lo > hi || self.cutoff.is_none_or(|cutoff| lo < cutoff) { return None; }
+    pub(crate) fn claim(
+        &mut self,
+        lo: Instant,
+        hi: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Instant> {
+        if lo > hi || self.cutoff.is_none_or(|cutoff| lo < cutoff) {
+            return None;
+        }
         let mut found = None;
         for (index, report) in self.reports.iter().enumerate() {
-            if report.up.1 <= lo && hi <= report.at.0
+            if report.up.1 <= lo
+                && hi <= report.at.0
                 && previous.is_none_or(|p| p < report.up.0)
-                && report.at.1.checked_duration_since(lo).is_some_and(|d| d <= Duration::from_millis(500))
+                && report
+                    .at
+                    .1
+                    .checked_duration_since(lo)
+                    .is_some_and(|d| d <= Duration::from_millis(500))
             {
-                if found.is_some() { self.fence(); return None; }
+                if found.is_some() {
+                    self.fence();
+                    return None;
+                }
                 found = Some(index);
             }
         }
@@ -152,9 +211,15 @@ mod tests {
 
     fn sample(base: Instant, ms: u64) -> Sample {
         let at = base + Duration::from_millis(ms);
-        Sample { before: at, wall: Duration::from_millis(1_700_000_000_000 + ms), after: at }
+        Sample {
+            before: at,
+            wall: Duration::from_millis(1_700_000_000_000 + ms),
+            after: at,
+        }
     }
-    fn stamp(ms: u64) -> u64 { 1_700_000_000_000 + ms }
+    fn stamp(ms: u64) -> u64 {
+        1_700_000_000_000 + ms
+    }
 
     #[test]
     fn maps_buckets_and_claims_once_at_exact_age() {
@@ -163,7 +228,10 @@ mod tests {
         assert!(m.arm(sample(base, 0)));
         assert!(m.report(stamp(10), stamp(510), sample(base, 520)));
         let press = base + Duration::from_millis(12);
-        assert_eq!(m.claim(press, press, None), Some(press + Duration::from_millis(500)));
+        assert_eq!(
+            m.claim(press, press, None),
+            Some(press + Duration::from_millis(500))
+        );
         assert_eq!(m.claim(press, press, None), None);
         assert!(m.report(stamp(10), stamp(510), sample(base, 520)));
         assert_eq!(m.claim(press - Duration::from_nanos(1), press, None), None);
@@ -188,14 +256,26 @@ mod tests {
         let base = Instant::now();
         let mut m = Matcher::new();
         assert!(m.arm(sample(base, 0)));
-        for (up, at) in [(0, 1), (stamp(2), stamp(2)), (stamp(3), stamp(2)), (stamp(2), u64::MAX), (stamp(2), stamp(100))] {
+        for (up, at) in [
+            (0, 1),
+            (stamp(2), stamp(2)),
+            (stamp(3), stamp(2)),
+            (stamp(2), u64::MAX),
+            (stamp(2), stamp(100)),
+        ] {
             assert!(!m.report(up, at, sample(base, 10)));
         }
-        assert!(!m.check(Sample { wall: Duration::from_millis(1), ..sample(base, 20) }));
+        assert!(!m.check(Sample {
+            wall: Duration::from_millis(1),
+            ..sample(base, 20)
+        }));
         assert!(m.take_invalidated());
         assert!(!m.take_invalidated());
         assert!(m.arm(sample(base, 20)));
-        assert!(!m.check(Sample { wall: Duration::from_millis(1_700_000_001_000), ..sample(base, 30) }));
+        assert!(!m.check(Sample {
+            wall: Duration::from_millis(1_700_000_001_000),
+            ..sample(base, 30)
+        }));
         assert!(m.take_invalidated());
     }
 
@@ -218,7 +298,10 @@ mod tests {
         assert!(m.arm(sample(base, 0)));
         assert!(m.report(stamp(10), stamp(300), sample(base, 750)));
         let p = base + Duration::from_millis(100);
-        assert!(m.claim(p, base + Duration::from_millis(300), None).is_none());
+        assert!(
+            m.claim(p, base + Duration::from_millis(300), None)
+                .is_none()
+        );
         assert!(m.claim(p, p, None).is_some());
         assert!(!m.check(Sample {
             wall: Duration::from_millis(1_700_000_000_749),
@@ -236,9 +319,18 @@ mod tests {
         let p = base + Duration::from_millis(11);
         assert!(m.claim(p, p, None).is_none());
         let p = base + Duration::from_millis(12);
-        assert!(m.claim(p, p, Some(base + Duration::from_millis(10))).is_none());
-        assert!(m.claim(p, p, Some(base + Duration::from_millis(9))).is_none());
-        assert!(m.claim(p, p, Some(base + Duration::from_millis(8))).is_some());
+        assert!(
+            m.claim(p, p, Some(base + Duration::from_millis(10)))
+                .is_none()
+        );
+        assert!(
+            m.claim(p, p, Some(base + Duration::from_millis(9)))
+                .is_none()
+        );
+        assert!(
+            m.claim(p, p, Some(base + Duration::from_millis(8)))
+                .is_some()
+        );
     }
 
     #[test]
@@ -250,11 +342,15 @@ mod tests {
         assert!(m.check(sample(base, 1031)));
         let p = base + Duration::from_millis(15);
         assert!(m.claim(p, p, None).is_none());
-        for _ in 0..LIMIT { assert!(m.report(stamp(1100), stamp(1200), sample(base, 1210))); }
+        for _ in 0..LIMIT {
+            assert!(m.report(stamp(1100), stamp(1200), sample(base, 1210)));
+        }
         assert!(!m.report(stamp(1100), stamp(1200), sample(base, 1210)));
         assert!(m.take_invalidated());
         assert!(m.arm(sample(base, 1300)));
-        for _ in 0..2 { assert!(m.report(stamp(1310), stamp(1320), sample(base, 1330))); }
+        for _ in 0..2 {
+            assert!(m.report(stamp(1310), stamp(1320), sample(base, 1330)));
+        }
         let p = base + Duration::from_millis(1315);
         assert!(m.claim(p, p, None).is_none());
         assert!(m.take_invalidated());

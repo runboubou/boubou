@@ -74,6 +74,10 @@ impl Hands for Live {
         self.keys.previous()
     }
 
+    fn earliest(&self) -> Option<Instant> {
+        self.keys.earliest()
+    }
+
     fn down_through(&self) -> Option<Instant> {
         match self.keys.through() {
             Through::Until(at) => Some(at),

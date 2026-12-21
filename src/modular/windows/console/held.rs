@@ -4,7 +4,7 @@
 //! recording is sent once. The key and the microphone sit behind `Hands`.
 
 use super::super::capture::hold::{DRAIN_WAIT, Delivery, Hold, Outcome, Press, PressPermit};
-use super::super::turn::{Holds, Output, Sink, Talk};
+use super::super::turn::{Holds, Output, Requirement, Sink, Talk};
 use super::packets::Losses;
 use anyhow::Result;
 use cpal::StreamInstant;
@@ -32,6 +32,10 @@ pub(in crate::windows) trait Hands {
     fn edge(&mut self, now: Instant) -> Option<Edge>;
     /// The press before the last one that `edge` has returned.
     fn previous(&self) -> Option<Instant>;
+    /// Conservative lower bound of the last delivered press, if known.
+    fn earliest(&self) -> Option<Instant> {
+        None
+    }
     /// Last observed down mark for the current press, if one is available.
     fn down_through(&self) -> Option<Instant> {
         None
@@ -108,9 +112,10 @@ enum State {
 #[derive(Clone, Copy)]
 pub(super) struct Waiting {
     pub(super) press: Instant,
+    pub(super) earliest: Option<Instant>,
     pub(super) previous: Option<Instant>,
     pub(super) release: Option<Instant>,
-    pub(super) required: Option<Instant>,
+    pub(super) required: Option<Requirement>,
 }
 
 const MAX_OBSERVATION: Duration = Duration::from_millis(500);
@@ -123,19 +128,27 @@ impl Waiting {
 
     pub(super) fn ask(&mut self, talk: &mut impl Talk) {
         if self.required.is_none() {
-            self.required = talk.required_through(self.press, self.previous);
+            self.required = talk.required_through(self.earliest, self.press, self.previous);
         }
     }
 
     pub(super) fn covered(&self, now: Instant, through: Option<Instant>) -> bool {
-        let Some(required) = self.required else {
-            return false;
-        };
-        required
-            .checked_duration_since(self.press)
-            .is_some_and(|age| age <= MAX_OBSERVATION)
-            && required <= now
-            && through.is_some_and(|end| required <= end)
+        match self.required {
+            None => false,
+            Some(Requirement::Local) => {
+                self.press <= now && through.is_some_and(|end| self.press <= end)
+            }
+            Some(Requirement::Observed(required)) => {
+                self.earliest.is_some_and(|earliest| {
+                    earliest <= self.press
+                        && required >= self.press
+                        && required
+                            .checked_duration_since(earliest)
+                            .is_some_and(|age| age <= MAX_OBSERVATION)
+                }) && required <= now
+                    && through.is_some_and(|end| required <= end)
+            }
+        }
     }
 }
 
@@ -327,12 +340,13 @@ impl<H: Hands> Held<H> {
                     self.refuse();
                     let mut waiting = Waiting {
                         press,
+                        earliest: self.hands.earliest(),
                         previous: self.hands.previous(),
                         release: None,
                         required: None,
                     };
                     waiting.ask(talk);
-                    let immediate = waiting.required == Some(press);
+                    let immediate = waiting.required == Some(Requirement::Local);
                     self.waiting = Some(waiting);
                     if immediate && self.hands.ready() {
                         cut |= self.start_waiting(talk, runner, sink)?;
@@ -623,6 +637,10 @@ impl Hands for Scripted {
 
     fn previous(&self) -> Option<Instant> {
         self.presses.1
+    }
+
+    fn earliest(&self) -> Option<Instant> {
+        self.presses.0
     }
 
     fn interval(&self, at: Instant) -> Option<(StreamInstant, StreamInstant)> {

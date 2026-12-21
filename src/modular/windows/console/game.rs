@@ -2,7 +2,7 @@
 //! typed, spoken and tool turns, and its replies play on the console's speaker.
 
 use super::super::runner::{Cancelled, Owner};
-use super::super::turn::{Runner, Sink, Talk, queue::Queue};
+use super::super::turn::{Requirement, Runner, Sink, Talk, queue::Queue};
 use super::{Actions, Console, Floor, Guest, Output, Voice, plain};
 use crate::shared::link::{Game, Host, Ready, Shown, desktop::DesktopGroup};
 use anyhow::{Context, Result};
@@ -241,8 +241,13 @@ impl<S: Sink> Host for Desk<'_, S> {
 }
 
 impl Talk for Game {
-    fn required_through(&mut self, press: Instant, _previous: Option<Instant>) -> Option<Instant> {
-        Some(press)
+    fn required_through(
+        &mut self,
+        _earliest: Option<Instant>,
+        _press: Instant,
+        _previous: Option<Instant>,
+    ) -> Option<Requirement> {
+        Some(Requirement::Local)
     }
 
     fn press(&mut self, runner: &mut impl Runner, _sink: &mut impl Sink) -> Result<bool> {

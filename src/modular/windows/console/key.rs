@@ -83,7 +83,9 @@ pub(in crate::windows) enum Gate {
         /// The key counted before, and no `Away` has been sent since.
         owes: bool,
     },
-    Armed { earliest: Option<Instant> },
+    Armed {
+        earliest: Option<Instant>,
+    },
     Down {
         press: Instant,
         last_before: Instant,
@@ -130,10 +132,10 @@ impl Gate {
                 *self = Self::Blocked { owes: true };
                 return send(Key::Edge(Edge::Lost));
             }
-            if loss || span > MAX_GAP {
-                if let Self::Armed { earliest } = self {
-                    *earliest = None;
-                }
+            if (loss || span > MAX_GAP)
+                && let Self::Armed { earliest } = self
+            {
+                *earliest = None;
             }
             return true;
         }
@@ -225,8 +227,11 @@ impl Gate {
                         last_before: sample.before,
                         checking: false,
                     };
-                    send(Key::StartBounds(if span > MAX_GAP { None } else { earliest }))
-                        && send(Key::Edge(Edge::Press(sample.after)))
+                    send(Key::StartBounds(if span > MAX_GAP {
+                        None
+                    } else {
+                        earliest
+                    })) && send(Key::Edge(Edge::Press(sample.after)))
                 } else {
                     *self = Self::Armed {
                         earliest: match sample.up {

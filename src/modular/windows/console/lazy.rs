@@ -9,7 +9,7 @@
 //! never opens one.
 
 use super::super::capture::hold::Hold;
-use super::super::turn::{Holds, Output, Runner, Sink, Talk, playback};
+use super::super::turn::{Holds, Output, Requirement, Runner, Sink, Talk, playback};
 use super::desktop_trouble::VoiceOff;
 use super::held::{Held, UNSEEN, Voice, Waiting, trace_unsent};
 use super::key::Keys;
@@ -108,6 +108,7 @@ where
         } else {
             Waiting {
                 press: down.at,
+                earliest: keys.earliest(),
                 previous: keys.previous(),
                 release: None,
                 required: None,
@@ -122,7 +123,7 @@ where
             return false;
         }
         let covered = waiting.covered(now, checked.through);
-        let immediate = !resumed && waiting.required == Some(waiting.press);
+        let immediate = !resumed && waiting.required == Some(Requirement::Local);
         if covered && (!waiting.expired(now) || immediate) {
             return true;
         }
@@ -173,12 +174,17 @@ struct Told<'a, T> {
 }
 
 impl<T: Talk> Talk for Told<'_, T> {
-    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant> {
+    fn required_through(
+        &mut self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Requirement> {
         // The opening press already may, which its game says only once.
         if self.press {
-            Some(press)
+            Some(Requirement::Local)
         } else {
-            self.talk.required_through(press, previous)
+            self.talk.required_through(earliest, press, previous)
         }
     }
 

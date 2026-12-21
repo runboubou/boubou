@@ -63,7 +63,11 @@ impl Run {
             .iter()
             .filter_map(|key| match key {
                 Key::Edge(edge) => Some(*edge),
-                Key::StartBounds(_) | Key::Through(_) | Key::CheckingRelease(_) | Key::Away | Key::Skipped { .. } => None,
+                Key::StartBounds(_)
+                | Key::Through(_)
+                | Key::CheckingRelease(_)
+                | Key::Away
+                | Key::Skipped { .. } => None,
             })
             .collect()
     }
@@ -79,8 +83,10 @@ fn clean_scans_bound_starts_and_pending_does_not_advance_them() {
     pending.pending = Some(false);
     run.step(pending);
     run.step(sample(base, us(400), true, true));
-    assert!(matches!(run.sent.as_slice(), [Key::StartBounds(Some(t)), Key::Edge(Edge::Press(at))]
-        if *t == base + us(190) && *at == base + us(410)));
+    assert!(
+        matches!(run.sent.as_slice(), [Key::StartBounds(Some(t)), Key::Edge(Edge::Press(at))]
+        if *t == base + us(190) && *at == base + us(410))
+    );
 }
 
 #[test]
@@ -94,8 +100,10 @@ fn early_release_and_stale_or_unknown_history_bound_the_next_start() {
     release.up = Up::Release;
     run.step(release);
     run.step(sample(base, us(500), true, true));
-    assert!(matches!(&run.sent[4..], [Key::StartBounds(Some(t)), Key::Edge(Edge::Press(_))]
-        if *t == base + us(290)));
+    assert!(
+        matches!(&run.sent[4..], [Key::StartBounds(Some(t)), Key::Edge(Edge::Press(_))]
+        if *t == base + us(290))
+    );
 
     let mut stale = Run::new();
     stale.step(sample(base, us(100), true, false));
@@ -125,7 +133,11 @@ fn loss_and_skipped_starts_clear_bounds_until_a_clean_up() {
         }
         run.step(uncertain);
         run.step(sample(base, us(300), true, true));
-        assert!(run.sent.iter().any(|key| matches!(key, Key::StartBounds(None))));
+        assert!(
+            run.sent
+                .iter()
+                .any(|key| matches!(key, Key::StartBounds(None)))
+        );
     }
 
     let mut run = Run::new();
@@ -133,8 +145,10 @@ fn loss_and_skipped_starts_clear_bounds_until_a_clean_up() {
     run.step(sample(base, us(200), false, false));
     run.step(sample(base, us(300), true, false));
     run.step(sample(base, us(400), true, true));
-    assert!(matches!(run.sent.as_slice(), [Key::Away, Key::StartBounds(Some(t)), Key::Edge(Edge::Press(_))]
-        if *t == base + us(290)));
+    assert!(
+        matches!(run.sent.as_slice(), [Key::Away, Key::StartBounds(Some(t)), Key::Edge(Edge::Press(_))]
+        if *t == base + us(290))
+    );
 }
 
 #[test]
@@ -150,7 +164,10 @@ fn bounds_follow_future_parked_and_equal_time_replacement_presses() {
         assert_eq!(keys.earliest(), Some(base));
         assert_eq!(keys.previous(), None);
     }
-    assert!(link.send(Key::Skipped { at: base + us(20), multiple: true }));
+    assert!(link.send(Key::Skipped {
+        at: base + us(20),
+        multiple: true
+    }));
     assert!(link.send(Key::StartBounds(Some(base + us(10)))));
     assert!(link.send(Key::Edge(Edge::Press(base + us(20)))));
     assert!(keys.pressed(base + us(20)).is_some());
@@ -261,7 +278,11 @@ fn autorepeat_never_makes_edges() {
         .iter()
         .filter_map(|key| match key {
             Key::Through(at) => Some(*at),
-            Key::StartBounds(_) | Key::Edge(_) | Key::CheckingRelease(_) | Key::Away | Key::Skipped { .. } => None,
+            Key::StartBounds(_)
+            | Key::Edge(_)
+            | Key::CheckingRelease(_)
+            | Key::Away
+            | Key::Skipped { .. } => None,
         })
         .collect();
     assert_eq!(through.len(), 99);
@@ -827,7 +848,11 @@ fn an_unclear_read_needs_a_fresh_press_but_is_no_interruption() {
     run.step(sample(base, POLL * 9, true, false));
     assert!(matches!(
         run.sent[1..],
-        [Key::StartBounds(_), Key::Edge(Edge::Press(_)), Key::Edge(Edge::Lost)]
+        [
+            Key::StartBounds(_),
+            Key::Edge(Edge::Press(_)),
+            Key::Edge(Edge::Lost)
+        ]
     ));
 }
 

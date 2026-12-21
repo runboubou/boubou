@@ -133,12 +133,22 @@ impl Holds for super::runner::Owner {
     }
 }
 
+/// Evidence required to admit a press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::windows) enum Requirement {
+    Local,
+    Observed(Instant),
+}
+
 /// Who a held key talks to.
 pub(in crate::windows) trait Talk {
-    /// The down-through observation required for this press, or `None` while waiting.
-    /// `Some(press)` accepts locally; a later requirement needs this same press
-    /// observed down through that time. A requirement may be given only once.
-    fn required_through(&mut self, press: Instant, previous: Option<Instant>) -> Option<Instant>;
+    /// A requirement may be given only once; `None` means still waiting.
+    fn required_through(
+        &mut self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Requirement>;
     /// The key went down. Stops the current reply. Returns whether to report that a
     /// reply was cut off. Comes before any audio of the hold.
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool>;
@@ -154,8 +164,13 @@ pub(in crate::windows) trait Talk {
 }
 
 impl Talk for Conversation {
-    fn required_through(&mut self, press: Instant, _previous: Option<Instant>) -> Option<Instant> {
-        Some(press)
+    fn required_through(
+        &mut self,
+        _earliest: Option<Instant>,
+        _press: Instant,
+        _previous: Option<Instant>,
+    ) -> Option<Requirement> {
+        Some(Requirement::Local)
     }
 
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
