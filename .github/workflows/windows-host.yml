@@ -70,6 +70,11 @@ jobs:
       - name: Verify embedded Windows signatures with pinned CRT fixtures
         timeout-minutes: 4
         run: >
+          python -u -B .github/scripts/test_windows_signatures.py --native-lane pinned
+          --unsigned-desktop target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
+      - name: Verify trusted signature without a timestamp
+        timeout-minutes: 4
+        run: >
           ./.github/scripts/test_windows_signatures_fixture.ps1
           -UnsignedDesktop target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
       - name: Verify a relocated fixture from the T1 builder

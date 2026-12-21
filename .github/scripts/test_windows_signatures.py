@@ -109,6 +109,7 @@ class NativeSignatures(unittest.TestCase):
         cls.addClassCleanup(scratch.cleanup)
         cls.scratch = Path(scratch.name).resolve(strict=True)
         archive = cls.scratch / "redist.vsix"
+        print("Downloading pinned CRT fixture", flush=True)
         download(REDIST_URL, REDIST_SHA256, archive)
         with zipfile.ZipFile(archive) as source:
             cls.fixture = source.read(f"{REDIST_DIR}.CRT/{DLL}")
@@ -314,13 +315,20 @@ if __name__ == "__main__":
     parser.add_argument("--unsigned-desktop", type=Path)
     parser.add_argument("--no-timestamp-fixture", type=Path)
     parser.add_argument("--no-timestamp-policy", type=Path)
+    parser.add_argument("--native-lane", choices=("pinned", "no-timestamp"))
     args = parser.parse_args()
     if bool(args.no_timestamp_fixture) != bool(args.no_timestamp_policy) or (
         args.no_timestamp_fixture and not args.unsigned_desktop
     ):
         parser.error("--no-timestamp-fixture and --no-timestamp-policy require each other and --unsigned-desktop")
+    if args.native_lane and not args.unsigned_desktop:
+        parser.error("--native-lane requires --unsigned-desktop")
+    if (args.native_lane == "no-timestamp") != bool(args.no_timestamp_fixture):
+        parser.error("the no-timestamp lane requires both fixture and policy, and other lanes forbid them")
     loader = unittest.defaultTestLoader
-    suite = loader.loadTestsFromTestCase(PolicyTests)
+    suite = unittest.TestSuite()
+    if args.native_lane != "no-timestamp":
+        suite.addTests(loader.loadTestsFromTestCase(PolicyTests))
     if args.unsigned_desktop is not None:
         if sys.platform != "win32":
             parser.error("--unsigned-desktop requires native Windows")
@@ -331,5 +339,10 @@ if __name__ == "__main__":
         NativeSignatures.no_timestamp_policy = (
             args.no_timestamp_policy.resolve(strict=True) if args.no_timestamp_policy else None
         )
-        suite.addTests(loader.loadTestsFromTestCase(NativeSignatures))
+        names = loader.getTestCaseNames(NativeSignatures)
+        if args.native_lane == "no-timestamp":
+            names = [name for name in names if name == "test_no_timestamp_with_otherwise_trusted_signature"]
+        else:
+            names = [name for name in names if name != "test_no_timestamp_with_otherwise_trusted_signature"]
+        suite.addTests(NativeSignatures(name) for name in names)
     sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
