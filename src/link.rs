@@ -7,6 +7,8 @@
 pub(crate) mod desktop;
 #[cfg(test)]
 mod host_tests;
+#[cfg(test)]
+pub(crate) use host_tests::DesktopKeyFixture;
 mod protocol;
 #[cfg(unix)]
 mod terminal;

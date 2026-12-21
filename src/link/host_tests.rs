@@ -1684,8 +1684,13 @@ fn a_lost_microphone_is_withdrawn_from_a_welcome_that_waits_for_a_paused_game() 
 /// A desktop game that has answered its ready welcome. Also returns the welcome's `s`. The
 /// game's next message is its fourth.
 fn connected(mailbox: &Mailbox, voice: bool) -> (Game, Scripted, u64) {
+    connected_game(mailbox, voice, "example")
+}
+
+fn connected_game(mailbox: &Mailbox, voice: bool, name: &str) -> (Game, Scripted, u64) {
     let (mut game, mut host) = waiting(mailbox);
     let mut greeting = hello("k3h9x0qa");
+    greeting["game"] = json!(name);
     greeting["talk_key"] = json!(true);
     app(mailbox, 2, [greeting]);
     game.tick_with(&mut host, false).unwrap();
@@ -1703,6 +1708,88 @@ fn connected(mailbox: &Mailbox, voice: bool) -> (Game, Scripted, u64) {
         std::thread::sleep(Duration::from_millis(5));
     }
     (game, host, s)
+}
+
+/// A negotiated desktop connection with a typed reply waiting to be interrupted.
+pub(crate) struct DesktopKeyFixture {
+    pub(crate) game: Game,
+    host: Scripted,
+    mailbox: Mailbox,
+    sample: desktop::key::Sample,
+    next_s: u64,
+}
+
+impl DesktopKeyFixture {
+    pub(crate) fn new() -> Self {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host, _) = connected_game(&mailbox, true, "projectzomboid");
+        host.hangs = true;
+        app(&mailbox, 2, [turn(4)]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !host
+            .sent
+            .iter()
+            .any(|event| event["type"] == "response.create")
+        {
+            game.tick_with(&mut host, false).unwrap();
+            assert!(Instant::now() < deadline);
+        }
+
+        let mut sample = desktop::key::Sample::now().unwrap();
+        let past = Duration::from_millis(850);
+        sample.before -= past;
+        sample.after -= past;
+        sample.wall -= past;
+        assert!(game.link.epoch.as_mut().unwrap().key_matcher.arm(sample));
+        game.take_key_reset();
+        Self {
+            game,
+            host,
+            mailbox,
+            sample,
+            next_s: 5,
+        }
+    }
+
+    pub(crate) fn base(&self) -> Instant {
+        self.sample.before
+    }
+
+    pub(crate) fn key(&mut self, up_ms: u64, at_ms: u64) {
+        let stamp = |offset| (self.sample.wall + Duration::from_millis(offset)).as_millis() as u64;
+        app(
+            &self.mailbox,
+            2,
+            [json!({"e": "k3h9x0qa", "s": self.next_s, "t": "key",
+                "up": stamp(up_ms), "at": stamp(at_ms)})],
+        );
+        self.next_s += 1;
+        self.game.tick_with(&mut self.host, false).unwrap();
+    }
+}
+
+#[test]
+fn desktop_key_fixture_claims_a_real_report_only_once() {
+    for report in [false, true] {
+        let mut fixture = super::DesktopKeyFixture::new();
+        let base = fixture.base();
+        if report {
+            fixture.key(100, 400);
+        }
+        let earliest = base + Duration::from_millis(200);
+        let press = base + Duration::from_millis(250);
+        assert_eq!(
+            fixture
+                .game
+                .claim_talk_key(Some(earliest), press, None)
+                .is_some(),
+            report
+        );
+        assert_eq!(
+            fixture.game.claim_talk_key(Some(earliest), press, None),
+            None
+        );
+    }
 }
 
 /// Only an app that asks for assistance waits for the files. It chats meanwhile, without actions.
