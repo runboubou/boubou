@@ -371,9 +371,9 @@ fn run() -> Result<()> {
         .cache_dir
         .or_else(|| dirs::cache_dir().map(|p| p.join("boubou")))
         .context("Cannot find a cache directory. Set BOUBOU_HOME or --cache-dir.")?;
-    // Diagnostics and built-in servers have no reason to open or migrate recordings.
     let needs_library = match &cli.command {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        // Keep the macOS inventory read-only without changing Linux startup.
+        #[cfg(target_os = "macos")]
         Some(Action::Devices) => false,
         Some(Action::Serve { apis: Some(_), .. }) => false,
         Some(Action::Serve { model, voice, .. }) => model.library_voice(voice.as_deref()),
