@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Build the npm packages from a clean commit: the `boubou` launcher, the Apple Silicon package and,
-if given, the x86-64 Linux package."""
+"""Build npm packages and/or native CLI candidates from a clean commit on Apple Silicon."""
 
 import argparse
 import hashlib
@@ -10,14 +9,17 @@ import platform
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "packaging/qwen"))
 from build_runner import TARGETS, ship_app, sources_digest  # noqa: E402
-# npm publish fails above about 400 MB; each package is a few MB.
+# CLI candidates carry the app, not the runner or model weights.
 MAX_PACKED = 32 * 1024 * 1024
+NATIVE_TARGETS = {"darwin-arm64": "aarch64-apple-darwin", "linux-x64": "x86_64-unknown-linux-gnu"}
 # Each computer installs only its own binary. cli.cjs names the same packages.
 PLATFORMS = {"darwin-arm64": "boubou-darwin-arm64", "linux-x64": "boubou-linux-x64"}
 DESCRIPTIONS = {"darwin-arm64": "Apple Silicon Macs", "linux-x64": "x86-64 Linux"}
@@ -103,31 +105,49 @@ def write_licenses(folder, packages):
 
 
 def checksums(folder):
-    files = sorted(p for p in folder.rglob("*") if p.is_file())
+    sums = folder / "SHA256SUMS"
+    files = sorted(p for p in folder.rglob("*") if p.is_file() and p != sums)
     (folder / "SHA256SUMS").write_text(
         "".join(f"{sha256(p)}  {p.relative_to(folder).as_posix()}\n" for p in files)
     )
 
 
-def pack(folder, temporary, destination):
-    packed = json.loads(output("npm", "pack", str(folder), "--ignore-scripts", "--json",
-                               "--pack-destination", str(temporary)))
-    path = Path(temporary) / packed[0]["filename"]
+def finish_archive(path, destination):
     if path.stat().st_size > MAX_PACKED:
         raise SystemExit(
             f"{path.name} is {path.stat().st_size} bytes; the limit is {MAX_PACKED}. Download large files at run time."
         )
     archive = destination / path.name
+    checksum = sha256(path)
     os.replace(path, archive)
-    (destination / f"{archive.name}.sha256").write_text(f"{sha256(archive)}  {archive.name}\n")
+    (destination / f"{archive.name}.sha256").write_text(f"{checksum}  {archive.name}\n")
     print(f"Development candidate: {archive}")
-    print(f"SHA-256: {sha256(archive)}")
+    print(f"SHA-256: {checksum}")
 
 
-def platform_package(folder, key, manifest, executable, qwen, target, build):
-    """One computer's npm package: its binary, the Qwen manifests and scripts beside it, and its licenses."""
+def pack(folder, temporary, destination):
+    packed = json.loads(output("npm", "pack", str(folder), "--ignore-scripts", "--json",
+                               "--pack-destination", str(temporary)))
+    # npm 12 keys the result by package name; earlier npm versions return a list.
+    receipt, = packed.values() if isinstance(packed, dict) else packed
+    finish_archive(temporary / receipt["filename"], destination)
+
+
+def native_name(version, key):
+    return f"boubou-{version}-{key}"
+
+
+def pack_native(folder, temporary, destination, name):
+    path = temporary / (name + ".tar.gz")
+    with tarfile.open(path, "w:gz") as archive:
+        archive.add(folder, arcname=name, recursive=False)
+        for file in sorted(p for p in folder.rglob("*") if p.is_file()):
+            archive.add(file, arcname=f"{name}/{file.relative_to(folder).as_posix()}", recursive=False)
+    finish_archive(path, destination)
+
+
+def npm_platform_manifest(folder, key, manifest):
     os_name, cpu = key.split("-")
-    folder.mkdir()
     (folder / "package.json").write_text(json.dumps({
         "name": PLATFORMS[key],
         "version": manifest["version"],
@@ -140,6 +160,12 @@ def platform_package(folder, key, manifest, executable, qwen, target, build):
         "cpu": [cpu],
         "files": ["boubou", "qwen", "LICENSE", "licenses", "BUILD.json", "SHA256SUMS", "THIRD_PARTY_NOTICES.txt"],
     }, indent=2) + "\n")
+
+
+def stage_platform(folder, key, executable, qwen):
+    """Stage the platform files once; only the package metadata differs by format."""
+    folder.mkdir()
+    target = NATIVE_TARGETS[key]
     shutil.copy2(executable, folder / "boubou")
     (folder / "boubou").chmod(0o755)
     shutil.copy2(ROOT / "LICENSE", folder / "LICENSE")
@@ -149,19 +175,24 @@ def platform_package(folder, key, manifest, executable, qwen, target, build):
             shutil.copyfile(qwen / file, folder / "qwen" / file)
         ship_app(folder / "qwen")
     dependencies = write_licenses(folder, reachable_packages(target))
-    if key == "darwin-arm64":
-        # The packaged binary lists the profiles its Qwen manifests add.
-        build = {**build, "profiles": output(str(folder / "boubou"), "list").splitlines()}
-    (folder / "BUILD.json").write_text(json.dumps({
-        **build,
-        "target": target,
-        "binary_sha256": sha256(executable),
-        "license_sources": [{"name": n, "url": u, "sha256": s} for n, u, s in LICENSES],
-        "dependencies": dependencies,
-    }, indent=2) + "\n")
     (folder / "THIRD_PARTY_NOTICES.txt").write_text(
         "Third-party license texts are under licenses/. Dependency versions and declared licenses are in BUILD.json. Liquid model weights and the llama.cpp backend are downloaded and verified by the existing runtime on first use, not bundled in this archive. Public distribution review remains pending.\n"
     )
+    profiles = {}
+    if key == "darwin-arm64":
+        # The packaged binary lists the profiles its Qwen manifests add.
+        profiles["profiles"] = output(str(folder / "boubou"), "list").splitlines()
+    return {
+        **profiles,
+        "target": target,
+        "binary_sha256": sha256(folder / "boubou"),
+        "license_sources": [{"name": n, "url": u, "sha256": s} for n, u, s in LICENSES],
+        "dependencies": dependencies,
+    }
+
+
+def write_build(folder, build):
+    (folder / "BUILD.json").write_text(json.dumps(build, indent=2) + "\n")
     checksums(folder)
 
 
@@ -175,7 +206,12 @@ def main():
         "--linux", type=Path, metavar="DIR",
         help="include an x86-64 Linux release build (DIR/boubou) and its Qwen manifests (DIR/qwen)",
     )
+    parser.add_argument("--format", choices=["npm", "native", "both"], default="npm")
     args = parser.parse_args()
+    native = args.format != "npm"
+    npm = args.format != "native"
+    if native and not args.qwen:
+        parser.error("--format native or both requires --qwen")
     if sys.platform != "darwin" or platform.machine() != "arm64":
         raise SystemExit("Build this candidate on an Apple Silicon Mac.")
     if output("git", "status", "--porcelain"):
@@ -192,18 +228,32 @@ def main():
     subprocess.run(["codesign", "--verify", "--strict", str(binary)], check=True)
     version = output(str(binary), "--version").split()[1]
     source = output("git", "rev-parse", "HEAD")
-    manifest = json.loads((ROOT / "packaging/package.json").read_text())
-    if manifest["version"] != version:
-        raise SystemExit("Cargo and npm package versions must match.")
+    if tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"] != version:
+        raise SystemExit("Cargo and binary versions must match.")
+    if npm:
+        manifest = json.loads((ROOT / "packaging/package.json").read_text())
+        if manifest["version"] != version:
+            raise SystemExit("Cargo and npm package versions must match.")
     destination = ROOT / "target/dist" / source[:7]
     destination.mkdir(parents=True, exist_ok=True)
-    if (destination / f"boubou-{version}.tgz").exists():
-        raise SystemExit(f"Candidate already exists; preserve its receipt: {destination}")
+    platforms = {"darwin-arm64": (binary, args.qwen)}
+    if args.linux:
+        platforms["linux-x64"] = (args.linux / "boubou", args.linux / "qwen")
+    native_destination = destination / "native"
+    candidates = []
+    if npm:
+        candidates.extend(destination / f"{name}-{version}.tgz"
+                          for name in ["boubou", *(PLATFORMS[key] for key in platforms)])
+    if native:
+        candidates.extend(native_destination / f"{native_name(version, key)}.tar.gz" for key in platforms)
+    for path in candidates:
+        if path.exists() or path.with_name(path.name + ".sha256").exists():
+            raise SystemExit(f"Candidate already exists; preserve its receipt: {path}")
     if args.qwen:
         runtime = json.loads((args.qwen / "runtime.json").read_text())
         # npm cannot publish the runner (about 650 MB); users download it on first pull.
         if not str(runtime.get("url") or "").startswith("https://"):
-            raise SystemExit("Build the Qwen runner with --url; npm cannot carry it.")
+            raise SystemExit("Build the Qwen runner with --url; CLI candidates cannot carry it.")
         runner = args.qwen / "runner.tar.gz"
         if runner.stat().st_size != runtime["size"] or sha256(runner) != runtime["sha256"]:
             raise SystemExit("Qwen archive does not match its release manifest")
@@ -229,26 +279,36 @@ def main():
         "source_url": f"https://github.com/runboubou/boubou/commit/{source}",
         "public_distribution_review": "pending",
     }
-    platforms = ["darwin-arm64"] + (["linux-x64"] if args.linux else [])
+    rustc = output("rustc", "--version")
+    cargo_lock = {"cargo_lock_sha256": sha256(ROOT / "Cargo.lock")}
+    mac_build = {
+        "clang": output("xcrun", "clang", "--version").splitlines()[0],
+        "sdk": output("xcrun", "--show-sdk-version"),
+        **cargo_lock,
+        "signing": "development/ad-hoc; no Developer ID",
+        "notarization": "NOT RUN",
+        "another_mac_acceptance": "NOT RUN",
+    }
     with tempfile.TemporaryDirectory(prefix="boubou-package-", dir=destination) as temporary:
         temporary = Path(temporary)
-        mac = temporary / "darwin-arm64"
-        platform_package(mac, "darwin-arm64", manifest, binary, args.qwen, "aarch64-apple-darwin", {
-            **build,
-            "rustc": output("rustc", "--version"),
-            "node": output("node", "--version"),
-            "npm": output("npm", "--version"),
-            "clang": output("xcrun", "clang", "--version").splitlines()[0],
-            "sdk": output("xcrun", "--show-sdk-version"),
-            "cargo_lock_sha256": sha256(ROOT / "Cargo.lock"),
-            "signing": "development/ad-hoc; no Developer ID",
-            "notarization": "NOT RUN",
-            "another_mac_acceptance": "NOT RUN",
-        })
-        if args.linux:
-            platform_package(temporary / "linux-x64", "linux-x64", manifest, args.linux / "boubou",
-                             args.linux / "qwen", "x86_64-unknown-linux-gnu",
-                             {**build, "cargo_lock_sha256": sha256(ROOT / "Cargo.lock")})
+        receipts = {key: stage_platform(temporary / key, key, executable, qwen)
+                    for key, (executable, qwen) in platforms.items()}
+        if native:
+            native_destination.mkdir(exist_ok=True)
+            for key, receipt in receipts.items():
+                toolchain = {"rustc": rustc, **mac_build} if key == "darwin-arm64" else cargo_lock
+                folder = temporary / key
+                write_build(folder, {**build, "format": "native", **toolchain, **receipt})
+                pack_native(folder, temporary, native_destination, native_name(version, key))
+        if not npm:
+            return
+
+        npm_tools = {"node": output("node", "--version"), "npm": output("npm", "--version")}
+        for key, receipt in receipts.items():
+            toolchain = {"rustc": rustc, **npm_tools, **mac_build} if key == "darwin-arm64" else cargo_lock
+            folder = temporary / key
+            npm_platform_manifest(folder, key, manifest)
+            write_build(folder, {**build, **toolchain, **receipt})
         # The launcher package. npm installs only the platform package whose os and cpu match.
         launcher = temporary / "boubou"
         launcher.mkdir()
