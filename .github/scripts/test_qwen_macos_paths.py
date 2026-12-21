@@ -69,8 +69,20 @@ class CensusTests(unittest.TestCase):
                 self.git("checkout", "-q", "head")
                 self.git("reset", "--hard", "-q", self.initial)
                 self.put("src/modular/windows/a", "a")
-                self.put(path, "shared")
-                self.commit()
+                if path == "src/modular/Windows/x":
+                    # The working tree may alias Windows and windows; stage the
+                    # exact spelling directly rather than letting git add fold it.
+                    self.git("config", "core.ignorecase", "true")
+                    self.git("add", "-A")
+                    blob = self.git("hash-object", "-w", "seed")
+                    self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+                    self.git("commit", "-qm", "fixture")
+                    names = self.git("ls-tree", "-r", "--name-only", "HEAD").splitlines()
+                    self.assertIn("src/modular/windows/a", names)
+                    self.assertIn(path, names)
+                else:
+                    self.put(path, "shared")
+                    self.commit()
                 self.assertFalse(self.decide(self.merge()))
 
     def test_identical_shared_edit_on_both_branches(self):
