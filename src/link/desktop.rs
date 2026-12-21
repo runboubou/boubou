@@ -236,12 +236,18 @@ impl Game {
         let app = self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
         let status = epoch.game.as_ref()?;
-        (epoch.version == 2
-            && epoch.welcome.text == Some(true)
-            && epoch.welcome.voice == Some(true)
-            && epoch.welcome.talk_key == Some(true)
-            && epoch.decision_gate == DecisionGate::Open)
+        epoch
+            .key_eligible(Instant::now())
             .then_some((app, status.at + STALE))
+    }
+
+    /// Take the sticky interruption of queued or already claimed key permission.
+    #[cfg(any(windows, test))]
+    pub(crate) fn take_key_reset(&mut self) -> bool {
+        self.link
+            .epoch
+            .as_mut()
+            .is_some_and(|epoch| epoch.key_matcher.take_invalidated())
     }
 
     #[cfg(any(windows, test))]

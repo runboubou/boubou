@@ -660,6 +660,11 @@ impl Link {
                     0
                 };
                 let paused = status.paused == Some(true);
+                #[cfg(any(windows, test))]
+                if epoch.guarded_promotion && (paused || epoch.key_welcome.is_some_and(|s| ack < s))
+                {
+                    epoch.reset_key();
+                }
                 if epoch.decision_gate == DecisionGate::WaitingForApp
                     && !paused
                     && epoch.welcome.decision_model == Some(DecisionStatus::Enabled)
@@ -1148,6 +1153,10 @@ impl Epoch {
     }
 
     fn write(&mut self, kind: Write, mut body: Value, out: &mut Out, now: Instant) {
+        #[cfg(any(windows, test))]
+        if kind == Write::Decision && self.guarded_promotion {
+            self.reset_key();
+        }
         let id = self.request_id();
         out.runner
             .push(if matches!(kind, Write::Session | Write::Decision) {
@@ -1174,6 +1183,10 @@ impl Epoch {
 
     /// Keep only the latest welcome, status and say per turn.
     fn queue(&mut self, body: Body) {
+        #[cfg(any(windows, test))]
+        if self.guarded_promotion && matches!(body, Body::Welcome(_)) {
+            self.key_matcher.fence();
+        }
         let replaces = |old: &Body| match (old, &body) {
             (Body::Say(old), Body::Say(new)) => old.turn == new.turn,
             (Body::Status(_), Body::Status(_)) | (Body::Welcome(_), Body::Welcome(_)) => true,
@@ -1363,6 +1376,14 @@ impl Epoch {
     }
 
     #[cfg(any(windows, test))]
+    fn reset_key(&mut self) {
+        self.key_matcher.fence();
+        if let Some(sample) = desktop::key::Sample::now() {
+            self.key_matcher.arm(sample);
+        }
+    }
+
+    #[cfg(any(windows, test))]
     fn key_eligible(&self, now: Instant) -> bool {
         self.guarded_promotion
             && self.talking
@@ -1372,7 +1393,10 @@ impl Epoch {
             && self.welcome.voice == Some(true)
             && self.welcome.talk_key == Some(true)
             && !self.configuring()
-            && self.decision_gate == DecisionGate::Open
+            && !self
+                .receipts
+                .iter()
+                .any(|receipt| receipt.kind == Write::Decision)
             && !self.promoting
             && self.provisional_welcome.is_none()
             && !self
@@ -1408,6 +1432,10 @@ impl Epoch {
     /// playback.
     fn see(&mut self, r#gen: u64, out: &mut Out, now: Instant) {
         if r#gen > self.r#gen {
+            #[cfg(any(windows, test))]
+            if self.guarded_promotion {
+                self.reset_key();
+            }
             self.r#gen = r#gen;
             out.silence = true;
             self.cancel(out, now);

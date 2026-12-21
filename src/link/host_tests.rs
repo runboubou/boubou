@@ -1924,6 +1924,57 @@ fn desktop_key_survives_welcome_delivery_before_writer_records_it() {
 }
 
 #[test]
+fn desktop_key_pause_resume_invalidates_queued_and_claimed_permission() {
+    let mailbox = Mailbox::new();
+    let (mut game, _host, s) = connected(&mailbox, true);
+    game.take_key_reset();
+    let now = Instant::now();
+    let wall = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let base = now - Duration::from_secs(1);
+    let wall_ms = wall.as_millis() as u64 - 1000;
+    let sample = |ms| desktop::key::Sample {
+        before: base + Duration::from_millis(ms),
+        after: base + Duration::from_millis(ms),
+        wall: Duration::from_millis(wall_ms + ms),
+    };
+    let matcher = &mut game.link.epoch.as_mut().unwrap().key_matcher;
+    assert!(matcher.arm(sample(0)));
+    assert!(matcher.report(wall_ms + 10, wall_ms + 30, sample(40)));
+    let press = base + Duration::from_millis(20);
+
+    let mut paused = status("k3h9x0qa", 4, s);
+    paused["v"] = json!(2);
+    paused["paused"] = json!(true);
+    let mut resumed = status("k3h9x0qa", 5, s);
+    resumed["v"] = json!(2);
+    game.link
+        .handle(Message::parse(&paused.to_string()).unwrap(), now);
+    game.link
+        .handle(Message::parse(&resumed.to_string()).unwrap(), now);
+
+    assert!(game.take_key_reset());
+    assert!(!game.take_key_reset());
+    assert_eq!(game.claim_talk_key(Some(press), press, None), None);
+    assert!(game.talk_until().is_some());
+}
+
+#[test]
+fn desktop_voice_does_not_depend_on_assistance_gate() {
+    let mailbox = Mailbox::new();
+    let (mut game, _host, _) = connected(&mailbox, true);
+    for gate in [DecisionGate::WaitingForFiles, DecisionGate::WaitingForApp] {
+        let epoch = game.link.epoch.as_mut().unwrap();
+        epoch.hello.decision_model = Some(DecisionRequest::Enabled);
+        epoch.welcome.decision_model = Some(DecisionStatus::Unavailable);
+        epoch.decision_gate = gate;
+        assert!(game.takes_speech());
+        assert!(game.talk_until().is_some());
+    }
+}
+
+#[test]
 fn desktop_key_requires_preceding_ack_and_is_consumed_once() {
     for status_first in [true, false] {
         let mailbox = Mailbox::new();
