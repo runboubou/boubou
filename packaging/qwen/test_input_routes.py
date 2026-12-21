@@ -1098,6 +1098,9 @@ async def check_interruptions(outcome):
 
         def _generate(self, chat, language, generation, context, config, response):
             name = response.instructions
+            if outcome == "link" and name == "normal":
+                prompt = chat.to_transformers_chat()[0]["content"]
+                assert voice["DECISION_TOOLS"] in prompt and voice["USER_TOOLS"] not in prompt
             log.append("model " + name)
             fields = dict(cancel_generation=generation, response=response, runtime_config=config)
             if name == "lookup":
@@ -1345,8 +1348,11 @@ async def check_interruptions(outcome):
         unit.handlers.pop()
 
         # A normal response with the same metadata still runs the model.
-        await send("session.update", session={"type": "realtime", "audio": {"output": {
+        await send("session.update", session={"type": "realtime", "decision_turns": True, "audio": {"output": {
             "voice": "Luna", "format": {"type": "audio/pcm", "rate": 24000}}}})
+        receipt, = await until("session.updated")
+        assert receipt["decision_turns_confirmed"] is True
+        await send("session.update", session={"type": "realtime", "tools": []})
         await until("session.updated")
         normal = await done(await create("normal", input=[message]), "completed")
         await done(await create("model error"), "failed")

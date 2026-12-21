@@ -273,6 +273,16 @@ The defaults are an empty list, `tool_choice: "auto"` and `decision_model: "disa
 
 Forced and named choices skip the decision model. A required choice needs a nonempty list. The named function must be in that list. Invalid combinations produce an error. An interrupted, invalid or incomplete call grants no permission to act.
 
+### Decision turns
+
+By default a spoken reply calls a tool only when the user's latest words ask for it. To let the model decide on its own whether to speak or propose an offered function, also after an app event, request native decision turns:
+
+```json
+{"type":"session.update","session":{"type":"realtime","decision_turns":true}}
+```
+
+Wait for `"decision_turns_confirmed":true` in `session.updated`. Older runners may echo the field without that receipt. Decision turns use native choice, so the runner rejects them together with `decision_model: "enabled"`. Request `false` to restore the default. A proposal still grants no permission: check it against your current state before acting. The [local game link](docs/link.md#decision-turns) uses the same field.
+
 ### Optional decision model
 
 For Realtime, the operator provisions the [separate package](packaging/qwen/README.md#optional-action-decisions) of about 600 MB with `boubou serve <model> --decision-model`. Discovery and API requests cannot download weights or supply a model path. The [local desktop link](docs/link.md#optional-decision-model) can prepare the component automatically for a connected app.

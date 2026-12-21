@@ -4,7 +4,7 @@
 use super::super::runner::{Cancelled, Owner};
 use super::super::turn::{Requirement, Runner, Sink, Talk, queue::Queue};
 use super::{Actions, Console, Floor, Guest, Output, Voice, plain};
-use crate::shared::link::{Game, Host, Ready, Shown, desktop::DesktopGroup};
+use crate::shared::link::{DeliveryStatus, Game, Host, Ready, Shown, desktop::DesktopGroup};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::io::Write;
@@ -178,6 +178,10 @@ impl Host for Loading {
 
     fn play(&mut self, _pcm: Vec<i16>) {}
 
+    fn playback_outcome(&mut self) -> DeliveryStatus {
+        DeliveryStatus::Failed
+    }
+
     fn silence(&mut self) -> Result<()> {
         Ok(())
     }
@@ -223,7 +227,15 @@ impl<S: Sink> Host for Desk<'_, S> {
 
     // The console loop checks the speaker after every pass and reports a lost one.
     fn playing(&self) -> bool {
-        !self.queue.idle(&*self.sink).unwrap_or(true)
+        !self.queue.idle(&*self.sink).unwrap_or(false) || self.sink.check().is_err()
+    }
+
+    fn playback_outcome(&mut self) -> DeliveryStatus {
+        if self.sink.available() {
+            DeliveryStatus::Completed
+        } else {
+            DeliveryStatus::TextOnly
+        }
     }
 
     fn play(&mut self, pcm: Vec<i16>) {

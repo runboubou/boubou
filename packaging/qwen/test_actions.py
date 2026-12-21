@@ -86,6 +86,23 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(getattr(self.service._state(self.service.register()).runtime_config,
                                   "_boubou_decider", None))
 
+    async def test_decision_turns_are_a_confirmed_native_session_choice(self):
+        receipt = await self.dispatch(decision_turns=True)
+        self.assertTrue(receipt.decision_turns_confirmed)
+        self.assertIs(self.cfg.session.decision_turns, True)
+        self.assertFalse(getattr(await self.dispatch(tools=[]), "decision_turns_confirmed", False))
+        self.assertEqual((await self.dispatch("response.create", decision_turns=False)).type, "error")
+        self.assertEqual((await self.dispatch(decision_model="enabled")).type, "error")
+        self.load.assert_not_called()
+        self.assertTrue((await self.dispatch(decision_turns=False)).decision_turns_confirmed)
+        self.assertTrue((await self.dispatch(decision_model="enabled")).decision_model_confirmed)
+        receipt = await self.dispatch(decision_turns=False)
+        self.assertTrue(receipt.decision_turns_confirmed)
+        self.assertFalse(getattr(receipt, "decision_model_confirmed", False))
+        self.assertIsNotNone(self.cfg._boubou_decider)
+        self.assertEqual((await self.dispatch(decision_turns=True, instructions="must not stick")).type, "error")
+        self.assertNotEqual(self.cfg.session.instructions, "must not stick")
+
     async def test_only_the_connection_retains_the_model(self):
         import gc
 
@@ -109,7 +126,8 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         for kind in ("session.update", "response.create"):
             for fields in ({"tools": [TALK, TALK]}, {"tools": [], "tool_choice": "required"},
                            {"tool_choice": NAMED}, {"tool_choice": "sometimes"},
-                           {"decision_model_confirmed": True}, {"decision_model": "named"}):
+                           {"decision_model_confirmed": True}, {"decision_model": "named"},
+                           {"decision_turns_confirmed": True}, {"decision_turns": "yes"}):
                 result = await self.dispatch(kind, **fields)
                 self.assertEqual((result.type, result.error.event_id), ("error", "control"))
         result = await self.dispatch("response.create", type="transcription", tools=[], tool_choice="required")
