@@ -3,7 +3,7 @@
 //! that game is in front. Anything unclear leaves typing only.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The name of each known game, and its programs that can take held speech, by
 /// the `game` of its `hello`. List only a program that runs nothing but that
@@ -67,11 +67,22 @@ impl Grant {
         self.state().talk.map(|(_, until)| until)
     }
 
-    /// Moves the end of the last grant, unless it was withdrawn.
-    pub(in crate::windows) fn extend(&self, end: Instant) {
-        if let Some((_, until)) = &mut self.state().talk {
-            *until = end;
+    /// Extends a live grant from the instant sampled under the lock.
+    pub(in crate::windows) fn extend_if_live(
+        &self,
+        allowance: Duration,
+        clock: impl FnOnce() -> Instant,
+    ) -> bool {
+        let mut state = self.state();
+        let Some((_, until)) = state.talk.as_mut() else {
+            return false;
+        };
+        let now = clock();
+        if now >= *until {
+            return false;
         }
+        *until = (*until).max(now + allowance);
+        true
     }
 
     /// Whether the talk key counts at `now`. `front` reads the path of the

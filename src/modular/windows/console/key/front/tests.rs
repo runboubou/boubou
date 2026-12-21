@@ -73,11 +73,26 @@ fn a_withdrawn_grant_is_not_extended() {
     let (grant, now) = granted(GAME);
     let until = now + SECOND;
     let allows = |at| grant.allows(at, || Some(PROGRAM));
-    grant.extend(until + SECOND);
+    assert!(grant.extend_if_live(SECOND + SECOND, || now));
     assert!(allows(until) && !allows(until + SECOND));
     grant.set(None);
-    grant.extend(until + SECOND);
+    assert!(!grant.extend_if_live(SECOND, || now));
     assert!(!allows(now));
+}
+
+#[test]
+fn extension_requires_a_live_grant_and_never_shortens_it() {
+    for elapsed in [SECOND, SECOND + Duration::from_millis(1)] {
+        let (grant, now) = granted(GAME);
+        assert!(!grant.extend_if_live(SECOND, || now + elapsed));
+        assert!(!grant.allows(now + SECOND, || Some(PROGRAM)));
+    }
+    let (grant, now) = granted(GAME);
+    assert!(grant.extend_if_live(Duration::ZERO, || now));
+    assert!(grant.allows(now + SECOND - Duration::from_millis(1), || Some(PROGRAM)));
+    assert!(grant.extend_if_live(SECOND, || now + Duration::from_millis(500)));
+    assert!(grant.allows(now + SECOND, || Some(PROGRAM)));
+    assert!(!grant.allows(now + SECOND + Duration::from_millis(500), || Some(PROGRAM)));
 }
 
 #[test]

@@ -41,7 +41,7 @@ pub(in crate::windows) struct Lazy<O, C, S> {
 
 impl<O, C, S> Lazy<O, C, S>
 where
-    O: FnMut() -> Result<Microphone<S>, MicError>,
+    O: FnMut() -> Result<Option<Microphone<S>>, MicError>,
     C: FnMut() -> Option<Result<(), MicError>>,
 {
     /// `open` runs on the thread that calls `tick`. That thread waits for it, while key edges and their times queue in `keys`.
@@ -166,15 +166,18 @@ where
 /// fails.
 fn connect<S>(
     keys: &mut Option<Keys>,
-    open: impl FnOnce() -> Result<Microphone<S>, MicError>,
-) -> Result<(S, Held<Live>), MicError> {
-    let Microphone {
+    open: impl FnOnce() -> Result<Option<Microphone<S>>, MicError>,
+) -> Result<Option<(S, Held<Live>)>, MicError> {
+    let Some(Microphone {
         stream,
         capture,
         anchor,
         rate,
         source,
-    } = open()?;
+    }) = open()?
+    else {
+        return Ok(None);
+    };
     let hold = Hold::new(source, &hold_config(rate)).map_err(|_| MicError::Storage)?;
     let feeder = Feeder::new(rate).map_err(|_| MicError::Storage)?;
     let mut keys = keys
@@ -182,12 +185,12 @@ fn connect<S>(
         .expect("the key waits while the microphone is closed");
     keys.stop_when_away();
     let live = Live::new(anchor, capture, keys, feeder).opened_by_press();
-    Ok((stream, Held::new(live, hold, source)))
+    Ok(Some((stream, Held::new(live, hold, source))))
 }
 
 impl<O, C, S> Voice for Lazy<O, C, S>
 where
-    O: FnMut() -> Result<Microphone<S>, MicError>,
+    O: FnMut() -> Result<Option<Microphone<S>>, MicError>,
     C: FnMut() -> Option<Result<(), MicError>>,
 {
     fn busy(&self) -> bool {
@@ -227,11 +230,15 @@ where
             }
             keys.drop_press();
             match connect(&mut self.cold, &mut self.open) {
-                Ok((stream, mut held)) => {
+                Ok(Some((stream, mut held))) => {
                     held.accept(runner, waiting.press)?;
                     self.warm = Some((stream, held));
                     self.unopened = None;
                     // Refresh the mailbox before applying anything queued during open.
+                    return Ok(cut.then_some(Output::Interrupted));
+                }
+                Ok(None) => {
+                    talk.release();
                     return Ok(cut.then_some(Output::Interrupted));
                 }
                 Err(error) => {

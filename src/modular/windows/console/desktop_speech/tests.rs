@@ -1,3 +1,4 @@
+use super::super::super::playback::PlaybackError;
 use super::super::super::turn::{FakeSink, Requirement, Runner, Script, queue::Queue};
 use super::super::clock::{Anchor, DEVICE_SLACK};
 use super::super::key::raw::{self, Reader, Report};
@@ -58,6 +59,7 @@ struct Linked {
     until: Option<Instant>,
     /// It has been told of a press, and not yet that the press is over.
     open: bool,
+    reports: Option<VecDeque<Instant>>,
 }
 
 impl Talk for Linked {
@@ -67,7 +69,10 @@ impl Talk for Linked {
         _: Instant,
         _: Option<Instant>,
     ) -> Option<Requirement> {
-        Some(Requirement::Local)
+        match &mut self.reports {
+            Some(reports) => reports.pop_front().map(Requirement::Observed),
+            None => Some(Requirement::Local),
+        }
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
@@ -107,31 +112,35 @@ struct Keyboard {
 
 impl Keyboard {
     fn read_until(&mut self, end: u64) {
-        let (link, grant) = self.started.as_ref().unwrap();
         let period = POLL.as_millis() as u64;
         while self.at + period <= end {
-            let previous = self.base + ms(self.at);
-            self.at += period;
-            let now = self.base + ms(self.at);
-            let front = || during(&self.front, self.at).then_some(PROGRAM);
-            let sample = Sample {
-                eligible: grant.allows(now, front),
-                away: !grant.allows(now, front),
-                down: during(&self.down, self.at),
-                skipped: 0,
-                checking_release: false,
-                pending: None,
-                up: if grant.allows(now, front) && !during(&self.down, self.at) {
-                    super::super::key::Up::Clean(now)
-                } else {
-                    super::super::key::Up::Unknown
-                },
-                before: now,
-                after: now,
-            };
-            let send = &mut |key| link.send(key);
-            assert!(self.gate.step(sample, Some(previous), send));
+            self.read_at(self.at + period);
         }
+    }
+
+    fn read_at(&mut self, at: u64) {
+        let (link, grant) = self.started.as_ref().unwrap();
+        let previous = self.base + ms(self.at);
+        self.at = at;
+        let now = self.base + ms(self.at);
+        let front = || during(&self.front, self.at).then_some(PROGRAM);
+        let sample = Sample {
+            eligible: grant.allows(now, front),
+            away: !grant.allows(now, front),
+            down: during(&self.down, self.at),
+            skipped: 0,
+            checking_release: false,
+            pending: None,
+            up: if grant.allows(now, front) && !during(&self.down, self.at) {
+                super::super::key::Up::Clean(now)
+            } else {
+                super::super::key::Up::Unknown
+            },
+            before: now,
+            after: now,
+        };
+        let send = &mut |key| link.send(key);
+        assert!(self.gate.step(sample, Some(previous), send));
     }
 }
 
@@ -146,10 +155,48 @@ fn microphone<S>(stream: S, capture: Arc<Capture>, base: Instant) -> Microphone<
     }
 }
 
+struct Speaker {
+    inner: FakeSink,
+    clock: Rc<Cell<Instant>>,
+    clear_at: Option<Instant>,
+}
+
+impl std::ops::Deref for Speaker {
+    type Target = FakeSink;
+    fn deref(&self) -> &FakeSink {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for Speaker {
+    fn deref_mut(&mut self) -> &mut FakeSink {
+        &mut self.inner
+    }
+}
+
+impl Sink for Speaker {
+    fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
+        self.inner.enqueue(pcm)
+    }
+    fn clear(&mut self) -> Result<(), PlaybackError> {
+        if let Some(at) = self.clear_at.take() {
+            self.clock.set(at);
+        }
+        self.inner.clear()
+    }
+    fn pending_samples(&self) -> Result<usize, PlaybackError> {
+        self.inner.pending_samples()
+    }
+    fn check(&self) -> Result<(), PlaybackError> {
+        self.inner.check()
+    }
+}
+
 /// The piece, with the key thread and the microphone played by the test. Stream time starts at
 /// `base` too.
 struct Rig {
     base: Instant,
+    clock: Rc<Cell<Instant>>,
     menu: Menu,
     keyboard: Rc<RefCell<Keyboard>>,
     opens: Rc<Cell<usize>>,
@@ -161,7 +208,7 @@ struct Rig {
     speech: Speech<()>,
     game: Linked,
     runner: Script,
-    sink: FakeSink,
+    sink: Speaker,
 }
 
 /// `opening` runs while the microphone opens.
@@ -199,6 +246,8 @@ fn rig_at(
     let menu = menu();
     let missing = Rc::new(Cell::new(false));
     let gone = Rc::clone(&missing);
+    let clock = Rc::new(Cell::new(base));
+    let now = Rc::clone(&clock);
     let speech = Speech::new(
         menu,
         false,
@@ -228,9 +277,11 @@ fn rig_at(
             Ok(microphone((), Arc::clone(&ring), base))
         },
         move || Some((!gone.get()).then_some(()).ok_or(MicError::NoDevice)),
+        move || now.get(),
     );
     Rig {
         base,
+        clock: Rc::clone(&clock),
         menu,
         keyboard,
         opens,
@@ -240,7 +291,11 @@ fn rig_at(
         speech,
         game: Linked::default(),
         runner: Script::default(),
-        sink: FakeSink::default(),
+        sink: Speaker {
+            inner: FakeSink::default(),
+            clock,
+            clear_at: None,
+        },
     }
 }
 
@@ -268,6 +323,7 @@ impl Rig {
     fn tick(&mut self, at: u64) {
         self.keyboard.borrow_mut().read_until(at);
         let now = self.base + ms(at);
+        self.clock.set(now);
         self.speech
             .tick(&mut self.game, &mut self.runner, &mut self.sink, now)
             .unwrap();
@@ -292,6 +348,120 @@ impl Rig {
     fn sent(&self) -> usize {
         self.runner.recordings.len()
     }
+}
+
+#[test]
+fn stalled_clear_cannot_revive_a_grant_or_reopen_the_same_press() {
+    for observed in [false, true] {
+        for clear_at in [1960, 1999, 2000, 2040] {
+            let mut r = rig(&[(1900, 2200), (2300, 2700)], &ALWAYS, |_| Ok(()));
+            in_front(&mut r.speech);
+            r.status(0);
+            r.tick(0);
+            if observed {
+                r.game.reports = Some(VecDeque::from([r.base + ms(1936)]));
+            }
+            r.sink.pending = 100;
+            r.sink.clear_at = Some(r.base + ms(clear_at));
+            r.tick(1960);
+            assert_eq!(r.sink.pending, 0);
+            let grant = Arc::clone(&r.speech.grant);
+            if clear_at < 2000 {
+                assert_eq!(r.opens.get(), 1);
+                assert!(r.speech.busy());
+                assert!(r.runner.expected.is_some());
+                assert!(grant.allows(r.base + ms(clear_at) + OPENING - ms(1), || Some(PROGRAM)));
+                assert!(!grant.allows(r.base + ms(clear_at) + OPENING, || Some(PROGRAM)));
+                continue;
+            }
+            assert_eq!(r.opens.get(), 0);
+            assert!(r.over());
+            assert!(r.runner.expected.is_none());
+            assert_eq!(r.sent(), 0);
+            assert!(!r.speech.stopped());
+            assert_eq!(says(r.menu), None);
+            assert!(r.speech.offers(GAME));
+            assert!(!grant.allows(r.base + ms(clear_at), || Some(PROGRAM)));
+
+            r.status(2044);
+            r.clock.set(r.base + ms(2044));
+            assert_eq!(
+                r.speech
+                    .tick(&mut r.game, &mut r.runner, &mut r.sink, r.clock.get())
+                    .unwrap(),
+                None
+            );
+            r.keyboard.borrow_mut().read_at(2044);
+            assert_eq!(
+                r.speech
+                    .tick(&mut r.game, &mut r.runner, &mut r.sink, r.clock.get())
+                    .unwrap(),
+                None
+            );
+            assert_eq!(r.opens.get(), 0);
+            r.tick(2200);
+            if observed {
+                r.game
+                    .reports
+                    .as_mut()
+                    .unwrap()
+                    .push_back(r.base + ms(2336));
+            }
+            r.tick(2360);
+            assert_eq!(r.opens.get(), 1);
+            r.record(2370, 2710);
+            r.tick(2710);
+            assert_eq!(r.sent(), 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn stalled_mailbox_report_does_not_open_a_microphone() {
+    use super::super::game::ObservedGame;
+    use crate::shared::link::DesktopKeyFixture;
+
+    let mut fixture = DesktopKeyFixture::new();
+    let base = fixture.base();
+    let mut r = rig_at(base, &[(100, 480)], &ALWAYS, |_| Ok(()));
+    in_front(&mut r.speech);
+    r.speech
+        .tick(
+            &mut ObservedGame(&mut fixture.game),
+            &mut r.runner,
+            &mut r.sink,
+            base,
+        )
+        .unwrap();
+    r.keyboard.borrow_mut().read_until(112);
+    r.clock.set(base + ms(112));
+    r.speech
+        .tick(
+            &mut ObservedGame(&mut fixture.game),
+            &mut r.runner,
+            &mut r.sink,
+            base + ms(112),
+        )
+        .unwrap();
+    fixture.key(32, 164);
+    r.sink.pending = 4500;
+    r.sink.clear_at = Some(fixture.game.talk_until().unwrap().1 + ms(40));
+    r.keyboard.borrow_mut().read_until(200);
+    r.clock.set(base + ms(200));
+    r.speech
+        .tick(
+            &mut ObservedGame(&mut fixture.game),
+            &mut r.runner,
+            &mut r.sink,
+            base + ms(200),
+        )
+        .unwrap();
+    assert_eq!(r.sink.pending, 0);
+    assert_eq!(r.opens.get(), 0);
+    assert!(r.runner.expected.is_none());
+    assert!(r.runner.recordings.is_empty());
+    assert!(!r.speech.stopped());
 }
 
 #[cfg(windows)]
@@ -336,6 +506,7 @@ fn desktop_mailbox_report_admits_only_the_matching_press() {
                 r.record(210, 500);
             }
             r.keyboard.borrow_mut().read_until(at);
+            r.clock.set(base + ms(at));
             r.speech
                 .tick(
                     &mut ObservedGame(&mut fixture.game),
@@ -455,6 +626,7 @@ fn raw_disagreement_requires_a_fresh_desktop_press() {
     read(116, Some(Report::Up));
     held.set(true);
     read(120, Some(Report::Down));
+    rig.clock.set(rig.base + ms(120));
     rig.speech
         .tick(
             &mut rig.game,
@@ -568,6 +740,7 @@ impl<R: Holds, S: Sink> Guest<R, S> for Steps {
             let mut game = Linked {
                 until: talks.then_some(now + ms(60_000)),
                 open: false,
+                reports: None,
             };
             voice.tick(&mut game, runner, sink, now)?;
         }
@@ -635,7 +808,14 @@ fn voice_is_offered_only_where_it_can_work() {
 
     let refused = |_, _| Err(io::Error::other("no window"));
     let menu = menu();
-    let mut speech = Speech::new(menu, false, refused, unopened, || Some(Ok(())));
+    let mut speech = Speech::new(
+        menu,
+        false,
+        refused,
+        unopened,
+        || Some(Ok(())),
+        Instant::now,
+    );
     in_front(&mut speech);
     assert!(speech.stopped() && !speech.offers(GAME));
     assert_eq!(says(menu), Some(VoiceOff::Failed));
@@ -648,7 +828,7 @@ fn voice_is_offered_only_where_it_can_work() {
             let _ = left.recv();
         }))
     };
-    let mut speech = Speech::new(menu, false, thread, unopened, || Some(Ok(())));
+    let mut speech = Speech::new(menu, false, thread, unopened, || Some(Ok(())), Instant::now);
     // Dropped before `speech`, which waits for the thread, if an assertion fails.
     let stay = stay;
     in_front(&mut speech);
@@ -700,6 +880,7 @@ fn denied(menu: Menu) -> Speech<()> {
         |_, _| panic!("started the key thread"),
         unopened,
         || Some(Ok(())),
+        Instant::now,
     )
 }
 
@@ -840,11 +1021,12 @@ fn voice_turns_off_only_if_windows_keeps_refusing_the_key() {
             let capture = Arc::new(Capture::new(RATE, 1).unwrap());
             Ok(microphone((), capture, Instant::now()))
         };
-        let mut speech = Speech::new(menu, false, thread, open, || Some(Ok(())));
+        let mut speech = Speech::new(menu, false, thread, open, || Some(Ok(())), Instant::now);
         soon(|| speech.offers(GAME));
         let mut game = Linked {
             until: Some(Instant::now() + ms(60_000)),
             open: false,
+            reports: None,
         };
         let (mut runner, mut sink) = (Script::default(), FakeSink::default());
         soon(|| {
@@ -983,12 +1165,14 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
             Ok(microphone(stream, capture, Instant::now()))
         },
         || Some(Ok(())),
+        Instant::now,
     );
     let (mut runner, mut sink) = (Script::default(), FakeSink::default());
     let until = Instant::now() + ms(60_000);
     let mut game = Linked {
         until: Some(until),
         open: false,
+        reports: None,
     };
     while !session.capturing.load(Ordering::SeqCst) {
         assert!(Instant::now() < until, "the microphone never opened");
