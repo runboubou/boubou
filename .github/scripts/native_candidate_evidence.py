@@ -85,10 +85,14 @@ def validate_artifact(artifact, *, artifact_id, name, zip_digest, run_id, checko
     positive(run_id, 'run id')
     positive(repository_id, 'repository id')
     sha(checkout_sha)
-    require(isinstance(zip_digest, str) and re.fullmatch(r'sha256:[0-9a-f]{64}', zip_digest), 'invalid ZIP digest')
+    # upload-artifact emits bare hex; the REST artifact resource prefixes it.
+    require(isinstance(zip_digest, str) and re.fullmatch(r'[0-9a-f]{64}', zip_digest), 'invalid producer ZIP digest')
     require(isinstance(name, str) and name, 'invalid artifact name')
     require(isinstance(artifact, dict) and artifact.get('id') == artifact_id and artifact.get('name') == name, 'artifact identity mismatch')
-    require(artifact.get('digest') == zip_digest, 'artifact ZIP digest mismatch')
+    rest_digest = artifact.get('digest')
+    require(isinstance(rest_digest, str) and re.fullmatch(r'sha256:[0-9a-f]{64}', rest_digest),
+            'invalid REST ZIP digest')
+    require(rest_digest[7:] == zip_digest, 'artifact ZIP digest mismatch')
     size = positive(artifact.get('size_in_bytes'), 'artifact size')
     require(artifact.get('expired') is False, 'artifact expired or expiry unknown')
     workflow_run = artifact.get('workflow_run')
@@ -105,7 +109,7 @@ def validate_artifact(artifact, *, artifact_id, name, zip_digest, run_id, checko
         require(expires > now, 'artifact expired')
     except (ValueError, OverflowError) as exc:
         raise EvidenceError('invalid artifact expiry') from exc
-    return {'id': artifact_id, 'name': name, 'zip_digest': zip_digest,
+    return {'id': artifact_id, 'name': name, 'zip_digest': rest_digest,
             'size': size, 'expires_at': expiry}
 
 

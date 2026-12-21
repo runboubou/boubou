@@ -11,7 +11,9 @@ import native_candidate_evidence as e
 
 SHA = 'a' * 40
 TIP = 'b' * 40
-ZIP = 'sha256:' + 'c' * 64
+# upload-artifact output is bare hex; the REST artifact digest has a sha256: prefix.
+PRODUCER_ZIP = 'c' * 64
+ZIP = 'sha256:' + PRODUCER_ZIP
 NOW = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
 SHARDS = json.dumps(['qwen:one ' + e.POCKET, 'qwen:two'])
 
@@ -79,9 +81,18 @@ class EvidenceTests(unittest.TestCase):
         artifact = {'id': 7, 'name': 'boubou-native-cli', 'digest': ZIP, 'size_in_bytes': 123,
                     'expired': False, 'expires_at': '2026-01-02T00:00:00Z',
                     'workflow_run': {'id': 10, 'head_sha': SHA, 'repository_id': 20, 'head_repository_id': 20}}
-        args = dict(artifact_id=7, name='boubou-native-cli', zip_digest=ZIP, run_id=10,
+        args = dict(artifact_id=7, name='boubou-native-cli', zip_digest=PRODUCER_ZIP, run_id=10,
                     checkout_sha=SHA, repository_id=20, now=NOW)
-        self.assertEqual(e.validate_artifact(artifact, **args)['size'], 123)
+        result = e.validate_artifact(artifact, **args)
+        self.assertEqual(result['size'], 123)
+        self.assertEqual(result['zip_digest'], ZIP)
+        for value in (ZIP, 'sha512:' + PRODUCER_ZIP, PRODUCER_ZIP[:-1], PRODUCER_ZIP + 'c',
+                      'd' * 64, None):
+            with self.subTest(producer_digest=value), self.assertRaises(e.EvidenceError):
+                e.validate_artifact(artifact, **dict(args, zip_digest=value))
+        for value in (PRODUCER_ZIP, 'sha512:' + PRODUCER_ZIP, ZIP[:-1], ZIP + 'c', None):
+            with self.subTest(rest_digest=value), self.assertRaises(e.EvidenceError):
+                e.validate_artifact(dict(artifact, digest=value), **args)
         for field, value in [('id', 8), ('name', 'wrong'), ('digest', 'sha256:' + 'd' * 64),
                              ('expired', True), ('expires_at', '2025-01-01T00:00:00Z'), ('size_in_bytes', 0)]:
             with self.subTest(field=field), self.assertRaises(e.EvidenceError):
@@ -126,7 +137,7 @@ class AssemblyTests(unittest.TestCase):
         config = {'version': version, 'tag': 'v' + version, 'format': 'native', 'shards': SHARDS,
                   'reused': 'false', 'archives': str(fixture.archives),
                   'linux_binary_sha256': native.smoke.sha256(fixture.linux / 'boubou'),
-                  'artifacts': {key: {'id': i, 'digest': ZIP}
+                  'artifacts': {key: {'id': i, 'digest': PRODUCER_ZIP}
                                 for i, key in enumerate(('linux', 'native', 'runner'), 20)},
                   'platforms': {}}
         for platform, source in [('darwin-arm64', fixture.qwen), ('linux-x64', fixture.linux / 'qwen')]:
