@@ -960,6 +960,8 @@ def order_replies(unit, link_line=None):
                 raise RuntimeError("The response was cancelled.")
 
         def read_in_steps(*args, **kwargs):
+            if threading.current_thread() is not model_thread:
+                return read(*args, **kwargs)  # Another unit's reply. Each unit wraps this function.
             # A step of mlx-lm's default 2,048 tokens can take 5 seconds on an M2 Pro. A cancelled
             # prompt that is read to its end can outlast the cleanup timer, which stops the runner.
             return read(*args, prompt_progress_callback=stop_if_cancelled, prefill_step_size=512, **kwargs)

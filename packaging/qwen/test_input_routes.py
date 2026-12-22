@@ -4,7 +4,7 @@ import asyncio
 import base64
 import runpy
 import sys
-from itertools import permutations
+from itertools import permutations, product
 from queue import Queue
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -752,6 +752,7 @@ def check_provider(voice):
     with (patch.object(language_model, "MLXLockContext", lock, create=True),
           patch.object(language_model, "mlx_stream_generate", tokens, create=True),
           patch("torch.mps.empty_cache")):
+        _, run_first = wire(MLX, backend="mlx")
         model, run = wire(MLX, backend="mlx")
         for interrupt in (True, False):
             *parts, end = run()
@@ -777,7 +778,7 @@ def check_provider(voice):
         *_, end = run(tools=[lookup], tool_choice="required")
         assert end.error and [messages[-1]["content"] for messages in sent] == [""]
         # A cancel while the prompt is read stops at the next step. The next reply does not wait for the rest.
-        for options in ({}, dict(tools=[lookup], tool_choice="required")):
+        for run, options in product((run_first, run), ({}, dict(tools=[lookup], tool_choice="required"))):
             started.clear()
             cancel_prompt = True
             with patch.object(voice["actions"], "mlx_keys", return_value=None):
