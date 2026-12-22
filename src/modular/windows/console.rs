@@ -464,7 +464,7 @@ pub(crate) fn serve(
                 Ok(())
             },
             || {
-                owner.start(root, index, pin, true, cancel.clone())?;
+                owner.start(root, index, pin, true, true, cancel.clone())?;
                 owner.connect(Duration::from_secs(300))
             },
         );
@@ -578,7 +578,7 @@ fn host<W: Write>(
     };
     let mut answer = || game.wait(&mut *out);
     beside(&stop, &mut answer, || {
-        owner.start(root, index, pin, linked, stop.clone())
+        owner.start(root, index, pin, linked, false, stop.clone())
     })?;
     // Look for the output device before the long model load.
     let mut speaker = None::<Speaker>;

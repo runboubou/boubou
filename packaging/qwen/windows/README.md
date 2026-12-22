@@ -339,12 +339,17 @@ through a real mailbox folder before the session opens. One case replaces the se
 The same host starts a fresh session after each failure. The unrelated control process must survive every case.
 
 The verified owner creates a fresh DXGI inventory before each runner launch.
+It skips cards older than RTX 20 (compute capability 7.5), which the model
+server has no code for. `nvcuda.dll` names the capability. A card that it does
+not list is chosen only when no listed card can run T1.
 It chooses NVIDIA hardware by exact dedicated video memory bytes, breaking
 ties by the smaller unsigned LUID. It requires a complete, current inventory
 and confirms exactly one physical adapter per candidate through
 [the Windows physical adapter count query](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ne-d3dkmthk-_kmtqueryadapterinfotype).
 The selected LUID and node zero go through the private handoff. Startup
 stops on an invalid candidate, a linked adapter, or a stale inventory.
+The desktop app also requires 7,680 MiB of video memory and driver 616.92 on
+the chosen card, and its menu says which one is missing. `boubou run` does not.
 
 Debug builds skip this search when `BOUBOU_TEST_CARD` is set, but still verify
 the files first. The [desktop check](../../../.github/scripts/check_windows_desktop.py)

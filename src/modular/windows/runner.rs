@@ -161,16 +161,18 @@ impl Owner {
 
     /// Verify and send one handoff. The same cancellation flag covers hashing
     /// and model startup without installing a terminal or process-wide handler.
+    /// `floors` refuses a card with too little memory or an old driver.
     pub(crate) fn start(
         &mut self,
         root: &Path,
         index: &Path,
         pin: &str,
         link: bool,
+        floors: bool,
         cancelled: Arc<AtomicBool>,
     ) -> Result<()> {
         self.start_with(root, index, pin, link, cancelled.clone(), || {
-            adapter::select(&|| check_startup(&cancelled))
+            adapter::select(floors, &|| check_startup(&cancelled))
         })
     }
 

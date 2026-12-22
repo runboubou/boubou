@@ -2,7 +2,7 @@
 //! for its menu.
 
 use super::mic::MicError;
-use crate::windows::{adapter::NoCard, playback::PlaybackError, verify::Unverified};
+use crate::windows::{adapter::Unfit, playback::PlaybackError, verify::Unverified};
 
 /// Games get no answer until the person does something about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +15,12 @@ pub(crate) enum Trouble {
     Files,
     /// No NVIDIA card was found.
     Card,
+    /// No card is new enough.
+    OldCard,
+    /// The card has too little memory.
+    Memory,
+    /// The card's driver is too old.
+    Driver,
     /// The sound output was lost during a game.
     Sound,
     /// Anything else: the runner, lock file, game folder, mailbox or playback failed.
@@ -28,6 +34,9 @@ impl Trouble {
             Self::Occupied => "Another BouBou is answering games.",
             Self::Files => "BouBou could not verify its runner files.",
             Self::Card => "BouBou found no NVIDIA graphics card.",
+            Self::OldCard => "BouBou cannot run on this graphics card.",
+            Self::Memory => "This graphics card has too little memory.",
+            Self::Driver => "The NVIDIA driver is too old.",
             Self::Sound => "The sound output stopped or changed.",
             Self::Failed => "BouBou stopped answering games.",
         }
@@ -40,6 +49,8 @@ impl Trouble {
             Self::Occupied => "Quit the other copy, then try again.",
             Self::Files => "Reinstall them, then try again.",
             Self::Card => "If you have one, install its driver, then try again.",
+            Self::OldCard | Self::Memory => "It needs an NVIDIA RTX card with 8 GB or more.",
+            Self::Driver => "Install version 616.92 or later, then try again.",
             Self::Sound => "Check your speakers or headset, then try again.",
             Self::Failed => "Try again, or quit BouBou and start it again.",
         }
@@ -56,8 +67,13 @@ impl From<anyhow::Error> for Trouble {
     fn from(error: anyhow::Error) -> Self {
         if error.is::<Unverified>() {
             Self::Files
-        } else if error.is::<NoCard>() {
-            Self::Card
+        } else if let Some(unfit) = error.downcast_ref() {
+            match unfit {
+                Unfit::Missing => Self::Card,
+                Unfit::TooOld => Self::OldCard,
+                Unfit::Memory => Self::Memory,
+                Unfit::Driver => Self::Driver,
+            }
         } else if let Some(PlaybackError::OutputLost) = error.downcast_ref() {
             Self::Sound
         } else {
@@ -130,15 +146,18 @@ impl From<MicError> for VoiceOff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows::{adapter::select_luid, turn::playback, verify::runner_until};
+    use crate::windows::{adapter::select_card, turn::playback, verify::runner_until};
     use anyhow::{Result, anyhow, bail};
     use std::{collections::HashSet, path::Path};
 
-    const TROUBLES: [Trouble; 6] = [
+    const TROUBLES: [Trouble; 9] = [
         Trouble::Options,
         Trouble::Occupied,
         Trouble::Files,
         Trouble::Card,
+        Trouble::OldCard,
+        Trouble::Memory,
+        Trouble::Driver,
         Trouble::Sound,
         Trouble::Failed,
     ];
@@ -195,7 +214,7 @@ mod tests {
         let absent = Path::new("absent");
         let files = |pin: &str, check| runner_until(absent, absent, pin, check).unwrap_err();
         let card =
-            |current, check: Check| select_luid(&[], |_| Ok(1), || current, &check).unwrap_err();
+            |current, check: Check| select_card(&[], |_| Ok(1), || current, &check).unwrap_err();
         let digest = "0".repeat(64);
         for (error, trouble) in [
             (files(&digest, go), Trouble::Files),
@@ -206,6 +225,9 @@ mod tests {
             // A card may have come or gone meanwhile.
             (card(false, go), Trouble::Failed),
             (card(true, cancelled), Trouble::Failed),
+            (Unfit::TooOld.into(), Trouble::OldCard),
+            (Unfit::Memory.into(), Trouble::Memory),
+            (Unfit::Driver.into(), Trouble::Driver),
             (playback(PlaybackError::OutputLost), Trouble::Sound),
             (playback(PlaybackError::OutputUnavailable), Trouble::Failed),
             (playback(PlaybackError::QueueFull), Trouble::Failed),

@@ -320,6 +320,7 @@ fn cancelled_start_does_not_read_an_index_or_claim_a_runner() {
         Path::new("absent"),
         "",
         false,
+        false,
         Arc::new(AtomicBool::new(true)),
     );
     assert_eq!(result.unwrap_err().to_string(), "T1 startup cancelled.");
@@ -1072,13 +1073,15 @@ impl FixtureGame {
 }
 
 fn fixture_adapter(name: &str, current: bool) -> Result<Adapter> {
-    use adapter::{Descriptor, Luid, select_luid};
+    use adapter::{Descriptor, Luid, select_card};
 
     let first = Descriptor {
         luid: Luid(i32::MIN, 77),
         vendor: 0x10de,
         flags: 0,
         dedicated_bytes: 8 << 30,
+        capability: None,
+        driver: 0,
     };
     let second = Descriptor {
         luid: Luid(-1, 77),
@@ -1096,8 +1099,11 @@ fn fixture_adapter(name: &str, current: bool) -> Result<Adapter> {
         ],
         _ => return Adapter::new((1 << 63) + 42, 31),
     };
-    let luid = select_luid(&snapshot, |_| Ok(1), || current, &|| Ok(()))?;
-    Adapter::new(luid, 0)
+    let card = select_card(&snapshot, |_| Ok(1), || current, &|| Ok(()))?;
+    Adapter::new(
+        (u64::from(card.luid.0 as u32) << 32) | u64::from(card.luid.1),
+        0,
+    )
 }
 
 // The Python driver observes both processes from outside the host and kills
@@ -1266,6 +1272,7 @@ fn selected_gpu_realtime() -> Result<()> {
         Path::new(&root),
         Path::new(&index),
         &pin,
+        false,
         false,
         Arc::default(),
     )?;

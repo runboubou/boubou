@@ -1,23 +1,44 @@
 //! Select one physical NVIDIA GPU from a fresh DXGI inventory.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::cmp::Reverse;
 
 const NVIDIA: u32 = 0x10de;
 const REMOTE: u32 = 1;
 const SOFTWARE: u32 = 2;
 
-/// Windows lists no NVIDIA adapter. A card without a working driver looks the same.
-#[derive(Debug)]
-pub(super) struct NoCard;
+/// The CUDA compute capability of RTX 20 cards. The model server has no code for older ones.
+const OLDEST: (i32, i32) = (7, 5);
+/// Cards sold with 8 GB report 7,949 MiB or more, and cards with 6 GB about 6,009 MiB (#554).
+const LEAST_MEMORY: u64 = 7_680 << 20;
+/// 616.92, the oldest Windows driver that T1 has run on (#554).
+const OLDEST_DRIVER: u32 = 61_692;
 
-impl std::fmt::Display for NoCard {
+/// Why T1 cannot use this computer's graphics card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Unfit {
+    /// Windows lists no NVIDIA adapter. A card without a working driver looks the same.
+    Missing,
+    /// Every NVIDIA card is older than RTX 20. No driver helps.
+    TooOld,
+    Memory,
+    Driver,
+}
+
+impl std::fmt::Display for Unfit {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("No eligible NVIDIA hardware for T1.")
+        formatter.write_str(match self {
+            Self::Missing => "No eligible NVIDIA hardware for T1.",
+            Self::TooOld => "T1 needs an RTX 20 or newer NVIDIA card.",
+            Self::Memory => "T1 needs an NVIDIA card with 8 GB of video memory.",
+            Self::Driver => "T1 needs NVIDIA driver 616.92 or later.",
+        })
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl std::error::Error for Unfit {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Luid(pub(super) i32, pub(super) u32);
 
 impl Luid {
@@ -26,12 +47,31 @@ impl Luid {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Descriptor {
     pub(super) luid: Luid,
     pub(super) vendor: u32,
     pub(super) flags: u32,
     pub(super) dedicated_bytes: u64,
+    /// Unknown if CUDA does not list the card. It is then used only when no other card will do.
+    pub(super) capability: Option<(i32, i32)>,
+    /// 616.92 is 61692, and 0 means that no working driver answered.
+    pub(super) driver: u32,
+}
+
+impl Descriptor {
+    /// What the desktop app requires of the chosen card. A developer may try less.
+    fn check_floors(&self) -> Result<()> {
+        ensure!(self.dedicated_bytes >= LEAST_MEMORY, Unfit::Memory);
+        ensure!(self.driver >= OLDEST_DRIVER, Unfit::Driver);
+        Ok(())
+    }
+}
+
+/// Windows calls NVIDIA's 616.92 "32.0.16.1692": its last five digits are the version.
+fn driver_version(windows: i64) -> u32 {
+    let (third, fourth) = ((windows >> 16) as u16, windows as u16);
+    (u32::from(third) * 10_000 + u32::from(fourth)) % 100_000
 }
 
 fn enumerate(
@@ -49,13 +89,13 @@ fn enumerate(
     anyhow::bail!("Cannot enumerate T1 adapters.")
 }
 
-pub(super) fn select_luid(
+pub(super) fn select_card(
     snapshot: &[Descriptor],
     mut physical_count: impl FnMut(Luid) -> Result<u32>,
     current: impl FnOnce() -> bool,
     check: &impl Fn() -> Result<()>,
-) -> Result<u64> {
-    let mut best = None;
+) -> Result<Descriptor> {
+    let mut best: Result<&Descriptor, Unfit> = Err(Unfit::Missing);
     for descriptor in snapshot {
         check()?;
         if descriptor.vendor != NVIDIA || descriptor.flags & (REMOTE | SOFTWARE) != 0 {
@@ -80,11 +120,26 @@ pub(super) fn select_luid(
             physical_count(descriptor.luid)? == 1,
             "Unsupported T1 adapter topology."
         );
-        best = best.max(Some((descriptor.dedicated_bytes, Reverse(luid))));
+        if descriptor.capability.is_some_and(|found| found < OLDEST) {
+            best = best.or(Err(Unfit::TooOld));
+            continue;
+        }
+        // The new driver may not list an old card, so one that CUDA knows goes first.
+        let rank = |card: &Descriptor| {
+            (
+                card.capability.is_some(),
+                card.dedicated_bytes,
+                Reverse(card.luid.unsigned()),
+            )
+        };
+        if best.is_ok_and(|best| rank(best) > rank(descriptor)) {
+            continue;
+        }
+        best = Ok(descriptor);
     }
     check()?;
     ensure!(current(), "The T1 adapter inventory changed.");
-    best.map(|(_, Reverse(luid))| luid).context(NoCard)
+    Ok(*best?)
 }
 
 #[cfg(windows)]
@@ -103,9 +158,11 @@ mod native {
         Win32::{
             Foundation::{LUID, NTSTATUS, STATUS_SUCCESS},
             Graphics::Dxgi::{
-                CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
+                CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ERROR_NOT_FOUND, IDXGIDevice,
+                IDXGIFactory1,
             },
         },
+        core::Interface,
     };
 
     impl From<DXGI_ADAPTER_DESC1> for Descriptor {
@@ -115,6 +172,8 @@ mod native {
                 vendor: desc.VendorId,
                 flags: desc.Flags,
                 dedicated_bytes: desc.DedicatedVideoMemory as u64,
+                capability: None,
+                driver: 0,
             }
         }
     }
@@ -133,9 +192,14 @@ mod native {
             Err(_) => anyhow::bail!("Cannot enumerate T1 adapters."),
         };
         // SAFETY: the adapter is live and the binding provides the output buffer.
-        unsafe { adapter.GetDesc1() }
-            .map(|desc| Some(desc.into()))
-            .map_err(|_| anyhow::anyhow!("Cannot read a T1 adapter descriptor."))
+        let description = unsafe { adapter.GetDesc1() }
+            .map_err(|_| anyhow::anyhow!("Cannot read a T1 adapter descriptor."))?;
+        // SAFETY: the adapter and the interface name are live. A card without a working driver fails.
+        let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) };
+        Ok(Some(Descriptor {
+            driver: driver.map_or(0, driver_version),
+            ..description.into()
+        }))
     }
 
     fn physical_count(
@@ -170,7 +234,11 @@ mod native {
         Ok(count.Count)
     }
 
-    pub(in crate::windows) fn select(check: &impl Fn() -> Result<()>) -> Result<Adapter> {
+    /// `floors` also requires enough video memory and a new enough driver.
+    pub(in crate::windows) fn select(
+        floors: bool,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Adapter> {
         check()?;
         // Lets CI start a stand-in runner on a machine without an NVIDIA card.
         #[cfg(debug_assertions)]
@@ -178,8 +246,15 @@ mod native {
             return Adapter::new(1, 0);
         }
         let factory = factory()?;
-        let snapshot = enumerate(|index| descriptor(&factory, index), check)?;
-        let luid = select_luid(
+        let mut snapshot = enumerate(|index| descriptor(&factory, index), check)?;
+        if snapshot.iter().any(|card| card.vendor == NVIDIA) {
+            let capabilities = cuda::capabilities();
+            for card in &mut snapshot {
+                card.capability = capabilities.get(&card.luid.unsigned()).copied();
+            }
+        }
+        check()?;
+        let card = select_card(
             &snapshot,
             |luid| {
                 physical_count(
@@ -196,7 +271,99 @@ mod native {
             || unsafe { factory.IsCurrent() }.as_bool(),
             check,
         )?;
-        Adapter::new(luid, 0)
+        if floors {
+            card.check_floors()?;
+        }
+        Adapter::new(card.luid.unsigned(), 0)
+    }
+
+    /// Asks the installed NVIDIA driver, as cuda_device.py does in the runner.
+    mod cuda {
+        use std::{
+            collections::HashMap,
+            ffi::{CStr, c_char, c_int, c_uint},
+        };
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+
+        const MAJOR: c_int = 75;
+        const MINOR: c_int = 76;
+
+        /// The compute capability of each card by its LUID. Empty without a usable driver.
+        pub(super) fn capabilities() -> HashMap<u64, (i32, i32)> {
+            read().unwrap_or_default()
+        }
+
+        fn read() -> Option<HashMap<u64, (i32, i32)>> {
+            let name: Vec<u16> = "nvcuda.dll\0".encode_utf16().collect();
+            // The library stays loaded, because the driver may keep threads of its own.
+            // SAFETY: the name ends with NUL, and only the system directory is searched.
+            let library = unsafe {
+                LoadLibraryExW(
+                    name.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            if library.is_null() {
+                return None;
+            }
+            let find = |name: &CStr| {
+                // SAFETY: the library is loaded and the name ends with NUL.
+                unsafe { GetProcAddress(library, name.as_ptr().cast()) }
+            };
+            // SAFETY: these are the signatures in NVIDIA's cuda.h.
+            let (init, count, get, luid, attribute) = unsafe {
+                use std::mem::transmute;
+                type Proc = unsafe extern "system" fn() -> isize;
+                (
+                    transmute::<Proc, unsafe extern "system" fn(c_uint) -> c_int>(find(c"cuInit")?),
+                    transmute::<Proc, unsafe extern "system" fn(*mut c_int) -> c_int>(find(
+                        c"cuDeviceGetCount",
+                    )?),
+                    transmute::<Proc, unsafe extern "system" fn(*mut c_int, c_int) -> c_int>(find(
+                        c"cuDeviceGet",
+                    )?),
+                    transmute::<
+                        Proc,
+                        unsafe extern "system" fn(*mut c_char, *mut c_uint, c_int) -> c_int,
+                    >(find(c"cuDeviceGetLuid")?),
+                    transmute::<Proc, unsafe extern "system" fn(*mut c_int, c_int, c_int) -> c_int>(
+                        find(c"cuDeviceGetAttribute")?,
+                    ),
+                )
+            };
+            let mut devices = 0;
+            // SAFETY: the output is live, and cuInit comes first.
+            if unsafe { init(0) != 0 || count(&mut devices) != 0 } {
+                return None;
+            }
+            let mut found = HashMap::new();
+            for ordinal in 0..devices {
+                let (mut device, mut nodes, mut major, mut minor) = (0, 0, 0, 0);
+                let mut bytes = [0u8; 8];
+                // SAFETY: every output is live, and a LUID has eight bytes.
+                let failed = unsafe {
+                    get(&mut device, ordinal) != 0
+                        || luid(bytes.as_mut_ptr().cast(), &mut nodes, device) != 0
+                        || attribute(&mut major, MAJOR, device) != 0
+                        || attribute(&mut minor, MINOR, device) != 0
+                };
+                if !failed {
+                    // Windows stores LowPart first.
+                    found.insert(u64::from_le_bytes(bytes), (major, minor));
+                }
+            }
+            Some(found)
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn asking_is_safe_with_and_without_a_driver() {
+            // CI has no NVIDIA driver, so only a PC with a card checks the values.
+            assert!(capabilities().values().all(|found| *found >= (1, 0)));
+        }
     }
 
     #[cfg(test)]
@@ -241,10 +408,8 @@ mod native {
             next.DedicatedSystemMemory = usize::MAX;
             next.SharedSystemMemory = usize::MAX;
             let inventory = [next.into(), first.into()];
-            assert_eq!(
-                select_luid(&inventory, |_| Ok(1), || true, &|| Ok(())).unwrap(),
-                0xffff_ffff_0000_002a
-            );
+            let card = select_card(&inventory, |_| Ok(1), || true, &|| Ok(())).unwrap();
+            assert_eq!(card.luid.unsigned(), 0xffff_ffff_0000_002a);
         }
 
         #[test]
@@ -322,11 +487,68 @@ mod tests {
             vendor: NVIDIA,
             flags: 0,
             dedicated_bytes,
+            capability: Some((12, 0)),
+            driver: OLDEST_DRIVER,
         }
     }
 
     fn rank(snapshot: &[Descriptor]) -> Result<u64> {
-        select_luid(snapshot, |_| Ok(1), || true, &|| Ok(()))
+        select_card(snapshot, |_| Ok(1), || true, &|| Ok(())).map(|card| card.luid.unsigned())
+    }
+
+    #[test]
+    fn a_card_that_t1_cannot_run_on_never_wins() {
+        let card = |low, gib: u64, capability| Descriptor {
+            capability,
+            ..nvidia(0, low, gib << 30)
+        };
+        let (gtx_1080_ti, rtx_2070) = (card(1, 11, Some((6, 1))), card(2, 8, Some((7, 5))));
+        assert_eq!(rank(&[gtx_1080_ti, rtx_2070]).unwrap(), 2);
+        assert_eq!(rank(&[rtx_2070, gtx_1080_ti]).unwrap(), 2);
+        // The driver that an RTX card needs may not list the older one at all.
+        let unlisted = card(3, 11, None);
+        assert_eq!(rank(&[unlisted, rtx_2070]).unwrap(), 2);
+        assert_eq!(rank(&[rtx_2070, unlisted]).unwrap(), 2);
+        assert_eq!(rank(&[gtx_1080_ti, unlisted]).unwrap(), 3);
+        for (cards, why) in [
+            (vec![], Unfit::Missing),
+            (vec![gtx_1080_ti], Unfit::TooOld),
+            (vec![card(1, 32, Some((7, 0)))], Unfit::TooOld),
+        ] {
+            assert_eq!(rank(&cards).unwrap_err().downcast::<Unfit>().unwrap(), why);
+        }
+    }
+
+    #[test]
+    fn the_desktop_requires_memory_before_a_driver() {
+        let check = |mib: u64, driver| {
+            let card = Descriptor {
+                driver,
+                ..nvidia(0, 1, mib << 20)
+            };
+            card.check_floors()
+                .map_err(|error| error.downcast::<Unfit>().unwrap())
+        };
+        assert_eq!(check(7_680, 61_692), Ok(()));
+        assert_eq!(check(7_949, 61_714), Ok(()));
+        assert_eq!(check(7_679, 0), Err(Unfit::Memory));
+        assert_eq!(check(6_009, 61_714), Err(Unfit::Memory));
+        for driver in [0, 59_584, 61_691] {
+            assert_eq!(check(8_188, driver), Err(Unfit::Driver));
+        }
+    }
+
+    #[test]
+    fn reads_nvidias_version_from_the_one_windows_shows() {
+        for (parts, version) in [
+            ([32, 0, 16, 1692], 61_692),
+            ([32, 0, 16, 1714], 61_714),
+            ([32, 0, 15, 9584], 59_584),
+            ([31, 0, 15, 3623], 53_623),
+        ] {
+            let windows = parts.iter().fold(0, |all, part| (all << 16) | part);
+            assert_eq!(driver_version(windows), version, "{parts:?}");
+        }
     }
 
     #[test]
@@ -436,7 +658,7 @@ mod tests {
     fn requires_topology_for_even_the_smallest_candidate_and_checks_final_freshness() {
         let inventory = [nvidia(0, 1, 99), nvidia(0, 2, 1)];
         for count in [0, 2, 32] {
-            let error = select_luid(
+            let error = select_card(
                 &inventory,
                 |luid| Ok(if luid.1 == 2 { count } else { 1 }),
                 || true,
@@ -454,7 +676,7 @@ mod tests {
             validated.set(validated.get() + 1);
             Ok(1)
         };
-        let error = select_luid(&inventory, count, current, &|| Ok(())).unwrap_err();
+        let error = select_card(&inventory, count, current, &|| Ok(())).unwrap_err();
         assert_eq!(format!("{error:#}"), "The T1 adapter inventory changed.");
     }
 
