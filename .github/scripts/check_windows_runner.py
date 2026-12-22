@@ -361,6 +361,9 @@ def serve(sock, stop, **options):
     handle, pid = map(int, (case.parent / "sentinel").read_text().split())
     assert ctypes.windll.kernel32.GetProcessId(ctypes.c_void_p(handle)) != pid
     assert not os.environ.get("PATH") and Path(os.environ["USERPROFILE"]) == Path.cwd()
+    # The driver's compiled GPU code must outlive the work folder.
+    cache = Path(os.environ["CUDA_CACHE_PATH"])
+    assert cache.parts[-2:] == ("BouBou", "cuda-cache") and not cache.is_relative_to(Path.cwd())
     assert not set(os.environ).intersection(("BOUBOU_TEST_PIN", "PYTHONPATH", "OPENAI_API_KEY", "CUDA_VISIBLE_DEVICES"))
     if case.name in ("session-assistance", "session-replaced"):
         directory = Path(os.environ.pop("BOUBOU_DECISION_MODEL"))

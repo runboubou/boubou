@@ -150,6 +150,28 @@ fn glibc_version() -> Result<(u32, u32, u32)> {
     anyhow::bail!("glibc is only available on Linux")
 }
 
+/// Each card's compute capability, such as "8.6", on its own line. Empty without nvidia-smi, and
+/// when the person chose cards for CUDA, because nvidia-smi can number them differently.
+fn compute_capabilities() -> String {
+    if env::var_os("CUDA_VISIBLE_DEVICES").is_some() {
+        return String::new();
+    }
+    Command::new("nvidia-smi")
+        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// llama.cpp ships ready GPU code from compute capability 8.6 (RTX 30) on. The driver compiles
+/// it for older cards, which only works from the branch of the build's CUDA version: R615 for 13.4.
+fn needed_driver<'a>(min_nvidia_driver: &'a str, capabilities: &str) -> &'a str {
+    let compiles = capabilities
+        .lines()
+        .any(|card| version(card).is_ok_and(|card| card < (8, 6, 0)));
+    if compiles { "615" } else { min_nvidia_driver }
+}
+
 // Runs before any download, so an unsupported computer does not fetch gigabytes first.
 fn check_host(runner: &Runner) -> Result<()> {
     check_host_for(runner, Preparation::Full)
@@ -198,7 +220,7 @@ fn check_host_for(runner: &Runner, preparation: Preparation) -> Result<()> {
             min_nvidia_driver,
             min_glibc,
         } => {
-            if matches!(
+            let driver = if matches!(
                 preparation,
                 Preparation::PocketSpeech
                     | Preparation::ParakeetOnly
@@ -208,22 +230,18 @@ fn check_host_for(runner: &Runner, preparation: Preparation) -> Result<()> {
                     cfg!(all(target_os = "linux", target_arch = "x86_64")),
                     "This CPU-only modular runtime requires x86-64 Linux."
                 );
+                min_nvidia_driver
             } else {
                 ensure!(
                     cfg!(all(target_os = "linux", target_arch = "x86_64")),
                     "This modular runtime requires x86-64 Linux with an NVIDIA GPU."
                 );
-            }
-            check_linux_requirements(
-                min_glibc,
-                min_nvidia_driver,
-                preparation,
-                glibc_version()?,
-                || {
-                    fs::read_to_string("/proc/driver/nvidia/version")
+                needed_driver(min_nvidia_driver, &compute_capabilities())
+            };
+            check_linux_requirements(min_glibc, driver, preparation, glibc_version()?, || {
+                fs::read_to_string("/proc/driver/nvidia/version")
                         .context("The modular runtime on Linux requires an NVIDIA GPU, and no NVIDIA driver is loaded.")
-                },
-            )?;
+            })?;
         }
     }
     Ok(())
@@ -2792,6 +2810,22 @@ except (TimeoutError, OSError):
             })?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn cards_older_than_rtx_30_need_the_driver_of_the_runners_cuda() {
+        for (capabilities, driver) in [
+            ("8.6\n12.0\n", "580.65.06"),
+            ("12.0\n7.5\n", "615"),
+            ("[N/A]\n", "580.65.06"),
+            ("", "580.65.06"),
+        ] {
+            assert_eq!(
+                needed_driver("580.65.06", capabilities),
+                driver,
+                "{capabilities:?}"
+            );
+        }
     }
 
     #[test]

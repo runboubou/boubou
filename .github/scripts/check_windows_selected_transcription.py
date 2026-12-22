@@ -94,30 +94,24 @@ def main():
         shared.require(sample.getnchannels() == 1 and sample.getsampwidth() == 2 and sample.getnframes() > 0,
                        "invalid synthetic WAV")
     wav = args.wav.read_bytes()
-    drive = Path(shared.tempfile.gettempdir()).anchor
+    drive = args.python.anchor
     get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
     get_drive_type.argtypes = [ctypes.c_wchar_p]
     get_drive_type.restype = ctypes.c_uint
-    shared.require(drive and get_drive_type(drive) == 3, "a local fixed temporary volume is required")
+    shared.require(drive and get_drive_type(drive) == 3, "inputs on a local fixed volume are required")
     with shared.stage("console"):
         allocated = shared.allocated_console()
     try:
-        with shared.task_directory() as work:
-            with shared.stage("stage inputs"):
-                staged = work / "stage"
-                staged.mkdir()
-                shared.copy_tree(args.python, staged / "py")
-                shared.copy_tree(args.stt, staged / "stt")
+        with shared.task_directory(args.python.parent) as work, shared.task_directory() as temp:
+            with shared.stage("archive"), shared.assembled(work, py=args.python, stt=args.stt) as staged:
                 inventory(staged / "stt")
-            with shared.stage("archive"):
                 pair = work / "pair"
-                shared.build_archive.write_archive(staged, pair, profile="transcription")
+                # The model does not compress. The speech check covers the released compression level.
+                shared.build_archive.write_archive(staged, pair, profile="transcription", compresslevel=0)
             with shared.stage("unpack"):
                 root = work / "Moved 语音"
                 pin = shared.unpack(pair, root, profile="transcription")
                 before = inventory(root / "stt")
-                temp = work / "temp"
-                temp.mkdir()
             command = [str(args.exe), "serve", "pocket-tts:english_2026-10", "--apis", "transcription",
                        "--headless", "--local", "--require-key", "--runner", str(root), "--index",
                        str(pair / "index.json"), "--index-sha256", pin]

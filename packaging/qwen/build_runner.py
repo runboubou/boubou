@@ -55,6 +55,7 @@ TARGETS = {
                   "0cf758b28483593a5a15e0d2c9b686c40840d1f8be9b5bb2417f04a053113907"),
         "device": "'CUDA', torch.version.cuda",
         # CUDA 13 needs driver 580.65.06 or later. Ubuntu 24.04's glibc 2.39 is the oldest tested.
+        # `needed_driver` in src/modular.rs has the driver for llama.cpp's exact CUDA version.
         "host": {"min_nvidia_driver": "580.65.06", "min_glibc": "2.39"},
     },
 }

@@ -88,14 +88,14 @@ class MemberWriter:
         return written
 
 
-def write_member(stream, archive, source, name, size, last):
+def write_member(stream, archive, source, name, size, last, compresslevel=3):
     offset = stream.tell()
     encoded = MemberWriter(stream, archive)
     digest = hashlib.sha256()
     # TarInfo defaults to a regular file, mode 0644, empty owners and Unix time zero.
     info = tarfile.TarInfo(name)
     info.size = size
-    with gzip.GzipFile(filename="", mode="wb", fileobj=encoded, compresslevel=3, mtime=0) as member:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=encoded, compresslevel=compresslevel, mtime=0) as member:
         member.write(info.tobuf(format=tarfile.PAX_FORMAT))
         remaining = size
         while remaining and (chunk := source.read(min(remaining, 1024**2))):
@@ -115,7 +115,7 @@ def write_member(stream, archive, source, name, size, last):
     }
 
 
-def write_archive(root, output, *, profile="T1"):
+def write_archive(root, output, *, profile="T1", compresslevel=3):
     """Write the pair to a new scratch directory beside the staged runner."""
     profiles = {"T1": COMPONENTS, "speech": SPEECH_COMPONENTS, "transcription": TRANSCRIPTION_COMPONENTS,
                 "speech-transcription": SPEECH_TRANSCRIPTION_COMPONENTS}
@@ -145,7 +145,8 @@ def write_archive(root, output, *, profile="T1"):
             check_staged_file(name, info, path.lstat())
             with path.open("rb") as source:
                 check_staged_file(name, info, os.fstat(source.fileno()))
-                entries.append(write_member(stream, archive, source, name, info.st_size, i == len(files) - 1))
+                entries.append(write_member(stream, archive, source, name, info.st_size, i == len(files) - 1,
+                                            compresslevel))
                 check_staged_file(name, info, os.fstat(source.fileno()))
         index = {
             "version": 1, "profile": profile, "size": stream.tell(), "sha256": archive.hexdigest(),

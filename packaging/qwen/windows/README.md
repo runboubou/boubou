@@ -253,6 +253,11 @@ the files are verified and loaded. While they load, for up to ten seconds,
 Right Ctrl does nothing. They stay in
 `%LOCALAPPDATA%\BouBou\decision`, so later sessions need no download.
 
+On a card older than RTX 30, the graphics driver compiles the model's GPU code
+at the first start. That can take a few minutes. BouBou keeps the result in
+`%LOCALAPPDATA%\BouBou\cuda-cache`. The driver compiles again after a driver
+update.
+
 While the game is connected, the app's menu shows how far the download is. If
 it or a later step fails, the menu says why, and **Try again** there repeats
 it. The next conversation also tries once more. To stop it or

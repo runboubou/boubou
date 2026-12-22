@@ -120,11 +120,14 @@ class RealtimeTest(unittest.TestCase):
         self.assertEqual(followup["input"][-1]["content"][0]["text"], SPOKEN_REPLY)
 
     def test_service_failures(self):
-        for case in ("child", "pipeline", "return", "raise", "partial", "lifespan",
-                     "listen", "lost", "shutdown", "stuck", "stuck_setup"):
+        cases = ("child", "pipeline", "return", "raise", "partial", "lifespan",
+                 "listen", "lost", "shutdown", "stuck", "stuck_setup")
+        # Each case spends about ten seconds importing the runtime in an interpreter of its own.
+        with ThreadPoolExecutor(4) as pool:
+            results = [pool.submit(self.run_case, case) for case in cases]
+        for case, result in zip(cases, results):
             with self.subTest(case=case):
-                self.assertEqual(len(self.run_case(case)), 1)
-            self.doCleanups()  # Release this case's model fixture before starting the next interpreter.
+                self.assertEqual(len(result.result()), 1)
 
 
 def check_reservations():
