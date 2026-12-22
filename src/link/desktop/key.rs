@@ -106,6 +106,8 @@ pub(crate) struct Matcher {
     /// The `s` of the last report claimed, until it is taken.
     claimed: Option<u64>,
     invalidated: bool,
+    /// Two reports matched one press since the last `arm`, for the trace.
+    ambiguous: bool,
 }
 
 impl Matcher {
@@ -117,6 +119,7 @@ impl Matcher {
             reports: VecDeque::new(),
             claimed: None,
             invalidated: false,
+            ambiguous: false,
         }
     }
 
@@ -153,6 +156,7 @@ impl Matcher {
             return false;
         }
         self.reports.clear();
+        self.ambiguous = false;
         self.anchor = Some(sample);
         self.last = Some(sample);
         self.cutoff = Some(sample.after);
@@ -247,6 +251,7 @@ impl Matcher {
             {
                 if found.is_some() {
                     self.fence();
+                    self.ambiguous = true;
                     return None;
                 }
                 found = Some(index);
@@ -265,7 +270,11 @@ impl Matcher {
         previous: Option<Instant>,
     ) -> Refusal {
         let Some(cutoff) = self.cutoff else {
-            return Refusal::Unarmed;
+            return if self.ambiguous {
+                Refusal::Ambiguous
+            } else {
+                Refusal::Unarmed
+            };
         };
         let Some(lo) = lo.filter(|lo| *lo <= hi) else {
             return Refusal::NoStart;
@@ -275,6 +284,8 @@ impl Matcher {
         }
         self.reports
             .iter()
+            // One that ended before the press or began after it is about another press.
+            .filter(|report| lo <= report.at.1 && report.up.0 <= hi)
             .map(|report| Refusal::Report {
                 lower: millis(report.up.1, lo),
                 upper: millis(hi, report.at.0),
@@ -411,11 +422,34 @@ mod tests {
         }
         let near = m.refusal(Some(at(88)), at(100), None);
         assert!(matches!(near, Refusal::Report { lower: -4.0, .. }));
-        let far = m.refusal(Some(at(200)), at(210), None);
+        let far = m.refusal(Some(at(80)), at(100), None);
+        assert!(matches!(far, Refusal::Report { lower: -12.0, .. }));
         assert_eq!((near.nearer(far), far.nearer(near)), (near, near));
+        // Those about other presses, before and after this one, say nothing of it.
+        assert_eq!(m.refusal(Some(at(200)), at(210), None), Refusal::NoReport);
         // It stays once the report has expired.
         assert_eq!(Refusal::NoReport.nearer(near), near);
         assert_eq!(Refusal::Closed.nearer(Refusal::NoReport), Refusal::Closed);
+    }
+
+    #[test]
+    fn a_refusal_tells_two_matching_reports_from_an_unarmed_clock() {
+        let base = Instant::now();
+        let press = base + Duration::from_millis(200);
+        let mut m = Matcher::new();
+        assert!(m.arm(sample(base, 0)));
+        for s in [7, 8] {
+            assert!(m.report(s, stamp(100), stamp(400), sample(base, 410)));
+        }
+        assert_eq!(m.claim(press, press, None), None);
+        // The link fences it once more.
+        m.fence();
+        let refusal = m.refusal(Some(press), press, None);
+        assert_eq!(refusal, Refusal::Ambiguous);
+        assert_eq!(Refusal::Unarmed.nearer(refusal), refusal);
+        assert!(m.arm(sample(base, 420)));
+        m.fence();
+        assert_eq!(m.refusal(Some(press), press, None), Refusal::Unarmed);
     }
 
     #[test]

@@ -55,14 +55,19 @@ pub(crate) fn traced(run: impl FnOnce()) -> Vec<String> {
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Refusal {
-    /// The desktop took no key reports, as during a pending decision write.
+    /// The desktop closed the key just before it asked about the press. A press made while the
+    /// key is closed, as during a pending decision write, has no line of its own. The trace shows
+    /// that time from `key.closed` to `key.opened`.
     Closed,
-    /// The clock is not armed, as after a clock change, two matching reports or a new welcome.
+    /// The clock is not armed, as after a clock change or a new welcome.
     Unarmed,
+    /// Two reports matched a press, and the clock is not armed again since.
+    Ambiguous,
     /// No earliest time of the press is known.
     NoStart,
     /// The press may be from before the clock was armed.
     BeforeCutoff,
+    /// No report is about this press.
     NoReport,
     /// How far, in milliseconds, the nearest report was inside each check. A negative margin
     /// refused it, and so does zero for `previous`.
@@ -80,7 +85,7 @@ pub(crate) enum Refusal {
 
 #[cfg(any(windows, test))]
 impl Refusal {
-    /// The one whose report came closer to a match. `self` if neither had a report.
+    /// The one that came closer to a match. `self` if neither had a report.
     pub(crate) fn nearer(self, other: Self) -> Self {
         let short = |refusal| match refusal {
             Self::Report {
@@ -93,6 +98,7 @@ impl Refusal {
                 .min(age)
                 .min(previous.unwrap_or(0.0))
                 .min(0.0),
+            Self::Ambiguous => 0.0,
             _ => f64::INFINITY,
         };
         if short(other) < short(self) {

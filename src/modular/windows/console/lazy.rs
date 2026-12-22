@@ -11,7 +11,7 @@
 use super::super::capture::hold::Hold;
 use super::super::turn::{Holds, Output, Requirement, Sink, Talk, playback};
 use super::desktop_trouble::VoiceOff;
-use super::held::{Held, UNSEEN, Voice, Waiting, trace_unsent};
+use super::held::{Held, INTERRUPTED, UNSEEN, Voice, Waiting, trace_unsent};
 use super::key::Keys;
 use super::live::Live;
 use super::mic::{MicError, Microphone, hold_config};
@@ -86,8 +86,8 @@ where
     /// A press that nobody could take must not open the microphone later.
     fn drain(&mut self, now: Instant) {
         if let Some(waiting) = self.waiting.take() {
-            trace_unsent("Interrupted", Losses::default());
-            waiting.trace_missed("Interrupted");
+            trace_unsent(INTERRUPTED, Losses::default());
+            waiting.trace_missed(INTERRUPTED);
         }
         if let Some(keys) = &mut self.cold {
             while keys.edge(now).is_some() {}

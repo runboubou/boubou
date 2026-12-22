@@ -1427,23 +1427,37 @@ fn a_press_that_ends_or_waits_too_long_opens_nothing() {
 #[test]
 fn a_missed_press_traces_once_why_while_the_microphone_is_closed() {
     type End = fn(&mut Rig);
-    let ends: [(End, u64, &str); 4] = [
-        (|_| {}, 1_100, "Unseen"),
-        (|rig| rig.release(300), 310, "Ended"),
+    let none = Refusal::NoReport;
+    let ends: [(End, u64, Refusal, &str); 5] = [
+        (|_| {}, 1_100, none, "Unseen why=NoReport"),
+        (|rig| rig.release(300), 310, none, "Ended why=NoReport"),
         (
             |rig| {
                 rig.release(300);
                 rig.press(305);
             },
             310,
-            "Ended",
+            none,
+            "Ended why=NoReport",
         ),
-        (|rig| rig.voice.discard(rig.at(300)), 310, "Interrupted"),
+        // The desktop stopped waiting, so the missing report is not why.
+        (
+            |rig| rig.voice.discard(rig.at(300)),
+            310,
+            none,
+            "Interrupted",
+        ),
+        (
+            |rig| rig.voice.discard(rig.at(300)),
+            310,
+            Refusal::Unarmed,
+            "Interrupted why=Unarmed",
+        ),
     ];
-    for (end, at, reason) in ends {
+    for (end, at, refusal, reason) in ends {
         let mut rig = plain();
         let mut talk = Reports {
-            refusal: Some(Refusal::NoReport),
+            refusal: Some(refusal),
             ..Reports::default()
         };
         rig.press(100);
@@ -1457,7 +1471,7 @@ fn a_missed_press_traces_once_why_while_the_microphone_is_closed() {
         let missed = lines.iter().filter(|line| line.starts_with("key.missed"));
         assert_eq!(
             missed.collect::<Vec<_>>(),
-            [&format!("key.missed reason={reason} why=NoReport")]
+            [&format!("key.missed reason={reason}")]
         );
     }
 }

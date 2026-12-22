@@ -100,6 +100,8 @@ fn unsent(outcome: &Outcome) -> Option<String> {
 
 /// The trace's reason for a press that never got to talk.
 pub(super) const UNSEEN: &str = "Unseen";
+/// The same for one dropped before its time was up.
+pub(super) const INTERRUPTED: &str = "Interrupted";
 
 pub(super) fn trace_unsent(
     reason: &str,
@@ -164,7 +166,12 @@ impl Waiting {
         if self.required.is_none()
             && let Some(refusal) = self.refusal
         {
-            crate::trace("key.missed", format_args!("reason={reason} {refusal}"));
+            if reason == INTERRUPTED && refusal == Refusal::NoReport {
+                // Its report could still have come, so that is not why.
+                crate::trace("key.missed", format_args!("reason={reason}"));
+            } else {
+                crate::trace("key.missed", format_args!("reason={reason} {refusal}"));
+            }
         }
     }
 
@@ -315,10 +322,10 @@ impl<H: Hands> Voice for Held<H> {
         if let State::Limited(press) = self.state {
             self.rearm(press, now);
         }
-        self.trace_open("Interrupted");
+        self.trace_open(INTERRUPTED);
         self.drop_hold();
         self.muted = false;
-        self.drop_waiting("Interrupted");
+        self.drop_waiting(INTERRUPTED);
         self.refused = false;
     }
 }
