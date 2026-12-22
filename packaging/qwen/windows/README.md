@@ -483,6 +483,10 @@ metadata and notices stay loose. Transformers, NLTK, SymPy and NetworkX
 need filesystem paths for source or data. Keep pytz loose too because
 it opens each zone file when building its list of time zones.
 
+The builder leaves out PyTorch's C++ headers, except those in
+`NOTICE_HEADERS`. They hold licenses or copyright lines for code in its DLLs
+that its `LICENSE` and `NOTICE` omit. Check the list again when updating PyTorch.
+
 On Windows, run these checks in PowerShell from the repository root.
 
 ```powershell
