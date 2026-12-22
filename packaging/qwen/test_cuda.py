@@ -305,6 +305,7 @@ record = Path(sys.argv[sys.argv.index("-m") + 1])
 host = sys.argv[sys.argv.index("--host") + 1]
 assert sys.dont_write_bytecode
 assert host.endswith(".sock") and "--port" not in sys.argv
+assert sys.argv[sys.argv.index("--cache-ram") + 1] == "0"
 assert not any("PRIVATE" in value for value in [*sys.argv, *os.environ.values()])
 assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
 assert os.environ["CUDA_CACHE_PATH"].endswith("/.nv/ComputeCache") and "HOME" not in os.environ
