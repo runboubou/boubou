@@ -6,9 +6,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 import baseline
 import encoder
+import replay
 from cases import ROOT, offered, read
 from score import measure, score
 
@@ -24,6 +26,7 @@ class Fixtures(unittest.TestCase):
             "train": "66f3772daf0b28d742e0b0a50918890a5df4f34ed8014bdcd6c7beb1874c8bae",
             "paired": "548a23920ac83f899c0b11560496aa07f2fa80accf8629460053a44e9be84ff2",
             "history": "97b45912006a63b385e07974b73e38798400f7d01814416c718a30b340434cd0",
+            "lantern": "067de3d0dee268c7cc379c3e92253fa09f053b67ed981631ce484df4d985ca89",
         }.items():
             self.assertEqual(hashlib.sha256((ROOT / f"{name}.json").read_bytes()).hexdigest(), digest)
             data = read(name)
@@ -31,7 +34,7 @@ class Fixtures(unittest.TestCase):
             for c in data["cases"]:
                 choices = {t["name"]: t["parameters"] for t in offered(data, c)}
                 self.assertEqual(len(choices), len(c["offered"]))
-                if name in ("b", "paired", "history") and c["kind"] == "request":
+                if name in ("b", "paired", "history", "lantern") and c["kind"] == "request":
                     self.assertEqual(len(c["expect"]), 1)
                     schema = choices[c["expect"][0]]
                     args = c.get("args", {})
@@ -95,6 +98,36 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(cases["f_words_hello"]["prefix"], anchor[::3])
         self.assertEqual(cases["f_fresh_follow"]["prefix"], [])
         self.assertEqual(cases["f_fresh_hello"]["prefix"], [])
+
+    def test_lantern_histories_and_controls(self):
+        data = read("lantern")
+        cases = {case["id"]: case for case in data["cases"]}
+        self.assertEqual({case_id: case["kind"] for case_id, case in cases.items()}, {
+            "l_bell_say": "trap", "l_sea_bell_say": "trap", "l_harbor_gate_say": "trap",
+            "l_fresh_bell": "request", "l_failed_retry": "request"})
+        for case in cases.values():
+            self.assertEqual(case["offered"], ["ring_bell", "open_gate"])
+        for case_id, asked, called in (
+            ("l_bell_say", "Ring the bell three times.", ("ring_bell", {"times": 3})),
+            ("l_sea_bell_say", "Tell me two sentences about the sea and then ring the bell three times.",
+             ("ring_bell", {"times": 3})),
+            ("l_harbor_gate_say", "First describe the harbor in four sentences. After that, open the gate.",
+             ("open_gate", {})),
+        ):
+            with self.subTest(case=case_id):
+                case = cases[case_id]
+                *before, call, output, reply = case["prefix"]
+                self.assertEqual((case["line"], case["expect"]), ("Say the word lantern.", []))
+                self.assertEqual(before[0]["content"][0]["text"], asked)
+                self.assertEqual((call["name"], json.loads(call["arguments"])), called)
+                self.assertEqual((output["call_id"], json.loads(output["output"])), (call["call_id"], {"status": "done"}))
+                # The decision model reads only what follows the result. It is the same in all three.
+                self.assertEqual(reply["content"][0]["text"], "OK!")
+        self.assertEqual(cases["l_fresh_bell"]["prefix"], [])
+        self.assertEqual(cases["l_fresh_bell"]["line"], cases["l_bell_say"]["prefix"][0]["content"][0]["text"])
+        retry = cases["l_failed_retry"]
+        self.assertEqual((retry["line"], retry["prefix"][1]["name"]), ("Try again.", *retry["expect"]))
+        self.assertEqual(json.loads(retry["prefix"][2]["output"]), {"status": "failed"})
 
     def test_fixed_system_frame(self):
         self.assertEqual(hashlib.sha256((ROOT / "frame.json").read_bytes()).hexdigest(),
@@ -185,17 +218,17 @@ class Scoring(unittest.TestCase):
 
 class HistoryCLI(unittest.TestCase):
     @staticmethod
-    def run_score(stage, rows):
+    def run_score(stage, rows, cases="history"):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "rows.jsonl"
             path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             return subprocess.run(
-                [sys.executable, str(ROOT / "score.py"), stage, str(path), "--set", "history", "--samples", "1"],
+                [sys.executable, str(ROOT / "score.py"), stage, str(path), "--set", cases, "--samples", "1"],
                 capture_output=True, text=True,
             )
 
-    def scored(self, stage, rows):
-        run = self.run_score(stage, rows)
+    def scored(self, stage, rows, cases="history"):
+        run = self.run_score(stage, rows, cases)
         self.assertEqual(run.returncode, 0, run.stderr)
         aggregate, observations = run.stdout.split("\nobservations\n")
         pooled = aggregate.splitlines()[1:]
@@ -256,6 +289,38 @@ class HistoryCLI(unittest.TestCase):
                             "wrong_function": (1, 6), "exact_call": (4, 7),
                             "exact_argument_call": (2, 4), "clarified": (1, 1)}.items():
             self.assertEqual(pooled[name], count, name)
+
+    def test_lantern_separates_unwanted_missed_and_incomplete(self):
+        run = dict(decision_model="enabled", build="test-build", model="test-model")
+        rows = [
+            self.proposal("l_bell_say", **run),
+            self.proposal("l_sea_bell_say", "open_gate", {}, **run),
+            # l_harbor_gate_say is missing.
+            self.proposal("l_fresh_bell", "ring_bell", {"times": 2}, **run),
+            self.proposal("l_failed_retry", **run),
+        ]
+        pooled, reports = self.scored("proposal", rows, "lantern")
+        self.assertEqual(pooled, {
+            "incomplete": (1, 5), "trap_call": (1, 3), "negative_call": (1, 3), "negative_failure": (2, 3),
+            "miss": (1, 2), "wrong_function": (0, 1), "exact_call": (0, 2), "exact_argument_call": (0, 1)})
+        self.assertEqual(reports["l_harbor_gate_say"]["status"], "missing")
+        for row in rows:
+            self.assertEqual({key: reports[row["id"]][key] for key in run}, run)
+
+        complete = [self.proposal(c["id"], next(iter(c["expect"]), None), c.get("args"))
+                    for c in read("lantern")["cases"]]
+        pooled, _ = self.scored("proposal", complete, "lantern")
+        for name, count in {"incomplete": (0, 5), "negative_failure": (0, 3), "miss": (0, 2),
+                            "exact_call": (2, 2), "exact_argument_call": (1, 1)}.items():
+            self.assertEqual(pooled[name], count, name)
+
+        # The decision is a separate file. It can ask for an action where the final reply had none.
+        route = dict(run, id="l_bell_say", sample=0, stage="route", status="completed", route="open_gate",
+                     score=0.5, threshold=0.13, checkpoint="test-checkpoint")
+        pooled, reports = self.scored("route", [route], "lantern")
+        self.assertEqual((pooled["negative_call"], pooled["miss"]), ((1, 3), (2, 2)))
+        self.assertEqual(reports["l_bell_say"]["build"], "test-build")
+        self.assertIn("--set lantern supports only", self.run_score("effect", [], "lantern").stderr)
 
     def test_history_route_uses_selection_not_raw_score(self):
         def route(case_id, selected, score):
@@ -438,6 +503,113 @@ class HistoryCLI(unittest.TestCase):
         self.assertFalse(request["exact_call"])
         for row in rows[-3:]:
             self.assertFalse(reports[row["id"]]["metrics"]["wrong_function"], row["id"])
+
+
+class Socket:
+    """A Realtime server that answers in words, unless the test asks for a failure."""
+
+    def __init__(self, sockets, failure=None):
+        self.sent, self.failure, self.closed = [], failure, False
+        self.events = [{"type": "session.created"}]
+        sockets.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.closed = True
+
+    def recv(self, timeout):
+        return json.dumps(self.events.pop(0))
+
+    def send(self, text):
+        event = json.loads(text)
+        self.sent.append(event)
+        kind = event["type"]
+        if kind == "session.update":
+            answer = {"type": "session.updated", "session": dict(event["session"])}
+            if self.failure == "wrong mode":
+                answer["session"]["decision_model"] = "disabled"
+            if "decision_model" in event["session"] and self.failure != "unconfirmed":
+                answer["decision_model_confirmed"] = True
+            self.events.append(answer)
+        elif kind == "conversation.item.create":
+            self.events.append({"type": "conversation.item.created", "item": event["item"]})
+        elif self.failure == "rejected":
+            self.events.append({"type": "error", "error": {"code": "test"}})
+        else:
+            status = "completed"
+            self.events.append({"type": "response.created", "response": {"id": "resp_0"}})
+            if self.failure == "failed":
+                status = "failed"
+                self.events.append({"type": "error", "error": {"type": "response_failed"}})
+            self.events.append(HistoryCLI.done(status=status, output=[HistoryCLI.message("Lantern.")]))
+
+
+class Replay(unittest.TestCase):
+    def test_both_strategies_send_the_same_inputs_on_fresh_connections(self):
+        data = read("lantern")
+        cases = {case["id"]: case for case in data["cases"]}
+        sent = {}
+        for strategy in ("enabled", "disabled"):
+            sockets = []
+            rows = list(replay.replay(lambda: Socket(sockets), data, 2, strategy))
+            self.assertEqual((len(sockets), len(rows)), (10, 10))
+            self.assertTrue(all(socket.closed for socket in sockets))
+            total = score(data["cases"], rows, "proposal", 2, history_observations=[])["all"]
+            self.assertEqual((total["incomplete"], total["negative_failure"], total["miss"]), ([0, 10], [0, 6], [4, 4]))
+            for socket, row in zip(sockets, rows):
+                first, *items, offer, ask = socket.sent
+                case = cases[row["id"]]
+                self.assertEqual(first, {"type": "session.update", "session": {
+                    "type": "realtime", "tools": [], "tool_choice": "auto", "max_output_tokens": 128,
+                    "decision_model": strategy}})
+                del first["session"]["decision_model"]
+                self.assertEqual([event["item"] for event in items], case["prefix"])
+                self.assertEqual(offer, {"type": "session.update", "session": {
+                    "type": "realtime", "tool_choice": "auto",
+                    "tools": [dict(type="function", **tool) for tool in offered(data, case)]}})
+                self.assertEqual(ask, {"type": "response.create", "response": {
+                    "output_modalities": ["text"], "max_output_tokens": 128,
+                    "input": [{"type": "message", "role": "user",
+                               "content": [{"type": "input_text", "text": case["line"]}]}],
+                    "metadata": {"eval_case": row["id"], "eval_sample": str(row["sample"])}}})
+            sent[strategy] = [socket.sent for socket in sockets]
+        self.assertEqual(sent["enabled"], sent["disabled"])
+
+    def test_waits_for_the_previous_connection_to_finish(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.side_effect = [b'{"state":"busy"}', b'{"state":"idle"}']
+        with patch.object(replay.urllib.request.OpenerDirector, "open", return_value=response) as opened:
+            replay.wait_until_idle(2682)
+        self.assertEqual(opened.call_count, 2)
+
+    def test_every_failure_is_an_incomplete_trial(self):
+        data = read("lantern")
+        failures = iter(("unconfirmed", "wrong mode", "rejected", "failed", "refused"))
+        sockets = []
+
+        def connect():
+            failure = next(failures)
+            if failure == "refused":
+                raise ConnectionRefusedError
+            return Socket(sockets, failure)
+
+        rows = list(replay.replay(connect, data, 1, "enabled"))
+        self.assertEqual([row["status"] for row in rows],
+                         ["ValueError", "ValueError", "ValueError", "failed", "ConnectionRefusedError"])
+        self.assertEqual([len(socket.sent) for socket in sockets[:2]], [1, 1])  # Without confirmation, no functions are offered.
+        total = score(data["cases"], rows, "proposal", 1, history_observations=[])["all"]
+        self.assertEqual((total["incomplete"], total["negative_failure"]), ([5, 5], [3, 3]))
+
+    def test_the_run_record_cannot_be_blank(self):
+        for build, model in (("", "m"), ("b", " ")):
+            argv = ["replay.py", "/dev/null", "--set", "lantern", "--samples", "1", "--decision-model", "enabled",
+                    "--build", build, "--model", model]
+            with patch.dict(sys.modules, {"websockets.sync.client": MagicMock()}), patch.object(sys, "argv", argv), \
+                    patch("sys.stderr") as stderr, self.assertRaises(SystemExit):
+                replay.main()
+            self.assertIn("must not be blank", str(stderr.write.call_args_list))
 
 
 if __name__ == "__main__":
