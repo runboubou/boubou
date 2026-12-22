@@ -3615,7 +3615,7 @@
           "file": {
             "type": "string",
             "contentMediaType": "application/octet-stream",
-            "description": "A file part (with a `filename` in `Content-Disposition`; otherwise `invalid_request` with `param: file`). The part's `Content-Type` is ignored. Supported formats are WAV, FLAC, Ogg and MP3; the runner decodes what libsndfile reads. At most 25 MiB and 600 seconds of decoded audio, up to 192 kHz and 8 channels, with at least one frame."
+            "description": "A file part (with a `filename` in `Content-Disposition`; otherwise `invalid_request` with `param: file`). The part's `Content-Type` is ignored. Supported formats are WAV, FLAC, MP3 and Ogg (Vorbis or Opus); the runner decodes what libsndfile reads. At most 25 MiB and 600 seconds of decoded audio, up to 192 kHz and 8 channels, with at least one frame."
           },
           "model": {
             "type": "string",
