@@ -44,7 +44,7 @@ class Find(unittest.TestCase):
 class Publish(unittest.TestCase):
     def setUp(self):
         test = self
-        self.ranges, self.served = True, BUILT
+        self.ranges, self.total, self.served = True, len(BUILT), BUILT
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -52,7 +52,7 @@ class Publish(unittest.TestCase):
                 if wanted and test.ranges:
                     start, end = map(int, wanted.removeprefix("bytes=").split("-"))
                     self.send_response(206)
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(body)}")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{test.total}")
                     body = body[start:end + 1]
                 else:
                     self.send_response(200)
@@ -83,9 +83,9 @@ class Publish(unittest.TestCase):
         with patch.object(p, "find", return_value=self.url):
             return p.publish(self.output, "a/b", [])
 
-    def refuses(self):
+    def refuses(self, reason):
         before = self.manifest.read_bytes()
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, reason):
             self.publish()
         self.assertEqual(self.manifest.read_bytes(), before)
 
@@ -96,16 +96,20 @@ class Publish(unittest.TestCase):
 
     def test_refuses_an_address_without_ranges(self):
         self.ranges = False
-        self.refuses()
+        self.refuses("does not support range requests")
+
+    def test_refuses_a_range_of_another_file(self):
+        self.total += 1
+        self.refuses("does not support range requests")
 
     def test_refuses_other_bytes_in_or_before_the_range(self):
-        for changed in (BUILT[:-1] + b"x", b"x" + BUILT[1:]):
-            self.served = changed
-            self.refuses()
+        for served, reason in ((BUILT[:-1] + b"x", "wrong range"), (b"x" + BUILT[1:], "Checksum mismatch")):
+            self.served = served
+            self.refuses(reason)
 
     def test_refuses_a_build_that_differs_from_its_manifest(self):
         (self.output / "runner.tar.gz").write_bytes(BUILT + b"x")
-        self.refuses()
+        self.refuses("does not match its manifest")
 
 
 if __name__ == "__main__":

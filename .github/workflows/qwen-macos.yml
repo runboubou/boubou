@@ -230,7 +230,7 @@ jobs:
             python -B packaging/qwen/build_runner.py "$target" --url "$url"
           fi
           echo "reused=$reused" >> "$GITHUB_OUTPUT"
-      # This version's own runner address answers 404 until its release, so nobody could install the candidate.
+      # This version's own address answers 404 unless its release uploaded a new runner.
       - name: Use the identical published runner's address
         id: published
         if: inputs.published_runner == true

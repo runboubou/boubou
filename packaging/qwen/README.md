@@ -67,9 +67,9 @@ and the packaged scripts match the newest package's, the release checks the two
 pull request profiles instead of every profile: the release that published the
 runner checked them all on the same files.
 
-A native candidate normally names the runner address of its own version, which
-answers 404 until that release. To install one from an empty cache before then,
-run the **Qwen Mac runtime** workflow with `native` and `published_runner`. It
+A native candidate normally names the runner address of its own version. That
+address answers 404 unless a release of that version uploaded a new runner. To
+install a candidate from an empty cache, run the **Qwen Mac runtime** workflow with `native` and `published_runner`. It
 builds the runner, then finds a GitHub release asset with the same SHA-256 and
 size, checks Range support and downloads it in full. Only the `url` in
 `runtime.json` changes. The run fails if no release has those exact bytes. The
