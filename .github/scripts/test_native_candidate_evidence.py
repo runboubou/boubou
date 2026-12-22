@@ -162,9 +162,17 @@ class AssemblyTests(unittest.TestCase):
         with patch.object(e.subprocess, 'check_output', return_value=SHA + '\n'), \
              patch.dict(native.smoke.BUILD, LICENSES=native.LICENSES):
             result = e.collect(config, fetch=metadata.__getitem__, root=native.ROOT, environ=env)
-            self.assertEqual(result['mac_runner'], {'artifact_id': 22, 'sha256': fixture.runtime['sha256'],
+            self.assertEqual(result['mac_runner'], {'artifact_id': 22, 'url': fixture.runtime['url'],
+                                                     'sha256': fixture.runtime['sha256'],
                                                      'size': fixture.runtime['size']})
-            for field, value in [('linux_binary_sha256', '0' * 64), ('version', '0.0.0')]:
+            text = e.summary(result)
+            for value in (fixture.runtime['url'], *config['platforms']['darwin-arm64']['locks'].split(),
+                          config['platforms']['darwin-arm64']['archive_sha256']):
+                self.assertIn(f'`{value}`', text)
+            named = dict(config, published_runner_url=fixture.runtime['url'])
+            self.assertEqual(e.collect(named, fetch=metadata.__getitem__, root=native.ROOT, environ=env), result)
+            for field, value in [('linux_binary_sha256', '0' * 64), ('version', '0.0.0'),
+                                 ('published_runner_url', 'https://example.test/other')]:
                 bad = dict(config, **{field: value})
                 with self.subTest(field=field), self.assertRaises(e.EvidenceError):
                     e.collect(bad, fetch=metadata.__getitem__, root=native.ROOT, environ=env)
@@ -181,7 +189,8 @@ class AssemblyTests(unittest.TestCase):
             argv = ['evidence', '--config', str(config), '--output', str(output)]
             for tag, fail in [('', False), ('v1.0.0', True), ('v1.0.0', False)]:
                 config.write_text(json.dumps({'tag': tag}))
-                with patch.object(sys, 'argv', argv), patch.object(e, 'collect',
+                with patch.object(sys, 'argv', argv), patch.dict(e.os.environ, GITHUB_STEP_SUMMARY=''), \
+                     patch.object(e, 'collect',
                         side_effect=e.EvidenceError('bad') if fail else None,
                         return_value={'schema': 'test'}):
                     if fail:

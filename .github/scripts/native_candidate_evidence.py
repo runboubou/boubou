@@ -213,6 +213,7 @@ def collect(config, *, fetch=api, root=ROOT, environ=None):
     """Validate producer outputs and downloaded archives; return only ledger-safe data.
 
     config keys: version, format, shards, reused, linux_binary_sha256;
+    published_runner_url is the address the Mac archive must name, or empty;
     artifacts maps linux/native/runner to {id, digest}; platforms maps
     darwin-arm64/linux-x64 to {archive_sha256, locks}, where locks is the
     two space-separated runtime and models SHA-256 producer outputs.
@@ -291,8 +292,10 @@ def collect(config, *, fetch=api, root=ROOT, environ=None):
             if platform == 'linux-x64':
                 require(binary == sha(config['linux_binary_sha256'], 64), 'Linux binary mismatch')
             else:
-                runner = {'artifact_id': artifacts['runner']['id'], 'sha256': sha(runtime['sha256'], 64),
-                          'size': positive(runtime['size'], 'runner size')}
+                published = config.get('published_runner_url')
+                require(not published or runtime['url'] == published, 'archive does not name the published runner')
+                runner = {'artifact_id': artifacts['runner']['id'], 'url': runtime['url'],
+                          'sha256': sha(runtime['sha256'], 64), 'size': positive(runtime['size'], 'runner size')}
             payloads[platform] = {'archive_sha256': digest, 'binary_sha256': binary,
                                   'runtime_sha256': locks[0], 'models_sha256': locks[1]}
     ancestry = None
@@ -308,6 +311,15 @@ def collect(config, *, fetch=api, root=ROOT, environ=None):
                       'Linux runner manifest declared only']}
 
 
+def summary(ledger):
+    """The identities a later hardware run must quote, read from the exact archive."""
+    mac, runner = ledger['platforms']['darwin-arm64'], ledger['mac_runner']
+    rows = [('Commit', ledger['commit']), ('Mac archive SHA-256', mac['archive_sha256']),
+            ('Runtime manifest SHA-256', mac['runtime_sha256']), ('Models manifest SHA-256', mac['models_sha256']),
+            ('Runner URL', runner['url']), ('Runner SHA-256', runner['sha256']), ('Runner bytes', runner['size'])]
+    return '### Native candidate\n\n| | |\n| --- | --- |\n' + ''.join(f'| {name} | `{value}` |\n' for name, value in rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description='Validate native evidence; issue a ledger only when tag is nonempty.')
     parser.add_argument('--config', required=True, type=Path, help='JSON producer outputs and downloaded archive directory')
@@ -318,6 +330,9 @@ def main():
     require(not output.exists(), 'output already exists')
     config = json.loads(args.config.read_text())
     ledger = collect(config)
+    if path := os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(path, 'a') as stream:
+            stream.write(summary(ledger))
     if config.get('tag'):
         with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
             staged = Path(temporary) / 'ledger.json'
