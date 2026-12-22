@@ -674,18 +674,28 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
         # Wait for the terminal and the actual HTTP end before releasing a call.
         # Stream ordinary speech immediately, holding only potential marker prefixes.
         pending = []
-        events = model._iter_stream_events(_checked_stream(stream, options.get("max_output_tokens")))
+        usage = None
+        cap = options.get("max_output_tokens")
+        events = model._iter_stream_events(_checked_stream(stream, cap))
         for event in _speech_deltas(events):
             if cancelled():
                 return
             if isinstance(event, ToolCall):
                 pending.append(event)
                 continue
+            if isinstance(event, Usage):
+                usage = event
             if isinstance(event, ProviderResponseEnd) and event.status == "completed":
-                for call in pending:
-                    _check_tool({"tools": [value(t) for t in tools]}, call.item)
-                if not cancelled():
-                    yield from pending
+                # b11960 reports completed even if the limit or a full context cut the reply.
+                if usage is not None and (
+                        cap is not None and usage.output_tokens >= cap
+                        or usage.input_tokens + usage.output_tokens >= model.client.context_tokens()):
+                    event.status, event.reason = "incomplete", "max_output_tokens"
+                else:
+                    for call in pending:
+                        _check_tool({"tools": [value(t) for t in tools]}, call.item)
+                    if not cancelled():
+                        yield from pending
             yield event
 
     if "serialize_fn" not in kwargs:
@@ -702,6 +712,9 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
             # Windows wraps its own stream to enforce its spoken length limit.
             if not getattr(model, "checks_call_stream", False):
                 kwargs["event_iterator_fn"] = native_events
+                # The pinned handler drops the reply limit that the context check reserved.
+                if (requested := requested_tokens(turn.runtime_config, turn.response)) is not None:
+                    options["max_output_tokens"] = requested
     return (yield from generate(chat, original, turn, options, **kwargs))
 
 
