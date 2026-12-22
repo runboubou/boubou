@@ -39,7 +39,8 @@ TTS = {
 # An inert selector for the pinned handler. Even an unmodified HTTP client
 # cannot turn this into a request to a network service.
 MODEL_URL = "boubou://model/v1"
-START_TIMEOUT = 120
+# On cards older than RTX 30, the driver compiles GPU code during the first start.
+START_TIMEOUT = 300
 # The model server's context with its one slot. Realtime events that would overflow it are refused.
 CONTEXT_TOKENS = 32768
 
@@ -119,6 +120,8 @@ def bind_model(model, ready, stack):
     with socket_directory() as directory:
         env = {k: os.environ[k] for k in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER") if k in os.environ}
         env["LD_LIBRARY_PATH"] = str(Path(sysconfig.get_paths()["purelib"], "nvidia/cu13/lib"))
+        # Without HOME, the driver would not keep the GPU code that it compiles.
+        env["CUDA_CACHE_PATH"] = os.environ.get("CUDA_CACHE_PATH") or str(Path.home() / ".nv/ComputeCache")
         server = subprocess.Popen(
             [sys.executable, "-I", "-B", "-S", "-c", START_MODEL, str(os.getpid()),
              voice.RUNNER / "llama-b11960/llama-server", "-m", model, "--alias", "qwen", "--host", "model.sock",

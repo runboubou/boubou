@@ -311,6 +311,12 @@ fn environment(work: &Path, decision: Option<&Path>) -> Result<Vec<u16>> {
     if let Some(directory) = decision {
         vars.insert("BOUBOU_DECISION_MODEL=", directory.as_os_str());
     }
+    // The driver compiles GPU code for cards older than RTX 30, which can take minutes.
+    // Keep the result, because the work folder is deleted with the runner.
+    let cache = dirs::data_local_dir().map(|local| local.join("BouBou").join("cuda-cache"));
+    if let Some(cache) = &cache {
+        vars.insert("CUDA_CACHE_PATH=", cache.as_os_str());
+    }
     let mut block = Vec::new();
     for (name, value) in vars {
         block.extend(name.encode_utf16());

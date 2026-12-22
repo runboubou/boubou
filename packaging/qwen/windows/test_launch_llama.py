@@ -132,7 +132,8 @@ class LaunchTest(unittest.TestCase):
                                      clear=True))
         self.enterContext(patch.multiple(qwen, SIZE=4, SHA256=hashlib.sha256(b"test").hexdigest()))
         self.enterContext(patch.dict(os.environ, LLAMA_API_KEY="external", LLAMA_ARG_HOST="0.0.0.0",
-                                     GGML_BACKEND_PATH="other", HTTP_PROXY="http://127.0.0.1:1", NO_PROXY=""))
+                                     GGML_BACKEND_PATH="other", HTTP_PROXY="http://127.0.0.1:1", NO_PROXY="",
+                                     CUDA_CACHE_PATH="kept"))
         os.environ.setdefault("SystemRoot", "Windows")
         self.gpu = self.enterContext(patch("cuda_device.cuda_uuid", return_value="GPU-fixture"))
         if os.name != "nt":
@@ -186,7 +187,8 @@ class LaunchTest(unittest.TestCase):
                 keys.add(server.api_key)
                 work = env["TEMP"]
                 self.assertEqual(env, dict(SystemRoot=os.environ["SystemRoot"], PATH="", APPDATA=work,
-                                           PROGRAMDATA=work, TEMP=work, TMP=work, CUDA_VISIBLE_DEVICES="GPU-fixture"))
+                                           PROGRAMDATA=work, TEMP=work, TMP=work, CUDA_VISIBLE_DEVICES="GPU-fixture",
+                                           CUDA_CACHE_PATH="kept"))
                 self.assertEqual(os.environ, before)
             self.assert_reaped()
         self.gpu.assert_called_with(1234, 2)

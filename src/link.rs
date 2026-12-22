@@ -55,6 +55,8 @@ const LOG_KEPT: usize = 200;
 /// Characters of the game's log in a report.
 const LOG_TAIL: usize = 4_000;
 
+const GETTING_READY: &str =
+    "Wait for BouBou to finish getting ready. The first start can take a few minutes.";
 const STATE_MARK: &str = "[context, not said by the user]";
 const EVENT_MARK: &str = "[event, not said by the user]";
 const SPEAK: &str = "boubou.link.speak";
@@ -114,7 +116,7 @@ impl Ready {
     pub fn waiting() -> Self {
         Self::Refuse(Refusal {
             code: Code::NotReady,
-            fix: "Wait for BouBou to finish getting ready.".into(),
+            fix: GETTING_READY.into(),
         })
     }
 

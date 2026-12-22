@@ -179,7 +179,7 @@ impl Game {
             let fix = if busy {
                 "BouBou is in use."
             } else {
-                "Wait for BouBou to finish getting ready."
+                GETTING_READY
             };
             if error.fix != fix {
                 error.fix = fix.into();

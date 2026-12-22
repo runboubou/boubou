@@ -23,7 +23,7 @@
       "file": "to_game.json",
       "why": "BouBou answers at once: not_ready, with a one-line fix.",
       "replace": [
-        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "not_ready", "fix": "Wait for BouBou to finish getting ready."}}
+        {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "not_ready", "fix": "Wait for BouBou to finish getting ready. The first start can take a few minutes."}}
       ]
     },
     {

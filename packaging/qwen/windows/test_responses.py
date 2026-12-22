@@ -145,6 +145,7 @@ class ResponsesTest(unittest.TestCase):
         return boubou_responses.handler(self.server, Event(), Queue(), Queue(), **context)
 
     def test_warmup_and_stream(self):
+        import httpx
         from speech_to_speech.LLM.responses_api_language_model import ResponsesApiModelHandler
         from speech_to_speech.pipeline.cancel_scope import CancelScope
         from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
@@ -156,6 +157,7 @@ class ResponsesTest(unittest.TestCase):
                        OPENAI_ORG_ID="ambient-org", OPENAI_PROJECT_ID="ambient-project",
                        OPENAI_CUSTOM_HEADERS="X-Extra: ambient-header", BOUBOU_LINK_KEY="voice-key",
                        HTTP_PROXY=proxy, ALL_PROXY=proxy, NO_PROXY="", SSL_CERT_FILE="missing.pem"),
+            patch("httpx.Client.send", autospec=True, side_effect=httpx.Client.send) as send,
             self.handler(cancel_scope=scope, speculative_turns=turns) as model,
         ):
             self.assertIsInstance(model, ResponsesApiModelHandler)
@@ -172,6 +174,8 @@ class ResponsesTest(unittest.TestCase):
             self.assertNotIn(self.server.api_key, repr(vars(model)))
             self.assertNotIn(self.server.api_key, os.environ.values())
         self.assertTrue(client.is_closed())
+        # Only the warm-up may wait for the driver to compile GPU code.
+        self.assertEqual([call.args[1].extensions["timeout"]["read"] for call in send.call_args_list], [300, 20])
         warmup, turn = self.http.requests
         self.assertFalse(warmup[2].get("stream"))
         self.assertTrue(turn[2]["stream"])

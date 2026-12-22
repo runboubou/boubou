@@ -287,7 +287,8 @@ Phonon, Supertonic, MMS, OmniVoice, Pocket TTS and KittenTTS load the same
 weights as on a Mac, and OmniVoice runs on CUDA.
 llama.cpp uses the CUDA libraries installed with PyTorch, so the runner carries
 one CUDA 13 line and no CUDA toolkit is needed. `pull` checks for glibc 2.39
-and NVIDIA driver 580.65.06 before downloading anything.
+and NVIDIA driver 580.65.06 before downloading anything. A card older than
+RTX 30 needs driver 615.
 
 The runner starts llama.cpp on a private Unix socket for each launch. It
 checks the child process and model readiness before warm-up. Conversations
