@@ -540,7 +540,7 @@ def order_replies(unit, link_line=None):
                 else:
                     actions.snapshot(item, is_out_of_band(item.response), CONTEXT_MARK, EVENT_MARK,
                                      link_line is not None)
-                    if linked_responses and not is_out_of_band(item.response):
+                    if link_line is not None and local and not is_out_of_band(item.response):
                         item._boubou_link_turn = actions.link_turn(item.runtime_config, CONTEXT_MARK, EVENT_MARK)
                     service = getattr(unit, "service", None)
                     if (link_line is None and _counting_model(unit) is model
@@ -687,18 +687,25 @@ def order_replies(unit, link_line=None):
         return (stopped.is_set() or (active is not None and active == discarded)
                 or model.cancel_scope.is_stale(model.cancel_scope.generation))
 
-    def check_mlx_context(tokens, reserve):
+    def mlx_capacity():
+        """The most tokens that the prompt and reply can use together. Link gets the loaded model's own maximum."""
+        if link_line is None:
+            return MLX_CONTEXT_TOKENS
+        text = getattr(model.model, "language_model", model.model)
+        capacity = getattr(getattr(text, "args", None), "max_position_embeddings", None)
+        if type(capacity) is not int or capacity <= 0:
+            raise RuntimeError("The loaded text model did not report its context size.")
+        return capacity
+
+    def overflowed(message):
         nonlocal mlx_overflow
         # MLX converts generator errors to a generic terminal. Preserve the measured reason.
-        capacity = MLX_CONTEXT_TOKENS
-        if link_line is not None:
-            text = getattr(model.model, "language_model", model.model)
-            capacity = getattr(getattr(text, "args", None), "max_position_embeddings", None)
-            if type(capacity) is not int or capacity <= 0:
-                raise RuntimeError("The loaded text model did not report its context size.")
-        if message := _context_overflow((tokens, capacity), max(1, reserve)):
-            mlx_overflow = message
-            raise _ContextOverflow(message)
+        mlx_overflow = message
+        return _ContextOverflow(message)
+
+    def check_mlx_context(tokens, reserve):
+        if message := _context_overflow((tokens, mlx_capacity()), max(1, reserve)):
+            raise overflowed(message)
 
     # Link holds an inventory outside the model. Check only the final request,
     # after the app has narrowed it and any optional scorer has chosen its route.
@@ -706,6 +713,14 @@ def order_replies(unit, link_line=None):
 
     def count_request(active_chat, turn, options):
         """The body, its measured context and the reply room, or None once the reply is cancelled."""
+        if mlx:
+            # Build the prompt that actions.mlx() or the pinned handler generates from this chat.
+            body, reserve = actions.mlx_messages(active_chat.to_transformers_chat), model.gen_kwargs["max_new_tokens"]
+            if policy[1] in ("assisted", "required"):
+                body = actions.mlx_prompt(model, body, *policy)
+                reserve = actions.limit(turn.runtime_config, turn.response)
+            tokens, _ = _count_context(model, body)
+            return None if cancelled() else (body, (tokens, mlx_capacity()), max(1, reserve))
         body, reserve = actions.preview(model, active_chat, turn.runtime_config, turn.response,
                                         is_out_of_band(turn.response), selected=policy)
         if cancelled():
@@ -739,7 +754,7 @@ def order_replies(unit, link_line=None):
                     if cancelled():
                         return None
                     actions.forget(live, {item for item, owner in turns.items() if owner == current})
-                raise _ContextOverflow(message)
+                raise overflowed(message)
             number = (len(older) + 1) // 2
             if not dropped:
                 # Estimate from the text what brings the prompt down to three quarters of its room.
@@ -768,8 +783,14 @@ def order_replies(unit, link_line=None):
         if cancelled():
             return
         body = None
-        if (automatic or linked_responses) and "serialize_fn" not in kwargs and "request_fn" not in kwargs:
-            active_chat, live, turn, options = args
+        if ((automatic or linked_responses or link_turn is not None)
+                and "serialize_fn" not in kwargs and "request_fn" not in kwargs):
+            if mlx:
+                active_chat, *_, config, response = args
+                live, options = config.chat, None
+                turn = SimpleNamespace(runtime_config=config, response=response)
+            else:
+                active_chat, live, turn, options = args
             if (counted := count_request(active_chat, turn, options)) is None:
                 return
             if message := _context_overflow(*counted[1:]):
@@ -778,7 +799,7 @@ def order_replies(unit, link_line=None):
                 if (fitted := fit_link_turn(active_chat, live, turn, options, counted)) is None:
                     return
                 active_chat, counted = fitted
-                args = active_chat, live, turn, options
+                args = active_chat, *args[1:]
             # Keep the Windows handler's own streaming and speech limits.
             body = None if linked_responses and hasattr(model, "link_context") else counted[0]
         if cancelled():
