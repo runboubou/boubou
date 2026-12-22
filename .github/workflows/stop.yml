@@ -1,0 +1,28 @@
+name: Stop
+
+# Main runs these checks again after a merge. What a merged pull request has left in the queue for a hosted Mac
+# would only keep main waiting.
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  stop:
+    if: github.event.pull_request.merged && github.event.pull_request.head.repo.id == github.repository_id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the unfinished checks of a merged pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNS: repos/${{ github.repository }}/actions/runs
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gh api "$RUNS?event=pull_request&head_sha=$HEAD&per_page=100" --jq '.workflow_runs[]
+            | select(.status != "completed" and (.name == "Quality" or .name == "Packages")) | .id' |
+            while read -r run; do gh api -X POST "$RUNS/$run/cancel" --silent; done
