@@ -312,6 +312,69 @@ fn a_refused_post_can_finish_writing_without_blocking_another_post() {
 }
 
 #[test]
+fn a_long_recording_does_not_wait_for_the_runner_between_reads() {
+    let cache = cache();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = listener.local_addr().unwrap();
+    let (_local, links) = loopback(&cache, offers(api), false);
+    let (_lan, network) = lan(&cache, offers(api), false);
+    const LENGTH: usize = 20 << 20;
+    for (encrypted, link) in [(false, &links.here), (true, &network)] {
+        let mut client = robot_stream(&cache, link, encrypted);
+        let head = format!(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nAuthorization: Bearer {}\r\n\
+             Content-Length: {LENGTH}\r\n\r\n",
+            key(link)
+        );
+        let started = Instant::now();
+        let received = thread::scope(|scope| {
+            let runner = scope.spawn(|| {
+                let (mut runner, _) = listener.accept().unwrap();
+                runner
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buffer = vec![0; 1 << 16];
+                let mut request = Vec::new();
+                let whole = loop {
+                    let read = runner.read(&mut buffer).unwrap();
+                    assert_ne!(read, 0, "the upload was cut short");
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(end) = request.windows(4).take(4096).position(|w| w == b"\r\n\r\n")
+                        && request.len() >= end + 4 + LENGTH
+                    {
+                        break request.split_off(end + 4);
+                    }
+                };
+                runner
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                    .unwrap();
+                whole
+            });
+            client.write_all(head.as_bytes()).unwrap();
+            for block in 0..LENGTH / 65536 {
+                client.write_all(&[block as u8; 65536]).unwrap();
+            }
+            client.flush().unwrap();
+            let mut reply = String::new();
+            let _ = client.read_to_string(&mut reply);
+            assert!(reply.ends_with("\r\n\r\nOK"), "{reply}");
+            runner.join().unwrap()
+        });
+        let took = started.elapsed();
+        assert_eq!(received.len(), LENGTH);
+        assert!(
+            received
+                .chunks(65536)
+                .enumerate()
+                .all(|(i, b)| b.iter().all(|&x| x == i as u8))
+        );
+        // 1,280 reads of 16 KB would wait at least 5 ms each.
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
 fn an_early_runner_refusal_releases_the_seat_and_survives_the_rest_of_the_upload() {
     let cache = cache();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

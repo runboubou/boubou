@@ -182,6 +182,8 @@ impl<'a> Post<'a> {
         let mut sent = None;
         // The first failed write to the runner and when it happened. Nothing more is sent.
         let mut refused: Option<(io::Error, Instant)> = None;
+        // The client's last read had body bytes, so more are likely there already.
+        let mut sending = false;
         loop {
             // A pass usually takes a few milliseconds, so a stop is seen promptly. Only a write
             // to a peer that stops reading can hold it, for up to its 5-second timeout.
@@ -228,7 +230,17 @@ impl<'a> Post<'a> {
             if refused.is_none() && self.complete() {
                 sent.get_or_insert_with(Instant::now);
             }
-            let reply = match receive(&mut runner, &mut buffer) {
+            // The runner rarely answers before it has the whole request. Waiting for it after
+            // every read would hold a long recording to a few megabytes a second.
+            let waits = !sending || self.complete();
+            if !waits {
+                runner.set_nonblocking(true)?;
+            }
+            let reply = receive(&mut runner, &mut buffer);
+            if !waits {
+                runner.set_nonblocking(false)?;
+            }
+            let reply = match reply {
                 Ok(Some(reply)) => reply,
                 // Closing with unread request bytes can reset the runner connection.
                 // Still drain the client after relaying an early final status.
@@ -259,6 +271,7 @@ impl<'a> Post<'a> {
                 return lost(&mut client, error);
             }
             let bytes = receive(&mut client, &mut buffer)?;
+            sending = bytes.is_some_and(|b| !b.is_empty());
             if early_reply || self.complete() {
                 // After a final reply or the last byte, only watch for a disconnect.
                 if bytes.is_none() {
@@ -268,7 +281,7 @@ impl<'a> Post<'a> {
                 // Never prepend an unfinished runner status line to our error.
                 client.head.clear();
                 return Ok(self.failure());
-            } else if bytes.is_some_and(|b| !b.is_empty()) {
+            } else if sending {
                 // Over TLS this counts a record once it is complete, not each byte of it.
                 uploaded = Instant::now();
             }
