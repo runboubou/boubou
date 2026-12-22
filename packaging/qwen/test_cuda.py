@@ -704,7 +704,8 @@ class Context(Fixture):
         scope = CancelScope()
         self.enterContext(cuda.local_model(self.record))
         self.model = ResponsesApiModelHandler(Event(), prompts, generated, setup_kwargs=dict(
-            base_url=cuda.MODEL_URL, model_name="qwen", cancel_scope=scope, speculative_turns=tracker))
+            base_url=cuda.MODEL_URL, model_name="qwen", cancel_scope=scope, speculative_turns=tracker,
+            compact_history=True))
         self.addCleanup(self.model.cleanup)
         self.speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
         self.processor = LMOutputProcessor(Event(), generated, sentences, setup_kwargs={"speculative_turns": tracker})
@@ -1870,6 +1871,101 @@ class Context(Fixture):
 
     def test_changed_transcript_during_scoring_cannot_create_a_response(self):
         self.check_preparation_ownership("score", "transcript")
+
+    def test_a_request_waits_for_a_history_summary_unless_something_else_changes(self):
+        import asyncio
+        import time
+        from threading import Event
+        from unittest.mock import Mock
+        from speech_to_speech.LLM.chat import make_user_message
+
+        tool = {"type": "function", "name": "follow", "parameters": {
+            "type": "object", "properties": {}, "additionalProperties": False}}
+        raw = {"type": "response.create", "event_id": "client", "response": {
+            "input": [self.user("Follow me")], "tools": [tool], "output_modalities": ["text"]}}
+        created, refused, quiet = ["response.created"], ["error"], []
+        for change, expected in (
+            ("none", created), ("late swap", created), ("add", refused), ("delete", refused),
+            ("delete after swap", refused), ("settings", refused), ("speech", refused),
+            ("cancel", quiet), ("released", quiet),
+        ):
+            with self.subTest(change=change):
+                decider = Mock(threshold=0.5)
+                decider.score.return_value = (0.9, 0)
+                self.connect("action", load=Mock(return_value=decider))
+                self.accept("session.update", "session.updated", session={
+                    "type": "realtime", "tools": [], "decision_model": "enabled"})
+                cfg = self.state.runtime_config
+                chat, last = cfg.chat, f"u{cfg.chat.size}"
+                for n in range(chat.size + 1):
+                    self.accept("conversation.item.create", "conversation.item.created",
+                                item=self.user(f"Old line {n}", f"u{n}"))
+                self.accept("response.create", "response.created", response={
+                    "tools": [], "output_modalities": ["text"]})
+                entered, release = Event(), Event()
+                create, swap = self.model.client.responses.create, chat._apply_compaction
+
+                def held(**request):
+                    if not request.get("stream"):  # Only the summary.
+                        entered.set()
+                        if not release.wait(5):
+                            raise AssertionError("summary barrier timed out")
+                    return create(**request)
+
+                def late(*args):
+                    time.sleep(0.2)  # The model is free by now, but the old turns are still in the history.
+                    swap(*args)
+
+                async def scenario():
+                    self.wire.reset_mock()
+                    await self.route(self.unit, self.session, raw, self.wire)
+                    task, = asyncio.all_tasks() - {asyncio.current_task()}
+                    if change == "add":
+                        chat.add_item(make_user_message("Wait"))
+                    elif change == "delete":
+                        chat.delete_item(last)
+                    elif change == "settings":
+                        cfg.session.instructions = "New rules"
+                    elif change == "speech":
+                        self.automatic("Wait")
+                    elif change == "cancel":
+                        await self.route(self.unit, self.session, {"type": "response.cancel"}, self.wire)
+                        await asyncio.wait_for(task, 3)  # The summary still runs.
+                    elif change == "released":
+                        self.unit.session.released_at = 1
+                    release.set()
+                    if change == "delete after swap":
+                        chat._compact_thread.join(5)  # The request cannot look in between.
+                        chat.delete_item(last)
+                    await asyncio.wait_for(task, 5)
+
+                with patch.object(self.model.client.responses, "create", side_effect=held), \
+                     patch.object(chat, "_apply_compaction", late if change == "late swap" else swap):
+                    try:
+                        self.events()  # The end of this reply starts the summary.
+                        self.assertTrue(entered.wait(3), "summary did not start")
+                        asyncio.run(scenario())
+                    finally:
+                        release.set()
+
+                emitted = [event for call in self.wire.send_events.await_args_list for event in call.args[0]]
+                self.assertEqual([event.type for event in emitted], expected)
+                if expected is not created:
+                    for event in emitted:
+                        self.assertEqual((event.error.code, event.error.param, event.error.event_id),
+                                         ("invalid_value", "response", "client"))
+                    decider.score.assert_not_called()
+                    continue
+                count = self.posts("/v1/responses/input_tokens")[-1]
+                self.assertEqual(self.events()[-1].response.status, "completed")
+                generation = self.posts("/v1/responses")[-1]
+                self.assertEqual(count, {key: value for key, value in generation.items()
+                                         if key not in ("stream", "temperature", "max_output_tokens")})
+                sent = json.dumps(generation)
+                self.assertNotIn("Old line 0", sent)
+                for text in ("asked", "said", f"Old line {chat.size}", "Follow me"):
+                    self.assertIn(text, sent)
+                decider.score.assert_called_once()
 
     def test_a_failed_count_applies_the_event(self):
         self.connect("count-error")
