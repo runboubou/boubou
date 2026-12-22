@@ -43,6 +43,23 @@ jobs:
           test "v$version" = "$GITHUB_REF_NAME"
           grep -qx "version = \"$version\"" Cargo.toml
           gh api "repos/$GITHUB_REPOSITORY/actions/workflows/quality.yml/runs?event=push&branch=main&head_sha=$(git rev-parse HEAD)&status=success" --jq '.total_count' | grep -Eq '^[1-9]'
+      - name: Require the real Windows models to have passed on these files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # That workflow runs only for some files. The last commit that changed one of them speaks for this one.
+          mapfile -t paths < <(tr -d '\r' < .github/workflows/qwen-windows.yml | awk -F"'" '
+            /^  push:/ {on = 1; next} /^  [a-z_]+:/ {on = 0}
+            on && /^      - / {print sub(/^!/, "", $2) ? ":(exclude,glob)" $2 : ":(glob)" $2}')
+          test "${#paths[@]}" -gt 0
+          for commit in "$(git log -1 --format=%H -- "${paths[@]}")" "$(git rev-parse HEAD)"; do
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/qwen-windows.yml/runs?head_sha=$commit&status=success" \
+              --jq '[.workflow_runs[] | select(.event != "pull_request")][0].html_url // empty')
+            [ -z "$passed" ] || { echo "$commit passed: $passed"; exit 0; }
+          done
+          echo "No passing run of qwen-windows.yml for this commit. Start one on it, or wait for it." >&2
+          exit 1
       - name: Build the desktop
         id: build
         run: |
