@@ -221,6 +221,8 @@ def omission(name):
         return "example model"
     if name.startswith(build_runtime.HEADERS) and name not in build_runtime.NOTICE_HEADERS:
         return "C++ header"
+    if "/tests/" in name and name.partition("/")[0] not in build_runtime.ZIP_PACKAGES:
+        return "package test"
 
 
 def installed_files(archive, files, expected):

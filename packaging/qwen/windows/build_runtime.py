@@ -102,7 +102,7 @@ def unpack_wheels(wheels, site, deps):
                     entry = zipfile.ZipInfo(name)
                     entry.create_system = 3  # Same ZIP header on Windows and Linux.
                     deps.writestr(entry, archive.read(name))
-                else:
+                elif "/tests/" not in name:  # Only the packages' own test tools import these.
                     archive.extract(name, site)
 
     # scikit-learn preloads its own older DLLs by absolute path, even with an app-local CRT.
