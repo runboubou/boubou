@@ -799,6 +799,104 @@ def mlx_keys(tokenizer, tools, choice):
     return constrain
 
 
+# The last chunk can end just before the ">".
+_BLOCK = re.compile(r"<(?:code|tool_call)(?:>|\Z)")
+# An ordinary reply can mention other tags, such as </code> or C++'s vector<function<int()>>.
+_CALL_TAG = re.compile(r"</?tool_call\b|<(?:function|parameter)=|</(?:function|parameter)>", re.I)
+_TEXT_CALL = re.compile(r"<tool_call>\s*<function=")
+_TEXT_VALUE = rf"((?:(?!{_CALL_TAG.pattern}).)*)"
+_TEXT_PARAMETER = r"\s*<parameter=([^>\n]+)>" + _TEXT_VALUE + "</parameter>"
+_TEXT_BLOCK = re.compile(_TEXT_CALL.pattern + r"([^>\n]+)>((?:" + _TEXT_PARAMETER +
+                         r")*)\s*</function>\s*</tool_call>", re.S)
+# Qwen's template writes earlier arguments with Python's spelling.
+_PYTHON_CONSTANTS = {"True": "true", "False": "false", "None": "null"}
+
+
+class UnusableCall(Exception):
+    """Not a ValueError. The pinned parser skips those and goes on to speak the rest of the reply."""
+
+
+def _text_argument(schema, name, text):
+    """JSON for one untyped value: a number, constant, list or object where the schema takes it, else the text."""
+    # Check this value alone. _check_tool() applies the whole schema to the finished call.
+    schema = {key: rule for key, rule in schema.items()
+              if key.startswith("$") or key in ("definitions", "properties")}
+    literal = text.strip()
+    literal = _PYTHON_CONSTANTS.get(literal, literal)
+    for source in (json.dumps(text) if literal.startswith('"') else literal, json.dumps(text)):
+        try:
+            _validate_parameters(schema, {name: json.loads(
+                source, object_pairs_hook=_unique_fields, parse_int=_decimal, parse_float=_decimal,
+                parse_constant=_decimal)})
+            return source
+        except Exception:
+            continue
+    raise UnusableCall("Invalid function arguments")
+
+
+class _TextCall:
+    """A <tool_call> block in Qwen's own form, <function=name> with <parameter=name> values."""
+
+    def __init__(self, block):
+        self.block = block
+
+    def to_realtime_function_tool_call(self, tools):
+        from openai.types.responses import ResponseFunctionToolCall
+        from speech_to_speech.utils.utils import _generate_id
+
+        if not tools:
+            raise ValueError("No function was offered")  # Dropped, as in the JSON form.
+        call = _TEXT_BLOCK.fullmatch(self.block)
+        tool = next((tool for tool in tools if call and tool.name == call[1]), None)
+        if tool is None:
+            raise UnusableCall("Invalid function call")
+        schema = tool.parameters if isinstance(tool.parameters, dict) else {}
+        arguments = {}
+        for name, text in re.findall(_TEXT_PARAMETER, call[2], re.S):
+            if name in arguments or name not in schema.get("properties", {}):
+                raise UnusableCall("Invalid function arguments")
+            arguments[name] = _text_argument(schema, name, text.removeprefix("\n").removesuffix("\n"))
+        return ResponseFunctionToolCall(
+            type="function_call", id=_generate_id("fc"), call_id=_generate_id("call"), name=tool.name,
+            arguments="{" + ", ".join(f"{json.dumps(name)}: {text}" for name, text in arguments.items()) + "}",
+            status="in_progress")
+
+
+def read_text_calls(lm):
+    """The pinned parser takes only JSON inside <tool_call>. Qwen also writes its own text form there."""
+    from speech_to_speech.LLM.tool_call import function_call as pin
+
+    def find_end(block):
+        if not _TEXT_CALL.match(block):
+            return pin.find_json_tool_call_end(block)
+        # A quote in this form is plain text and does not hide the closing tag.
+        before, end, _ = block.partition(lm.JSON_TOOL_CALL_END)
+        return len(before) + len(end) if end else None
+
+    def read(block):
+        calls = [] if _TEXT_CALL.match(block) else pin.parse_json_tool_call_block(block)
+        return calls or [_TextCall(block)]
+
+    lm.find_json_tool_call_end, lm.parse_json_tool_call_block = find_end, read
+
+
+def _split_mlx_blocks(text, lm):
+    """The text around the call blocks, the number of whole blocks, and whether one is still open."""
+    outside, whole = [], 0
+    while marker := _BLOCK.search(text):
+        outside.append(text[:marker.start()])
+        block = text[marker.start():]
+        if marker[0] == lm.ENTER_CODE:
+            before, end, _ = block.partition(lm.END_CODE)
+            end = len(before) + len(end) if end else None
+        else:
+            end = lm.find_json_tool_call_end(block)
+        if end is None:
+            return outside, whole, True
+        whole, text = whole + 1, block[end:]
+    return [*outside, text], whole, False
+
+
 def _check_mlx_blocks(text, calls, lm):
     """The pinned parser can skip calls, overwrite keys and discard undeclared arguments."""
     import ast
@@ -807,7 +905,7 @@ def _check_mlx_blocks(text, calls, lm):
         return json.loads(source, object_pairs_hook=_unique_fields, parse_float=_decimal)
 
     try:
-        while marker := re.search(r"<code>|<tool_call>", text):
+        while marker := _BLOCK.search(text):
             if marker[0] == lm.ENTER_CODE:
                 source, end, text = text[marker.end():].partition(lm.END_CODE)
                 node = ast.parse(source.strip(), mode="eval").body
@@ -826,6 +924,10 @@ def _check_mlx_blocks(text, calls, lm):
             end = lm.find_json_tool_call_end(block)
             if end is None:
                 raise ValueError
+            if _TEXT_CALL.match(block):
+                next(calls)  # Reading this form gave one call, or refused the reply.
+                text = block[end:]
+                continue
             data = decode(block[len(lm.JSON_TOOL_CALL_ENTER):end - len(lm.JSON_TOOL_CALL_END)])
             text = block[end:]
             for item in data if isinstance(data, list) else [data]:
@@ -879,13 +981,35 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
         if not tools:
             ctx.block_regex = lm.build_block_regex()
             ctx.enter_code, ctx.end_code = lm.ENTER_CODE, lm.END_CODE
-        pending = []
+        pending, said = [], False
+
+        def check_blocks():
+            """Whether the reply has a call block. Refuse it before its next words are spoken."""
+            # The pin strips whole blocks. Tags outside them would be spoken.
+            outside, whole, unfinished = _split_mlx_blocks(ctx.raw_generated_text, lm)
+            if any(_CALL_TAG.search(text) or tools and _MARKUP.search(text) for text in outside):
+                raise ValueError("Unexpected tool markup")
+            # The pin skips a call that it cannot use, and goes on to speak the rest.
+            if tools and whole and not (pending or ctx.tools):
+                raise ValueError("Unusable function call")
+            return whole or unfinished
+
         for chunk in generate(chat, language, gen, ctx, config, response):
             if chunk.tools or pending:
                 pending.append(chunk)
             else:
+                check_blocks()
+                said = said or bool(chunk.text.strip())
                 yield chunk
-        if pending and not cancelled() and not ctx.cancelled:
+        if cancelled() or ctx.cancelled:
+            return
+        block = check_blocks()
+        said = said or bool(ctx.printable_text.strip())
+        # Without tools, a call copied from the history is dropped if the reply also has words.
+        # A reply cut off inside a call ends as incomplete, not completed.
+        if block and not pending and (tools or not said) and not getattr(ctx, "_boubou_cut_off", False):
+            raise ValueError("Unusable function call")
+        if pending:
             if not getattr(ctx, "_boubou_finished", False):
                 raise ValueError("Incomplete tool stream")
             _check_mlx_blocks(ctx.raw_generated_text, (t for chunk in pending for t in chunk.tools), lm)
