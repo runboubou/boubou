@@ -49,11 +49,11 @@ impl Colors {
 pub struct Tone(u8, u8, u8, u8);
 
 /// Selected row: a raised grey pill with its own light text, readable on light and dark themes.
-pub const ROW: Tone = Tone(0x2c, 0x2c, 0x32, 100);
+pub const ROW: Tone = Tone(0x2c, 0x2c, 0x32, 90);
 pub const ROW_TEXT: Tone = Tone(0xf4, 0xf4, 0xf6, 97);
 /// Boubou's own voice and the "On this Mac" light.
 pub const ACCENT: Tone = Tone(0xf2, 0xc2, 0x1b, 33);
-pub const TRACK: Tone = Tone(0x4a, 0x4a, 0x52, 100);
+pub const TRACK: Tone = Tone(0x4a, 0x4a, 0x52, 90);
 pub const WARN: Tone = Tone(0xe8, 0xa3, 0x3d, 33);
 /// A QR code's dark and light modules: the same on every theme, as cameras expect.
 pub const CODE_DARK: Tone = Tone(0x11, 0x11, 0x13, 30);
@@ -346,6 +346,9 @@ mod tests {
         assert_eq!(depth(None, None, Some("xterm")), Colors::Basic);
         assert_eq!(Paint(Colors::None).fg(ACCENT), "");
         assert_eq!(Paint(Colors::Basic).bg(ACCENT), "\x1b[43m");
+        for grey in [ROW, TRACK] {
+            assert_eq!(Paint(Colors::Basic).bg(grey), "\x1b[100m");
+        }
         assert_eq!(Paint(Colors::TrueColor).fg(ACCENT), "\x1b[38;2;242;194;27m");
     }
 
