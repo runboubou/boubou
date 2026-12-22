@@ -1,6 +1,7 @@
 //! Whether the talk key is meant for the linked game (#181 §3.6). The mailbox
 //! names no window or process, so the key counts only while a known program of
-//! that game is in front. Anything unclear leaves typing only.
+//! that game is in front. Anything unclear leaves typing only. The same programs
+//! tell whether a game that went quiet still runs.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};

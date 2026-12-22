@@ -83,12 +83,12 @@ impl<S: Sink> Guest<Owner, S> for Games<'_> {
                 if stop.load(std::sync::atomic::Ordering::Acquire) {
                     return Ok(Floor::Release);
                 }
-                runner.check()?;
                 let result = group.poll(|game, selected| {
                     let Some(epoch) = selected else {
                         wait(game, &mut *console.out)?;
                         return Ok(None);
                     };
+                    runner.check()?;
                     if !game.linked() {
                         wait(game, &mut *console.out)?;
                         if !game.eligible() {
@@ -107,6 +107,8 @@ impl<S: Sink> Guest<Owner, S> for Games<'_> {
                 })?;
                 if stop.load(std::sync::atomic::Ordering::Acquire)
                     || group.selected_lease().map(|(folder, _)| folder) != lease.as_deref()
+                    // It ended while it waited for a game. The next one loads it again.
+                    || result.is_none() && runner.check().is_err()
                 {
                     Ok(Floor::Release)
                 } else {

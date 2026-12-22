@@ -175,6 +175,16 @@ runner loads and the game links, then **Connected** until the game leaves, even
 while the game is paused. Below that, it names a game that BouBou knows, such as
 Project Zomboid. An open menu does not update itself.
 
+When a game goes silent for five seconds, the app ends its conversation and
+closes the microphone. If the game's program still runs, for example at its main
+menu, the runner stays loaded for up to two minutes, so the next save links
+without loading it again. Meanwhile the menu says **Preparing**. The app stops
+the runner when the program ends, another game needs it or the time is up. A
+save that is back in time keeps the runner, even while it stays paused, and plays
+on the sound output that is the default by then. This works only for games that
+the menu can name. One started through `java.exe` is not recognized, and its
+runner stops with the conversation.
+
 Type in the game, or hold Right Ctrl there to speak and release it when done.
 The 30-second limit, the sample rates and the note on shortcuts above apply
 here too. Voice requires a mod that supports [talk-key reports](../../../docs/link.md#report-the-talk-key)

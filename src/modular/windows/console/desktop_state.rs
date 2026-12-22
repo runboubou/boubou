@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 /// Fixed words and names, so nothing that a game sends can show in the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum State {
-    /// The runner is loading for a game, or that game has not answered yet.
+    /// The runner is loading for a game, that game has not answered yet, or it went quiet.
     Preparing,
     /// The game has answered. Its name, if BouBou knows the game.
     Connected(Option<&'static str>),
