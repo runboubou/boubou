@@ -1276,6 +1276,9 @@ mod tests {
         assert!(check_cancel(&second).unwrap_err().is::<Cancelled>());
     }
 
+    /// Set in the process that a terminal test starts for itself.
+    pub(super) const TERMINAL_CHILD: &str = "BOUBOU_TEST_HANGUP";
+
     /// Close a real terminal under a separate process, without a controlling-terminal SIGHUP
     /// to hide a stuck reader. The child must leave through the hang-up error, not a signal.
     pub(super) fn hang_up(test: &str, ready: &str, run: impl FnOnce() -> Result<()>) {
@@ -1296,8 +1299,7 @@ mod tests {
             },
             process::{Command, Stdio},
         };
-        const CHILD: &str = "BOUBOU_TEST_HANGUP";
-        if std::env::var(CHILD).as_deref() == Ok(test) {
+        if std::env::var(TERMINAL_CHILD).as_deref() == Ok(test) {
             let error = run().unwrap_err();
             assert!(
                 error.to_string().contains("The terminal closed"),
@@ -1335,7 +1337,7 @@ mod tests {
         let mut lines = BufReader::new(capture);
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
-            .env(CHILD, test)
+            .env(TERMINAL_CHILD, test)
             .stdin(slave)
             .stdout(Stdio::null())
             .stderr(OwnedFd::from(log))
