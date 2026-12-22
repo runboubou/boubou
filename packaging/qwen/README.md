@@ -12,6 +12,14 @@ cargo fetch --locked
 python3 -B packaging/build-macos.py --qwen "$candidate"
 ```
 
+To run every Mac check of a pull request instead, with two voices and about 10 GB of downloads:
+
+```sh
+work="$(mktemp -d)"
+bash .github/scripts/check_mac_packages.sh build "$work"
+bash .github/scripts/check_mac_packages.sh check "$work"
+```
+
 The Mac runner pins speech-to-speech at upstream `main` commit
 `358dbfe225c5d91e6887987d781054fe9070146d`, which PyPI does not publish. Its
 wheel is built from that commit with only the version changed, so the build

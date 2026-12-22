@@ -1,13 +1,18 @@
+from contextlib import redirect_stderr, redirect_stdout
 import gzip
 import hashlib
 import io
+import json
 from pathlib import Path
+import platform
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packaging/qwen"))
+import build_runner
 from build_runner import indexed_archive, tree_digest
 
 
@@ -55,3 +60,35 @@ class IndexedRunnerTests(unittest.TestCase):
             (source / "link").symlink_to("../outside")
             with self.assertRaisesRegex(ValueError, "Non-relocatable"):
                 indexed_archive(source, root / "runner.tar.gz")
+
+    def test_only_an_intact_runner_from_the_same_sources_is_kept(self):
+        target = build_runner.TARGETS["Darwin", "arm64"]
+
+        def main(output):
+            with patch.object(build_runner, "TARGETS", {(platform.system(), platform.machine()): target}), \
+                    patch.object(sys, "argv", ["build_runner.py", str(output), "--url", "https://example.com/new"]), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                build_runner.main()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "source").mkdir()
+            (root / "source/python3").write_text("interpreter")
+            for case in ("same", "other sources", "damaged"):
+                with self.subTest(case):
+                    output = root / case
+                    output.mkdir()
+                    archive = output / "runner.tar.gz"
+                    indexed_archive(root / "source", archive)
+                    manifest = {"url": "https://example.com/old", "sha256": build_runner.digest(archive),
+                                "sources_sha256": build_runner.sources_digest(target) if case != "other sources" else "0" * 64}
+                    (output / "runtime.json").write_text(json.dumps(manifest))
+                    if case == "damaged":
+                        archive.write_bytes(archive.read_bytes()[:-1])
+                    if case != "same":
+                        self.assertRaises(SystemExit, main, output)
+                        continue
+                    main(output)
+                    self.assertEqual(json.loads((output / "runtime.json").read_text()),
+                                     {**manifest, "url": "https://example.com/new"})
+                    self.assertTrue((output / "voice.py").is_file())

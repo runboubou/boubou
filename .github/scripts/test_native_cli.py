@@ -168,7 +168,7 @@ esac
         self.name = BUILDER["native_name"](VERSION, MAC)
         self.archive = self.archives / f"{self.name}.tar.gz"
 
-    def build(self, *args, node=True):
+    def build(self, *args, node=True, host=("darwin", "arm64")):
         real_run = subprocess.run
         real_output = BUILDER["output"]
 
@@ -186,6 +186,8 @@ esac
                 return str(self.work / "sysroot")
             if argv[0] in {"rustc", "xcrun"}:
                 return "fixture-tool-version"
+            if argv == (str(self.linux / "boubou"), "--version"):
+                return f"boubou {VERSION}"
             return real_output(*argv)
 
         def fetch(path, url, digest):
@@ -194,8 +196,8 @@ esac
         packages = [{"manifest_path": str(self.dep / "Cargo.toml"), "name": "fixture", "version": "1.0.0", "license": "MIT"}]
         env = {} if node else {"PATH": str(self.work / "no-tools")}
         with patch.dict(BUILDER, ROOT=self.root, LICENSES=LICENSES, output=output, fetch_license=fetch,
-                        reachable_packages=lambda target: packages), patch.object(sys, "platform", "darwin"), \
-             patch.object(sys, "argv", ["build-macos.py", *args]), patch.object(BUILDER["platform"], "machine", return_value="arm64"), \
+                        reachable_packages=lambda target: packages), patch.object(sys, "platform", host[0]), \
+             patch.object(sys, "argv", ["build-macos.py", *args]), patch.object(BUILDER["platform"], "machine", return_value=host[1]), \
              patch.object(subprocess, "run", side_effect=run), patch.dict(os.environ, env), redirect_stdout(io.StringIO()):
             BUILDER["main"]()
 
@@ -302,6 +304,21 @@ esac
         smoke.check_cli(root / "boubou", cwd, env, VERSION, smoke.catalog(MAC))
         moved = root.rename(self.work / "BouBou déplacé 原生")
         smoke.check_cli(moved / "boubou", cwd, env, VERSION, smoke.catalog(MAC))
+
+    @unittest.skipUnless(shutil.which("node") and shutil.which("npm"), "requires real npm pack")
+    def test_linux_builds_the_same_linux_packages_as_a_mac(self):
+        linux = ("--format", "both", "--linux", str(self.linux))
+        self.build(*linux, "--qwen", str(self.qwen))
+        from_mac = self.work / "from-mac"
+        self.dest.rename(from_mac)
+        self.build(*linux, host=("linux", "x86_64"))
+        built = {p.relative_to(self.dest).as_posix() for p in self.dest.rglob("*gz")}
+        packages = {f"boubou-{LINUX}-{VERSION}.tgz", f"native/{BUILDER['native_name'](VERSION, LINUX)}.tar.gz"}
+        self.assertEqual(built, {f"boubou-{VERSION}.tgz"} | packages)
+        for name in packages:
+            self.assertEqual(contents(self.dest / name), contents(from_mac / name))
+        with self.assertRaisesRegex(SystemExit, "Apple Silicon"):
+            self.build(*linux, "--qwen", str(self.qwen), host=("linux", "x86_64"))
 
     @unittest.skipUnless(shutil.which("node") and shutil.which("npm"), "requires real npm pack")
     def test_both_preserves_default_npm_file_sets_receipts_and_native_payload(self):
