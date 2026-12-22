@@ -1,6 +1,26 @@
 // Test-only experiment. Never infer actual endpoints or zero-fallback safety from readback.
 // Build like audio_tests.m, adding -framework AudioToolbox. Run from a signed app with
 // the existing microphone-purpose plist. No hardware is opened by --help or bad arguments.
+//
+// To repeat a measurement (macOS 14 or later; earlier versions always end inconclusive):
+// 1. Quiet the room. Play a steady 440 Hz tone into the microphone under test, and 880 Hz into the
+//    default one if it is another, so that neither hears the other's tone. The probe plays 997 Hz.
+//    Keep the tones on until the probe exits: a 440 Hz marker that stops makes the run inconclusive.
+// 2. Run --list, then --engine INPUT_INDEX OUTPUT_INDEX SECONDS from a terminal. Do not confirm yet.
+// 3. Start an observer in a separate process. Every 100 ms it should translate the
+//    probe's process ID with kAudioHardwarePropertyTranslatePIDToProcessObject, read
+//    kAudioProcessPropertyDevices in the input and the output scope, and log the time from
+//    mach_absolute_time(), the devices and both system defaults. Keep that log private.
+// 4. Confirm the devices. Make one change per run, such as an unplug, at least 10 s before the end.
+//    A session has moved to the default microphone 2 to 3 s after a loss.
+// 5. Record the exit code and the verdict line, then compare the observer's log by host time.
+//
+// Exit codes: 0 clean, 3 route lost, 4 unexpected switch (also after a loss), 5 inconclusive,
+// 1 stopped before a verdict, 2 bad arguments. "sample-hal" and "devices" lines are device observations;
+// "input_markers" and "input_channel" lines are what reached the tap. A marker never proves a route, and
+// silence never proves that nothing was captured. The probe polls, so even a clean run can miss a shorter
+// switch: the observer's log decides. One clean run does not qualify the microphone and speaker options.
+// That remains in https://github.com/runboubou/boubou/issues/752.
 #define main boubouAudioEntry
 #include "audio.m"
 #undef main
@@ -10,17 +30,34 @@
 #include <unistd.h>
 #include "audio_route_probe_checks.h"
 
-// Marker strengths are accumulated, never audio samples. Use disposable tones only.
-static _Atomic uint64_t marker440, marker880, markerBuffers;
 static _Atomic bool captureEnabled;
 
-static void markerState(void) {
-    printf("input_markers host_ticks=%llu buffers=%llu power440_sum=%llu power880_sum=%llu\n",
-           (unsigned long long)mach_absolute_time(),
-           (unsigned long long)atomic_load_explicit(&markerBuffers, memory_order_relaxed),
-           (unsigned long long)atomic_load_explicit(&marker440, memory_order_relaxed),
-           (unsigned long long)atomic_load_explicit(&marker880, memory_order_relaxed));
+// Marker strengths are accumulated, never audio samples. Use disposable tones only.
+static void markerState(const struct probe_run *run) {
+    double power440 = 0, power880 = 0;
+    for (unsigned i = 0; i < run->channels; i++) {
+        power440 += run->channel[i].power440;
+        power880 += run->channel[i].power880;
+    }
+    printf("input_markers host_ticks=%llu buffers=%llu power440_sum=%.3g power880_sum=%.3g\n",
+           (unsigned long long)mach_absolute_time(), (unsigned long long)run->buffers, power440, power880);
+}
+
+static enum probe_verdict report(const struct probe_run *run) {
+    markerState(run);
+    for (unsigned i = 0; i < run->channels; i++)
+        printf("input_channel=%u marker=%s power440_sum=%.3g power880_sum=%.3g\n", i,
+               probe_channel_name(&run->channel[i]), run->channel[i].power440, run->channel[i].power880);
+    printf("devices input_lost=%d output_lost=%d census_changed=%d unreadable=%d"
+           " session_input_seen=%d session_output_seen=%d session_input_other=%d session_output_other=%d"
+           " session_input_left=%d session_output_left=%d readback_input_other=%d readback_output_other=%d\n",
+           run->input_lost, run->output_lost, run->census_changed, run->unreadable,
+           run->session_input_seen, run->session_output_seen, run->session_input_other, run->session_output_other,
+           run->session_input_left, run->session_output_left, run->readback_input_other, run->readback_output_other);
+    enum probe_verdict verdict = probe_verdict(run);
+    printf("verdict=%s input_stalled=%d marker_lost=%d\n", probe_verdict_name(verdict), run->input_stalled, run->marker_lost);
     fflush(stdout);
+    return verdict;
 }
 
 static void usage(void) {
@@ -29,7 +66,8 @@ static void usage(void) {
         "Indices are ephemeral. Confirm the selected devices on the controlling terminal in this invocation.\n"
         "--engine requests microphone permission, captures and discards input, and plays a synthetic tone.\n"
         "MAIN_DELAY blocks the main queue for up to SECONDS after playback starts; use independent monitors.\n"
-        "Feed 440 Hz and 880 Hz synthetic tones to the two inputs; cumulative marker strengths are sampled over time.\n"
+        "Play a 440 Hz tone into the selected input only and an 880 Hz tone into another input only.\n"
+        "--engine exits 0 clean, 3 route lost, 4 unexpected switch, 5 inconclusive, 1 stopped before a verdict, 2 bad arguments.\n"
         "Use independent output monitors; readback and notifications do not prove actual routing.\n"
         "Test unplug, same-format replacement, quick reconnect, default changes and setup loss under observation.\n"
         "Never publish device names, UIDs, or recordings. Raw VPIO only tests binding/readback, not audio.\n");
@@ -150,6 +188,39 @@ static long indexOf(NSData *snapshot, AudioDeviceID id) {
     return -1;
 }
 
+// The devices that Core Audio says this process is running, apart from the unit readback and the tap.
+// nil before macOS 14 or when unreadable.
+static NSData *sessionDevices(AudioObjectPropertyScope scope) {
+    const AudioObjectPropertyAddress processAddress = { kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    const AudioObjectPropertyAddress devicesAddress = { kAudioProcessPropertyDevices, scope, kAudioObjectPropertyElementMain };
+    pid_t pid = getpid();
+    AudioObjectID process = kAudioObjectUnknown, ids[64];
+    UInt32 size = sizeof process;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &processAddress, sizeof pid, &pid, &size, &process) != noErr ||
+        size != sizeof process || process == kAudioObjectUnknown) return nil;
+    size = sizeof ids;
+    if (AudioObjectGetPropertyData(process, &devicesAddress, 0, NULL, &size, ids) != noErr ||
+        size > sizeof ids || size % sizeof *ids) return nil;
+    return [NSData dataWithBytes:ids length:size];
+}
+
+static NSData *unitDevice(AudioUnit unit, AudioUnitElement element) {
+    AudioDeviceID id = kAudioObjectUnknown;
+    UInt32 size = sizeof id;
+    if (!unit || AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, element, &id, &size) != noErr ||
+        size != sizeof id) return nil;
+    return [NSData dataWithBytes:&id length:size];
+}
+
+// Read the census after the devices, so that a private aggregate that just went away is not a route.
+static struct probe_use useOf(NSData *used, AudioDeviceID selected, NSData *census) {
+    struct probe_use use = { .readable = used != nil };
+    const AudioDeviceID *ids = used.bytes;
+    for (NSUInteger i = 0; i < used.length / sizeof *ids; i++)
+        probe_use_add(&use, ids[i], selected, indexOf(census, ids[i]) >= 0);
+    return use;
+}
+
 static void unitState(const char *stage, const char *node, AudioUnit unit, NSData *snapshot) {
     if (!unit) { printf("%s %s unit=none\n", stage, node); return; }
     AudioComponentDescription description = {0};
@@ -243,7 +314,7 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     if (!inputWritten || !outputWritten ||
         !pinned(engine.inputNode.audioUnit, engine.outputNode.audioUnit, inputID, outputID, snapshot)) return 1;
     AVAudioFormat *format = [engine.inputNode outputFormatForBus:0];
-    if (format.sampleRate <= 0 || !format.channelCount) { fprintf(stderr, "invalid input format\n"); return 1; }
+    if (format.sampleRate <= 0 || !format.channelCount || format.channelCount > PROBE_CHANNELS) { fprintf(stderr, "invalid input format\n"); return 1; }
     // The voice-processing input can have many more channels than the output.
     AVAudioFormat *outputFormat = [engine.outputNode inputFormatForBus:0];
     if (outputFormat.sampleRate <= 0 || !outputFormat.channelCount) { fprintf(stderr, "invalid output format\n"); return 1; }
@@ -253,26 +324,31 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     [engine attachNode:player];
     [engine connect:player to:engine.mainMixerNode format:markerFormat];
     [engine connect:engine.mainMixerNode to:engine.outputNode format:outputFormat];
+    // Only the sampler queue touches the run. The tap and the main queue send it what they saw.
+    dispatch_queue_t sampler = dispatch_queue_create("audio-route-probe.sampler", DISPATCH_QUEUE_SERIAL);
+    __block struct probe_run run = {0};
     [engine.inputNode installTapOnBus:0 bufferSize:1024 format:nil block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
         (void)when;
         if (!atomic_load_explicit(&captureEnabled, memory_order_acquire)) return;
-        const float *samples = buffer.floatChannelData ? buffer.floatChannelData[0] : NULL;
+        float *const *samples = buffer.floatChannelData;
         AVAudioFrameCount frames = buffer.frameLength;
-        if (!samples || !frames || buffer.format.sampleRate <= 0) return;
-        double a = 0, b = 0, c = 0, d = 0;
+        double rate = buffer.format.sampleRate;
+        if (!samples || !frames || rate <= 0) return;
+        struct probe_buffer heard = { .channels = MIN(buffer.format.channelCount, (AVAudioChannelCount)PROBE_CHANNELS),
+                                      .frames = frames, .seconds = frames / rate };
         for (AVAudioFrameCount i = 0; i < frames; i++) {
-            double sample = samples[i * buffer.stride];
-            if (!isfinite(sample)) continue;
-            double phase = 2.0 * M_PI * i / buffer.format.sampleRate;
-            a += sample * cos(440 * phase); b += sample * sin(440 * phase);
-            c += sample * cos(880 * phase); d += sample * sin(880 * phase);
+            double phase = 2.0 * M_PI * i / rate;
+            double cos440 = cos(440 * phase), sin440 = sin(440 * phase), cos880 = cos(880 * phase), sin880 = sin(880 * phase);
+            for (unsigned channel = 0; channel < heard.channels; channel++) {
+                double sample = samples[channel][i * buffer.stride];
+                struct probe_tones *tones = &heard.tones[channel];
+                tones->energy += sample * sample;
+                tones->cos440 += sample * cos440; tones->sin440 += sample * sin440;
+                tones->cos880 += sample * cos880; tones->sin880 += sample * sin880;
+            }
         }
-        double scale = 1000000.0 / ((double)frames * frames);
-        atomic_fetch_add_explicit(&marker440, (uint64_t)fmin((a*a + b*b) * scale, 1000000), memory_order_relaxed);
-        atomic_fetch_add_explicit(&marker880, (uint64_t)fmin((c*c + d*d) * scale, 1000000), memory_order_relaxed);
-        atomic_fetch_add_explicit(&markerBuffers, 1, memory_order_relaxed);
+        dispatch_async(sampler, ^{ probe_hear(&run, &heard); });
     }];
-    dispatch_queue_t sampler = dispatch_queue_create("audio-route-probe.sampler", DISPATCH_QUEUE_SERIAL);
     // Only the main queue owns the engine. A notification must both originate
     // and be read back in the running generation, never across a phase boundary.
     __block _Atomic uint64_t runningGeneration = 0;
@@ -327,23 +403,41 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     [player scheduleBuffer:tone atTime:nil options:AVAudioPlayerNodeBufferLoops completionHandler:nil];
     [player play];
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, sampler);
-    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, PROBE_SAMPLE_MS * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
     // The main queue may be deliberately blocked: sample HAL only here.
     dispatch_source_set_event_handler(timer, ^{
-        printf("sample-hal host_ticks=%llu census_same=%d\n",
-               (unsigned long long)mach_absolute_time(), sameCensus(snapshot));
-        markerState();
+        NSData *inputs = sessionDevices(kAudioObjectPropertyScopeInput), *outputs = sessionDevices(kAudioObjectPropertyScopeOutput);
+        NSData *census = devices();
+        struct probe_sample sample = {
+            .census_read = census != nil, .census_same = [snapshot isEqual:census],
+            .input_present = indexOf(census, inputID) >= 0, .output_present = indexOf(census, outputID) >= 0,
+            .input = useOf(inputs, inputID, census), .output = useOf(outputs, outputID, census),
+        };
+        probe_observe(&run, sample);
+        printf("sample-hal host_ticks=%llu census_same=%d input_present=%d output_present=%d"
+               " session_input_selected=%d session_input_other=%d session_output_selected=%d session_output_other=%d\n",
+               (unsigned long long)mach_absolute_time(), sample.census_same, sample.input_present, sample.output_present,
+               sample.input.selected, sample.input.other, sample.output.selected, sample.output.other);
+        markerState(&run);
         fflush(stdout);
     });
     dispatch_semaphore_t cancelled = dispatch_semaphore_create(0);
     dispatch_source_set_cancel_handler(timer, ^{ dispatch_semaphore_signal(cancelled); });
     dispatch_resume(timer);
     atomic_store_explicit(&runningGeneration, 1, memory_order_release);
+    void (^readBack)(void) = ^{
+        NSData *input = unitDevice(engine.inputNode.audioUnit, 1), *output = unitDevice(engine.outputNode.audioUnit, 0);
+        NSData *census = devices();
+        struct probe_use inputUse = useOf(input, inputID, census), outputUse = useOf(output, outputID, census);
+        dispatch_async(sampler, ^{ probe_read_back(&run, inputUse, outputUse); });
+    };
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(NSTimeInterval)seconds];
     if (delay) [NSThread sleepForTimeInterval:(NSTimeInterval)delay];
     while (until.timeIntervalSinceNow > 0) {
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
+        readBack();
     }
+    readBack();
     atomic_store_explicit(&runningGeneration, 0, memory_order_release);
     dispatch_source_cancel(timer);
     [[NSNotificationCenter defaultCenter] removeObserver:observer];
@@ -354,8 +448,10 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     [player stop];
     [engine stop];
     [engine.inputNode removeTapOnBus:0];
-    markerState();
-    return 0;
+    // A tap callback already in flight may still queue its buffer, so decide on the sampler queue.
+    __block enum probe_verdict verdict;
+    dispatch_sync(sampler, ^{ verdict = report(&run); });
+    return verdict;
 }
 
 int main(int argc, const char *argv[]) {
