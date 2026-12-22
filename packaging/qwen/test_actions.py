@@ -9,9 +9,12 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from openai.types.realtime.conversation_item import (
+    RealtimeConversationItemFunctionCall, RealtimeConversationItemFunctionCallOutput,
+)
 from speech_to_speech.api.openai_realtime import websocket_router
 from speech_to_speech.api.openai_realtime.service import RealtimeService
-from speech_to_speech.LLM.chat import make_user_message
+from speech_to_speech.LLM.chat import make_assistant_message, make_user_message
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.messages import GenerateResponseRequest
 
@@ -168,6 +171,20 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(actions.resolve(self.pending(metadata=correction)), ([], "none"))
         self.assertEqual(actions.resolve(self.pending(link=True, metadata=correction))[1], "auto")
         self.assertEqual(self.model.score.call_count, 2)
+
+        # A running call leaves the request open. Its result settles it, without hiding older app state.
+        request, reply = ("user", "Start the speaker."), ("assistant", "OK!")
+        for call_id, finished, history in (("c1", False, [request, reply]), ("c2", True, [reply])):
+            chat.add_item(make_user_message(request[1]))
+            chat.add_ordered_function_call(RealtimeConversationItemFunctionCall(
+                type="function_call", name="talk", call_id=call_id, arguments="{}"))
+            if finished:
+                chat.add_item(RealtimeConversationItemFunctionCallOutput(
+                    type="function_call_output", call_id=call_id, output="Done."))
+            chat.add_item(make_assistant_message(reply[1]))
+            chat.add_item(make_user_message("Okay."))
+            actions.resolve(self.pending())
+            self.assertEqual(self.model.score.call_args.args[:3], ("Okay.", history, "Platform 5."))
 
     async def test_deleting_a_withdrawal_does_not_revive_the_previous_request(self):
         await self.dispatch(decision_model="enabled")

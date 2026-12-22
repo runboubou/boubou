@@ -173,8 +173,11 @@ def latest(config, context_mark, event_mark, turn_id, revision):
     if words.startswith((context_mark, event_mark)):
         return None
     history = []
+    limit = 2
     state = None
     for item in reversed(items[:-1]):
+        if item.type == "function_call_output":
+            limit = len(history)  # A result settles the requests before it. App state may be older.
         role = getattr(item, "role", None)
         if role not in ("user", "assistant"):
             continue
@@ -186,9 +189,9 @@ def latest(config, context_mark, event_mark, turn_id, revision):
                     state = json.loads(state)
                 except ValueError:
                     pass  # Direct Realtime callers may send ordinary text as context.
-        elif line and not line.startswith(event_mark) and len(history) < 2:
+        elif line and not line.startswith(event_mark) and len(history) < limit:
             history.append((role, line))
-        if state is not None and len(history) == 2:
+        if state is not None and len(history) == limit:
             break
     return words, history[::-1], state
 

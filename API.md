@@ -305,7 +305,7 @@ Wait for **both** fields shown in this abbreviated server event. Older runners m
 
 Then send the next update with your functions. To turn assistance off, request `"disabled"` with empty tools and wait for matching confirmation. A rejection leaves settings unchanged. Without confirmation, keep tools empty or deliberately choose native behavior. Negotiate again after reconnecting.
 
-On a new user request with eligible tools, the optional model scores the latest words, recent conversation, app context and offered descriptions locally. The language model can propose a call, ask for a missing detail or answer without acting. For this check the local model sees prior outcomes as context, without earlier call syntax to imitate. The conversation still contains the original calls and results. Context, an event or a tool result cannot authorize work. Scoring failures and timeouts end the reply without a call. Never retry these automatically with a different strategy.
+On a new user request with eligible tools, the optional model scores the latest words, recent conversation since the last tool result, app context and offered descriptions locally. The language model can propose a call, ask for a missing detail or answer without acting. For this check the local model sees prior outcomes as context, without earlier call syntax to imitate. The conversation still contains the original calls and results. Context, an event or a tool result cannot authorize work. Scoring failures and timeouts end the reply without a call. Never retry these automatically with a different strategy.
 
 ## Realtime tool results
 
