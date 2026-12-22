@@ -396,7 +396,7 @@ def remove_crashed_loads(root):
                 lock = os.open("lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
             except FileNotFoundError:
                 # An older version made it, or its owner has yet to lock it. The launcher
-                # stops a load after five minutes, so after an hour nobody uses it.
+                # stops a load after an hour at most, so after that nobody uses it.
                 if time.time() - os.fstat(directory).st_mtime < 3600:
                     continue
             else:
