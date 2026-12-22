@@ -1,20 +1,28 @@
 name: Qwen Mac runtime
 
-# Pull requests that change the modular runtime build the package and check two
-# guided profiles, unless all changes are Windows-only. Quality covers the Rust side of every pull request. The
+# The packages as a release builds them. A merge that changes the modular runtime builds them and checks two
+# guided profiles here. Before it, packages.yml checked the same in less time on the pull request. The
 # weekly run and manual runs check every profile. So does a release, unless an
 # earlier release already checked every profile on the same runner and model files.
 # A manual run that selects standalone APIs checks only those. The run's summary says what ran.
 on:
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - 'packaging/qwen/**'
+      - '!packaging/qwen/windows/**'
       - '!packaging/qwen/**/*.md'
       - 'packaging/build-macos.py'
       - 'src/modular.rs'
       - 'src/modular/**'
+      - '!src/modular/windows/**'
       - '.github/workflows/qwen-macos.yml'
+      - '.github/workflows/packages.yml'
+      - '.github/scripts/check_mac_packages.sh'
       - '.github/scripts/check_native_pocket.sh'
+  pull_request:
+    paths:
+      - '.github/workflows/qwen-macos.yml'
   schedule:
     - cron: '23 4 * * 1'
   workflow_dispatch:
@@ -73,7 +81,7 @@ env:
   BOUBOU_NO_UPDATE_CHECK: '1'
 
 concurrency:
-  group: qwen-mac-${{ github.ref }}
+  group: qwen-mac-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -85,7 +93,6 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
       binary-sha256: ${{ steps.binary.outputs.sha256 }}
-      windows_only: ${{ steps.scope.outcome == 'success' && steps.scope.outputs.windows_only == 'true' }}
     steps:
       - name: Reject incompatible native inputs
         env:
@@ -117,21 +124,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Identify Windows-only pull requests
-        id: scope
-        if: >-
-          github.event_name == 'pull_request' &&
-          startsWith(github.workflow_ref, format('{0}/.github/workflows/qwen-macos.yml@', github.repository))
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GIT_TERMINAL_PROMPT: '0'
-        run: |
-          set -euo pipefail
-          git fetch --quiet --no-tags --no-recurse-submodules --unshallow origin "$GITHUB_SHA"
-          python3 -I -B .github/scripts/qwen_macos_paths.py >> "$GITHUB_OUTPUT"
       - name: Reject incorrect native candidate tag
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.native_candidate_tag != ''
         env:
@@ -151,11 +143,16 @@ jobs:
             echo 'http://mirrors.edge.kernel.org/ubuntu/' | sudo tee -a /etc/apt/apt-mirrors.txt > /dev/null
           fi
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
+      # Runs on main keep their Cargo cache for pull requests. A release uses none.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          shared-key: release
       - name: Build the Linux CLI
         run: |
           set -e
           python3 -I -B packaging/qwen/test_cuda.py ModelMetadata
-          cargo build --locked --release
+          cargo build --locked --release --bin boubou
       - name: Hash the Linux CLI
         id: binary
         run: echo "sha256=$(sha256sum target/release/boubou | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
@@ -168,7 +165,6 @@ jobs:
 
   candidate:
     needs: linux
-    if: github.event_name != 'pull_request' || needs.linux.outputs.windows_only != 'true'
     runs-on: macos-15
     timeout-minutes: 30
     outputs:
@@ -197,10 +193,14 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          shared-key: release
       - name: Build or reuse the relocatable arm64 runtime and lock the model files
         id: runner
         env:
-          REUSE: ${{ inputs.native != true && (inputs.reuse == true || github.event_name == 'pull_request') }}
+          REUSE: ${{ inputs.native != true && inputs.reuse == true }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -230,6 +230,17 @@ jobs:
             python -B packaging/qwen/build_runner.py "$target" --url "$url"
           fi
           echo "reused=$reused" >> "$GITHUB_OUTPUT"
+      - name: Keep the runner and the model list for pull requests
+        id: kept
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          bash .github/scripts/check_mac_packages.sh keep "$RUNNER_TEMP"
+          echo "key=$(bash .github/scripts/check_mac_packages.sh key)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          key: qwen-mac-${{ steps.kept.outputs.key }}
+          path: ${{ runner.temp }}/kept
       # This version's own address answers 404 unless its release uploaded a new runner.
       - name: Use the identical published runner's address
         id: published
@@ -302,7 +313,7 @@ jobs:
         id: pack
         env:
           # Reusable workflows inherit the caller's event; Release calls this on a tag push.
-          FORMAT: ${{ inputs.native == true && 'native' || ((github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && 'both' || 'npm') }}
+          FORMAT: ${{ inputs.native == true && 'native' || (github.event_name == 'schedule' || github.event_name == 'push' && github.ref != 'refs/heads/main') && 'npm' || 'both' }}
         run: |
           set -euo pipefail
           echo "format=$FORMAT" >> "$GITHUB_OUTPUT"
@@ -633,7 +644,7 @@ jobs:
           artifact-ids: ${{ needs.candidate.outputs.native-id }}
           path: ${{ runner.temp }}/native
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.candidate.outputs.format != 'native' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && contains(matrix.profiles, 'pocket-tts:english_2026-10')
+        if: needs.candidate.outputs.format == 'both' && contains(matrix.profiles, 'pocket-tts:english_2026-10')
         with:
           name: boubou-native-cli
           path: ${{ runner.temp }}/native
@@ -756,13 +767,8 @@ jobs:
           SPEECH: ${{ github.event_name == 'workflow_dispatch' && inputs.speech_only == true }}
           COMBINED: ${{ github.event_name == 'workflow_dispatch' && inputs.speech_transcription == true }}
           NATIVE: ${{ inputs.native == true }}
-          WINDOWS_ONLY_SKIP: ${{ github.event_name == 'pull_request' && needs.linux.result == 'success' && needs.linux.outputs.windows_only == 'true' && needs.candidate.result == 'skipped' }}
         run: |
           set -euo pipefail
-          if [ "$WINDOWS_ONLY_SKIP" = true ]; then
-            echo 'Qwen Mac packaging and model checks skipped: every changed path is under `src/modular/windows/` or `packaging/qwen/windows/`.' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
           jq -r '
             def ran($job; $unselected):
               .[$job].result as $result
