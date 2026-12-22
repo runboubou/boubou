@@ -178,6 +178,21 @@ def _spoken_events(events):
         yield event
 
 
+def _mark_cut(events, limit):
+    """Report a reply that used up its limit as cut off, before anything judges how it ends."""
+    from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd, Usage
+
+    usage = None
+    for event in events:
+        if isinstance(event, Usage):
+            usage = event
+        # b11960 can mark a truncated reply completed.
+        elif (isinstance(event, ProviderResponseEnd) and event.status == "completed"
+                and limit is not None and usage.output_tokens >= limit):
+            event.status, event.reason = "incomplete", "max_output_tokens"
+        yield event
+
+
 def _bind(method, **bindings):
     return FunctionType(method.__code__, {**method.__globals__, **bindings}, argdefs=method.__defaults__)
 
@@ -374,7 +389,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                     limit = request.get("max_output_tokens")
                     events = _checked_stream(api_response, limit)
                     parsed = super()._iter_stream_events(_speech_items(events) if speech else events)
-                    for event in _speech_deltas(parsed):
+                    for event in _speech_deltas(_mark_cut(parsed, limit)):
                         if isinstance(event, ToolCall):
                             pending.append(event)
                             continue
@@ -383,15 +398,10 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                             continue
                         if isinstance(event, ProviderResponseEnd):
                             if event.status == "completed":
-                                # b11960 can mark a truncated call completed.
-                                if limit is not None and usage.output_tokens >= limit:
-                                    event.status = "incomplete"
-                                    event.reason = "max_output_tokens"
-                                else:
-                                    # Check the whole batch against this POST before releasing the first call.
-                                    for call in pending:
-                                        _check_tool(request, call.item)
-                                    yield from pending
+                                # Check the whole batch against this POST before releasing the first call.
+                                for call in pending:
+                                    _check_tool(request, call.item)
+                                yield from pending
                             if usage is not None:
                                 yield usage
                             # 1.1.0 copies provider errors into the voice response.

@@ -855,6 +855,28 @@ class ResponsesTest(unittest.TestCase):
             self.assertEqual(len(self.http.requests), 2)
             self.assertEqual(self.http.requests[-1][2]["max_output_tokens"], 1024)
 
+    def test_a_reply_cut_inside_a_tag_is_incomplete(self):
+        from speech_to_speech.LLM.base_openai_compatible_language_model import PROVIDER_FAILURE_FALLBACK
+        from speech_to_speech.pipeline.messages import LLMResponseChunk
+
+        def texts(chunks):
+            return "".join(c.text for c in chunks if isinstance(c, LLMResponseChunk))
+
+        with self.handler() as model:
+            for modality in ("text", "audio"):
+                for fields in ({"tools": [TOOL]}, ASK):
+                    for partial in ("<", "</l", "<tool_ca"):
+                        with self.subTest(modality=modality, fields=fields, partial=partial):
+                            raw = "Hi. " + partial
+                            self.http.mode = deltas("Hi. ", partial) + completed_calls(message(raw), CALL)
+                            settings = dict(fields, output_modalities=[modality])
+                            chunks = self.assert_no_call(
+                                model, turn(**settings, max_output_tokens=8), incomplete=True)
+                            self.assertEqual(texts(chunks).strip(), "Hi.")
+                            # A whole reply must not end inside possible tool markup.
+                            chunks = self.assert_no_call(model, turn(**settings, max_output_tokens=9))
+                            self.assertEqual(texts(chunks).replace(PROVIDER_FAILURE_FALLBACK, "").strip(), "Hi.")
+
     def test_interleaved_text_streams_keep_their_own_limits(self):
         message = {"type": "message", "id": "msg_a", "status": "completed", "role": "assistant",
                    "content": [{"type": "output_text", "text": "OK", "annotations": []}]}
