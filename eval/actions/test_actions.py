@@ -6,9 +6,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 import baseline
 import encoder
+import replay
 from cases import ROOT, offered, read
 from score import measure, score
 
@@ -501,6 +503,93 @@ class HistoryCLI(unittest.TestCase):
         self.assertFalse(request["exact_call"])
         for row in rows[-3:]:
             self.assertFalse(reports[row["id"]]["metrics"]["wrong_function"], row["id"])
+
+
+class Socket:
+    """A Realtime server that answers in words, unless the test asks for a failure."""
+
+    def __init__(self, sockets, failure=None):
+        self.sent, self.failure, self.closed = [], failure, False
+        self.events = [{"type": "session.created"}]
+        sockets.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.closed = True
+
+    def recv(self, timeout):
+        return json.dumps(self.events.pop(0))
+
+    def send(self, text):
+        event = json.loads(text)
+        self.sent.append(event)
+        kind = event["type"]
+        if kind == "session.update":
+            answer = {"type": "session.updated", "session": event["session"]}
+            if "decision_model" in event["session"] and self.failure != "unconfirmed":
+                answer["decision_model_confirmed"] = True
+            self.events.append(answer)
+        elif kind == "conversation.item.create":
+            self.events.append({"type": "conversation.item.created", "item": event["item"]})
+        elif self.failure == "rejected":
+            self.events.append({"type": "error", "error": {"code": "test"}})
+        else:
+            status = "completed"
+            self.events.append({"type": "response.created", "response": {"id": "resp_0"}})
+            if self.failure == "failed":
+                status = "failed"
+                self.events.append({"type": "error", "error": {"type": "response_failed"}})
+            self.events.append(HistoryCLI.done(status=status, output=[HistoryCLI.message("Lantern.")]))
+
+
+class Replay(unittest.TestCase):
+    def test_both_strategies_send_the_same_inputs_on_fresh_connections(self):
+        data = read("lantern")
+        cases = {case["id"]: case for case in data["cases"]}
+        sent = {}
+        for strategy in ("enabled", "disabled"):
+            sockets = []
+            rows = list(replay.replay(lambda: Socket(sockets), data, 2, strategy))
+            self.assertEqual((len(sockets), len(rows)), (10, 10))
+            self.assertTrue(all(socket.closed for socket in sockets))
+            total = score(data["cases"], rows, "proposal", 2, history_observations=[])["all"]
+            self.assertEqual((total["incomplete"], total["negative_failure"], total["miss"]), ([0, 10], [0, 6], [4, 4]))
+            for socket, row in zip(sockets, rows):
+                first, *items, offer, ask = socket.sent
+                case = cases[row["id"]]
+                self.assertEqual((first["session"].pop("decision_model"), first["session"]["tools"]), (strategy, []))
+                self.assertEqual([event["item"] for event in items], case["prefix"])
+                self.assertEqual([tool["name"] for tool in offer["session"]["tools"]], case["offered"])
+                self.assertEqual(ask["response"]["input"][0]["content"][0]["text"], case["line"])
+            sent[strategy] = [socket.sent for socket in sockets]
+        self.assertEqual(sent["enabled"], sent["disabled"])
+
+    def test_waits_for_the_previous_connection_to_finish(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.side_effect = [b'{"state":"busy"}', b'{"state":"idle"}']
+        with patch.object(replay.urllib.request.OpenerDirector, "open", return_value=response) as opened:
+            replay.wait_until_idle(2682)
+        self.assertEqual(opened.call_count, 2)
+
+    def test_every_failure_is_an_incomplete_trial(self):
+        data = read("lantern")
+        failures = iter(("unconfirmed", "rejected", "failed", "refused", None))
+        sockets = []
+
+        def connect():
+            failure = next(failures)
+            if failure == "refused":
+                raise ConnectionRefusedError
+            return Socket(sockets, failure)
+
+        rows = list(replay.replay(connect, data, 1, "enabled"))
+        self.assertEqual([row["status"] for row in rows],
+                         ["ValueError", "ValueError", "failed", "ConnectionRefusedError", "completed"])
+        self.assertEqual(len(sockets[0].sent), 1)  # Without confirmation, no functions are offered.
+        total = score(data["cases"], rows, "proposal", 1, history_observations=[])["all"]
+        self.assertEqual((total["incomplete"], total["negative_failure"]), ([4, 5], [3, 3]))
 
 
 if __name__ == "__main__":

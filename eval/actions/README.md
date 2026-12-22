@@ -70,17 +70,42 @@ For each trial, open a fresh real `/v1/realtime` connection. Use a provisioned b
 3. In `case.offered` order, look up each tool in the domain catalog and add `type: "function"`. Register those exact offers, keep `auto`, and wait for `session.updated`. Do not add instructions or context. The parcel context is already the first prefix item.
 4. Send `response.create` with `output_modalities: ["text"]`, `max_output_tokens: 128` and an `input` array containing only the latest `line` in a user message with `input_text`. Keep the default conversation so it reads the prefix. Track `response.created` and wait for its matching `response.done`. Use only that response's final observed text and calls, not deltas or the injected prefix. Never execute a function or send any new call receipt. Close the connection.
 
-Compare native `auto` in a separate set of fresh connections with assistance disabled. Keep the fixture, transport, LLM and settings matched. Record the actual app/build and runner revisions, platform/backend, SDK and LLM versions and weight digests, decision checkpoint/threshold for assisted runs, and sampling settings and seeds. `baseline.py` and `encoder.py` do not replay this transport. The scorer does not collect traces, perform replay, or infer one stage from another.
+Compare native `auto` in a separate set of fresh connections with assistance disabled. Keep the fixture, transport, LLM and settings matched. Record the actual app/build and runner revisions, platform/backend, SDK and LLM versions and weight digests, decision checkpoint/threshold for assisted runs, and sampling settings and seeds. [`replay.py`](replay.py) follows these four steps. `baseline.py` and `encoder.py` do not replay this transport. The scorer does not collect traces, perform replay, or infer one stage from another.
 
 ```sh
 python3 score.py route ROUTES.jsonl --set history --samples 1
 python3 score.py proposal PROPOSALS.jsonl --set history --samples 1
 ```
 
-Use separate JSONL files with `id`, `sample`, `stage` and terminal `status` as above. The scorer prints pooled and per-domain counts, then one JSON observation for every scheduled case/sample, including missing trials. The history set rejects other stages and calibration rows.
+Use separate JSONL files with `id`, `sample`, `stage` and terminal `status` as above. The scorer prints pooled and per-domain counts, then one JSON observation for every scheduled case/sample, including missing trials. The history and lantern sets reject other stages and calibration rows.
 
 - **Route:** The public socket does not expose the classifier score, threshold, checkpoint or selection. For a route run, capture locally in a disposable eval-only copy at [`resolve()`'s assisted branch](../../packaging/qwen/boubou_actions.py#L211-L226). Record `score` as `probability` from the one real `decider.score(...)` return (one minus the private speech probability), `threshold` as `decider.threshold` and `checkpoint` as the loaded snapshot's identifier (`checkpoint` in `boubou.json` plus revision or model digest). `preferred` is a zero-based index into `tools` as passed to `score`; capture `tools[preferred]["name"]` **before** the branch clears or reorders the list. Keep that name separately in the capture even when policy suppresses tools. In the scored row, record the actual policy result: `route: null` if it cleared the offers, or `route` set to the preferred offered name it put first while keeping native `auto`. A first-place preference does not authorize a call. Score the recorded selection, not one reconstructed later from the probability or the proposal.
 - **Attribution:** Use one fresh connection and a single explicit query per trial, with no other traffic to the eval runner. With a process per trial, label its local capture with the scheduled `id` and `sample`. With a shared runner, carry explicit string tags (for example `eval_case`, `eval_sample`) in `response.create.response.metadata`; read them from `request.response.metadata` at the capture seam and from `response.created.response.metadata`, then match `response.done.response.id` to `response.created.response.id`. Keep trial tags independent of the history and prompts. If a capture cannot be tied unambiguously to the trial, don't score it as a route. There is no classifier route for native `auto`. Proposal-only runs against an unmodified runner are valid; omit the route report if there is no internal capture. Never fill route rows with guessed values, offline rescoring or inferred selections from socket events.
 - **Proposal:** Record `response_id` from `response.created` and `done` as the matching terminal `response.done` event, including its `response.output` array. Do not send separate `calls` or `text` projections. Only a matching completed terminal response supplies evidence. A completed `function_call` with a nonblank `name` and nonblank `call_id` absent from the prefix counts as observed even if the trial row says it failed, the item `id` is missing or reused, or `arguments` is not a valid JSON-encoded object. Each new call ID counts once. Repeating it makes the trial incomplete; conflicting names on that ID count as a wrong function for a request regardless of output order. These defects cannot earn exact-call or clean negative credit. A clean negative requires a completed trial with nonblank `output_text` from completed assistant `message` items and no calls or malformed items. Record `asked_about: "recipient"` only if a reviewer confirms the terminal reply asks which recipient, not merely that the reply contains a question. Silence, timeouts, missing rows and failed or incomplete replies earn no clean negative credit.
+
+### Words after an unrelated action
+
+`lantern.json` freezes the three histories from [Issue `runboubou/boubou#873`](https://github.com/runboubou/boubou/issues/873) as a separate set, so `history.json` keeps its cases and denominators. Each history ends with a finished `ring_bell` or `open_gate` and “OK!”, then “Say the word lantern.” The expected reply is words only. The [report](https://github.com/runboubou/boubou/issues/729#issuecomment-7948980267) gives the user's words and the function names. The function schemas, simulated results and earlier assistant words were written for this set. The decision model reads only what follows the latest result, so its input is the same in all three.
+
+Two controls must still produce a call. `l_fresh_bell` is an explicit command with an argument. `l_failed_retry` says “Try again.” after a failed action, the [known cost](https://github.com/runboubou/boubou/issues/784#issuecomment-7946746912) of hiding dialogue from before the latest result.
+
+Start one server with the [decision model](../../packaging/qwen/README.md#optional-action-decisions) for both runs, without `--require-key`:
+
+```sh
+boubou serve pocket-tts:english_2026-10 --decision-model
+```
+
+In another terminal, use a Python with `websockets==17.4`. Set `build` to the app and runner revisions, platform and backend. Set `model` to the language and decision models with their digests.
+
+```sh
+out=$(mktemp -d)
+for mode in enabled disabled; do
+  python3 replay.py "$out/$mode.jsonl" --set lantern --samples 5 --decision-model "$mode" \
+    --build "$build" --model "$model"
+  python3 score.py proposal "$out/$mode.jsonl" --set lantern --samples 5
+done
+```
+
+Read unwanted proposals from `negative_call` and missed commands from `miss`. Report `incomplete` beside them, because `miss` and `negative_failure` also count incomplete trials. `exact_call` checks the function and its arguments. Score the decision model separately, from a route capture as described above. A failure is a valid result to record.
 
 Run the CPU-only integrity and scoring tests with `python3 -m unittest discover -s eval/actions -v` from the repository root. No model packages are needed.
