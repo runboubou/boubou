@@ -527,7 +527,9 @@ class Socket:
         self.sent.append(event)
         kind = event["type"]
         if kind == "session.update":
-            answer = {"type": "session.updated", "session": event["session"]}
+            answer = {"type": "session.updated", "session": dict(event["session"])}
+            if self.failure == "wrong mode":
+                answer["session"]["decision_model"] = "disabled"
             if "decision_model" in event["session"] and self.failure != "unconfirmed":
                 answer["decision_model_confirmed"] = True
             self.events.append(answer)
@@ -559,10 +561,19 @@ class Replay(unittest.TestCase):
             for socket, row in zip(sockets, rows):
                 first, *items, offer, ask = socket.sent
                 case = cases[row["id"]]
-                self.assertEqual((first["session"].pop("decision_model"), first["session"]["tools"]), (strategy, []))
+                self.assertEqual(first, {"type": "session.update", "session": {
+                    "type": "realtime", "tools": [], "tool_choice": "auto", "max_output_tokens": 128,
+                    "decision_model": strategy}})
+                del first["session"]["decision_model"]
                 self.assertEqual([event["item"] for event in items], case["prefix"])
-                self.assertEqual([tool["name"] for tool in offer["session"]["tools"]], case["offered"])
-                self.assertEqual(ask["response"]["input"][0]["content"][0]["text"], case["line"])
+                self.assertEqual(offer, {"type": "session.update", "session": {
+                    "type": "realtime", "tool_choice": "auto",
+                    "tools": [dict(type="function", **tool) for tool in offered(data, case)]}})
+                self.assertEqual(ask, {"type": "response.create", "response": {
+                    "output_modalities": ["text"], "max_output_tokens": 128,
+                    "input": [{"type": "message", "role": "user",
+                               "content": [{"type": "input_text", "text": case["line"]}]}],
+                    "metadata": {"eval_case": row["id"], "eval_sample": str(row["sample"])}}})
             sent[strategy] = [socket.sent for socket in sockets]
         self.assertEqual(sent["enabled"], sent["disabled"])
 
@@ -575,7 +586,7 @@ class Replay(unittest.TestCase):
 
     def test_every_failure_is_an_incomplete_trial(self):
         data = read("lantern")
-        failures = iter(("unconfirmed", "rejected", "failed", "refused", None))
+        failures = iter(("unconfirmed", "wrong mode", "rejected", "failed", "refused"))
         sockets = []
 
         def connect():
@@ -586,10 +597,19 @@ class Replay(unittest.TestCase):
 
         rows = list(replay.replay(connect, data, 1, "enabled"))
         self.assertEqual([row["status"] for row in rows],
-                         ["ValueError", "ValueError", "failed", "ConnectionRefusedError", "completed"])
-        self.assertEqual(len(sockets[0].sent), 1)  # Without confirmation, no functions are offered.
+                         ["ValueError", "ValueError", "ValueError", "failed", "ConnectionRefusedError"])
+        self.assertEqual([len(socket.sent) for socket in sockets[:2]], [1, 1])  # Without confirmation, no functions are offered.
         total = score(data["cases"], rows, "proposal", 1, history_observations=[])["all"]
-        self.assertEqual((total["incomplete"], total["negative_failure"]), ([4, 5], [3, 3]))
+        self.assertEqual((total["incomplete"], total["negative_failure"]), ([5, 5], [3, 3]))
+
+    def test_the_run_record_cannot_be_blank(self):
+        for build, model in (("", "m"), ("b", " ")):
+            argv = ["replay.py", "/dev/null", "--set", "lantern", "--samples", "1", "--decision-model", "enabled",
+                    "--build", build, "--model", model]
+            with patch.dict(sys.modules, {"websockets.sync.client": MagicMock()}), patch.object(sys, "argv", argv), \
+                    patch("sys.stderr") as stderr, self.assertRaises(SystemExit):
+                replay.main()
+            self.assertIn("must not be blank", str(stderr.write.call_args_list))
 
 
 if __name__ == "__main__":

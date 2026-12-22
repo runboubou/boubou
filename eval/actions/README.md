@@ -106,6 +106,6 @@ for mode in enabled disabled; do
 done
 ```
 
-Read unwanted proposals from `negative_call` and missed commands from `miss`. Report `incomplete` beside them, because `miss` and `negative_failure` also count incomplete trials. `exact_call` checks the function and its arguments. Score the decision model separately, from a route capture as described above. A failure is a valid result to record.
+Read unwanted proposals after the word requests from `negative_call`. Read missed commands from `miss` and commands answered with a different function from `wrong_function`. Report `incomplete` beside them, because `miss` and `negative_failure` also count incomplete trials. `exact_call` checks the function and its arguments. Score the decision model separately, from a route capture as described above. `replay.py` sends the `eval_case` and `eval_sample` tags that tie a capture to its trial. A failure is a valid result to record.
 
 Run the CPU-only integrity and scoring tests with `python3 -m unittest discover -s eval/actions -v` from the repository root. No model packages are needed.

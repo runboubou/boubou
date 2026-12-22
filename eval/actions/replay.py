@@ -10,7 +10,7 @@ from score import HISTORY_SETS
 TIMEOUT = 180
 
 
-def trial(ws, data, case, decision_model):
+def trial(ws, data, case, sample, decision_model):
     deadline = time.monotonic() + TIMEOUT
 
     def receive(kind):
@@ -39,7 +39,8 @@ def trial(ws, data, case, decision_model):
          "session.updated")
     line = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": case["line"]}]}
     created = send({"type": "response.create", "response": {
-        "output_modalities": ["text"], "max_output_tokens": 128, "input": [line]}}, "response.created")
+        "output_modalities": ["text"], "max_output_tokens": 128, "input": [line],
+        "metadata": {"eval_case": case["id"], "eval_sample": str(sample)}}}, "response.created")
     done = receive("response.done")
     return {"status": done["response"]["status"], "response_id": created["response"]["id"], "done": done}
 
@@ -49,7 +50,7 @@ def replay(connect, data, samples, decision_model):
         for sample in range(samples):
             try:
                 with connect() as ws:
-                    result = trial(ws, data, case, decision_model)
+                    result = trial(ws, data, case, sample, decision_model)
             except Exception as error:  # Any failure is an incomplete trial. Keep going, and never retry.
                 result = {"status": type(error).__name__, "error": str(error)}
             yield {"id": case["id"], "sample": sample, "stage": "proposal", "decision_model": decision_model, **result}
@@ -81,6 +82,8 @@ def main():
     parser.add_argument("--model", required=True, help="language and decision models with their digests")
     parser.add_argument("--port", type=int, default=2682)
     args = parser.parse_args()
+    if not args.build.strip() or not args.model.strip():
+        parser.error("--build and --model must not be blank")
 
     def fresh():
         wait_until_idle(args.port)
