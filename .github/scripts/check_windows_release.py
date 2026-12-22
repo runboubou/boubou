@@ -1,0 +1,61 @@
+"""Sign, pack and verify a whole Setup with the test certificate of test_windows_signatures_fixture.ps1."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+REPO = Path(__file__).resolve().parents[2]
+WINDOWS = REPO / "desktop/packaging/windows"
+sys.path.insert(0, str(WINDOWS))
+import release
+import stage
+
+TARGET = "x86_64-pc-windows-msvc"
+
+
+def verify(layout, inventory):
+    return subprocess.run([sys.executable, "-B", WINDOWS / "verify_signatures.py", "--root", layout / "tree",
+                           "--policy", layout / "policy.json", "--source-commit", "a" * 40, "--run-id", "1",
+                           "--run-attempt", "1", "--output", inventory], capture_output=True, text=True, timeout=120)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("desktop", type=Path)
+    parser.add_argument("--signtool", type=Path, required=True)
+    parser.add_argument("--signer", type=Path, required=True, help="The test signer's entry for the policy")
+    parser.add_argument("--sign", required=True, help="SignTool's options for the test certificate")
+    args = parser.parse_args()
+    with TemporaryDirectory(prefix="release-", dir=os.environ["RUNNER_TEMP"]) as scratch:
+        scratch = Path(scratch).resolve()
+        packed = scratch / "packed"
+        release.pack(args.desktop.resolve(), packed, ["--signParams", args.sign])
+        subprocess.run(["cargo", "build", "--locked", "--target", TARGET, "--bin", "boubou-setup"], cwd=REPO, check=True,
+                       env=dict(os.environ, BOUBOU_VELOPACK_SETUP=str(packed / stage.SETUP)), timeout=300)
+        setup = REPO / "target" / TARGET / "debug/boubou-setup.exe"
+        subprocess.run([args.signtool, "sign", *args.sign.split(), setup], check=True, timeout=120)
+
+        signer = json.loads(args.signer.read_text(encoding="utf-8-sig"))
+        release.lay_out(setup, packed, scratch / "layout", signer)
+        inventory = scratch / "inventory.json"
+        result = verify(scratch / "layout", inventory)
+        stage.require(result.returncode == 0, result.stderr)
+        files = json.loads(inventory.read_bytes())["files"]
+        stage.require({file["path"] for file in files} == {
+            release.BOUBOU_SETUP, stage.SETUP, stage.APP, "Update.exe", stage.STUB}, f"Unexpected inventory: {files}")
+
+        # The first run with our real profile ends like this, and shows what belongs in release.SIGNER.
+        release.lay_out(setup, packed, scratch / "other", release.SIGNER)
+        result = verify(scratch / "other", scratch / "other.json")
+        print(result.stderr)
+        stage.require(result.returncode == 1 and signer["publisher"] in result.stderr
+                      and signer["eku"] in result.stderr, "The verifier did not show the unexpected signer")
+    print(f"Verified {len(files)} signed files, from BouBou Setup to the installed desktop.")
+
+
+if __name__ == "__main__":
+    main()

@@ -30,6 +30,7 @@ on:
       - 'packaging/qwen/windows/requirements.lock'
       - '.github/scripts/check_windows_desktop.py'
       - '.github/scripts/check_windows_installer.py'
+      - '.github/scripts/check_windows_release.py'
       - '.github/scripts/check_windows_setup.py'
       - '.github/scripts/test_windows_installer.py'
       - '.github/scripts/test_windows_signatures.py'
@@ -111,9 +112,9 @@ jobs:
         run: >
           python -u -B .github/scripts/test_windows_signatures.py --native-lane pinned
           --unsigned-desktop target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
-      - name: Verify trusted signature without a timestamp
+      - name: Refuse a signature without a timestamp, and verify a Setup signed with a test certificate
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.python.outcome == 'success' }}
-        timeout-minutes: 4
+        timeout-minutes: 8
         run: >
           ./.github/scripts/test_windows_signatures_fixture.ps1
           -UnsignedDesktop target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe

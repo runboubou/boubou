@@ -1,0 +1,86 @@
+"""Pack the signed Windows desktop, and lay out every signed file for verify_signatures.py."""
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import struct
+import zipfile
+
+import stage
+
+BOUBOU_SETUP = "BouBou-Setup.exe"
+# Only the common name and the root are known. The first signed run fails and prints the full publisher and
+# our profile's own EKU, which belong here once the owner has compared them with the Azure portal.
+SIGNER = {
+    "publisher": "CN=Entropy AI Labs, Inc.",
+    "eku": "1.3.6.1.4.1.311.97.1.0",
+    "root_sha256": "5367f20c7ade0e2bca790915056d086b720c33c1fa2a2661acf787e3292e1270",
+}
+
+
+def pack(exe, output, signing):
+    """Write Velopack's signed Setup and full package to the new directory `output`."""
+    output.mkdir()
+    setup, package = stage.run_velopack(exe, output, version=stage.cargo_version(),
+                                        tool=stage.prepare_tool(output), signing=signing)
+    for file in (setup, package):
+        file.rename(output / file.name)
+    for name in ("app", "pack", "temp", "tool"):
+        shutil.rmtree(output / name)
+    (output / "vpk.nupkg").unlink()
+
+
+def embedded_package(setup):
+    """The full package inside Velopack's Setup. A signature follows it, so it does not end the file."""
+    data = setup.read_bytes()
+    marker = data.find(stage.BUNDLE_MARKER)
+    stage.require(marker >= 16, "Expected a Setup bundle marker")
+    offset, length = struct.unpack_from("<qq", data, marker - 16)
+    stage.require(marker < offset and 0 < length <= len(data) - offset, "Invalid Setup bundle range")
+    return data[offset:offset + length]
+
+
+def lay_out(boubou_setup, packed, output, signer):
+    """Check that the three layers hold the same files. Write the tree and the policy for it to `output`."""
+    version = stage.cargo_version()
+    setup, package = packed / stage.SETUP, packed / f"{stage.PACKAGE}-{version}-full.nupkg"
+    stage.require(setup.read_bytes() in boubou_setup.read_bytes(), "BouBou Setup does not carry this Velopack Setup")
+    stage.require(embedded_package(setup) == package.read_bytes(), "Velopack's Setup carries another package")
+    stage.verify_candidate(package, version)
+    tree = output / "tree"
+    tree.mkdir(parents=True)
+    shutil.copyfile(boubou_setup, tree / BOUBOU_SETUP)
+    shutil.copyfile(setup, tree / stage.SETUP)
+    roles = {BOUBOU_SETUP: "setup", stage.SETUP: "velopack-setup"}
+    with zipfile.ZipFile(package) as archive:
+        for role in ("desktop", "updater-uninstaller", "launcher-stub"):
+            member, installed = stage.MEMBERS[role]
+            name = Path(installed).name
+            (tree / name).write_bytes(archive.read(member))
+            roles[name] = role
+    policy = {"schema_version": 1, "files": {
+        name: {"role": role, "owner": "boubou", "signatures": [signer]} for name, role in roles.items()}}
+    (output / "policy.json").write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("pack")
+    command.add_argument("exe", type=Path)
+    command.add_argument("output", type=Path)
+    command.add_argument("--azure", type=Path, required=True, help="Azure Artifact Signing metadata file")
+    command = commands.add_parser("lay-out")
+    command.add_argument("setup", type=Path, help="The signed BouBou Setup")
+    command.add_argument("packed", type=Path, help="The output of `pack`")
+    command.add_argument("output", type=Path)
+    args = parser.parse_args()
+    if args.command == "pack":
+        pack(args.exe.resolve(), args.output.resolve(), ["--azureTrustedSignFile", str(args.azure.resolve())])
+    else:
+        lay_out(args.setup, args.packed, args.output, SIGNER)
+
+
+if __name__ == "__main__":
+    main()

@@ -13,6 +13,7 @@ import zlib
 
 from check_windows_installer import APP, PACKAGE, run_uninstaller, stage, verify_file, verify_receipt
 import pair
+import release
 
 VERSION = "1.2.3-beta.4"
 MANIFEST = f"""<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
@@ -124,6 +125,43 @@ class Fixture:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
         return root, files
+
+
+class ReleaseTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(stage, "cargo_version", return_value=VERSION))
+        self.proof = Fixture(self.root)
+        self.proof.pack(self.proof.entries.items())
+        self.proof.bundle()
+        self.velopack = self.proof.setup
+        self.velopack.write_bytes(self.velopack.read_bytes() + b"signature")
+        self.setup = self.root / "setup.exe"
+        self.setup.write_bytes(pe_image() + self.velopack.read_bytes() + b"signature")
+
+    def lay_out(self):
+        release.lay_out(self.setup, self.root / "pack", self.root / "layout", release.SIGNER)
+
+    def test_every_signed_file_is_laid_out_with_its_role(self):
+        self.lay_out()
+        tree = self.root / "layout/tree"
+        files = json.loads((self.root / "layout/policy.json").read_text())["files"]
+        self.assertEqual({name: file["role"] for name, file in files.items()}, {
+            "BouBou-Setup.exe": "setup", stage.SETUP: "velopack-setup", APP: "desktop",
+            "Update.exe": "updater-uninstaller", stage.STUB: "launcher-stub"})
+        self.assertEqual({path.name for path in tree.iterdir()}, files.keys())
+        self.assertEqual([(tree / name).read_bytes() for name in (APP, "Update.exe", stage.STUB)],
+                         [self.proof.app, self.proof.update, self.proof.stub])
+
+    def test_layers_that_differ_are_refused(self):
+        original = self.setup.read_bytes()
+        self.setup.write_bytes(original.replace(b"signature", b"another!!", 1))
+        with self.assertRaisesRegex(AssertionError, "does not carry this Velopack Setup"):
+            self.lay_out()
+        self.setup.write_bytes(original)
+        self.proof.package.write_bytes(self.proof.package.read_bytes() + b"x")
+        with self.assertRaisesRegex(AssertionError, "carries another package"):
+            self.lay_out()
 
 
 class PE(unittest.TestCase):

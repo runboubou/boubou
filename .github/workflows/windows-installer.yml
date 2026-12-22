@@ -1,0 +1,236 @@
+name: Windows installer
+
+# Builds and signs BouBou-Setup.exe from an existing v<version> tag, and keeps the result as an artifact.
+# It publishes nothing. Start it with `gh workflow run windows-installer.yml --ref v<version>`.
+# Only the two signing jobs can reach the certificate, and they compile nothing.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+
+env:
+  TARGET: x86_64-pc-windows-msvc
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  desktop:
+    if: github.ref_type == 'tag' && github.ref_protected && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2025
+    timeout-minutes: 25
+    outputs:
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the version's tag and passing Quality on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD origin/main
+          version=$(jq -rb .version packaging/package.json)
+          test "v$version" = "$GITHUB_REF_NAME"
+          grep -qx "version = \"$version\"" Cargo.toml
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/quality.yml/runs?event=push&branch=main&head_sha=$(git rev-parse HEAD)&status=success" --jq '.total_count' | grep -Eq '^[1-9]'
+      - name: Build the desktop
+        id: build
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+          cargo build --locked --release --target "$TARGET" --bin boubou-desktop
+          mv "target/$TARGET/release/boubou-desktop.exe" .
+          echo "sha256=$(sha256sum boubou-desktop.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-desktop
+          path: boubou-desktop.exe
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  # Velopack signs the desktop, the updater and the launcher before it packs them, and then its own Setup.
+  pack:
+    needs: desktop
+    environment: windows-signing
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # Azure sign-in
+    outputs:
+      setup: ${{ steps.pack.outputs.setup }}
+      package: ${{ steps.pack.outputs.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-desktop
+          path: input
+      - name: Check that this run built the desktop
+        env:
+          SHA256: ${{ needs.desktop.outputs.sha256 }}
+        run: echo "$SHA256  input/boubou-desktop.exe" | sha256sum -c -
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign and pack the desktop
+        id: pack
+        env:
+          ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+          PROFILE: ${{ vars.AZURE_CERTIFICATE_PROFILE_NAME }}
+        run: |
+          set -euo pipefail
+          : "${ENDPOINT:?}" "${ACCOUNT:?}" "${PROFILE:?}"
+          # Use the sign-in above, and no other identity that the machine may offer.
+          jq -n --arg endpoint "$ENDPOINT" --arg account "$ACCOUNT" --arg profile "$PROFILE" '{
+            Endpoint: $endpoint, CodeSigningAccountName: $account, CertificateProfileName: $profile,
+            ExcludeCredentials: ["EnvironmentCredential", "WorkloadIdentityCredential", "ManagedIdentityCredential",
+              "SharedTokenCacheCredential", "VisualStudioCredential", "VisualStudioCodeCredential",
+              "AzurePowerShellCredential", "AzureDeveloperCliCredential", "InteractiveBrowserCredential"]
+          }' > metadata.json
+          python -B desktop/packaging/windows/release.py pack input/boubou-desktop.exe packed --azure metadata.json
+          echo "setup=$(sha256sum packed/*-Setup.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "package=$(sha256sum packed/*-full.nupkg | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-packed
+          path: packed
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  # BouBou Setup carries Velopack's signed Setup, so it can only be compiled now.
+  setup:
+    needs: pack
+    runs-on: windows-2025
+    timeout-minutes: 25
+    outputs:
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-packed
+          path: packed
+      - name: Build BouBou Setup
+        id: build
+        env:
+          SHA256: ${{ needs.pack.outputs.setup }}
+        run: |
+          set -euo pipefail
+          velopack=$(echo packed/*-Setup.exe)
+          echo "$SHA256  $velopack" | sha256sum -c -
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+          BOUBOU_VELOPACK_SETUP=$(cygpath -w "$PWD/$velopack") \
+            cargo build --locked --release --target "$TARGET" --bin boubou-setup
+          mv "target/$TARGET/release/boubou-setup.exe" BouBou-Setup.exe
+          echo "sha256=$(sha256sum BouBou-Setup.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-setup-unsigned
+          path: BouBou-Setup.exe
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  sign:
+    needs: setup
+    environment: windows-signing
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      id-token: write # Azure sign-in
+    outputs:
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-setup-unsigned
+      - name: Check that this run built BouBou Setup
+        env:
+          SHA256: ${{ needs.setup.outputs.sha256 }}
+        run: echo "$SHA256  BouBou-Setup.exe" | sha256sum -c -
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE_NAME }}
+          files: ${{ github.workspace }}\BouBou-Setup.exe
+          description: BouBou
+          exclude-environment-credential: true
+      - name: Record the signed digest
+        id: digest
+        run: echo "sha256=$(sha256sum BouBou-Setup.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-setup
+          path: BouBou-Setup.exe
+          if-no-files-found: error
+          overwrite: true
+
+  check:
+    needs: [pack, sign]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-packed
+          path: packed
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-setup
+          path: setup
+      - name: Verify every signed file on a machine that cannot sign
+        env:
+          SETUP: ${{ needs.sign.outputs.sha256 }}
+          VELOPACK: ${{ needs.pack.outputs.setup }}
+          PACKAGE: ${{ needs.pack.outputs.package }}
+        run: |
+          set -euo pipefail
+          echo "$SETUP  setup/BouBou-Setup.exe" | sha256sum -c -
+          echo "$VELOPACK  $(echo packed/*-Setup.exe)" | sha256sum -c -
+          echo "$PACKAGE  $(echo packed/*-full.nupkg)" | sha256sum -c -
+          python -B desktop/packaging/windows/release.py lay-out setup/BouBou-Setup.exe packed layout
+          python -B desktop/packaging/windows/verify_signatures.py --root layout/tree --policy layout/policy.json \
+            --source-commit "$(git rev-parse HEAD)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output windows-signatures.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-signatures
+          path: windows-signatures.json
+          if-no-files-found: error
+          overwrite: true

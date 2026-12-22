@@ -74,6 +74,10 @@ $leaf = $null
     & python -u -B .github/scripts/test_windows_signatures.py --native-lane no-timestamp `
         --unsigned-desktop $UnsignedDesktop --no-timestamp-fixture $fixture --no-timestamp-policy $policy
     if ($LASTEXITCODE -ne 0) { throw "Signature tests failed: $LASTEXITCODE" }
+    Write-Host 'Signing, packing and verifying a whole Setup'
+    & python -u -B .github/scripts/check_windows_release.py $UnsignedDesktop --signtool $tool.FullName --signer $policy `
+        --sign "/fd SHA256 /sha1 $($leaf.Thumbprint) /ac $rootFile /tr http://timestamp.acs.microsoft.com /td SHA256"
+    if ($LASTEXITCODE -ne 0) { throw "Signed Setup check failed: $LASTEXITCODE" }
 } finally {
     $cleanupErrors = @()
     # Enumerate by unique subject as well as avoiding reliance on assignment
