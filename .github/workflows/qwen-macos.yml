@@ -36,6 +36,10 @@ on:
         description: Verify cold Linux native Pocket runtime and offline restart
         type: boolean
         default: false
+      deny_npm:
+        description: Refuse npm to the native build, install and speech steps, and prove it. Needs native
+        type: boolean
+        default: false
       native_candidate_tag:
         description: Intended Cargo version tag for a fresh main candidate ledger
         type: string
@@ -76,6 +80,8 @@ permissions:
 # Acceptance must execute this exact candidate, even if npm publishes another version meanwhile.
 env:
   BOUBOU_NO_UPDATE_CHECK: '1'
+  # A covered step then runs itself again inside .github/scripts/deny_npm.py.
+  DENY_NPM: ${{ inputs.deny_npm == true }}
 
 concurrency:
   group: qwen-mac-${{ github.event_name }}-${{ github.ref }}
@@ -104,6 +110,10 @@ jobs:
         run: |
           if [ "$PUBLISHED" = true ] && [ "$NATIVE" != true ]; then
             echo "published_runner requires native=true" >&2
+            exit 1
+          fi
+          if [ "$DENY_NPM" = true ] && [ "$NATIVE" != true ]; then
+            echo "deny_npm requires native=true" >&2
             exit 1
           fi
           if [ "$COLD" = true ] && { [ "$NATIVE" != true ] || [ -n "$TAG" ]; }; then
@@ -146,8 +156,10 @@ jobs:
         with:
           shared-key: release
       - name: Build the Linux CLI
+        id: build
         run: |
           set -e
+          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           python3 -I -B packaging/qwen/test_cuda.py ModelMetadata
           cargo build --locked --release --bin boubou
       - name: Hash the Linux CLI
@@ -159,11 +171,17 @@ jobs:
           name: boubou-linux-x64
           retention-days: 3
           path: target/release/boubou
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && inputs.deny_npm == true }}
+        with:
+          name: npm-denied-linux
+          retention-days: 30
+          path: ${{ runner.temp }}/npm-denied
 
   candidate:
     needs: linux
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.deny_npm == true && 45 || 30 }}
     outputs:
       shards: ${{ steps.profiles.outputs.shards }}
       format: ${{ steps.pack.outputs.format }}
@@ -201,6 +219,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           target="$RUNNER_TEMP/qwen"
           mkdir -p "$target"
           python -B packaging/qwen/lock_models.py "$target/models.json"
@@ -245,6 +264,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           url=$(python -B .github/scripts/published_runner.py "$RUNNER_TEMP/qwen")
           echo "url=$url" >> "$GITHUB_OUTPUT"
       - name: Choose profiles
@@ -298,8 +318,10 @@ jobs:
           name: boubou-linux-x64
           path: ${{ runner.temp }}/linux
       - name: Lock the Linux model files beside the published Linux runner
+        id: linux-models
         run: |
           set -euo pipefail
+          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           mkdir -p "$RUNNER_TEMP/linux/qwen"
           cp packaging/qwen/runner-linux-x64.json "$RUNNER_TEMP/linux/qwen/runtime.json"
           python -B packaging/qwen/lock_models.py --cuda "$RUNNER_TEMP/linux/qwen/models.json"
@@ -310,6 +332,7 @@ jobs:
           FORMAT: ${{ inputs.native == true && 'native' || (github.event_name == 'push' && github.ref != 'refs/heads/main') && 'npm' || 'both' }}
         run: |
           set -euo pipefail
+          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           echo "format=$FORMAT" >> "$GITHUB_OUTPUT"
           version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -381,12 +404,18 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           path: ${{ runner.temp }}/qwen/runner.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && inputs.deny_npm == true }}
+        with:
+          name: npm-denied-candidate
+          retention-days: 30
+          path: ${{ runner.temp }}/npm-denied
 
   native_cli:
     needs: [candidate, linux]
     if: needs.candidate.outputs.format != 'npm'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ inputs.linux_cold_pocket == true && matrix.platform == 'linux-x64' && 60 || 5 }}
+    timeout-minutes: ${{ inputs.linux_cold_pocket == true && matrix.platform == 'linux-x64' && 60 || inputs.deny_npm == true && 15 || 5 }}
     strategy:
       matrix:
         include:
@@ -414,6 +443,7 @@ jobs:
           name: boubou-native-cli
           path: ${{ runner.temp }}/native
       - name: Check native CLI without Node before and after relocation
+        id: native
         env:
           PLATFORM: ${{ matrix.platform }}
           LOCKS: ${{ needs.candidate.outputs[format('{0}-locks', matrix.platform)] }}
@@ -424,6 +454,7 @@ jobs:
           BINARY_SHA: ${{ needs.linux.outputs.binary-sha256 }}
         run: |
           set -euo pipefail
+          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           version="$VERSION"
           read -r runtime models <<< "$LOCKS"
           archive="$RUNNER_TEMP/native/boubou-$version-$PLATFORM.tar.gz"
@@ -449,6 +480,12 @@ jobs:
               python3 -c 'import json; r=json.load(open("packaging/qwen/runner-linux-x64.json")); print("Runner URL: `%s`  \nRunner SHA-256: `%s`  \nRunner tree SHA-256: `%s`  \nPlatform: Ubuntu 24.04 x86-64  \nProfile: `pocket-tts:english_2026-10`" % (r["url"], r["sha256"], r["tree_sha256"]))'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && inputs.deny_npm == true }}
+        with:
+          name: npm-denied-native-${{ matrix.platform }}
+          retention-days: 30
+          path: ${{ runner.temp }}/npm-denied
 
   whisper_acceptance:
     needs: candidate
@@ -677,10 +714,12 @@ jobs:
             echo "RUNNER_ARCHIVE=$RUNNER_TEMP/native-runner/runner.tar.gz"
           } >> "$GITHUB_ENV"
       - name: Pull and verify model files
+        id: pull
         env:
           BOUBOU_HOME: ${{ runner.temp }}/qwen-cache
         run: |
           set -euo pipefail
+          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           cd "$RUNNER_TEMP"
           sha=$(jq -r .sha256 "$BUNDLE/runtime.json")
           mkdir -p "$BOUBOU_HOME/qwen/runtimes/$sha"
@@ -711,8 +750,10 @@ jobs:
           find "$BOUBOU_HOME/qwen/hub" -type f -exec stat -f '%i %m %N' {} + | LC_ALL=C sort > after
           test -z "$(LC_ALL=C comm -23 before after)"
       - name: Check offline speech inference through the loopback service
+        id: speech
         run: |
           set -euo pipefail
+          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           export BOUBOU_HOME="$RUNNER_TEMP/qwen-cache"
           root="$BOUBOU_HOME/qwen"
           cli="$CLI"
@@ -733,6 +774,7 @@ jobs:
           done
           exit "$status"
       - name: Check native Pocket speech and offline restart with the same warm cache
+        id: pocket
         if: needs.candidate.outputs.format != 'npm' && contains(matrix.profiles, 'pocket-tts:english_2026-10')
         env:
           LOCKS: ${{ needs.candidate.outputs.darwin-arm64-locks }}
@@ -740,6 +782,7 @@ jobs:
           FORMAT: ${{ needs.candidate.outputs.format }}
         run: |
           set -euo pipefail
+          [ "$DENY_NPM" != true ] || DENY_NPM=inside exec python3 -I -B .github/scripts/deny_npm.py bash -e "$0"
           if [ "$FORMAT" = native ]; then
             read -r runtime models <<< "$LOCKS"
             python3 -B packaging/qwen/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
@@ -747,6 +790,12 @@ jobs:
           else
             bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$LOCKS" "$RUNNER_TEMP/qwen-cache"
           fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && inputs.deny_npm == true }}
+        with:
+          name: npm-denied-inference-${{ strategy.job-index }}
+          retention-days: 30
+          path: ${{ runner.temp }}/npm-denied
 
   # A skipped job looks the same whether it was not selected or never reached.
   summary:
@@ -836,6 +885,47 @@ jobs:
           python3 -B .github/scripts/native_candidate_evidence.py \
             --config "$RUNNER_TEMP/native-evidence-config.json" \
             --output "$RUNNER_TEMP/native-candidate-evidence.json"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.deny_npm == true
+        with:
+          pattern: npm-denied-*
+          path: ${{ runner.temp }}/npm-denied
+      - name: Record that npm was denied
+        if: inputs.deny_npm == true
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          PUBLISHED: ${{ inputs.published_runner == true }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/npm-denied"
+          # One report from every covered step, in the order of the jobs.
+          reports=(npm-denied-linux/build.json npm-denied-candidate/{runner,linux-models,pack}.json
+            npm-denied-native-{linux-x64,darwin-arm64}/native.json)
+          shards=$(jq -r '.candidate.outputs.shards | fromjson | length' <<< "$NEEDS")
+          for ((index = 0; index < shards; index++)); do
+            reports+=("npm-denied-inference-$index"/{pull,speech}.json)
+          done
+          reports+=(npm-denied-inference-*/pocket.json)
+          if [ "$PUBLISHED" = true ]; then
+            reports+=(npm-denied-candidate/published.json)
+          fi
+          jq -n --argjson needs "$NEEDS" '
+            [inputs | {step: input_filename, commit, exit, problems, proxy}] as $steps |
+            if all($steps[]; .commit == env.GITHUB_SHA and .exit == 0 and .problems == []) then
+              {commit: env.GITHUB_SHA, archives: ($needs.candidate.outputs
+                | {"darwin-arm64": .["darwin-arm64-sha256"], "linux-x64": .["linux-x64-sha256"]}), steps: $steps}
+            else error("a report does not prove the denial") end' "${reports[@]}" > "$RUNNER_TEMP/npm-denied.json"
+          jq -r '"### npm was denied to \(.steps | length) steps", "", "Commit: `\(.commit)`",
+            (.archives | to_entries[] | "\nArchive for \(.key): `\(.value)`"), "", "| Step | Hosts it used |", "| --- | --- |",
+            (.steps[] | "| `\(.step)` | " + ([.proxy | to_entries[] | "\(.value.decision) `\(.key)`"] | join(", ")) + " |")
+          ' "$RUNNER_TEMP/npm-denied.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.deny_npm == true
+        with:
+          name: npm-denied
+          retention-days: 30
+          if-no-files-found: error
+          path: ${{ runner.temp }}/npm-denied.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event.inputs.native_candidate_tag != ''
         with:
