@@ -142,7 +142,8 @@ def describe(file, size, path, *, executable=False, installed_path=None, image_s
     return entry
 
 
-def verify_candidate(path, version, app_sha256):
+def verify_candidate(path, version, app_sha256=None):
+    """Without `app_sha256`, the executables are signed, so their digests are not the known ones."""
     with zipfile.ZipFile(path) as archive:
         members = archive.infolist()
         # EasyZip emits only these seven files for this fixture: no directory
@@ -182,7 +183,8 @@ def verify_candidate(path, version, app_sha256):
                     require(ET.fromstring(data).tag ==
                             "{http://schemas.openxmlformats.org/package/2006/content-types}Types",
                             "Unexpected full package content types")
-        for role, digest in (("desktop", app_sha256), ("updater-uninstaller", UPDATE_SHA256)):
+        inputs = {} if app_sha256 is None else {"desktop": app_sha256, "updater-uninstaller": UPDATE_SHA256}
+        for role, digest in inputs.items():
             entry = files[role]
             require(entry["sha256"] == digest, f"Full package {entry['path']} differs from its input")
         return files
@@ -256,10 +258,10 @@ def require_clean_start(exe):
             f"{exe.name} needs the Visual C++ runtime, which a clean Windows PC does not have")
 
 
-def pack(exe, scratch, *, version, tool):
+def run_velopack(exe, scratch, *, version, tool, signing=()):
+    """Return Velopack's Setup and full package. `signing` holds its options for signing them."""
     require(exe.name == APP, f"Expected the built {APP}")
     require_clean_start(exe)
-    app_sha256 = digest_file(exe)
     source_dir, output, temp = (scratch / name for name in ("app", "pack", "temp"))
     for folder in (source_dir, output, temp):
         folder.mkdir()
@@ -269,13 +271,21 @@ def pack(exe, scratch, *, version, tool):
     subprocess.run(["dotnet", tool / TOOL_DLL, "--skip-updates", "pack", "--packId", PACKAGE,
                     "--packTitle", PACKAGE, "--packVersion", version, "--packDir", source_dir,
                     "--mainExe", APP, "--runtime", "win-x64", "--shortcuts", "StartMenuRoot",
-                    "--delta", "None", "--noPortable", "--outputDir", output],
-                   cwd=scratch, env=env, check=True, timeout=120)
+                    "--delta", "None", "--noPortable", "--outputDir", output, *signing],
+                   cwd=scratch, env=env, check=True, timeout=600 if signing else 120)
     package = output / f"{PACKAGE}-{version}-full.nupkg"
     require(list(output.glob("*.nupkg")) == [package], f"Expected only the full package {package.name}")
-    return write_inventory(output / SETUP, package, scratch, version, app_sha256)
+    return output / SETUP, package
+
+
+def pack(exe, scratch, *, version, tool):
+    setup, package = run_velopack(exe, scratch, version=version, tool=tool)
+    return write_inventory(setup, package, scratch, version, digest_file(exe))
+
+
+def cargo_version():
+    return tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
 
 
 def build(exe, scratch):
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
-    return pack(exe, scratch, version=version, tool=prepare_tool(scratch))
+    return pack(exe, scratch, version=cargo_version(), tool=prepare_tool(scratch))
