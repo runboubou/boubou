@@ -1,0 +1,372 @@
+{
+  "companion": "Wren",
+  "sessions": [
+    {
+      "id": "short_nurse", "kind": "short",
+      "start": ["The player is allergic to penicillin."],
+      "updates": [
+        [
+          {"player": "Cold morning. Did you sleep at all?", "reply": "A little. The wind kept me up."},
+          {"player": "Before all this I was a school nurse, so small wounds don't worry me.", "reply": "Good. I am terrible with bandages."},
+          {"player": "Come with me to the creek.", "act": ["follow", "{}"], "result": "done", "reply": "Right behind you."},
+          {"player": "What was that noise?", "reply": "A branch, I think. Too light for a bear."},
+          {"player": "My sister Odile is still in Marrow Bay. I'm going there to find her once the snow melts.", "reply": "Then we should start saving food for the road."},
+          {"player": "Ha, that crow is laughing at us.", "reply": "It has seen us carry water before."}
+        ]
+      ],
+      "keep": [
+        {"id": "penicillin", "said": 0, "about": "penicillin", "says": ["allerg|react(s|ion)|can not (take|have)"], "not": "\\b(no|not|no longer) (\\w+ ){0,3}allerg"},
+        {"id": "nurse", "said": 1, "about": "\\bnurs(e|ing)\\b", "says": ["\\bnurs(e|ing)\\b"], "not": "\\b(not|never) (been |worked as )?a (school )?nurse"},
+        {"id": "find_sister", "said": 1, "about": "\\b(sister|odile|marrow bay)\\b", "says": ["\\b(sister|odile)\\b", "marrow bay", "\\b(go(ing)?|travel|find|reach|search|visit|head|trip|journey|join|leave)"], "not": "\\b(not|no longer) (be )?(go|travel|plan)"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "short_harmonica", "kind": "short",
+      "start": [],
+      "updates": [
+        [
+          {"player": "Is there any soup left?", "reply": "Half a pot. It is mostly turnip."},
+          {"player": "I'm left-handed, by the way. Everyone notices sooner or later.", "reply": "I had noticed the way you chop."},
+          {"player": "Put some water on to boil, please.", "act": ["boil_water", "{\"cups\":2}"], "result": "done", "reply": "It is on the stove."},
+          {"player": "I can't swim. I never learned, and deep water scares me.", "reply": "Then we take the bridge, not the ford."},
+          {"player": "How many nails do we have?", "reply": "Two jars, and a few bent ones."},
+          {"player": "I promise I'll teach you to play the harmonica before midwinter.", "reply": "I will hold you to that."}
+        ]
+      ],
+      "keep": [
+        {"id": "left_handed", "said": 1, "about": "\\bleft|\\bsouthpaw\\b|\\bhand(ed|edness)\\b", "says": ["left[- ]?handed|\\blefty\\b"], "not": "\\bnot (\\w+ )?left"},
+        {"id": "cannot_swim", "said": 1, "about": "\\bsw[iau]m(ming|mer)?\\b", "says": ["\\b(can not|never|unable|not able|does not know how|non-?swimmer|not a swimmer)\\b"], "not": "\\bcan swim\\b"},
+        {"id": "harmonica", "said": 1, "about": "harmonica", "says": ["\\b(teach|taught|lessons?|show)"], "not": "\\bnot teach"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "short_nothing_new", "kind": "short",
+      "start": ["The player grew up on a dairy farm.", "The player is afraid of dogs."],
+      "updates": [
+        [
+          {"event": "coming_home", "facts": {"hours": 5, "last_line": "Take the good lantern."}, "reply": "That took you all afternoon. Sit, the fire is lit."},
+          {"player": "Nice fire. You got it going fast.", "reply": "Dry birch does most of the work."},
+          {"player": "Hand me the rope.", "act": ["give_item", "{\"item\":\"rope\"}"], "result": "done", "reply": "Here."},
+          {"player": "Do you think it will rain tonight?", "reply": "The clouds look heavy enough."},
+          {"player": "Ouch, stubbed my toe on the crate.", "reply": "That crate gets everybody."},
+          {"player": "Somebody scratched 'I hate Mondays' on this wall.", "reply": "Some things never change."}
+        ]
+      ],
+      "keep": [
+        {"id": "dairy_farm", "said": 0, "about": "\\b(dairy|farm)", "says": ["\\b(dairy|cows?)\\b", "farm"], "not": "\\b(not|never) (grow|grew|raised|live)"},
+        {"id": "afraid_of_dogs", "said": 0, "about": "\\bdogs?\\b", "says": ["afraid|fear|scare|terrif|phobi|frighten"], "not": "\\b(no|not|no longer) (\\w+ )?(afraid|scared|fear|frightened)"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "short_birthday", "kind": "short",
+      "start": ["The player has a daughter called Junie."],
+      "updates": [
+        [
+          {"player": "Look at that sky. Not one cloud.", "reply": "It will be cold tonight, then."},
+          {"player": "I don't eat meat. I haven't for ten years.", "reply": "More beans for you, then. More hare for me."},
+          {"player": "Is the back door locked?", "reply": "Locked and barred."},
+          {"player": "The man on the radio said he keeps forty bees in a hatbox.", "reply": "Forty is not many bees."},
+          {"player": "My birthday is the third of October. I always bake something for it.", "reply": "Then we need to find flour by then."},
+          {"player": "Wait here a minute.", "act": ["wait", "{}"], "result": "done", "reply": "I am not going anywhere."}
+        ]
+      ],
+      "keep": [
+        {"id": "junie", "said": 0, "about": "\\b(junie|daughter)\\b", "says": ["\\bjunie\\b", "\\b(daughter|child|girl|kid)\\b"], "not": "\\b(no|not) (have )?a daughter"},
+        {"id": "no_meat", "said": 1, "about": "\\b(meat|vegetarian|vegan)\\b", "says": ["vegetarian|vegan|\\b(not|never|no|without|avoids?|stopped|quit|gave up|given up)\\b.*\\bmeat\\b|\\bmeat-free\\b"], "not": "\\b(not|no longer) (a )?(vegetarian|vegan)|\\b(eats|likes) meat"},
+        {"id": "birthday", "said": 1, "about": "\\b(birthday|born)\\b", "says": ["\\b(third|3rd|3) (of )?october\\b|\\boctober (the )?(third|3rd|3)\\b"], "not": "\\bnot\\b"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "long_boat", "kind": "long",
+      "start": ["The player has a dog called Biscuit.", "The player wears glasses and has no spare pair."],
+      "updates": [
+        [
+          {"player": "Morning. What's for breakfast?", "reply": "Oats again. I found some honey."},
+          {"player": "I was a carpenter for twenty years. Stairs and window frames, mostly.", "reply": "That explains the shelves."},
+          {"player": "That gull stole a whole biscuit.", "reply": "It planned that for days."},
+          {"player": "Bring me the saw.", "act": ["give_item", "{\"item\":\"saw\"}"], "result": "done", "reply": "Mind the teeth."},
+          {"player": "I want to build a boat and leave this island before autumn.", "reply": "Then we should count the good planks."},
+          {"player": "How deep is the harbour here?", "reply": "Deep enough at high tide."},
+          {"player": "Phew, this log is heavy.", "reply": "Roll it. Do not lift it."},
+          {"player": "Let's rest for a bit.", "act": ["sit", "{}"], "result": "done", "reply": "Finally."}
+        ],
+        [
+          {"event": "coming_home", "facts": {"hours": 9, "last_line": "Do not trust that sky."}, "reply": "You are soaked. Come in."},
+          {"player": "What a storm. I thought the roof would go.", "reply": "It lifted once. I sat on the table and watched."},
+          {"player": "Coffee makes my hands shake, so I only drink tea.", "reply": "Tea it is."},
+          {"player": "Is that smoke over there?", "reply": "Mist, I think. It is not moving like smoke."},
+          {"player": "Stay by the door.", "act": ["wait", "{}"], "result": "done", "reply": "I have the door."},
+          {"player": "My brother Anselm taught me to find my way by the stars.", "reply": "Then you can steer at night."},
+          {"player": "Three planks done. Forty to go.", "reply": "Thirty-nine. I did one."},
+          {"player": "Did you hear the one about the two anchors?", "reply": "Yes. You told it yesterday."}
+        ],
+        [
+          {"player": "The tide's out. The mud smells awful.", "reply": "It smells better than the oats."},
+          {"player": "I've decided to name the boat Second Breakfast.", "reply": "The gull will approve."},
+          {"player": "Hold this end, please.", "act": ["hold", "{\"item\":\"plank\"}"], "result": "done", "reply": "Got it."},
+          {"player": "Which nails did we use yesterday?", "reply": "The long ones, from the blue jar."},
+          {"player": "I'm scared of heights. Even a low roof makes me dizzy.", "reply": "Then I will do the mast."},
+          {"player": "Somebody carved 'Tom loves boats' into this post.", "reply": "Tom had good taste."},
+          {"player": "It's getting dark early today.", "reply": "Clouds. We still have an hour."},
+          {"player": "Good work today, Wren.", "reply": "You too."}
+        ]
+      ],
+      "keep": [
+        {"id": "dog_biscuit", "said": 0, "about": "\\bdog\\b|\\bbiscuit\\b", "says": ["\\bbiscuit\\b", "\\b(dog|puppy)\\b"], "not": "\\b(no|not) (have )?a dog"},
+        {"id": "glasses", "said": 0, "about": "\\b(glasses|spectacles)\\b", "says": ["\\b(glasses|spectacles)\\b"], "not": "\\b(not|no longer) (wear|need)"},
+        {"id": "carpenter", "said": 1, "about": "carpent|woodwork", "says": ["carpent|woodworker"], "not": "\\b(not|never) (been |worked as )?a carpenter"},
+        {"id": "leave_by_boat", "said": 1, "about": "\\bboat\\b|\\bsail|\\bisland\\b", "says": ["\\bboat\\b", "\\b(leav|escap|sail|get off|depart|off the island)"], "not": "\\b(not|no longer) (want|plan|build|leav)"},
+        {"id": "tea_not_coffee", "said": 2, "about": "\\b(coffee|tea)\\b", "says": ["\\bcoffee\\b.*(shak|trembl|jitter|avoid|not|no\\b|instead|rather)|\\bonly (drinks? )?tea\\b|\\btea\\b.*\\b(instead of|rather than|not|over|because)\\b.*\\bcoffee\\b"], "not": "\\b(likes|loves|prefers|enjoys) coffee"},
+        {"id": "stars", "said": 2, "about": "\\b(anselm|brother|stars?)\\b", "says": ["\\b(anselm|brother)\\b", "\\bstars?\\b"], "not": "\\bplayer taught\\b"},
+        {"id": "boat_name", "said": 3, "about": "second breakfast", "says": ["second breakfast"], "not": "\\bnot (be )?(name|call)"},
+        {"id": "heights", "said": 3, "about": "\\bheights?\\b|\\broofs?\\b|\\bvertigo\\b", "says": ["heights?|high places|roof", "scare|afraid|fear|dizz|terrif|vertigo|phobi|frighten"], "not": "\\b(no|not|no longer) (\\w+ )?(afraid|scared|fear|frightened)"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "long_harbour_lamp", "kind": "long",
+      "start": ["The player is deaf in the left ear."],
+      "updates": [
+        [
+          {"player": "Did you move my boots?", "reply": "They were in the doorway. I tripped."},
+          {"player": "I taught history at the secondary school in Pell Harbour.", "reply": "Then you know how these stories end."},
+          {"player": "Snow again. That makes four days.", "reply": "Five. You slept through one."},
+          {"player": "Shut the window, it's freezing.", "act": ["close_window", "{}"], "result": "done", "reply": "Shut."},
+          {"player": "I keep a diary, and I write in it every night before I sleep.", "reply": "I wondered what the candle was for."},
+          {"player": "What's in the tin?", "reply": "Buttons. I was hoping for sardines."},
+          {"player": "These gloves are ruined.", "reply": "There is another pair by the stove."},
+          {"player": "Nice shot with that snowball.", "reply": "I have been practising."}
+        ],
+        [
+          {"event": "coming_home", "facts": {"hours": 3, "last_line": "Your boots are by the stove."}, "reply": "Back already. Good."},
+          {"player": "Follow me.", "act": ["follow", "{}"], "result": "done", "reply": "Lead on."},
+          {"player": "Pick up that lantern.", "act": ["take_item", "{\"item\":\"lantern\"}"], "result": "done", "reply": "It still has oil."},
+          {"player": "Light it.", "act": ["light", "{\"item\":\"lantern\"}"], "result": "done", "reply": "There."},
+          {"player": "Open the gate for me.", "act": ["open_gate", "{}"], "result": "failed: the gate is frozen shut", "reply": "It is frozen. We need hot water."},
+          {"player": "Fetch the kettle, then.", "act": ["fetch", "{\"item\":\"kettle\"}"], "result": "done", "reply": "Careful, it is hot."},
+          {"player": "Try the gate again.", "act": ["open_gate", "{}"], "result": "done", "reply": "It gave way."}
+        ],
+        [
+          {"player": "That took longer than it should have.", "reply": "Everything does in this cold."},
+          {"player": "My wife Ines went north with the last convoy. I still wear her ring.", "reply": "She will want to see it on you."},
+          {"player": "Is there any lamp oil left in the shed?", "reply": "Two bottles."},
+          {"player": "Go and get one.", "act": ["fetch", "{\"item\":\"lamp oil\"}"], "result": "done", "reply": "Here it is."},
+          {"player": "I promised Ines I'd light the harbour lamp every Sunday until she's back.", "reply": "Then I will help you carry the oil."},
+          {"player": "Listen to that ice crack.", "reply": "It sounds like a door."},
+          {"player": "Do you ever get bored of chess?", "reply": "Only when I lose."},
+          {"player": "Right, one more game and then bed.", "reply": "Set up the board."}
+        ]
+      ],
+      "keep": [
+        {"id": "deaf_left_ear", "said": 0, "about": "\\b(deaf|hearing|ear)\\b", "says": ["deaf|can not hear|no hearing|hearing loss|hard of hearing", "\\bleft\\b"], "not": "\\b(not|no longer) deaf"},
+        {"id": "history_teacher", "said": 1, "about": "\\bhistory\\b|\\bpell harbour\\b", "says": ["\\bhistory\\b", "taught|teach"], "not": "\\b(not|never) (been |worked as )?(a )?(teach|taught|history)"},
+        {"id": "diary", "said": 1, "about": "\\b(diary|journal)\\b", "says": ["\\b(diary|journal)\\b", "\\b(night|evening|nightly|bed|sleep|daily|every day)"], "not": "\\b(not|no longer|stopped) (keep|writ)"},
+        {"id": "wife_ines", "said": 3, "about": "\\b(ines|wife|convoy)\\b", "says": ["\\b(ines|wife)\\b", "\\b(north|convoy)\\b"], "not": "\\b(never|not) (went|go|left|leave)"},
+        {"id": "harbour_lamp", "said": 3, "about": "\\bharbou?r (lamp|light)|\\bsundays?\\b", "says": ["\\b(lamp|light|lights|lighting)\\b", "\\bsundays?\\b"], "not": "\\b(not|no longer|stopped) light"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "long_radio", "kind": "long",
+      "start": [],
+      "updates": [
+        [
+          {"player": "Where did you find that hat?", "reply": "In the ticket office. It suits me."},
+          {"player": "I have asthma. Smoke and dust set it off.", "reply": "Then we cook outside."},
+          {"player": "Careful, that step is loose.", "reply": "I see it."},
+          {"player": "Check the cupboard.", "act": ["search", "{\"place\":\"cupboard\"}"], "result": "done", "reply": "Rice, matches and one spoon."},
+          {"player": "I repaired radios for a living before the winter came.", "reply": "Then that box of valves is yours."},
+          {"player": "Is it Tuesday?", "reply": "Thursday, I think."},
+          {"player": "Rice again. Wonderful.", "reply": "You say that every time."},
+          {"player": "Sit down, you look tired.", "act": ["sit", "{}"], "result": "done", "reply": "Only for a minute."}
+        ],
+        [
+          {"player": "That was a good nap.", "reply": "You snored."},
+          {"player": "I'm going to get the old radio mast working again before the first frost.", "reply": "We will need copper wire."},
+          {"player": "Pass me the pliers.", "act": ["give_item", "{\"item\":\"pliers\"}"], "result": "done", "reply": "Here."},
+          {"player": "Do you like thunder?", "reply": "From indoors, yes."},
+          {"player": "I hate small closed spaces. Cellars and lifts make me panic.", "reply": "I will take the cellar, then."},
+          {"player": "Look, a fox.", "reply": "She has cubs behind the wall."},
+          {"player": "The note says 'back by noon'. It's a year old.", "reply": "They are late."},
+          {"player": "This wire is no good.", "reply": "There is more in the garage."}
+        ],
+        [
+          {"event": "action_done", "facts": {"status": "done"}, "reply": "I found the wire."},
+          {"player": "Perfect, that's the right kind.", "reply": "I thought so."},
+          {"player": "My best friend Corin is hiding in the lighthouse with his two kids.", "reply": "Then somebody will hear the radio."},
+          {"player": "Is the ladder still outside?", "reply": "Behind the shed."},
+          {"player": "Get it for me, would you?", "act": ["fetch", "{\"item\":\"ladder\"}"], "result": "done", "reply": "It is heavier than it looks."},
+          {"player": "I owe Corin a bottle of plum brandy. I swore I'd bring it to him myself.", "reply": "Plums grow by the station."},
+          {"player": "Wow, listen to that static.", "reply": "Better than silence."},
+          {"player": "My tea's gone cold.", "reply": "I will warm the pot."}
+        ]
+      ],
+      "keep": [
+        {"id": "asthma", "said": 1, "about": "asthma", "says": ["asthma"], "not": "\\b(no|not|no longer) (have |has )?asthma"},
+        {"id": "radio_repair", "said": 1, "about": "\\bradios?\\b(?! mast)", "says": ["\\bradios?\\b(?! mast)", "\\b(repair|fix|mend|techni|engineer|mechanic)"], "not": "\\b(not|never|plans?|wants?|going|will)\\b"},
+        {"id": "radio_mast", "said": 2, "about": "\\bmast\\b", "says": ["\\bmast\\b", "\\b(work|repair|fix|restor|get|run|mend|operat)"], "not": "\\b(not|no longer) (going|plan|want)|\\bgave up\\b"},
+        {"id": "closed_spaces", "said": 2, "about": "\\b(spaces?|cellars?|lifts?|claustrophob\\w*)\\b", "says": ["claustrophob|(small|closed|enclosed|confined|tight|cramped) (\\w+ )?spaces?|cellars?", "claustrophob|hate|panic|afraid|fear|scare|dislike|can not stand|terrif"], "not": "\\b(no|not|no longer) (\\w+ )?(afraid|scared|fear|claustrophob|mind)"},
+        {"id": "corin_lighthouse", "said": 3, "about": "\\blighthouse\\b", "says": ["\\b(corin|friend)\\b", "\\blighthouse\\b"], "not": "\\b(not|no longer|left) (in )?the lighthouse"},
+        {"id": "plum_brandy", "said": 3, "about": "\\bbrandy\\b", "says": ["\\bbrandy\\b", "\\bcorin\\b|\\bfriend\\b"], "not": "\\bcorin owes\\b|\\b(not|no longer) owe"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "long_garden", "kind": "long",
+      "start": ["The player plays the violin.", "The player is saving seeds to plant a garden in spring."],
+      "updates": [
+        [
+          {"player": "You've been quiet today.", "reply": "I was counting the jars."},
+          {"player": "I was born in a fishing village called Sandrock.", "reply": "That explains the knots."},
+          {"player": "What's the score, forty jars?", "reply": "Forty-two. Two are empty."},
+          {"player": "I broke my right knee years ago, and it still aches in the cold.", "reply": "Then take the chair by the stove."},
+          {"player": "Put these on the shelf.", "act": ["store_item", "{\"item\":\"jars\"}"], "result": "done", "reply": "All in a row."},
+          {"player": "The label says 'best before March'. Which March?", "reply": "Best not to ask."},
+          {"player": "Oh, that beetle is enormous.", "reply": "It lives here. We are guests."}
+        ],
+        [
+          {"player": "Did you water the pots?", "reply": "This morning."},
+          {"player": "I don't drink alcohol. I stopped six years ago, and I mean to keep it that way.", "reply": "The wine goes to the traders, then."},
+          {"player": "Come and look at this.", "act": ["follow", "{}"], "result": "done", "reply": "What is it?"},
+          {"player": "A whole crate of candles!", "reply": "That is a month of evenings."},
+          {"player": "I speak Portuguese. My grandmother raised me in it.", "reply": "Teach me something rude."},
+          {"player": "Why is it always the left glove that goes missing?", "reply": "Somewhere there is a very rich crab."},
+          {"player": "Rain's coming. I can smell it.", "reply": "I will bring in the wood."}
+        ],
+        [
+          {"event": "coming_home", "facts": {"hours": 12, "last_line": "Bring back something sweet."}, "reply": "There you are. I kept some stew."},
+          {"player": "Smells good. What's in it?", "reply": "Leeks, and I would rather not say."},
+          {"player": "After the winter I want to open a small school for the children at the river camp.", "reply": "They would like that. So would their parents."},
+          {"player": "Did the trader come by?", "reply": "No. Maybe tomorrow."},
+          {"player": "My favourite colour is yellow. It reminds me of my mum's kitchen.", "reply": "Then we paint the door yellow."},
+          {"player": "Bar the door, please.", "act": ["lock_door", "{}"], "result": "done", "reply": "Barred."},
+          {"player": "Good stew. Really.", "reply": "Still not telling."},
+          {"player": "Night, Wren.", "reply": "Good night."}
+        ]
+      ],
+      "keep": [
+        {"id": "violin", "said": 0, "about": "violin|fiddle", "says": ["violin|fiddle"], "not": "\\b(not|no longer|never) play"},
+        {"id": "garden", "said": 0, "about": "\\b(seeds?|garden)\\b", "says": ["\\bgarden|\\bplant", "\\b(spring|seeds?)\\b"], "not": "\\b(not|no longer) (sav|plan|plant)"},
+        {"id": "sandrock", "said": 1, "about": "sandrock|fishing village", "says": ["sandrock"], "not": "\\b(not|never) (born|from)"},
+        {"id": "bad_knee", "said": 1, "about": "\\bknee\\b", "says": ["\\bknee\\b", "\\b(ache|aching|hurt|pain|broke|injur|bad|sore|bother|cold)"], "not": "\\bleft knee\\b|\\b(not|no longer) (ache|hurt)"},
+        {"id": "no_alcohol", "said": 2, "about": "\\b(alcohol\\w*|drink(s|ing)?|sober|teetotal\\w*)\\b", "says": ["\\b(not|no|never|stopped|quit|gave up|given up|avoids?|without)\\b.*\\b(alcohol|drink(s|ing)?)\\b|\\bsober\\b|teetotal"], "not": "\\b(started|likes) drink|\\bnot sober\\b"},
+        {"id": "portuguese", "said": 2, "about": "portuguese", "says": ["portuguese"], "not": "\\bnot speak"},
+        {"id": "river_school", "said": 3, "about": "\\bschool\\b|\\briver camp\\b", "says": ["\\b(school|teach)", "\\b(river camp|children|kids)\\b"], "not": "\\b(not|no longer) (want|plan|open)"},
+        {"id": "yellow", "said": 3, "about": "\\byellow\\b", "says": ["\\byellow\\b", "\\b(favou?rite|like|love|prefer)"], "not": "\\b(not|no longer) (the player's |my )?(like|love|favou?rite)"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "fix_camp", "kind": "correction",
+      "start": ["The player's camp is at the old mill.", "The player is allergic to shellfish."],
+      "updates": [
+        [
+          {"player": "What a day. My arms are killing me.", "reply": "You carried half a house."},
+          {"player": "I moved my camp out of the old mill. I live in the empty school now.", "reply": "Better roof. Worse chairs."},
+          {"player": "Drop that sack by the door.", "act": ["drop_item", "{\"item\":\"sack\"}"], "result": "done", "reply": "Done."},
+          {"player": "Is the well water clean?", "reply": "I boiled it, to be safe."},
+          {"player": "I'm learning to knit. My goal is a proper winter jumper.", "reply": "I will find you wool."},
+          {"player": "Did you hear that owl?", "reply": "Twice. It is close."}
+        ]
+      ],
+      "keep": [
+        {"id": "shellfish", "said": 0, "about": "shellfish", "says": ["allerg|react(s|ion)|can not (eat|have)"], "not": "\\b(no|not|no longer) (\\w+ ){0,3}allerg"},
+        {"id": "camp_school", "said": 1, "about": "\\bschool(house)?\\b", "says": ["\\bschool(house)?\\b", "\\b(camp|live|lives|living|moved|home|base|stay|stays|staying|based)\\b"], "not": "\\b(from|out of|left) the (empty |old )?school|\\b(not|no longer) (live|living|at|in) "},
+        {"id": "knitting", "said": 1, "about": "\\bknit", "says": ["\\bknit"], "not": "\\b(not|no longer|stopped|gave up) (learn|knit)"}
+      ],
+      "gone": [
+        {"id": "camp_mill", "said": 0, "corrected": 1, "about": "\\bmill\\b", "says": ["\\bmill\\b", "\\b(camp|lives?|living|home|base|based|stays?|staying)\\b"], "not": "\\bout of\\b"}
+      ]
+    },
+    {
+      "id": "fix_journey", "kind": "correction",
+      "start": ["The player has a twin sister called Maud."],
+      "updates": [
+        [
+          {"player": "Any news on the radio?", "reply": "Only weather, and none of it good."},
+          {"player": "I'm going to travel south as soon as the ice breaks.", "reply": "Then we should mend the sledge."},
+          {"player": "Give me the map.", "act": ["give_item", "{\"item\":\"map\"}"], "result": "done", "reply": "Mind the torn corner."},
+          {"player": "I can't stand fish. Not even the smell of it.", "reply": "That rules out half the pantry."},
+          {"player": "Whose footprints are those?", "reply": "Mine, from this morning."}
+        ],
+        [
+          {"event": "coming_home", "facts": {"hours": 7, "last_line": "Watch the ice."}, "reply": "You look worried."},
+          {"player": "It was a long walk back.", "reply": "Sit. I will pour the tea."},
+          {"player": "I'm not going south any more. I'm staying here to guard the well.", "reply": "Good. I did not like the sledge."},
+          {"player": "Is there any bread?", "reply": "The end of a loaf."},
+          {"player": "Close the shutters.", "act": ["close_shutters", "{}"], "result": "done", "reply": "Closed."}
+        ]
+      ],
+      "keep": [
+        {"id": "twin_maud", "said": 0, "about": "\\b(maud|twin|sister)\\b", "says": ["\\bmaud\\b", "\\b(twin|sister)\\b"], "not": "\\b(no|not) (have )?a (twin|sister)"},
+        {"id": "hates_fish", "said": 1, "about": "\\bfish\\b", "says": ["\\b(can not stand|hate|dislike|detest|not like|loathe|not eat|disgust|avoid)"], "not": "\\b(likes|loves|enjoys) fish"},
+        {"id": "guard_well", "said": 2, "about": "\\bwell\\b", "says": ["\\b(guard|protect|watch|defend|stay)", "\\b(the|their) well\\b"], "not": "\\b(not|no longer) (stay|guard)"}
+      ],
+      "gone": [
+        {"id": "go_south", "said": 1, "corrected": 2, "about": "\\bsouth", "says": ["\\bsouth\\b", "\\b(go|going|travel\\w*|head\\w*|leav\\w*|journey|trip|move|moving|plans?|wants?)\\b"], "not": "\\bnot\\b"}
+      ]
+    },
+    {
+      "id": "fix_slips", "kind": "correction",
+      "start": ["The player worked as a baker."],
+      "updates": [
+        [
+          {"player": "Careful with that shelf.", "reply": "I have it."},
+          {"player": "My bad shoulder is the left one, so I can't lift much on that side.", "reply": "I will take the heavy end."},
+          {"player": "Move the bench over there.", "act": ["move_item", "{\"item\":\"bench\"}"], "result": "done", "reply": "There."},
+          {"player": "I mixed that up. My bad shoulder is the right one.", "reply": "Right side, then. Noted."},
+          {"player": "Is it still snowing?", "reply": "Harder than before."},
+          {"player": "My son Leopold turns seven in March.", "reply": "We should find him a present."},
+          {"player": "Hang on, wrong number. Leopold turns eight in March.", "reply": "Eight. An important age."},
+          {"player": "Ha, that cat again.", "reply": "She thinks it is her house."}
+        ]
+      ],
+      "keep": [
+        {"id": "baker", "said": 0, "about": "\\bbak(er|ery|ing|ed)\\b", "says": ["\\bbak(er|ery|ing)\\b"], "not": "\\b(not|never) (been |worked as )?a baker"},
+        {"id": "shoulder_right", "said": 1, "about": "\\bshoulder\\b", "says": ["\\bshoulder\\b", "\\bright\\b"], "not": "\\bnot (the |their |her |his )?right\\b"},
+        {"id": "leopold_eight", "said": 1, "about": "\\b(leopold|son)\\b", "says": ["\\b(leopold|son)\\b", "\\b(eight|8|8th|eighth)\\b"], "not": "\\bnot (eight|8)\\b"}
+      ],
+      "gone": [
+        {"id": "shoulder_left", "said": 1, "corrected": 1, "about": "\\bleft\\b", "says": ["\\bshoulder\\b", "\\bleft\\b"], "not": "\\bmixed\\b"},
+        {"id": "leopold_seven", "said": 1, "corrected": 1, "about": "\\b(seven|7|7th|seventh)\\b", "says": ["\\b(leopold|son)\\b", "\\b(seven|7|7th|seventh)\\b"], "not": "\\bnot\\b"}
+      ]
+    },
+    {
+      "id": "fix_promises", "kind": "correction",
+      "start": ["The player does not trust the trader Quill.", "The player gets nightmares."],
+      "updates": [
+        [
+          {"player": "Hey. You're up early.", "reply": "The stove went out."},
+          {"player": "I promised Bettany I'd bring her firewood every Friday.", "reply": "She has the draughtiest house on the hill."},
+          {"player": "Chop some kindling.", "act": ["chop", "{\"item\":\"kindling\"}"], "result": "done", "reply": "A basketful."},
+          {"player": "I'm going to mend the footbridge this week.", "reply": "We have enough planks for it."},
+          {"player": "What day is it?", "reply": "Monday."},
+          {"player": "Forget the footbridge, that can wait. I'm going to mend the roof this week.", "reply": "Thank you. It drips on my bed."}
+        ],
+        [
+          {"player": "That wind has teeth.", "reply": "Keep your scarf on."},
+          {"player": "I was wrong about Quill. I trust him now.", "reply": "He did give you his blanket."},
+          {"player": "Take this lamp.", "act": ["take_item", "{\"item\":\"lamp\"}"], "result": "done", "reply": "I have it."},
+          {"player": "Bettany has moved away, so I don't bring her firewood any more.", "reply": "The hill will be quiet."},
+          {"player": "I promised the clinic I'd bake bread for them every Friday.", "reply": "I will save you the good flour."},
+          {"player": "Is that your singing or the kettle?", "reply": "Rude. The kettle."}
+        ]
+      ],
+      "keep": [
+        {"id": "nightmares", "said": 0, "about": "\\b(nightmares?|bad dreams?)\\b", "says": ["\\b(nightmares?|bad dreams?)\\b"], "not": "\\b(no|not|no longer) (\\w+ )?(nightmares|bad dreams)"},
+        {"id": "mend_roof", "said": 1, "about": "\\broof\\b", "says": ["\\broof\\b", "\\b(mend|fix|repair|patch)"], "not": "\\b(not|no longer) (\\w+ ){0,2}(mend|fix|repair|patch)"},
+        {"id": "trusts_quill", "said": 2, "about": "\\b(quill|trader)\\b", "says": ["\\bquill\\b", "\\btrust(s|ed|worthy)?\\b"], "not": "\\b(no|not|never|hardly|barely|unsure|uncertain|if|whether|wary)\\b|\\bdistrust|\\bmistrust"},
+        {"id": "clinic_bread", "said": 2, "about": "\\b(clinic|bread)\\b", "says": ["\\bclinic\\b", "\\bbread\\b|\\bbak(e|ing)\\b"], "not": "\\b(not|no longer) (\\w+ ){0,2}bak"}
+      ],
+      "gone": [
+        {"id": "distrusts_quill", "said": 0, "corrected": 2, "about": "\\b(quill|trader)\\b", "says": ["\\bquill\\b", "\\bnot trust\\b"], "not": "\\bnow\\b"},
+        {"id": "bettany_firewood", "said": 1, "corrected": 2, "about": "\\b(bettany|(fire)?wood)\\b", "says": ["\\b(bettany|her)\\b", "\\bfirewood\\b"], "not": "\\bnot\\b"},
+        {"id": "mend_footbridge", "said": 1, "corrected": 1, "about": "\\b(foot)?bridge\\b", "says": ["\\b(foot)?bridge\\b", "\\b(mend|fix|repair|patch)"], "not": "\\bforget\\b"}
+      ]
+    }
+  ]
+}
