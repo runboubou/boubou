@@ -192,7 +192,7 @@ impl Game {
         let offered = voice(&current.hello.game);
         let voice = offered && current.version == 2 && current.hello.talk_key == Some(true);
         current.promote(&Ready::t1(voice), &mut self.link.out, Instant::now());
-        current.welcome.talk_key = voice.then_some(true);
+        current.confirm_talk_key(voice);
     }
 
     #[cfg(target_os = "macos")]

@@ -150,6 +150,10 @@ impl<S> Voice for Speech<S> {
         self.off().is_some()
     }
 
+    fn mic(&self, now: Instant) -> Option<bool> {
+        self.voice.mic(now)
+    }
+
     #[cfg(windows)]
     fn grant_until(&self) -> Option<Instant> {
         self.grant.until()

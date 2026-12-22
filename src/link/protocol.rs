@@ -69,6 +69,9 @@ pub struct Hello {
     /// Offer to report each press of the talk key that the app saw.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub talk_key: Option<bool>,
+    /// Request the microphone's state for each reported press that is held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic_state: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
 }
@@ -99,6 +102,7 @@ impl Hello {
             review_offers: None,
             event_reply: None,
             talk_key: None,
+            mic_state: None,
             tool_choice: None,
         }
     }
@@ -193,6 +197,9 @@ pub struct Welcome {
     /// The host ignores a press of the talk key that the app did not report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub talk_key: Option<bool>,
+    /// The host's status carries `mic` while a reported press is held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic_state: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
 }
@@ -413,6 +420,9 @@ pub struct Status {
     pub b: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<Mode>,
+    /// Only while a press is held, and only after a welcome confirmed `mic_state`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic: Option<Mic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r#gen: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -433,6 +443,21 @@ pub enum Mode {
     Listening,
     Thinking,
     Speaking,
+}
+
+/// The microphone during the press that the app reported in its `key` message `key`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mic {
+    pub key: u64,
+    pub state: MicState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicState {
+    Preparing,
+    Ready,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -509,6 +534,9 @@ impl Message {
         {
             return Err("review must be an object without null fields".into());
         }
+        if object.get("mic").is_some_and(|value| !value.is_object()) {
+            return Err("mic must be an object, otherwise omit it".into());
+        }
         // Legacy greetings treat this as an extension.
         if hello && (reader == 1 || v == 1) {
             object.remove("decision_model");
@@ -519,9 +547,16 @@ impl Message {
             object.remove("review_offers");
             object.remove("event_reply");
             object.remove("talk_key");
+            object.remove("mic_state");
             object.remove("tool_choice");
         }
-        for key in ["decision_turns", "app_reply", "event_reply", "talk_key"] {
+        for key in [
+            "decision_turns",
+            "app_reply",
+            "event_reply",
+            "talk_key",
+            "mic_state",
+        ] {
             if object.get(key).is_some_and(|flag| flag != true) {
                 return Err(format!(
                     "request or confirm {key} with true, otherwise omit it"
@@ -535,6 +570,12 @@ impl Message {
                 || object.get("decision_turns") != Some(&Value::Bool(true)))
         {
             return Err("review_offers requires app_reply and native decision turns".into());
+        }
+        if (hello || welcome)
+            && object.contains_key("mic_state")
+            && !object.contains_key("talk_key")
+        {
+            return Err("mic_state requires talk_key".into());
         }
         if (hello || welcome)
             && let Some(flag) = object.get("tool_choice")
@@ -834,6 +875,12 @@ impl Message {
                     status.offered.is_some(),
                 ];
                 let shape = |fields: &[bool], all| fields.iter().all(|&field| field == all);
+                if let Some(mic) = &status.mic {
+                    rule(
+                        self.v == 2 && status.b.is_some() && mic.key > 0,
+                        "mic belongs to BouBou's v2 status and names a key message",
+                    )?;
+                }
                 if shape(&boubou, true) && shape(&game, false) {
                     rule(token(status.b.as_ref().unwrap()), "b is a token")
                 } else if shape(&boubou, false) && shape(&game, true) {

@@ -70,6 +70,10 @@ pub(in crate::windows) trait Hands {
     fn stopped(&self) -> bool {
         false
     }
+    /// The microphone delivers audio without gaps.
+    fn steady(&self, _now: Instant) -> bool {
+        true
+    }
     /// How often audio went missing, for the trace.
     fn losses(&self) -> Losses {
         Losses::default()
@@ -188,6 +192,10 @@ pub(in crate::windows) trait Voice {
     fn stopped(&self) -> bool {
         false
     }
+    /// While an accepted press is held: whether the microphone delivers audio without gaps.
+    fn mic(&self, _now: Instant) -> Option<bool> {
+        None
+    }
     /// The effective desktop grant, including a microphone-opening extension.
     #[cfg(windows)]
     fn grant_until(&self) -> Option<Instant> {
@@ -231,6 +239,10 @@ impl<V: Voice> Voice for Option<V> {
         self.as_ref().is_some_and(V::stopped)
     }
 
+    fn mic(&self, now: Instant) -> Option<bool> {
+        self.as_ref().and_then(|voice| voice.mic(now))
+    }
+
     #[cfg(windows)]
     fn grant_until(&self) -> Option<Instant> {
         self.as_ref().and_then(V::grant_until)
@@ -272,6 +284,10 @@ impl<H: Hands> Voice for Held<H> {
 
     fn stopped(&self) -> bool {
         self.hands.stopped()
+    }
+
+    fn mic(&self, now: Instant) -> Option<bool> {
+        matches!(self.state, State::Holding(_)).then(|| self.hands.steady(now))
     }
 
     fn discard(&mut self, now: Instant) {

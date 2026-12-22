@@ -28,6 +28,12 @@ const MAX_JITTER: Duration = Duration::from_millis(20);
 /// hold goes on after such a gap. It gives up the gap and the audio before it, which is at
 /// most this much.
 const OPENING: Duration = Duration::from_millis(500);
+/// Audio without a gap until the microphone counts as steady. AirPods lost audio several times
+/// in the first half second (#707).
+const STEADY: Duration = Duration::from_millis(200);
+/// Without a packet for this long, a stream that reports no error has stalled. WASAPI delivers
+/// one about every 10 milliseconds.
+const STALLED: Duration = Duration::from_millis(100);
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 /// The packets shared between the audio thread and the console.
@@ -85,8 +91,20 @@ impl Capture {
     /// cpal reported an xrun: audio is missing here.
     pub(in crate::windows) fn gap(&self) {
         self.xruns.fetch_add(1, Ordering::Relaxed);
-        self.lost_at.store(self.ring().arrived(), Ordering::Relaxed);
+        let mut ring = self.ring();
+        self.lost_at.store(ring.arrived(), Ordering::Relaxed);
+        ring.run = 0;
         self.next.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The last `STEADY` of audio came without a gap, and more still arrives at `now`.
+    pub(in crate::windows) fn steady(&self, now: Instant) -> bool {
+        let ring = self.ring();
+        !self.dead()
+            && ring.run * 1_000 >= STEADY.as_millis() as u64 * u64::from(ring.rate)
+            && ring
+                .heard
+                .is_some_and(|heard| now.saturating_duration_since(heard) < STALLED)
     }
 
     pub(in crate::windows) fn losses(&self) -> Losses {
@@ -174,6 +192,10 @@ struct Ring {
     first: Option<u64>,
     /// Frames kept since then.
     total: u64,
+    /// Frames kept since the last gap.
+    run: u64,
+    /// When the last packet kept arrived.
+    heard: Option<Instant>,
     clock: Option<Clock>,
     /// How late the driver's times were on the clock, for the last packets since it
     /// was set. A hold takes packets out of the ring, but not out of here.
@@ -199,6 +221,8 @@ impl Ring {
             channels: usize::from(channels),
             first: None,
             total: 0,
+            run: 0,
+            heard: None,
             clock: None,
             late,
         })
@@ -231,6 +255,7 @@ impl Ring {
                 .chunks_exact(self.channels)
                 .any(|frame| mono(frame).is_err())
         {
+            self.run = 0;
             return true;
         }
         let observed = stamp.capture.as_nanos() * u128::from(self.rate);
@@ -244,6 +269,7 @@ impl Ring {
             // The first packet, or one after a hole, sets the clock.
             _ => {
                 self.late.clear();
+                self.run = 0;
                 Clock {
                     seq,
                     frames,
@@ -276,6 +302,8 @@ impl Ring {
             opening: u128::from(self.arrived()) <= OPENING.as_millis(),
         });
         self.total += frames as u64;
+        self.run += frames as u64;
+        self.heard = Some(Instant::now());
         self.head = (self.head + frames) % length;
         self.used += frames;
         true

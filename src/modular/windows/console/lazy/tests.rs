@@ -519,6 +519,9 @@ struct Reports {
     /// Every press it was asked about, with the one before it.
     asked: Vec<(Instant, Option<Instant>)>,
     presses: usize,
+    mic: Option<Rc<Fake>>,
+    /// How often the microphone had opened each time it was about to.
+    openings: Vec<usize>,
 }
 
 impl Talk for Reports {
@@ -547,6 +550,11 @@ impl Talk for Reports {
         Ok(false)
     }
 
+    fn opening(&mut self) {
+        let opens = self.mic.as_ref().map_or(0, |mic| mic.opens.get());
+        self.openings.push(opens);
+    }
+
     fn take_sent(&mut self, _: Instant) {}
 
     fn release(&mut self) {}
@@ -559,6 +567,56 @@ impl Rig {
             .tick(talk, &mut self.runner, &mut self.sink, now)
             .unwrap();
     }
+}
+
+#[test]
+fn a_held_press_says_whether_the_microphone_is_ready() {
+    let mut rig = plain();
+    let mut talk = Reports {
+        mic: Some(Rc::clone(&rig.mic)),
+        ..Reports::default()
+    };
+    // One that waits opens nothing.
+    rig.press(100);
+    rig.tick_with(&mut talk, 100);
+    assert_eq!((rig.voice.mic(rig.base), talk.openings.len()), (None, 0));
+
+    talk.seen.push(rig.at(100));
+    rig.through(110);
+    rig.tick_with(&mut talk, 110);
+    assert_eq!(
+        (rig.voice.mic(rig.base), &talk.openings[..]),
+        (Some(false), &[0][..])
+    );
+    rig.record(120, 310);
+    assert_eq!(rig.voice.mic(rig.base), Some(false));
+    rig.record(310, 320);
+    assert_eq!(rig.voice.mic(rig.base), Some(true));
+    // A gap takes it back, and the hold goes on.
+    rig.mic.capture().gap();
+    rig.through(330);
+    rig.tick_with(&mut talk, 330);
+    assert_eq!(rig.voice.mic(rig.base), Some(false));
+    rig.record(340, 540);
+    assert_eq!(rig.voice.mic(rig.base), Some(true));
+    rig.release(500);
+    rig.tick_with(&mut talk, 545);
+    assert_eq!(rig.voice.mic(rig.base), None);
+
+    // The microphone is still open, so a second press can be ready at once.
+    talk.seen.push(rig.at(600));
+    rig.record(540, 600);
+    rig.press(600);
+    rig.tick_with(&mut talk, 600);
+    assert_eq!(
+        (rig.voice.mic(rig.base), talk.openings.len()),
+        (Some(true), 1)
+    );
+    // The key is up, although the end of its audio is still to come.
+    rig.release(620);
+    rig.tick_with(&mut talk, 620);
+    assert!(rig.voice.busy());
+    assert_eq!(rig.voice.mic(rig.base), None);
 }
 
 #[test]
