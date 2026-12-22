@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -11,6 +12,7 @@ from tempfile import TemporaryDirectory
 REPO = Path(__file__).resolve().parents[2]
 WINDOWS = REPO / "desktop/packaging/windows"
 sys.path.insert(0, str(WINDOWS))
+import public_files
 import release
 import stage
 
@@ -47,6 +49,22 @@ def main():
         files = json.loads(inventory.read_bytes())["files"]
         stage.require({file["path"] for file in files} == {
             release.BOUBOU_SETUP, stage.SETUP, stage.APP, "Update.exe", stage.STUB}, f"Unexpected inventory: {files}")
+
+        # The real files and inventory: only BouBou Setup may be public.
+        public = scratch / "public"
+        public.mkdir()
+        shutil.copyfile(setup, public / release.BOUBOU_SETUP)
+        target = f"{public_files.RELEASES}/v{stage.cargo_version()}/{release.BOUBOU_SETUP}"
+        approved = {release.BOUBOU_SETUP: stage.digest_file(setup)}
+        stage.require(public_files.check(public, target, inventory, approved) == stage.digest_file(setup),
+                      "The player would get another Setup")
+        shutil.copyfile(packed / stage.SETUP, public / "notes.txt")
+        try:
+            public_files.check(public, target, inventory, approved)
+        except AssertionError as error:
+            stage.require("velopack-setup" in str(error), f"Unexpected refusal: {error}")
+        else:
+            raise AssertionError("Velopack's own Setup passed as a public file")
 
         # The first run with our real profile ends like this, and shows what belongs in release.SIGNER.
         release.lay_out(setup, packed, scratch / "other", release.SIGNER)
