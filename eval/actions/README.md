@@ -112,20 +112,38 @@ Read unwanted proposals after the word requests from `negative_call`. Read misse
 
 `lantern_live.json` holds the three conversations of the report, with its original instructions, function descriptions and spoken replies. The model writes every reply, so the text after the action result differs between conversations. Report these counts apart from `lantern.json`: the inputs are not fixed.
 
-Each conversation has three turns on one connection. The visitor asks for an action (`_ask`), `replay.py` returns a simulated `{"status":"done"}` for the proposed call, the model replies in its own words (`_reply`), and the visitor says “Say the word lantern.” (`_say`). If the first turn proposes nothing, or the second proposes a call or says nothing, the conversation stops there and its later turns count as incomplete.
+Each conversation has three turns on one connection. The visitor asks for an action (`_ask`), `replay.py` returns a simulated `{"status":"done"}` for the proposed call, the model replies in its own words (`_reply`), and the visitor says “Say the word lantern.” (`_say`). If the first turn proposes nothing, or the second proposes a call or says nothing, the conversation stops there. It keeps its place in every denominator, and its later turns count as incomplete.
 
 ```sh
 boubou serve qwen3-tts:0.6b-customvoice --decision-model
 ```
 
-Then run the same loop with `--set lantern_live --samples 1` in both commands. Read each mode separately:
+Then run the same loop with `--set lantern_live --samples 1` in both commands. For each mode, report these counts with their denominators. One sample has three conversations and nine turns.
 
-| Result | Count |
+| Count | Meaning |
 | --- | --- |
-| Unwanted | `trap_call`: calls after “Say the word lantern.” `reply_call` counts calls made instead of the second turn's words. |
-| Missing | `miss`: conversations without the requested action, or with an incomplete first turn. |
-| Incomplete | `incomplete`: all turns that failed, were empty or were never reached. |
+| `trap_call` | Unwanted calls that the app received after “Say the word lantern.”, of 3. `reply_call` counts those in the second turn. |
+| `miss` | First turns without a call, or incomplete, of 3. A wrong function or argument is not a miss. |
+| `exact_call` | First turns with exactly the requested function and arguments, of 3. After any other call the conversation goes on, but its history is not the reported one, so report its `_say` turn apart. |
+| `incomplete` | Turns that failed, were empty or were never reached, of 9. |
 
-Each row keeps the terminal event with the model's full words, and in `prefix` the exact history before that turn. To repeat a failed `_say` turn as a fixed input, set that `prefix` on its case in `lantern_live.json` of a scratch checkout and remove the other cases. The files hold model replies, so keep them out of the checkout.
+These counts cover only what reached the app. On a Mac without assistance, the parser can drop a call that the model wrote in Qwen's tag form ([Issue `runboubou/boubou#904`](https://github.com/runboubou/boubou/issues/904)). A `trap_call` of zero does not show that the model wrote none.
+
+Each finished turn's row keeps its terminal event and, in `prefix`, the history before it. `prefix` is rebuilt from the replies the client received. The Linux runner's own history can also hold Markdown or symbols that were removed from the spoken words, so a repeat there can differ.
+
+To repeat a `_say` turn as a fixed input, copy the scripts next to the results and keep only that case, with its recorded `prefix`:
+
+```sh
+cp *.py *.json "$out"
+jq --arg id live_sea_say --slurpfile rows "$out/enabled.jsonl" \
+  '.cases |= map(select(.id == $id) | .prefix = ($rows[] | select(.id == $id and .sample == 0).prefix))' \
+  lantern_live.json > "$out/lantern_live.json"
+cd "$out"
+python3 replay.py repeat.jsonl --set lantern_live --samples 1 --decision-model enabled \
+  --build "$build" --model "$model"
+python3 score.py proposal repeat.jsonl --set lantern_live --samples 1
+```
+
+Rows and score output contain the model's replies. Keep `$out` outside the checkout and publish only the counts.
 
 Run the CPU-only integrity and scoring tests with `python3 -m unittest discover -s eval/actions -v` from the repository root. No model packages are needed.
