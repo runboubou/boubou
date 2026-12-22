@@ -2421,8 +2421,11 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle):
         return response
 
 
-def split_at_pauses(samples, longest=30 * 16000, search=10 * 16000, pause=4800):
-    """Yield ordered views cut at the quietest interval near each balanced boundary."""
+def split_at_pauses(samples, longest=30 * 16000, search=5 * 16000, pause=4800):
+    """Yield ordered views cut at the quietest interval near each balanced boundary.
+
+    Parakeet skips more sentences in longer parts, and invents text for short silent parts.
+    """
     import numpy as np
 
     while len(samples) > longest:
@@ -2432,24 +2435,6 @@ def split_at_pauses(samples, longest=30 * 16000, search=10 * 16000, pause=4800):
         yield samples[:cut]
         samples = samples[cut:]
     yield samples
-
-
-def split_into_phrases(samples):
-    """Yield ordered views cut in every pause of half a second, and within 30 s.
-
-    Parakeet can skip whole sentences, without an error, when a part has long pauses.
-    """
-    import numpy as np
-
-    frame = 320  # 20 ms
-    frames = samples[:len(samples) // frame * frame].reshape(-1, frame)
-    level = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
-    quiet = level < max(0.001, 0.03 * np.percentile(level, 95)) if len(level) else level
-    edges = np.flatnonzero(np.diff(quiet, prepend=0, append=0))
-    cuts = [(start + end) // 2 * frame for start, end in zip(edges[::2], edges[1::2])
-            if end - start >= 25 and start > 0 and end < len(level)]
-    for phrase in np.split(samples, cuts):
-        yield from split_at_pauses(phrase)
 
 
 def read_aloud(*, whisper_model=None):
@@ -2753,7 +2738,7 @@ def read_aloud(*, whisper_model=None):
                 if tiny and len(samples) > 30 * 16000:
                     parts = split_at_pauses(samples, longest=25 * 16000, search=5 * 16000)
                 elif parakeet:
-                    parts = split_into_phrases(samples)
+                    parts = split_at_pauses(samples)
                 else:
                     parts = (samples,)
                 for part in parts:
@@ -2778,7 +2763,7 @@ def read_aloud(*, whisper_model=None):
                         raise RuntimeError("Recognition failed.")
                     if text:
                         texts.append(text)
-                    if heard and not parakeet and (text or not tiny):
+                    if heard and (text or not (tiny or parakeet)):
                         languages.append((heard[-1].language_code or "").removesuffix("-auto"))
                 text = " ".join(texts)
             except Abandoned:
@@ -2794,14 +2779,7 @@ def read_aloud(*, whisper_model=None):
             if response_format == "json":
                 return {"text": text}
             # Without segments: a client that filters them by confidence would drop the text.
-            if parakeet:
-                # A phrase can be too short to tell its language, so use the whole text.
-                try:
-                    language = reader._detect_language_from_text(text) or ""
-                except Exception:
-                    language = ""
-            else:
-                language = languages[0] if languages and all(code == languages[0] for code in languages) else ""
+            language = languages[0] if languages and all(code == languages[0] for code in languages) else ""
             return {"task": "transcribe", "language": language,
                     "duration": round(len(samples) / 16000, 3), "text": text}
 
