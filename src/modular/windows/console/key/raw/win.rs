@@ -66,7 +66,12 @@ pub(in crate::windows) fn spawn(
             };
             let _ = opened.send(Ok(()));
             let mut reader = Reader::new(window);
-            watch(|| reader.read(&mut allowed), wait, &link);
+            let alarm = Alarm::new();
+            watch(
+                || reader.read(&mut allowed),
+                |period| alarm.wait(period),
+                &link,
+            );
         })?;
     match open.recv() {
         Ok(Ok(())) => Ok(thread),
@@ -83,16 +88,26 @@ pub(in crate::windows) fn spawn(
     }
 }
 
-/// Waits for input on this thread for at most `period`.
-fn wait(period: Duration) {
-    let millis = u32::try_from(period.as_millis()).map_or(LONGEST, |millis| millis.min(LONGEST));
-    // SAFETY: no handles are passed, so the call only waits for this thread's
-    // input or the timeout.
-    let woke = unsafe {
-        MsgWaitForMultipleObjectsEx(0, ptr::null(), millis, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-    };
-    if woke == WAIT_FAILED {
-        thread::sleep(period);
+/// Ends the key thread's waits.
+struct Alarm;
+
+impl Alarm {
+    fn new() -> Self {
+        Self
+    }
+
+    /// Waits for input on this thread for at most `period`.
+    fn wait(&self, period: Duration) {
+        let millis =
+            u32::try_from(period.as_millis()).map_or(LONGEST, |millis| millis.min(LONGEST));
+        // SAFETY: no handles are passed, so the call only waits for this thread's
+        // input or the timeout.
+        let woke = unsafe {
+            MsgWaitForMultipleObjectsEx(0, ptr::null(), millis, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        if woke == WAIT_FAILED {
+            thread::sleep(period);
+        }
     }
 }
 
@@ -395,6 +410,27 @@ mod tests {
         };
         // SAFETY: one keyboard input of the declared size.
         unsafe { SendInput(1, &input, mem::size_of::<INPUT>() as i32) == 1 }
+    }
+
+    /// The default timer ends a wait on the 15.6 ms system tick instead.
+    #[test]
+    fn a_wait_lasts_about_the_poll_period() {
+        const PERIOD: Duration = Duration::from_millis(4);
+        let alarm = Alarm::new();
+        let mut waits: Vec<Duration> = (0..51)
+            .map(|_| {
+                let start = Instant::now();
+                alarm.wait(PERIOD);
+                start.elapsed()
+            })
+            .collect();
+        waits.sort_unstable();
+        // The median ignores the odd wait that a busy machine stretches.
+        let median = waits[waits.len() / 2];
+        assert!(
+            (Duration::from_millis(3)..Duration::from_millis(8)).contains(&median),
+            "{waits:?}"
+        );
     }
 
     /// The edges the console sees within `span`, up to the end of a hold.
