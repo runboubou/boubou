@@ -77,32 +77,26 @@ def main():
                    "absolute inputs required")
     shared.require(args.exe.is_file() and all(p.is_dir() for p in (args.python, args.tts, args.stt)),
                    "missing input")
-    drive = Path(shared.tempfile.gettempdir()).anchor
+    drive = args.python.anchor
     get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
     get_drive_type.argtypes = [ctypes.c_wchar_p]
     get_drive_type.restype = ctypes.c_uint
-    shared.require(drive and get_drive_type(drive) == 3, "a local fixed temporary volume is required")
+    shared.require(drive and get_drive_type(drive) == 3, "inputs on a local fixed volume are required")
     with shared.stage("console"):
         allocated = shared.allocated_console()
     try:
-        with shared.task_directory() as work:
-            with shared.stage("stage inputs"):
-                staged = work / "stage"
-                staged.mkdir()
-                for name, source in (("py", args.python), ("tts", args.tts), ("stt", args.stt)):
-                    shared.copy_tree(source, staged / name)
+        with shared.task_directory(args.python.parent) as work, shared.task_directory() as temp:
+            with shared.stage("archive"), shared.assembled(work, py=args.python, tts=args.tts, stt=args.stt) as staged:
                 shared.inventory(staged / "tts")
                 stt.inventory(staged / "stt")
-            with shared.stage("archive"):
                 pair = work / "pair"
-                shared.build_archive.write_archive(staged, pair, profile="speech-transcription")
+                # The model does not compress. The speech check covers the released compression level.
+                shared.build_archive.write_archive(staged, pair, profile="speech-transcription", compresslevel=0)
             with shared.stage("unpack"):
                 root = work / "Moved 语音"
                 pin = shared.unpack(pair, root, profile="speech-transcription")
                 speech_before = shared.inventory(root / "tts")
                 stt_before = stt.inventory(root / "stt")
-                temp = work / "temp"
-                temp.mkdir()
             command = [str(args.exe), "serve", "pocket-tts:english_2026-10", "--apis", "speech,transcription",
                        "--headless", "--local", "--require-key", "--runner", str(root), "--index",
                        str(pair / "index.json"), "--index-sha256", pin]

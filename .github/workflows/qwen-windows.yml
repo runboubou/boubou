@@ -33,9 +33,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Three machines share the checks. Each stages the runtime for itself, which takes about a minute.
   runtime:
     runs-on: windows-2025
-    timeout-minutes: 55
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, separate services, combined service]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,69 +48,86 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      - name: Stage the private Python and Visual C++ libraries
-        run: python -B packaging/qwen/windows/build_runtime.py "$env:RUNNER_TEMP\stage" --test-model "$env:RUNNER_TEMP\mul_1.onnx"
-      - name: Check relocated DLLs, offline imports and ONNX CPU inference
+      - name: Start building the CLI
+        if: matrix.part != 'tests'
         run: |
-          $runtime = "$env:RUNNER_TEMP\Moved 语音"
-          Move-Item -LiteralPath "$env:RUNNER_TEMP\stage" -Destination $runtime
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          rustup default stable
+          # It goes on during the next steps. "Finish building the CLI" waits for it and shows its errors.
+          # The checks hash gigabytes of files. Without optimization that takes 17 times longer.
+          Start-Process cargo -WindowStyle Hidden -ArgumentList 'build --locked --target x86_64-pc-windows-msvc --bin boubou --config profile.dev.package.sha2.opt-level=3'
+      - name: Stage the private Python and Visual C++ libraries
+        run: |
+          python -B packaging/qwen/windows/build_runtime.py "$env:RUNNER_TEMP\stage" --test-model "$env:RUNNER_TEMP\mul_1.onnx"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Move-Item -LiteralPath "$env:RUNNER_TEMP\stage" -Destination "$env:RUNNER_TEMP\Moved 语音"
+      - name: Check relocated DLLs, offline imports and ONNX CPU inference
+        if: matrix.part == 'tests'
+        run: |
           $env:PYTHONPATH = "$env:GITHUB_WORKSPACE\packaging\qwen\windows"
-          & "$runtime\python.exe" -I -B packaging/qwen/windows/check_runtime.py "$env:RUNNER_TEMP\mul_1.onnx"
+          & "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B packaging/qwen/windows/check_runtime.py "$env:RUNNER_TEMP\mul_1.onnx"
       - name: Test staging and recognition without model weights
+        if: matrix.part == 'tests'
         run: |
           & "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B -m unittest discover -s packaging/qwen/windows -v
       - name: Check tool choices and session receipts
+        if: matrix.part == 'tests'
         run: '& "$env:RUNNER_TEMP\Moved 语音\python.exe" -I -B packaging/qwen/test_actions.py'
       - name: Stage the public English Pocket TTS files
+        if: matrix.part != 'tests'
         run: python -B packaging/qwen/windows/build_pocket.py "$env:RUNNER_TEMP\tts"
-      - name: Check installed speech-only CLI on Windows
+      - name: Stage the Parakeet files
+        if: matrix.part != 'tests'
+        timeout-minutes: 20
         run: |
-          rustup toolchain install stable --profile minimal --component clippy --target x86_64-pc-windows-msvc
-          rustup default stable
-          cargo build --locked --target x86_64-pc-windows-msvc --bin boubou
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $runtime = "$env:RUNNER_TEMP\Moved 语音"
+          $source = "$env:RUNNER_TEMP\selected-parakeet.nemo"
+          $env:PYTHONUSERBASE = $runtime
+          $env:NVTOOLSEXT_PATH = $runtime
+          $env:HF_HUB_OFFLINE = "1"
+          $env:HF_HUB_DISABLE_TELEMETRY = "1"
+          $env:TORCHINDUCTOR_CACHE_DIR = "$env:RUNNER_TEMP\selected-torch"
+          curl.exe --fail --location --retry 2 --retry-max-time 900 --connect-timeout 30 --max-time 900 --max-filesize 3221225472 --output "$source" "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo"
+          if ($LASTEXITCODE) { throw "Parakeet source download failed" }
+          & "$runtime\python.exe" -I -B packaging/qwen/windows/build_parakeet.py "$source" "$env:RUNNER_TEMP\selected-stt"
+          if ($LASTEXITCODE) { throw "Parakeet conversion failed" }
+          Remove-Item -LiteralPath "$source" -Force
+      - name: Finish building the CLI
+        if: matrix.part != 'tests'
+        run: cargo build --locked --target x86_64-pc-windows-msvc --bin boubou --config profile.dev.package.sha2.opt-level=3
+      - name: Check installed speech-only CLI on Windows
+        if: matrix.part == 'separate services'
+        timeout-minutes: 15
+        run: |
           $exe = (Resolve-Path "target/x86_64-pc-windows-msvc/debug/boubou.exe").Path
           python -B .github/scripts/test_windows_selected_speech.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B .github/scripts/check_windows_selected_speech.py $exe "$env:RUNNER_TEMP\Moved 语音" "$env:RUNNER_TEMP\tts" --save-wav "$env:RUNNER_TEMP\selected-speech.wav"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check installed transcription-only CLI on Windows
-        timeout-minutes: 25
+        if: matrix.part == 'separate services'
+        timeout-minutes: 15
         run: |
           $runtime = "$env:RUNNER_TEMP\Moved 语音"
           $exe = (Resolve-Path "target/x86_64-pc-windows-msvc/debug/boubou.exe").Path
-          $source = "$env:RUNNER_TEMP\selected-parakeet.nemo"
-          $stt = "$env:RUNNER_TEMP\selected-stt"
-          $env:PYTHONUSERBASE = $runtime
-          $env:NVTOOLSEXT_PATH = $runtime
-          $env:HF_HUB_OFFLINE = "1"
-          $env:HF_HUB_DISABLE_TELEMETRY = "1"
-          $env:TORCHINDUCTOR_CACHE_DIR = "$env:RUNNER_TEMP\selected-torch"
-          try {
-            python -B .github/scripts/test_windows_selected_transcription.py
-            if ($LASTEXITCODE) { throw "Transcription fixture tests failed" }
-            curl.exe --fail --location --retry 2 --retry-max-time 900 --connect-timeout 30 --max-time 900 --max-filesize 3221225472 --output "$source" "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.nemo"
-            if ($LASTEXITCODE) { throw "Parakeet source download failed" }
-            & "$runtime\python.exe" -I -B packaging/qwen/windows/build_parakeet.py "$source" "$stt"
-            if ($LASTEXITCODE) { throw "Parakeet conversion failed" }
-            Remove-Item -LiteralPath "$source" -Force
-            python -B .github/scripts/check_windows_selected_transcription.py "$exe" "$runtime" "$stt" "$env:RUNNER_TEMP\selected-speech.wav"
-            if ($LASTEXITCODE) { throw "Transcription acceptance failed" }
-          } finally {
-            if (Test-Path -LiteralPath "$source") { Remove-Item -LiteralPath "$source" -Force }
-          }
+          python -B .github/scripts/test_windows_selected_transcription.py
+          if ($LASTEXITCODE) { throw "Transcription fixture tests failed" }
+          python -B .github/scripts/check_windows_selected_transcription.py "$exe" "$runtime" "$env:RUNNER_TEMP\selected-stt" "$env:RUNNER_TEMP\selected-speech.wav"
+          if ($LASTEXITCODE) { throw "Transcription acceptance failed" }
       - name: Check installed combined speech and transcription CLI on Windows
-        timeout-minutes: 20
+        if: matrix.part == 'combined service'
+        timeout-minutes: 15
         run: |
-          $runtime = "$env:RUNNER_TEMP\Moved 语音"
           $exe = (Resolve-Path "target/x86_64-pc-windows-msvc/debug/boubou.exe").Path
           python -B .github/scripts/test_windows_selected_combined.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -B .github/scripts/check_windows_selected_combined.py "$exe" "$runtime" "$env:RUNNER_TEMP\tts" "$env:RUNNER_TEMP\selected-stt"
+          python -B .github/scripts/check_windows_selected_combined.py "$exe" "$env:RUNNER_TEMP\Moved 语音" "$env:RUNNER_TEMP\tts" "$env:RUNNER_TEMP\selected-stt"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Stage Silero and Smart Turn for CPU speech detection
+        if: matrix.part == 'combined service'
         run: python -B packaging/qwen/windows/build_vad.py "$env:RUNNER_TEMP\vad"
       - name: Read aloud and detect speech offline after relocation and restart
+        if: matrix.part == 'combined service'
         run: |
           $runtime = "$env:RUNNER_TEMP\Moved 语音"
           Move-Item -LiteralPath "$env:RUNNER_TEMP\tts" -Destination "$runtime\tts"
