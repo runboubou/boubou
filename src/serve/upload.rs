@@ -391,6 +391,7 @@ mod tests {
                 id: "custom",
                 tools: false,
                 decision_model: false,
+                beside: crate::serve::Beside::ALL,
             },
             confirms_idle: false,
             stuck: None,

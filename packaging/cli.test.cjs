@@ -170,6 +170,9 @@ test("serve API selection skips automatic updates even for invalid or trailing v
   for (const args of [
     ["serve", "model", "--apis", "transcription"],
     ["serve", "model", "--apis=invalid"],
+    ["serve", "model", "--apis=realtime,invalid"],
+    ["serve", "model", "--apis", "realtime,realtime"],
+    ["serve", "model", "--apis", "realtime", "--headless"],
     ["--voices-dir", "folder", "--cache-dir", f.cache, "serve", "model", "--stt", "x", "--apis"],
   ]) {
     assert.deepEqual(result(await f.run(args)).args, args);
@@ -180,6 +183,18 @@ test("serve API selection skips automatic updates even for invalid or trailing v
   assert.equal(cached.version, "0.1.0-beta.11");
   assert.equal(cached.noCheck, "1");
   assert.deepEqual(await f.calls(), []);
+});
+
+test("serve API selection with realtime looks for updates like the full service", async (t) => {
+  for (const args of [
+    ["serve", "model", "--apis", "realtime"],
+    ["serve", "model", "--apis=speech,realtime"],
+    ["--cache-dir", "folder", "serve", "model", "--apis", "transcription,speech,realtime"],
+  ]) {
+    const f = await fixture(t);
+    assert.equal(result(await f.run(args.map((arg) => arg === "folder" ? f.cache : arg))).version, "0.1.0-beta.11");
+    assert.deepEqual((await f.calls()).map((call) => call[0]), ["view", "install"]);
+  }
 });
 
 test("inspecting a voice skips npm and leaves the cache untouched", async (t) => {

@@ -12,7 +12,14 @@ const args = process.argv.slice(2);
 const without = (argv, option) => argv.filter((arg, i) => arg !== option && argv[i - 1] !== option && !arg.startsWith(option + "="));
 const commandArgs = without(args, "--cache-dir");
 const voiceArgs = without(commandArgs, "--voices-dir");
-const serveApis = voiceArgs[0] === "serve" && voiceArgs.some((arg) => arg === "--apis" || arg.startsWith("--apis="));
+// A list with realtime runs the full service, which looks for updates as it does without --apis.
+function fullService(list) {
+  const names = (list ?? "").split(",");
+  return names.includes("realtime") && new Set(names).size === names.length
+    && names.every((name) => ["realtime", "speech", "transcription"].includes(name));
+}
+const apisAt = voiceArgs[0] === "serve" ? voiceArgs.findIndex((arg) => arg === "--apis" || arg.startsWith("--apis=")) : -1;
+const serveApis = apisAt !== -1 && !fullService(voiceArgs[apisAt] === "--apis" ? voiceArgs[apisAt + 1] : voiceArgs[apisAt].slice("--apis=".length));
 let activeChild;
 let shutdownSignal;
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {

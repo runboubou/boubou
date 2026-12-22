@@ -752,6 +752,7 @@ pub(crate) fn serve_speech_transcription(
             id: POCKET_SPEECH_PROFILE,
             tools: false,
             decision_model: false,
+            beside: crate::serve::Beside::ALL,
         },
     )?;
     let transcription_api = transcription.api(
@@ -763,6 +764,7 @@ pub(crate) fn serve_speech_transcription(
             },
             tools: false,
             decision_model: false,
+            beside: crate::serve::Beside::ALL,
         },
     )?;
     crate::check_cancel(stopped)?;
@@ -827,6 +829,7 @@ pub(crate) fn serve_speech(
             id: POCKET_SPEECH_PROFILE,
             tools: false,
             decision_model: false,
+            beside: crate::serve::Beside::ALL,
         },
     )?;
     let door = crate::serve::Door::open(options, cache, crate::serve::Service::Speech(api))?;
@@ -868,6 +871,7 @@ pub(crate) fn serve_transcription(
             },
             tools: false,
             decision_model: false,
+            beside: crate::serve::Beside::ALL,
         };
         let api = server.replaceable_api(None, profile)?;
         anyhow::Ok(crate::serve::Service::Transcription(api, backend))
@@ -1167,7 +1171,7 @@ pub struct Voices {
     /// Environment variable and weight profile for each local reader.
     readers: Vec<(&'static str, &'static str)>,
     /// Only a server with a built-in default offers voices to visitors.
-    public: Option<String>,
+    pub(crate) public: Option<String>,
 }
 
 impl Voices {
@@ -1951,6 +1955,7 @@ pub fn run(
                     id: if pipeline.is_empty() { id } else { "custom" },
                     tools: uses_packaged_llm(pipeline),
                     decision_model: decision.is_some(),
+                    beside: options.beside(),
                 };
                 let api = server.replaceable_api(voices.public.clone(), profile)?;
                 anyhow::Ok(crate::serve::Service::Modular(api))
@@ -3139,6 +3144,7 @@ while True:
                 id: POCKET_SPEECH_PROFILE,
                 tools: false,
                 decision_model: false,
+                beside: crate::serve::Beside::ALL,
             };
             let voices = (offer != Offer::Transcription).then(|| r#"["alba"]"#.into());
             let api = server.replaceable_api(voices, profile)?;

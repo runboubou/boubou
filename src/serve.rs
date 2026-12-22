@@ -378,11 +378,38 @@ impl Service {
     }
 }
 
+/// The file operations that a service with Realtime offers beside it.
+#[derive(Clone, Copy)]
+pub struct Beside {
+    speech: bool,
+    transcription: bool,
+}
+
+impl Beside {
+    pub const ALL: Self = Self {
+        speech: true,
+        transcription: true,
+    };
+
+    fn offers(self, route: &Route) -> bool {
+        match route {
+            Route::Voices | Route::Speech => self.speech,
+            Route::Transcriptions => self.transcription,
+            _ => true,
+        }
+    }
+
+    fn any(self) -> bool {
+        self.speech || self.transcription
+    }
+}
+
 /// Report only built-in identifiers. Custom pipelines can include private paths.
 pub struct Profile {
     pub id: &'static str,
     pub tools: bool,
     pub decision_model: bool,
+    pub beside: Beside,
 }
 
 /// A model server's own API for robots and programs.
@@ -438,20 +465,29 @@ impl Api {
                 "max_file_bytes": MAX_FILE_BYTES, "max_body_bytes": upload::MAX_TRANSCRIPTION_BODY,
                 "max_seconds": MAX_SECONDS
             },
-            // Transcription is always permitted here, so the queue is too.
             "queue": {"max_waiters": MAX_WAITING, "max_wait_seconds": QUEUE_WAIT.as_secs()},
             "speech": null, "realtime": null
         });
+        let beside = self.profile.beside;
+        if !beside.transcription {
+            result["transcription"] = serde_json::Value::Null;
+        }
+        // Only the audio POSTs wait in it.
+        if !beside.any() {
+            result["queue"] = serde_json::Value::Null;
+        }
         if !transcription_only && let Some(list) = &self.voices {
-            let catalog =
-                serde_json::from_str::<serde_json::Value>(list).expect("generated voice catalog");
-            let first = &catalog["voices"][0]["id"];
-            result["speech"] = json!({
-                "ready": ready, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
-                "stream": true, "strict_voice": true, "voice_selection": catalog["voices"].as_array().is_some_and(|v| v.len() > 1),
-                "default_voice": first, "max_input_chars": MAX_INPUT_CHARS,
-                "max_body_bytes": upload::MAX_SPEECH_BODY
-            });
+            if beside.speech {
+                let catalog = serde_json::from_str::<serde_json::Value>(list)
+                    .expect("generated voice catalog");
+                let first = &catalog["voices"][0]["id"];
+                result["speech"] = json!({
+                    "ready": ready, "formats": ["wav", "pcm"], "sample_rate_hz": 24000,
+                    "stream": true, "strict_voice": true, "voice_selection": catalog["voices"].as_array().is_some_and(|v| v.len() > 1),
+                    "default_voice": first, "max_input_chars": MAX_INPUT_CHARS,
+                    "max_body_bytes": upload::MAX_SPEECH_BODY
+                });
+            }
             result["realtime"] = json!({
                 "ready": ready, "sample_rate_hz": 24000, "tools": self.profile.tools,
                 "decision_model": self.profile.decision_model, "turn_detection": ["server_vad"],
@@ -778,6 +814,8 @@ pub struct Options {
     /// the key over HTTPS or WSS.
     #[arg(long, requires = "headless", conflicts_with = "local")]
     lan: bool,
+    #[arg(skip = Beside::ALL)]
+    beside: Beside,
 }
 
 impl Options {
@@ -816,6 +854,19 @@ impl Options {
         self.self_signed = true;
         self
     }
+
+    /// Offers these beside Realtime, which is what `--apis` with realtime asks for.
+    pub fn beside_realtime(mut self, speech: bool, transcription: bool) -> Self {
+        self.beside = Beside {
+            speech,
+            transcription,
+        };
+        self
+    }
+
+    pub fn beside(&self) -> Beside {
+        self.beside
+    }
 }
 
 /// Where to connect. The page's addresses end in the key as a fragment, which browsers never
@@ -837,6 +888,8 @@ struct Links {
     /// The public default, absent for Liquid and for a private library voice.
     voice: Option<String>,
     private_voice: bool,
+    /// An app can have texts read aloud, not only hold a Realtime conversation.
+    reads_aloud: bool,
 }
 
 impl Links {
@@ -964,7 +1017,7 @@ impl Links {
                 format!("{dim}Use serve/<LAN IP>/certificate.der in Boubou's cache."),
             ]);
         }
-        if self.require_key || self.voice.is_none() {
+        if self.require_key || self.voice.is_none() || !self.reads_aloud {
             let mut body = vec![
                 if self.require_key {
                     "Use this key in every API client, even on this computer."
@@ -980,10 +1033,10 @@ impl Links {
                 body.push(format!("   LAN URL   {bold}{accent}{}", self.api_elsewhere));
             }
             if let Some(voice) = &self.voice {
-                body.extend([
-                    format!("   Model     {bold}{accent}{MODEL}"),
-                    format!("   Voice     {bold}{accent}{voice}"),
-                ]);
+                body.push(format!("   Model     {bold}{accent}{MODEL}"));
+                if self.reads_aloud {
+                    body.push(format!("   Voice     {bold}{accent}{voice}"));
+                }
             } else if self.private_voice {
                 body.extend([
                     format!("   Model     {bold}{accent}{MODEL}"),
@@ -1285,6 +1338,7 @@ impl Door {
             api_here,
             api_elsewhere,
             private_voice: service.private_voice(),
+            reads_aloud: service.api().is_some_and(|api| api.profile.beside.speech),
             voice: service
                 .api()
                 .and_then(|api| api.voices.as_ref())
@@ -2051,6 +2105,7 @@ enum Refusal {
     TranscriptionOnly,
     SpeechOnly,
     SpeechTranscriptionOnly,
+    NotSelected,
     Busy,
     QueueFull,
     QueueTimeout,
@@ -2147,6 +2202,11 @@ impl Refusal {
                 "400 Bad Request",
                 "unsupported_profile",
                 "This service only supports speech and file transcription. Restart boubou serve without --apis to use Realtime.",
+            ),
+            Self::NotSelected => (
+                "400 Bad Request",
+                "unsupported_profile",
+                "This service was started without this operation. Restart boubou serve with it in --apis, or without --apis.",
             ),
             Self::Busy => (
                 "409 Conflict",
@@ -2352,6 +2412,11 @@ fn answer(
             && matches!(route, Route::Realtime)
         {
             return refuse(Refusal::SpeechTranscriptionOnly, &mut stream);
+        }
+        if let Service::Modular(api) = &*service
+            && !api.profile.beside.offers(&route)
+        {
+            return refuse(Refusal::NotSelected, &mut stream);
         }
         if service.private_voice()
             && matches!(route, Route::Voices | Route::Speech | Route::Realtime)
@@ -3077,6 +3142,7 @@ mod tests {
     use super::*;
     use crate::audio::Device;
 
+    mod apis;
     mod openapi;
     mod revocation;
     mod shared;
@@ -3123,6 +3189,7 @@ mod tests {
                 id: "kokoro:82m",
                 tools: true,
                 decision_model: false,
+                beside: Beside::ALL,
             },
             confirms_idle: false,
             stuck: None,
@@ -3885,6 +3952,7 @@ mod tests {
             self_signed: false,
             headless: false,
             lan: false,
+            beside: Beside::ALL,
         };
         let headless_door = Door::open(
             &options,
@@ -4082,6 +4150,7 @@ mod tests {
             self_signed: false,
             headless: false,
             lan: false,
+            beside: Beside::ALL,
         };
         let service = Service::Speech(offers(runner.local_addr().unwrap()).unwrap());
         let door = Door::open(&options, &cache, service).unwrap();
@@ -4102,6 +4171,7 @@ mod tests {
             self_signed: false,
             headless: false,
             lan: false,
+            beside: Beside::ALL,
         };
         let service = Service::Transcription(
             offers(runner.local_addr().unwrap()).unwrap(),
@@ -5927,6 +5997,7 @@ mod tests {
             api_elsewhere: "https://name:2682/v1".into(),
             voice: None,
             private_voice: false,
+            reads_aloud: true,
         };
         let cache = Path::new("/cache");
         let ready = links.ready("kokoro:82m", Some(Ipv4Addr::new(192, 168, 1, 20)), cache);
@@ -5947,6 +6018,7 @@ mod tests {
             api_elsewhere: "https://name:2682/v1".into(),
             voice: Some("serena".into()),
             private_voice: false,
+            reads_aloud: true,
         };
         // In a log: the same sections, without escape codes or a code to scan.
         let plain = links.guide(&Ink::default(), 80, &[]).join("\n");
@@ -5986,6 +6058,16 @@ mod tests {
             ..links
         };
         let offered = page.guide(&ink, 80, &[]).concat();
+        // Without speech, no app is told to set up a voice that would read nothing aloud.
+        let talk_only = Links {
+            voice: Some("serena".into()),
+            reads_aloud: false,
+            ..page
+        };
+        let only = talk_only.guide(&ink, 80, &[]).concat();
+        assert!(only.contains("Local WS") && only.contains("API key"));
+        assert!(only.contains("   Model     ") && !only.contains("   Voice     "));
+        assert!(!only.contains(APP_HERE) && !only.contains(APP_ELSEWHERE));
         assert!(!offered.contains("Realtime") && !offered.contains(APP_HERE));
         assert!(!offered.contains(APP_ELSEWHERE));
     }

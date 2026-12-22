@@ -46,6 +46,7 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
         Refusal::NotFound | Refusal::DeviceDenied => &[REALTIME],
         Refusal::UnsupportedProfile { .. } => &[VOICES, SPEECH, TRANSCRIPTIONS, REALTIME],
         Refusal::TranscriptionOnly | Refusal::VoiceAccessDenied => &[VOICES, SPEECH, REALTIME],
+        Refusal::NotSelected => &[VOICES, SPEECH, TRANSCRIPTIONS],
         Refusal::SpeechOnly => &[TRANSCRIPTIONS, REALTIME],
         Refusal::SpeechTranscriptionOnly => &[REALTIME],
         Refusal::Framing
@@ -78,6 +79,7 @@ fn refusals() -> Vec<Refusal> {
         Refusal::TranscriptionOnly,
         Refusal::SpeechOnly,
         Refusal::SpeechTranscriptionOnly,
+        Refusal::NotSelected,
         Refusal::Busy,
         Refusal::QueueFull,
         Refusal::QueueTimeout,
@@ -105,6 +107,7 @@ fn refusals() -> Vec<Refusal> {
             | Refusal::TranscriptionOnly
             | Refusal::SpeechOnly
             | Refusal::SpeechTranscriptionOnly
+            | Refusal::NotSelected
             | Refusal::Busy
             | Refusal::QueueFull
             | Refusal::QueueTimeout
@@ -469,6 +472,11 @@ fn the_capabilities_examples_are_what_the_server_sends() {
     let full = api("kokoro:82m");
     let mut lost = api("kokoro:82m");
     lost.reservation = Weak::new();
+    let mut talks = api("kokoro:82m");
+    talks.profile.beside = Beside {
+        speech: false,
+        transcription: false,
+    };
     let hears = api(crate::modular::WHISPER_PROFILE);
     let whisper = TranscriptionBackend::Whisper;
     let mut sent = [
@@ -484,13 +492,16 @@ fn the_capabilities_examples_are_what_the_server_sends() {
             "speech_and_transcription",
             api(pocket).combined_capabilities(&hears, "idle", whisper),
         ),
+        ("realtime_only", talks.capabilities("idle")),
     ];
     let examples = json["examples"].as_object().unwrap();
     assert_eq!(examples.len(), sent.len());
     for (name, sent) in &mut sent {
         let example = &examples[*name]["value"];
         conforms(&spec, &json["schema"], example, name).unwrap_or_else(|error| panic!("{error}"));
-        sent["queue"]["max_wait_seconds"] = RELEASE_QUEUE_WAIT.into();
+        if sent["queue"].is_object() {
+            sent["queue"]["max_wait_seconds"] = RELEASE_QUEUE_WAIT.into();
+        }
         if !cfg!(target_os = "linux") && sent["components"]["llm"].is_string() {
             // The full profile has other models on a Mac.
             sent["components"] = example["components"].clone();

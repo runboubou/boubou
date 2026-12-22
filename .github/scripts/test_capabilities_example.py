@@ -29,6 +29,7 @@ class CapabilitiesExample(unittest.TestCase):
             "speech_only": ("ready", none, none),
             "transcription_only": (none, "ready", none),
             "speech_and_transcription": ("ready", "ready", none),
+            "realtime_only": (none, none, "ready"),
         }
         self.assertEqual({name: tuple(self.check(example, operation) for operation in OPERATIONS)
                           for name, example in self.examples.items()}, expected)

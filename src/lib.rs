@@ -63,12 +63,52 @@ struct Cli {
     command: Option<Action>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-enum ServeApis {
-    Transcription,
-    Speech,
-    #[value(name = "speech,transcription", alias = "transcription,speech")]
-    SpeechTranscription,
+/// The operations that `serve --apis` names, in any order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ServeApis {
+    realtime: bool,
+    speech: bool,
+    transcription: bool,
+}
+
+impl std::str::FromStr for ServeApis {
+    type Err = String;
+
+    fn from_str(list: &str) -> Result<Self, String> {
+        let mut apis = Self::default();
+        for name in list.split(',') {
+            let named = match name {
+                "realtime" => &mut apis.realtime,
+                "speech" => &mut apis.speech,
+                "transcription" => &mut apis.transcription,
+                _ => {
+                    return Err(
+                        "list realtime, speech and transcription, as in realtime,speech".into(),
+                    );
+                }
+            };
+            if std::mem::replace(named, true) {
+                return Err(format!("{name} is listed twice"));
+            }
+        }
+        Ok(apis)
+    }
+}
+
+impl std::fmt::Display for ServeApis {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let names = [
+            (self.realtime, "realtime"),
+            (self.speech, "speech"),
+            (self.transcription, "transcription"),
+        ];
+        let named: Vec<_> = names
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, name)| *name)
+            .collect();
+        f.write_str(&named.join(","))
+    }
 }
 
 #[derive(Subcommand)]
@@ -134,9 +174,12 @@ enum Action {
     Serve {
         #[arg(value_parser = profiles::value_parser())]
         model: profiles::Model,
-        /// Serve speech, transcription or both on Apple Silicon or x86-64 Linux.
-        /// Linux uses pocket-tts:english_2026-10; Apple Silicon transcription uses the Whisper preset.
-        #[arg(long, value_enum)]
+        /// Offer only these API operations: realtime, speech and transcription, separated by
+        /// commas. Lists with realtime work with any preset that has a voice API and any built-in
+        /// voice. Without realtime, no language model is loaded, on Apple Silicon or x86-64 Linux
+        /// only: use pocket-tts:english_2026-10, or the Whisper preset for transcription alone on
+        /// Apple Silicon.
+        #[arg(long, value_name = "LIST")]
         apis: Option<ServeApis>,
         /// Use cached assets only. Never download or check for updates.
         #[arg(long)]
@@ -375,7 +418,9 @@ fn run() -> Result<()> {
         // Keep the macOS inventory read-only without changing Linux startup.
         #[cfg(target_os = "macos")]
         Some(Action::Devices) => false,
-        Some(Action::Serve { apis: Some(_), .. }) => false,
+        Some(Action::Serve {
+            apis: Some(apis), ..
+        }) if !apis.realtime => false,
         Some(Action::Serve { model, voice, .. }) => model.library_voice(voice.as_deref()),
         _ => true,
     };
@@ -450,8 +495,12 @@ fn run() -> Result<()> {
         );
     }
     // The commands that may download anyway also look for a newer Boubou. A service never updates.
-    let service =
-        matches!(&command, Action::Serve { door, apis, .. } if door.headless() || apis.is_some());
+    let service = match &command {
+        Action::Serve { door, apis, .. } => {
+            door.headless() || apis.is_some_and(|apis| !apis.realtime)
+        }
+        _ => false,
+    };
     if !guided
         && !service
         && matches!(
@@ -726,17 +775,15 @@ fn run() -> Result<()> {
             decision_model,
             pipeline,
         } => {
-            if let Some(api) = apis {
+            if let Some(apis) = apis.filter(|apis| !apis.realtime) {
                 let door = if offline { door.offline() } else { door };
                 let stopped = interrupted()?;
-                let result = match api {
-                    ServeApis::Transcription => {
-                        modular::serve_transcription(&cache, offline, &door, &stopped)
-                    }
-                    ServeApis::Speech => modular::serve_speech(&cache, offline, &door, &stopped),
-                    ServeApis::SpeechTranscription => {
+                let result = match (apis.speech, apis.transcription) {
+                    (true, true) => {
                         modular::serve_speech_transcription(&cache, offline, &door, &stopped)
                     }
+                    (true, false) => modular::serve_speech(&cache, offline, &door, &stopped),
+                    (false, _) => modular::serve_transcription(&cache, offline, &door, &stopped),
                 };
                 return result.or_else(|error| {
                     if error.is::<Cancelled>() {
@@ -758,12 +805,17 @@ fn run() -> Result<()> {
                 );
             }
             let door = if offline { door.offline() } else { door };
+            let door = match apis {
+                Some(apis) => door.beside_realtime(apis.speech, apis.transcription),
+                None => door,
+            };
             let command = if model.library_voice(voice.as_deref()) {
                 format!("Starting {} with a private voice", model.id())
             } else {
                 format!(
-                    "{program} serve {}{}{}",
+                    "{program} serve {}{}{}{}",
                     model.id(),
+                    apis.map_or_else(String::new, |apis| format!(" --apis {apis}")),
                     voice_options(&voice, &language),
                     door.command_flags(offline)
                 )
@@ -771,6 +823,10 @@ fn run() -> Result<()> {
             let (model, voice) = model.voiced(voice.as_deref(), language.as_deref(), &cache)?;
             let voices =
                 modular::Voices::serve(model, voice, language.as_deref(), &pipeline, &cache);
+            ensure!(
+                apis.is_none() || voices.public.is_some(),
+                "--apis with realtime requires a built-in voice."
+            );
             voices.show_terms(model.id());
             let _checklist = checklist(
                 command,
@@ -840,32 +896,37 @@ fn validate_serve_apis(cli: &Cli, apple_silicon: bool, linux_x86_64: bool) -> Re
             .any(|arg| arg == "--apis" || arg.starts_with("--apis=")),
         "Put --apis before pipeline options."
     );
-    let Some(api) = apis else {
+    let Some(apis) = apis else {
         return Ok(());
     };
-    let (name, profile) = match api {
-        ServeApis::Transcription => (
-            "transcription",
-            if apple_silicon {
-                modular::WHISPER_PROFILE
-            } else {
-                modular::POCKET_SPEECH_PROFILE
-            },
-        ),
-        ServeApis::Speech => ("speech", modular::POCKET_SPEECH_PROFILE),
-        ServeApis::SpeechTranscription => ("speech,transcription", modular::POCKET_SPEECH_PROFILE),
+    if apis.realtime {
+        // The same service as without --apis, so the same models, voices and options.
+        ensure!(
+            matches!(model, profiles::Model::Modular(_)),
+            "--apis {apis} requires a model with a voice API, such as kokoro:82m."
+        );
+        ensure!(
+            !model.library_voice(voice.as_deref()),
+            "--apis {apis} requires a built-in voice."
+        );
+        return Ok(());
+    }
+    let profile = if apple_silicon && !apis.speech {
+        modular::WHISPER_PROFILE
+    } else {
+        modular::POCKET_SPEECH_PROFILE
     };
     ensure!(
         apple_silicon || linux_x86_64,
-        "--apis {name} requires Apple Silicon or x86-64 Linux."
+        "--apis {apis} requires Apple Silicon or x86-64 Linux."
     );
     ensure!(
         matches!(model, profiles::Model::Modular(id) if *id == profile),
-        "--apis {name} requires model {profile}."
+        "--apis {apis} requires model {profile}."
     );
     ensure!(
         voice.is_none() && language.is_none() && !decision_model && pipeline.is_empty(),
-        "--apis {name} cannot use --voice, --language, --decision-model, or pipeline options."
+        "--apis {apis} cannot use --voice, --language, --decision-model, or pipeline options."
     );
     Ok(())
 }
@@ -2045,7 +2106,12 @@ mod tests {
             let Some(Action::Serve { model, apis, .. }) = &mut cli.command else {
                 unreachable!()
             };
-            assert_eq!(*apis, Some(ServeApis::SpeechTranscription));
+            let both = ServeApis {
+                realtime: false,
+                speech: true,
+                transcription: true,
+            };
+            assert_eq!(*apis, Some(both));
             *model = profiles::Model::Modular(modular::POCKET_SPEECH_PROFILE);
             assert!(validate_serve_apis(&cli, true).is_ok());
             assert!(super::validate_serve_apis(&cli, false, true).is_ok());
@@ -2060,9 +2126,9 @@ mod tests {
             vec!["--apis", ""],
             vec!["--apis", "speech,speech"],
             vec!["--apis", "transcription,transcription"],
-            vec!["--apis", "speech,transcription,realtime"],
             vec!["--apis", "speech,,transcription"],
-            vec!["--apis", "realtime,speech"],
+            vec!["--apis", "speech, transcription"],
+            vec!["--apis", "Speech"],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
         }
@@ -2095,6 +2161,103 @@ mod tests {
                     .to_string()
                     .contains("before pipeline")
             );
+        }
+    }
+
+    #[test]
+    fn apis_with_realtime_take_any_order_and_the_options_of_the_full_service() {
+        // A test build offers only the Liquid models on the command line.
+        let parse = |id: profiles::Model, args: &[&str]| {
+            let line = ["boubou", "serve", profiles::DEFAULT.id];
+            let mut cli = Cli::try_parse_from(line.iter().chain(args))?;
+            if let Some(Action::Serve { model, .. }) = &mut cli.command {
+                *model = id;
+            }
+            Ok::<_, clap::Error>(cli)
+        };
+        let kokoro = profiles::Model::Modular("kokoro:82m");
+        for (lists, name, speech, transcription) in [
+            (&["realtime"][..], "realtime", false, false),
+            (
+                &["realtime,speech", "speech,realtime"],
+                "realtime,speech",
+                true,
+                false,
+            ),
+            (
+                &["realtime,transcription", "transcription,realtime"],
+                "realtime,transcription",
+                false,
+                true,
+            ),
+            (
+                &[
+                    "realtime,speech,transcription",
+                    "realtime,transcription,speech",
+                    "speech,realtime,transcription",
+                    "speech,transcription,realtime",
+                    "transcription,realtime,speech",
+                    "transcription,speech,realtime",
+                ],
+                "realtime,speech,transcription",
+                true,
+                true,
+            ),
+        ] {
+            for list in lists {
+                let cli = parse(kokoro, &["--apis", list]).unwrap();
+                let Some(Action::Serve {
+                    apis: Some(apis), ..
+                }) = &cli.command
+                else {
+                    unreachable!()
+                };
+                let expected = ServeApis {
+                    realtime: true,
+                    speech,
+                    transcription,
+                };
+                assert_eq!((*apis, apis.to_string().as_str()), (expected, name));
+                assert!(super::validate_serve_apis(&cli, false, false).is_ok());
+                for options in [
+                    &["--voice", "af_heart"][..],
+                    &["--language", "fr"],
+                    &["--decision-model"],
+                    &["--stt", "mlx-audio-whisper"],
+                ] {
+                    let args = [&["--apis", list], options].concat();
+                    let cli = parse(kokoro, &args).unwrap();
+                    assert!(super::validate_serve_apis(&cli, true, false).is_ok());
+                }
+            }
+        }
+        for (model, voice, reason) in [
+            (
+                profiles::Model::Liquid(&profiles::DEFAULT),
+                &[][..],
+                "a model with a voice API",
+            ),
+            (
+                profiles::Model::Modular("qwen3-tts:0.6b-customvoice"),
+                &["--voice", "grandma"],
+                "a built-in voice",
+            ),
+        ] {
+            let args = [&["--apis", "speech,realtime"], voice].concat();
+            let error = super::validate_serve_apis(&parse(model, &args).unwrap(), true, false);
+            let error = error.unwrap_err().to_string();
+            assert!(
+                error.starts_with("--apis realtime,speech ") && error.contains(reason),
+                "{error}"
+            );
+        }
+        for list in [
+            "realtime,realtime",
+            "realtime,",
+            ",realtime",
+            "realtime,phone",
+        ] {
+            assert!(parse(kokoro, &["--apis", list]).is_err(), "{list}");
         }
     }
 
