@@ -503,20 +503,48 @@ class FullServiceTranscription(unittest.TestCase):
             with self.parakeet() as (ears, model):
                 setattr(ears, field, value)
                 if field == "backend":
-                    ears._process_mlx_final = lambda audio: model.transcribe(audio)
+                    ears._process_mlx = lambda audio: model.transcribe(audio)
                 with self.service(recognizer=ears) as (client, _):
                     response = self.post(client, np.full(42 * 16000, 0.125, np.float32))
                     self.assertEqual(response.status_code, 200, response.text)
                     self.assertEqual(len(model.calls), 1)
 
-    def test_parakeet_mac_does_not_split(self):
+    def test_parakeet_mac_splits_and_frees_its_buffers(self):
         import numpy as np
+        from speech_to_speech.utils import mlx_lock
 
-        with self.parakeet() as (ears, model):
+        # Clearing while another thread uses MLX is not known to be safe.
+        core = types.ModuleType("mlx.core")
+        core.clear_cache = Mock(side_effect=lambda: self.assertIsNotNone(mlx_lock._lock_owner_ident))
+        mlx = types.ModuleType("mlx")
+        mlx.core = core
+        with patch.dict(sys.modules, {"mlx": mlx, "mlx.core": core}), self.parakeet() as (ears, model):
+            ears.backend, ears.model_name = "mlx", "/work/parakeet-tdt-0.6b-v3"
+            ears._process_mlx = lambda audio: model.transcribe(audio)
+            ears.streaming_handler.fixed_sentences = ["live words"]
+            ears.streaming_handler.fixed_end_time = 1.25
             with self.service(recognizer=ears, platform="darwin") as (client, _):
-                response = self.post(client, np.full(42 * 16000, 0.125, np.float32))
+                samples = np.full(600 * 16000, 0.125, np.float32)
+                model.outcomes[:] = ["first"]
+                response = self.post(client, samples)
                 self.assertEqual(response.status_code, 200, response.text)
-                self.assertEqual(len(model.calls), 1)
+                words = response.json()["text"].split()
+                self.assertEqual(words, ["first"] + ["marker"] * (len(model.calls) - 1))
+                self.assertGreaterEqual(len(model.calls), 15)
+                self.assertTrue(all(len(call) <= 640000 for call in model.calls))
+                np.testing.assert_array_equal(np.concatenate(model.calls), samples)
+                self.assertEqual(core.clear_cache.call_count, len(model.calls))
+                self.assertEqual(ears.streaming_handler.fixed_sentences, ["live words"])
+
+                model.calls.clear()
+                core.clear_cache.reset_mock()
+                model.outcomes[:] = ["first", RuntimeError("private diagnostic")]
+                response = self.post(client, samples)
+                self.assertEqual(response.status_code, 500)
+                self.assertNotIn("first", response.text)
+                self.assertEqual((len(model.calls), core.clear_cache.call_count), (2, 2))
+                self.assertEqual(self.post(client, samples[:1600]).json(), {"text": "marker"})
+                self.assertIsNone(mlx_lock._lock_owner_ident)
 
     def test_parakeet_language_and_empty_results(self):
         import numpy as np

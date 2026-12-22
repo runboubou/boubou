@@ -2516,15 +2516,30 @@ def read_aloud(*, whisper_model=None):
         ears = next(handler for handler in unit.handlers if isinstance(handler, BaseSTTHandler))
         reader = ears
         tiny = parakeet = False
-        if sys.platform == "linux":
+        backend = {"linux": "nano_parakeet", "darwin": "mlx"}.get(sys.platform)
+        if backend:
             from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
 
+            # The Mac names the model by its folder, Linux by its repository.
             parakeet = (isinstance(ears, ParakeetTDTSTTHandler)
-                        and ears.backend == "nano_parakeet"
-                        and ears.model_name == "nvidia/parakeet-tdt-0.6b-v3")
+                        and ears.backend == backend
+                        and Path(ears.model_name).name == "parakeet-tdt-0.6b-v3")
         if parakeet:
             reader = copy(ears)
             reader.enable_live_transcription = False
+            # It can still hold words from a live turn, and MLX would put them in front of the file's.
+            reader.streaming_handler = None
+
+        def free_buffers():
+            """MLX keeps freed buffers for reuse. Files of different lengths would leave tens of GB."""
+            if parakeet and backend == "mlx":
+                import mlx.core as mx
+                from speech_to_speech.utils.mlx_lock import MLXLockContext
+
+                with MLXLockContext(handler_name="FileTranscription", timeout=5.0) as acquired:
+                    if acquired:
+                        mx.clear_cache()
+
         if whisper_model is not None:
             from speech_to_speech.STT.whisper_stt_handler import WhisperSTTHandler
 
@@ -2742,8 +2757,11 @@ def read_aloud(*, whisper_model=None):
                     if _silent(part):
                         continue
                     failed_log = False
-                    with console.capture():
-                        heard = list(reader.process(VADAudio(audio=part, mode="final")))
+                    try:
+                        with console.capture():
+                            heard = list(reader.process(VADAudio(audio=part, mode="final")))
+                    finally:
+                        free_buffers()
                     if left.is_set():
                         raise Abandoned
                     failed = any(isinstance(said, TranscriptionFailure) for said in heard)
