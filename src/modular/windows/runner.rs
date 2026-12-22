@@ -242,7 +242,9 @@ impl Owner {
             match Running::launch(&job, root, decision, socket, endpoint, cancelled, select) {
                 Ok(running) => Some(running),
                 Err(error) => {
-                    verify::recheck(root);
+                    if !error.is::<Cancelled>() {
+                        verify::recheck(root);
+                    }
                     retire(&job)?;
                     return Err(error);
                 }

@@ -1156,6 +1156,7 @@ fn owner_fixture() -> Result<()> {
             .unwrap_err();
         assert_eq!(format!("{error:#}"), expected);
         assert_eq!(error.is::<Cancelled>(), name == "selection-cancelled");
+        assert_eq!(checked.exists(), name == "selection-cancelled");
         assert!(owner.check().is_err());
         assert!(!OCCUPIED.load(Ordering::Acquire));
         assert!(!Path::new(name).join("calls").exists());
