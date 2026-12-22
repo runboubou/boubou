@@ -221,20 +221,24 @@ def link_turn(config, context_mark, event_mark):
             i -= 1
         i -= 1
     turn, calls = items[0].id if items else None, {}
-    for item in items:
+    for i, item in enumerate(items):
+        if i == start:  # What the last reply added belongs to the turn it answered, even behind a newer event.
+            turn = getattr(config, "_boubou_answered", turn)
         if getattr(item, "role", None) == "user":
             turn = turns.setdefault(item.id, known.get(item.id, item.id))
             continue
         # A result can arrive after a newer turn. Keep it with its call.
-        turns[item.id] = calls.get(item.call_id, turn) if item.type == "function_call_output" else turn
+        owner = calls.get(item.call_id, turn) if item.type == "function_call_output" else turn
+        turns[item.id] = owner = known.get(item.id, owner)
         if item.type == "function_call":
-            calls[item.call_id] = turn
+            calls[item.call_id] = owner
     config._boubou_turns = turns
     results = [turns[item.id] for item in items if item.type == "function_call_output"]
     if users:
         current = turns[users[-1].id]
     else:  # A reply to a result, or a correction after one.
         current = results[-1] if results else turn
+    config._boubou_answered = current
     waiting = set()
     if not users or kind(users[-1]) == "event":
         # Queued events come before the reply to a result. The user's next words cancel that reply.

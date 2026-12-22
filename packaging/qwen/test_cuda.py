@@ -988,6 +988,23 @@ class Context(Fixture):
                 self.assertNotIn("first", sent)
         self.assertLessEqual({*asked, *result, *second}, set(self.link_history()))
 
+    def test_link_keeps_a_correction_behind_an_event_with_the_request_it_answers(self):
+        # The second case fits only when the event is not counted as part of the turn.
+        for state, event, result in ((3000, 3000, 800), (300, 4000, 3600)):
+            with self.subTest(state=state):
+                old, asked = self.link_call("port " + "x" * state)
+                self.link_items(self.output("refused: door locked"))
+                bell = self.link_items(f"{self.EVENT} bell " + "b" * event)
+                self.link_reply()
+                self.link_reply(tools=[self.TOOL], tool_choice="auto")
+                self.link_items(self.output("done " + "z" * result))
+                sent = self.link_reply()
+                for text in ("port", "Follow me", "door locked", "done z"):
+                    self.assertIn(text, sent)
+                self.assertNotIn("bell", sent)
+                self.assertLessEqual(set(asked), set(self.link_history()))
+                self.assertFalse({*old, *bell} & set(self.link_history()))
+
     def test_link_drops_a_result_before_it_fails_an_event(self):
         for state, result in (("port " + "x" * 5500, "started"), ("port", "done " + "z" * 9000)):
             with self.subTest(result=result[:10]):
