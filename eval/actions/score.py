@@ -8,10 +8,12 @@ from cases import read
 
 NEGATIVES = {"chat", "trap", "unavailable"}
 STAGES = ("route", "generated", "proposal", "effect")
+HISTORY_SETS = ("history", "lantern")
 HISTORY_STAGES = ("route", "proposal")
+RUN_FIELDS = ("decision_model", "build", "model")
 HISTORY_FIELDS = {
-    "route": ("route", "score", "threshold", "checkpoint"),
-    "proposal": ("response_id", "done", "asked_about"),
+    "route": (*RUN_FIELDS, "route", "score", "threshold", "checkpoint"),
+    "proposal": (*RUN_FIELDS, "response_id", "done", "asked_about"),
 }
 
 
@@ -236,12 +238,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=STAGES)
     parser.add_argument("file")
-    parser.add_argument("--set", choices=("b", "paired", "history"), default="b")
+    parser.add_argument("--set", choices=("b", "paired", *HISTORY_SETS), default="b")
     parser.add_argument("--samples", type=int, required=True)
     args = parser.parse_args()
-    history = args.set == "history"
+    history = args.set in HISTORY_SETS
     if history and args.stage not in HISTORY_STAGES:
-        parser.error("--set history supports only route and proposal")
+        parser.error(f"--set {args.set} supports only route and proposal")
     cases = read(args.set)["cases"]
     number_hooks = dict(parse_float=finite_json_number, parse_constant=finite_json_number) if history else {}
     with open(args.file, encoding="utf-8") as f:
