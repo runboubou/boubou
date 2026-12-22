@@ -1063,6 +1063,9 @@ MLX_CONTEXT_TOKENS = 8192
 
 
 def _count_context(model, request):
+    if isinstance(request, str):
+        # A forced MLX request, counted the way actions.mlx() does.
+        return len(model.tokenizer.encode(request)), MLX_CONTEXT_TOKENS
     if isinstance(request, list):
         # The pinned MLX handler counts its own messages the same way.
         tokens = model.tokenizer.apply_chat_template(
@@ -1243,8 +1246,8 @@ def _order_preparations(dispatch):
 
 def fit_context(dispatch):
     """Refuse an event whose next model request would not fit the model's context, before the runner
-    applies it. The Linux pin's model client counts every event that shapes the request. On MLX only an
-    explicit reply that neither forces a function nor uses the decision model is checked. Others pass through."""
+    applies it. The Linux pin's model client and MLX count every event that shapes the request, except an
+    MLX reply that forces a function or uses the decision model. Others pass through."""
     import asyncio
     import logging
     import threading
@@ -1314,38 +1317,49 @@ def fit_context(dispatch):
         except (ChatItemError, ValueError):
             return None  # Invalid input. The runner and tool negotiation report it as before.
 
-    def mlx_request(model, state, raw):
-        """The messages and reply room of an ordinary reply that the pinned MLX handler would generate."""
+    def mlx_request(model, state, kind, raw):
+        """The next request that the pinned MLX handler would generate if it applied this event, and its
+        reply room. None also for a reply that forces a function or uses the decision model."""
         from speech_to_speech.LLM.utils import current_date_for_prompt
         from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
 
-        candidate = next_request(model, state, "response.create", raw, candidate=True)
+        candidate = next_request(model, state, kind, raw, candidate=True)
         if candidate is None:
             return None
         chat, config, response, instructions = candidate
-        session, tools, choice = config.session, [], "none"
+        session, tools, choice, forced, assisted = config.session, [], "none", None, False
         if not is_out_of_band(response):
             fields = {key: getattr(response, key) for key in ("tools", "tool_choice")
                       if getattr(response, key, None) is not None}
             try:
-                _, choice = actions.effective(session, fields)
+                functions, choice = actions.effective(session, fields)
             except ValueError:
                 return None  # Tool negotiation refuses it.
-            if choice == "required" or (choice == "auto" and getattr(session, "decision_model", None) == "enabled"):
+            assisted = choice == "auto" and getattr(session, "decision_model", None) == "enabled"
+            if kind == "response.create" and (assisted or choice == "required"):
                 return None
-            if choice == "auto":
+            if choice == "required":
+                forced, choice = functions, "none"
+            elif assisted:
+                choice = "none"  # Like preview(), count the plain speech that is always one outcome.
+            elif choice == "auto":
                 tools = fields.get("tools", session.tools)
         token = _decision_turns.set(getattr(session, "decision_turns", False))
         try:
             model._apply_instructions(
-                chat, instructions, tools, choice, None, response_wants_audio(response),
+                chat, instructions, tools, choice, None,
+                response_wants_audio(response if kind == "response.create" else session),
                 current_date=current_date_for_prompt(enable=model.current_date, timezone=model.current_date_tz))
         finally:
             _decision_turns.reset(token)
+        messages = actions.mlx_messages(chat.to_transformers_chat)
+        if forced is not None:
+            return actions.mlx_prompt(model, messages, forced, "required"), actions.limit(config, response)
         reserve, asked = model.reply_ceiling, actions.requested_tokens(config, response)
-        if asked is not None and (reserve <= 0 or asked < reserve):
+        # The words of a reply that the decision model checked are not capped by the app's limit.
+        if asked is not None and not assisted and (reserve <= 0 or asked < reserve):
             reserve = asked
-        return actions.mlx_messages(chat.to_transformers_chat), max(1, reserve)
+        return messages, max(1, reserve)
 
     async def count(model, request):
         try:
@@ -1525,7 +1539,7 @@ def fit_context(dispatch):
                     entry.run = run
                     return entry
         preview = None
-        mlx = kind == "response.create" and getattr(_language_model(unit), "backend", None) == "mlx"
+        mlx = kind in fields and getattr(_language_model(unit), "backend", None) == "mlx"
         if mlx:
             model = _language_model(unit)
         owner = getattr(unit, "session", None)
@@ -1534,7 +1548,7 @@ def fit_context(dispatch):
         if model is not None:
             try:
                 current = unit.service._state(session_id)
-                preview = mlx_request(model, current, raw) if mlx else next_request(model, current, kind, raw)
+                preview = mlx_request(model, current, kind, raw) if mlx else next_request(model, current, kind, raw)
             except Exception as error:
                 log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
         if preview is not None:

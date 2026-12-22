@@ -352,7 +352,7 @@ Automatic replies to speech are checked after transcription and tool selection, 
 
 This is separate from the `max_message_bytes` limit on one event. If counting an explicit event fails, the event applies unchecked. The Windows runner does not check yet.
 
-On macOS, only an ordinary `response.create` is checked, with the same error. The request and its reply share 8,192 tokens on every Mac. The reply takes `max_output_tokens` from the response or session, and 1,024 when that is larger or not a number. That leaves at least 7,168 tokens for instructions, tools, conversation and new input. Keep requests much shorter if you can: on a 16 GB M1 Pro, the first text takes about 23 seconds at 7,168 tokens and about 10 seconds at 3,072. Automatic replies to speech, a required or named function, and requests that the decision model checks can still go over the limit.
+On macOS, `session.update`, `conversation.item.create` and an ordinary `response.create` are checked in the same way, with the same error. The request and its reply share 8,192 tokens on every Mac. The reply takes `max_output_tokens` from the response or session, and 1,024 when that is larger or not a number. That leaves at least 7,168 tokens for instructions, tools, conversation and new input. For an update or item in a session that must call a function, Boubou keeps at most 256 for the reply. Keep requests much shorter if you can: on a 16 GB M1 Pro, the first text takes about 23 seconds at 7,168 tokens and about 10 seconds at 3,072. Automatic replies to speech, replies that must call a function, and requests that the decision model checks can still go over the limit.
 
 ## Request errors
 
