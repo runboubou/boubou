@@ -396,7 +396,10 @@ pub(crate) fn serve(
     use desktop_lifecycle::{Action, Lifecycle};
 
     let mut game = game::Games::Desktop {
-        group: link::desktop::DesktopGroup::new(link::folders(game_folders))?,
+        group: link::desktop::DesktopGroup::new(
+            link::folders(game_folders),
+            key::front::win::running(),
+        )?,
         lease: None,
         stop: stop.clone(),
         actions,
