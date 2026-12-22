@@ -98,7 +98,3 @@ mod tests {
         assert!(folder.join("link.lock").is_file());
     }
 }
-
-fn trial_of_a_failure() {
-    let unused = 1;
-}
