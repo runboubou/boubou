@@ -1,5 +1,6 @@
 //! One mailbox conversation on a scripted host, on every platform.
 use super::*;
+use crate::trace::Refusal;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -2249,6 +2250,31 @@ fn desktop_key_fixture_claims_a_real_report_only_once() {
             None
         );
     }
+}
+
+#[test]
+fn a_refused_key_tells_a_closed_desktop_from_a_missed_comparison() {
+    let mut f = DesktopKeyFixture::new();
+    let (_, earliest, press, _) = key_times(f.sample);
+    let early = f.base() + Duration::from_millis(50);
+    let refused = |f: &mut DesktopKeyFixture, earliest, press| {
+        assert_eq!(f.game.claim_talk_key(Some(earliest), press, None), None);
+        f.game.key_refusal(Some(earliest), press, None)
+    };
+    assert_eq!(refused(&mut f, earliest, press), Refusal::NoReport);
+    f.key(100, 400);
+    let refusal = refused(&mut f, early, press);
+    assert!(
+        matches!(refusal, Refusal::Report { lower, upper, .. } if lower < 0.0 && upper > 0.0),
+        "{refusal}"
+    );
+    // The pending write closes the key, although the clock is armed again.
+    let epoch = f.game.link.epoch.as_mut().unwrap();
+    epoch.request_decision(DecisionStatus::Enabled, &mut Out::default(), Instant::now());
+    assert!(epoch.key_matcher.armed());
+    assert_eq!(refused(&mut f, earliest, press), Refusal::Closed);
+    f.game.link.epoch.as_mut().unwrap().hard_fence_key();
+    assert_eq!(refused(&mut f, earliest, press), Refusal::Unarmed);
 }
 
 /// Only an app that asks for assistance waits for the files. It chats meanwhile, without actions.

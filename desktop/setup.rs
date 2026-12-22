@@ -13,6 +13,7 @@ mod setup;
 #[path = "windows/startup.rs"]
 mod startup;
 #[cfg(windows)]
+#[allow(dead_code)]
 #[path = "../src/trace.rs"]
 mod trace;
 #[cfg(windows)]
