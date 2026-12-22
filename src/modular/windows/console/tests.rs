@@ -915,6 +915,35 @@ fn each_link_of_the_desktop_takes_the_output_that_is_the_default_then() {
     assert!(sink.is_none(), "closed while no game is linked");
 }
 
+/// No game would hear of the failure, and none has to wait for the person to try again.
+#[cfg(windows)]
+#[test]
+fn a_runner_that_ended_while_no_game_was_linked_is_released() {
+    use crate::shared::link::desktop::DesktopGroup;
+    use std::sync::{Mutex, atomic::AtomicBool};
+
+    static OFF: AtomicBool = AtomicBool::new(false);
+    static MENU: Mutex<Option<Status>> = Mutex::new(None);
+    let mut games = game::Games::Desktop {
+        group: DesktopGroup::new(Vec::new(), |_| true).unwrap(),
+        lease: None,
+        stop: Default::default(),
+        actions: &mut Actions::new(Default::default(), &OFF, &OFF, &MENU),
+    };
+    let mut ended = crate::windows::runner::Owner::default();
+    let none = &mut None::<Held<Scripted>>;
+    converse(
+        &mut games,
+        &mut ended,
+        &mut instant(),
+        none,
+        &typed(&["must not be sent"]),
+        &mut Vec::new(),
+        Instant::now,
+    )
+    .unwrap();
+}
+
 #[test]
 fn text_from_a_game_or_the_model_cannot_command_the_terminal() {
     let mut out = Vec::new();

@@ -1001,8 +1001,6 @@ fn a_quiet_game_that_still_runs_keeps_the_runner_for_its_next_save() {
 
 #[test]
 fn a_kept_runner_is_released_when_nobody_can_come_back_for_it() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     for reason in ["ended", "late", "other", "refused", "stuck"] {
         let (a, b) = (Mailbox::new(), Mailbox::new());
         let runs = Arc::new(AtomicBool::new(true));

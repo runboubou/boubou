@@ -48,7 +48,8 @@ pub(in crate::windows) enum Floor {
     Speech,
     /// The console again, on a session that has just replaced the game's.
     Back,
-    /// A desktop lease remains while the game waits for readiness.
+    /// A desktop lease remains while the game waits for readiness, or while it is quiet but
+    /// still runs.
     Waiting,
     /// The desktop lease ended; release the runner.
     Release,

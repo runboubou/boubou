@@ -27,9 +27,10 @@ pub(in crate::windows) fn allowed(grant: Arc<Grant>) -> impl FnMut() -> bool + S
 pub(in crate::windows) fn running() -> impl FnMut(&str) -> bool + Send + 'static {
     let mut last: Option<Process> = None;
     move |game| {
-        let counts = |process: &Process| {
-            programs(game).is_some_and(|programs| runs(programs, &process.path)) && process.runs()
+        let Some(programs) = programs(game) else {
+            return false;
         };
+        let counts = |process: &Process| runs(programs, &process.path) && process.runs();
         if !last.as_ref().is_some_and(counts) {
             last = processes()
                 .into_iter()
