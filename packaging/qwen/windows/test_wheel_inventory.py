@@ -17,6 +17,7 @@ PURE = "h11-1-py2.py3-none-any.whl"
 CPU = "cpu-2+cpu-cp311-cp311-win_amd64.whl"
 SKLEARN = "scikit_learn-3-py3-none-any.whl"
 TERMS = b"First line\r\nSecond line \xff"
+HEADER = "torch/include/ATen/native/Math.h"
 LOADER = b'if True:\r\n    libs_path = op.join(op.dirname(__file__), ".libs")\r\n'
 
 
@@ -64,6 +65,7 @@ class WheelInventoryTest(unittest.TestCase):
                 "cpu/core.DLL": b"dll", "cpu/tool.exe": b"exe", "cpu/COPYING": b"candidate",
                 "cpu/vendor/other.dist-info/METADATA": b"vendored",
                 "cpu-2+cpu.data/scripts/unused.exe": b"script", "cpu/test.onnx": b"model", "cpu/x.pyc": b"cache",
+                "torch/include/ATen/ATen.h": b"header", HEADER: b"licensed header",
             },
             SKLEARN: {
                 "scikit_learn-3.dist-info/WHEEL": b"Wheel-Version: 1.0\nTag: py3-none-any\n",
@@ -120,7 +122,8 @@ class WheelInventoryTest(unittest.TestCase):
         self.assertEqual((packed["size"], packed["sha256"]), (len(original), sha256(original)))
         self.assertIn("Lib/site-packages/h11-1.dist-info/METADATA", [item["path"] for item in pure["installed"]])
         self.assertEqual({item["member"] for item in cpu["omitted"]},
-                         {"cpu-2+cpu.data/scripts/unused.exe", "cpu/test.onnx", "cpu/x.pyc"})
+                         {"cpu-2+cpu.data/scripts/unused.exe", "cpu/test.onnx", "cpu/x.pyc",
+                          "torch/include/ATen/ATen.h"})
         self.assertEqual({item["member"] for item in sklearn["omitted"]},
                          {"sklearn/.libs/msvcp140.dll", "sklearn/.libs/vcomp140.dll"})
         loader, = [item for item in sklearn["installed"] if "original" in item]
@@ -141,7 +144,7 @@ class WheelInventoryTest(unittest.TestCase):
         data = json.loads((self.output / "inventory.json").read_bytes())
         cpu, pure, sklearn = data["distributions"]
         self.assertEqual(data["without_license_file"], [{"distribution": "cpu", "native_files": 2}])
-        self.assertEqual(cpu["notice_candidates"][0]["member"], "cpu/COPYING")
+        self.assertEqual([i["member"] for i in cpu["notice_candidates"]], ["cpu/COPYING", HEADER])
         self.assertEqual(pure["license_expression"], "MIT")
         self.assertEqual(pure["license_files"][0]["reference"], "nested/TERMS")
         self.assertEqual([i["reference"] for i in sklearn["license_files"]], ["LICENSE", "OTHER"])
@@ -149,7 +152,7 @@ class WheelInventoryTest(unittest.TestCase):
         for item in (pure["license_files"][0], pure["notice_candidates"][0], sklearn["license_files"][0]):
             self.assertEqual(item["sha256"], sha256(TERMS))
         self.assertEqual(snapshot(self.output / "texts"),
-                         {Path(sha256(text)): text for text in (TERMS, b"other", b"candidate")})
+                         {Path(sha256(text)): text for text in (TERMS, b"other", b"candidate", b"licensed header")})
         first = self.output.rename(self.work / "first")
         self.assertEqual(before, {k: v for k, v in snapshot(self.work).items() if k.parts[0] != "first"})
         self.root = self.root.rename(self.work / "Moved Python")

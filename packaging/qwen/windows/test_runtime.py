@@ -72,6 +72,9 @@ class RuntimeBuildTest(unittest.TestCase):
                 archive.writestr("sklearn/.libs/vcomp140.dll", "old")
             with zipfile.ZipFile(folder / "onnxruntime-test.whl", "w") as archive:
                 archive.writestr("onnxruntime/datasets/mul_1.onnx", "test graph")
+            with zipfile.ZipFile(folder / "torch-test.whl", "w") as archive:
+                for name in ("torch/__init__.py", "torch/include/ATen/ATen.h", *build_runtime.NOTICE_HEADERS):
+                    archive.writestr(name, name)
 
         self.enterContext(patch("subprocess.run", side_effect=wheels))
 
@@ -184,6 +187,13 @@ class RuntimeBuildTest(unittest.TestCase):
         build_runtime.build(self.output, self.model)
         self.assertFalse(list(self.output.rglob("*.onnx")))
         self.assertEqual(self.model.read_bytes(), b"test graph")
+
+    def test_torch_headers_stay_out_except_those_with_licenses(self):
+        self.mock_inputs()
+        build_runtime.build(self.output)
+        site = self.output / "Lib/site-packages"
+        self.assertEqual({path.relative_to(site).as_posix() for path in site.glob("torch/**/*") if path.is_file()},
+                         {"torch/__init__.py", *build_runtime.NOTICE_HEADERS})
 
     def test_staged_runner_and_shared_voice_helper(self):
         self.mock_inputs()
