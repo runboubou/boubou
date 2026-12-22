@@ -1333,6 +1333,18 @@ def fit_context(dispatch):
                 await reject("The conversation changed while preparing the response.", "invalid_value")
             return status == "current"
 
+        if pending_create.summary is not None:
+            # The summary holds the model, then puts a user and an assistant message in place of old turns.
+            # Wait for it, so the decision and the count use the history it leaves. Any other difference is a
+            # real change. A deleted item looks like a summarized one, but it advances the chat's counter.
+            while cfg.chat._compact_in_flight and ownership() == "current":
+                await asyncio.sleep(0.05)
+            history = cfg.chat.copy(deep=True)
+            ids = {item.id for item in history.buffer}
+            if (cfg.chat._gen_counter == pending_create.summary
+                    and history.buffer[2:] == [item for item in baseline.buffer if item.id in ids]):
+                baseline = history
+                chat = next_request(model, state, "response.create", raw, candidate=True, baseline=baseline)[0]
         if not await check_owner():
             return
         private = cfg.model_copy(update={"session": settings.model_copy(deep=True), "chat": chat})
@@ -1409,6 +1421,9 @@ def fit_context(dispatch):
                     reference=getattr(cfg, "_boubou_decider", None),
                     settings=cfg.session.model_copy(deep=True),
                     handled=deepcopy(getattr(cfg, "_boubou_handled", {})),
+                    # The end of the reply before can start a summary of old turns. Look for it before copying
+                    # the history, which it can replace at any moment.
+                    summary=cfg.chat._gen_counter if cfg.chat._compact_in_flight else None,
                     baseline=cfg.chat.copy(deep=True), turn=unit.service.response_input_turn(session_id),
                     tracker=tracker, cursor=tracker.current_turn() if tracker is not None else None,
                 )
