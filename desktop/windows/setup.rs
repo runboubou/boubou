@@ -135,6 +135,7 @@ impl Setup {
             && self.starts()
             // A version counts only once it is on disk, or a power cut could leave empty files.
             && patient(|| flush(&self.app)).is_ok()
+            && flush_registry().is_ok()
             && (!update || patient(|| self.commit()).is_ok())
         {
             Ok(())
@@ -150,20 +151,26 @@ impl Setup {
         result
     }
 
-    /// Finishes a switch that was cut off, then starts BouBou. Whoever holds the lock until the
-    /// deadline does the same.
+    /// Finishes a switch that was cut off, then starts BouBou. If BouBou runs already, only what
+    /// is left for the next sign-in goes.
     fn recover(&self) -> Result<(), Trouble> {
         let deadline = Instant::now() + CLAIM_WAIT;
-        while Instant::now() < deadline {
+        loop {
             if let Ok(Some(owner)) = Owner::claim(&self.data) {
                 self.finish()?;
                 drop(owner);
                 self.open();
-                break;
+                return Ok(());
+            }
+            if !self.previous.exists() {
+                self.forget();
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Ok(());
             }
             thread::sleep(Duration::from_millis(200));
         }
-        Ok(())
     }
 
     /// Goes back if the switch did not get to its end. Then nothing is left for the next sign-in.
@@ -171,12 +178,16 @@ impl Setup {
         if self.previous.exists() {
             self.go_back().map_err(|_| Trouble::Unfinished)?;
         }
+        self.forget();
+        Ok(())
+    }
+
+    fn forget(&self) {
         let _ = startup::delete(RUN, RECOVERY);
         for file in [VELOPACK_SETUP, SETUP] {
             // The copy stays if it is what runs now.
             let _ = fs::remove_file(self.data.join(file));
         }
-        Ok(())
     }
 
     /// The desktop's lock, once a running desktop without a game has quit.
@@ -207,11 +218,7 @@ impl Setup {
             return Err(ErrorKind::InvalidFilename.into());
         }
         startup::write_text(RUN, RECOVERY, &command)?;
-        // SAFETY: the key is always open.
-        match unsafe { RegFlushKey(HKEY_CURRENT_USER) } {
-            ERROR_SUCCESS => {}
-            error => return Err(io::Error::from_raw_os_error(error as i32)),
-        }
+        flush_registry()?;
         patient(|| fs::rename(&self.app, &self.previous))
     }
 
@@ -328,6 +335,14 @@ fn patient(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
             Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
             result => return result,
         }
+    }
+}
+
+fn flush_registry() -> io::Result<()> {
+    // SAFETY: the key is always open.
+    match unsafe { RegFlushKey(HKEY_CURRENT_USER) } {
+        ERROR_SUCCESS => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
     }
 }
 

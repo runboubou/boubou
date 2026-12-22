@@ -8,6 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+import winreg
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging/windows"))
 import check_windows_desktop as smoke
@@ -138,6 +139,13 @@ def check(machine, a, b, broken, game_folder):
     smoke.wait(lambda: not machine.previous.exists(), "BouBou to finish the switch", 60)
     smoke.wait(lambda: smoke.value(smoke.RUN, RECOVERY) is None, "the recovery to end")
     machine.settled(new, "after a cut with the new version there")
+
+    # Cut off after the switch, and BouBou itself started first at the next sign-in.
+    window = machine.owner()
+    smoke.restore(smoke.RUN, RECOVERY, (command, winreg.REG_SZ))
+    require(subprocess.run([a, "--recover"], env=machine.env, timeout=60).returncode == 0, "Recovery failed")
+    machine.settled(new, "after a cut that came after the switch")
+    require(machine.owner() == window, "Recovery restarted BouBou")
     machine.quit()
 
 
