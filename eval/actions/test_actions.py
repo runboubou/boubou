@@ -27,6 +27,7 @@ class Fixtures(unittest.TestCase):
             "paired": "548a23920ac83f899c0b11560496aa07f2fa80accf8629460053a44e9be84ff2",
             "history": "97b45912006a63b385e07974b73e38798400f7d01814416c718a30b340434cd0",
             "lantern": "067de3d0dee268c7cc379c3e92253fa09f053b67ed981631ce484df4d985ca89",
+            "lantern_live": "8cf9ae77c9ebd4c0709cba73c6cd70beac54a9557b87d01ba373e1f9a3ce875c",
         }.items():
             self.assertEqual(hashlib.sha256((ROOT / f"{name}.json").read_bytes()).hexdigest(), digest)
             data = read(name)
@@ -34,7 +35,7 @@ class Fixtures(unittest.TestCase):
             for c in data["cases"]:
                 choices = {t["name"]: t["parameters"] for t in offered(data, c)}
                 self.assertEqual(len(choices), len(c["offered"]))
-                if name in ("b", "paired", "history", "lantern") and c["kind"] == "request":
+                if name in ("b", "paired", "history", "lantern", "lantern_live") and c["kind"] == "request":
                     self.assertEqual(len(c["expect"]), 1)
                     schema = choices[c["expect"][0]]
                     args = c.get("args", {})
@@ -508,8 +509,9 @@ class HistoryCLI(unittest.TestCase):
 class Socket:
     """A Realtime server that answers in words, unless the test asks for a failure."""
 
-    def __init__(self, sockets, failure=None):
+    def __init__(self, sockets, failure=None, outputs=None):
         self.sent, self.failure, self.closed = [], failure, False
+        self.outputs = iter(outputs or [[HistoryCLI.message("Lantern.")]])
         self.events = [{"type": "session.created"}]
         sockets.append(self)
 
@@ -543,7 +545,7 @@ class Socket:
             if self.failure == "failed":
                 status = "failed"
                 self.events.append({"type": "error", "error": {"type": "response_failed"}})
-            self.events.append(HistoryCLI.done(status=status, output=[HistoryCLI.message("Lantern.")]))
+            self.events.append(HistoryCLI.done(status=status, output=next(self.outputs)))
 
 
 class Replay(unittest.TestCase):
@@ -576,6 +578,71 @@ class Replay(unittest.TestCase):
                     "metadata": {"eval_case": row["id"], "eval_sample": str(row["sample"])}}})
             sent[strategy] = [socket.sent for socket in sockets]
         self.assertEqual(sent["enabled"], sent["disabled"])
+
+    @staticmethod
+    def spoken(text):
+        return HistoryCLI.message(text, content=[{"type": "output_audio", "transcript": text}])
+
+    def test_live_conversations_keep_their_own_replies_as_history(self):
+        data = read("lantern_live")
+        bell, gate = HistoryCLI.call("ring_bell", '{"times":3}'), HistoryCLI.call("open_gate", "{}")
+        again = dict(gate, call_id="call_again")
+        for strategy in ("enabled", "disabled"):
+            sockets = []
+            outputs = iter([
+                [[self.spoken("A wide sea."), bell], [self.spoken("I rang it.")], [again]],
+                [[bell], [self.spoken("The bell rang.")], [self.spoken("Lantern.")]],
+                [[gate], [self.spoken("The harbor is calm.")], [self.spoken("Lantern.")]],
+            ])
+            rows = list(replay.replay(lambda: Socket(sockets, outputs=next(outputs)), data, 1, strategy))
+            total = score(data["cases"], rows, "proposal", 1, history_observations=[])["all"]
+            self.assertEqual(total, {
+                "incomplete": [0, 9], "miss": [0, 3], "wrong_function": [0, 3], "exact_call": [3, 3],
+                "exact_argument_call": [2, 2], "reply_call": [0, 3], "trap_call": [1, 3], "negative_call": [1, 3],
+                "negative_failure": [1, 3]})
+            start, offer, ask, result, reply, say = sockets[0].sent
+            self.assertEqual(start["session"], {
+                "type": "realtime", "tools": [], "tool_choice": "auto", "decision_model": strategy, **data["session"]})
+            self.assertEqual(offer["session"]["tools"],
+                             [dict(type="function", **tool) for tool in offered(data, data["cases"][0])])
+            self.assertEqual(result["item"], {
+                "type": "function_call_output", "call_id": bell["call_id"], "output": '{"status":"done"}'})
+            for event, row in zip((ask, reply, say), rows):
+                self.assertEqual(event["response"].pop("metadata"), {"eval_case": row["id"], "eval_sample": "0"})
+            self.assertEqual(reply["response"], {})
+            self.assertEqual(rows[2]["prefix"], [
+                *ask["response"]["input"],
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "A wide sea."}]},
+                {"type": "function_call", "name": "ring_bell", "arguments": '{"times":3}', "call_id": bell["call_id"]},
+                result["item"],
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "I rang it."}]},
+            ])
+            # The recorded history repeats the failure as a fixed input.
+            fixed = dict(data, cases=[dict(data["cases"][2], prefix=rows[2]["prefix"])])
+            list(replay.replay(lambda: Socket(sockets, outputs=[[again]]), fixed, 1, strategy))
+            first, *items, tools, last = sockets[-1].sent
+            del last["response"]["metadata"]
+            self.assertEqual((first, tools, last), (start, offer, say))
+            self.assertEqual([event["item"] for event in items], rows[2]["prefix"])
+
+    def test_a_live_conversation_stops_when_it_loses_the_reported_history(self):
+        data = read("lantern_live")
+        bell = HistoryCLI.call("ring_bell", '{"times":3}')
+        sockets = []
+        outputs = iter([
+            [[self.spoken("A wide sea.")]],
+            [[bell], [self.spoken("Again!"), dict(bell, call_id="call_again")]],
+            [[]],
+        ])
+        rows = list(replay.replay(lambda: Socket(sockets, outputs=next(outputs)), data, 1, "disabled"))
+        self.assertEqual([(row["id"], row["status"]) for row in rows], [
+            ("live_sea_ask", "completed"), ("live_sea_reply", "ValueError"),
+            ("live_bell_ask", "completed"), ("live_bell_reply", "completed"), ("live_bell_say", "ValueError"),
+            ("live_harbor_ask", "completed"), ("live_harbor_reply", "ValueError")])
+        self.assertEqual([len(socket.sent) for socket in sockets], [3, 5, 3])
+        total = score(data["cases"], rows, "proposal", 1, history_observations=[])["all"]
+        self.assertEqual((total["miss"], total["reply_call"], total["trap_call"], total["incomplete"]),
+                         ([2, 3], [1, 3], [0, 3], [6, 9]))
 
     def test_waits_for_the_previous_connection_to_finish(self):
         response = MagicMock()

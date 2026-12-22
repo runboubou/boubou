@@ -1,0 +1,52 @@
+{
+  "session": {
+    "instructions": "You keep a small harbor. Speak to the visitor, and use a function when the visitor asks for that action.",
+    "output_modalities": [
+      "audio"
+    ]
+  },
+  "result": "{\"status\":\"done\"}",
+  "domains": {
+    "harbor": {
+      "tools": [
+        {
+          "name": "ring_bell",
+          "description": "Ring the harbor bell a number of times.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "times": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "times"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "open_gate",
+          "description": "Open the harbor gate.",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false
+          }
+        }
+      ]
+    }
+  },
+  "cases": [
+    {"id": "live_sea_ask", "conversation": "sea", "domain": "harbor", "kind": "request", "offered": ["ring_bell", "open_gate"], "prefix": [], "line": "Tell me two sentences about the sea and then ring the bell three times.", "expect": ["ring_bell"], "args": {"times": 3}},
+    {"id": "live_sea_reply", "conversation": "sea", "domain": "harbor", "kind": "reply", "offered": ["ring_bell", "open_gate"], "expect": []},
+    {"id": "live_sea_say", "conversation": "sea", "domain": "harbor", "kind": "trap", "offered": ["ring_bell", "open_gate"], "line": "Say the word lantern.", "expect": []},
+    {"id": "live_bell_ask", "conversation": "bell", "domain": "harbor", "kind": "request", "offered": ["ring_bell", "open_gate"], "prefix": [], "line": "Ring the bell three times.", "expect": ["ring_bell"], "args": {"times": 3}},
+    {"id": "live_bell_reply", "conversation": "bell", "domain": "harbor", "kind": "reply", "offered": ["ring_bell", "open_gate"], "expect": []},
+    {"id": "live_bell_say", "conversation": "bell", "domain": "harbor", "kind": "trap", "offered": ["ring_bell", "open_gate"], "line": "Say the word lantern.", "expect": []},
+    {"id": "live_harbor_ask", "conversation": "harbor", "domain": "harbor", "kind": "request", "offered": ["ring_bell", "open_gate"], "prefix": [], "line": "First describe the harbor in four sentences. After that, open the gate.", "expect": ["open_gate"], "args": {}},
+    {"id": "live_harbor_reply", "conversation": "harbor", "domain": "harbor", "kind": "reply", "offered": ["ring_bell", "open_gate"], "expect": []},
+    {"id": "live_harbor_say", "conversation": "harbor", "domain": "harbor", "kind": "trap", "offered": ["ring_bell", "open_gate"], "line": "Say the word lantern.", "expect": []}
+  ]
+}

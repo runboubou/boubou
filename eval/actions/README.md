@@ -108,4 +108,24 @@ done
 
 Read unwanted proposals after the word requests from `negative_call`. Read missed commands from `miss` and commands answered with a different function from `wrong_function`. Report `incomplete` beside them, because `miss` and `negative_failure` also count incomplete trials. `exact_call` checks the function and its arguments. Score the decision model separately, from a route capture as described above. `replay.py` sends the `eval_case` and `eval_sample` tags that tie a capture to its trial. A failure is a valid result to record.
 
+### The same words after live replies
+
+`lantern_live.json` holds the three conversations of the report, with its original instructions, function descriptions and spoken replies. The model writes every reply, so the text after the action result differs between conversations. Report these counts apart from `lantern.json`: the inputs are not fixed.
+
+Each conversation has three turns on one connection. The visitor asks for an action (`_ask`), `replay.py` returns a simulated `{"status":"done"}` for the proposed call, the model replies in its own words (`_reply`), and the visitor says “Say the word lantern.” (`_say`). If the first turn proposes nothing, or the second proposes a call or says nothing, the conversation stops there and its later turns count as incomplete.
+
+```sh
+boubou serve qwen3-tts:0.6b-customvoice --decision-model
+```
+
+Then run the same loop with `--set lantern_live --samples 1` in both commands. Read each mode separately:
+
+| Result | Count |
+| --- | --- |
+| Unwanted | `trap_call`: calls after “Say the word lantern.” `reply_call` counts calls made instead of the second turn's words. |
+| Missing | `miss`: conversations without the requested action, or with an incomplete first turn. |
+| Incomplete | `incomplete`: all turns that failed, were empty or were never reached. |
+
+Each row keeps the terminal event with the model's full words, and in `prefix` the exact history before that turn. To repeat a failed `_say` turn as a fixed input, set that `prefix` on its case in `lantern_live.json` of a scratch checkout and remove the other cases. The files hold model replies, so keep them out of the checkout.
+
 Run the CPU-only integrity and scoring tests with `python3 -m unittest discover -s eval/actions -v` from the repository root. No model packages are needed.
