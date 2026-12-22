@@ -1,12 +1,15 @@
 """Run Launch with stock Linux Python. Run the full suite with the pinned Linux interpreter."""
 
+import errno
 import json
 import os
 import re
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -145,6 +148,133 @@ class PrivateTranscription(unittest.TestCase):
                 self.assertIs(tempfile.tempdir, temp_before)
                 self.assertEqual(list(Path(cache).glob("boubou-parakeet-*")), [])
                 self.assertEqual(listener.__exit__.call_count, 5)
+
+
+# The real entry in its own process. Only the model and the web server are stand-ins: the model
+# writes its weights like nano-parakeet, reports their path and waits for a line on stdin.
+LOADING = r'''
+import sys, tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, sys.argv[1])
+import cuda
+
+def load(model_id, *, device):
+    weights = Path(tempfile.mkdtemp(), "model.pt")
+    weights.write_bytes(b"weights")
+    print(weights, flush=True)
+    sys.stdin.readline()
+    assert weights.read_bytes() == b"weights"
+
+sys.modules.update(nano_parakeet=SimpleNamespace(from_pretrained=load, hf_hub_download=None),
+                   torch=MagicMock(), uvicorn=MagicMock())
+with patch.object(cuda.voice, "private_channel", return_value=(MagicMock(), "key")), \
+        patch.object(cuda.voice, "_private_transcription_app"):
+    cuda.main(["serve-transcription", *sys.argv[2:]])
+'''
+
+
+class ParakeetFolders(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def folder(self, name, *, age=0, lock=False):
+        folder = self.root / f"boubou-parakeet-{name}"
+        (folder / "tmp").mkdir(parents=True)
+        (folder / "tmp/model.pt").write_bytes(b"weights")
+        if lock:
+            (folder / "lock").touch()
+        os.utime(folder, (time.time() - age,) * 2)
+        return folder
+
+    def folders(self):
+        return set(self.root.glob("boubou-parakeet-*"))
+
+    def start(self):
+        child = self.enterContext(subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", LOADING, str(Path(cuda.__file__).parent), str(self.root),
+             PrivateTranscription.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+        self.addCleanup(child.kill)
+        weights = Path(child.stdout.readline().strip())
+        self.assertEqual(weights.name, "model.pt")
+        return child, weights.parents[1]
+
+    def test_a_start_removes_a_killed_load_and_keeps_a_live_one(self):
+        source = self.root / PrivateTranscription.path
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"fixture")
+        killed, left = self.start()
+        killed.send_signal(signal.SIGKILL)
+        killed.wait(timeout=10)
+        self.assertEqual(self.folders(), {left})
+
+        live, kept = self.start()
+        self.assertEqual(self.folders(), {kept})
+        # A load can take longer than the limit for folders without a lock.
+        os.utime(kept, (0, 0))
+        second, own = self.start()
+        self.assertEqual(self.folders(), {kept, own})
+        for child in (second, live):
+            child.communicate("\n", timeout=30)
+            self.assertEqual(child.returncode, 0)
+        self.assertEqual(self.folders(), set())
+
+    def test_folders_without_a_lock_are_removed_after_an_hour(self):
+        self.folder("old", age=3700)
+        recent = self.folder("recent", age=3500)
+        with cuda.parakeet_folder(self.root) as work:
+            self.assertEqual(self.folders(), {recent, Path(work)})
+
+    def test_only_real_folders_with_the_prefix_are_removed(self):
+        with tempfile.TemporaryDirectory() as outside:
+            target = Path(outside, "target")
+            target.mkdir()
+            for name in ("keep", "lock"):
+                (target / name).touch()
+            os.utime(target, (0, 0))
+            link = self.root / "boubou-parakeet-link"
+            link.symlink_to(target)
+            file = self.root / "boubou-parakeet-file"
+            file.touch()
+            os.utime(file, (0, 0))
+            other = self.folder("x", age=3700).rename(self.root / "parakeet-x")
+            linked_lock = self.folder("linked-lock", age=3700)
+            (linked_lock / "lock").symlink_to(target / "lock")
+            crashed = self.folder("crashed", lock=True)
+            (crashed / "out").symlink_to(target)
+            cuda.remove_crashed_loads(self.root)
+            self.assertEqual(self.folders(), {link, file, linked_lock})
+            self.assertTrue(other.is_dir())
+            self.assertEqual({path.name for path in target.iterdir()}, {"keep", "lock"})
+
+    def test_a_failed_delete_does_not_stop_the_start(self):
+        crashed = self.folder("crashed", lock=True)
+        with patch("os.unlink", side_effect=PermissionError) as unlink:
+            work = Path(self.enterContext(cuda.parakeet_folder(self.root)))
+        unlink.assert_called()
+        self.assertEqual(self.folders(), {crashed, work})
+
+    def test_a_file_system_without_locks_leaves_the_folder_to_the_age_rule(self):
+        with patch("fcntl.flock", side_effect=OSError(errno.ENOLCK, "No locks available")) as flock, \
+                cuda.parakeet_folder(self.root) as work:
+            flock.assert_called_once()
+            self.assertFalse(Path(work, "lock").exists())
+            cuda.remove_crashed_loads(self.root)
+            self.assertEqual(self.folders(), {Path(work)})
+
+    def test_another_start_never_finds_a_new_folder_free(self):
+        rename = os.rename
+
+        def interrupted(*names):
+            cuda.remove_crashed_loads(self.root)
+            rename(*names)
+            cuda.remove_crashed_loads(self.root)
+
+        with patch("os.rename", interrupted), cuda.parakeet_folder(self.root) as work:
+            self.assertEqual(self.folders(), {Path(work)})
+            self.assertEqual([path.name for path in Path(work).iterdir()], ["lock"])
 
 
 class ModelMetadata(unittest.TestCase):
