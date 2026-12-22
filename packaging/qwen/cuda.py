@@ -1,20 +1,22 @@
 """Run the pinned HF conversation on an NVIDIA GPU, using only assets prepared by Boubou."""
 
+import fcntl
 import importlib.util
 import json
 import logging
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import sysconfig
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 from http.client import HTTPResponse
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
 
 HERE = Path(__file__).resolve().parent
 # The macOS entry owns process setup, the chosen voices and the SDK fixes. Only engines and weights differ.
@@ -379,6 +381,44 @@ def arguments(model_id, cache, manifest, work):
 run = partial(voice.run, prepare=arguments)
 
 
+PARAKEET_LOADING = "boubou-parakeet-"
+
+
+def remove_crashed_loads(root):
+    """Delete the folders of Parakeet loads that were killed. A folder that cannot be deleted stays."""
+    for folder in root.glob(PARAKEET_LOADING + "*"):
+        with suppress(OSError), ExitStack() as opened:
+            # This refuses files and links.
+            directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            opened.callback(os.close, directory)
+            try:
+                lock = os.open("lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
+            except FileNotFoundError:
+                # An older version made it, or its owner has yet to lock it. The launcher
+                # stops a load after five minutes, so after an hour nobody uses it.
+                if time.time() - os.fstat(directory).st_mtime < 3600:
+                    continue
+            else:
+                opened.callback(os.close, lock)
+                # The kernel holds this lock until the owner ends, even by SIGKILL.
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+@contextmanager
+def parakeet_folder(root):
+    """Yield a folder in the cache for the unpacked weights, which can be larger than /tmp."""
+    remove_crashed_loads(root)
+    with TemporaryDirectory(prefix=PARAKEET_LOADING, dir=root) as work, \
+            open(Path(work, "lock.new"), "w") as lock:
+        # Lock before the rename, so that no other start finds "lock" free. A file system
+        # without locks leaves the folder to the age rule.
+        with suppress(OSError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.rename(lock.name, Path(work, "lock"))
+        yield work
+
+
 def serve_transcription(cache, relative):
     """Serve the verified Parakeet asset on the inherited private listener."""
     import signal
@@ -413,7 +453,7 @@ def serve_transcription(cache, relative):
                     return weights
 
                 torch.set_num_threads(2)
-                with tempfile.TemporaryDirectory(prefix="boubou-parakeet-", dir=root) as work:
+                with parakeet_folder(root) as work:
                     previous_tempdir = tempfile.tempdir
                     try:
                         tempfile.tempdir = work
