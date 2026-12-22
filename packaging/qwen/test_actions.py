@@ -417,6 +417,7 @@ class Decisions(unittest.TestCase):
                 ("text", "7", "7"), ("text", "true", "true"), ("text", "None", "None"), ("text", "", ""),
                 ("text", '"Hi"', '"Hi"'), ("text", ' 5" tall,\n<b>café</b>\\ ', ' 5" tall,\n<b>café</b>\\ '),
                 ("text", "<code>x()</code>", "<code>x()</code>"),
+                ("text", "vector<function<int()>> <parameter>", "vector<function<int()>> <parameter>"),
                 ("n", "-7", -7), ("x", "0.3", 0.3), ("on", "true", True), ("on", "False", False),
                 ("where", "left", "left"), ("where", "5", 5), ("list", "[1, 2]", [1, 2]),
                 ("place", '{"x": 1}', {"x": 1}),
@@ -505,7 +506,7 @@ class Decisions(unittest.TestCase):
     @mlx_pin
     def test_mlx_reply_without_tools_can_mention_other_tags(self):
         for text in ('Use this. <pre><code class="js">x</code></pre> Ok.', "In F#, write f <| x. That works.",
-                     "End it with </code>. That works."):
+                     "End it with </code>. That works.", "Use vector<function<int()>> here. That works."):
             self.assertEqual(self.mlx_reply(list(text), [], modality="text", markup=True), (text, []))
 
     def test_decimal_limits_match_the_numbers_on_the_wire(self):

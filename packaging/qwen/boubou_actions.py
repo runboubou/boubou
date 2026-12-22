@@ -779,12 +779,12 @@ def mlx_keys(tokenizer, tools, choice):
 # The last chunk can end just before the ">".
 _BLOCK = re.compile(r"<(?:code|tool_call)(?:>|\Z)")
 _TEXT_CALL = re.compile(r"<tool_call>\s*<function=")
-_TEXT_VALUE = r"((?:(?!</?(?:tool_call|function|parameter)\b).)*)"
+_TEXT_VALUE = r"((?:(?!</?tool_call\b|<(?:function|parameter)=|</(?:function|parameter)>).)*)"
 _TEXT_PARAMETER = r"\s*<parameter=([^>\n]+)>" + _TEXT_VALUE + "</parameter>"
 _TEXT_BLOCK = re.compile(_TEXT_CALL.pattern + r"([^>\n]+)>((?:" + _TEXT_PARAMETER +
                          r")*)\s*</function>\s*</tool_call>", re.S)
-# An ordinary reply can mention other tags, such as </code>.
-_CALL_TAG = re.compile(r"</?(?:tool_call|function)\b", re.I)
+# An ordinary reply can mention other tags, such as </code> or C++'s vector<function<int()>>.
+_CALL_TAG = re.compile(r"</?tool_call\b|<function=|</function>", re.I)
 # Qwen's template writes earlier arguments with Python's spelling.
 _PYTHON_CONSTANTS = {"True": "true", "False": "false", "None": "null"}
 
@@ -902,9 +902,7 @@ def _check_mlx_blocks(text, calls, lm):
             if end is None:
                 raise ValueError
             if _TEXT_CALL.match(block):
-                # Reading this form already refused anything it could not keep.
-                if not block[:end].partition("<function=")[2].startswith(next(calls).name + ">"):
-                    raise ValueError
+                next(calls)  # Reading this form gave one call, or refused the reply.
                 text = block[end:]
                 continue
             data = decode(block[len(lm.JSON_TOOL_CALL_ENTER):end - len(lm.JSON_TOOL_CALL_END)])
