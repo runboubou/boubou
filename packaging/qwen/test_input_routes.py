@@ -1242,10 +1242,14 @@ def check_mlx_limits(voice, handler, lookup):
         with patch.object(language_model, "mlx_stream_generate", None, create=True):
             voice["order_replies"](unit, SimpleNamespace(get=lambda: None) if link else None)
 
+        def replies():
+            return sum(getattr(item, "role", None) == "assistant" for item in config.chat.buffer)
+
         def run(cap, words, *, limit=None, session_limit=None, queued_update=None, modality="text",
                 status="incomplete", mode="length", written="Echo", bare=False, automatic=False,
                 reissues=(), resume=False, **fields):
             config.session.max_output_tokens = session_limit
+            before = replies()
             scope.new_response()
             events, spoken, started, closed = [], [], [], []
             transport = AsyncMock(send_events=AsyncMock(side_effect=events.extend))
@@ -1361,6 +1365,7 @@ def check_mlx_limits(voice, handler, lookup):
             assert " ".join(spoken).split() == ["Echo"] * (words if audio else 0)
             if status == "incomplete":
                 assert done.status_details.reason == "max_output_tokens"
+                assert resume or replies() == before
             if mode == "overflow":
                 assert done.status_details.error.type == "input_too_long"
                 assert not done.output
@@ -1416,8 +1421,20 @@ def check_mlx_limits(voice, handler, lookup):
     decider = SimpleNamespace(threshold=0.5, score=lambda *args: (0.0, 0))
     config._boubou_decider = lambda: decider
     run(512, 512, limit=3, tools=[lookup], status="completed")
-    _, _, link = wire(link=True)
-    link(512, 512, limit=3, session_limit=7, status="completed")
+    _, limits, link = wire(link=True)
+    # Link ignores the public limits, but reports a reply that the runner's own limit cuts.
+    ask = dict(conversation="none", input=[], tools=[], tool_choice="none")
+    for fields in (ask, dict(modality="audio")):
+        link(512, 512, limit=3, session_limit=7, **fields)
+        link(512, 1, mode="stop", status="completed", **fields)
+        limits["max_new_tokens"] = 7
+        link(7, 7, **fields)
+        limits["max_new_tokens"] = 1
+        link(1, 1, **fields)
+        link(1, 1, mode="stop", status="completed", **fields)  # A natural stop on the last allowed token.
+        limits["max_new_tokens"] = 512
+    link(512, 0, tools=[lookup], modality="audio", mode="cut off", written=call[:30])
+    link(512, 0, tools=[lookup], modality="audio", mode="text tool", written=call, status="completed")
     _, limits, link = wire(link=True)
     limits["max_new_tokens"] = 513
     link(None, 0, tools=[lookup], mode="overflow", status="failed")
