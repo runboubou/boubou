@@ -508,7 +508,6 @@ def order_replies(unit, link_line=None):
     working = 0
     policy = prepared = live_chat = None
     link_turn = summary = None
-    track_finish = False
     finish_reason = None
     automatic = False
     mlx_overflow = None
@@ -830,7 +829,7 @@ def order_replies(unit, link_line=None):
         return guarded
 
     def reply(request):
-        nonlocal model_thread, policy, prepared, live_chat, track_finish, finish_reason, automatic, mlx_overflow
+        nonlocal model_thread, policy, prepared, live_chat, finish_reason, automatic, mlx_overflow
         nonlocal link_turn
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
@@ -889,10 +888,7 @@ def order_replies(unit, link_line=None):
                 request.response = prepared.response
             if cancelled():
                 raise RuntimeError("Cancelled before generation")
-            limited = hasattr(request, "_boubou_token_limit")
-            # Link sets no limit of its own, but the runner's can still cut a reply.
-            track_finish = limited or link_line is not None
-            if limited:
+            if hasattr(request, "_boubou_token_limit"):
                 limit = request._boubou_token_limit
                 ceiling = model.gen_kwargs["max_new_tokens"]
                 if type(limit) is int and limit > 0 and (ceiling == -1 or limit < ceiling):
@@ -930,7 +926,7 @@ def order_replies(unit, link_line=None):
             _decision_turns.reset(token)
             if original_gen_kwargs is not None:
                 model.gen_kwargs = original_gen_kwargs
-            track_finish, finish_reason = False, None
+            finish_reason = None
             if isolated:
                 provider.max_retries = retries
             policy = prepared = live_chat = link_turn = None
@@ -1043,7 +1039,8 @@ def order_replies(unit, link_line=None):
                                     pass
 
                 yield from consume(tracked(), generation, language, context, *args, **kwargs)
-                if track_finish and not context.interrupted:
+                if not context.interrupted:
+                    # The runner's own limit can cut a reply that sets none.
                     finish_reason = reason
                     context._boubou_cut_off = reason == "length"
 
