@@ -140,14 +140,14 @@ default device. The system's own settings do not change. If a chosen device is m
 goes away, the run ends with an error instead of using another one. Put these options before
 any pipeline options.
 
-## Manual transcription deadline characterization
+## Manual transcription deadline check
 
 This opt-in assay uses a verified native development archive, its `.sha256`
 sidecar, the matching runner archive and a read-only model seed cache. It copies
 them into a private temporary directory and runs offline. Run on the supported
 native host with sufficient disk, memory and, for full Linux service, NVIDIA
 resources. Gate the command with `~/.omp/bin/heavy-gate` where available. It
-does not run in normal CI and does not establish a production deadline.
+does not run in normal CI.
 
 Create two different short synthetic English recordings. For example, on Linux
 with `espeak-ng` and SoX:
@@ -175,9 +175,9 @@ digests of its `runtime.json` and `models.json`, in that order:
   --wav-b /tmp/b.wav --markers-b purple bicycle north
 ```
 
-Connected holds the first recognition for over five minutes, then releases it.
-Disconnect closes the first request while held and requires recovery and a new
-worker. Both check a fresh second request and the private recognition trace.
+Both scenarios hold the first recognition. Connected waits for `504 runner_timeout`
+after 300 seconds. Disconnect closes the request after 80 seconds. Each then requires
+recovery with a new worker, a fresh second request and a clean recognition trace.
 Failures deliberately suppress transcript text, response bodies and service logs.
 
 ## Talk from WAV files
