@@ -818,6 +818,8 @@ fn cancelling_stops_a_long_file_partway() {
         Ok(())
     });
     assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+    // The checks go on every 10 ms until the file is given up.
+    assert!(checks.get() < 20, "{}", checks.get());
 }
 
 #[test]
