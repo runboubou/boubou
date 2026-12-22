@@ -2604,7 +2604,12 @@ fn a_microphone_that_works_again_is_offered_on_the_same_conversation() {
 
 #[test]
 fn the_game_hears_that_voice_is_off_while_action_assistance_loads() {
-    for (decides, withdrawn) in [(true, false), (false, false), (true, true)] {
+    for (decides, withdrawn, paused) in [
+        (true, false, false),
+        (true, false, true),
+        (false, false, true),
+        (true, true, true),
+    ] {
         let mailbox = Mailbox::new();
         let mut greeting = hello("k3h9x0qa");
         greeting["decision_model"] = json!("enabled");
@@ -2636,16 +2641,16 @@ fn the_game_hears_that_voice_is_off_while_action_assistance_loads() {
         assert_eq!((&off["voice"], &off["text"]), (&json!(false), &json!(true)));
         assert_eq!((&off["e"], off.get("talk_key")), (&json!("k3h9x0qa"), None));
         let loading = off["s"].as_u64().unwrap();
-        let mut paused = status("k3h9x0qa", 4, s);
-        paused["paused"] = json!(true);
-        app(&mailbox, 2, [paused]);
+        let mut seen = status("k3h9x0qa", 4, s);
+        seen["paused"] = json!(paused);
+        app(&mailbox, 2, [seen]);
         for _ in 0..5 {
             pass(&mut game, &mut host);
         }
         assert_eq!(welcomes(&mailbox), [off]);
         assert!(!game.takes_speech() && game.talk_until().is_none());
 
-        // The runner answers during the pause. The game has only seen the welcome before that.
+        // The runner answers. The game has only seen the welcome before that.
         if withdrawn {
             game.withdraw_assistance();
         }
@@ -2660,12 +2665,21 @@ fn the_game_hears_that_voice_is_off_while_action_assistance_loads() {
             pass(&mut game, &mut host);
             let epoch = game.link.epoch.as_ref().unwrap();
             assert!(!enabled || epoch.decision_gate == DecisionGate::WaitingForApp);
-            if let Some(on) = welcomes(&mailbox).pop().filter(|m| m["voice"] == true) {
+            if let Some(on) = welcomes(&mailbox).pop().filter(|m| m["s"] != loading) {
                 break on;
             }
             assert!(Instant::now() < deadline);
         };
-        assert_eq!(on["talk_key"], true);
+        // A withdrawal ends before the runner answers, so voice follows it.
+        let on = if withdrawn {
+            until(&mut game, &mut host, &mailbox, |m| m["voice"] == true)
+        } else {
+            on
+        };
+        assert_eq!(
+            (&on["voice"], &on["talk_key"]),
+            (&json!(true), &json!(true))
+        );
         let state = if enabled { "enabled" } else { "unavailable" };
         assert_eq!(on["decision_model"], state);
         app(

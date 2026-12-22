@@ -219,6 +219,9 @@ struct Epoch {
     game: Option<GameStatus>,
     /// The successful welcome sequence still awaiting its first usable status reply.
     awaiting_state: Option<u64>,
+    /// Voice is off only until the runner answers a change of action assistance.
+    #[cfg(any(windows, test))]
+    voice_waits: bool,
     r#gen: u64,
     /// Keep a cancelled request here until the runner acknowledges it.
     response: Option<Response>,
@@ -622,6 +625,8 @@ impl Link {
             heard: now,
             game: None,
             awaiting_state: None,
+            #[cfg(any(windows, test))]
+            voice_waits: false,
             r#gen: 0,
             response: None,
             delivery: None,
@@ -1112,6 +1117,12 @@ impl Epoch {
     }
 
     fn confirm(&mut self, strategy: DecisionStatus) {
+        // One welcome says both. Two would make the app acknowledge twice before it may act.
+        #[cfg(any(windows, test))]
+        if self.voice_waits && !self.deciding() {
+            self.voice_waits = false;
+            (self.welcome.voice, self.welcome.talk_key) = (Some(true), Some(true));
+        }
         self.welcome.decision_model = Some(strategy);
         self.welcome.decision_turns = self
             .hello
@@ -2943,9 +2954,10 @@ impl Game {
         // The runner reads nothing while it loads the decision model, so nobody would hear speech.
         // The first setup needs no word of this: its welcome waits until the runner has answered.
         let loading = !epoch.configuring() && epoch.deciding();
-        let voice = offered
-            && !(desktop && loading)
-            && (!desktop || (epoch.version == 2 && epoch.hello.talk_key == Some(true)));
+        let mut voice =
+            offered && (!desktop || (epoch.version == 2 && epoch.hello.talk_key == Some(true)));
+        epoch.voice_waits = desktop && voice && loading;
+        voice &= !epoch.voice_waits;
         if voice == before {
             return;
         }
