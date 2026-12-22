@@ -569,15 +569,20 @@ impl Server {
             thread::sleep(Duration::from_millis(10));
         }
     }
-}
 
-impl Drop for Server {
-    fn drop(&mut self) {
+    /// Stops a runner that was not stopped yet, and only prints a failure.
+    pub(super) fn end(&mut self) {
         if !self.stopped
             && let Err(error) = self.stop()
         {
             eprintln!("{error}\r");
         }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 

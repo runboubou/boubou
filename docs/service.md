@@ -23,7 +23,7 @@ journalctl --user -u boubou -f
 To keep it running after you log out, run `loginctl enable-linger` once. Stop it with `systemctl --user stop boubou`.
 
 - **`KillMode=mixed`.** systemd's default sends SIGTERM to every process in the unit at once, including the voice runner, so the runner stops before Boubou can finish requests. `mixed` sends SIGTERM only to Boubou. Boubou then stops the runner itself, and anything left at the timeout is killed.
-- **`TimeoutStopSec=20`.** A stop can take up to about 19 seconds: 5 for an audio request at the runner, about 1 for requests waiting their turn, up to 10 for the runner to exit and up to 3 to confirm that a killed runner is gone.
+- **`TimeoutStopSec=20`.** A stop can take up to about 19 seconds: 5 for an audio request at the runner, about 1 for requests waiting their turn, up to 10 for the runner to exit and up to 3 to confirm that a killed runner is gone. The two runners of `--apis speech,transcription` stop at the same time, within the same limits.
 - **`Restart=on-failure`.** A stopped Boubou exits with status 0, or by SIGTERM through the npm launcher, and systemd counts both as clean. A start that fails exits with status 1, so only failures restart it. A failure that repeats, such as a missing download, restarts 10 seconds after each exit. The last lines in the journal give the error and the step that fixes it.
 
 ## launchd (macOS)
