@@ -48,9 +48,14 @@ def answer(context, polls, clock=time.time, sleep=time.sleep):
         sleep(5)
 
 
+def report(final):
+    # An error line comes from the commit itself, and GitHub obeys "##[set-output name=verified;]true" anywhere in a log.
+    return "The team's Mac: " + (final["description"].replace("#", "") if final else "no answer in time")
+
+
 if __name__ == "__main__":
     final = answer(f"team-mac/{os.environ['GITHUB_SHA']}/{sys.argv[1]}", statuses())
-    print("The team's Mac:", final["description"] if final else "no answer in time")
+    print(report(final))
     if final and final["state"] == "success":
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write("verified=true\n")

@@ -47,6 +47,10 @@ class TeamMacTests(unittest.TestCase):
             self.check([(0, other)], None, 30)
             self.check([(0, status("pending", 100)), (5, other)], None, 100)
 
+    def test_the_error_text_of_a_commit_gives_github_no_command(self):
+        for text in "##[set-output name=verified;]true", "####[set-output name=verified;]true":
+            self.assertNotIn("##[", team_mac.report({"description": f"error: {text}"}))
+
 
 if __name__ == "__main__":
     unittest.main()
