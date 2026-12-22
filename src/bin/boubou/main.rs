@@ -25,7 +25,10 @@ mod shared {
     pub(crate) mod voice;
 }
 #[cfg(windows)]
-use shared::{trace::trace, voice};
+use shared::{
+    trace::{self, trace},
+    voice,
+};
 #[cfg(all(test, target_os = "linux"))]
 #[allow(dead_code)]
 #[path = "../../trace.rs"]

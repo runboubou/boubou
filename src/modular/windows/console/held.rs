@@ -6,6 +6,7 @@
 use super::super::capture::hold::{DRAIN_WAIT, Delivery, Hold, Outcome, Press, PressPermit};
 use super::super::turn::{Holds, Output, Requirement, Sink, Talk};
 use super::packets::Losses;
+use crate::trace::Refusal;
 use anyhow::Result;
 use cpal::StreamInstant;
 use std::mem;
@@ -132,6 +133,8 @@ pub(super) struct Waiting {
     pub(super) previous: Option<Instant>,
     pub(super) release: Option<Instant>,
     pub(super) required: Option<Requirement>,
+    /// Why nothing matched it yet, while the trace is on.
+    pub(super) refusal: Option<Refusal>,
 }
 
 const MAX_OBSERVATION: Duration = Duration::from_millis(500);
@@ -145,6 +148,23 @@ impl Waiting {
     pub(super) fn ask(&mut self, talk: &mut impl Talk) {
         if self.required.is_none() {
             self.required = talk.required_through(self.earliest, self.press, self.previous);
+            if self.required.is_none()
+                && crate::trace::tracing()
+                && let Some(now) = talk.refusal(self.earliest, self.press, self.previous)
+            {
+                // The report may expire before the press is given up.
+                self.refusal = Some(self.refusal.map_or(now, |before| now.nearer(before)));
+            }
+        }
+    }
+
+    /// Traces why no report of the game matched this press, once it is given up. After a match
+    /// there is nothing to tell.
+    pub(super) fn trace_missed(&self, reason: &str) {
+        if self.required.is_none()
+            && let Some(refusal) = self.refusal
+        {
+            crate::trace("key.missed", format_args!("reason={reason} {refusal}"));
         }
     }
 
@@ -395,6 +415,7 @@ impl<H: Hands> Held<H> {
                         previous: self.hands.previous(),
                         release: None,
                         required: None,
+                        refusal: None,
                     };
                     waiting.ask(talk);
                     let immediate = waiting.required == Some(Requirement::Local);
@@ -501,11 +522,12 @@ impl<H: Hands> Held<H> {
 
     /// Drops the press that waits and traces why. False if none does.
     fn drop_waiting(&mut self, reason: &str) -> bool {
-        let dropped = self.waiting.take().is_some();
-        if dropped {
+        let dropped = self.waiting.take();
+        if let Some(waiting) = &dropped {
             trace_unsent(reason, self.hands.losses());
+            waiting.trace_missed(reason);
         }
-        dropped
+        dropped.is_some()
     }
 
     fn press(

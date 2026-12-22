@@ -4,6 +4,7 @@
 use super::capture::hold::{Delivery, Hold, Press, PressPermit, Recording};
 use super::playback::PlaybackError;
 use super::reply::{Reply, ReplyEvent};
+use crate::trace::Refusal;
 use anyhow::{Result, anyhow, ensure};
 use cpal::StreamInstant;
 use serde_json::{Value, json};
@@ -188,6 +189,15 @@ pub(in crate::windows) trait Talk {
         press: Instant,
         previous: Option<Instant>,
     ) -> Option<Requirement>;
+    /// Why the last answer for this press was `None`. Asked only while the trace is on.
+    fn refusal(
+        &self,
+        _earliest: Option<Instant>,
+        _press: Instant,
+        _previous: Option<Instant>,
+    ) -> Option<Refusal> {
+        None
+    }
     /// The key went down. Stops the current reply. Returns whether to report that a
     /// reply was cut off. Comes before any audio of the hold.
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool>;

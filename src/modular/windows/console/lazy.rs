@@ -85,8 +85,9 @@ where
 
     /// A press that nobody could take must not open the microphone later.
     fn drain(&mut self, now: Instant) {
-        if self.waiting.take().is_some() {
+        if let Some(waiting) = self.waiting.take() {
             trace_unsent("Interrupted", Losses::default());
+            waiting.trace_missed("Interrupted");
         }
         if let Some(keys) = &mut self.cold {
             while keys.edge(now).is_some() {}
@@ -98,26 +99,29 @@ where
         let Some(keys) = &mut self.cold else {
             return None;
         };
-        let prior = self.waiting.take();
-        let down = keys.pressed(now)?;
-        let resumed = down.resumed && prior.is_some();
-        let mut waiting = if resumed {
-            prior.expect("a resumed wait exists")
-        } else {
-            Waiting {
-                press: down.at,
-                earliest: keys.earliest(),
-                previous: keys.previous(),
-                release: None,
-                required: None,
-            }
-        };
+        let mut prior = self.waiting.take();
+        let down = keys.pressed(now);
+        if !down.as_ref().is_some_and(|down| down.resumed)
+            && let Some(ended) = prior.take()
+        {
+            ended.trace_missed("Ended");
+        }
+        let down = down?;
+        let resumed = prior.is_some();
+        let mut waiting = prior.unwrap_or_else(|| Waiting {
+            press: down.at,
+            earliest: keys.earliest(),
+            previous: keys.previous(),
+            release: None,
+            required: None,
+            refusal: None,
+        });
         waiting.ask(talk);
         // Asking can enqueue an end or a different press.
-        let checked = keys.pressed(now)?;
-        if !checked.resumed {
+        let Some(checked) = keys.pressed(now).filter(|down| down.resumed) else {
+            waiting.trace_missed("Ended");
             return None;
-        }
+        };
         let covered = waiting.covered(now, checked.through);
         let immediate = !resumed && waiting.required == Some(Requirement::Local);
         if covered && (!waiting.expired(now) || immediate) {
@@ -125,7 +129,9 @@ where
         }
         if waiting.expired(now) {
             keys.drop_press();
-            trace_unsent(if covered { "Late" } else { UNSEEN }, Losses::default());
+            let reason = if covered { "Late" } else { UNSEEN };
+            trace_unsent(reason, Losses::default());
+            waiting.trace_missed(reason);
         } else {
             self.waiting = Some(waiting);
         }
