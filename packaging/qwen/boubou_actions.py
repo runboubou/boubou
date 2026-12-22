@@ -220,12 +220,13 @@ def snapshot(request, isolated, context_mark, event_mark, link):
                 else:
                     decider = getattr(cfg, "_boubou_decider", None)
                     choice = "assisted"
-    request._boubou_action = tools, choice, decider, current
+    # Keep the session limit that the context check reserved. A later update must not change this reply.
+    request._boubou_action = tools, choice, decider, current, cfg.session.max_output_tokens
 
 
 def resolve(request):
     """Run on the ordered model worker, after cancellation and before building the prompt."""
-    tools, choice, reference, current = request._boubou_action
+    tools, choice, reference, current, requested = request._boubou_action
     del request._boubou_action
     if choice == "assisted":
         decider = reference() if reference is not None else None
@@ -242,7 +243,8 @@ def resolve(request):
     # The model works with a private settings snapshot, but upstream commits to the live chat.
     cfg = request.runtime_config
     active = {"tools": tools if choice == "auto" else [], "tool_choice": "auto" if choice == "auto" else "none"}
-    request.runtime_config = cfg.model_copy(update={"session": cfg.session.model_copy(update=active)})
+    request.runtime_config = cfg.model_copy(update={
+        "session": cfg.session.model_copy(update={**active, "max_output_tokens": requested})})
     if request.response is not None:
         request.response = request.response.model_copy(update=active)
     return tools, choice
@@ -525,9 +527,11 @@ def limit(config, response):
 
 def _speech_deltas(events):
     """Keep partial tool delimiters out of speech, including across provider chunks."""
-    from speech_to_speech.LLM.base_openai_compatible_language_model import AssistantMessage, TextDelta
+    from speech_to_speech.LLM.base_openai_compatible_language_model import (
+        AssistantMessage, ProviderResponseEnd, TextDelta,
+    )
 
-    held = ""
+    held, partial = "", False
     for event in events:
         if isinstance(event, TextDelta):
             text = held + event.text
@@ -546,9 +550,12 @@ def _speech_deltas(events):
                 raise ValueError("Unexpected tool markup")
             if held:
                 if re.fullmatch(r"</?[a-z_]*", held, re.I):
-                    raise ValueError("Incomplete tool markup")
-                yield TextDelta(text=held)
+                    partial = True  # Expected only if the end says the reply was cut.
+                else:
+                    yield TextDelta(text=held)
                 held = ""
+        if partial and isinstance(event, ProviderResponseEnd) and event.status == "completed":
+            raise ValueError("Incomplete tool markup")
         yield event
 
 
@@ -670,12 +677,25 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
         yield Usage(input_tokens=terminal.usage.input_tokens, output_tokens=terminal.usage.output_tokens)
         yield ProviderResponseEnd()
 
+    def mark_cut(events, cap):
+        # b11960 reports completed even if the limit or a full context cut the reply.
+        usage = None
+        for event in events:
+            if isinstance(event, Usage):
+                usage = event
+            if (isinstance(event, ProviderResponseEnd) and event.status == "completed" and usage is not None
+                    and (cap is not None and usage.output_tokens >= cap
+                         or usage.input_tokens + usage.output_tokens >= model.client.context_tokens())):
+                event.status, event.reason = "incomplete", "max_output_tokens"
+            yield event
+
     def native_events(stream):
         # Wait for the terminal and the actual HTTP end before releasing a call.
         # Stream ordinary speech immediately, holding only potential marker prefixes.
         pending = []
-        events = model._iter_stream_events(_checked_stream(stream, options.get("max_output_tokens")))
-        for event in _speech_deltas(events):
+        cap = options.get("max_output_tokens")
+        events = model._iter_stream_events(_checked_stream(stream, cap))
+        for event in _speech_deltas(mark_cut(events, cap)):
             if cancelled():
                 return
             if isinstance(event, ToolCall):
@@ -702,6 +722,9 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
             # Windows wraps its own stream to enforce its spoken length limit.
             if not getattr(model, "checks_call_stream", False):
                 kwargs["event_iterator_fn"] = native_events
+                # The pinned handler drops the reply limit that the context check reserved.
+                if (requested := requested_tokens(turn.runtime_config, turn.response)) is not None:
+                    options["max_output_tokens"] = requested
     return (yield from generate(chat, original, turn, options, **kwargs))
 
 
