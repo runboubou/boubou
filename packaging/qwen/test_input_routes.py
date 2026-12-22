@@ -730,7 +730,7 @@ def check_provider(voice):
         # Like the pinned models' template, refuse a conversation without a user message.
         assert any(message["role"] == "user" for message in messages)
         sent.append(messages)
-        return [1]
+        return [1] if options["tokenize"] else "prompt"
 
     @contextmanager
     def lock(**options):
@@ -886,7 +886,7 @@ def check_mlx_speech(voice, handler):
 
 
 async def check_mlx_context(voice, handler, lookup):
-    """An explicit reply that does not fit is refused before it changes anything. Every character is one token."""
+    """An event that does not fit is refused before it changes anything. Every character is one token."""
     from speech_to_speech.LLM import language_model
     from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse
 
@@ -926,9 +926,9 @@ async def check_mlx_context(voice, handler, lookup):
         def user(text):
             return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
 
-        def finish():
+        def finish(failed=False):
             *_, end = model.process(prompts.get_nowait())
-            assert isinstance(end, EndOfResponse) and not end.error
+            assert isinstance(end, EndOfResponse) and bool(end.error) == failed
             assert list(speaker.process(end)) == [AUDIO_RESPONSE_DONE]
             service.finish_response(session, response_key=end.response_key)
 
@@ -979,7 +979,74 @@ async def check_mlx_context(voice, handler, lookup):
         await fits(await room({}), {})
         assert generated[-1] == (7168, 1024)
 
-        # Forced calls and the decision model have their own prompts. They are not checked here.
+        async def before_reply(kind, param, build, reserve, forced=False, response=None):
+            """Find the longest update or item that leaves room for the next reply, and refuse one more character.
+            The reply that follows must be the request that was counted."""
+            settings, before = config.session.model_copy(deep=True), config.chat.copy(deep=True)
+
+            async def apply(size):
+                sent = await send(kind, **{param: build("字" * size)})
+                assert [event.type for event in sent] == [accepted], (kind, sent)
+                await send("response.create", response=response or {})
+                finish(failed=forced)  # The fakes cannot finish a forced call.
+                config.session, config.chat = settings.model_copy(deep=True), before.copy(deep=True)
+                return generated[-1]
+
+            accepted = {"session": "session.updated", "item": "conversation.item.created"}[param]
+            prompt, _ = await apply(1)
+            size = 8192 - reserve - prompt + 1
+            refused, = await send(kind, **{param: build("字" * (size + 1))})
+            assert (refused.type, refused.error.code, refused.error.param, refused.error.event_id) == (
+                "error", "input_too_long", param, "client")
+            assert config.session == settings and config.chat.buffer == before.buffer and prompts.empty()
+            assert not (state.in_response or state.response_pending)
+            assert await apply(size) == (8192 - reserve, reserve)
+
+        def settings(**fields):
+            return lambda text: {"type": "realtime", **{key: value(text) if callable(value) else value
+                                                        for key, value in fields.items()}}
+
+        def described(text):
+            return [{**lookup, "description": text}]
+
+        await before_reply("conversation.item.create", "item", user, 1024)
+        await before_reply("session.update", "session", settings(instructions=str), 1024)
+        await before_reply("session.update", "session", settings(instructions=str, max_output_tokens=100), 100)
+        text = {"output_modalities": ["text"]}
+        await before_reply("session.update", "session", settings(instructions=str, **text), 1024, response=text)
+        await before_reply("session.update", "session", settings(tools=described), 1024)
+        with patch.object(voice["actions"], "mlx_keys", return_value=None):
+            for choice in ("required", {"type": "function", "name": "lookup"}):
+                await before_reply("session.update", "session", settings(tools=described, tool_choice=choice),
+                                   256, forced=True)
+            config.session.tools, config.session.tool_choice = [lookup], "required"
+            await before_reply("conversation.item.create", "item", user, 256, forced=True)
+            config.session.tools, config.session.tool_choice = [], "auto"
+        config.session.decision_turns = True
+        await before_reply("session.update", "session", settings(tools=described), 1024)
+        config.session.decision_turns = False
+
+        saved = config.session.model_copy(deep=True), config.chat.copy(deep=True)
+        # The decision model can answer in plain speech, so its functions alone refuse nothing.
+        config.session.decision_model = "enabled"
+        assert [event.type for event in await send("session.update", session=settings(tools=described)("a" * 9000))] == [
+            "session.updated"]
+        assert (await send("conversation.item.create", item=user("a" * 9000)))[0].error.param == "item"
+        config.session, config.chat = saved[0].model_copy(deep=True), saved[1].copy(deep=True)
+        # An item that waits for the current reply counts toward the next one, with those already waiting.
+        await send("response.create")
+        assert not await send("conversation.item.create", item=user("a" * 4000))
+        assert (await send("conversation.item.create", item=user("a" * 4000)))[0].error.code == "input_too_long"
+        assert len(state.deferred_items) == 1
+        finish()
+        # Speech can fill the history. Settings that shape no request still apply.
+        config.chat.add_item(make_user_message("a" * 9000))
+        for changed, kind in ((dict(instructions="Rhyme."), "error"),
+                              (dict(audio={"output": {"speed": 1.1}}), "session.updated")):
+            assert [event.type for event in await send("session.update", session=settings(**changed)(""))] == [kind]
+        config.session, config.chat = saved
+
+        # A reply that forces a function or uses the decision model is not checked yet.
         long = [user("a" * 9000)]
         for response in (dict(tools=[lookup], tool_choice="required"), dict(tools=[lookup])):
             config.session.decision_model = "enabled" if "tool_choice" not in response else "disabled"

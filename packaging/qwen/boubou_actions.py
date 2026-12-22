@@ -828,6 +828,22 @@ def mlx_messages(serialize):
     return messages
 
 
+MLX_PREFIX = '{"'
+
+
+def mlx_prompt(model, messages, tools, choice):
+    """The text of a forced or assisted MLX request, up to where the model continues."""
+    if choice == "assisted":
+        messages = _decision_input(messages)
+    suffix, _ = plan(tools, choice)
+    if messages[0].get("role") == "system":
+        messages[0] = dict(messages[0], content=messages[0]["content"] + suffix)
+    else:
+        messages.insert(0, {"role": "system", "content": suffix})
+    return model.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
+                                               enable_thinking=False) + MLX_PREFIX
+
+
 def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, config, response, *, check_context=None):
     """Keep MLX on the runner's own generation lock and use its ordinary output parts."""
     from speech_to_speech.LLM import language_model as lm
@@ -863,18 +879,7 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
                 yield from pending
         return
 
-    messages = chat.to_transformers_chat()
-    if choice == "assisted":
-        messages = _decision_input(messages)
-    suffix, _ = plan(tools, choice)
-    if messages[0].get("role") == "system":
-        messages[0] = dict(messages[0], content=messages[0]["content"] + suffix)
-    else:
-        messages.insert(0, {"role": "system", "content": suffix})
-    prompt = model.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
-                                                  enable_thinking=False)
-    prefix = '{"'
-    prompt += prefix
+    prompt = mlx_prompt(model, chat.to_transformers_chat(), tools, choice)
     ctx.input_tokens = len(model.tokenizer.encode(prompt))
     cap = limit(config, response)
     if check_context is not None:
@@ -893,7 +898,7 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
             model._finish_mlx_generation(iterator)
     if not finished or len(pieces) >= cap:
         raise ValueError("Incomplete tool decision")
-    ctx.raw_generated_text = prefix + "".join(pieces)
+    ctx.raw_generated_text = MLX_PREFIX + "".join(pieces)
     result = parse(ctx.raw_generated_text, tools, choice)
     if cancelled() or model._check_stop(gen, ctx):
         return
