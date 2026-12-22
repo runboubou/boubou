@@ -299,7 +299,12 @@ impl Talk for ObservedGame<'_> {
     }
 
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
+        self.0.key_accepted();
         Talk::press(self.0, runner, sink)
+    }
+
+    fn opening(&mut self) {
+        self.0.mic_opening();
     }
 
     fn take_sent(&mut self, now: Instant) {
@@ -384,6 +389,9 @@ fn tick_game<S: Sink>(
             } else {
                 voice.tick(game, desk.runner, desk.sink, Instant::now())?;
             }
+        }
+        if desktop {
+            game.show_mic(voice.mic());
         }
         Ok((changed, speech))
     });

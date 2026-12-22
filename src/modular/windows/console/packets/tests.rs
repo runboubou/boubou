@@ -896,3 +896,43 @@ fn reported_gaps_and_jumps_are_counted_apart() {
     capture.gap();
     assert_eq!(capture.losses().after, 80);
 }
+
+#[test]
+fn the_microphone_is_steady_after_audio_without_a_gap() {
+    let capture = Capture::new(RATE, 1).unwrap();
+    assert!(!capture.steady());
+    record(&capture, 0, 180, false);
+    assert!(!capture.steady());
+    record(&capture, 180, 200, false);
+    assert!(capture.steady());
+    // A gap, reported or not, starts over.
+    capture.gap();
+    assert!(!capture.steady());
+    record(&capture, 260, 440, false);
+    assert!(!capture.steady());
+    record(&capture, 440, 460, false);
+    assert!(capture.steady());
+    record(&capture, 520, 540, false);
+    assert!(!capture.steady());
+    record(&capture, 540, 720, false);
+    assert!(capture.steady());
+    capture.fail();
+    assert!(!capture.steady());
+}
+
+#[test]
+fn a_microphone_that_keeps_losing_audio_is_not_steady() {
+    // Where AirPods lost audio (#707).
+    let capture = Capture::new(RATE, 1).unwrap();
+    let mut from = 0;
+    for gap in [60, 180, 300, 420, 540] {
+        for at in (from..gap).step_by(20) {
+            record(&capture, at, at + 20, false);
+            assert!(!capture.steady(), "{at}");
+        }
+        capture.gap();
+        from = gap + 20;
+    }
+    record(&capture, from, from + 200, false);
+    assert!(capture.steady());
+}

@@ -161,6 +161,8 @@ pub(in crate::windows) trait Talk {
     /// The key went down. Stops the current reply. Returns whether to report that a
     /// reply was cut off. Comes before any audio of the hold.
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool>;
+    /// The accepted press opens the microphone now, which can block for long.
+    fn opening(&mut self) {}
     /// The recording was delivered. `now` is from before the write. `release` follows.
     fn take_sent(&mut self, now: Instant);
     /// The press is over, with or without a recording. Can come twice for one press.

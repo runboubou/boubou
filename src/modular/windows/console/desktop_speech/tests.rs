@@ -515,6 +515,11 @@ fn desktop_mailbox_report_admits_only_the_matching_press() {
                     base + ms(at),
                 )
                 .unwrap();
+            if index == 1 && accepted {
+                // Told before the open, without another pass of the link.
+                fixture.reads_mic(serde_json::json!({"key": 5, "state": "preparing"}));
+            }
+            assert_eq!(r.speech.mic(), (accepted && index == 1).then_some(false));
             let count = |kind: &str| r.runner.sent.iter().filter(|e| e["type"] == kind).count();
             let admitted = accepted && index >= 1;
             assert_eq!(count("response.cancel"), usize::from(admitted));

@@ -229,6 +229,7 @@ where
                 return Ok(cut.then_some(Output::Interrupted));
             }
             keys.drop_press();
+            talk.opening();
             match connect(&mut self.cold, &mut self.open) {
                 Ok(Some((stream, mut held))) => {
                     held.accept(runner, waiting.press)?;
@@ -282,6 +283,10 @@ where
 
     fn stopped(&self) -> bool {
         self.off().is_some()
+    }
+
+    fn mic(&self) -> Option<bool> {
+        self.warm.as_ref().and_then(|(_, held)| held.mic())
     }
 }
 

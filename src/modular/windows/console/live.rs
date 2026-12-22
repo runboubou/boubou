@@ -147,6 +147,10 @@ impl Hands for Live {
         self.lost || self.capture.dead()
     }
 
+    fn steady(&self) -> bool {
+        self.capture.steady()
+    }
+
     fn losses(&self) -> Losses {
         self.capture.losses()
     }
