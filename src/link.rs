@@ -255,6 +255,8 @@ struct Epoch {
     speaking: Option<Speech>,
     /// Recognized words for subtitles, including follow-ups to an action.
     understood: HashMap<String, String>,
+    /// Tools already shown as too long for the decision model.
+    too_long: HashSet<String>,
 }
 
 /// Playback can finish before a pause or backpressure lets the subtitle out.
@@ -662,6 +664,7 @@ impl Link {
             speeches: 0,
             speaking: None,
             understood: HashMap::new(),
+            too_long: HashSet::new(),
         };
         if let Some(session) = session {
             epoch.write(Write::Session, session, &mut self.out, now);
@@ -2390,6 +2393,30 @@ impl Epoch {
         }
     }
 
+    /// The offered tool that the decision model cannot read, its tokens and the limit. Of the
+    /// runner's message, only a tool name from this very reply and two numbers may pass.
+    fn long_description(&self, error: &Value) -> Option<(String, u32, u32)> {
+        if error["code"] != "invalid_value" || error["param"] != "response.tools" {
+            return None;
+        }
+        let Target::Reply(reply) = &self.response.as_ref()?.target else {
+            return None;
+        };
+        let message = error["message"].as_str()?;
+        reply.tools.iter().find_map(|offer| {
+            let (_, rest) = message.split_once(&format!("\"{}\"", offer.name()))?;
+            let numbers: Vec<u32> = rest
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|digits| !digits.is_empty())
+                .map(|digits| digits.parse().ok())
+                .collect::<Option<_>>()?;
+            match numbers[..] {
+                [tokens, limit] if tokens > limit => Some((offer.name().into(), tokens, limit)),
+                _ => None,
+            }
+        })
+    }
+
     fn runner_event(&mut self, event: &Value, out: &mut Out, now: Instant) -> Option<Vec<i16>> {
         // A terminal or a delta may arrive after the deadline between two ticks.
         self.expire_response(out, now);
@@ -2470,6 +2497,17 @@ impl Epoch {
             // A rejected create has no response.done. Generation errors after creation
             // do have one. Never include a runner's message (possibly app input) in a report.
             let request = event["error"]["event_id"].as_str();
+            let long = self.long_description(&event["error"]);
+            let explained = long.is_some();
+            if let Some((tool, tokens, limit)) = long {
+                let note = format!(
+                    "The decision model reads at most {limit} tokens of a tool's name and description. \"{tool}\" takes {tokens}, so turns that offer it can fail. Shorten its description."
+                );
+                out.note(note.clone());
+                if self.too_long.insert(tool) {
+                    out.shown.push(Shown::Note(note));
+                }
+            }
             if let Some(response) = self
                 .response
                 .take_if(|r| r.id.is_none() && Some(r.request.as_str()) == request)
@@ -2484,7 +2522,7 @@ impl Epoch {
                     "failed"
                 };
                 self.done(response, status, out, now);
-            } else {
+            } else if !explained {
                 out.note("The runner reported an error.".into());
             }
             return None;
