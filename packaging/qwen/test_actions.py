@@ -483,11 +483,15 @@ class Decisions(unittest.TestCase):
         for modality in ("audio", "text"):
             for block in (lookup, native, code):
                 for stray in ("</tool_call>", "</function>\n</tool_call>", lookup.removeprefix("<tool_call>\n"),
-                              "</tool_call>\n" + native):
+                              "</tool_call>\n" + native, "<parameter=n>7</parameter> Done. Bye.",
+                              "</parameter> Done. Bye."):
                     for tools, said in (([LOOKUP], ""), ([], "It is open. ")):
                         with self.subTest(modality=modality, block=block, stray=stray, tools=bool(tools)):
                             text = f"{said}{block}\n{stray}"
                             self.assertEqual(self.mlx_reply([text], tools, modality=modality), ("", None))
+                            said, calls = self.mlx_reply(list(text), tools, modality=modality, markup=True)
+                            self.assertIsNone(calls)
+                            self.assertNotRegex(said, "[=>]|Done")
                 self.assertEqual(self.mlx_reply(list(block + " Done."), [LOOKUP], modality=modality),
                                  ("Done.", [("lookup", {"n": 7})]))
 

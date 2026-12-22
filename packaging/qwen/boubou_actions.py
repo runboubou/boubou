@@ -778,13 +778,13 @@ def mlx_keys(tokenizer, tools, choice):
 
 # The last chunk can end just before the ">".
 _BLOCK = re.compile(r"<(?:code|tool_call)(?:>|\Z)")
+# An ordinary reply can mention other tags, such as </code> or C++'s vector<function<int()>>.
+_CALL_TAG = re.compile(r"</?tool_call\b|<(?:function|parameter)=|</(?:function|parameter)>", re.I)
 _TEXT_CALL = re.compile(r"<tool_call>\s*<function=")
-_TEXT_VALUE = r"((?:(?!</?tool_call\b|<(?:function|parameter)=|</(?:function|parameter)>).)*)"
+_TEXT_VALUE = rf"((?:(?!{_CALL_TAG.pattern}).)*)"
 _TEXT_PARAMETER = r"\s*<parameter=([^>\n]+)>" + _TEXT_VALUE + "</parameter>"
 _TEXT_BLOCK = re.compile(_TEXT_CALL.pattern + r"([^>\n]+)>((?:" + _TEXT_PARAMETER +
                          r")*)\s*</function>\s*</tool_call>", re.S)
-# An ordinary reply can mention other tags, such as </code> or C++'s vector<function<int()>>.
-_CALL_TAG = re.compile(r"</?tool_call\b|<function=|</function>", re.I)
 # Qwen's template writes earlier arguments with Python's spelling.
 _PYTHON_CONSTANTS = {"True": "true", "False": "false", "None": "null"}
 
@@ -964,7 +964,7 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
             """Whether the reply has a call block. Refuse it before its next words are spoken."""
             # The pin strips whole blocks. Tags outside them would be spoken.
             outside, whole, unfinished = _split_mlx_blocks(ctx.raw_generated_text, lm)
-            if any((_MARKUP if tools else _CALL_TAG).search(text) for text in outside):
+            if any(_CALL_TAG.search(text) or tools and _MARKUP.search(text) for text in outside):
                 raise ValueError("Unexpected tool markup")
             # The pin skips a call that it cannot use, and goes on to speak the rest.
             if tools and whole and not (pending or ctx.tools):
