@@ -1,6 +1,25 @@
 // Test-only experiment. Never infer actual endpoints or zero-fallback safety from readback.
 // Build like audio_tests.m, adding -framework AudioToolbox. Run from a signed app with
 // the existing microphone-purpose plist. No hardware is opened by --help or bad arguments.
+//
+// To repeat a measurement (macOS 14 or later; earlier versions always end inconclusive):
+// 1. Quiet the room. Play a steady 440 Hz tone into the microphone under test, and 880 Hz into the
+//    default one if it is another, so that neither hears the other's tone. The probe plays 997 Hz.
+// 2. Run --list, then --engine INPUT_INDEX OUTPUT_INDEX SECONDS from a terminal. Do not confirm yet.
+// 3. Start an observer in a separate process. Every 100 ms it should translate the
+//    probe's process ID with kAudioHardwarePropertyTranslatePIDToProcessObject, read
+//    kAudioProcessPropertyDevices in the input and the output scope, and log the time from
+//    mach_absolute_time(), the devices and both system defaults. Keep that log private.
+// 4. Confirm the devices. Make one change per run, such as an unplug, at least 10 s before the end.
+//    A session has moved to the default microphone 2 to 3 s after a loss.
+// 5. Record the exit code and the verdict line, then compare the observer's log by host time.
+//
+// Exit codes: 0 clean, 3 route lost, 4 unexpected switch (also after a loss), 5 inconclusive,
+// 1 stopped before a verdict, 2 bad arguments. "sample-hal" and "devices" lines are device observations;
+// "input_markers" and "input_channel" lines are what reached the tap. A marker never proves a route, and
+// silence never proves that nothing was captured. The probe polls, so even a clean run can miss a shorter
+// switch: the observer's log decides. One clean run does not qualify the microphone and speaker options.
+// That remains in https://github.com/runboubou/boubou/issues/752.
 #define main boubouAudioEntry
 #include "audio.m"
 #undef main
