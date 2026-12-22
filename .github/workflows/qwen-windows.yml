@@ -17,6 +17,7 @@ on:
       - 'src/modular/windows/runner/key_file.rs'
       - 'src/modular/windows/runner/process.rs'
       - 'src/modular/windows/verify.rs'
+      - 'src/serve/vectors.json'
       - 'packaging/qwen/boubou_*.py'
       - 'packaging/qwen/test_actions.py'
       - 'packaging/qwen/windows/**'

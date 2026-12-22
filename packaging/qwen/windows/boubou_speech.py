@@ -12,6 +12,7 @@ import sysconfig
 import tempfile
 from functools import cache
 from pathlib import Path
+from urllib.parse import parse_qsl
 
 import pocket
 import vad
@@ -178,6 +179,18 @@ def public_speech_transcription_app(speech, transcription, key, port):
     return _public_selected_app(speech, transcription, key, port)
 
 
+# The gateway's paths and methods. Unlike the gateway, this API does not look at WebSocket upgrades
+# or at a key offered as a WebSocket protocol.
+ROUTES = {
+    "/v1/capabilities": "GET",
+    "/v1/models": "GET",
+    "/v1/audio/voices": "GET",
+    "/v1/audio/speech": "POST",
+    "/v1/audio/transcriptions": "POST",
+    "/v1/realtime": "GET",
+}
+
+
 def _public_selected_app(speech, transcription, key, port):
     authority = f"127.0.0.1:{port}".encode("ascii")
     seat = asyncio.Lock()
@@ -191,12 +204,13 @@ def _public_selected_app(speech, transcription, key, port):
         ]})
         await send({"type": "http.response.body", "body": body})
 
-    async def error(send, status, code, message):
+    async def error(send, status, code, message, *, extra_headers=()):
         await reply(send, status, {"error": {
             "type": ("rate_limit_error" if code == "queue_full" else
+                     "authentication_error" if code == "invalid_api_key" else
                      "server_error" if status >= 500 else "invalid_request_error"),
             "code": code, "param": None, "message": message,
-        }}, extra_headers=((b"retry-after", b"1"),) if code == "queue_full" else ())
+        }}, extra_headers=((b"retry-after", b"1"),) if code == "queue_full" else extra_headers)
 
     async def dispatch(scope, receive, send):
         nonlocal admitted
@@ -213,29 +227,41 @@ def _public_selected_app(speech, transcription, key, port):
             origins and origins[0] != b"http://" + authority
         ):
             return await error(send, 403, "invalid_request", "Use the local service address.")
-        auth = values(b"authorization")
-        if len(auth) != 1 or not hmac.compare_digest(auth[0], b"Bearer " + key):
-            return await error(send, 401, "invalid_api_key", "Use the service API key.")
-        if values(b"boubou-runner-key"):
-            return await error(send, 400, "ambiguous_credentials", "Send the API key only once.")
-
         path, method = scope["path"], scope["method"]
-        disabled = ((speech is None and (method, path) in (
-                         ("GET", "/v1/audio/voices"), ("POST", "/v1/audio/speech")))
-                    or (transcription is None and (method, path) == ("POST", "/v1/audio/transcriptions"))
-                    or (method, path) == ("GET", "/v1/realtime"))
+        if path not in ROUTES:
+            return await error(send, 404, "not_found", "Check the API path and access key.")
+        if method != ROUTES[path]:
+            return await error(send, 405, "method_not_allowed", "Use the method in the Allow header.",
+                               extra_headers=((b"allow", ROUTES[path].encode()),))
+
+        # Count even empty or malformed credentials. A valid key cannot excuse a second one.
+        auth = [part for value in values(b"authorization") for part in value.split(b",")]
+        in_url = [name for name, _ in parse_qsl(scope.get("query_string", b""), keep_blank_values=True)
+                  if name == b"key"]
+        if len(auth) + len(in_url) > 1 or values(b"boubou-runner-key"):
+            return await error(send, 400, "ambiguous_credentials", "Send the API key only once.")
+        if in_url:
+            return await error(send, 400, "key_in_url", "Remove the key from the URL. Use a Bearer header.")
+        scheme, _, token = (auth or [b""])[0].partition(b" ")
+        if scheme.lower() != b"bearer" or not hmac.compare_digest(token.lstrip(b" "), key):
+            return await error(send, 401, "invalid_api_key", "Use the service API key.",
+                               extra_headers=((b"www-authenticate", b"Bearer"),))
+
+        disabled = ((speech is None and path in ("/v1/audio/voices", "/v1/audio/speech"))
+                    or (transcription is None and path == "/v1/audio/transcriptions")
+                    or path == "/v1/realtime")
         if disabled:
             label = ("speech and transcription" if speech is not None and transcription is not None
                      else "transcription" if transcription is not None else "speech")
             return await error(send, 400, "unsupported_profile", f"This service only supports {label}.")
-        if (method, path) == ("GET", "/v1/models"):
+        if path == "/v1/models":
             return await reply(send, 200, {"object": "list", "data": [{"id": "boubou", "object": "model",
-                                                                        "owned_by": "boubou"}]})
-        if (method, path) == ("GET", "/v1/audio/voices"):
+                                                                        "created": 0, "owned_by": "boubou"}]})
+        if path == "/v1/audio/voices":
             return await reply(send, 200, {"voices": [{
                 "id": "alba", "name": "Alba", "languages": [{"code": "en", "title": "English"}],
             }]})
-        if (method, path) == ("GET", "/v1/capabilities"):
+        if path == "/v1/capabilities":
             if transcription is not None:
                 result = {
                     "object": "boubou.capabilities", "api_version": 1,
@@ -274,14 +300,8 @@ def _public_selected_app(speech, transcription, key, port):
                            "max_body_bytes": SPEECH_MAX_BODY},
                 "transcription": None, "realtime": None,
             })
-        if (method, path) == ("POST", "/v1/audio/speech") and speech is not None:
-            private = speech
-            is_transcription = False
-        elif (method, path) == ("POST", "/v1/audio/transcriptions") and transcription is not None:
-            private = transcription
-            is_transcription = True
-        else:
-            return await error(send, 404, "not_found", "Check the API path and access key.")
+        is_transcription = path == "/v1/audio/transcriptions"
+        private = transcription if is_transcription else speech
 
         if admitted >= 1 + SPEECH_MAX_WAITERS:
             return await error(send, 429, "queue_full", "Wait for the current request to finish.")

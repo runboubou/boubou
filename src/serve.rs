@@ -3069,6 +3069,7 @@ mod tests {
 
     mod openapi;
     mod revocation;
+    mod shared;
     mod uploads;
 
     type Page<S = TcpStream> = WebSocket<S>;
