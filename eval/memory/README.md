@@ -25,7 +25,7 @@ python3 run.py "$out/rows.jsonl" --new "$new" --build "$build" --model "$model"
 python3 measure.py "$out/rows.jsonl" --review "$out/review.jsonl"
 ```
 
-`run.py` first lets the file check itself and records the revision of its checkout. Then it runs every session three times per version, 36 runs each, alternating between the versions. Each request uses a fresh connection and the `response.create` that BouBou sends for a mailbox [`ask`](../../docs/link.md#isolated-text), with the server's default sampling and token limit. Only `instructions` and `input` differ. A failed answer is never retried.
+`run.py` first lets the file check itself and records the revision of its checkout, where git must track it. Then it runs every session three times per version, 36 runs each, alternating between the versions. Each request uses a fresh connection and the `response.create` that BouBou sends for a mailbox [`ask`](../../docs/link.md#isolated-text), with the server's default sampling and token limit. Only `instructions` and `input` differ. A failed answer is never retried.
 
 Rows and the review file hold raw replies, and rows of `new` also hold its request. Keep `$out` outside the checkout and publish only the counts.
 
@@ -45,7 +45,7 @@ It defines a class `New` that works like `Old` in [`old.py`](old.py):
 
 - `start` is the stored memory before the session. Its summary is empty for both versions.
 - Each list in `updates` ends when the player has gone quiet, so it is one update. Turns are the player's words or an event, the companion's reply and any action with its result.
-- `keep` lists the facts that must survive, and `gone` those that must not. `said` is the update in which the player says it, or 0 for the starting memory. `corrected` is the update that makes it obsolete. If both are the same, the old and the new fact arrive in one update.
+- `keep` lists the facts that must survive, and `gone` those that must not. For each, `fact` puts it in plain words and `line` is the starting fact or player's line that says it. `said` is the update with that line, or 0 for the starting memory. `corrected` is the update that makes it obsolete. If both are the same, the old and the new fact arrive in one update.
 
 The new version never offers some lines to the model. No expected fact depends on one, so the counts compare the answers rather than these limits. An update without any line to offer gets no request.
 
@@ -69,8 +69,8 @@ The new version never offers some lines to the model. No expected fact depends o
 
 The new version should be accepted at least as often as the old one: compare `accepted` / `requests`. Report the facts separately. They are read from the memory after each run's last update, `of` the expected facts in all runs. For obsolete facts, `present` is the failure. The three repeats use the same input, so they are not independent.
 
-A fact to keep is `present` if one stored fact, or one sentence of the summary, matches every pattern in `says` and none in `not`. Matching ignores case and spells out contractions such as “isn't”. An entry that matches `about` but not the rest is `doubtful`, and so is one that names the companion. For an obsolete fact, every reworded entry that matches `about` is `doubtful`, because it may state the correction. The starting facts and the player's own lines are never doubtful: the tests fix the verdict on each of them. The tests also check every pattern on paraphrases that state the fact and on some that do not.
+A fact is `present` if its `line` is stored word for word. Any other session line is no evidence for it. If a reworded stored fact or the summary matches `about`, the memory is `doubtful`, because no pattern can tell every wording of a fact from its opposite. Otherwise the fact is `absent`.
 
-The first `measure.py` command writes the doubtful entries to `review.jsonl`, without naming the version. Read the fact in `sessions.json`, set each `present` to `true` or `false`, and run the same command again.
+The first `measure.py` command writes the doubtful memories to `review.jsonl`, without naming the version. Set each `present` to `true` if the whole `memory` says that the `fact` holds now, otherwise to `false`. Then run the same command again.
 
 Run the tests with `python3 -m unittest discover -s eval/memory -v` from the repository root. They need no packages and use an invented `New`.

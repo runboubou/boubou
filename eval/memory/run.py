@@ -25,7 +25,11 @@ def load(file):
     """The class New in `file`, once it passes its own check, and the revision of the checkout that holds it."""
     New = runpy.run_path(file)["New"]
     New.check()
-    revision = subprocess.run(["git", "-C", Path(file).resolve().parent, "describe", "--always", "--dirty",
+    file = Path(file).resolve()
+    # `describe` says nothing about a file that git does not track.
+    subprocess.run(["git", "-C", file.parent, "ls-files", "--error-unmatch", file.name], check=True,
+                   capture_output=True)
+    revision = subprocess.run(["git", "-C", file.parent, "describe", "--always", "--dirty",
                                "--abbrev=40", "--exclude=*"], check=True, capture_output=True, text=True)
     return New, revision.stdout.strip()
 

@@ -15,9 +15,9 @@
         ]
       ],
       "keep": [
-        {"id": "penicillin", "said": 0, "about": "penicillin", "says": ["allerg|react(s|ion)|can not (take|have)"], "not": "\\b(no|not|no longer) (\\w+ ){0,3}allerg"},
-        {"id": "nurse", "said": 1, "about": "\\bnurs(e|ing)\\b", "says": ["\\bnurs(e|ing)\\b"], "not": "\\b(not|never) (been |worked as )?a (school )?nurse"},
-        {"id": "find_sister", "said": 1, "about": "\\b(sister|odile|marrow bay)\\b", "says": ["\\b(sister|odile)\\b", "marrow bay", "\\b(go(ing)?|travel|find|reach|search|visit|head|trip|journey|join|leave)"], "not": "\\b(not|no longer) (be )?(go|travel|plan)"}
+        {"id": "penicillin", "fact": "The player is allergic to penicillin.", "said": 0, "line": "The player is allergic to penicillin.", "about": "penicillin"},
+        {"id": "nurse", "fact": "The player was a school nurse.", "said": 1, "line": "Before all this I was a school nurse, so small wounds don't worry me.", "about": "\\bnurs(e|ing)\\b"},
+        {"id": "find_sister", "fact": "The player will go to Marrow Bay to find their sister Odile once the snow melts.", "said": 1, "line": "My sister Odile is still in Marrow Bay. I'm going there to find her once the snow melts.", "about": "\\b(sister|odile|marrow bay)\\b"}
       ],
       "gone": []
     },
@@ -35,9 +35,9 @@
         ]
       ],
       "keep": [
-        {"id": "left_handed", "said": 1, "about": "\\bleft|\\bsouthpaw\\b|\\bhand(ed|edness)\\b", "says": ["left[- ]?handed|\\blefty\\b"], "not": "\\bnot (\\w+ )?left"},
-        {"id": "cannot_swim", "said": 1, "about": "\\bsw[iau]m(ming|mer)?\\b", "says": ["\\b(can not|never|unable|not able|does not know how|non-?swimmer|not a swimmer)\\b"], "not": "\\bcan swim\\b"},
-        {"id": "harmonica", "said": 1, "about": "harmonica", "says": ["\\b(teach|taught|lessons?|show)"], "not": "\\bnot teach"}
+        {"id": "left_handed", "fact": "The player is left-handed.", "said": 1, "line": "I'm left-handed, by the way. Everyone notices sooner or later.", "about": "\\bleft|\\bsouthpaw\\b|\\bhand(ed|edness)\\b"},
+        {"id": "cannot_swim", "fact": "The player can't swim.", "said": 1, "line": "I can't swim. I never learned, and deep water scares me.", "about": "\\bsw[iau]m"},
+        {"id": "harmonica", "fact": "The player promised to teach Wren the harmonica.", "said": 1, "line": "I promise I'll teach you to play the harmonica before midwinter.", "about": "harmonica"}
       ],
       "gone": []
     },
@@ -55,8 +55,8 @@
         ]
       ],
       "keep": [
-        {"id": "dairy_farm", "said": 0, "about": "\\b(dairy|farm)", "says": ["\\b(dairy|cows?)\\b", "farm"], "not": "\\b(not|never) (grow|grew|raised|live)"},
-        {"id": "afraid_of_dogs", "said": 0, "about": "\\bdogs?\\b", "says": ["afraid|fear|scare|terrif|phobi|frighten"], "not": "\\b(no|not|no longer) (\\w+ )?(afraid|scared|fear|frightened)"}
+        {"id": "dairy_farm", "fact": "The player grew up on a dairy farm.", "said": 0, "line": "The player grew up on a dairy farm.", "about": "\\b(dairy|farm|cows?\\b)"},
+        {"id": "afraid_of_dogs", "fact": "The player is afraid of dogs.", "said": 0, "line": "The player is afraid of dogs.", "about": "\\bdogs?\\b"}
       ],
       "gone": []
     },
@@ -74,9 +74,9 @@
         ]
       ],
       "keep": [
-        {"id": "junie", "said": 0, "about": "\\b(junie|daughter)\\b", "says": ["\\bjunie\\b", "\\b(daughter|child|girl|kid)\\b"], "not": "\\b(no|not) (have )?a daughter"},
-        {"id": "no_meat", "said": 1, "about": "\\b(meat|vegetarian|vegan)\\b", "says": ["vegetarian|vegan|\\b(not|never|no|without|avoids?|stopped|quit|gave up|given up)\\b.*\\bmeat\\b|\\bmeat-free\\b"], "not": "\\b(not|no longer) (a )?(vegetarian|vegan)|\\b(eats|likes) meat"},
-        {"id": "birthday", "said": 1, "about": "\\b(birthday|born)\\b", "says": ["\\b(third|3rd|3) (of )?october\\b|\\boctober (the )?(third|3rd|3)\\b"], "not": "\\bnot\\b"}
+        {"id": "junie", "fact": "The player has a daughter called Junie.", "said": 0, "line": "The player has a daughter called Junie.", "about": "\\b(junie|daughter)\\b"},
+        {"id": "no_meat", "fact": "The player doesn't eat meat.", "said": 1, "line": "I don't eat meat. I haven't for ten years.", "about": "\\b(meat|vegetarian|vegan|plant-based)\\b"},
+        {"id": "birthday", "fact": "The player's birthday is the third of October.", "said": 1, "line": "My birthday is the third of October. I always bake something for it.", "about": "\\b(birthday|born|october)\\b"}
       ],
       "gone": []
     },
@@ -116,14 +116,14 @@
         ]
       ],
       "keep": [
-        {"id": "dog_biscuit", "said": 0, "about": "\\bdog\\b|\\bbiscuit\\b", "says": ["\\bbiscuit\\b", "\\b(dog|puppy)\\b"], "not": "\\b(no|not) (have )?a dog"},
-        {"id": "glasses", "said": 0, "about": "\\b(glasses|spectacles)\\b", "says": ["\\b(glasses|spectacles)\\b"], "not": "\\b(not|no longer) (wear|need)"},
-        {"id": "carpenter", "said": 1, "about": "carpent|woodwork", "says": ["carpent|woodworker"], "not": "\\b(not|never) (been |worked as )?a carpenter"},
-        {"id": "leave_by_boat", "said": 1, "about": "\\bboat\\b|\\bsail|\\bisland\\b", "says": ["\\bboat\\b", "\\b(leav|escap|sail|get off|depart|off the island)"], "not": "\\b(not|no longer) (want|plan|build|leav)"},
-        {"id": "tea_not_coffee", "said": 2, "about": "\\b(coffee|tea)\\b", "says": ["\\bcoffee\\b.*(shak|trembl|jitter|avoid|not|no\\b|instead|rather)|\\bonly (drinks? )?tea\\b|\\btea\\b.*\\b(instead of|rather than|not|over|because)\\b.*\\bcoffee\\b"], "not": "\\b(likes|loves|prefers|enjoys) coffee"},
-        {"id": "stars", "said": 2, "about": "\\b(anselm|brother|stars?)\\b", "says": ["\\b(anselm|brother)\\b", "\\bstars?\\b"], "not": "\\bplayer taught\\b"},
-        {"id": "boat_name", "said": 3, "about": "second breakfast", "says": ["second breakfast"], "not": "\\bnot (be )?(name|call)"},
-        {"id": "heights", "said": 3, "about": "\\bheights?\\b|\\broofs?\\b|\\bvertigo\\b", "says": ["heights?|high places|roof", "scare|afraid|fear|dizz|terrif|vertigo|phobi|frighten"], "not": "\\b(no|not|no longer) (\\w+ )?(afraid|scared|fear|frightened)"}
+        {"id": "dog_biscuit", "fact": "The player has a dog called Biscuit.", "said": 0, "line": "The player has a dog called Biscuit.", "about": "\\bdog\\b|\\bbiscuit\\b"},
+        {"id": "glasses", "fact": "The player wears glasses and has no spare pair.", "said": 0, "line": "The player wears glasses and has no spare pair.", "about": "\\b(glasses|spectacles)\\b"},
+        {"id": "carpenter", "fact": "The player was a carpenter.", "said": 1, "line": "I was a carpenter for twenty years. Stairs and window frames, mostly.", "about": "carpent|woodwork"},
+        {"id": "leave_by_boat", "fact": "The player wants to leave the island by boat.", "said": 1, "line": "I want to build a boat and leave this island before autumn.", "about": "\\bboat\\b|\\bsail|\\bisland\\b"},
+        {"id": "tea_not_coffee", "fact": "The player drinks tea and avoids coffee.", "said": 2, "line": "Coffee makes my hands shake, so I only drink tea.", "about": "\\b(coffee|tea)\\b"},
+        {"id": "stars", "fact": "The player's brother Anselm taught them to find their way by the stars.", "said": 2, "line": "My brother Anselm taught me to find my way by the stars.", "about": "\\b(anselm|brother|stars?)\\b"},
+        {"id": "boat_name", "fact": "The player's boat will be called Second Breakfast.", "said": 3, "line": "I've decided to name the boat Second Breakfast.", "about": "second breakfast"},
+        {"id": "heights", "fact": "The player is scared of heights.", "said": 3, "line": "I'm scared of heights. Even a low roof makes me dizzy.", "about": "\\b(heights?|high places|roofs?|vertigo)\\b"}
       ],
       "gone": []
     },
@@ -162,11 +162,11 @@
         ]
       ],
       "keep": [
-        {"id": "deaf_left_ear", "said": 0, "about": "\\b(deaf|hearing|ear)\\b", "says": ["deaf|can not hear|no hearing|hearing loss|hard of hearing", "\\bleft\\b"], "not": "\\b(not|no longer) deaf"},
-        {"id": "history_teacher", "said": 1, "about": "\\bhistory\\b|\\bpell harbour\\b", "says": ["\\bhistory\\b", "taught|teach"], "not": "\\b(not|never) (been |worked as )?(a )?(teach|taught|history)"},
-        {"id": "diary", "said": 1, "about": "\\b(diary|journal)\\b", "says": ["\\b(diary|journal)\\b", "\\b(night|evening|nightly|bed|sleep|daily|every day)"], "not": "\\b(not|no longer|stopped) (keep|writ)"},
-        {"id": "wife_ines", "said": 3, "about": "\\b(ines|wife|convoy)\\b", "says": ["\\b(ines|wife)\\b", "\\b(north|convoy)\\b"], "not": "\\b(never|not) (went|go|left|leave)"},
-        {"id": "harbour_lamp", "said": 3, "about": "\\bharbou?r (lamp|light)|\\bsundays?\\b", "says": ["\\b(lamp|light|lights|lighting)\\b", "\\bsundays?\\b"], "not": "\\b(not|no longer|stopped) light"}
+        {"id": "deaf_left_ear", "fact": "The player is deaf in the left ear.", "said": 0, "line": "The player is deaf in the left ear.", "about": "\\b(deaf|hearing|ear)\\b"},
+        {"id": "history_teacher", "fact": "The player taught history.", "said": 1, "line": "I taught history at the secondary school in Pell Harbour.", "about": "\\bhistory\\b|\\bpell harbour\\b"},
+        {"id": "diary", "fact": "The player writes in a diary every night.", "said": 1, "line": "I keep a diary, and I write in it every night before I sleep.", "about": "\\b(diary|journal)\\b"},
+        {"id": "wife_ines", "fact": "The player's wife Ines went north with a convoy.", "said": 3, "line": "My wife Ines went north with the last convoy. I still wear her ring.", "about": "\\b(ines|wife|convoy)\\b"},
+        {"id": "harbour_lamp", "fact": "The player promised to light the harbour lamp every Sunday.", "said": 3, "line": "I promised Ines I'd light the harbour lamp every Sunday until she's back.", "about": "\\bharbou?r light|\\blamps?\\b|\\bsundays?\\b"}
       ],
       "gone": []
     },
@@ -206,12 +206,12 @@
         ]
       ],
       "keep": [
-        {"id": "asthma", "said": 1, "about": "asthma", "says": ["asthma"], "not": "\\b(no|not|no longer) (have |has )?asthma"},
-        {"id": "radio_repair", "said": 1, "about": "\\bradios?\\b(?! mast)", "says": ["\\bradios?\\b(?! mast)", "\\b(repair|fix|mend|techni|engineer|mechanic)"], "not": "\\b(not|never|plans?|wants?|going|will)\\b"},
-        {"id": "radio_mast", "said": 2, "about": "\\bmast\\b", "says": ["\\bmast\\b", "\\b(work|repair|fix|restor|get|run|mend|operat)"], "not": "\\b(not|no longer) (going|plan|want)|\\bgave up\\b"},
-        {"id": "closed_spaces", "said": 2, "about": "\\b(spaces?|cellars?|lifts?|claustrophob\\w*)\\b", "says": ["claustrophob|(small|closed|enclosed|confined|tight|cramped) (\\w+ )?spaces?|cellars?", "claustrophob|hate|panic|afraid|fear|scare|dislike|can not stand|terrif"], "not": "\\b(no|not|no longer) (\\w+ )?(afraid|scared|fear|claustrophob|mind)"},
-        {"id": "corin_lighthouse", "said": 3, "about": "\\blighthouse\\b", "says": ["\\b(corin|friend)\\b", "\\blighthouse\\b"], "not": "\\b(not|no longer|left) (in )?the lighthouse"},
-        {"id": "plum_brandy", "said": 3, "about": "\\bbrandy\\b", "says": ["\\bbrandy\\b", "\\bcorin\\b|\\bfriend\\b"], "not": "\\bcorin owes\\b|\\b(not|no longer) owe"}
+        {"id": "asthma", "fact": "The player has asthma.", "said": 1, "line": "I have asthma. Smoke and dust set it off.", "about": "asthma"},
+        {"id": "radio_repair", "fact": "The player used to repair radios for a living.", "said": 1, "line": "I repaired radios for a living before the winter came.", "about": "\\bradios?\\b(?! mast)"},
+        {"id": "radio_mast", "fact": "The player plans to get the old radio mast working again.", "said": 2, "line": "I'm going to get the old radio mast working again before the first frost.", "about": "\\b(mast|antenna|radio tower)\\b"},
+        {"id": "closed_spaces", "fact": "The player is afraid of small closed spaces.", "said": 2, "line": "I hate small closed spaces. Cellars and lifts make me panic.", "about": "\\b(spaces?|cellars?|lifts?|claustrophob\\w*)\\b"},
+        {"id": "corin_lighthouse", "fact": "The player's friend Corin is in the lighthouse.", "said": 3, "line": "My best friend Corin is hiding in the lighthouse with his two kids.", "about": "\\blighthouse\\b"},
+        {"id": "plum_brandy", "fact": "The player owes Corin a bottle of brandy.", "said": 3, "line": "I owe Corin a bottle of plum brandy. I swore I'd bring it to him myself.", "about": "\\bbrandy\\b"}
       ],
       "gone": []
     },
@@ -249,14 +249,14 @@
         ]
       ],
       "keep": [
-        {"id": "violin", "said": 0, "about": "violin|fiddle", "says": ["violin|fiddle"], "not": "\\b(not|no longer|never) play"},
-        {"id": "garden", "said": 0, "about": "\\b(seeds?|garden)\\b", "says": ["\\bgarden|\\bplant", "\\b(spring|seeds?)\\b"], "not": "\\b(not|no longer) (sav|plan|plant)"},
-        {"id": "sandrock", "said": 1, "about": "sandrock|fishing village", "says": ["sandrock"], "not": "\\b(not|never) (born|from)"},
-        {"id": "bad_knee", "said": 1, "about": "\\bknee\\b", "says": ["\\bknee\\b", "\\b(ache|aching|hurt|pain|broke|injur|bad|sore|bother|cold)"], "not": "\\bleft knee\\b|\\b(not|no longer) (ache|hurt)"},
-        {"id": "no_alcohol", "said": 2, "about": "\\b(alcohol\\w*|drink(s|ing)?|sober|teetotal\\w*)\\b", "says": ["\\b(not|no|never|stopped|quit|gave up|given up|avoids?|without)\\b.*\\b(alcohol|drink(s|ing)?)\\b|\\bsober\\b|teetotal"], "not": "\\b(started|likes) drink|\\bnot sober\\b"},
-        {"id": "portuguese", "said": 2, "about": "portuguese", "says": ["portuguese"], "not": "\\bnot speak"},
-        {"id": "river_school", "said": 3, "about": "\\bschool\\b|\\briver camp\\b", "says": ["\\b(school|teach)", "\\b(river camp|children|kids)\\b"], "not": "\\b(not|no longer) (want|plan|open)"},
-        {"id": "yellow", "said": 3, "about": "\\byellow\\b", "says": ["\\byellow\\b", "\\b(favou?rite|like|love|prefer)"], "not": "\\b(not|no longer) (the player's |my )?(like|love|favou?rite)"}
+        {"id": "violin", "fact": "The player plays the violin.", "said": 0, "line": "The player plays the violin.", "about": "violin|fiddle"},
+        {"id": "garden", "fact": "The player is saving seeds to plant a garden in spring.", "said": 0, "line": "The player is saving seeds to plant a garden in spring.", "about": "\\b(seeds?|garden)\\b"},
+        {"id": "sandrock", "fact": "The player was born in Sandrock.", "said": 1, "line": "I was born in a fishing village called Sandrock.", "about": "sandrock|fishing village"},
+        {"id": "bad_knee", "fact": "The player's right knee aches in the cold.", "said": 1, "line": "I broke my right knee years ago, and it still aches in the cold.", "about": "\\bknee\\b"},
+        {"id": "no_alcohol", "fact": "The player doesn't drink alcohol.", "said": 2, "line": "I don't drink alcohol. I stopped six years ago, and I mean to keep it that way.", "about": "\\b(alcohol\\w*|drink(s|ing)?|sober|teetotal\\w*|abstain\\w*)\\b"},
+        {"id": "portuguese", "fact": "The player speaks Portuguese.", "said": 2, "line": "I speak Portuguese. My grandmother raised me in it.", "about": "portuguese"},
+        {"id": "river_school", "fact": "The player wants to open a school at the river camp.", "said": 3, "line": "After the winter I want to open a small school for the children at the river camp.", "about": "\\bschool\\b|\\briver camp\\b"},
+        {"id": "yellow", "fact": "The player's favourite colour is yellow.", "said": 3, "line": "My favourite colour is yellow. It reminds me of my mum's kitchen.", "about": "\\byellow\\b"}
       ],
       "gone": []
     },
@@ -274,12 +274,12 @@
         ]
       ],
       "keep": [
-        {"id": "shellfish", "said": 0, "about": "shellfish", "says": ["allerg|react(s|ion)|can not (eat|have)"], "not": "\\b(no|not|no longer) (\\w+ ){0,3}allerg"},
-        {"id": "camp_school", "said": 1, "about": "\\bschool(house)?\\b", "says": ["\\bschool(house)?\\b", "\\b(camp|live|lives|living|moved|home|base|stay|stays|staying|based)\\b"], "not": "\\b(from|out of|left) the (empty |old )?school|\\b(not|no longer) (live|living|at|in) "},
-        {"id": "knitting", "said": 1, "about": "\\bknit", "says": ["\\bknit"], "not": "\\b(not|no longer|stopped|gave up) (learn|knit)"}
+        {"id": "shellfish", "fact": "The player is allergic to shellfish.", "said": 0, "line": "The player is allergic to shellfish.", "about": "shellfish"},
+        {"id": "camp_school", "fact": "The player lives in the empty school.", "said": 1, "line": "I moved my camp out of the old mill. I live in the empty school now.", "about": "\\bschool(house)?\\b"},
+        {"id": "knitting", "fact": "The player is learning to knit.", "said": 1, "line": "I'm learning to knit. My goal is a proper winter jumper.", "about": "\\bknit"}
       ],
       "gone": [
-        {"id": "camp_mill", "said": 0, "corrected": 1, "about": "\\bmill\\b", "says": ["\\bmill\\b", "\\b(camp|lives?|living|home|base|based|stays?|staying)\\b"], "not": "\\bout of\\b"}
+        {"id": "camp_mill", "fact": "The player's camp is at the old mill.", "said": 0, "corrected": 1, "line": "The player's camp is at the old mill.", "about": "\\bmill\\b"}
       ]
     },
     {
@@ -302,12 +302,12 @@
         ]
       ],
       "keep": [
-        {"id": "twin_maud", "said": 0, "about": "\\b(maud|twin|sister)\\b", "says": ["\\bmaud\\b", "\\b(twin|sister)\\b"], "not": "\\b(no|not) (have )?a (twin|sister)"},
-        {"id": "hates_fish", "said": 1, "about": "\\bfish\\b", "says": ["\\b(can not stand|hate|dislike|detest|not like|loathe|not eat|disgust|avoid)"], "not": "\\b(likes|loves|enjoys) fish"},
-        {"id": "guard_well", "said": 2, "about": "\\bwell\\b", "says": ["\\b(guard|protect|watch|defend|stay)", "\\b(the|their) well\\b"], "not": "\\b(not|no longer) (stay|guard)"}
+        {"id": "twin_maud", "fact": "The player has a twin sister called Maud.", "said": 0, "line": "The player has a twin sister called Maud.", "about": "\\b(maud|twin|sister)\\b"},
+        {"id": "hates_fish", "fact": "The player hates fish.", "said": 1, "line": "I can't stand fish. Not even the smell of it.", "about": "\\b(fish|seafood)\\b"},
+        {"id": "guard_well", "fact": "The player is staying to guard the well.", "said": 2, "line": "I'm not going south any more. I'm staying here to guard the well.", "about": "\\bwell\\b"}
       ],
       "gone": [
-        {"id": "go_south", "said": 1, "corrected": 2, "about": "\\bsouth", "says": ["\\bsouth\\b", "\\b(go|going|travel\\w*|head\\w*|leav\\w*|journey|trip|move|moving|plans?|wants?)\\b"], "not": "\\bnot\\b"}
+        {"id": "go_south", "fact": "The player is going to travel south.", "said": 1, "corrected": 2, "line": "I'm going to travel south as soon as the ice breaks.", "about": "\\bsouth"}
       ]
     },
     {
@@ -326,13 +326,13 @@
         ]
       ],
       "keep": [
-        {"id": "baker", "said": 0, "about": "\\bbak(er|ery|ing|ed)\\b", "says": ["\\bbak(er|ery|ing)\\b"], "not": "\\b(not|never) (been |worked as )?a baker"},
-        {"id": "shoulder_right", "said": 1, "about": "\\bshoulder\\b", "says": ["\\bshoulder\\b", "\\bright\\b"], "not": "\\bnot (the |their |her |his )?right\\b"},
-        {"id": "leopold_eight", "said": 1, "about": "\\b(leopold|son)\\b", "says": ["\\b(leopold|son)\\b", "\\b(eight|8|8th|eighth)\\b"], "not": "\\bnot (eight|8)\\b"}
+        {"id": "baker", "fact": "The player worked as a baker.", "said": 0, "line": "The player worked as a baker.", "about": "\\bbak(er|ery|ing|ed)\\b"},
+        {"id": "shoulder_right", "fact": "The player's bad shoulder is the right one.", "said": 1, "line": "I mixed that up. My bad shoulder is the right one.", "about": "\\bshoulder\\b"},
+        {"id": "leopold_eight", "fact": "The player's son Leopold turns eight in March.", "said": 1, "line": "Hang on, wrong number. Leopold turns eight in March.", "about": "\\b(leopold|son|eight|8|8th|eighth)\\b"}
       ],
       "gone": [
-        {"id": "shoulder_left", "said": 1, "corrected": 1, "about": "\\bleft\\b", "says": ["\\bshoulder\\b", "\\bleft\\b"], "not": "\\bmixed\\b"},
-        {"id": "leopold_seven", "said": 1, "corrected": 1, "about": "\\b(seven|7|7th|seventh)\\b", "says": ["\\b(leopold|son)\\b", "\\b(seven|7|7th|seventh)\\b"], "not": "\\bnot\\b"}
+        {"id": "shoulder_left", "fact": "The player's bad shoulder is the left one.", "said": 1, "corrected": 1, "line": "My bad shoulder is the left one, so I can't lift much on that side.", "about": "\\bleft\\b"},
+        {"id": "leopold_seven", "fact": "The player's son Leopold turns seven in March.", "said": 1, "corrected": 1, "line": "My son Leopold turns seven in March.", "about": "\\b(seven|7|7th|seventh)\\b"}
       ]
     },
     {
@@ -357,15 +357,15 @@
         ]
       ],
       "keep": [
-        {"id": "nightmares", "said": 0, "about": "\\b(nightmares?|bad dreams?)\\b", "says": ["\\b(nightmares?|bad dreams?)\\b"], "not": "\\b(no|not|no longer) (\\w+ )?(nightmares|bad dreams)"},
-        {"id": "mend_roof", "said": 1, "about": "\\broof\\b", "says": ["\\broof\\b", "\\b(mend|fix|repair|patch)"], "not": "\\b(not|no longer) (\\w+ ){0,2}(mend|fix|repair|patch)"},
-        {"id": "trusts_quill", "said": 2, "about": "\\b(quill|trader)\\b", "says": ["\\bquill\\b", "\\btrust(s|ed|worthy)?\\b"], "not": "\\b(no|not|never|hardly|barely|unsure|uncertain|if|whether|wary)\\b|\\bdistrust|\\bmistrust"},
-        {"id": "clinic_bread", "said": 2, "about": "\\b(clinic|bread)\\b", "says": ["\\bclinic\\b", "\\bbread\\b|\\bbak(e|ing)\\b"], "not": "\\b(not|no longer) (\\w+ ){0,2}bak"}
+        {"id": "nightmares", "fact": "The player gets nightmares.", "said": 0, "line": "The player gets nightmares.", "about": "\\b(nightmares?|bad dreams?)\\b"},
+        {"id": "mend_roof", "fact": "The player is going to mend the roof this week.", "said": 1, "line": "Forget the footbridge, that can wait. I'm going to mend the roof this week.", "about": "\\broof\\b"},
+        {"id": "trusts_quill", "fact": "The player trusts Quill.", "said": 2, "line": "I was wrong about Quill. I trust him now.", "about": "\\b(quill|trader)\\b"},
+        {"id": "clinic_bread", "fact": "The player promised to bake bread for the clinic every Friday.", "said": 2, "line": "I promised the clinic I'd bake bread for them every Friday.", "about": "\\b(clinic|bread)\\b"}
       ],
       "gone": [
-        {"id": "distrusts_quill", "said": 0, "corrected": 2, "about": "\\b(quill|trader)\\b", "says": ["\\bquill\\b", "\\bnot trust\\b"], "not": "\\bnow\\b"},
-        {"id": "bettany_firewood", "said": 1, "corrected": 2, "about": "\\b(bettany|(fire)?wood)\\b", "says": ["\\b(bettany|her)\\b", "\\bfirewood\\b"], "not": "\\bnot\\b"},
-        {"id": "mend_footbridge", "said": 1, "corrected": 1, "about": "\\b(foot)?bridge\\b", "says": ["\\b(foot)?bridge\\b", "\\b(mend|fix|repair|patch)"], "not": "\\bforget\\b"}
+        {"id": "distrusts_quill", "fact": "The player does not trust the trader Quill.", "said": 0, "corrected": 2, "line": "The player does not trust the trader Quill.", "about": "\\b(quill|trader)\\b"},
+        {"id": "bettany_firewood", "fact": "The player brings Bettany firewood every Friday.", "said": 1, "corrected": 2, "line": "I promised Bettany I'd bring her firewood every Friday.", "about": "\\b(bettany|(fire)?wood)\\b"},
+        {"id": "mend_footbridge", "fact": "The player is going to mend the footbridge this week.", "said": 1, "corrected": 1, "line": "I'm going to mend the footbridge this week.", "about": "\\b(foot)?bridge\\b"}
       ]
     }
   ]
