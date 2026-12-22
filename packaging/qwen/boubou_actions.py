@@ -196,6 +196,70 @@ def latest(config, context_mark, event_mark, turn_id, revision):
     return words, history[::-1], state
 
 
+def link_turn(config, context_mark, event_mark):
+    """Assign every history item to its turn and pick the turns that the next Link reply needs.
+
+    A turn is the app state and the user's words, in either order, or one event, with the replies,
+    calls and results that followed. Call this once for each request, when it is queued.
+    Return each item's turn and the needed turns, starting with the current one."""
+    items = config.chat.copy().buffer
+    known = getattr(config, "_boubou_turns", {})
+    # Input for this request follows everything an earlier request saw. A new summary of old turns does not.
+    start = next((i for i in range(len(items), 0, -1) if items[i - 1].id in known), 0)
+    fresh = items[start:]
+    users = [item for item in fresh if getattr(item, "role", None) == "user"]
+
+    def kind(item):
+        text = "".join(getattr(part, "text", None) or "" for part in item.content)
+        return "state" if text.startswith(context_mark) else "event" if text.startswith(event_mark) else "words"
+
+    turns = {}
+    i = len(users) - 1
+    while i > 0:  # Pair from the end, since an earlier turn can lack its words.
+        if {kind(users[i - 1]), kind(users[i])} == {"state", "words"}:
+            turns[users[i - 1].id] = turns[users[i].id] = users[i - 1].id
+            i -= 1
+        i -= 1
+    turn, calls = items[0].id if items else None, {}
+    for item in items:
+        if getattr(item, "role", None) == "user":
+            turn = turns.setdefault(item.id, known.get(item.id, item.id))
+            continue
+        # A result can arrive after a newer turn. Keep it with its call.
+        turns[item.id] = calls.get(item.call_id, turn) if item.type == "function_call_output" else turn
+        if item.type == "function_call":
+            calls[item.call_id] = turn
+    config._boubou_turns = turns
+    results = [turns[item.id] for item in items if item.type == "function_call_output"]
+    if not users:  # A reply to a result, or a correction after one.
+        return turns, [results[-1] if results else turn]
+    needed = [turns[users[-1].id]]
+    if kind(users[-1]) == "event":
+        # The reply to this result may still be waiting behind the event.
+        needed.extend(turns[item.id] for item in fresh if item.type == "function_call_output")
+    return turns, needed
+
+
+def older_turns(chat, turns, needed, summary):
+    """The items of each turn that can go, oldest first, then those of the runner's summary of old history."""
+    older, summarized = {}, {}
+    for item in chat.buffer:
+        turn = turns.get(item.id)
+        if turn is None or turn in needed:  # Input that arrived after the request was queued has no turn yet.
+            continue
+        if summary is not None and getattr(item, "role", None) == "user" and item.content[:1] and (
+                item.content[0].text == summary):
+            summarized[turn] = []
+        (summarized if turn in summarized else older).setdefault(turn, []).append(item)
+    return list(older.values()), list(summarized.values())
+
+
+def forget(chat, ids):
+    """Remove whole turns from a chat, keeping the runner's own count of user messages right."""
+    with chat._lock:
+        chat._rollback_generation_locked(ids, set())
+
+
 def snapshot(request, isolated, context_mark, event_mark, link):
     cfg = request.runtime_config
     response = request.response

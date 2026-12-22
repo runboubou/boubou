@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import signal
 import socket
 import sys
@@ -833,6 +834,250 @@ class Context(Fixture):
                 else:
                     self.assertEqual(self.posts("/v1/responses")[-1]["max_output_tokens"], limit or 8192 - tokens)
         self.assertEqual(count.call_count, 5)
+
+    def link_items(self, *items):
+        """Add input under client IDs, as the Rust host does. Return the IDs."""
+        ids = []
+        for item in items:
+            self.added = getattr(self, "added", 0) + 1
+            ids.append(f"i{self.added}")
+            item = self.user(item) if isinstance(item, str) else item
+            self.accept("conversation.item.create", "conversation.item.created", item={**item, "id": ids[-1]})
+        return ids
+
+    def link_reply(self, expected="completed", counts=None, **response):
+        """Ask for a Link reply. Return the request that reached the model as text, or None after an overflow."""
+        counted, sent = len(self.posts("/v1/responses/input_tokens")), len(self.replies())
+        self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none", **response})
+        done = self.events()[-1].response
+        counted = self.posts("/v1/responses/input_tokens")[counted:]
+        if counts is not None:
+            self.assertEqual(len(counted), counts)
+        if expected == "input_too_long":
+            self.assertEqual((done.status, done.output, done.status_details.error.type), ("failed", [], expected))
+            self.assertEqual(len(self.replies()), sent)
+            return None
+        self.assertEqual(done.status, expected)
+        self.call = next((item.call_id for item in done.output if item.type == "function_call"), None)
+        generated = self.replies()[-1]
+        # The model gets the request that was counted last.
+        self.assertEqual(counted[-1], {key: value for key, value in generated.items()
+                                       if key not in ("stream", "temperature", "max_output_tokens")})
+        return json.dumps(generated["input"], ensure_ascii=False)
+
+    def replies(self):
+        """The generation requests, without the warm-up and history summaries."""
+        return [body for body in self.posts("/v1/responses") if body.get("stream")]
+
+    def link_history(self):
+        return [item.id for item in self.state.runtime_config.chat.copy().buffer]
+
+    STATE, EVENT = cuda.voice.CONTEXT_MARK, cuda.voice.EVENT_MARK
+
+    def test_link_drops_the_oldest_whole_turns_when_a_request_does_not_fit(self):
+        for spoken in (False, True):  # Reviewed speech puts the words before the state.
+            with self.subTest(spoken=spoken):
+                self.connect(link=True, instructions="Guide the user.")
+                self.state.runtime_config.chat.size = 30  # The runner's own default.
+                cuts = first = 0
+                for i in range(40):
+                    turn = (f"{self.STATE} state<{i}> " + "x" * 600, f"words<{i}>")
+                    self.link_items(*(reversed(turn) if spoken else turn))
+                    sent = self.link_reply()
+                    states, words = ([int(n) for n in re.findall(name + r"<(\d+)>", sent)]
+                                     for name in ("state", "words"))
+                    self.assertEqual(states, words)
+                    self.assertEqual(words, list(range(words[0], i + 1)))
+                    self.assertIn("Guide the user.", sent)
+                    cuts, first = cuts + (words[0] != first), words[0]
+                    users = [item for item in self.state.runtime_config.chat.buffer if item.type == "message"
+                             and item.role == "user"]
+                    self.assertEqual(len(users), 2 * len(words))
+                # Each cut leaves room for more than one turn.
+                self.assertGreater(cuts, 1)
+                self.assertLess(cuts, 20)
+                self.assertEqual(len(self.posts("/v1/responses/input_tokens")), 40 + cuts)
+
+    def test_link_forgets_only_a_turn_that_cannot_fit(self):
+        self.connect(link=True)
+        self.link_items(f"{self.STATE} old state", "Old words")
+        self.link_reply()
+        before = self.link_history()
+        big = "y" * 9000
+        for turn in ((f"{self.STATE} {big}", "What now?"), ("What now?", f"{self.STATE} {big}"),
+                     (f"{self.STATE} now", big), (f"{self.EVENT} bell {big}",)):
+            with self.subTest(turn=[text[:20] for text in turn]):
+                self.link_items(*turn)
+                self.link_reply("input_too_long", counts=2)
+                self.assertEqual(self.link_history(), before)
+                self.assertFalse(self.state.in_response or self.state.response_pending)
+        self.link_items(f"{self.STATE} new state", "New words")
+        sent = self.link_reply(counts=1)
+        for text in ("old state", "Old words", "new state", "New words"):
+            self.assertIn(text, sent)
+        self.assertNotIn("yyy", sent)
+
+    def test_link_does_not_keep_an_unanswered_turn(self):
+        self.connect(link=True)
+        # The user moved on before the first reply, so two turns wait in a row.
+        self.link_items(f"{self.STATE} first " + "y" * 9000, "First words")
+        self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+        self.prompts.get_nowait()
+        self.service.finish_response(self.session, status="cancelled", reason="client_cancelled")
+        ids = self.link_items(f"{self.STATE} second", "Second words")
+        sent = self.link_reply(counts=2)
+        self.assertNotIn("First words", sent)
+        self.assertIn("second", sent)
+        self.assertEqual(self.link_history()[:2], ids)
+        # The first turn never got as far as a request.
+        self.link_items(f"{self.STATE} third " + "y" * 9000, "Third words")
+        ids = self.link_items(f"{self.STATE} fourth", "Fourth words")
+        self.assertNotIn("Third words", self.link_reply())
+        self.assertEqual(self.link_history()[:2], ids)
+        turns = self.state.runtime_config._boubou_turns
+        self.assertEqual([turns[item] for item in ids], [ids[0]] * 2)
+
+    TOOL = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
+
+    def link_call(self):
+        """An old turn, then a turn whose reply is a call. Return the old and current IDs."""
+        self.connect("limited", link=True)
+        old = self.link_items(f"{self.STATE} old " + "x" * 4000, "Old words")
+        self.link_reply()
+        asked = self.link_items(f"{self.STATE} port", "Follow me")
+        self.link_reply(tools=[self.TOOL], tool_choice="auto")
+        return old, asked
+
+    def output(self, text):
+        return {"type": "function_call_output", "call_id": self.call, "output": text}
+
+    def test_link_keeps_a_call_with_a_result_that_waits_for_its_reply(self):
+        old, asked = self.link_call()
+        result = self.link_items(self.output("refused " + "z" * 4500))
+        # The reply to the result comes after the reply to an event.
+        event, = self.link_items(f"{self.EVENT} bell " + "b" * 1500)
+        for request in ("event", "result"):
+            with self.subTest(request=request):
+                sent = self.link_reply()
+                for text in ("port", "Follow me", "refused", "bell"):
+                    self.assertIn(text, sent)
+                self.assertNotIn("Old words", sent)
+        needed = cuda.voice.actions.link_turn(self.state.runtime_config, self.STATE, self.EVENT)[1]
+        self.assertEqual(needed, asked[:1])
+        history = self.link_history()
+        self.assertFalse(set(old) & set(history))
+        self.assertLessEqual({*asked, *result, event}, set(history))
+        # A result that cannot fit takes its whole turn with it, so no request is left to repeat.
+        old, asked = self.link_call()
+        before = self.link_history()
+        self.link_items(self.output("done " + "z" * 9000))
+        self.link_reply("input_too_long")
+        self.assertEqual(self.link_history(), before[:before.index(asked[0])])
+
+    def test_link_drops_a_call_with_a_result_that_came_after_a_newer_turn(self):
+        self.link_call()
+        words = self.link_items(f"{self.STATE} newer " + "n" * 3000, "Newer words")
+        self.link_items(self.output("done " + "z" * 5000))
+        sent = self.link_reply()
+        self.assertIn("Newer words", sent)
+        for text in ("Follow me", "done zz", "function_call", "context, not said by the user] {"):
+            self.assertNotIn(text, sent)
+        self.assertEqual(self.link_history()[:2], words)
+        self.assertFalse({"function_call", "function_call_output"} & {
+            item.type for item in self.state.runtime_config.chat.buffer})
+
+    def test_link_fits_the_request_that_a_decision_selected(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.9, 0)
+        self.connect("action", load=Mock(return_value=decider), link=True)
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        self.link_items(f"{self.STATE} old " + "x" * 7000, "Old words")
+        self.link_reply()
+        self.link_items(f"{self.STATE} port", "Follow me")
+        self.accept("response.create", "response.created", response={"tools": [self.TOOL], "tool_choice": "auto"})
+        self.assertEqual(self.events()[-1].response.output[0].type, "function_call")
+        self.assertEqual(decider.score.call_args.args[:3], ("Follow me", [("user", "Old words")], "port"))
+        generated = self.posts("/v1/responses")[-1]
+        self.assertIn("json_schema", generated)
+        self.assertNotIn("Old words", json.dumps(generated))
+        self.assertIn("port", json.dumps(generated))
+
+    def test_link_changes_no_history_after_a_cancel_or_a_failed_count(self):
+        for stop in ("cancel", "fail"):
+            with self.subTest(stop):
+                self.connect(link=True)
+                self.link_items(f"{self.STATE} old " + "x" * 4500, "Old words")
+                self.link_reply()
+                self.link_items(f"{self.STATE} new " + "y" * 4500, "New words")
+                before = self.link_history()
+                count, calls = self.model.client.count_tokens, []
+
+                def interrupted(**request):
+                    calls.append(count(**request))
+                    if len(calls) == 2:
+                        if stop == "fail":
+                            raise RuntimeError("PRIVATE")
+                        self.unit.cancel_scope.cancel()
+                    return calls[-1]
+
+                with patch.object(self.model.client, "count_tokens", side_effect=interrupted):
+                    self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+                    *_, end = self.model.process(self.prompts.get_nowait())
+                list(self.speaker.process(end))
+                self.service.finish_response(self.session)
+                self.assertGreater(calls[0], 8192 - 256)
+                self.assertLess(calls[1], 8192 - 256)
+                self.assertNotIn("too long", str(end.error))
+                self.assertFalse(getattr(end, "_boubou_context_overflow", False))
+                self.assertEqual(self.link_history(), before)
+                self.link_items(f"{self.STATE} next", "Next words")
+                self.assertIn("Next words", self.link_reply())
+
+    def test_link_keeps_a_history_summary_longest_and_counts_few_requests(self):
+        from openai.types.realtime.conversation_item import RealtimeConversationItemUserMessage
+        from speech_to_speech.LLM.chat import CompactionResult
+
+        self.connect(link=True)
+        for i in range(31):  # The runner summarizes after 30 user messages.
+            last = self.link_items(f"{self.EVENT} bell<{i}> " + "b" * 100)
+            self.link_reply()
+        chat = self.state.runtime_config.chat
+        self.finish_summary(chat)
+        self.assertEqual(chat.buffer[0].content[0].text, "asked")
+        # The new summary is no input for the next request.
+        needed = cuda.voice.actions.link_turn(self.state.runtime_config, self.STATE, self.EVENT)[1]
+        self.assertEqual(needed, last)
+        ids = self.link_items(f"{self.STATE} port " + "y" * 7250, "Which bell?")
+        sent = self.link_reply()
+        self.assertIn('"asked"', sent)
+        self.assertNotIn("bell<", sent)
+        self.assertEqual([item.id for item in chat.buffer if item.id in ids], ids)
+
+        # The estimate and then every halving can fail. 60 user messages are the most the runner keeps.
+        self.connect(link=True)
+        self.state.runtime_config.chat.size = 30
+        for i in range(59):
+            self.link_items(f"{self.EVENT} bell<{i}>")
+        ids = self.link_items(f"{self.EVENT} last")
+        with patch.object(self.model.client, "count_tokens", return_value=8192) as count:
+            self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+            self.assertEqual(self.events()[-1].response.status_details.error.type, "input_too_long")
+        self.assertLessEqual(count.call_count, 8)
+        self.assertEqual(len(self.link_history()), 59)
+        self.assertNotIn(ids[0], self.link_history())
+
+    def test_link_ask_never_changes_the_history(self):
+        self.connect(link=True)
+        self.link_items(f"{self.STATE} port", "Words")
+        self.link_reply()
+        before = self.link_history()
+        ask = {"conversation": "none", "output_modalities": ["text"], "instructions": "Summarize."}
+        self.link_reply("input_too_long", counts=1, input=[self.user("y" * 9000)], **ask)
+        self.assertNotIn("port", self.link_reply(counts=1, input=[self.user("Notes")], **ask))
+        self.assertEqual(self.link_history(), before)
 
     def finished(self, status, limit):
         """End the queued reply, whose request must carry `limit`, and return its output."""
