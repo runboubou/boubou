@@ -1,6 +1,8 @@
 use super::*;
 use Decision::{Deny, Remember, UntilExit};
 
+// Removing an approval waits only a moment for the lock, so the tests that do it run alone.
+
 fn disconnected(socket: &mut Page<impl Read + Write>) {
     use tungstenite::{Error, error::ProtocolError};
     match socket.read().unwrap_err() {
@@ -19,6 +21,9 @@ fn disconnected(socket: &mut Page<impl Read + Write>) {
 
 #[test]
 fn withdrawing_either_lifetime_closes_both_idle_sockets_and_frees_the_model() {
+    if crate::test_support::passed_alone() {
+        return;
+    }
     for encrypted in [false, true] {
         for lifetime in [UntilExit, Remember] {
             let cache = cache();
@@ -61,6 +66,9 @@ fn withdrawing_either_lifetime_closes_both_idle_sockets_and_frees_the_model() {
 
 #[test]
 fn a_queued_answer_cannot_attach_after_local_or_shared_withdrawal() {
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let cache = cache();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -107,6 +115,9 @@ fn a_queued_answer_cannot_attach_after_local_or_shared_withdrawal() {
 
 #[test]
 fn revoking_a_robot_does_not_interrupt_a_key_holder_or_phone_at_the_same_address() {
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let cache = cache();
     let (door, link) = lan(&cache, offers(model_server()), false);
     remember_both(&door.approvals);
@@ -129,6 +140,9 @@ fn revoking_a_robot_does_not_interrupt_a_key_holder_or_phone_at_the_same_address
 
 #[test]
 fn a_failed_removal_withdraws_local_access_and_preserves_the_file_for_retry() {
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let cache = cache();
     let (door, link) = lan(&cache, offers(model_server()), false);
     remember_both(&door.approvals);
@@ -180,6 +194,9 @@ fn removing_an_approval_never_overwrites_a_file_in_place_of_the_lock() {
 
 #[test]
 fn shared_cache_revocation_interrupts_a_blocked_relay() {
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let cache = cache();
     let approvals = Approvals::load(&cache);
     let grant = approvals.record(WSS, Remember, || true).unwrap();
@@ -234,6 +251,9 @@ fn shared_cache_revocation_interrupts_a_blocked_relay() {
 
 #[test]
 fn shared_cache_removals_reach_running_relays_and_preserve_concurrent_grants() {
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let cache = cache();
     let first = Approvals::load(&cache);
     remember_both(&first);
@@ -256,6 +276,9 @@ fn shared_cache_removals_reach_running_relays_and_preserve_concurrent_grants() {
 
 #[test]
 fn replacing_a_saved_approval_retires_the_previous_session_and_menu_selection() {
+    if crate::test_support::passed_alone() {
+        return;
+    }
     for version_one in [false, true] {
         let cache = cache();
         if version_one {
@@ -301,6 +324,9 @@ fn manage(door: &Door, keys: &[u8]) -> String {
 
 #[test]
 fn list_numbers_keep_the_displayed_address_transport_and_lifetime() {
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let cache = cache();
     let (door, _) = lan(&cache, offers(model_server()), false);
     door.approvals.record(WS, UntilExit, || true).unwrap();
@@ -347,6 +373,9 @@ fn list_numbers_keep_the_displayed_address_transport_and_lifetime() {
 
 #[test]
 fn a_damaged_file_cannot_be_overwritten_to_revoke_a_live_approval() {
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let cache = cache();
     let (door, link) = lan(&cache, offers(model_server()), false);
     remember_both(&door.approvals);
