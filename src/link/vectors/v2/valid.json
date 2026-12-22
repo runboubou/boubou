@@ -37,5 +37,7 @@
   {"v": 2, "e": "k3h9x0qa", "s": 7, "t": "delivery", "b": "m2p7r4tz", "turn": "b1", "gen": 0, "say": 6, "status": "completed"},
   {"v": 2, "e": "k3h9x0qa", "s": 9, "t": "delivery", "b": "m2p7r4tz", "turn": "g2", "gen": 1, "say": 8, "status": "text_only"},
   {"v": 2, "e": "k3h9x0qa", "s": 12, "t": "delivery", "b": "m2p7r4tz", "turn": "g3", "gen": 2, "say": 10, "status": "interrupted"},
-  {"v": 2, "e": "k3h9x0qa", "s": 14, "t": "delivery", "b": "m2p7r4tz", "turn": "g4", "gen": 3, "say": 13, "status": "failed"}
+  {"v": 2, "e": "k3h9x0qa", "s": 14, "t": "delivery", "b": "m2p7r4tz", "turn": "g4", "gen": 3, "say": 13, "status": "failed"},
+  {"v": 2, "e": "k3h9x0qa", "s": 8, "t": "status", "gen": 1, "ack": 7, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "offered": [{"name": "book", "parameter": "seat", "values": ["aisle"]}]}},
+  {"v": 2, "e": "k3h9x0qa", "s": 8, "t": "status", "gen": 1, "ack": 7, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "offered": []}}
 ]

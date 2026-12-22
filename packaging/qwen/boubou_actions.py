@@ -507,9 +507,17 @@ def parse(text, tools, choice):
     return item
 
 
-def limit(config, response):
+# Default room for a Realtime reply and the local constrained decoder's output budget.
+REPLY_TOKENS = 256
+
+
+def requested_tokens(config, response):
     requested = getattr(response, "max_output_tokens", None) or getattr(config.session, "max_output_tokens", None)
-    return min(requested, 256) if type(requested) is int and requested > 0 else 256
+    return requested if type(requested) is int and requested > 0 else None
+
+
+def limit(config, response):
+    return min(requested_tokens(config, response) or REPLY_TOKENS, REPLY_TOKENS)
 
 
 def _speech_deltas(events):
@@ -694,11 +702,6 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
     return (yield from generate(chat, original, turn, options, **kwargs))
 
 
-# Reply tokens to keep free when neither the response nor the session sets a number,
-# the same default as a forced call's cap and the runner's audio replies.
-REPLY_TOKENS = 256
-
-
 def preview(model, chat, config, response, isolated, selected=None):
     """The request responses() would send for chat, without its generation settings, and the reply
     tokens to keep free.
@@ -721,8 +724,7 @@ def preview(model, chat, config, response, isolated, selected=None):
         request.update(input=items, **model._build_optional_kwargs([], "none"))
     else:
         request.update(input=items, **model._build_optional_kwargs(list(fields.get("tools", session.tools)), choice))
-    requested = getattr(response, "max_output_tokens", None) or getattr(session, "max_output_tokens", None)
-    return request, requested if type(requested) is int and requested > 0 else REPLY_TOKENS
+    return request, requested_tokens(config, response) or REPLY_TOKENS
 
 
 def mlx_keys(tokenizer, tools, choice):
@@ -815,7 +817,7 @@ def _check_mlx_blocks(text, calls, lm):
         raise ValueError("Invalid native tool block") from None
 
 
-def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, config, response):
+def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, config, response, *, check_context=None):
     """Keep MLX on the runner's own generation lock and use its ordinary output parts."""
     from speech_to_speech.LLM import language_model as lm
     from speech_to_speech.pipeline.messages import LLMResponseChunk
@@ -872,6 +874,8 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
     prompt += prefix
     ctx.input_tokens = len(model.tokenizer.encode(prompt))
     cap = limit(config, response)
+    if check_context is not None:
+        check_context(ctx.input_tokens, cap)
     pieces, finished = [], False
     with model._generation_lock, lm.MLXLockContext(handler_name="MLX-LLM"):
         iterator = lm.mlx_stream_generate(model.model, model.tokenizer, prompt, max_tokens=cap,

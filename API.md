@@ -260,6 +260,8 @@ A `response.create` works before the first user message, for example with `instr
 
 ## Realtime tool choice
 
+Apps choose which functions to expose for each decision. BouBou preserves the requested set and validates proposals against it. There is no protocol quota on the number of functions. The size of a serialized event and the capacity of the selected model are separate constraints. See the context checks below and the [Link contract](docs/link.md#content-limit).
+
 Offer only functions the user may request. Use distinct names of 1–64 ASCII letters, digits, underscores or hyphens. Give each function an object parameter schema, including an empty one for a function with no arguments. The packaged models validate completed calls locally. Schema references must resolve inside the submitted schema.
 
 The defaults are an empty list, `tool_choice: "auto"` and `decision_model: "disabled"`. A `response.create` can replace the session tools and choice independently for one reply. Omission inherits. An empty list clears. Automatic speech replies use the session settings at the start of generation.

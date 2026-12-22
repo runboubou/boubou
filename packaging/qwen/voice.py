@@ -34,7 +34,7 @@ def local_module(name):
 actions = local_module("boubou_actions")
 
 
-class _AutomaticOverflow(Exception):
+class _ContextOverflow(Exception):
     pass
 
 
@@ -506,6 +506,7 @@ def order_replies(unit, link_line=None):
     track_finish = False
     finish_reason = None
     automatic = False
+    mlx_overflow = None
     mlx = getattr(model, "backend", None) == "mlx"
     token_limit = _public_mlx_token_limits(unit.service) if mlx and link_line is None else None
     local = (mlx or
@@ -677,22 +678,50 @@ def order_replies(unit, link_line=None):
         return (stopped.is_set() or (active is not None and active == discarded)
                 or model.cancel_scope.is_stale(model.cancel_scope.generation))
 
+    def check_mlx_context(tokens, reserve):
+        nonlocal mlx_overflow
+        # MLX converts generator errors to a generic terminal. Preserve the measured reason.
+        text = getattr(model.model, "language_model", model.model)
+        capacity = getattr(getattr(text, "args", None), "max_position_embeddings", None)
+        if type(capacity) is not int or capacity <= 0:
+            raise RuntimeError("The loaded text model did not report its context size.")
+        if message := _context_overflow((tokens, capacity), max(1, reserve)):
+            mlx_overflow = message
+            raise _ContextOverflow(message)
+
+    # Link holds an inventory outside the model. Check only the final request,
+    # after the app has narrowed it and any optional scorer has chosen its route.
+    linked_responses = link_line is not None and local and not mlx
+
     def generate_if_current(*args, **kwargs):
         # Prompt preparation can outlast the response it belongs to.
         if cancelled():
             return
         body = None
-        if automatic and "serialize_fn" not in kwargs and "request_fn" not in kwargs:
-            active_chat, _, turn, _ = args
+        if (automatic or linked_responses) and "serialize_fn" not in kwargs and "request_fn" not in kwargs:
+            active_chat, _, turn, options = args
             body, reserve = actions.preview(model, active_chat, turn.runtime_config, turn.response,
-                                            False, selected=policy)
+                                            is_out_of_band(turn.response), selected=policy)
             if cancelled():
                 return
-            result = _count_context(model, body)
+            if linked_responses and hasattr(model, "link_context"):
+                result, reserve = model.link_context(body, turn, options, policy[1], reserve)
+                # Keep the Windows handler's own streaming and speech limits.
+                body = None
+            else:
+                result = _count_context(model, body)
+                if linked_responses and policy[1] not in ("assisted", "required"):
+                    # The Linux handler drops the reply limit. Use the same budget for
+                    # admission and generation. An uncapped reply needs the default room
+                    # and gets the remaining slot.
+                    tokens, capacity = result
+                    reserve = (actions.requested_tokens(turn.runtime_config, turn.response)
+                               or max(reserve, capacity - tokens))
+                    options["max_output_tokens"] = reserve
             if cancelled():
                 return
             if message := _context_overflow(result, reserve):
-                raise _AutomaticOverflow(message)
+                raise _ContextOverflow(message)
         if cancelled():
             return
         if prepared is not None:
@@ -704,7 +733,9 @@ def order_replies(unit, link_line=None):
         if policy is not None:
             tools, choice = policy
             if mlx:
-                return (yield from actions.mlx(model, generate, tools, choice, cancelled, *args, **kwargs))
+                return (yield from actions.mlx(model, generate, tools, choice, cancelled, *args,
+                                               check_context=check_mlx_context if link_line is not None else None,
+                                               **kwargs))
             if (local or automatic) and hasattr(model, "_tool_call"):
                 return (yield from actions.responses(model, generate, tools, choice, cancelled, *args,
                                                      prepared_body=prepared.body if prepared else body, **kwargs))
@@ -720,7 +751,7 @@ def order_replies(unit, link_line=None):
         return guarded
 
     def reply(request):
-        nonlocal model_thread, policy, prepared, live_chat, track_finish, finish_reason, automatic
+        nonlocal model_thread, policy, prepared, live_chat, track_finish, finish_reason, automatic, mlx_overflow
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -790,6 +821,9 @@ def order_replies(unit, link_line=None):
                         # The Responses handler can copy raw stream errors into this event.
                         if message := getattr(provider, "private_model_error", None):
                             end.error = message
+                        if mlx_overflow:
+                            end.error = mlx_overflow
+                            end._boubou_context_overflow = True
                         start_cleanup(key)
                 else:
                     if isinstance(output, LLMResponseChunk):
@@ -798,7 +832,7 @@ def order_replies(unit, link_line=None):
                     yield output
             if end is not None and not end.error and finish_reason == "length" and not cancelled():
                 end.status, end.reason = "incomplete", "max_output_tokens"
-        except _AutomaticOverflow as exc:
+        except _ContextOverflow as exc:
             if not cancelled():
                 end = EndOfResponse(response_key=key, cancel_generation=generation,
                                     turn_id=request.turn_id, turn_revision=request.turn_revision,
@@ -815,6 +849,7 @@ def order_replies(unit, link_line=None):
                 provider.max_retries = retries
             policy = prepared = live_chat = None
             automatic = False
+            mlx_overflow = None
             model_thread = None
             model.cancel_scope = scope
         if not stopped.is_set():
@@ -900,6 +935,8 @@ def order_replies(unit, link_line=None):
             # The prompt and MLX lock are ready. Check before the lazy iterator
             # runs its first inference.
             if not model._check_stop(generation, context):
+                if link_line is not None:
+                    check_mlx_context(context.input_tokens, model.gen_kwargs["max_new_tokens"])
                 reason = None
 
                 def tracked():
@@ -938,7 +975,7 @@ def order_replies(unit, link_line=None):
     if isinstance(processor, LMOutputProcessor):
         prepare, processor.process = processor.process, track(prepare_output)
     service = getattr(unit, "service", None)
-    if service is not None and link_line is None and _counting_model(unit) is model:
+    if service is not None and (link_line is not None or _counting_model(unit) is model):
         dispatch_pipeline = service.dispatch_pipeline_event
 
         def dispatch_with_context_error(conn_id, event):
@@ -947,6 +984,9 @@ def order_replies(unit, link_line=None):
                 for emitted in events:
                     if emitted.type == "error" and emitted.error.type == "response_failed":
                         emitted.error.code, emitted.error.param = "input_too_long", "response"
+                        if link_line is not None:
+                            # The terminal receipt, unlike error, carries the response ID.
+                            service._state(conn_id).response_error_type = "input_too_long"
             return events
 
         service.dispatch_pipeline_event = dispatch_with_context_error

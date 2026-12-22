@@ -115,9 +115,11 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. BouBou ignores 
 | BouBou → `act` | `turn`, `gen`, `call` (the runner's call ID), function `name` and `args` (an object). |
 | App → `result` | `call`, `status` and an optional non-empty `reason`. A reason is required for `failed`, `refused` and `cancelled`. In v2, `done` and `failed` can include a [spoken `reply`](#an-exact-reply-to-a-result). |
 
-`state` and `facts` are flat objects with string, number or boolean values. `offered` lists up to eight tools, each name once. A string offers the matching function from `hello.tools` unchanged.
+`state` and `facts` are flat objects with string, number or boolean values. The app lists the functions for this decision in `offered`, in its chosen order, each name once. A string offers the matching function from `hello.tools` unchanged.
 
-With confirmed [decision turns](#decision-turns), a `turn`, app `status` or `event` can narrow one string argument per function. For example, `"offered":["look_up",{"name":"book","parameter":"seat","values":["aisle","window"]}]` limits `book` to those seats. Name a property under `parameters.properties` with `type: "string"` and select one or more distinct nonempty strings from its `enum`. BouBou omits the function if the property or any value is unknown. It keeps the original enum order and forwards a proposal only if the argument has an offered value. The same restriction applies to the one correction.
+With confirmed [decision turns](#decision-turns), a `turn`, app `status` or `event` can narrow one string argument per function. For example, `"offered":["look_up",{"name":"book","parameter":"seat","values":["aisle","window"]}]` limits `book` to those seats. Name a property under `parameters.properties` with `type: "string"` and select one or more distinct nonempty strings from its `enum`. BouBou omits the function if the property or any value is unknown. It keeps the original enum order and hides a `default` outside that set.
+
+A required argument must be present. An optional argument can still be omitted. BouBou never inserts a default. When the app fills in an omitted value, it must choose from the current offer. BouBou checks supplied values against the offer on both the initial call and the one correction.
 
 On macOS and Linux, press Enter in BouBou to start speaking and Enter again to send. On Windows, hold Right Ctrl and release it to send, in the console window for the developer command or in the game for the desktop app. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. On the Windows developer desktop the hold starts when BouBou matches the press to the game report. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
 
@@ -171,11 +173,23 @@ Request `"app_reply":true` in a v2 `hello`. Wait for `"app_reply":true` in the s
 {"v":2,"e":"k3h9x0qa","s":8,"t":"status","ack":7,"gen":1,"paused":false,"state":{},"offered":[],"review":{"turn":"b1","reply":"At nine."}}
 ```
 
-To let the model answer, send `"review":{"turn":"b1"}`. BouBou uses the transcript and the offers from the start of the hold. Never resubmit the words as a typed turn. Repeat the same review on heartbeats until BouBou acknowledges the first one carrying it or the turn ends. BouBou accepts it once, within five seconds of numbering the transcript. New input, cancellation, a new session or expiry invalidates the review. A missing review cannot authorize a reply or an action.
+For an ordinary review, send `"review":{"turn":"b1"}` to let the model answer with the offers from the start of the hold. If you negotiated [narrower offers](#narrow-a-held-turn-after-transcription), include the final list as well. Never resubmit the words as a typed turn. Repeat the same review on heartbeats until BouBou acknowledges the first one carrying it or the turn ends. BouBou accepts it once, within five seconds of numbering the transcript. New input, cancellation, a new session or expiry invalidates the review. A missing review cannot authorize a reply or an action.
 
 A pause can delay delivery of the transcript. If it still awaits delivery 30 seconds after key release, BouBou discards the turn and displays a retry notice. Resuming the game cannot run an expired request.
 
 Use the same [one-line limit and playback rules](#an-exact-reply-to-a-result) as a result. For an app answer, BouBou keeps the typed question out of the model conversation or removes the matching voice transcript before playback. The supplied line goes to the final subtitle and local voice, outside the model's history. No tool runs. The local mailbox and a report requested by the user can contain the question and answer.
+
+### Narrow a held turn after transcription
+
+Some choices become invalid while a user speaks. A v2 app can request `review_offers: true` with `decision_turns: true` and `app_reply: true`. Check all three confirmations on the current welcome. Older hosts can ignore this request. If a live check is essential and unconfirmed, keep those tools out of the held offer.
+
+On a confirmed turn, send the final `offered` inside `review` when asking the model to answer. The outer list is for future turns. For example, the hold offered `look_up` and `book`, but all window seats have since sold.
+
+```json
+{"v":2,"e":"k3h9x0qa","s":8,"t":"status","ack":7,"gen":1,"paused":false,"state":{},"offered":["look_up"],"review":{"turn":"b1","offered":[{"name":"book","parameter":"seat","values":["aisle"]}]}}
+```
+
+The final list can remove tools, restrict a declared string enum or reduce an existing subset of that same parameter. Link preserves the order at the start of speech. An empty list allows speech alone. Missing, unknown or expanded scope cannot start a model reply. For an exact app reply send only `turn` and `reply` in the review. Without negotiation, omit the new field and the held list stays in effect.
 
 ### Choose a tool for one turn
 
@@ -235,14 +249,13 @@ The 30-second deadline starts when BouBou handles the request. Queue time counts
 
 ### Content limit
 
-Allow **5,120 ASCII JSON characters in total** for each of the following pairs. Encode each value separately using the [compact encoding above](#files-and-encoding), then add the two lengths.
+The app owns the catalogue and decides which tools to offer. Neither mailbox version imposes a tool count or charges the entire catalogue against the model context. A catalogue of 1,000 functions with three offered sends three definitions to the model. Older hosts may still reject large messages.
 
-- `hello` charges `instructions` plus the complete `tools` array, including unselected tools.
-- `ask` charges `instructions` plus `input`.
+The transport must be able to carry the message. The selected runner must also fit the actual prompt and reply. This includes instructions, history, the current input and the tools used for generation. An isolated `ask` has its own input and no session tools. Link never silently shortens a list or switches to a different decision model.
 
-Count the string quotes, escapes, array brackets, schema keys and all other JSON punctuation inside those two values. Exclude the enclosing message, field names for the pair and line ending. For example, `"A\n\ud83d\ude00"` costs 17 characters and `[]` costs 2. Sending a different escape for the same text does not change the charge. BouBou may respell numbers and charges its own spelling, so use small integers or short decimals in tool schemas.
+Linked llama.cpp runners count the selected request at the local server before generation. The Linux runner gives an uncapped native reply the remaining context, which must hold at least 256 tokens. Windows uses its configured reply budget. MLX checks the rendered prompt against the loaded text model's reported maximum positions.
 
-This budgets one token per charged character, leaving 3,072 of the [8,192-token T1 context](https://github.com/runboubou/boubou/issues/181) for formatting, runtime rules, other inputs, history and the reply. Actual token counts depend on the model. Keep state, turns and history small too. BouBou never shortens a value to fit. An oversized hello gets `welcome.error.code` `too_long` and a one-line fix. An oversized request gets `answer` with `status` `failed` and `reason` `too_long`.
+An overflow fails the reply without proposing an action. For `ask` the failure reason is `too_long`. Reduce the input or the offers for a new decision. A failed count is a runtime error and does not establish overflow.
 
 ## Realtime mapping
 

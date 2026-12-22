@@ -1571,11 +1571,11 @@ fn only_the_latest_epoch_of_this_boot_stops_waiting() {
     assert_eq!(host.restarts, [true]);
 
     // An epoch that talked with an earlier BouBou, and one refused for another reason.
-    let mut long = hello("k3h9x0qa");
-    long["instructions"] = json!("x".repeat(CONTENT_LIMIT + 1));
+    let mut newer = hello("k3h9x0qa");
+    newer["v"] = json!(VERSION + 2);
     for lines in [
         vec![hello("k3h9x0qa"), status("k3h9x0qa", 7, 3)],
-        vec![long],
+        vec![newer],
     ] {
         let mailbox = Mailbox::new();
         let (mut game, mut host) = waiting(&mailbox);

@@ -237,6 +237,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
     # Load and exercise the bundled validator before the first tool turn.
     _validate_parameters({}, {})
     endpoint = httpx.URL(server.base_url + "/responses")
+    count_endpoint = httpx.URL(server.base_url + "/responses/input_tokens")
     warming_up = True
 
     def check_child():
@@ -252,7 +253,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
             info["request"].headers.append((b"Authorization", b"Bearer " + server.api_key.encode("ascii")))
 
     def prepare(request):
-        if (request.method != "POST" or request.url != endpoint or "target" in request.extensions
+        if (request.method != "POST" or request.url not in (endpoint, count_endpoint) or "target" in request.extensions
                 or "Authorization" in request.headers or json.loads(request.content).get("model") != "qwen"):
             raise ValueError("Expected a local Qwen Responses request")
         check_child()
@@ -327,6 +328,16 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
             checks_call_stream = True
             setup = _bind(ResponsesApiModelHandler.setup, OpenAI=client)
             warmup = _bind(ResponsesApiModelHandler.warmup, WARMUP_MAX_RETRIES=0)
+
+            def link_context(self, request, turn, options, choice, reserve):
+                # Count through the same authenticated child connection policy as generation.
+                client = self.client.with_options(timeout=5, max_retries=0)
+                tokens = client.responses.input_tokens.count(**request).input_tokens
+                if type(tokens) is not int or tokens < 0:
+                    raise ValueError("Invalid Windows model token count")
+                if choice not in ("assisted", "required"):
+                    reserve = _output_limit(turn, options)
+                return (tokens, server.context_tokens), reserve
 
             def _generate(self, active_chat, original_chat, turn, optional_kwargs, **kwargs):
                 # 1.1.0 resolves tools and tool_choice here but drops the token

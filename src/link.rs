@@ -188,6 +188,7 @@ struct Epoch {
     e: String,
     version: u64,
     hello: Hello,
+    catalogue: HashMap<String, usize>,
     welcome: Welcome,
     runner_session: Option<String>,
     talking: bool,
@@ -524,13 +525,6 @@ impl Link {
                 code: Code::UpdateBoubou,
                 fix: "Update BouBou: this version of the game's mod needs a newer one.".into(),
             })
-        } else if !fits(&hello.instructions, &hello.tools) {
-            Some(Refusal {
-                code: Code::TooLong,
-                fix: format!(
-                    "Shorten instructions and tools to {CONTENT_LIMIT} ASCII JSON characters in total."
-                ),
-            })
         } else {
             match &self.ready {
                 Ready::Refuse(refusal) => Some(refusal.clone()),
@@ -548,6 +542,7 @@ impl Link {
             decision_model: None,
             decision_turns: None,
             app_reply: None,
+            review_offers: None,
             event_reply: None,
             talk_key: None,
             tool_choice: None,
@@ -611,6 +606,12 @@ impl Link {
             #[cfg(any(windows, test))]
             staged_key_sample: None,
             decision_gate: DecisionGate::Open,
+            catalogue: hello
+                .tools
+                .iter()
+                .enumerate()
+                .map(|(i, tool)| (tool.name.clone(), i))
+                .collect(),
             hello: *hello,
             welcome,
             runner_session: None,
@@ -1104,6 +1105,7 @@ impl Epoch {
             .decision_turns
             .filter(|_| strategy == DecisionStatus::Disabled);
         self.welcome.app_reply = self.hello.app_reply;
+        self.welcome.review_offers = self.hello.review_offers.and(self.welcome.decision_turns);
         self.welcome.event_reply = self.hello.event_reply;
         self.welcome.tool_choice = self
             .hello
@@ -1574,15 +1576,14 @@ impl Epoch {
     }
 
     fn ask(&mut self, ask: Ask, now: Instant) {
-        let reason = if self.ask.is_some() || self.ask_active() {
-            Failure::Busy
-        } else if !fits(&ask.instructions, &ask.input) {
-            Failure::TooLong
+        if self.ask.is_some() || self.ask_active() {
+            self.queue(Body::Answer(Answer::Failed {
+                id: ask.id,
+                reason: Failure::Busy,
+            }));
         } else {
             self.ask = Some((ask, now + REPLY_LIMIT));
-            return;
-        };
-        self.queue(Body::Answer(Answer::Failed { id: ask.id, reason }));
+        }
     }
 
     /// Cancel once, even before response.created. Retain the request to match its terminal
@@ -1622,6 +1623,10 @@ impl Epoch {
         }
     }
 
+    fn tool(&self, name: &str) -> Option<&Tool> {
+        self.catalogue.get(name).map(|&i| &self.hello.tools[i])
+    }
+
     fn offered(&self, offers: &[Offer]) -> Vec<Offer> {
         if self.configuring()
             || self.welcome.decision_model == Some(DecisionStatus::Unavailable)
@@ -1632,7 +1637,7 @@ impl Epoch {
         offers
             .iter()
             .filter_map(|offer| {
-                let tool = self.hello.tools.iter().find(|t| t.name == offer.name())?;
+                let tool = self.tool(offer.name())?;
                 let Offer::Subset {
                     parameter, values, ..
                 } = offer
@@ -1791,7 +1796,10 @@ impl Epoch {
         }
         let hold = self.request_id();
         out.runner.push(json!({"type": HOLD, "event_id": hold}));
-        self.offer(&tools, out, now);
+        // A reviewed hold may capture a much larger upper bound than the final menu.
+        if self.welcome.review_offers.is_none() {
+            self.offer(&tools, out, now);
+        }
         self.speaking = Some(Speech {
             turn,
             r#gen: self.r#gen,
@@ -1824,6 +1832,47 @@ impl Epoch {
         });
     }
 
+    /// Keep the held order. A review may remove tools or narrow the same declared enum.
+    /// Invalid or missing scope never falls back to the full menu.
+    fn reviewed_tools(&self, held: Vec<Offer>, review: &Review) -> Option<Vec<Offer>> {
+        let Some(names) = &review.offered else {
+            return (self.welcome.review_offers.is_none() || review.reply.is_some())
+                .then_some(held);
+        };
+        self.welcome.review_offers?;
+        let selected = self.offered(names);
+        if selected.len() != names.len() {
+            return None;
+        }
+        let mut selected: HashMap<_, _> = selected.iter().map(|o| (o.name(), o)).collect();
+        let mut result = Vec::new();
+        for original in &held {
+            let Some(next) = selected.remove(original.name()) else {
+                continue;
+            };
+            if let Offer::Subset {
+                parameter, values, ..
+            } = original
+            {
+                let Offer::Subset {
+                    parameter: key,
+                    values: subset,
+                    ..
+                } = next
+                else {
+                    return None;
+                };
+                // Both lists are in declaration order.
+                let mut allowed = values.iter();
+                if parameter != key || !subset.iter().all(|v| allowed.any(|item| item == v)) {
+                    return None;
+                }
+            }
+            result.push(next.clone());
+        }
+        selected.is_empty().then_some(result)
+    }
+
     fn review(
         &mut self,
         review: Review,
@@ -1840,13 +1889,19 @@ impl Epoch {
                 .is_some_and(|(s, until)| game.ack >= s && now < until)
         {
             let speech = self.take_speech().expect("reviewed speech");
-            let next = self.answer(
-                speech.turn,
-                speech.r#gen,
-                speech.tools,
-                review.reply,
-                review.tool_choice,
-            );
+            let tools = self.reviewed_tools(speech.tools, &review);
+            if tools.is_none() {
+                out.note(format!("Rejected the reviewed offers for {}", speech.turn));
+            }
+            let next = tools.and_then(|tools| {
+                self.answer(
+                    speech.turn,
+                    speech.r#gen,
+                    tools,
+                    review.reply,
+                    review.tool_choice,
+                )
+            });
             if !matches!(next, Some(Next::Reply(_))) {
                 self.discard_transcript(speech.item.expect("transcribed speech"), out, now);
             } else if self.welcome.decision_turns.is_some() {
@@ -1864,7 +1919,7 @@ impl Epoch {
         tools
             .iter()
             .filter_map(|offer| {
-                let tool = self.hello.tools.iter().find(|t| t.name == offer.name())?;
+                let tool = self.tool(offer.name())?;
                 let mut entry = json!({
                     "type": "function",
                     "name": tool.name,
@@ -1875,7 +1930,14 @@ impl Epoch {
                     parameter, values, ..
                 } = offer
                 {
-                    entry["parameters"]["properties"][parameter]["enum"] = json!(values);
+                    let field = &mut entry["parameters"]["properties"][parameter];
+                    field["enum"] = json!(values);
+                    if let Some(property) = field.as_object_mut()
+                        && let Some(default) = property.get("default")
+                        && !values.iter().any(|choice| default == choice)
+                    {
+                        property.remove("default");
+                    }
                 }
                 Some(entry)
             })
@@ -2361,7 +2423,12 @@ impl Epoch {
                 out.note(format!(
                     "The runner rejected response.create for the {purpose}."
                 ));
-                self.done(response, "failed", out, now);
+                let status = if event["error"]["code"] == "input_too_long" {
+                    "input_too_long"
+                } else {
+                    "failed"
+                };
+                self.done(response, status, out, now);
             } else {
                 out.note("The runner reported an error.".into());
             }
@@ -2393,6 +2460,13 @@ impl Epoch {
                         "The runner ended the {purpose} with status {status}."
                     ));
                 }
+                let status = if status == "failed"
+                    && event["response"]["status_details"]["error"]["type"] == "input_too_long"
+                {
+                    "input_too_long"
+                } else {
+                    status
+                };
                 self.done(response, status, out, now);
             }
             return None;
@@ -2499,6 +2573,10 @@ impl Epoch {
             let answer = match status {
                 "completed" => Answer::Done { id, text },
                 "cancelled" => Answer::Cancelled { id },
+                "input_too_long" => Answer::Failed {
+                    id,
+                    reason: Failure::TooLong,
+                },
                 _ => Answer::Failed {
                     id,
                     reason: Failure::Error,
@@ -2560,7 +2638,11 @@ impl Epoch {
         let mut left = Some(reply);
         if let Some((call, name, arguments)) = calls.next() {
             let reply = left.take().expect("the reply is still open");
-            let offer = reply.tools.iter().find(|offer| offer.name() == name);
+            let offer = reply
+                .tools
+                .iter()
+                .find(|offer| offer.name() == name)
+                .zip(self.tool(&name));
             match (offer, serde_json::from_str(&arguments)) {
                 _ if ambiguous => {
                     self.output(&call, "refused: ambiguous call ID", out, now);
@@ -2574,7 +2656,7 @@ impl Epoch {
                         self.refused(reply);
                     }
                 }
-                (Some(offer), Ok(Value::Object(args))) if !offer.allows(&args) => {
+                (Some((offer, tool)), Ok(Value::Object(args))) if !offer.allows(tool, &args) => {
                     self.output(&call, "refused: value was not offered", out, now);
                     self.refused(reply);
                 }

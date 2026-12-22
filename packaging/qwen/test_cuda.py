@@ -681,7 +681,7 @@ class Context(Fixture):
                 self.assertEqual(model.client.context_tokens(), context)
                 model.cleanup()
 
-    def connect(self, mode="context", load=None, instructions=None, tracker=None):
+    def connect(self, mode="context", load=None, instructions=None, tracker=None, *, link=False):
         from queue import Queue
         from threading import Event
         from unittest.mock import AsyncMock, Mock
@@ -710,11 +710,12 @@ class Context(Fixture):
         self.processor = LMOutputProcessor(Event(), generated, sentences, setup_kwargs={"speculative_turns": tracker})
         self.unit = SimpleNamespace(service=self.service, handlers=[self.model, self.processor, self.speaker],
                                     text_prompt_queue=prompts, cancel_scope=scope)
-        cuda.voice.order_replies(self.unit)
+        cuda.voice.order_replies(self.unit, SimpleNamespace(get=lambda: None) if link else None)
         self.prompts, self.wire = prompts, AsyncMock()
         self.unit.session = SimpleNamespace(session_id=self.session, transport=self.wire, released_at=None)
         negotiate = cuda.voice.actions.negotiate(websocket_router._dispatch_client_event, load or Mock())
-        self.route = cuda.voice._order_preparations(cuda.voice.keep_startup_voice(cuda.voice.fit_context(negotiate)))
+        self.route = negotiate if link else cuda.voice._order_preparations(
+            cuda.voice.keep_startup_voice(cuda.voice.fit_context(negotiate)))
 
     def send(self, kind, **fields):
         """Dispatch one client event and return the events sent back."""
@@ -780,6 +781,29 @@ class Context(Fixture):
         from speech_to_speech.pipeline.events import TranscriptionCompletedEvent
 
         self.service.dispatch_pipeline_event(self.session, TranscriptionCompletedEvent(transcript=text))
+
+    def test_link_checks_the_selected_request_and_recovers_after_an_overflow(self):
+        self.connect(link=True)
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Where?"))
+        with patch.object(self.model.client, "count_tokens", return_value=8192) as count, \
+             patch.object(self.model.client, "context_tokens", return_value=8192):
+            for tokens, limit, expected in [(7936, 257, "failed"), (7937, None, "failed"), (7935, 257, "completed"),
+                                            (7936, None, "completed"), (7600, None, "completed")]:
+                count.return_value = tokens
+                response = {"tools": [], "tool_choice": "none"}
+                if limit is not None:
+                    response["max_output_tokens"] = limit
+                self.accept("response.create", "response.created", response=response)
+                events = self.events()
+                done = next(e.response for e in events if e.type == "response.done")
+                self.assertEqual(done.status, expected)
+                if expected == "failed":
+                    self.assertFalse(done.output)
+                    self.assertEqual(done.status_details.error.type, "input_too_long")
+                    self.assertEqual(len(self.posts("/v1/responses")), 1)  # Warm-up only.
+                else:
+                    self.assertEqual(self.posts("/v1/responses")[-1]["max_output_tokens"], limit or 8192 - tokens)
+        self.assertEqual(count.call_count, 5)
 
     def test_automatic_boundaries_and_same_connection_recovery(self):
         self.connect()
