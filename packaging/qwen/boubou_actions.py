@@ -224,7 +224,7 @@ def snapshot(request, isolated, context_mark, event_mark, link):
     request._boubou_action = tools, choice, decider, current, cfg.session.max_output_tokens
 
 
-def resolve(request):
+def resolve(request, cancelled=lambda: False):
     """Run on the ordered model worker, after cancellation and before building the prompt."""
     tools, choice, reference, current, requested = request._boubou_action
     del request._boubou_action
@@ -234,7 +234,7 @@ def resolve(request):
         tools = [value(t) for t in tools]
         if decider is None:
             raise RuntimeError("Decision model unavailable")
-        probability, preferred = decider.score(words, history, state, tools)
+        probability, preferred = decider.score(words, history, state, tools, cancelled)
         if probability < decider.threshold:
             tools, choice = [], "none"
         else:

@@ -299,11 +299,25 @@ class Decisions(unittest.TestCase):
         model = self.decider()  # The best option is in the last batch.
         tools = [dict(TALK, name=f"t{i}") for i in range(65)]
         with patch.object(model, "_logits", wraps=model._logits) as batches:
-            probability, best = model._score("Start.", [], {}, tools, time.monotonic() + 30)
+            probability, best = model._score("Start.", [], {}, tools, time.monotonic() + 30, lambda: False)
         self.assertGreater(batches.call_count, 1)
         self.assertEqual(best, 64)
         expected = torch.tensor([64 / 65] * 65 + [128 / 65]).softmax(0)
         self.assertAlmostEqual(probability, 1 - expected[0].item())
+
+    def test_a_cancelled_score_stops_after_the_current_batch(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Lock
+
+        model = self.decider()
+        tools = [dict(TALK, name=f"t{i}") for i in range(65)]
+        with (ThreadPoolExecutor(max_workers=1) as model.worker,
+              patch.object(model, "_logits", wraps=model._logits) as batches):
+            model.gate = Lock()
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                model.score("Start.", [], {}, tools, lambda: batches.called)
+        batches.assert_called_once()
+        self.assertFalse(model.gate.locked())
 
     def test_a_long_description_names_the_tool_and_the_limit(self):
         import time
@@ -314,7 +328,7 @@ class Decisions(unittest.TestCase):
             ids=[1] * 65 if text.startswith(" lookup:") else encode(text).ids)
         tools = [TALK, dict(LOOKUP, description="PRIVATE")]
         with self.assertRaises(ValueError) as raised:
-            model._score("Start.", [], {}, tools, time.monotonic() + 30)
+            model._score("Start.", [], {}, tools, time.monotonic() + 30, lambda: False)
         self.assertEqual(str(raised.exception), 'The name and description of the tool "lookup" take 65 tokens, but '
                          "the decision model reads at most 64. Shorten the description.")
 

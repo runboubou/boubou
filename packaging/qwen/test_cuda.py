@@ -1096,6 +1096,7 @@ class Context(Fixture):
         self.assertEqual(self.events()[-1].response.status, "completed")
 
     def test_automatic_cancel_during_score_skips_count_and_recovers(self):
+        import time
         from concurrent.futures import ThreadPoolExecutor
         from queue import Queue
         from threading import Event
@@ -1113,24 +1114,26 @@ class Context(Fixture):
         self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [tool]})
         self.automatic("Follow")
         request = self.prompts.get_nowait()
-        entered, release = Event(), Event()
+        entered, stopped = Event(), Event()
 
         def score(*args):
+            cancelled = args[-1]
+            self.assertFalse(cancelled())
             entered.set()
-            if not release.wait(5):
-                raise AssertionError("score timed out")
-            return 0.9, 0
+            for _ in range(60):
+                if cancelled():
+                    stopped.set()
+                    raise RuntimeError("Decision cancelled")
+                time.sleep(0.05)
 
         with patch.object(decider, "score", side_effect=score), \
              patch.object(self.model.client, "count_tokens") as count, \
              ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(lambda: list(self.model.process(request)))
-            try:
-                self.assertTrue(entered.wait(3))
-                self.send("response.cancel")
-            finally:
-                release.set()
+            self.assertTrue(entered.wait(3))
+            self.send("response.cancel")
             outputs = future.result(timeout=5)
+            self.assertTrue(stopped.is_set())
             count.assert_not_called()
         terminal = next(event for event in self.processor.process(outputs[-1]) if isinstance(event, EndOfResponse))
         list(self.speaker.process(terminal))
@@ -1843,7 +1846,13 @@ class Context(Fixture):
         tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
         response = {"tools": [tool], "output_modalities": ["text"]}
         entered, release = Event(), Event()
-        original = (lambda *args, **kwargs: (0.1, 0)) if stage == "score" else self.model.client.count_tokens
+        cancelled = []
+
+        def score(*args):
+            cancelled.append(args[-1]())
+            return 0.1, 0
+
+        original = score if stage == "score" else self.model.client.count_tokens
 
         def blocked(*args, **kwargs):
             entered.set()
@@ -1879,6 +1888,8 @@ class Context(Fixture):
                 finally:
                     release.set()
                 await asyncio.wait_for(asyncio.gather(*pending), 5)
+            if stage == "score" and change == "cancel":
+                self.assertEqual(cancelled, [True])
 
             emitted = [event for call in self.wire.send_events.await_args_list for event in call.args[0]]
             self.assertNotIn("response.created", [event.type for event in emitted])

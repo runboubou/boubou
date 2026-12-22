@@ -59,14 +59,15 @@ class Decider:
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="action", initializer=setup)
         self.gate = gate
 
-    def score(self, words, history, state, tools):
+    def score(self, words, history, state, tools, cancelled=lambda: False):
         gate = self.gate
         if not gate.acquire(blocking=False):
             raise TimeoutError("Decision model busy")
         # CUDA can spend several seconds initializing on this worker's first call.
         timeout = 10 if self._cold and self.device == "cuda" else 5
         try:
-            pending = self.worker.submit(self._score, words, history, state, tools, time.monotonic() + timeout)
+            pending = self.worker.submit(self._score, words, history, state, tools, time.monotonic() + timeout,
+                                         cancelled)
         except BaseException:
             gate.release()
             raise
@@ -74,7 +75,7 @@ class Decider:
         pending.add_done_callback(lambda _: gate.release())
         return pending.result(timeout=timeout)
 
-    def _score(self, words, history, state, tools, deadline):
+    def _score(self, words, history, state, tools, deadline, cancelled):
         """Share one prefix and question. No option sees any other option."""
         import torch
 
@@ -95,6 +96,8 @@ class Decider:
         for tool in [None, *tools]:
             if time.monotonic() >= deadline:
                 raise TimeoutError("Decision deadline expired")
+            if cancelled():
+                raise RuntimeError("Decision cancelled")
             option = TALK if tool is None else tool["name"] + ": " + (tool.get("description") or "")
             tokens = self.tokenizer.encode(" " + option, add_special_tokens=False).ids
             if len(tokens) > self.option_limit:

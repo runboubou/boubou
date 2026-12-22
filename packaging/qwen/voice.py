@@ -610,7 +610,7 @@ def order_replies(unit, link_line=None):
         try:
             if abandoned.is_set() or stale(generation):
                 return None
-            return actions.resolve(probe)
+            return actions.resolve(probe, lambda: abandoned.is_set() or stale(generation))
         finally:
             model_thread = None
             release(key)
@@ -801,7 +801,7 @@ def order_replies(unit, link_line=None):
             if cancelled():
                 raise RuntimeError("Cancelled before scoring")
             if handoff is None:
-                policy = actions.resolve(request)
+                policy = actions.resolve(request, cancelled)
             else:
                 del request._boubou_prepared
                 prepared, admitted_chat = handoff
