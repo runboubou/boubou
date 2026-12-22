@@ -985,6 +985,7 @@ def order_replies(unit, link_line=None):
             return read(*args, prompt_progress_callback=stop_if_cancelled, prefill_step_size=512, **kwargs)
 
         language_model.mlx_stream_generate = read_in_steps
+        actions.read_text_calls(language_model)
     provider = None
     if hasattr(model, "_request"):
         # Responses finishes preparing input inside _generate. The SDK can

@@ -341,6 +341,112 @@ class Decisions(unittest.TestCase):
             with self.subTest(block=bad), self.assertRaises(ValueError):
                 next(native(first + bad))
 
+    def mlx_reply(self, pieces, tools, *, modality="audio"):
+        """Stream text through the pinned MLX parser. Returns the spoken text and the calls, None if it fails."""
+        from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
+        from speech_to_speech.LLM.tool_call import function_call
+
+        if not hasattr(function_call, "find_json_tool_call_end"):
+            self.skipTest("Only the MLX pin parses calls from text")
+        from speech_to_speech.LLM import language_model as lm
+
+        class Model(lm.BaseLanguageModelHandler):
+            cancel_scope = speculative_turns = _mlx_generation_stream = None
+            stop_event, stream_batch_sentences = Mock(is_set=lambda: False), 1
+
+            def __init__(self):
+                pass
+
+            def _load_model(self, *args):
+                pass
+
+            def _generate(self, chat, language, gen, ctx, config, response):
+                yield from self._stream_tokens(iter(pieces), gen, language, ctx, config, response)
+                ctx._boubou_finished = True
+
+        ctx = lm.StreamContext(function_tools=[lm.FunctionTool(**tool) for tool in tools],
+                               block_regex=lm.build_block_regex(), enter_code=lm.ENTER_CODE, end_code=lm.END_CODE)
+        response = RealtimeResponseCreateParams(output_modalities=[modality])
+        text, calls, model = "", [], Model()
+        with (patch.object(lm, "find_json_tool_call_end", lm.find_json_tool_call_end),
+              patch.object(lm, "parse_json_tool_call_block", lm.parse_json_tool_call_block)):
+            actions.read_text_calls(lm)
+            try:
+                for chunk in actions.mlx(model, model._generate, tools, "auto", lambda: False,
+                                         SimpleNamespace(to_transformers_chat=list), None, None, ctx, None, response):
+                    text += chunk.text or ""
+                    calls += [(call.name, json.loads(call.arguments)) for call in chunk.tools]
+                text += ctx.printable_text
+            except (ValueError, actions.UnusableCall):
+                calls = None
+        self.assertNotRegex(text, r"[<>]|tool_call|function|parameter")
+        return text.strip(), calls
+
+    def test_mlx_text_form_calls_at_every_chunk_boundary(self):
+        call = "<tool_call>\n<function=talk>\n</function>\n</tool_call>"
+        lookup = "<tool_call>\n<function=lookup>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>"
+        native = '<tool_call>\n{"name": "lookup", "arguments": {"n": 2}}\n</tool_call>'
+        said = "One moment."
+        text = f"{said}\n\n{call}\n{lookup}\n{native}"
+        expected = (said, [("talk", {}), ("lookup", {"n": 7}), ("lookup", {"n": 2})])
+        for modality in ("audio", "text"):
+            self.assertEqual(self.mlx_reply(list(text), [LOOKUP, TALK], modality=modality), expected)
+            for at in range(len(text) + 1):
+                with self.subTest(modality=modality, at=at):
+                    reply = self.mlx_reply([text[:at], text[at:]], [LOOKUP, TALK], modality=modality)
+                    self.assertEqual(reply, expected)
+        self.assertEqual(self.mlx_reply([call], [LOOKUP, TALK]), ("", [("talk", {})]))
+
+    def test_mlx_text_form_arguments_follow_the_schema(self):
+        properties = {
+            "text": {"type": "string"}, "n": {"type": "integer"}, "x": {"type": "number", "maximum": 0.3},
+            "on": {"type": "boolean"}, "where": {"$ref": "#/$defs/side"},
+            "list": {"type": "array", "items": {"type": "integer"}},
+            "place": {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]},
+            "note": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "any": {},
+        }
+        tool = dict(LOOKUP, parameters={"type": "object", "properties": properties, "additionalProperties": False,
+                                        "$defs": {"side": {"enum": ["left", "right", 5]}}})
+
+        def reply(*pairs):
+            block = "".join(f"<parameter={name}>\n{text}\n</parameter>\n" for name, text in pairs)
+            _, calls = self.mlx_reply([f"<tool_call>\n<function=lookup>\n{block}</function>\n</tool_call>"], [tool])
+            return calls and calls[0][1]
+
+        for name, text, value in (
+                ("text", "7", "7"), ("text", "true", "true"), ("text", "None", "None"), ("text", "", ""),
+                ("text", '"Hi"', '"Hi"'), ("text", ' 5" tall,\n<b>café</b>\\ ', ' 5" tall,\n<b>café</b>\\ '),
+                ("text", "<code>x()</code>", "<code>x()</code>"),
+                ("n", "-7", -7), ("x", "0.3", 0.3), ("on", "true", True), ("on", "False", False),
+                ("where", "left", "left"), ("where", "5", 5), ("list", "[1, 2]", [1, 2]),
+                ("place", '{"x": 1}', {"x": 1}),
+                ("note", "None", None), ("note", "null and void", "null and void"), ("any", "5", 5),
+                ("any", "five", "five")):
+            with self.subTest(name=name, text=text):
+                self.assertEqual(reply((name, text)), {name: value})
+        self.assertEqual(reply(("n", "1"), ("text", "2")), {"n": 1, "text": "2"})
+        for name, text in (("n", "seven"), ("n", "1.5"), ("n", "true"), ("n", '"7"'), ("n", ""),
+                           ("x", "0.4"), ("x", "NaN"), ("on", "yes"), ("where", "up"), ("list", '["a"]'), ("place", "{}"),
+                           ("place", '{"x": 1, "x": 2}'), ("other", "1"), ("text", "</parameter>"),
+                           ("text", "</tool_call> Hello there. How are you?")):
+            with self.subTest(name=name, text=text):
+                self.assertIsNone(reply((name, text)))
+        self.assertIsNone(reply(("n", "1"), ("n", "1")))
+
+    def test_mlx_unusable_text_form_call_is_refused(self):
+        lookup = "<tool_call>\n<function=lookup>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>"
+        for block in (lookup.replace("=lookup", "=other"), lookup.replace("=lookup", "=look"),
+                      lookup.replace("=n>", "=m>"), lookup.replace("\n7\n", "\n</parameter>\n<parameter=n>\n7\n"),
+                      lookup.replace("</function>", ""), lookup.replace("</parameter>", ""),
+                      lookup.replace("</function>", "x</function>"),
+                      "<tool_call>\n<function=lookup>\n</function>\n</tool_call>",
+                      "<tool_call>\n<function=talk\n</function>\n</tool_call>", "<tool_call>open the gate</tool_call>"):
+            for text in (block, "One moment. " + block, lookup + block, block + lookup):
+                with self.subTest(text=text):
+                    self.assertIsNone(self.mlx_reply(list(text), [LOOKUP, TALK])[1])
+            # Nothing after the block is spoken.
+            self.assertEqual(self.mlx_reply(list(block + " Done. The gate is open."), [LOOKUP, TALK]), ("", None))
+
     def test_decimal_limits_match_the_numbers_on_the_wire(self):
         def parse(number, **limits):
             schema = {"type": "object", "properties": {"n": {"type": "number", **limits}}}

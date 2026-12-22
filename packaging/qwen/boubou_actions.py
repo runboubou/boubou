@@ -776,6 +776,83 @@ def mlx_keys(tokenizer, tools, choice):
     return constrain
 
 
+_TEXT_CALL = re.compile(r"<tool_call>\s*<function=")
+_TEXT_VALUE = r"((?:(?!</?(?:tool_call|function|parameter)\b).)*)"
+_TEXT_PARAMETER = r"\s*<parameter=([^>\n]+)>" + _TEXT_VALUE + "</parameter>"
+_TEXT_BLOCK = re.compile(_TEXT_CALL.pattern + r"([^>\n]+)>((?:" + _TEXT_PARAMETER +
+                         r")*)\s*</function>\s*</tool_call>", re.S)
+# Qwen's template writes earlier arguments with Python's spelling.
+_PYTHON_CONSTANTS = {"True": "true", "False": "false", "None": "null"}
+
+
+class UnusableCall(Exception):
+    """Not a ValueError. The pinned parser skips those and goes on to speak the rest of the reply."""
+
+
+def _text_argument(schema, name, text):
+    """JSON for one untyped value: a number, constant, list or object where the schema takes it, else the text."""
+    # Check this value alone. _check_tool() applies the whole schema to the finished call.
+    schema = {key: rule for key, rule in schema.items()
+              if key.startswith("$") or key in ("definitions", "properties")}
+    literal = text.strip()
+    literal = _PYTHON_CONSTANTS.get(literal, literal)
+    for source in (json.dumps(text) if literal.startswith('"') else literal, json.dumps(text)):
+        try:
+            _validate_parameters(schema, {name: json.loads(
+                source, object_pairs_hook=_unique_fields, parse_int=_decimal, parse_float=_decimal,
+                parse_constant=_decimal)})
+            return source
+        except Exception:
+            continue
+    raise UnusableCall("Invalid function arguments")
+
+
+class _TextCall:
+    """A <tool_call> block in Qwen's own form, <function=name> with <parameter=name> values."""
+
+    def __init__(self, block):
+        self.block = block
+
+    def to_realtime_function_tool_call(self, tools):
+        from openai.types.responses import ResponseFunctionToolCall
+        from speech_to_speech.utils.utils import _generate_id
+
+        if not tools:
+            raise ValueError("No function was offered")  # Dropped, as in the JSON form.
+        call = _TEXT_BLOCK.fullmatch(self.block)
+        tool = next((tool for tool in tools if call and tool.name == call[1]), None)
+        if tool is None:
+            raise UnusableCall("Invalid function call")
+        schema = tool.parameters if isinstance(tool.parameters, dict) else {}
+        arguments = {}
+        for name, text in re.findall(_TEXT_PARAMETER, call[2], re.S):
+            if name in arguments or name not in schema.get("properties", {}):
+                raise UnusableCall("Invalid function arguments")
+            arguments[name] = _text_argument(schema, name, text.removeprefix("\n").removesuffix("\n"))
+        return ResponseFunctionToolCall(
+            type="function_call", id=_generate_id("fc"), call_id=_generate_id("call"), name=tool.name,
+            arguments="{" + ", ".join(f"{json.dumps(name)}: {value}" for name, value in arguments.items()) + "}",
+            status="in_progress")
+
+
+def read_text_calls(lm):
+    """The pinned parser takes only JSON inside <tool_call>. Qwen also writes its own text form there."""
+    from speech_to_speech.LLM.tool_call import function_call as pin
+
+    def find_end(block):
+        if not _TEXT_CALL.match(block):
+            return pin.find_json_tool_call_end(block)
+        # A quote in this form is plain text and does not hide the closing tag.
+        before, end, _ = block.partition(lm.JSON_TOOL_CALL_END)
+        return len(before) + len(end) if end else None
+
+    def read(block):
+        calls = [] if _TEXT_CALL.match(block) else pin.parse_json_tool_call_block(block)
+        return calls or [_TextCall(block)]
+
+    lm.find_json_tool_call_end, lm.parse_json_tool_call_block = find_end, read
+
+
 def _check_mlx_blocks(text, calls, lm):
     """The pinned parser can skip calls, overwrite keys and discard undeclared arguments."""
     import ast
@@ -803,6 +880,12 @@ def _check_mlx_blocks(text, calls, lm):
             end = lm.find_json_tool_call_end(block)
             if end is None:
                 raise ValueError
+            if _TEXT_CALL.match(block):
+                # Reading this form already refused anything it could not keep.
+                if not block[:end].partition("<function=")[2].startswith(next(calls).name + ">"):
+                    raise ValueError
+                text = block[end:]
+                continue
             data = decode(block[len(lm.JSON_TOOL_CALL_ENTER):end - len(lm.JSON_TOOL_CALL_END)])
             text = block[end:]
             for item in data if isinstance(data, list) else [data]:
