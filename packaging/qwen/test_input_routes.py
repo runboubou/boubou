@@ -875,6 +875,16 @@ async def check_mlx_context(voice, handler, lookup):
         await fits(await room({}), {})
         assert generated[-1] == (7992, 200)
         config.session.max_output_tokens = None
+        # The spoken tool rules differ for an app that takes its decisions in turns.
+        config.session.decision_turns = True
+        await fits(await room({"tools": [lookup]}), {"tools": [lookup]})
+        assert generated[-1] == (7168, 1024)
+        config.session.decision_turns = False
+        # The Mac runner answers a new message while an earlier call has no result.
+        config.chat.add_item(RealtimeConversationItemFunctionCall(
+            type="function_call", call_id="open", name="lookup", arguments="{}"))
+        await fits(await room({}), {})
+        assert generated[-1] == (7168, 1024)
 
         # Forced calls and the decision model have their own prompts. They are not checked here.
         long = [user("a" * 9000)]

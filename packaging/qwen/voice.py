@@ -1290,8 +1290,9 @@ def fit_context(dispatch):
                 else:
                     for item in getattr(response, "input", None) or []:
                         add_supported_item(chat, item.model_copy(deep=True))
-                    if chat.has_pending_tool_calls():
-                        return None  # The runner refuses a reply that waits for tool results.
+                    # The runner refuses a reply that waits for tool results. The Mac pin answers a new message first.
+                    if getattr(chat, "has_incomplete_tool_batch", chat.has_pending_tool_calls)():
+                        return None
             instructions = (response.instructions if response is not None and response.instructions is not None
                             else config.session.instructions) or ""
             # A reply speaks unless its own response.create asks for text. For an update or item, the
@@ -1325,9 +1326,13 @@ def fit_context(dispatch):
                 return None
             if choice == "auto":
                 tools = fields.get("tools", session.tools)
-        model._apply_instructions(
-            chat, instructions, tools, choice, None, response_wants_audio(response),
-            current_date=current_date_for_prompt(enable=model.current_date, timezone=model.current_date_tz))
+        token = _decision_turns.set(getattr(session, "decision_turns", False))
+        try:
+            model._apply_instructions(
+                chat, instructions, tools, choice, None, response_wants_audio(response),
+                current_date=current_date_for_prompt(enable=model.current_date, timezone=model.current_date_tz))
+        finally:
+            _decision_turns.reset(token)
         reserve, asked = model.reply_ceiling, actions.requested_tokens(config, response)
         if asked is not None and (reserve <= 0 or asked < reserve):
             reserve = asked
