@@ -777,6 +777,7 @@ fn run() -> Result<()> {
         } => {
             if let Some(apis) = apis.filter(|apis| !apis.realtime) {
                 let door = if offline { door.offline() } else { door };
+                door.check(&cache, true)?;
                 let stopped = interrupted()?;
                 let result = match (apis.speech, apis.transcription) {
                     (true, true) => {
@@ -828,6 +829,7 @@ fn run() -> Result<()> {
                 "--apis with realtime requires a built-in voice."
             );
             voices.show_terms(model.id());
+            door.check(&cache, headless)?;
             let _checklist = checklist(
                 command,
                 check.take(),

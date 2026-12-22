@@ -849,6 +849,31 @@ impl Options {
         self.headless
     }
 
+    /// The network address to serve besides loopback, if any. A service has one only when asked.
+    fn network(&self, headless: bool) -> Result<Option<Ipv4Addr>> {
+        if !headless {
+            return Ok(network_address().filter(|_| !self.local));
+        }
+        let found = network_address().filter(|_| self.lan);
+        ensure!(
+            found.is_some() || !self.lan,
+            "--lan found no private IPv4 address on Wi-Fi or Ethernet. Connect this computer \
+             to one first."
+        );
+        Ok(found)
+    }
+
+    /// Reports early what [`Door::open`] would refuse once the models are loaded: a missing
+    /// network address, a taken port or a bad key file. It keeps nothing: clients of a port held
+    /// while the models load would wait without an answer. It also makes no key.
+    pub fn check(&self, cache: &Path, headless: bool) -> Result<()> {
+        listen(self.port, self.network(headless)?)?;
+        if cache.join("serve/key").exists() {
+            key(cache, headless)?;
+        }
+        Ok(())
+    }
+
     /// Contacts no names service, as `--offline` promises no network.
     pub fn offline(mut self) -> Self {
         self.self_signed = true;
@@ -1207,17 +1232,7 @@ impl Door {
                     | Service::Speech(_)
                     | Service::SpeechTranscription { .. }
             );
-        let network = if headless {
-            let found = network_address().filter(|_| options.lan);
-            ensure!(
-                found.is_some() || !options.lan,
-                "--lan found no private IPv4 address on Wi-Fi or Ethernet. Connect this computer \
-                 to one first."
-            );
-            found
-        } else {
-            network_address().filter(|_| !options.local)
-        };
+        let network = options.network(headless)?;
         let profile = service.id();
         let (door, links) = Self::bind(
             options.port,
@@ -1297,18 +1312,7 @@ impl Door {
                     "Cannot prepare the HTTPS certificate. Delete the cache's serve folder and retry.",
                 )
             })?;
-        let listen = |address: Ipv4Addr| {
-            TcpListener::bind((address, port)).with_context(|| {
-                format!("Cannot listen on port {port}. Choose another with --port.")
-            })
-        };
-        let mut listener = listen(Ipv4Addr::LOCALHOST)?;
-        if network.is_some_and(|address| !address.is_loopback()) {
-            // Loopback came first because macOS lets every-address listeners share a port that
-            // another program holds on loopback, and the local link would then reach that program.
-            drop(listener);
-            listener = listen(Ipv4Addr::UNSPECIFIED)?;
-        }
+        let listener = listen(port, network)?;
         let port = listener.local_addr()?.port();
         let key = key(cache, headless)?;
         let named = network.zip(names.filter(|names| names.certificate().is_some()));
@@ -1710,6 +1714,22 @@ fn hold_until_free(folder: &Path) -> Result<File> {
     let lock = lock_file(folder)?;
     fs2::FileExt::lock_exclusive(&lock)?;
     Ok(lock)
+}
+
+/// Listens on loopback, and on every other address too when there is a `network` to serve.
+fn listen(port: u16, network: Option<Ipv4Addr>) -> Result<TcpListener> {
+    let listen = |address: Ipv4Addr| {
+        TcpListener::bind((address, port))
+            .with_context(|| format!("Cannot listen on port {port}. Choose another with --port."))
+    };
+    let mut listener = listen(Ipv4Addr::LOCALHOST)?;
+    if network.is_some_and(|address| !address.is_loopback()) {
+        // Loopback came first because macOS lets every-address listeners share a port that
+        // another program holds on loopback, and the local link would then reach that program.
+        drop(listener);
+        listener = listen(Ipv4Addr::UNSPECIFIED)?;
+    }
+    Ok(listener)
 }
 
 /// An empty file that only its owner can read, also when it replaces one that others could.
