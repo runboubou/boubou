@@ -256,12 +256,16 @@ impl Setup {
         Ok(())
     }
 
-    fn go_back(&self) -> io::Result<()> {
+    fn put_back(&self) -> io::Result<()> {
         patient(|| match fs::remove_dir_all(&self.app) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             result => result,
         })?;
-        patient(|| fs::rename(&self.previous, &self.app))?;
+        patient(|| fs::rename(&self.previous, &self.app))
+    }
+
+    fn go_back(&self) -> io::Result<()> {
+        self.put_back()?;
         // Installed apps in Windows Settings would keep the other version's number.
         if let Some(version) = version(&self.app.join(r"current\sq.version")) {
             let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{PACKAGE}");
@@ -340,4 +344,45 @@ fn flush(folder: &Path) -> io::Result<()> {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `.github/scripts/check_windows_setup.py` runs whole installs with real packages.
+    #[test]
+    fn the_version_before_stays_until_the_new_one_counts() {
+        let folder = env::temp_dir().join(format!("boubou-setup-{}", std::process::id()));
+        let setup = Setup {
+            app: folder.join(PACKAGE),
+            data: folder.join("BouBou"),
+            previous: folder.join("BouBou").join(PREVIOUS),
+        };
+        let write = |root: &Path, version: &str| {
+            fs::create_dir_all(root.join("current")).unwrap();
+            let manifest = format!("<version>{version}</version>");
+            fs::write(root.join(r"current\sq.version"), manifest).unwrap();
+        };
+        let installed = || version(&setup.app.join(r"current\sq.version"));
+
+        // Cut off before the new version was there, and with half of it there.
+        for half in [false, true] {
+            write(&setup.previous, "1.0.0-beta");
+            if half {
+                write(&setup.app, "2.0.0");
+            }
+            setup.put_back().unwrap();
+            assert_eq!(installed().as_deref(), Some("1.0.0"));
+            assert!(!setup.previous.exists());
+            fs::remove_dir_all(&setup.app).unwrap();
+        }
+
+        write(&setup.previous, "1.0.0");
+        write(&setup.app, "2.0.0");
+        setup.commit().unwrap();
+        assert_eq!(installed().as_deref(), Some("2.0.0"));
+        assert!(!setup.previous.exists());
+        fs::remove_dir_all(&folder).unwrap();
+    }
 }

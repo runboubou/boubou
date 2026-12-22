@@ -251,8 +251,14 @@ def prepare_tool(scratch):
     return tool
 
 
+def require_clean_start(exe):
+    require(b"vcruntime140" not in exe.read_bytes().lower(),
+            f"{exe.name} needs the Visual C++ runtime, which a clean Windows PC does not have")
+
+
 def pack(exe, scratch, *, version, tool):
     require(exe.name == APP, f"Expected the built {APP}")
+    require_clean_start(exe)
     app_sha256 = digest_file(exe)
     source_dir, output, temp = (scratch / name for name in ("app", "pack", "temp"))
     for folder in (source_dir, output, temp):

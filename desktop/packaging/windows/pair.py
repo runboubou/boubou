@@ -82,7 +82,9 @@ def cargo_build(source, target, version, binary, **more):
 def build_setup(source, target, version, raw, out):
     """Build BouBou Setup around Velopack's own Setup `raw`."""
     cargo_build(source, target, version, "boubou-setup", BOUBOU_VELOPACK_SETUP=str(raw)).check_returncode()
-    shutil.copyfile(target / TARGET / "debug/boubou-setup.exe", out)
+    exe = target / TARGET / "debug/boubou-setup.exe"
+    stage.require_clean_start(exe)
+    shutil.copyfile(exe, out)
     stage.require(raw.read_bytes() in out.read_bytes(), "BouBou Setup does not carry this version")
 
 
