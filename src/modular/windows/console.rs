@@ -106,6 +106,7 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
     // The game's speech, and since when none of it has played.
     let mut queue = Queue::default();
     let mut stuck = None;
+    let mut closed = false;
     loop {
         // First, so nothing below uses a session that has just been replaced.
         match guest.tick(runner, sink, &mut queue, voice, &mut console)? {
@@ -117,6 +118,10 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
                 }
                 if let Some(line) = voice.notice() {
                     console.line(line)?;
+                }
+                if closed {
+                    sink.reopen().map_err(playback)?;
+                    closed = false;
                 }
                 sink.check().map_err(playback)?;
                 if queue.refill(sink)? || queue.idle(sink)? {
@@ -137,6 +142,9 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
             Floor::Waiting => {
                 // No game can take a hold now, and the next link needs a fresh press.
                 voice.discard(now());
+                // The player may change the sound output before the next link.
+                sink.close();
+                closed = true;
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
@@ -389,7 +397,7 @@ pub(crate) fn serve(
         return Err(Trouble::Occupied);
     };
     use super::{
-        playback::{PlaybackError, Speaker},
+        playback::Speaker,
         runner::{Cancelled, Owner},
     };
     use crate::shared::link;
@@ -481,11 +489,8 @@ pub(crate) fn serve(
             }
             return Err(error.into());
         }
-        let mut speaker = match Speaker::open() {
-            Ok(speaker) => Some(speaker),
-            Err(PlaybackError::OutputUnavailable) => None,
-            Err(error) => return Err(playback(error).into()),
-        };
+        let mut speaker = None::<Speaker>;
+        speaker.reopen().map_err(playback)?;
         let mut speech = desktop_speech::Speech::start(voice_off);
         let result = converse(
             &mut game,
@@ -547,7 +552,7 @@ fn host<W: Write>(
     inputs: impl FnOnce(&mut W) -> Result<Inputs>,
 ) -> Result<()> {
     use super::{
-        playback::{PlaybackError, Speaker},
+        playback::Speaker,
         runner::{Cancelled, Owner},
     };
     use crate::shared::link;
@@ -569,17 +574,14 @@ fn host<W: Write>(
         owner.start(root, index, pin, linked, stop.clone())
     })?;
     // Look for the output device before the long model load.
-    let mut speaker = match Speaker::open() {
-        Ok(speaker) => Some(speaker),
-        Err(PlaybackError::OutputUnavailable) => {
-            let _ = writeln!(
-                status,
-                "Cannot open the Windows audio output. Replies will show as text only."
-            );
-            None
-        }
-        Err(error) => return Err(playback(error)),
-    };
+    let mut speaker = None::<Speaker>;
+    speaker.reopen().map_err(playback)?;
+    if speaker.is_none() {
+        let _ = writeln!(
+            status,
+            "Cannot open the Windows audio output. Replies will show as text only."
+        );
+    }
     beside(&stop, &mut answer, || {
         owner.connect(Duration::from_secs(300))
     })?;

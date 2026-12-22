@@ -28,6 +28,12 @@ const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
 /// Where reply audio goes: the Windows speaker, or a recorder in tests.
 pub(in crate::windows) trait Sink {
+    /// Lets go of the device while no game is linked, if `reopen` can take one again.
+    fn close(&mut self) {}
+    fn reopen(&mut self) -> Result<(), PlaybackError> {
+        Ok(())
+    }
+
     #[cfg(windows)]
     fn available(&self) -> bool {
         true
@@ -36,6 +42,13 @@ pub(in crate::windows) trait Sink {
     fn clear(&mut self) -> Result<(), PlaybackError>;
     fn pending_samples(&self) -> Result<usize, PlaybackError>;
     fn check(&self) -> Result<(), PlaybackError>;
+}
+
+#[cfg(windows)]
+impl Device for super::playback::Speaker {
+    fn open() -> Result<Self, PlaybackError> {
+        Self::open()
+    }
 }
 
 #[cfg(windows)]
@@ -57,8 +70,25 @@ impl Sink for super::playback::Speaker {
     }
 }
 
+/// Opens the output device that is the default by then.
+pub(in crate::windows) trait Device: Sink + Sized {
+    fn open() -> Result<Self, PlaybackError>;
+}
+
 /// No output device: reply audio is dropped as it arrives, and only its text shows.
-impl<S: Sink> Sink for Option<S> {
+impl<S: Device> Sink for Option<S> {
+    fn close(&mut self) {
+        *self = None;
+    }
+
+    fn reopen(&mut self) -> Result<(), PlaybackError> {
+        *self = match S::open() {
+            Err(PlaybackError::OutputUnavailable) => None,
+            device => Some(device?),
+        };
+        Ok(())
+    }
+
     #[cfg(windows)]
     fn available(&self) -> bool {
         self.as_ref().is_some_and(Sink::available)
@@ -505,6 +535,13 @@ pub(in crate::windows) struct FakeSink {
     pub(in crate::windows) pending: usize,
     pub(in crate::windows) instant: bool,
     pub(in crate::windows) lost: bool,
+}
+
+#[cfg(test)]
+impl Device for FakeSink {
+    fn open() -> Result<Self, PlaybackError> {
+        Ok(Self::default())
+    }
 }
 
 #[cfg(test)]

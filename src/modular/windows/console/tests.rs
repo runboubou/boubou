@@ -894,6 +894,28 @@ fn a_games_speech_without_a_speaker_neither_stalls_nor_ends_the_run() {
 }
 
 #[test]
+fn each_link_of_the_desktop_takes_the_output_that_is_the_default_then() {
+    let lost = FakeSink {
+        lost: true,
+        ..FakeSink::default()
+    };
+    // The output changed, or the first one was connected, while no game was linked.
+    for mut sink in [Some(lost), None] {
+        let guest = Visit::new([Floor::Waiting, Floor::Game, Floor::Release], &[1; 100]);
+        let none = &mut None::<Held<Scripted>>;
+        let runner = &mut Takes::default();
+        visited(guest, &mut sink, none, runner, Instant::now(), ms(10)).unwrap();
+        assert_eq!(sink.unwrap().played, [1; 100]);
+    }
+    let mut sink = Some(FakeSink::default());
+    let guest = Visit::new([Floor::Game, Floor::Waiting, Floor::Release], &[]);
+    let none = &mut None::<Held<Scripted>>;
+    let runner = &mut Takes::default();
+    visited(guest, &mut sink, none, runner, Instant::now(), ms(10)).unwrap();
+    assert!(sink.is_none(), "closed while no game is linked");
+}
+
+#[test]
 fn text_from_a_game_or_the_model_cannot_command_the_terminal() {
     let mut out = Vec::new();
     let mut console = Console {
