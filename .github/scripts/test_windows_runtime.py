@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import shutil
 import struct
 import sys
 from tempfile import TemporaryDirectory
@@ -81,6 +82,33 @@ class RuntimeTest(unittest.TestCase):
             sign("tree/py/Lib/x.pyd", **{"padding": bytes(6), **change})
             with self.subTest(change=change), self.assertRaisesRegex(AssertionError, "Signing changed tree/py/Lib/x.pyd"):
                 runtime.compare(self.output, signed)
+
+    def test_the_archive_holds_exactly_the_signed_files(self):
+        self.plan()
+        signed = self.root / "signed"
+        shutil.copytree(self.output / "tree", signed / "tree")
+        for name in ("py/python.exe", "py/Lib/x.pyd"):
+            path = signed / "tree" / name
+            path.write_bytes(path.read_bytes() + b"signature")
+        with self.assertRaisesRegex(AssertionError, "py/Lib/x.pyd is not the signed file"):
+            runtime.pack(signed, self.runner, self.root / "pair")
+        runtime.lay(self.output, signed, self.runner)
+        for name in ("stt", "tts", "vad"):
+            (self.runner / name).mkdir()
+            (self.runner / name / "weights").write_bytes(b"weights")
+        runtime.pack(signed, self.runner, self.root / "pair")
+        index = json.loads((self.root / "pair/index.json").read_text())
+        entries = {entry["path"]: entry["sha256"] for entry in index["entries"]}
+        self.assertEqual(entries["py/python.exe"], runtime.stage.digest_file(signed / "tree/py/python.exe"))
+        (self.runner / "py/extra.dat").write_bytes(pe_image())
+        with self.assertRaisesRegex(AssertionError, "py/extra.dat is not the signed file"):
+            runtime.pack(signed, self.runner, self.root / "second")
+        (self.runner / "py/extra.dat").unlink()
+        (self.runner / "py/python.exe").unlink()
+        with self.assertRaisesRegex(AssertionError, "Missing signed files: .*py/python.exe"):
+            runtime.pack(signed, self.runner, self.root / "second")
+        with self.assertRaisesRegex(AssertionError, "differs from the plan: tree/py/Lib/x.pyd"):
+            runtime.lay(self.output, signed, self.runner)
 
     def test_the_vendor_table_is_a_valid_policy(self):
         from verify_signatures import read_policy
