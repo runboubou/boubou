@@ -552,7 +552,7 @@ impl Drop for Backend {
 mod tests {
     use super::*;
     use crate::profiles::{DEFAULT, LFM25, OMNI};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     // Use a real child so the kernel must identify the launcher's exec'd peer.
     const SERVER: &str = r#"#!/usr/bin/env python3
@@ -605,13 +605,11 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
 
     impl Fixture {
         fn new(mode: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "boubou-start-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
             crate::test_support::write_program(&path.join("server"), SERVER);
@@ -810,6 +808,9 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
     /// LFM2.5 Audio's engine takes its port only once it has loaded.
     #[test]
     fn no_probe_goes_to_a_program_that_took_the_port_during_startup() {
+        if crate::test_support::passed_alone() {
+            return;
+        }
         let fixture = Fixture::new("wait");
         let stopped = AtomicBool::new(false);
         thread::scope(|scope| {
@@ -875,6 +876,9 @@ socketserver.UnixStreamServer(host, Handler).serve_forever()
     #[test]
     fn cleanup_before_the_first_probe_leaves_a_live_listener_alone() {
         use std::os::unix::net::UnixListener;
+        if crate::test_support::passed_alone() {
+            return;
+        }
         let socket = PrivateSocket::new().unwrap();
         let path = socket.path();
         let listener = UnixListener::bind(&path).unwrap();

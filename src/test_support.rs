@@ -31,3 +31,25 @@ pub(crate) fn write_program(path: &Path, text: &str) {
         path.display()
     );
 }
+
+/// Runs the calling test again in a process of its own. True once it has passed there, and false
+/// inside that process, where the test goes on.
+///
+/// A program that another test starts holds copies of this process's open files and sockets until
+/// it has started. On macOS it can even keep a new socket for as long as it runs. So a test that
+/// needs a lock, a port or a connection to be gone once it is closed cannot share its process.
+pub(crate) fn passed_alone() -> bool {
+    const ALONE: &str = "BOUBOU_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return false;
+    }
+    // The test harness names each thread after its test.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && log.contains("1 passed"), "{log}");
+    true
+}
