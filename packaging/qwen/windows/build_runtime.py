@@ -48,6 +48,12 @@ NOTICE_HEADERS = {
     "torch/include/ATen/native/Math.h", "torch/include/c10/util/BFloat16-math.h",
     "torch/include/libittnotify.h",
 }
+# Programs and libraries for x86 and ARM64. An x64 Windows PC never loads them, so do not ship and sign them.
+OTHER_CPUS = {
+    *(f"_sounddevice_data/portaudio-binaries/libportaudio{cpu}{asio}.dll"
+      for cpu in ("32bit", "arm64") for asio in ("", "-asio")),
+    *(f"setuptools/{kind}{cpu}.exe" for kind in ("cli", "gui") for cpu in ("", "-32", "-arm64")),
+}
 DEPS_SHA256 = "ae3b559d01825b84cf5a4db3e3a026e6a375c39db2202478ff1d03649868ec70"
 
 
@@ -93,7 +99,7 @@ def unpack_wheels(wheels, site, deps):
             # These wheels store all imports at the root. Skip numba's script, SymPy's
             # man page and ONNX Runtime's example models. No console scripts are needed.
             for name in sorted(archive.namelist()):
-                if ".data/" in name or name.endswith(("/", ".pyc", ".onnx")):
+                if ".data/" in name or name.endswith(("/", ".pyc", ".onnx")) or name in OTHER_CPUS:
                     continue
                 if name.startswith(HEADERS) and name not in NOTICE_HEADERS:
                     continue
