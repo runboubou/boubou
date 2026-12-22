@@ -11,6 +11,7 @@
 //    probe's process ID with kAudioHardwarePropertyTranslatePIDToProcessObject, read
 //    kAudioProcessPropertyDevices in the input and the output scope, and log the time from
 //    mach_absolute_time(), the devices and both system defaults. Keep that log private.
+//    Expect the selected speaker in the input scope too. The probe ignores it there if it has no input channels.
 // 4. Confirm the devices. Make one change per run, such as an unplug, at least 10 s before the end.
 //    A session has moved to the default microphone 2 to 3 s after a loss.
 // 5. Record the exit code and the verdict line, then compare the observer's log by host time.
@@ -213,11 +214,11 @@ static NSData *unitDevice(AudioUnit unit, AudioUnitElement element) {
 }
 
 // Read the census after the devices, so that a private aggregate that just went away is not a route.
-static struct probe_use useOf(NSData *used, AudioDeviceID selected, NSData *census) {
+static struct probe_use useOf(NSData *used, AudioDeviceID selected, AudioDeviceID outputOnly, NSData *census) {
     struct probe_use use = { .readable = used != nil };
     const AudioDeviceID *ids = used.bytes;
     for (NSUInteger i = 0; i < used.length / sizeof *ids; i++)
-        probe_use_add(&use, ids[i], selected, indexOf(census, ids[i]) >= 0);
+        probe_use_add(&use, ids[i], selected, outputOnly, indexOf(census, ids[i]) >= 0);
     return use;
 }
 
@@ -299,6 +300,8 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     dispatch_semaphore_wait(permission, DISPATCH_TIME_FOREVER);
     if (!granted) { fprintf(stderr, "microphone permission denied\n"); return 1; }
     if (!sameCensus(snapshot)) { fprintf(stderr, "device census changed\n"); return 1; }
+    // Read before voice processing, which gives the selected output an input stream in this process.
+    AudioDeviceID outputOnly = probe_output_only(outputID, deviceChannels(outputID, kAudioDevicePropertyScopeInput));
     AVAudioEngine *engine = [[AVAudioEngine alloc] init];
     graphState("before-voice", engine, snapshot);
     NSError *error = nil;
@@ -411,7 +414,8 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
         struct probe_sample sample = {
             .census_read = census != nil, .census_same = [snapshot isEqual:census],
             .input_present = indexOf(census, inputID) >= 0, .output_present = indexOf(census, outputID) >= 0,
-            .input = useOf(inputs, inputID, census), .output = useOf(outputs, outputID, census),
+            .input = useOf(inputs, inputID, outputOnly, census),
+            .output = useOf(outputs, outputID, kAudioObjectUnknown, census),
         };
         probe_observe(&run, sample);
         printf("sample-hal host_ticks=%llu census_same=%d input_present=%d output_present=%d"
@@ -428,7 +432,8 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
     void (^readBack)(void) = ^{
         NSData *input = unitDevice(engine.inputNode.audioUnit, 1), *output = unitDevice(engine.outputNode.audioUnit, 0);
         NSData *census = devices();
-        struct probe_use inputUse = useOf(input, inputID, census), outputUse = useOf(output, outputID, census);
+        struct probe_use inputUse = useOf(input, inputID, kAudioObjectUnknown, census);
+        struct probe_use outputUse = useOf(output, outputID, kAudioObjectUnknown, census);
         dispatch_async(sampler, ^{ probe_read_back(&run, inputUse, outputUse); });
     };
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(NSTimeInterval)seconds];
