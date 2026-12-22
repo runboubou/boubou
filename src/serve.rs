@@ -165,6 +165,16 @@ struct Desk {
     cancelled: AtomicBool,
 }
 
+/// How long this process keeps a question open.
+fn asking_time() -> Duration {
+    // Keys in a terminal test come from another process, which can pause for over a second.
+    #[cfg(test)]
+    if std::env::var_os(crate::tests::TERMINAL_CHILD).is_some() {
+        return Duration::from_secs(60);
+    }
+    ASKING
+}
+
 impl Desk {
     fn closing(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
@@ -212,7 +222,7 @@ impl Desk {
         socket: &TcpStream,
         frames: &mut Vec<u8>,
     ) -> Result<(S, Option<Arc<Approval>>)> {
-        let until = Instant::now() + ASKING;
+        let until = Instant::now() + asking_time();
         socket.set_nonblocking(true)?;
         let approval = if let Some(known) = self.approvals.lookup(robot) {
             Some(known)
