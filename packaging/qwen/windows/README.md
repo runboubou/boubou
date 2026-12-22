@@ -120,10 +120,11 @@ With an NVIDIA GPU, start a conversation from the same arguments:
 ```
 
 The first run hashes every installed file again and leaves a file named
-`checked` in the runner folder. Later runs compare only the names and sizes of
-the files, so they start much sooner. After `boubou verify` finds a mismatch, or
-a runner fails to start or stops unexpectedly, the next run hashes everything
-again. The desktop app does the same. Delete `checked` to force it.
+`checked` in the runner folder. Later runs compare only the names, sizes and
+times of the files, so they start much sooner. After one of these changes,
+`boubou verify` finds a mismatch, or a runner fails to start or stops
+unexpectedly, the next run hashes everything again. The desktop app does the
+same. Delete `checked` to force it.
 
 The command then starts the runner and waits up to five minutes for its
 models. Type a line and press Enter. The reply text

@@ -326,15 +326,22 @@ const STRAYS: [&str; 2] = ["desktop.ini", "Thumbs.db"];
 /// More threads take CPU time from the running game.
 const THREADS: usize = 4;
 
-/// `strays` names extra files that may lie in the root, in any case. `hashed` files need only
-/// their size.
-fn check_tree(
+struct Listed<'a> {
+    path: PathBuf,
+    size: u64,
+    sha256: &'a str,
+    /// The name, size and times in the folder's listing.
+    stamp: String,
+}
+
+/// Lists the files in order, if they are exactly those of `tree`. `strays` names extra files that
+/// may lie in the root, in any case.
+fn list<'a>(
     root: &Path,
-    mut tree: Tree<'_>,
+    mut tree: Tree<'a>,
     strays: &[&str],
-    hashed: bool,
-    check: &(impl Fn() -> Result<()> + Sync),
-) -> Result<()> {
+    check: &impl Fn() -> Result<()>,
+) -> Result<Vec<Listed<'a>>> {
     let mut pending = vec![(root.to_owned(), String::new())];
     let mut files = Vec::new();
     while let Some((directory, prefix)) = pending.pop() {
@@ -344,8 +351,9 @@ fn check_tree(
             check()?;
             let item = item?;
             // On Windows this reads the cached directory listing without opening the item.
+            let info = item.metadata()?;
             #[cfg(windows)]
-            ensure!(ordinary(&item.metadata()?));
+            ensure!(ordinary(&info));
             // Always walk actual names. Windows lookups alone accept case and short-name aliases.
             let name = item.file_name();
             let relative = format!("{prefix}{}", name.to_str().context("Invalid file name")?);
@@ -362,22 +370,38 @@ fn check_tree(
                 pending.push((item.path(), relative + "/"));
                 continue;
             };
-            if hashed {
-                // The folder's listing has the size, so nothing is opened and scanned.
-                let info = item.metadata()?;
-                ensure!(info.is_file() && info.len() == size);
-            } else {
-                files.push((item.path(), size, sha256));
-            }
+            files.push(Listed {
+                path: item.path(),
+                size,
+                sha256,
+                // Some Linux file systems have no creation time.
+                stamp: format!(
+                    "{relative} {} {:?} {:?}\n",
+                    info.len(),
+                    info.modified()?,
+                    info.created().ok()
+                ),
+            });
         }
     }
     ensure!(tree.is_empty());
+    files.sort_unstable_by(|a, b| a.stamp.cmp(&b.stamp));
+    Ok(files)
+}
+
+fn hash(files: &[Listed], check: &(impl Fn() -> Result<()> + Sync)) -> Result<()> {
     let next = AtomicUsize::new(0);
     let work = || -> Result<()> {
         let mut buffer = vec![0; 1024 * 1024];
-        while let Some((path, size, sha256)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let file = open(path)?;
-            ensure!(matches_file(file, *size, sha256, &mut buffer, check)?);
+        while let Some(item) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let file = open(&item.path)?;
+            ensure!(matches_file(
+                file,
+                item.size,
+                item.sha256,
+                &mut buffer,
+                check
+            )?);
         }
         Ok(())
     };
@@ -467,7 +491,7 @@ pub(super) fn decision_until(
         .iter()
         .map(|file| (file.path.as_str(), Some((file.size, file.sha256.as_str()))))
         .collect();
-    let result = check_tree(root, tree, &STRAYS, false, &check);
+    let result = list(root, tree, &STRAYS, &check).and_then(|files| hash(&files, &check));
     check()?;
     result.with_context(|| {
         format!(
@@ -568,8 +592,9 @@ pub(crate) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
     verify_until(root, index, pin, || Ok(()), IndexProfile::T1, false)
 }
 
-/// A launch leaves this in the runner, with the digest of the index that every file matched. Later
-/// launches compare only names and sizes, until one fails. A new installation has no such file.
+/// A launch leaves this in the runner after it hashed every file. It holds a digest of the index
+/// and of the files' names, sizes and times. Later launches hash nothing while that digest is the
+/// same.
 const CHECKED: &str = "checked";
 
 /// Makes the next launch hash every file again.
@@ -668,8 +693,24 @@ fn verify_until(
     };
     #[cfg(windows)]
     local(root).context(Unverified("Expected a local T1 runner."))?;
-    let hashed = launch && fs::read_to_string(root.join(CHECKED)).is_ok_and(|digest| digest == pin);
-    let result = check_tree(root, tree, &[CHECKED], hashed, &check);
+    let result = list(root, tree, &[CHECKED], &check).and_then(|files| {
+        let mut listing = Sha256::new_with_prefix(pin);
+        for file in &files {
+            listing.update(&file.stamp);
+        }
+        let listing = hex(&listing.finalize());
+        let checked = root.join(CHECKED);
+        if launch && fs::read_to_string(&checked).is_ok_and(|digest| digest == listing) {
+            return Ok(());
+        }
+        hash(&files, &check)?;
+        if launch {
+            // The times are from before the hashing, so a later change shows at the next launch.
+            // Without this file, that launch only takes longer.
+            let _ = fs::write(checked, listing);
+        }
+        Ok(())
+    });
     check()?;
     if result.is_err() {
         recheck(root);
@@ -684,10 +725,6 @@ fn verify_until(
             "The installed speech-transcription runner does not match the index."
         }
     }))?;
-    if launch && !hashed {
-        // Without it, the next launch only takes longer.
-        let _ = fs::write(root.join(CHECKED), pin);
-    }
     Ok(index.entries.len())
 }
 

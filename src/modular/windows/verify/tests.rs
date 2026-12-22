@@ -885,31 +885,50 @@ fn rejects_changed_missing_additional_and_aliased_files() {
 }
 
 #[test]
-fn launches_hash_the_files_once_and_again_after_a_failure() {
+fn launches_hash_the_files_once_and_again_after_a_change_or_a_failure() {
     let f = Fixture::new();
-    let launch = |pin: &str| runner_until(&f.root, &f.index, pin, || Ok(()));
+    let launch_with = |root: &Path, pin: &str| runner_until(root, &f.index, pin, || Ok(()));
+    let launch = || launch_with(&f.root, &f.pin);
+    let checked = f.root.join(CHECKED);
     let exe = f.root.join("py/python.exe");
+    let time = fs::metadata(&exe).unwrap().modified().unwrap();
+    // Keeps the size and sets the time. If neither differs, only hashing finds the change.
+    let write = |path: &Path, data: &[u8], time| {
+        let mut file = File::options().write(true).open(path).unwrap();
+        file.write_all(data).unwrap();
+        file.set_modified(time).unwrap();
+    };
+
     // A launch does not rely on the command.
     f.verify().unwrap();
-    fs::write(&exe, b"PYTHON").unwrap();
-    assert!(launch(&f.pin).is_err());
-    fs::write(&exe, b"python").unwrap();
-    assert_eq!(launch(&f.pin).unwrap(), FILES.len());
+    write(&exe, b"PYTHON", time);
+    assert!(launch().is_err());
+    write(&exe, b"python", time);
+    assert_eq!(launch().unwrap(), FILES.len());
     f.verify().unwrap();
 
-    fs::write(&exe, b"PYTHON").unwrap();
-    launch(&f.pin).unwrap();
-    // Another index has not been matched yet.
-    assert!(launch(&f.pin.to_uppercase()).is_err());
-    fs::write(&exe, b"python").unwrap();
-    launch(&f.pin).unwrap();
+    // Nothing is hashed while the listing is the same, except for another index.
+    write(&exe, b"PYTHON", time);
+    launch().unwrap();
+    assert!(launch_with(&f.root, &f.pin.to_uppercase()).is_err());
+    write(&exe, b"python", time);
+    launch().unwrap();
+
+    // Another time is enough to hash the files, once if they still match.
+    let later = time + Duration::from_secs(1);
+    write(&exe, b"PYTHON", later);
+    assert!(launch().is_err());
+    write(&exe, b"python", time);
+    launch().unwrap();
+    write(&exe, b"python", later);
+    launch().unwrap();
+    write(&exe, b"PYTHON", later);
+    launch().unwrap();
 
     // The command does not rely on a launch, and the next launch finds what the command found.
-    fs::write(&exe, b"PYTHON").unwrap();
-    launch(&f.pin).unwrap();
     assert!(f.verify().is_err());
-    assert!(launch(&f.pin).is_err());
-    fs::write(&exe, b"python").unwrap();
+    assert!(launch().is_err());
+    write(&exe, b"python", time);
 
     let extra = f.root.join("py/unexpected");
     type Change<'a> = &'a dyn Fn() -> std::io::Result<()>;
@@ -919,28 +938,40 @@ fn launches_hash_the_files_once_and_again_after_a_failure() {
         &|| fs::write(&extra, b""),
     ];
     for change in changes {
-        launch(&f.pin).unwrap();
+        launch().unwrap();
         change().unwrap();
-        assert!(launch(&f.pin).is_err());
-        // Repaired in place, but with the wrong contents.
-        fs::write(&exe, b"PYTHON").unwrap();
-        let _ = fs::remove_file(&extra);
-        assert!(launch(&f.pin).is_err());
+        assert!(launch().is_err());
+        assert!(!checked.exists());
         fs::write(&exe, b"python").unwrap();
+        let _ = fs::remove_file(&extra);
     }
 
     // A game that leaves during the check is no failure.
-    launch(&f.pin).unwrap();
+    launch().unwrap();
     let checks = AtomicUsize::new(0);
     let cancelled = runner_until(&f.root, &f.index, &f.pin, || {
         ensure!(checks.fetch_add(1, Ordering::Relaxed) < 4, "Cancelled");
         Ok(())
     });
     assert_eq!(cancelled.unwrap_err().to_string(), "Cancelled");
-    fs::write(&exe, b"PYTHON").unwrap();
-    launch(&f.pin).unwrap();
-    recheck(&f.root);
-    assert!(launch(&f.pin).is_err());
+    assert!(checked.exists());
+
+    // A copy can keep the modification times and `checked`, but its files are new.
+    thread::sleep(Duration::from_millis(20));
+    let copy = f.home.join("copy");
+    for (path, data) in FILES {
+        let time = fs::metadata(f.root.join(path)).unwrap().modified().unwrap();
+        let path = copy.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, data).unwrap();
+        write(&path, data, time);
+    }
+    fs::copy(&checked, copy.join(CHECKED)).unwrap();
+    let exe = copy.join("py/python.exe");
+    let info = fs::metadata(&exe).unwrap();
+    write(&exe, b"PYTHON", info.modified().unwrap());
+    // Some Linux file systems have no creation time.
+    assert_eq!(launch_with(&copy, &f.pin).is_err(), info.created().is_ok());
 }
 
 #[test]
