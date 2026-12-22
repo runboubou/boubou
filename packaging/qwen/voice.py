@@ -951,6 +951,22 @@ def order_replies(unit, link_line=None):
                     finish_reason = reason
 
         model._stream_tokens = stream
+
+        from speech_to_speech.LLM import language_model
+        read = language_model.mlx_stream_generate
+
+        def stop_if_cancelled(done, total):
+            if cancelled():
+                raise RuntimeError("The response was cancelled.")
+
+        def read_in_steps(*args, **kwargs):
+            if threading.current_thread() is not model_thread:
+                return read(*args, **kwargs)  # Another unit's reply. Each unit wraps this function.
+            # A step of mlx-lm's default 2,048 tokens can take 5 seconds on an M2 Pro. A cancelled
+            # prompt that is read to its end can outlast the cleanup timer, which stops the runner.
+            return read(*args, prompt_progress_callback=stop_if_cancelled, prefill_step_size=512, **kwargs)
+
+        language_model.mlx_stream_generate = read_in_steps
     provider = None
     if hasattr(model, "_request"):
         # Responses finishes preparing input inside _generate. The SDK can
