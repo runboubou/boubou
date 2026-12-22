@@ -2737,7 +2737,12 @@ fn a_description_too_long_for_the_decision_model_is_named_to_the_author() {
     let line = "The decision model reads at most 64 tokens of a tool's name and description. \
                 \"follow\" takes 66, so turns that offer it can fail. Shorten its description.";
     let message = too_long_message("follow", "66", "64");
-    let replies = vec![Reply { ..offered }, Reply { ..offered }, FOLLOW_CALL];
+    let fitting = Reply {
+        tools: &["wait"],
+        text: "",
+        calls: &[("c1", "wait", "{}")],
+    };
+    let replies = vec![Reply { ..offered }, Reply { ..offered }, fitting];
     let mut game = Game::new(talk(), replies);
     game.status(0, false);
     notes(&mut game);
@@ -2751,9 +2756,11 @@ fn a_description_too_long_for_the_decision_model_is_named_to_the_author() {
     let log = &game.link.out.log;
     assert_eq!(log.iter().filter(|l| l.ends_with(line)).count(), 2);
     assert!(!log.iter().any(|l| l.contains("Shorten the name")));
-    game.turn("g3", 3, "Follow me.");
+    // The same conversation goes on with a turn that leaves the long tool out.
+    game.send(json!({"t":"turn", "id":"g3", "gen":3, "input":"Wait here.", "state":{}, "offered":["wait"]}));
     game.step(0);
-    assert!(game.mail().iter().any(|m| m["t"] == "act"));
+    let act = game.mail().into_iter().find(|m| m["t"] == "act").unwrap();
+    assert_eq!(act["name"], "wait");
     assert!(notes(&mut game).is_empty());
 
     // The runner can also refuse the request before it creates a response.
