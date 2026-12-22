@@ -51,7 +51,7 @@ class WheelInventoryTest(unittest.TestCase):
         self.files = {
             PURE: {
                 "h11/": b"", "h11/__init__.py": b"raise AssertionError",
-                "h11/vendor/ThirdParty.txt": TERMS,
+                "h11/tests/test_h11.py": b"packed test", "h11/vendor/ThirdParty.txt": TERMS,
                 "h11-1.dist-info/WHEEL": b"Wheel-Version: 1.0\nTag: py3-none-any\nTag: py2-none-any\n",
                 "h11-1.dist-info/METADATA": (
                     b"Metadata-Version: 2.4\nName: H11\nVersion: 1\nLicense-Expression: MIT\n"
@@ -65,6 +65,7 @@ class WheelInventoryTest(unittest.TestCase):
                 "cpu/core.DLL": b"dll", "cpu/tool.exe": b"exe", "cpu/COPYING": b"candidate",
                 "cpu/vendor/other.dist-info/METADATA": b"vendored",
                 "cpu-2+cpu.data/scripts/unused.exe": b"script", "cpu/test.onnx": b"model", "cpu/x.pyc": b"cache",
+                "cpu/tests/test_core.py": b"test",
                 "torch/include/ATen/ATen.h": b"header", HEADER: b"licensed header",
             },
             SKLEARN: {
@@ -116,14 +117,14 @@ class WheelInventoryTest(unittest.TestCase):
         self.assertEqual((cpu["name"], cpu["version"], cpu["wheel"]), ("cpu", "2+cpu", CPU))
         self.assertEqual(cpu["sha256"], sha256((self.wheels / CPU).read_bytes()))
         self.assertEqual([item["member"] for item in pure["installed"] if item["path"] == "deps.zip"],
-                         ["h11/__init__.py", "h11/vendor/ThirdParty.txt"])
+                         ["h11/__init__.py", "h11/tests/test_h11.py", "h11/vendor/ThirdParty.txt"])
         packed = next(item for item in pure["installed"] if item.get("member") == "h11/__init__.py")
         original = self.files[PURE][packed["member"]]
         self.assertEqual((packed["size"], packed["sha256"]), (len(original), sha256(original)))
         self.assertIn("Lib/site-packages/h11-1.dist-info/METADATA", [item["path"] for item in pure["installed"]])
         self.assertEqual({item["member"] for item in cpu["omitted"]},
                          {"cpu-2+cpu.data/scripts/unused.exe", "cpu/test.onnx", "cpu/x.pyc",
-                          "torch/include/ATen/ATen.h"})
+                          "cpu/tests/test_core.py", "torch/include/ATen/ATen.h"})
         self.assertEqual({item["member"] for item in sklearn["omitted"]},
                          {"sklearn/.libs/msvcp140.dll", "sklearn/.libs/vcomp140.dll"})
         loader, = [item for item in sklearn["installed"] if "original" in item]
