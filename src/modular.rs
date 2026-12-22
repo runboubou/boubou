@@ -2502,14 +2502,12 @@ with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
     key = pipe.read()
 listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
 listener.listen()
-with listener.accept()[0] as peer:
-    request = b""
-    while not request.endswith(b"\r\n\r\n"):
-        request += peer.recv(1)
-    assert request.startswith(("POST " + sys.argv[1] + " HTTP/1.1\r\n").encode())
-    assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
-    peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
-time.sleep(30)
+while True:
+    with listener.accept()[0] as peer:
+        request = peer.recv(1024)
+        assert request.startswith(("POST " + sys.argv[1] + " HTTP/1.1\r\n").encode())
+        assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
+        peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
 "#,
                 path,
             ]);

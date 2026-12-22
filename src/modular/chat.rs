@@ -979,14 +979,12 @@ with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
     key = pipe.read()
 listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
 listener.listen()
-with listener.accept()[0] as peer:
-    request = b""
-    while not request.endswith(b"\r\n\r\n"):
-        request += peer.recv(1)
-    assert request.startswith(b"POST /v1/audio/speech HTTP/1.1\r\n")
-    assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
-    peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
-time.sleep(10)
+while True:
+    with listener.accept()[0] as peer:
+        request = peer.recv(1024)
+        assert request.startswith(b"POST /v1/audio/speech HTTP/1.1\r\n")
+        assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
+        peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
 "#,
         ]);
         let server =
@@ -1039,13 +1037,11 @@ with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
     key = pipe.read()
 listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
 listener.listen()
-with listener.accept()[0] as peer:
-    request = b""
-    while not request.endswith(b"\r\n\r\n"):
-        request += peer.recv(1)
-    assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
-    peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
-time.sleep(10)
+while True:
+    with listener.accept()[0] as peer:
+        request = peer.recv(1024)
+        assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
+        peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
 "#,
         ]);
         let server =
@@ -1201,11 +1197,10 @@ def stop(*_):
     os._exit(0)
 signal.signal(signal.SIGTERM, stop)
 listener.listen()
-with listener.accept()[0] as peer:
-    peer.recv(1024)
-    peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
 while True:
-    time.sleep(1)
+    with listener.accept()[0] as peer:
+        peer.recv(1024)
+        peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
 "#,
         ]);
         let mut server =
