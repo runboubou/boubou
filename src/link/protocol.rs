@@ -11,14 +11,6 @@ use std::{
 /// The protocol version this side speaks.
 pub const VERSION: u64 = 2;
 
-/// Budget one token per ASCII JSON character, reserving 3,072 of T1's 8,192 tokens
-/// for formatting, rules, history and the reply.
-pub const CONTENT_LIMIT: usize = 5_120;
-
-pub fn fits(instructions: &str, content: &impl Serialize) -> bool {
-    ascii(&instructions).len() + ascii(content).len() <= CONTENT_LIMIT
-}
-
 /// Game facts: a flat object of strings, numbers and booleans.
 pub type Flat = BTreeMap<String, Value>;
 
@@ -71,6 +63,8 @@ pub struct Hello {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_offers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub event_reply: Option<bool>,
     /// Offer to report each press of the talk key that the app saw.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -102,6 +96,7 @@ impl Hello {
             decision_turns: None,
             decision_model: None,
             app_reply: None,
+            review_offers: None,
             event_reply: None,
             talk_key: None,
             tool_choice: None,
@@ -151,14 +146,19 @@ impl Offer {
         }
     }
 
-    pub fn allows(&self, args: &Map<String, Value>) -> bool {
+    pub fn allows(&self, tool: &Tool, args: &Map<String, Value>) -> bool {
         match self {
             Self::Name(_) => true,
             Self::Subset {
                 parameter, values, ..
-            } => args
-                .get(parameter)
-                .is_some_and(|value| values.iter().any(|choice| value == choice)),
+            } => match args.get(parameter) {
+                Some(value) => values.iter().any(|choice| value == choice),
+                None => !tool
+                    .parameters
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|keys| keys.iter().any(|key| key == parameter)),
+            },
         }
     }
 }
@@ -186,6 +186,8 @@ pub struct Welcome {
     /// Only after the runner has confirmed manual response creation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_offers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_reply: Option<bool>,
     /// The host ignores a press of the talk key that the app did not report.
@@ -247,6 +249,8 @@ pub struct Turn {
 #[serde(deny_unknown_fields)]
 pub struct Review {
     pub turn: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offered: Option<Vec<Offer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -498,6 +502,7 @@ impl Message {
         if !hello
             && object.get("review").is_some_and(|value| {
                 !value.is_object()
+                    || value.get("offered").is_some_and(Value::is_null)
                     || value.get("reply").is_some_and(Value::is_null)
                     || value.get("tool_choice").is_some_and(Value::is_null)
             })
@@ -511,6 +516,7 @@ impl Message {
         if hello && (reader == 1 || v != 2) {
             object.remove("decision_turns");
             object.remove("app_reply");
+            object.remove("review_offers");
             object.remove("event_reply");
             object.remove("talk_key");
             object.remove("tool_choice");
@@ -521,6 +527,14 @@ impl Message {
                     "request or confirm {key} with true, otherwise omit it"
                 ));
             }
+        }
+        if (hello || welcome)
+            && let Some(flag) = object.get("review_offers")
+            && (flag != true
+                || object.get("app_reply") != Some(&Value::Bool(true))
+                || object.get("decision_turns") != Some(&Value::Bool(true)))
+        {
+            return Err("review_offers requires app_reply and native decision turns".into());
         }
         if (hello || welcome)
             && let Some(flag) = object.get("tool_choice")
@@ -627,15 +641,13 @@ impl Message {
                         )?;
                     }
                 }
-                for (i, tool) in hello.tools.iter().enumerate() {
+                let mut names = HashSet::new();
+                for tool in &hello.tools {
                     rule(
                         tool_name(&tool.name),
                         "a tool name is 1 to 64 of a-z, A-Z, 0-9, _ and -",
                     )?;
-                    rule(
-                        hello.tools[..i].iter().all(|other| other.name != tool.name),
-                        "tool names are unique",
-                    )?;
+                    rule(names.insert(&tool.name), "tool names are unique")?;
                     rule(
                         !tool.description.is_empty() && !tool.description.contains(['\r', '\n']),
                         "a tool description is one line",
@@ -799,6 +811,13 @@ impl Message {
                         self.v == 2 && status.r#gen.is_some() && numbered(&review.turn, &['b']),
                         "a review belongs to an app's v2 status for a speech turn",
                     )?;
+                    if let Some(names) = &review.offered {
+                        rule(
+                            review.reply.is_none() && review.tool_choice.is_none(),
+                            "only a model review can narrow offers",
+                        )?;
+                        offered(self.v, names)?;
+                    }
                     if let Some(line) = &review.reply {
                         rule(
                             review.tool_choice.is_none(),
@@ -973,9 +992,10 @@ fn tool_name(name: &str) -> bool {
 }
 
 fn offered(version: u64, offers: &[Offer]) -> Result<(), String> {
-    for (i, offer) in offers.iter().enumerate() {
-        if i >= 8 || offers[..i].iter().any(|other| other.name() == offer.name()) {
-            return Err("at most 8 offered tools, each once".into());
+    let mut names = HashSet::new();
+    for offer in offers {
+        if !names.insert(offer.name()) {
+            return Err("each tool can be offered only once".into());
         }
         if let Offer::Subset {
             name,

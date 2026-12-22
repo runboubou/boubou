@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -54,22 +55,22 @@ class Decider:
         gate = self.gate
         if not gate.acquire(blocking=False):
             raise TimeoutError("Decision model busy")
+        # CUDA can spend several seconds initializing on this worker's first call.
+        timeout = 10 if self._cold and self.device == "cuda" else 5
         try:
-            pending = self.worker.submit(self._score, words, history, state, tools)
+            pending = self.worker.submit(self._score, words, history, state, tools, time.monotonic() + timeout)
         except BaseException:
             gate.release()
             raise
-        # CUDA can spend several seconds initializing on this worker's first call.
-        timeout = 10 if self._cold and self.device == "cuda" else 5
         self._cold = False
         pending.add_done_callback(lambda _: gate.release())
         return pending.result(timeout=timeout)
 
-    def _score(self, words, history, state, tools):
+    def _score(self, words, history, state, tools, deadline):
         """Share one prefix and question. No option sees any other option."""
         import torch
 
-        if not words.strip() or len(tools) > 32:
+        if not words.strip() or not tools:
             raise ValueError("Invalid action input")
         current = "user now: " + words
         if len(self.tokenizer.encode(current).ids) > self.context_limit:
@@ -79,18 +80,39 @@ class Decider:
             context.append("earlier: " + " | ".join(role + ": " + text for role, text in history))
         if state:
             context.append("state: " + json.dumps(state, sort_keys=True, separators=(",", ":")))
-        ids = self.tokenizer.encode("\n".join(context)).ids[:self.context_limit]
-        groups = [0] * len(ids) + [1] * len(self.question)
-        ids += self.question
-        positions = list(range(len(ids)))
-        start = len(ids)
-        spans = []
-        options = [TALK] + [t["name"] + ": " + (t.get("description") or "") for t in tools]
-        for index, option in enumerate(options, 2):
+        context = self.tokenizer.encode("\n".join(context)).ids[:self.context_limit]
+        # Bound the quadratic attention masks by packed tokens. All options share
+        # the same prefix and reset positions, so only the final softmax is global.
+        scores, batch, size = [], [], 0
+        for tool in [None, *tools]:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Decision deadline expired")
+            option = TALK if tool is None else tool["name"] + ": " + (tool.get("description") or "")
             tokens = self.tokenizer.encode(" " + option, add_special_tokens=False).ids
             if len(tokens) > self.option_limit:
                 raise ValueError("Action description too long")
             tokens.append(self.tokenizer.token_to_id("[SEP]"))
+            if batch and size + len(tokens) > 2048:
+                scores.append(self._logits(context, batch))
+                batch, size = [], 0
+            batch.append(tokens)
+            size += len(tokens)
+        scores.append(self._logits(context, batch))
+        scores = torch.cat(scores)
+        probability, best = torch.stack((1 - scores.softmax(-1)[0], scores[1:].argmax())).tolist()
+        if not math.isfinite(probability):
+            raise ValueError("Invalid action score")
+        return probability, int(best)
+
+    def _logits(self, context, batch):
+        import torch
+
+        ids = context + self.question
+        groups = [0] * len(context) + [1] * len(self.question)
+        positions = list(range(len(ids)))
+        start = len(ids)
+        spans = []
+        for index, tokens in enumerate(batch, 2):
             spans.append(slice(len(ids), len(ids) + len(tokens)))
             ids += tokens
             positions.extend(range(start, start + len(tokens)))
@@ -109,8 +131,4 @@ class Decider:
             masks = {"full_attention": allowed[:, None], "sliding_attention": (allowed & local)[:, None]}
             hidden = self.net.backbone(input_ids=ids, position_ids=positions, attention_mask=masks).last_hidden_state
             pooled = torch.stack([hidden[0, span].mean(0) for span in spans])
-            scores = self.net.scorer(pooled).squeeze(-1).float()
-            probability, best = torch.stack((1 - scores.softmax(-1)[0], scores[1:].argmax())).tolist()
-        if not math.isfinite(probability):
-            raise ValueError("Invalid action score")
-        return probability, int(best)
+            return self.net.scorer(pooled).squeeze(-1).float()

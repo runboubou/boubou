@@ -13,6 +13,8 @@
 
 ## Engineering
 
+- BouBou provides general infrastructure. Apps own their prompts, tools, offers and decisions about effects. Keep app policy and fixed tool counts out of shared interfaces. Check actual transport and model capacity where each resource is used. A new app or a larger catalogue should need no protocol change.
+
 - Keep code small, direct and specific to this Rust/macOS runtime. Add no speculative infrastructure.
 - Create and maintain Specs for general BouBou features as public issues here. Start the title with `[SPEC]` and select the `Spec` issue type.
 - Omit internal plans and links to private resources. Follow [SECURITY.md](SECURITY.md) to report vulnerabilities privately.

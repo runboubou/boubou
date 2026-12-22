@@ -1420,6 +1420,45 @@ fn decision_turns_update_the_same_tool_in_declared_enum_order() {
 }
 
 #[test]
+fn a_value_subset_preserves_the_schema_requiredness() {
+    for (required, calls, accepted) in [
+        (false, &[("c", "give_item", "{}")][..], true),
+        (true, &[("c", "give_item", "{}")][..], false),
+        (
+            false,
+            &[("c", "give_item", r#"{"item":"pear"}"#)][..],
+            false,
+        ),
+        (
+            false,
+            &[("c", "give_item", r#"{"item":"apple"}"#)][..],
+            true,
+        ),
+    ] {
+        let mut hello = decision_hello();
+        hello["tools"][4]["parameters"]["required"] =
+            if required { json!(["item"]) } else { json!([]) };
+        let reply = Reply {
+            tools: &["give_item"],
+            calls,
+            text: "",
+        };
+        let correction = Reply {
+            tools: &["give_item"],
+            ..text_reply("OK.")
+        };
+        let mut game = Game::with_hello(talk(), vec![reply, correction], hello);
+        game.status(0, false);
+        game.send(
+            json!({"t":"turn","id":"g1","gen":1,"input":"Fruit?","state":{},
+            "offered":[{"name":"give_item","parameter":"item","values":["apple"]}]}),
+        );
+        game.step(0);
+        assert_eq!(game.mail().iter().any(|m| m["t"] == "act"), accepted);
+    }
+}
+
+#[test]
 fn decision_turns_never_widen_an_invalid_or_unconfirmed_offer() {
     for (confirmed, parameter, values) in [
         (true, "item", json!(["apple", "unknown"])),
@@ -1603,6 +1642,54 @@ fn decision_turns_only_unwrap_a_standalone_context() {
             game.runner.inputs,
             [format!("{STATE_MARK} {expected}"), "Hi".to_owned()]
         );
+    }
+}
+
+#[test]
+fn reviewed_held_offers_can_only_narrow_and_do_not_use_the_next_heartbeat() {
+    let subset = json!({"name":"give_item","parameter":"item","values":["apple"]});
+    for (menu, expected) in [
+        (Some(json!([subset])), Some(&["give_item"][..])),
+        (Some(json!([])), Some(&[][..])),
+        (None, None),
+        (Some(json!(["give_item"])), None),
+        (Some(json!(["wait"])), None),
+        (
+            Some(json!([{"name":"give_item","parameter":"item","values":["tea"]}])),
+            None,
+        ),
+    ] {
+        let mut hello = decision_hello();
+        hello["app_reply"] = json!(true);
+        hello["review_offers"] = json!(true);
+        let replies = expected
+            .map(|tools| Reply {
+                tools,
+                ..text_reply("OK.")
+            })
+            .into_iter()
+            .collect();
+        let mut game = Game::with_hello(talk(), replies, hello);
+        assert_eq!(game.mail().last().unwrap()["review_offers"], true);
+        game.send(json!({"t":"status","ack":0,"gen":1,"paused":false,"state":{},
+            "offered":["follow",{"name":"give_item","parameter":"item","values":["apple","pear"]}]}));
+        game.speak(Some("Fruit?"));
+        assert!(game.runner.tools.is_empty());
+        let mut decision = review(&mut game);
+        decision["offered"] = json!(["wait"]);
+        if let Some(names) = menu {
+            decision["review"]["offered"] = names;
+        }
+        game.send(decision);
+        game.step(0);
+        assert_eq!(game.runner.responses, u32::from(expected.is_some()));
+        if expected.is_some_and(|tools| !tools.is_empty()) {
+            assert_eq!(
+                game.runner.sessions.last().unwrap()["tools"][0]["parameters"]["properties"]["item"]
+                    ["enum"],
+                json!(["apple"])
+            );
+        }
     }
 }
 
@@ -2567,30 +2654,19 @@ fn a_new_turn_can_race_response_created_without_losing_its_reply() {
 }
 
 #[test]
-fn an_ask_counts_the_same_escaped_values_as_hello() {
-    // Two pairs of quotes, one escaped newline and a surrogate pair cost 18 in total.
-    for total in [5119, 5120, 5121] {
-        let input = "7".repeat(total - 18);
-        let mut game = Game::new(talk(), vec![text_reply("Result.")]);
-        game.send(json!({"t":"ask","id":"a","instructions":"\n😀","input":input}));
-        if total > CONTENT_LIMIT {
-            assert!(game.runner.asides.is_empty());
-            assert_eq!(
-                game.answers(),
-                [json!({"id":"a","status":"failed","reason":"too_long"})]
-            );
-        } else {
-            assert_eq!(
-                game.runner.asides[0]["input"][0]["content"][0]["text"],
-                input
-            );
-            game.step(1);
-            assert_eq!(
-                game.answers(),
-                [json!({"id":"a","status":"done","text":"Result."})]
-            );
-        }
-    }
+fn an_ask_passes_the_complete_input_to_the_model() {
+    let input = "雪".repeat(1000);
+    let mut game = Game::new(talk(), vec![text_reply("Result.")]);
+    game.send(json!({"t":"ask","id":"a","instructions":"\n😀","input":input}));
+    assert_eq!(
+        game.runner.asides[0]["input"][0]["content"][0]["text"],
+        input
+    );
+    game.step(1);
+    assert_eq!(
+        game.answers(),
+        [json!({"id":"a","status":"done","text":"Result."})]
+    );
 }
 
 #[test]
@@ -2605,18 +2681,31 @@ fn malformed_ask_values_do_not_appear_in_diagnostics() {
 
 #[test]
 fn ask_errors_and_unsuccessful_terminals_discard_partial_text() {
-    for status in ["rejected", "failed", "incomplete", "cancelled"] {
+    for status in [
+        "rejected",
+        "input_too_long",
+        "overflow",
+        "failed",
+        "incomplete",
+        "cancelled",
+    ] {
         let mut game = Game::new(talk(), vec![text_reply("Discard."), text_reply("Fresh.")]);
         game.ask("a");
         let request = &game.runner.events[0]["response"]["metadata"]["boubou_request"];
-        let error = json!({"type":"error","error":{"event_id":request,"message":"Room 23."}});
-        if status == "rejected" {
+        let error =
+            json!({"type":"error","error":{"event_id":request,"code":status,"message":"Room 23."}});
+        if matches!(status, "rejected" | "input_too_long") {
             game.runner.events.clear();
             game.runner.active = None;
             game.link.runner_event(&error, game.now);
         } else {
             let mut end = game.runner.events.pop_back().unwrap();
-            end["response"]["status"] = json!(status);
+            if status == "overflow" {
+                end["response"]["status"] = json!("failed");
+                end["response"]["status_details"] = json!({"error":{"type":"input_too_long"}});
+            } else {
+                end["response"]["status"] = json!(status);
+            }
             game.runner
                 .events
                 .push_back(json!({"type":"error","error":{"message":"Room 23."}}));
@@ -2628,15 +2717,18 @@ fn ask_errors_and_unsuccessful_terminals_discard_partial_text() {
         }
         let expected = if status == "cancelled" {
             json!({"id":"a","status":"cancelled"})
+        } else if matches!(status, "input_too_long" | "overflow") {
+            json!({"id":"a","status":"failed","reason":"too_long"})
         } else {
             json!({"id":"a","status":"failed","reason":"error"})
         };
         assert_eq!(game.answers(), [expected]);
         let diagnostic = game.link.out.log.back().unwrap();
         match status {
-            "rejected" => {
+            "rejected" | "input_too_long" => {
                 assert!(diagnostic.contains("rejected response.create for the app query"))
             }
+            "overflow" => assert!(diagnostic.contains("app query with status failed")),
             "cancelled" => assert!(diagnostic.ends_with("The runner reported an error.")),
             _ => assert!(diagnostic.contains(&format!("app query with status {status}"))),
         }
@@ -4016,25 +4108,38 @@ fn hello_passes_on_only_the_apps_instructions_and_selected_voice() {
 }
 
 #[test]
-fn hello_counts_both_ascii_json_values_and_refuses_instead_of_cutting() {
-    let mut hello = vectors("valid.json")[0].clone();
-    hello["tools"][0]["description"] = json!("Quote \" and smile 😀");
+fn only_offered_tools_reach_the_runner_regardless_of_catalogue_size() {
+    let mut hello = decision_hello();
     let prefix = "A\n\t\\\u{8}雪";
     assert_eq!(ascii(&prefix), r#""A\n\t\\\u0008\u96ea""#);
-    let room = CONTENT_LIMIT - ascii(&hello["tools"]).len() - ascii(&prefix).len();
-    for extra in [0, 1, 2] {
-        let instructions = format!("{prefix}{}", "1".repeat(room - 1 + extra));
-        hello["instructions"] = json!(instructions);
-        let mut game = Game::with_hello(talk(), vec![], hello.clone());
-        if extra <= 1 {
-            assert_eq!(game.runner.sessions[0]["instructions"], instructions);
-        } else {
-            let error = &game.mail()[0]["error"];
-            assert_eq!(error["code"], "too_long");
-            assert!(error["fix"].as_str().unwrap().contains("5120"));
-            assert!(game.link.session().is_none() && game.runner.sessions.is_empty());
-        }
+    hello["instructions"] = json!(format!("{prefix}{}", "雪".repeat(1000)));
+    let tools = hello["tools"].as_array_mut().unwrap();
+    for n in 0..1000 {
+        tools.push(json!({"name":format!("t{n}"),"description":"Pick one.","parameters":{"type":"object"}}));
     }
+    let names = &[
+        "t999", "t9", "t8", "t7", "t6", "t5", "t4", "t3", "t2", "t1", "t0",
+    ];
+    let mut game = Game::with_hello(
+        talk(),
+        vec![Reply {
+            tools: names,
+            ..text_reply("OK.")
+        }],
+        hello.clone(),
+    );
+    assert_eq!(
+        game.runner.sessions[0]["instructions"],
+        hello["instructions"]
+    );
+    assert_eq!(game.runner.sessions[0]["tools"], json!([]));
+    let all = (0..1000).map(|i| format!("t{i}")).collect::<Vec<_>>();
+    game.send(json!({"t":"status","ack":0,"gen":0,"paused":false,"state":{},"offered":all}));
+    let epoch = game.link.epoch.as_ref().unwrap();
+    assert_eq!(epoch.game.as_ref().unwrap().offered.len(), all.len());
+    game.send(json!({"t":"turn","id":"g1","gen":1,"input":"Pick.","state":{},"offered":names}));
+    game.step(0);
+    assert_eq!(game.runner.tools, names);
 }
 
 /// The final subtitles of turn `g1` and whether any act went out.

@@ -815,7 +815,7 @@ def _check_mlx_blocks(text, calls, lm):
         raise ValueError("Invalid native tool block") from None
 
 
-def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, config, response):
+def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, config, response, *, check_context=None):
     """Keep MLX on the runner's own generation lock and use its ordinary output parts."""
     from speech_to_speech.LLM import language_model as lm
     from speech_to_speech.pipeline.messages import LLMResponseChunk
@@ -872,6 +872,8 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
     prompt += prefix
     ctx.input_tokens = len(model.tokenizer.encode(prompt))
     cap = limit(config, response)
+    if check_context is not None:
+        check_context(ctx.input_tokens, cap)
     pieces, finished = [], False
     with model._generation_lock, lm.MLXLockContext(handler_name="MLX-LLM"):
         iterator = lm.mlx_stream_generate(model.model, model.tokenizer, prompt, max_tokens=cap,

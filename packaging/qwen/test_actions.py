@@ -257,6 +257,31 @@ class Controls(unittest.IsolatedAsyncioTestCase):
 
 
 class Decisions(unittest.TestCase):
+    def test_all_assisted_options_compete_with_one_speech_score(self):
+        import time
+        import torch
+        from boubou_decision import Decider
+
+        # Independent option embeddings. Put the best option in the last batch.
+        model = Decider.__new__(Decider)
+        model.device, model.context_limit, model.option_limit, model.window = "cpu", 256, 64, 128
+        model.question = [1]
+        model.tokenizer = Mock()
+        model.tokenizer.token_to_id.return_value = 0
+        model.tokenizer.encode.side_effect = lambda text, **kw: SimpleNamespace(
+            ids=[2 if text.startswith(" t64:") else 1] * 64)
+        model.net = SimpleNamespace(
+            backbone=lambda input_ids, **kw: SimpleNamespace(last_hidden_state=input_ids.float().unsqueeze(-1)),
+            scorer=torch.nn.Identity(),
+        )
+        tools = [dict(TALK, name=f"t{i}") for i in range(65)]
+        with patch.object(model, "_logits", wraps=model._logits) as batches:
+            probability, best = model._score("Start.", [], {}, tools, time.monotonic() + 30)
+        self.assertGreater(batches.call_count, 1)
+        self.assertEqual(best, 64)
+        expected = torch.tensor([64 / 65] * 65 + [128 / 65]).softmax(0)
+        self.assertAlmostEqual(probability, 1 - expected[0].item())
+
     def test_decision_keeps_the_outcome_not_past_call_syntax(self):
         context = CONTEXT + ' {"output": "Confirmed."}'
         user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Next."}]}

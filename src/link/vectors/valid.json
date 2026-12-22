@@ -6,7 +6,7 @@
   {"v": 3, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "2.0.0", "error": {"code": "update_mod", "fix": "Update the mod: BouBou needs protocol 2 or 3."}},
   {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "update_boubou", "fix": "Update BouBou: the mod speaks a newer protocol."}},
   {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "not_ready", "fix": "BouBou is still downloading its models."}},
-  {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "too_long", "fix": "Shorten instructions and tools to 5120 ASCII JSON characters in total."}},
+  {"v": 1, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "too_long", "fix": "Shorten the session instructions for this model."}},
   {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Follow me, quietly.", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]},
   {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "say", "turn": "g1", "gen": 1, "text": "Right behind", "final": false},
   {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "say", "turn": "b1", "gen": 1, "text": "On it.", "final": true, "heard": "wait here"},
@@ -31,5 +31,6 @@
   {"v": 1, "e": "k3h9x0qa", "s": 5, "t": "answer", "id": "a3", "status": "cancelled"},
   {"v": 1, "e": "k3h9x0qa", "s": 6, "t": "answer", "id": "a4", "status": "failed", "reason": "timeout"},
   {"v": 1, "e": "k3h9x0qa", "s": 7, "t": "answer", "id": "a5", "status": "failed", "reason": "too_long"},
-  {"v": 1, "e": "k3h9x0qa", "s": 8, "t": "answer", "id": "a6", "status": "failed", "reason": "error"}
+  {"v": 1, "e": "k3h9x0qa", "s": 8, "t": "answer", "id": "a6", "status": "failed", "reason": "error"},
+  {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]}
 ]

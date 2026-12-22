@@ -182,6 +182,21 @@ class ResponsesTest(unittest.TestCase):
             for name in ("OpenAI-Organization", "OpenAI-Project", "X-Extra"):
                 self.assertNotIn(name, headers)
 
+    def test_selected_request_count_uses_the_same_local_model_and_actual_reply_limit(self):
+        with self.handler() as model:
+            self.http.mode = b'{"object":"response.input_tokens","input_tokens":8120}'
+            body = {"model": "qwen", "input": "Look up the location.", "tools": [TOOL]}
+            turn = Mock(wants_audio=True)
+            turn.response.max_output_tokens = 96
+            self.assertEqual(model.link_context(body, turn, body, "auto", 256), ((8120, 8192), 96))
+            path, headers, sent = self.http.requests[-1]
+            self.assertEqual(path, "/v1/responses/input_tokens")
+            self.assertEqual(headers["Authorization"], "Bearer " + self.server.api_key)
+            self.assertEqual(sent, body)
+            self.http.mode = b'{"object":"response.input_tokens","input_tokens":-1}'
+            with self.assertRaises(ValueError):
+                model.link_context(body, turn, body, "auto", 256)
+
     def test_limits_follow_the_resolved_turn_on_the_wire(self):
         from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
         from speech_to_speech.pipeline.messages import GenerateResponseRequest

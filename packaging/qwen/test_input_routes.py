@@ -788,6 +788,8 @@ def check_mlx_limits(voice, handler, lookup):
         config = state.runtime_config
         model = handler(stop, prompts, generated, setup_kwargs=dict(device="cpu", backend="mlx", cancel_scope=scope))
         configured = model.gen_kwargs
+        if link:
+            model.model = SimpleNamespace(args=SimpleNamespace(max_position_embeddings=513))
         configured["max_new_tokens"] = 512
         processor = LMOutputProcessor(stop, generated, sentences, setup_kwargs=dict(cancel_scope=scope))
         speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
@@ -914,6 +916,9 @@ def check_mlx_limits(voice, handler, lookup):
             assert " ".join(spoken).split() == ["Echo"] * (words if audio else 0)
             if status == "incomplete":
                 assert done.status_details.reason == "max_output_tokens"
+            if mode == "overflow":
+                assert done.status_details.error.type == "input_too_long"
+                assert not done.output
             if mode == "native tool":
                 assert not any(item.type == "function_call" for item in done.output)
 
@@ -960,6 +965,11 @@ def check_mlx_limits(voice, handler, lookup):
     run(512, 512, limit=3, tools=[lookup], status="completed")
     _, _, link = wire(link=True)
     link(512, 512, limit=3, session_limit=7, status="completed")
+    _, limits, link = wire(link=True)
+    limits["max_new_tokens"] = 513
+    link(None, 0, tools=[lookup], mode="overflow", status="failed")
+    limits["max_new_tokens"] = 512
+    link(512, 1, mode="stop", status="completed")
 
 
 async def check_exhausted_audio_replay(voice):

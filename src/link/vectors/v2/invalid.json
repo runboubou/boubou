@@ -134,5 +134,8 @@
   {"why": "Select each value once", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "event", "id": "g1", "gen": 0, "kind": "bell", "facts": {}, "offered": [{"name": "book", "parameter": "seat", "values": ["aisle", "aisle"]}]}},
   {"why": "A silent result cannot also reply", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "result", "call": "c1", "status": "silent", "reply": "Ah."}},
   {"why": "A receipt must follow its final say", "message": {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "delivery", "b": "m2p7r4tz", "turn": "g1", "gen": 0, "say": 4, "status": "completed"}},
-  {"why": "Idle is not a delivery outcome", "message": {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "delivery", "b": "m2p7r4tz", "turn": "g1", "gen": 0, "say": 4, "status": "idle"}}
+  {"why": "Idle is not a delivery outcome", "message": {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "delivery", "b": "m2p7r4tz", "turn": "g1", "gen": 0, "say": 4, "status": "idle"}},
+  {"why": "a review must not repeat a function", "message": {"v": 2, "e": "k3h9x0qa", "s": 8, "t": "status", "gen": 1, "ack": 7, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "offered": [{"name": "book", "parameter": "seat", "values": ["aisle"]}, "book"]}}},
+  {"why": "a null review list cannot inherit offers", "message": {"v": 2, "e": "k3h9x0qa", "s": 8, "t": "status", "gen": 1, "ack": 7, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "offered": null}}},
+  {"why": "an exact reply cannot offer actions", "message": {"v": 2, "e": "k3h9x0qa", "s": 8, "t": "status", "gen": 1, "ack": 7, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "offered": ["book"], "reply": "Aisle."}}}
 ]

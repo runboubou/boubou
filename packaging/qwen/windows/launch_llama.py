@@ -18,8 +18,9 @@ import build_llama
 import cuda_device
 import qwen
 
+CONTEXT_TOKENS = 8192
 T1 = (
-    "--parallel", "1", "--ctx-size", "8192", "--batch-size", "256", "--ubatch-size", "128",
+    "--parallel", "1", "--ctx-size", str(CONTEXT_TOKENS), "--batch-size", "256", "--ubatch-size", "128",
     "--threads", "4", "--threads-batch", "4", "--fit", "off", "--device", "CUDA0", "-ngl", "all",
     "--flash-attn", "on", "--reasoning", "off", "--no-mmproj", "--no-repack", "--no-warmup",
     "--cache-ram", "0", "--ctx-checkpoints", "0",
@@ -40,6 +41,7 @@ class Server:
     base_url: str
     api_key: str
     process: subprocess.Popen
+    context_tokens: int = CONTEXT_TOKENS
 
 
 @dataclass(repr=False)
@@ -155,7 +157,7 @@ def _ready(process, port, key, workers):
     props = json.loads(body)
     slots, context = props["total_slots"], props["default_generation_settings"]["n_ctx"]
     return (props["model_alias"] == "qwen" and props["ui"] is False
-            and type(slots) is int and slots == 1 and type(context) is int and context == 8192)
+            and type(slots) is int and slots == 1 and type(context) is int and context == CONTEXT_TOKENS)
 
 
 @contextmanager

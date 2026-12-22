@@ -40,10 +40,6 @@
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"pos": {"x": 1, "y": 2}}, "offered": ["follow", "wait", "go_to_marker", "rest", "give_item"]}
   },
   {
-    "why": "at most 8 offered tools",
-    "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {"health": 100, "threat": "none", "posture": "sneaking", "mode": "follow", "marker": true, "bag": "bandage,water_bottle"}, "offered": ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]}
-  },
-  {
     "why": "each tool is offered at most once",
     "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "turn", "id": "g1", "gen": 1, "input": "Hi", "state": {}, "offered": ["follow", "follow"]}
   },
