@@ -9,7 +9,7 @@ from queue import Queue
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import torch
@@ -888,49 +888,67 @@ def check_mlx_speech(voice, handler):
 async def check_mlx_context(voice, handler, lookup):
     """An event that does not fit is refused before it changes anything. Every character is one token."""
     from speech_to_speech.LLM import language_model
-    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse
+    from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
+    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, TTSInput
 
     def template(messages, tokenize, **options):
         assert options == dict(add_generation_prompt=True, enable_thinking=False)
+        if during_count:
+            during_count.pop()()
         prompt = "".join(f"<{message['role']}>{message['content']}" for message in messages) + "<assistant>"
         return {"input_ids": list(prompt)} if tokenize else prompt
 
     def tokens(model, tokenizer, prompt, *, max_tokens, **options):
         generated.append((len(prompt), max_tokens))
-        yield SimpleNamespace(text="Hello.", finish_reason="stop")
+        # The key and its opening quote are already in a private prompt.
+        yield SimpleNamespace(text='lookup": {}}' if prompt.endswith('{"') else "Hello.", finish_reason="stop")
 
     prompts, replies, sentences, scope, generated = Queue(), Queue(), Queue(), CancelScope(), []
-    service = RealtimeService(text_prompt_queue=prompts)
+    during_count, turns, decider = [], SpeculativeTurnTracker(), Mock(threshold=0.5)
+    service = RealtimeService(text_prompt_queue=prompts, speculative_turns=turns)
     session = service.register()
     state = service._state(session)
     config = state.runtime_config
     wire = AsyncMock()
     with (patch.object(language_model, "mlx_stream_generate", tokens, create=True),
-          patch("torch.mps.empty_cache")):
-        model = handler(Event(), prompts, replies, setup_kwargs=dict(device="cpu", backend="mlx", cancel_scope=scope))
+          patch.object(voice["actions"], "mlx_keys", return_value=None), patch("torch.mps.empty_cache")):
+        model = handler(Event(), prompts, replies, setup_kwargs=dict(
+            device="cpu", backend="mlx", cancel_scope=scope, speculative_turns=turns))
         model.tokenizer = SimpleNamespace(apply_chat_template=template, encode=list)
         model.gen_kwargs["max_new_tokens"] = 1024
-        processor = SimpleNamespace(queue_in=replies, queue_out=sentences)
+        processor = LMOutputProcessor(Event(), replies, sentences, setup_kwargs=dict(
+            cancel_scope=scope, speculative_turns=turns))
         speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
-        unit = SimpleNamespace(handlers=[model, processor, speaker], service=service, text_prompt_queue=prompts,
-                               cancel_scope=scope, session=SimpleNamespace(
-                                   session_id=session, released_at=None, transport=wire))
+        unit = SimpleNamespace(index=0, handlers=[model, processor, speaker], service=service, text_prompt_queue=prompts,
+                               cancel_scope=scope, output_queue=Queue(), text_output_queue=Queue(),
+                               response_playing=Event(), session=SimpleNamespace(
+                                   session_id=session, released_at=None, transport=wire, pending_output_item=None))
         voice["order_replies"](unit)
-        route = voice["fit_context"](websocket_router._dispatch_client_event)
+        route = voice["_order_preparations"](voice["fit_context"](voice["actions"].negotiate(
+            websocket_router._dispatch_client_event, lambda gate: decider)))
 
         async def send(kind, **fields):
             wire.reset_mock()
             await route(unit, session, {"type": kind, "event_id": "client", **fields}, wire)
+            while hasattr(unit.session, "_boubou_preparation_cleanup"):
+                await asyncio.sleep(0.001)
             return [event for call in wire.send_events.await_args_list for event in call.args[0]]
 
         def user(text):
             return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
 
-        def finish(failed=False):
-            *_, end = model.process(prompts.get_nowait())
-            assert isinstance(end, EndOfResponse) and bool(end.error) == failed
-            assert list(speaker.process(end)) == [AUDIO_RESPONSE_DONE]
-            service.finish_response(session, response_key=end.response_key)
+        def finish(status="completed"):
+            """Generate the queued reply and return the events the app gets for it."""
+            events = []
+            for output in model.process(prompts.get_nowait()):
+                for item in processor.process(output):
+                    if isinstance(item, EndOfResponse):
+                        assert list(speaker.process(item)) == [AUDIO_RESPONSE_DONE]
+                        events += service.finish_response(session, response_key=item.response_key)
+                    elif not isinstance(item, TTSInput):
+                        events += service.dispatch_pipeline_event(session, item)
+            assert [event.response.status for event in events if event.type == "response.done"] == [status], events
+            return events
 
         async def fits(size, response):
             """Find the longest input that is accepted, and check that one more character is refused."""
@@ -980,7 +998,7 @@ async def check_mlx_context(voice, handler, lookup):
         await fits(await room({}), {})
         assert generated[-1] == (7168, 1024)
 
-        async def before_reply(kind, param, build, reserve, forced=False, response=None):
+        async def before_reply(kind, param, build, reserve, response=None):
             """Find the longest update or item that leaves room for the next reply, and refuse one more character.
             The reply that follows must be the request that was counted."""
             settings, before = config.session.model_copy(deep=True), config.chat.copy(deep=True)
@@ -989,7 +1007,7 @@ async def check_mlx_context(voice, handler, lookup):
                 sent = await send(kind, **{param: build("字" * size)})
                 assert [event.type for event in sent] == [accepted], (kind, sent)
                 await send("response.create", response=response or {})
-                finish(failed=forced)  # The fakes cannot finish a forced call.
+                finish()
                 config.session, config.chat = settings.model_copy(deep=True), before.copy(deep=True)
                 return generated[-1]
 
@@ -1016,13 +1034,11 @@ async def check_mlx_context(voice, handler, lookup):
         text = {"output_modalities": ["text"]}
         await before_reply("session.update", "session", settings(instructions=str, **text), 1024, response=text)
         await before_reply("session.update", "session", settings(tools=described), 1024)
-        with patch.object(voice["actions"], "mlx_keys", return_value=None):
-            for choice in ("required", {"type": "function", "name": "lookup"}):
-                await before_reply("session.update", "session", settings(tools=described, tool_choice=choice),
-                                   256, forced=True)
-            config.session.tools, config.session.tool_choice = [lookup], "required"
-            await before_reply("conversation.item.create", "item", user, 256, forced=True)
-            config.session.tools, config.session.tool_choice = [], "auto"
+        for choice in ("required", {"type": "function", "name": "lookup"}):
+            await before_reply("session.update", "session", settings(tools=described, tool_choice=choice), 256)
+        config.session.tools, config.session.tool_choice = [lookup], "required"
+        await before_reply("conversation.item.create", "item", user, 256)
+        config.session.tools, config.session.tool_choice = [], "auto"
         config.session.decision_turns = True
         await before_reply("session.update", "session", settings(tools=described), 1024)
         config.session.decision_turns = False
@@ -1050,16 +1066,147 @@ async def check_mlx_context(voice, handler, lookup):
             assert [event.type for event in await send("session.update", session=settings(**changed)(""))] == [kind]
         config.session, config.chat = saved
 
-        # A reply that forces a function or uses the decision model is not checked yet.
-        long = [user("a" * 9000)]
-        for response in (dict(tools=[lookup], tool_choice="required"), dict(tools=[lookup])):
-            config.session.decision_model = "enabled" if "tool_choice" not in response else "disabled"
+        # A forced function has its own prompt and reply limit.
+        other = {**lookup, "name": "other", "description": "b" * 9000}
+        named = {"type": "function", "name": "lookup"}
+        for response, reserve in (({"tools": [lookup], "tool_choice": "required"}, 256),
+                                  ({"tools": [lookup, other], "tool_choice": named}, 256),
+                                  ({"tools": [lookup], "tool_choice": named, "max_output_tokens": 100}, 100)):
+            await fits(await room(response), response)
+            assert generated[-1] == (8192 - reserve, reserve)
+
+        def heard(text, turn=(None, None), **options):
+            """An automatic reply to speech. Returns the events before the model runs."""
+            turn = dict(zip(("turn_id", "turn_revision"), turn))
+            return [event for item in (SpeechStartedEvent(**turn, **options), SpeechStoppedEvent(**turn),
+                                       TranscriptionCompletedEvent(transcript=text, **turn))
+                    for event in service.dispatch_pipeline_event(session, item)]
+
+        async def speech(reserve):
+            """Find the longest transcript that is answered, and check that one more character fails its reply."""
             before = config.chat.copy(deep=True)
-            assert [event.type for event in await send("response.create", response={**response, "input": long})] == [
-                "response.created"]
-            prompts.get_nowait()
-            service.finish_response(session)
+
+            def answer(size, status="completed"):
+                count = len(generated)
+                events = heard("字" * size) + finish(status)
+                assert [event.type for event in events].count("response.created") == 1
+                return events, len(generated) - count
+
+            assert answer(1)[1] == 1
+            size = 8192 - reserve - generated[-1][0] + 1
+            config.chat = before.copy(deep=True)
+            events, started = answer(size + 1, "failed")
+            error, = (event.error for event in events if event.type == "error")
+            assert (error.type, error.code, error.param) == ("response_failed", "input_too_long", "response")
+            assert started == 0 and events[-1].response.output == []
+            # The transcript and the earlier conversation stay, and a shorter request works at once.
+            assert config.chat.buffer[:-1] == before.buffer
+            assert config.chat.buffer[-1].content[0].text == "字" * (size + 1)
+            assert [event.type for event in await send("conversation.item.delete", item_id=config.chat.buffer[-1].id)
+                    ] == ["conversation.item.deleted"]
+            assert answer(size)[1] == 1 and generated[-1] == (8192 - reserve, reserve)
             config.chat = before
+
+        saved = config.session.model_copy(deep=True), config.chat.copy(deep=True)
+        await send("session.update", session=settings(tools=described)("Look it up."))
+        functions, config.session.tools = config.session.tools, []
+        config.session.max_output_tokens = 100  # An automatic reply does not follow it.
+        await speech(1024)
+        config.session.max_output_tokens = None
+        config.session.tools = functions
+        await speech(1024)
+        config.session.tool_choice = "required"
+        await speech(256)
+        config.session.tools, config.session.tool_choice = [], "auto"
+
+        # The decision model picks the prompt first. Only that prompt counts.
+        # It can be chosen when no call waits for a result.
+        await send("conversation.item.create", item={
+            "type": "function_call_output", "call_id": "open", "output": "Done."})
+        assert (await send("session.update", session={
+            "type": "realtime", "decision_model": "enabled"}))[0].decision_model_confirmed
+        config.session.tools = functions
+        for score, reserve in ((0.9, 256), (0.1, 1024)):
+            decider.score.return_value = score, 0
+            await speech(reserve)
+            handled = dict(config._boubou_handled)
+            await fits(await room({}), {})
+            assert generated[-1] == (8192 - reserve, reserve)
+            config._boubou_handled = handled
+        large = {**lookup, "description": "b" * 9000}
+        decider.score.return_value = 0.1, 0
+        history, asked = len(config.chat.buffer), {"input": [user("Hello")], "tools": [large], "max_output_tokens": 100}
+        assert [event.type for event in await send("response.create", response=asked)] == ["response.created"]
+        finish()
+        assert [item.role for item in config.chat.buffer[history:]] == ["user", "assistant"]
+        before = config.chat.copy(deep=True), dict(config._boubou_handled)
+        decider.score.return_value = 0.9, 0
+        refused, = await send("response.create", response=asked)
+        assert (refused.error.code, refused.error.param) == ("input_too_long", "response")
+        decider.score.side_effect = RuntimeError("No score")
+        refused, = await send("response.create", response={**asked, "tools": [lookup]})
+        assert refused.error.code == "decision_model_unavailable"
+        decider.score.side_effect = None
+        assert config.chat.buffer == before[0].buffer and config._boubou_handled == before[1]
+        assert prompts.empty() and not (state.in_response or state.response_pending)
+        assert [event.type for event in await send("response.create", response={**asked, "tools": [lookup]})] == [
+            "response.created"]
+        call, = (event for event in finish() if event.type == "response.function_call_arguments.done")
+        assert (call.name, call.arguments) == ("lookup", "{}")
+        await send("conversation.item.create", item={
+            "type": "function_call_output", "call_id": call.call_id, "output": "Done."})
+
+        # The Mac runner keeps an interrupted reply until it knows that it heard words. A new request ends it at once.
+        decider.score.return_value = 0.1, 0
+        service.min_interruption_words = 2
+        heard("Tell me a story.")
+        story = model.process(prompts.get_nowait())
+        for item in processor.process(next(story)):
+            if not isinstance(item, TTSInput):
+                service.dispatch_pipeline_event(session, item)
+        service.dispatch_pipeline_event(session, SpeechStartedEvent(turn_id="cut", interrupt_response=True))
+        assert state.suspended.response_key is not None and not state.in_response
+        asking = asyncio.create_task(send("response.create", response={**asked, "tools": [lookup]}))
+        await asyncio.sleep(0.05)
+        websocket_router._drop_suspended_reply(unit, session, "words in the interruption")
+        for output in story:
+            for item in processor.process(output):
+                if isinstance(item, EndOfResponse):
+                    list(speaker.process(item))
+        assert [event.type for event in await asyncio.wait_for(asking, 5)] == ["response.created"]
+        finish()
+        assert [part.text for item in config.chat.buffer[-2:] for part in item.content] == ["Hello", "Hello."]
+        service.min_interruption_words = 0
+
+        # A cancel or a new transcript during the count ends the old reply without a report.
+        for choice in ("required", "auto"):
+            config.session.tool_choice = choice
+            heard("a" * 9000)
+            during_count.append(scope.cancel)
+            events = [item for output in model.process(prompts.get_nowait()) for item in processor.process(output)]
+            assert not any(getattr(item, "_boubou_context_overflow", False) for item in events)
+            for item in events:
+                if isinstance(item, EndOfResponse):
+                    list(speaker.process(item))
+            service.finish_response(session, status="cancelled")
+            config.chat = saved[1].copy(deep=True)
+            turn, revision = turns.start_turn()
+            heard("a" * 9000, (turn, revision))
+            request = prompts.get_nowait()
+
+            def revise():
+                turns.segment_finalized(100)
+                reopened, newer, _ = turns.speech_started(101)
+                heard("Never mind.", (reopened, newer), reopened=True)
+
+            during_count.append(revise)
+            terminal, = (item for output in model.process(request) for item in processor.process(output))
+            assert terminal.cleanup_only
+            list(speaker.process(terminal))
+            service.close_response_key(session, terminal.response_key)
+            finish()
+            assert "Never mind." in str(config.chat.buffer) and "a" * 9000 not in str(config.chat.buffer)
+            config.chat = saved[1].copy(deep=True)
 
 
 def check_mlx_limits(voice, handler, lookup):

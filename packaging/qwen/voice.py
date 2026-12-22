@@ -684,10 +684,12 @@ def order_replies(unit, link_line=None):
     def check_mlx_context(tokens, reserve):
         nonlocal mlx_overflow
         # MLX converts generator errors to a generic terminal. Preserve the measured reason.
-        text = getattr(model.model, "language_model", model.model)
-        capacity = getattr(getattr(text, "args", None), "max_position_embeddings", None)
-        if type(capacity) is not int or capacity <= 0:
-            raise RuntimeError("The loaded text model did not report its context size.")
+        capacity = MLX_CONTEXT_TOKENS
+        if link_line is not None:
+            text = getattr(model.model, "language_model", model.model)
+            capacity = getattr(getattr(text, "args", None), "max_position_embeddings", None)
+            if type(capacity) is not int or capacity <= 0:
+                raise RuntimeError("The loaded text model did not report its context size.")
         if message := _context_overflow((tokens, capacity), max(1, reserve)):
             mlx_overflow = message
             raise _ContextOverflow(message)
@@ -727,7 +729,7 @@ def order_replies(unit, link_line=None):
                 raise _ContextOverflow(message)
         if cancelled():
             return
-        if prepared is not None:
+        if prepared is not None and not mlx:
             active_chat, _, turn, options = args
             turn = turn.model_copy(update={
                 "runtime_config": turn.runtime_config.model_copy(update={"chat": live_chat}),
@@ -737,8 +739,7 @@ def order_replies(unit, link_line=None):
             tools, choice = policy
             if mlx:
                 return (yield from actions.mlx(model, generate, tools, choice, cancelled, *args,
-                                               check_context=check_mlx_context if link_line is not None else None,
-                                               **kwargs))
+                                               check_context=check_mlx_context, **kwargs))
             if (local or automatic) and hasattr(model, "_tool_call"):
                 return (yield from actions.responses(model, generate, tools, choice, cancelled, *args,
                                                      prepared_body=prepared.body if prepared else body, **kwargs))
@@ -805,7 +806,9 @@ def order_replies(unit, link_line=None):
                 prepared, admitted_chat = handoff
                 live_chat = runtime.chat
                 policy = prepared.policy
-                request.runtime_config = runtime.model_copy(update={"session": prepared.session, "chat": admitted_chat})
+                # The MLX handler writes its reply to this chat, so it keeps the live one.
+                request.runtime_config = runtime.model_copy(update={
+                    "session": prepared.session, "chat": live_chat if mlx else admitted_chat})
                 request.response = prepared.response
             if cancelled():
                 raise RuntimeError("Cancelled before generation")
@@ -943,8 +946,7 @@ def order_replies(unit, link_line=None):
             # The prompt and MLX lock are ready. Check before the lazy iterator
             # runs its first inference.
             if not model._check_stop(generation, context):
-                if link_line is not None:
-                    check_mlx_context(context.input_tokens, model.gen_kwargs["max_new_tokens"])
+                check_mlx_context(context.input_tokens, model.gen_kwargs["max_new_tokens"])
                 reason = None
 
                 def tracked():
@@ -1007,7 +1009,7 @@ def order_replies(unit, link_line=None):
     if isinstance(processor, LMOutputProcessor):
         prepare, processor.process = processor.process, track(prepare_output)
     service = getattr(unit, "service", None)
-    if service is not None and (link_line is not None or _counting_model(unit) is model):
+    if service is not None and (link_line is not None or _checked_model(unit) is model):
         dispatch_pipeline = service.dispatch_pipeline_event
 
         def dispatch_with_context_error(conn_id, event):
@@ -1111,6 +1113,12 @@ def _counting_model(unit):
             and hasattr(model, "_tool_call")):
         return model
     return None
+
+
+def _checked_model(unit):
+    # The model whose requests fit_context() counts.
+    model = _language_model(unit)
+    return model if getattr(model, "backend", None) == "mlx" else _counting_model(unit)
 
 
 def _order_preparations(dispatch):
@@ -1246,8 +1254,7 @@ def _order_preparations(dispatch):
 
 def fit_context(dispatch):
     """Refuse an event whose next model request would not fit the model's context, before the runner
-    applies it. The Linux pin's model client and MLX count every event that shapes the request, except an
-    MLX reply that forces a function or uses the decision model. Others pass through."""
+    applies it. The Linux pin's model client and MLX can count. Other models pass through."""
     import asyncio
     import logging
     import threading
@@ -1319,16 +1326,26 @@ def fit_context(dispatch):
 
     def mlx_request(model, state, kind, raw):
         """The next request that the pinned MLX handler would generate if it applied this event, and its
-        reply room. None also for a reply that forces a function or uses the decision model."""
-        from speech_to_speech.LLM.utils import current_date_for_prompt
-        from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
+        reply room."""
+        from speech_to_speech.utils.utils import response_wants_audio
 
         candidate = next_request(model, state, kind, raw, candidate=True)
         if candidate is None:
             return None
         chat, config, response, instructions = candidate
-        session, tools, choice, forced, assisted = config.session, [], "none", None, False
-        if not is_out_of_band(response):
+        spoken = response_wants_audio(response if kind == "response.create" else config.session)
+        return mlx_preview(model, chat, config, response, instructions, spoken)
+
+    def mlx_preview(model, chat, config, response, instructions, spoken, selected=None):
+        """The counterpart of actions.preview() for the pinned MLX handler."""
+        from speech_to_speech.LLM.utils import current_date_for_prompt
+        from speech_to_speech.utils.utils import is_out_of_band
+
+        session, tools, choice = config.session, [], "none"
+        assisted, private = selected is not None, None
+        if assisted:
+            functions, choice = selected
+        elif not is_out_of_band(response):
             fields = {key: getattr(response, key) for key in ("tools", "tool_choice")
                       if getattr(response, key, None) is not None}
             try:
@@ -1336,25 +1353,22 @@ def fit_context(dispatch):
             except ValueError:
                 return None  # Tool negotiation refuses it.
             assisted = choice == "auto" and getattr(session, "decision_model", None) == "enabled"
-            if kind == "response.create" and (assisted or choice == "required"):
-                return None
-            if choice == "required":
-                forced, choice = functions, "none"
-            elif assisted:
+            if assisted:
                 choice = "none"  # Like preview(), count the plain speech that is always one outcome.
             elif choice == "auto":
                 tools = fields.get("tools", session.tools)
+        if choice in ("required", "assisted"):
+            private, choice = choice, "none"
         token = _decision_turns.set(getattr(session, "decision_turns", False))
         try:
             model._apply_instructions(
-                chat, instructions, tools, choice, None,
-                response_wants_audio(response if kind == "response.create" else session),
+                chat, instructions, tools, choice, None, spoken,
                 current_date=current_date_for_prompt(enable=model.current_date, timezone=model.current_date_tz))
         finally:
             _decision_turns.reset(token)
         messages = actions.mlx_messages(chat.to_transformers_chat)
-        if forced is not None:
-            return actions.mlx_prompt(model, messages, forced, "required"), actions.limit(config, response)
+        if private is not None:
+            return actions.mlx_prompt(model, messages, functions, private), actions.limit(config, response)
         reserve, asked = model.reply_ceiling, actions.requested_tokens(config, response)
         # The words of a reply that the decision model checked are not capped by the app's limit.
         if asked is not None and not assisted and (reserve <= 0 or asked < reserve):
@@ -1400,7 +1414,9 @@ def fit_context(dispatch):
                     or getattr(cfg, "_boubou_handled", {}) != handled or cfg.session != settings
                     or current.init_chat_message != baseline.init_chat_message or current.buffer != baseline.buffer
                     or current._pending_tool_calls != baseline._pending_tool_calls
-                    or current._ordered_pending_calls != baseline._ordered_pending_calls
+                    # The macOS pin keeps no such list. The history above holds its calls.
+                    or getattr(current, "_ordered_pending_calls", None) != getattr(
+                        baseline, "_ordered_pending_calls", None)
                     or service.response_input_turn(session_id) != turn
                     or (tracker.current_turn() if tracker is not None else None) != cursor
                     or service.speculative_turns is not tracker):
@@ -1413,6 +1429,13 @@ def fit_context(dispatch):
             if isinstance(raw.get("event_id"), str):
                 event.error.event_id = raw["event_id"]
             await transport.send_events([event])
+
+        def checked_request(config, response, selected=None):
+            active, spoken = chat.copy(), response_wants_audio(response)
+            if getattr(model, "backend", None) == "mlx":
+                return mlx_preview(model, active, config, response, instructions, spoken, selected)
+            model._apply_config(active, instructions, spoken)
+            return actions.preview(model, active, config, response, False, selected=selected)
 
         async def check_owner():
             status = ownership()
@@ -1445,9 +1468,7 @@ def fit_context(dispatch):
         except Exception as error:
             if not await check_owner():
                 return
-            active = chat.copy()
-            model._apply_config(active, instructions, response_wants_audio(response))
-            body, reserve = actions.preview(model, active, cfg, response, False)
+            body, reserve = checked_request(cfg, response)
             result, _ = await count(model, body)
             if not await check_owner():
                 return
@@ -1461,9 +1482,7 @@ def fit_context(dispatch):
         if not await check_owner() or policy is None:
             return
 
-        active = chat.copy()
-        model._apply_config(active, instructions, response_wants_audio(response))
-        body, reserve = actions.preview(model, active, probe.runtime_config, probe.response, False, selected=policy)
+        body, reserve = checked_request(probe.runtime_config, probe.response, policy)
         result, error = await count(model, body)
         if not await check_owner():
             return
@@ -1485,7 +1504,8 @@ def fit_context(dispatch):
         from speech_to_speech.utils.utils import is_out_of_band
 
         kind = raw.get("type")
-        model = _counting_model(unit) if kind in fields else None
+        model = _checked_model(unit) if kind in fields else None
+        mlx = getattr(model, "backend", None) == "mlx"
         if (model is not None and kind == "response.create" and getattr(unit, "session", None) is not None
                 and callable(getattr(model, "prepare_action", None))):
             state = unit.service._state(session_id)
@@ -1500,6 +1520,11 @@ def fit_context(dispatch):
                     and state.tool_followup_prefetch_request is None
                     and "decision_model" not in settings and "decision_model_confirmed" not in settings
                     and "decision_model_confirmed" not in raw):
+                # The macOS runner keeps an interrupted reply in case it heard no words. A new request ends it. Do that
+                # first, because it holds the model and ending it later would cancel this preparation.
+                from speech_to_speech.api.openai_realtime import websocket_router
+                if drop := getattr(websocket_router, "_drop_suspended_reply", None):
+                    drop(unit, session_id, "response.create")
                 tracker = unit.service.speculative_turns
                 entry = _Preparation(
                     abandoned=threading.Event(), admitted=False, task=None,
@@ -1539,9 +1564,6 @@ def fit_context(dispatch):
                     entry.run = run
                     return entry
         preview = None
-        mlx = kind in fields and getattr(_language_model(unit), "backend", None) == "mlx"
-        if mlx:
-            model = _language_model(unit)
         owner = getattr(unit, "session", None)
         state = unit.service._conns.get(session_id) if model is not None and owner is not None else None
         item = _replayed_item.get() if kind == "response.create" else None
@@ -1781,7 +1803,7 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
         for unit in pool:
             if not order_replies(unit, link_line):
                 decision_dir = None
-            if not link_key and not ordered and _counting_model(unit) is not None:
+            if not link_key and not ordered and _checked_model(unit) is not None:
                 websocket_router._dispatch_client_event = _order_preparations(
                     websocket_router._dispatch_client_event)
                 ordered = True
