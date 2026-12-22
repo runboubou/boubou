@@ -51,6 +51,10 @@ impl Games<'_> {
         }
     }
 
+    pub(in crate::windows) fn holds(&self) -> bool {
+        matches!(self, Self::Desktop { group, .. } if group.holds())
+    }
+
     pub(in crate::windows) fn runner_failed(&mut self, now: Instant) {
         match self {
             Self::None => {}

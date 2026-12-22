@@ -15,6 +15,10 @@ members = ["names"]
 name = "boubou-desktop"
 path = "desktop/main.rs"
 
+[[bin]]
+name = "boubou-setup"
+path = "desktop/setup.rs"
+
 [dependencies]
 anyhow = "1"
 base64 = "0.23"
@@ -43,6 +47,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",

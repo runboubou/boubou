@@ -5,6 +5,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.cargo/config.toml'
       - 'build.rs'
       - 'src/lib.rs'
       - 'src/bin/boubou/**'
@@ -29,6 +30,7 @@ on:
       - 'packaging/qwen/windows/requirements.lock'
       - '.github/scripts/check_windows_desktop.py'
       - '.github/scripts/check_windows_installer.py'
+      - '.github/scripts/check_windows_setup.py'
       - '.github/scripts/test_windows_installer.py'
       - '.github/scripts/test_windows_signatures.py'
       - '.github/scripts/test_windows_signatures_fixture.ps1'
@@ -42,6 +44,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.cargo/config.toml'
       - '.github/workflows/windows-host.yml'
   workflow_dispatch:
 
@@ -169,6 +172,6 @@ jobs:
       # The next step builds offline and in its own folder, so of the cache it could use only the crates.
       - name: Download the crates
         run: cargo fetch --locked --target x86_64-pc-windows-msvc
-      - name: Verify two unsigned Windows Setup fixtures without installing
+      - name: Install, update and recover with BouBou Setup
         timeout-minutes: 9
-        run: python -B desktop/packaging/windows/pair.py
+        run: python -B .github/scripts/check_windows_setup.py

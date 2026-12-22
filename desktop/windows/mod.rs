@@ -7,18 +7,18 @@
 mod assistance;
 mod attempts;
 mod icon;
+mod owner;
 mod startup;
 mod tray;
 
 use crate::windows::console::{self, Actions, Trouble};
 use clap::Parser;
+use owner::{Owner, data_folder};
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, File, OpenOptions},
     io,
-    os::windows::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
-    process::ExitCode,
+    path::PathBuf,
+    process::{Command, ExitCode},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -42,6 +42,13 @@ pub fn main() -> ExitCode {
         }
         None => {}
     }
+    // Setup holds the claim. It only wants to know whether this version starts.
+    if std::env::args_os().skip(1).eq([owner::CHECK]) {
+        return match tray::run(true) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     // No console: standard handles may be closed, so failures only set the exit code.
     // With options that don't parse the app still starts, and its menu says how to correct them.
     let runner = match Developer::try_parse() {
@@ -61,6 +68,16 @@ pub fn main() -> ExitCode {
         }
         Err(_) => return ExitCode::FAILURE,
     };
+    // Setup was cut off while it switched versions. Its copy waits for the claim, finishes, and
+    // then starts the right version.
+    if folder.join(owner::PREVIOUS).exists()
+        && Command::new(folder.join(owner::SETUP))
+            .arg(owner::RECOVER)
+            .spawn()
+            .is_ok()
+    {
+        return ExitCode::SUCCESS;
+    }
     // Best effort: a registry failure must not keep BouBou out of the notification area.
     if let Ok(command) = startup::command() {
         let _ = startup::launch(&startup::Keys::user(), &command);
@@ -81,7 +98,7 @@ pub fn main() -> ExitCode {
         Ok(link) => link,
         Err(_) => return ExitCode::FAILURE,
     };
-    let result = tray::run();
+    let result = tray::run(false);
     if let Some(link) = link {
         link.stop();
     }
@@ -197,40 +214,6 @@ impl GameLink {
     }
 }
 
-/// The desktop's own per-user data, outside the replaceable program folder.
-fn data_folder() -> io::Result<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .filter(|path| Path::new(path).is_absolute())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
-    Ok(PathBuf::from(local).join("BouBou"))
-}
-
-/// Held for the life of the owner. Windows closes the handle, and so frees the claim, however
-/// the process ends.
-struct Owner {
-    _lock: File,
-}
-
-impl Owner {
-    /// Opens `desktop.lock` without sharing. `None` when another process holds it open.
-    fn claim(folder: &Path) -> io::Result<Option<Self>> {
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        fs::create_dir_all(folder)?;
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(folder.join("desktop.lock"))
-        {
-            Ok(lock) => Ok(Some(Self { _lock: lock })),
-            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,17 +290,5 @@ mod tests {
                 game_folders: vec!["g1".into(), "g2".into()],
             })
         );
-    }
-
-    #[test]
-    fn one_owner_per_folder_and_the_next_claims_after_it_ends() {
-        let folder = std::env::temp_dir().join(format!("boubou-desktop-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&folder);
-        let first = Owner::claim(&folder).unwrap();
-        assert!(first.is_some());
-        assert!(Owner::claim(&folder).unwrap().is_none());
-        drop(first);
-        assert!(Owner::claim(&folder).unwrap().is_some());
-        fs::remove_dir_all(&folder).unwrap();
     }
 }

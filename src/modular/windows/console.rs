@@ -369,6 +369,11 @@ pub(crate) fn run(
     )
 }
 
+/// Whether a game uses BouBou, even one that paused before its runner started. Setup changes
+/// nothing then.
+#[cfg(windows)]
+pub(crate) static RESERVED: AtomicBool = AtomicBool::new(false);
+
 /// Answers games for this user from the desktop app, with no console. The runner starts for a
 /// live game, and a game that says hello while it loads is told to wait. The player types in the
 /// game or, if it was offered voice, holds Right Ctrl in it. The first press opens the microphone,
@@ -424,6 +429,7 @@ pub(crate) fn serve(
             return Ok(());
         }
         let lease = game.selected_lease();
+        RESERVED.store(game.holds(), Ordering::Release);
         let action = lifecycle.observe(
             lease.map(|(folder, _)| folder),
             lease.is_some_and(|(_, eligible)| eligible),

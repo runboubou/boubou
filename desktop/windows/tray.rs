@@ -3,9 +3,10 @@
 
 use super::{
     assistance, icon,
+    owner::{CLASS, LEAVE, LEAVING},
     startup::{self, Keys, Startup},
 };
-use crate::windows::console::{State, Status, Trouble, VoiceOff};
+use crate::windows::console::{RESERVED, State, Status, Trouble, VoiceOff};
 use std::{
     io, mem, ptr,
     sync::{
@@ -43,8 +44,6 @@ use windows_sys::Win32::{
     },
 };
 
-/// Tests and a second launch find the owner by this class.
-const CLASS: &str = "BouBou.Desktop";
 /// What assistive technology and the tooltip call the icon.
 const NAME: &str = "BouBou menu";
 const ICON_ID: u32 = 1;
@@ -92,8 +91,9 @@ pub(super) fn explain(trouble: Trouble) {
     *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner) = Some(trouble);
 }
 
-/// Shows the icon and runs the message loop until Quit or the end of the session.
-pub(super) fn run() -> io::Result<()> {
+/// Shows the icon and runs the message loop until Quit or the end of the session. A `check` quits
+/// at once.
+pub(super) fn run(check: bool) -> io::Result<()> {
     let class = wide(CLASS);
     // SAFETY: every pointer passed below refers to a live, NUL-terminated buffer or a zeroed
     // structure of the declared size, and the window procedure matches WNDPROC.
@@ -139,6 +139,9 @@ pub(super) fn run() -> io::Result<()> {
         }
         // Without a taskbar yet, the icon appears when Explorer announces one.
         add_icon(window);
+        if check {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+        }
         let mut message: MSG = mem::zeroed();
         loop {
             match GetMessageW(&mut message, ptr::null_mut(), 0, 0) {
@@ -199,6 +202,15 @@ unsafe extern "system" fn procedure(
             REVEAL => {
                 show_menu(window, anchor(window), From::Launch);
                 0
+            }
+            LEAVE => {
+                // While games get no answer, none of them holds BouBou.
+                let trouble = TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
+                if trouble.is_none() && RESERVED.load(Ordering::Acquire) {
+                    return 0;
+                }
+                PostMessageW(window, WM_CLOSE, 0, 0);
+                LEAVING
             }
             WM_CLOSE => {
                 DestroyWindow(window);

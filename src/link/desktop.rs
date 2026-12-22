@@ -98,6 +98,12 @@ impl DesktopGroup {
         Some((game.folders.first()?.as_path(), game.eligible()))
     }
 
+    /// Whether a game has the runner or waits for it, even one that paused before it could get it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn holds(&self) -> bool {
+        self.selected_lease().is_some() || self.games.iter().any(|game| game.reserved().is_some())
+    }
+
     /// The app that has answered its welcome, until its conversation ends.
     pub(crate) fn connected(&self) -> Option<&str> {
         let (index, _, answered) = self.selected.as_ref()?;

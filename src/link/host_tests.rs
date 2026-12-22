@@ -964,6 +964,31 @@ fn desktop_lease_rejects_a_new_refused_epoch() {
     assert_eq!(group.selected_lease(), None);
 }
 
+/// Setup must leave such a game alone, although no runner has started for it.
+#[test]
+fn a_game_that_pauses_before_it_gets_the_runner_holds_the_desktop() {
+    let mailbox = Mailbox::new();
+    let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| false).unwrap();
+    let mut host = Scripted::default();
+    mailbox.app(&[hello("k3h9x0qa")]);
+    group_tick(&mut group, &mut host, false).unwrap();
+    assert!(!group.holds());
+    let mut paused = status("k3h9x0qa", 2, 0);
+    paused["paused"] = json!(true);
+    mailbox.app(&[paused]);
+    group_tick(&mut group, &mut host, false).unwrap();
+    assert_eq!(group.selected_lease(), None);
+    assert!(group.holds());
+    group
+        .poll(|game, _| {
+            game.link.epoch.as_mut().unwrap().heard = Instant::now() - SILENT * 2;
+            Ok(None::<()>)
+        })
+        .unwrap();
+    group_tick(&mut group, &mut host, false).unwrap();
+    assert!(!group.holds());
+}
+
 /// Going through the main menu to load a save takes longer than `SILENT`.
 #[test]
 fn a_quiet_game_that_still_runs_keeps_the_runner_for_its_next_save() {
