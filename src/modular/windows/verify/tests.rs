@@ -773,6 +773,54 @@ fn cancelling_an_installation_check_leaves_it_untouched() {
 }
 
 #[test]
+fn many_files_are_all_checked_and_one_bad_file_is_enough() {
+    let f = Fixture::new();
+    let root = f.home.join("many");
+    fs::create_dir(&root).unwrap();
+    let names: Vec<_> = (0..100).map(|n| format!("{n}.bin")).collect();
+    let digest = hex(&Sha256::digest(b"good"));
+    for name in &names {
+        fs::write(root.join(name), b"good").unwrap();
+    }
+    let verify = || {
+        let tree = names
+            .iter()
+            .map(|name| (name.as_str(), Some((4, digest.as_str()))));
+        check_tree(&root, tree.collect(), &[], &|| Ok(()))
+    };
+    verify().unwrap();
+    for name in &names {
+        fs::write(root.join(name), b"evil").unwrap();
+        assert!(verify().is_err(), "{name}");
+        fs::write(root.join(name), b"good").unwrap();
+    }
+    verify().unwrap();
+}
+
+#[test]
+fn cancelling_stops_a_long_file_partway() {
+    let f = Fixture::new();
+    let root = f.home.join("long");
+    fs::create_dir(&root).unwrap();
+    // Hashing this takes far longer than the wait between two checks.
+    const SIZE: u64 = 1 << 30;
+    File::create(root.join("model"))
+        .unwrap()
+        .set_len(SIZE)
+        .unwrap();
+    let checks = std::cell::Cell::new(0);
+    let wrong = "0".repeat(64);
+    let tree = [("model", Some((SIZE, wrong.as_str())))].into();
+    // The first check comes with the folder's only entry, the second while the file is hashed.
+    let result = check_tree(&root, tree, &[], &|| {
+        checks.set(checks.get() + 1);
+        ensure!(checks.get() < 2, "Cancelled");
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+}
+
+#[test]
 fn pins_the_exact_index_bytes_before_reading_the_installation() {
     let f = Fixture::new();
     assert_eq!(f.verify().unwrap(), FILES.len());

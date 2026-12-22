@@ -10,8 +10,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, RecvTimeoutError},
     },
+    thread,
+    time::Duration,
 };
 
 #[derive(Deserialize)]
@@ -328,7 +331,7 @@ fn check_tree(
     check: &impl Fn() -> Result<()>,
 ) -> Result<()> {
     let mut pending = vec![(root.to_owned(), String::new())];
-    let mut buffer = vec![0; 1024 * 1024];
+    let mut files = Vec::new();
     while let Some((directory, prefix)) = pending.pop() {
         let info = directory.symlink_metadata()?;
         ensure!(ordinary(&info) && info.is_dir());
@@ -354,12 +357,58 @@ fn check_tree(
                 pending.push((item.path(), relative + "/"));
                 continue;
             };
-            let file = open(&item.path())?;
-            ensure!(matches_file(file, size, sha256, &mut buffer, check)?);
+            files.push((item.path(), size, sha256));
         }
     }
     ensure!(tree.is_empty());
-    Ok(())
+    check_files(&files, check)
+}
+
+/// Opening a file on Windows can wait for a virus scan, so a few threads open and hash the files.
+/// A game may be running, so leave it at least half of the processor.
+fn check_files(files: &[(PathBuf, u64, &str)], check: &impl Fn() -> Result<()>) -> Result<()> {
+    let threads = thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4));
+    let (next, stopped) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let work = || {
+        let going = || {
+            ensure!(!stopped.load(Ordering::Relaxed), "Stopped by another file.");
+            Ok(())
+        };
+        let mut buffer = vec![0; 1024 * 1024];
+        while let Some((path, size, sha256)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+            going()?;
+            ensure!(matches_file(
+                open(path)?,
+                *size,
+                sha256,
+                &mut buffer,
+                &going
+            )?);
+        }
+        Ok(())
+    };
+    thread::scope(|scope| {
+        let (done, results) = mpsc::channel();
+        for _ in 0..threads {
+            let done = done.clone();
+            let work = &work;
+            scope.spawn(move || done.send(work()));
+        }
+        drop(done);
+        let mut result = Ok(());
+        loop {
+            let news = match results.recv_timeout(Duration::from_millis(10)) {
+                Ok(finished) => finished,
+                Err(RecvTimeoutError::Timeout) => check(),
+                Err(RecvTimeoutError::Disconnected) => return result,
+            };
+            // Later errors only say that the first one stopped the others.
+            if result.is_ok() && news.is_err() {
+                stopped.store(true, Ordering::Relaxed);
+                result = news;
+            }
+        }
+    })
 }
 
 pub(crate) fn decision(root: &Path) -> Result<usize> {
