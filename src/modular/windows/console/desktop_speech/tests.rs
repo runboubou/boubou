@@ -551,6 +551,57 @@ fn desktop_mailbox_report_admits_only_the_matching_press() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn a_press_without_a_game_report_says_so_in_the_trace() {
+    use super::super::game::ObservedGame;
+    use crate::shared::link::DesktopKeyFixture;
+
+    let mut fixture = DesktopKeyFixture::new();
+    let base = fixture.base();
+    let mut r = rig_at(base, &[(100, 480)], &ALWAYS, |_| Ok(()));
+    in_front(&mut r.speech);
+    let lines = crate::trace::traced(|| {
+        for at in [0, 112, 500] {
+            r.keyboard.borrow_mut().read_until(at);
+            r.clock.set(base + ms(at));
+            r.speech
+                .tick(
+                    &mut ObservedGame(&mut fixture.game),
+                    &mut r.runner,
+                    &mut r.sink,
+                    base + ms(at),
+                )
+                .unwrap();
+        }
+    });
+    let missed = lines.iter().filter(|line| line.starts_with("key.missed"));
+    assert_eq!(
+        missed.collect::<Vec<_>>(),
+        ["key.missed reason=Ended why=NoReport"]
+    );
+}
+
+#[test]
+fn the_trace_tells_when_the_key_was_closed_to_a_press() {
+    let mut r = rig(&[(1_000, 4_000)], &ALWAYS, |_| Ok(()));
+    in_front(&mut r.speech);
+    let lines = crate::trace::traced(|| {
+        r.status(0);
+        r.tick(0);
+        r.tick(30);
+        r.game.until = None;
+        for at in (50..5_250).step_by(50) {
+            r.tick(at);
+        }
+        r.status(5_250);
+        r.tick(5_250);
+        r.tick(5_300);
+    });
+    assert_eq!(lines, ["key.opened ", "key.closed ", "key.opened "]);
+    assert_eq!(r.opens.get(), 0);
+}
+
 #[test]
 fn raw_disagreement_requires_a_fresh_desktop_press() {
     struct RawKey {

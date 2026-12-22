@@ -1,5 +1,7 @@
 //! Keep the same boot, epoch and sequence numbers while the desktop loads its text profile.
 use super::*;
+#[cfg(any(windows, test))]
+use crate::trace::Refusal;
 
 #[cfg(any(windows, test))]
 pub(super) mod key;
@@ -342,6 +344,22 @@ impl Game {
             epoch.hard_fence_key();
         }
         claim
+    }
+
+    /// Why `claim_talk_key` just refused this press, for the trace.
+    #[cfg(any(windows, test))]
+    pub(crate) fn key_refusal(
+        &self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Refusal {
+        match &self.link.epoch {
+            Some(epoch) if self.talk_until().is_some() || !epoch.key_matcher.armed() => {
+                epoch.key_matcher.refusal(earliest, press, previous)
+            }
+            _ => Refusal::Closed,
+        }
     }
 
     /// None until this client acknowledges a live, usable conversation. Tools

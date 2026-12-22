@@ -1,4 +1,5 @@
 //! Correlate game key observations with monotonic Windows key edges.
+use crate::trace::Refusal;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -105,6 +106,8 @@ pub(crate) struct Matcher {
     /// The `s` of the last report claimed, until it is taken.
     claimed: Option<u64>,
     invalidated: bool,
+    /// Two reports matched one press since the last `arm`, for the trace.
+    ambiguous: bool,
 }
 
 impl Matcher {
@@ -116,6 +119,7 @@ impl Matcher {
             reports: VecDeque::new(),
             claimed: None,
             invalidated: false,
+            ambiguous: false,
         }
     }
 
@@ -152,6 +156,7 @@ impl Matcher {
             return false;
         }
         self.reports.clear();
+        self.ambiguous = false;
         self.anchor = Some(sample);
         self.last = Some(sample);
         self.cutoff = Some(sample.after);
@@ -246,6 +251,7 @@ impl Matcher {
             {
                 if found.is_some() {
                     self.fence();
+                    self.ambiguous = true;
                     return None;
                 }
                 found = Some(index);
@@ -254,6 +260,48 @@ impl Matcher {
         let report = self.reports.remove(found?)?;
         self.claimed = Some(report.s);
         Some(report.at.1)
+    }
+
+    /// Why `claim` just refused this press, for the trace.
+    pub(crate) fn refusal(
+        &self,
+        lo: Option<Instant>,
+        hi: Instant,
+        previous: Option<Instant>,
+    ) -> Refusal {
+        let Some(cutoff) = self.cutoff else {
+            return if self.ambiguous {
+                Refusal::Ambiguous
+            } else {
+                Refusal::Unarmed
+            };
+        };
+        let Some(lo) = lo.filter(|lo| *lo <= hi) else {
+            return Refusal::NoStart;
+        };
+        if lo < cutoff {
+            return Refusal::BeforeCutoff;
+        }
+        self.reports
+            .iter()
+            // One that ended before the press or began after it is about another press.
+            .filter(|report| lo <= report.at.1 && report.up.0 <= hi)
+            .map(|report| Refusal::Report {
+                lower: millis(report.up.1, lo),
+                upper: millis(hi, report.at.0),
+                previous: previous.map(|p| millis(p, report.up.0)),
+                age: 500.0 - millis(lo, report.at.1),
+            })
+            .fold(Refusal::NoReport, Refusal::nearer)
+    }
+}
+
+/// The milliseconds from one time to another, negative if that came first.
+fn millis(from: Instant, to: Instant) -> f64 {
+    let ms = |time: Duration| time.as_secs_f64() * 1_000.0;
+    match to.checked_duration_since(from) {
+        Some(after) => ms(after),
+        None => -ms(from - to),
     }
 }
 
@@ -287,6 +335,121 @@ mod tests {
         assert_eq!(m.claim(press, press, None), None);
         assert!(m.report(7, stamp(5), stamp(510), sample(base, 520)));
         assert_eq!(m.claim(press - Duration::from_nanos(1), press, None), None);
+    }
+
+    #[test]
+    fn a_refusal_gives_both_margins_of_the_time_comparison() {
+        let base = Instant::now();
+        let at = |micros| base + Duration::from_micros(micros);
+        // The game saw the key up at 90 ms and down at 123 ms. The desktop read it down at 102 ms.
+        for (scan, line) in [
+            (
+                91_900,
+                "why=lower lower=-0.10ms upper=+20.00ms age=+466.90ms",
+            ),
+            (
+                86_400,
+                "why=lower lower=-5.60ms upper=+20.00ms age=+461.40ms",
+            ),
+            (98_000, ""),
+        ] {
+            let mut m = Matcher::new();
+            assert!(m.arm(sample(base, 0)));
+            assert!(m.report(7, stamp(90), stamp(123), sample(base, 134)));
+            let claim = m.claim(at(scan), at(102_000), None);
+            assert_eq!(claim.is_some(), line.is_empty(), "{scan}");
+            if claim.is_none() {
+                let refusal = m.refusal(Some(at(scan)), at(102_000), None);
+                assert_eq!(refusal.to_string(), line);
+                // Asking uses nothing up.
+                assert!(m.claim(at(98_000), at(102_000), None).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_each_reason() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let mut m = Matcher::new();
+        assert_eq!(m.refusal(Some(at(50)), at(50), None), Refusal::Unarmed);
+        assert!(m.arm(sample(base, 10)));
+        assert_eq!(m.refusal(None, at(50), None), Refusal::NoStart);
+        assert_eq!(m.refusal(Some(at(9)), at(50), None), Refusal::BeforeCutoff);
+        assert_eq!(m.refusal(Some(at(50)), at(50), None), Refusal::NoReport);
+        assert!(m.report(7, stamp(20), stamp(560), sample(base, 570)));
+        for (lo, hi, previous, line) in [
+            (
+                100,
+                560,
+                None,
+                "why=upper lower=+78.00ms upper=-1.00ms age=+38.00ms",
+            ),
+            (
+                100,
+                100,
+                Some(19),
+                "why=previous lower=+78.00ms upper=+459.00ms previous=+0.00ms age=+38.00ms",
+            ),
+            (
+                50,
+                50,
+                Some(18),
+                "why=age lower=+28.00ms upper=+509.00ms previous=+1.00ms age=-12.00ms",
+            ),
+            (
+                21,
+                560,
+                Some(30),
+                "why=lower+upper+previous+age lower=-1.00ms upper=-1.00ms previous=-11.00ms age=-41.00ms",
+            ),
+        ] {
+            let previous = previous.map(at);
+            assert_eq!(m.claim(at(lo), at(hi), previous), None, "{line}");
+            let refusal = m.refusal(Some(at(lo)), at(hi), previous);
+            assert_eq!(refusal.to_string(), line);
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_about_the_nearest_report() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let mut m = Matcher::new();
+        assert!(m.arm(sample(base, 0)));
+        for (up, down) in [(10, 40), (90, 120), (300, 330)] {
+            assert!(m.report(7, stamp(up), stamp(down), sample(base, 340)));
+        }
+        let near = m.refusal(Some(at(88)), at(100), None);
+        assert!(matches!(near, Refusal::Report { lower: -4.0, .. }));
+        let far = m.refusal(Some(at(80)), at(100), None);
+        assert!(matches!(far, Refusal::Report { lower: -12.0, .. }));
+        assert_eq!((near.nearer(far), far.nearer(near)), (near, near));
+        // Those about other presses, before and after this one, say nothing of it.
+        assert_eq!(m.refusal(Some(at(200)), at(210), None), Refusal::NoReport);
+        // It stays once the report has expired.
+        assert_eq!(Refusal::NoReport.nearer(near), near);
+        assert_eq!(Refusal::Closed.nearer(Refusal::NoReport), Refusal::Closed);
+    }
+
+    #[test]
+    fn a_refusal_tells_two_matching_reports_from_an_unarmed_clock() {
+        let base = Instant::now();
+        let press = base + Duration::from_millis(200);
+        let mut m = Matcher::new();
+        assert!(m.arm(sample(base, 0)));
+        for s in [7, 8] {
+            assert!(m.report(s, stamp(100), stamp(400), sample(base, 410)));
+        }
+        assert_eq!(m.claim(press, press, None), None);
+        // The link fences it once more.
+        m.fence();
+        let refusal = m.refusal(Some(press), press, None);
+        assert_eq!(refusal, Refusal::Ambiguous);
+        assert_eq!(Refusal::Unarmed.nearer(refusal), refusal);
+        assert!(m.arm(sample(base, 420)));
+        m.fence();
+        assert_eq!(m.refusal(Some(press), press, None), Refusal::Unarmed);
     }
 
     #[test]

@@ -30,7 +30,10 @@ mod shared {
     pub(crate) mod voice;
 }
 #[cfg(windows)]
-use shared::{trace::trace, voice};
+use shared::{
+    trace::{self, trace},
+    voice,
+};
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

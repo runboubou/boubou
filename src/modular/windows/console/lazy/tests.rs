@@ -6,6 +6,7 @@ use super::super::key::raw::{Keyboard, Message, Reader, Report};
 use super::super::key::{Gate, Key, Link, POLL, Sample, link};
 use super::super::packets::Capture;
 use super::*;
+use crate::trace::{self, Refusal};
 use cpal::{InputStreamTimestamp, StreamInstant};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
@@ -522,6 +523,7 @@ struct Reports {
     mic: Option<Rc<Fake>>,
     /// How often the microphone had opened each time it was about to.
     openings: Vec<usize>,
+    refusal: Option<Refusal>,
 }
 
 impl Talk for Reports {
@@ -543,6 +545,10 @@ impl Talk for Reports {
             *up <= press && press <= *at && previous.is_none_or(|previous| previous < *up)
         })?;
         Some(Requirement::Observed(self.observations.remove(found).1))
+    }
+
+    fn refusal(&self, _: Option<Instant>, _: Instant, _: Option<Instant>) -> Option<Refusal> {
+        self.refusal
     }
 
     fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
@@ -1415,6 +1421,58 @@ fn a_press_that_ends_or_waits_too_long_opens_nothing() {
         talk.seen.push(rig.at(at + 30));
         rig.tick_with(&mut talk, at + 30);
         assert_eq!((rig.mic.opens.get(), talk.presses), (1, 1));
+    }
+}
+
+#[test]
+fn a_missed_press_traces_once_why_while_the_microphone_is_closed() {
+    type End = fn(&mut Rig);
+    let none = Refusal::NoReport;
+    let ends: [(End, u64, Refusal, &str); 5] = [
+        (|_| {}, 1_100, none, "Unseen why=NoReport"),
+        (|rig| rig.release(300), 310, none, "Ended why=NoReport"),
+        (
+            |rig| {
+                rig.release(300);
+                rig.press(305);
+            },
+            310,
+            none,
+            "Ended why=NoReport",
+        ),
+        // The desktop stopped waiting, so the missing report is not why.
+        (
+            |rig| rig.voice.discard(rig.at(300)),
+            310,
+            none,
+            "Interrupted",
+        ),
+        (
+            |rig| rig.voice.discard(rig.at(300)),
+            310,
+            Refusal::Unarmed,
+            "Interrupted why=Unarmed",
+        ),
+    ];
+    for (end, at, refusal, reason) in ends {
+        let mut rig = plain();
+        let mut talk = Reports {
+            refusal: Some(refusal),
+            ..Reports::default()
+        };
+        rig.press(100);
+        let lines = trace::traced(|| {
+            rig.tick_with(&mut talk, 100);
+            rig.tick_with(&mut talk, 200);
+            end(&mut rig);
+            rig.tick_with(&mut talk, at);
+            rig.tick_with(&mut talk, at + 10);
+        });
+        let missed = lines.iter().filter(|line| line.starts_with("key.missed"));
+        assert_eq!(
+            missed.collect::<Vec<_>>(),
+            [&format!("key.missed reason={reason}")]
+        );
     }
 }
 

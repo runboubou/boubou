@@ -1,7 +1,9 @@
 use super::super::super::turn::{Conversation, FakeSink, Runner, Script};
 use super::*;
+use crate::trace;
 use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfig};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::time::Duration;
 
 const SOURCE: u64 = 7;
@@ -456,6 +458,7 @@ fn observed_admission_requires_known_bounds_and_own_progress() {
         previous: None,
         release: None,
         required: Some(Requirement::Observed(press)),
+        refusal: None,
     };
     assert!(waiting.covered(press, Some(press)));
     assert!(!waiting.covered(press, None));
@@ -607,6 +610,9 @@ struct Seen {
     log: Log,
     /// A press cuts a reply off.
     cuts: bool,
+    /// Why the game does not let a press talk, and how often that was asked.
+    refusal: Option<Refusal>,
+    explained: Cell<usize>,
 }
 
 impl Talk for Seen {
@@ -621,6 +627,11 @@ impl Talk for Seen {
             return Some(Requirement::Observed(self.requirements.remove(index).1));
         }
         self.seen.contains(&press).then_some(Requirement::Local)
+    }
+
+    fn refusal(&self, _: Option<Instant>, _: Instant, _: Option<Instant>) -> Option<Refusal> {
+        self.explained.set(self.explained.get() + 1);
+        self.refusal
     }
 
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
@@ -722,6 +733,61 @@ fn a_press_that_waits_does_nothing_until_it_may_talk_and_keeps_its_start() {
             [pcm[samples(ms(100))..samples(ms(400))].to_vec()]
         );
     }
+}
+
+#[test]
+fn a_missed_press_traces_once_why_no_report_matched() {
+    let late = Refusal::Report {
+        lower: -5.6,
+        upper: 20.0,
+        previous: None,
+        age: 461.4,
+    };
+    let missed = "key.missed reason=Unseen why=lower lower=-5.60ms upper=+20.00ms age=+461.40ms";
+    let mut rig = rig();
+    let mut talk = Seen {
+        refusal: Some(Refusal::NoReport),
+        ..Seen::default()
+    };
+    rig.press(100);
+    let lines = trace::traced(|| {
+        rig.tick_with(&mut talk, 100);
+        talk.refusal = Some(late);
+        rig.tick_with(&mut talk, 120);
+        // The report has expired by the time the press is given up.
+        talk.refusal = Some(Refusal::NoReport);
+        for at in (140..=1_200).step_by(20) {
+            rig.tick_with(&mut talk, at);
+        }
+    });
+    assert_eq!(
+        lines,
+        [
+            "hold.unsent reason=Unseen xruns=0 jumps=0 after=0ms",
+            missed
+        ]
+    );
+
+    // One that a report matches after all has no such line.
+    rig.release(1_300);
+    rig.press(1_400);
+    let lines = trace::traced(|| {
+        rig.tick_with(&mut talk, 1_400);
+        talk.seen.push(rig.base + ms(1_400));
+        rig.tick_with(&mut talk, 1_420);
+        rig.release(1_430);
+        rig.tick_with(&mut talk, 1_700);
+    });
+    assert!(!lines.is_empty());
+    assert!(!lines.iter().any(|line| line.starts_with("key.missed")));
+
+    // With the trace off, nobody asks why.
+    let before = talk.explained.get();
+    rig.press(1_800);
+    rig.tick_with(&mut talk, 1_800);
+    rig.tick_with(&mut talk, 2_800);
+    assert!(rig.held.refused());
+    assert_eq!(talk.explained.get(), before);
 }
 
 #[test]

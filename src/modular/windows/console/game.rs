@@ -5,6 +5,7 @@ use super::super::runner::{Cancelled, Owner};
 use super::super::turn::{Requirement, Runner, Sink, Talk, queue::Queue};
 use super::{Actions, Console, Floor, Guest, Output, Voice, plain};
 use crate::shared::link::{DeliveryStatus, Game, Host, Ready, Shown, desktop::DesktopGroup};
+use crate::trace::Refusal;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::io::Write;
@@ -302,6 +303,15 @@ impl Talk for ObservedGame<'_> {
         self.0
             .claim_talk_key(earliest, press, previous)
             .map(Requirement::Observed)
+    }
+
+    fn refusal(
+        &self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Refusal> {
+        Some(self.0.key_refusal(earliest, press, previous))
     }
 
     fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {

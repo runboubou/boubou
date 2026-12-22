@@ -36,9 +36,16 @@ struct State {
 
 impl Grant {
     /// Replaces the last grant with a game and the time until which it takes
-    /// held speech. `None`, or a game with no known program, withdraws it.
+    /// held speech. `None`, or a game with no known program, withdraws it. The trace tells
+    /// when the grant comes and goes, because a press made without one is never seen.
     pub(in crate::windows) fn set(&self, talk: Option<(&str, Instant)>) {
-        self.state().talk = term(talk);
+        let talk = term(talk);
+        let before = std::mem::replace(&mut self.state().talk, talk);
+        match (before, talk) {
+            (None, Some(_)) => crate::trace("key.opened", format_args!("")),
+            (Some(_), None) => crate::trace("key.closed", format_args!("")),
+            _ => {}
+        }
     }
 
     /// Looks for a program of this game in front until the given time. `None`, or a
