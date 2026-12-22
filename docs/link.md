@@ -253,7 +253,7 @@ The app owns the catalogue and decides which tools to offer. Neither mailbox ver
 
 The transport must be able to carry the message. The selected runner must also fit the actual prompt and reply. This includes instructions, history, the current input and the tools used for generation. An isolated `ask` has its own input and no session tools. Link never silently shortens a list or switches to a different decision model.
 
-Linked llama.cpp runners count the selected request at the local server before generation. The Linux runner gives an uncapped native reply the remaining context. Windows uses its configured reply budget. MLX checks the rendered prompt against the loaded text model's reported maximum positions.
+Linked llama.cpp runners count the selected request at the local server before generation. The Linux runner gives an uncapped native reply the remaining context, which must hold at least 256 tokens. Windows uses its configured reply budget. MLX checks the rendered prompt against the loaded text model's reported maximum positions.
 
 An overflow fails the reply without proposing an action. For `ask` the failure reason is `too_long`. Reduce the input or the offers for a new decision. A failed count is a runtime error and does not establish overflow.
 

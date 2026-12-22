@@ -712,9 +712,11 @@ def order_replies(unit, link_line=None):
                 result = _count_context(model, body)
                 if linked_responses and policy[1] not in ("assisted", "required"):
                     # The Linux handler drops the reply limit. Use the same budget for
-                    # admission and generation. An uncapped reply gets the remaining slot.
+                    # admission and generation. An uncapped reply needs the default room
+                    # and gets the remaining slot.
                     tokens, capacity = result
-                    reserve = actions.requested_tokens(turn.runtime_config, turn.response) or max(1, capacity - tokens)
+                    reserve = (actions.requested_tokens(turn.runtime_config, turn.response)
+                               or max(reserve, capacity - tokens))
                     options["max_output_tokens"] = reserve
             if cancelled():
                 return
