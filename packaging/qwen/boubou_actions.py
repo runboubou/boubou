@@ -820,22 +820,22 @@ def _check_mlx_blocks(text, calls, lm):
         raise ValueError("Invalid native tool block") from None
 
 
+def mlx_messages(serialize):
+    """The messages of an MLX prompt, with the blank user message of _prompt()."""
+    messages = serialize()
+    if not any(message["role"] == "user" for message in messages):
+        messages.append({"role": "user", "content": ""})
+    return messages
+
+
 def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, config, response, *, check_context=None):
     """Keep MLX on the runner's own generation lock and use its ordinary output parts."""
     from speech_to_speech.LLM import language_model as lm
     from speech_to_speech.pipeline.messages import LLMResponseChunk
 
     # The pinned handler makes an ordinary reply's messages itself, from this private copy of the history.
-    # Add the blank user message of _prompt() there.
     serialize = chat.to_transformers_chat
-
-    def messages_with_user():
-        messages = serialize()
-        if not any(message["role"] == "user" for message in messages):
-            messages.append({"role": "user", "content": ""})
-        return messages
-
-    chat.to_transformers_chat = messages_with_user
+    chat.to_transformers_chat = lambda: mlx_messages(serialize)
     if choice not in ("assisted", "required"):
         if not tools:
             ctx.block_regex = lm.build_block_regex()
