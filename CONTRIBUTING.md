@@ -21,11 +21,14 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
 ```
 
-Tests cover protocol, download and lifecycle behavior with fakes. CI also runs
-the real models on Macs: the Liquid tests marked `#[ignore]` in
-[liquid-macos.yml](.github/workflows/liquid-macos.yml) and the Qwen voices in
-[packages.yml](.github/workflows/packages.yml) for a pull request, then in
-[qwen-macos.yml](.github/workflows/qwen-macos.yml) after the merge. Three ignored tests stay on
+Tests cover protocol, download and lifecycle behavior with fakes. On Mac and
+Linux, a pull request loads no real model. The team's own Mac speaks and listens with
+two voices on the newest commit of `main`, at most every half hour, and gives it
+the status `team-mac/voices`. A release checks the same two and every voice whose model
+files changed. Run
+[qwen-macos.yml](.github/workflows/qwen-macos.yml) by hand to check them all, or
+[liquid-macos.yml](.github/workflows/liquid-macos.yml) for the Liquid tests
+marked `#[ignore]`. Three ignored tests stay on
 a real Mac: `speaker_echo_probe` needs speakers and a microphone, and the long
 Liquid conversation and context renewal tests are too slow on hosted runners.
 Changes to echo handling, audio, models or interruption still need a short test

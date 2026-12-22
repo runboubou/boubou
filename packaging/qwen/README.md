@@ -12,12 +12,13 @@ cargo fetch --locked
 python3 -B packaging/build-macos.py --qwen "$candidate"
 ```
 
-To run every Mac check of a pull request instead, with two voices and about 10 GB of downloads:
+To run every Mac check of a pull request instead. The last line also loads two voices and downloads about 10 GB:
 
 ```sh
 work="$(mktemp -d)"
 bash .github/scripts/check_mac_packages.sh build "$work"
 bash .github/scripts/check_mac_packages.sh check "$work"
+bash .github/scripts/check_mac_packages.sh voices "$work"
 ```
 
 The Mac runner pins speech-to-speech at upstream `main` commit
@@ -70,10 +71,11 @@ or voice data does not rebuild either runner. Rebuilding with unchanged sources
 produces the same files: the build drops the deleted entry scripts, whose
 shebangs name the build folder, from each wheel's `RECORD`. While it matches the newest published
 package's, the release ships that package's `runtime.json` unchanged, so people
-who upgrade keep the runner they installed. If `models.json` is unchanged too,
-and the packaged scripts match the newest package's, the release checks the two
-pull request profiles instead of every profile: the release that published the
-runner checked them all on the same files.
+who upgrade keep the runner they installed.
+
+Every release checks `qwen3-tts:0.6b-customvoice` and
+`pocket-tts:english_2026-10` with real models. It also checks each listed profile
+whose own files in `models.json` differ from the newest package's.
 
 A native candidate normally names the runner address of its own version. That
 address answers 404 unless a release of that version uploaded a new runner. To

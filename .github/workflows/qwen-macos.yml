@@ -1,31 +1,27 @@
 name: Qwen Mac runtime
 
-# The packages as a release builds them. A merge that changes the modular runtime builds them and checks two
-# guided profiles here. Before it, packages.yml checked the same in less time on the pull request. The
-# weekly run and manual runs check every profile. So does a release, unless an
-# earlier release already checked every profile on the same runner and model files.
-# A manual run that selects standalone APIs checks only those. The run's summary says what ran.
+# The packages as a release builds them, with real models. A release checks the two common profiles and every
+# listed profile whose own model files changed since the last release. A manual run checks every profile, or only the
+# standalone APIs it selects. The run's summary says what ran.
 on:
+  # Without models: a merge that changes the runner or a Rust dependency renews what pull requests reuse.
   push:
     branches: [main]
     paths:
-      - 'packaging/qwen/**'
-      - '!packaging/qwen/windows/**'
-      - '!packaging/qwen/**/*.md'
-      - 'packaging/build-macos.py'
-      - 'src/modular.rs'
-      - 'src/modular/**'
-      - '!src/modular/windows/**'
+      - 'packaging/qwen/build_runner.py'
+      - 'packaging/qwen/bundle_data.py'
+      - 'packaging/qwen/smoke.py'
+      - 'packaging/qwen/requirements-macos.lock'
+      - 'packaging/qwen/lock_models.py'
+      - 'packaging/qwen/catalog.json'
+      - 'packaging/qwen/runtimes.json'
+      - 'Cargo.lock'
       - '.github/workflows/qwen-macos.yml'
-      - '.github/workflows/packages.yml'
-      - '.github/scripts/check_mac_packages.sh'
-      - '.github/scripts/check_native_pocket.sh'
+  # A change to this workflow builds the packages with it, also without models.
   pull_request:
     paths:
       - '.github/workflows/qwen-macos.yml'
-      - '.github/scripts/reuse_model_checks.py'
-  schedule:
-    - cron: '23 4 * * 1'
+      - '.github/scripts/reuse_runner.py'
   workflow_dispatch:
     inputs:
       native:
@@ -45,7 +41,7 @@ on:
         type: string
         default: ''
       all_profiles:
-        description: Realtime profiles - check all, not only the pull request's two. Skipped if a box below is ticked
+        description: Realtime profiles - check all, not only the two common ones. Skipped if a box below is ticked
         type: boolean
         default: true
       whisper_only:
@@ -75,7 +71,7 @@ on:
 
 permissions:
   contents: read
-  actions: read # Reuse only a completed release's model checks.
+  actions: read # Reuse only a completed release's runner.
 
 # Acceptance must execute this exact candidate, even if npm publishes another version meanwhile.
 env:
@@ -170,7 +166,6 @@ jobs:
     timeout-minutes: 30
     outputs:
       shards: ${{ steps.profiles.outputs.shards }}
-      inference: ${{ steps.profiles.outputs.inference }}
       format: ${{ steps.pack.outputs.format }}
       version: ${{ steps.pack.outputs.version }}
       darwin-arm64-locks: ${{ steps.pack.outputs.darwin-arm64-locks }}
@@ -221,7 +216,7 @@ jobs:
             published=$(npm view "boubou-darwin-arm64@$newest" dist.tarball 2>/dev/null || true)
             curl -fsSL --retry 5 --retry-all-errors "${published:-$(npm view "boubou@$newest" dist.tarball)}" |
               tar -xzf - -C "$RUNNER_TEMP/published" --strip-components 1 package/qwen package/BUILD.json
-            if python -B .github/scripts/reuse_model_checks.py runner "$RUNNER_TEMP/published" "$target"; then
+            if python -B .github/scripts/reuse_runner.py "$RUNNER_TEMP/published" "$target"; then
               reused=true
             else
               status=$?
@@ -255,40 +250,37 @@ jobs:
       - name: Choose profiles
         id: profiles
         env:
-          ALL: ${{ (inputs.native != true && github.event_name == 'schedule') || inputs.all_profiles == true }}
-          REUSED: ${{ steps.runner.outputs.reused }}
-          GH_TOKEN: ${{ github.token }}
+          # A pull request only tries the choice. It loads none of them.
+          ALL: ${{ inputs.all_profiles == true || github.event_name == 'pull_request' }}
         run: |
-          # Runner/model/script identity avoids the full matrix, but changed CLI integration still checks two voices.
-          # The npm package, not the runner, carries Boubou's scripts, so a changed script checks every profile.
-          published() { diff -rq "$RUNNER_TEMP/published/qwen/$1" "$RUNNER_TEMP/qwen/$1" > /dev/null; }
-          same_scripts() {
-            for name in $(python -B -c 'import sys; sys.path.insert(0, "packaging/qwen"); from build_runner import APP; print(*APP)'); do
-              published "$name" || return 1
-            done
+          # The model files that only this profile uses, not the common ones.
+          own_files() {
+            jq -r --arg id "$2" '.[] | select(.profiles | index($id)
+              and (index("qwen3-tts:0.6b-customvoice") or index("pocket-tts:english_2026-10") | not))
+              | "\(.path) \(.sha256)"' "$1/models.json"
           }
-          same_models=false
-          inference=true
-          if [ "$REUSED" = true ] && published runtime.json && published models.json && same_scripts; then
-            same_models=true
-            if python -B .github/scripts/reuse_model_checks.py qwen; then
-              inference=false
-            fi
+          # A release compares with the last one. A manual run has nothing to compare with and takes every profile.
+          selected() {
+            [ ! -d "$RUNNER_TEMP/published" ] ||
+              [ "$(own_files "$RUNNER_TEMP/published/qwen" "$1")" != "$(own_files "$RUNNER_TEMP/qwen" "$1")" ]
+          }
+          # One Mac per line. Profiles that share model files sit together.
+          # Pocket profiles share snapshots: the default, the smallest (SentencePiece) and French.
+          # KittenTTS: the default, the int8 quantization and a 0.1 checkpoint that names voices only by ID.
+          set -- "qwen3-tts:0.6b-customvoice pocket-tts:english_2026-10"
+          if [ "$ALL" = true ]; then
+            while read -ra line; do
+              profiles=
+              for id in "${line[@]}"; do
+                if selected "$id"; then profiles+=" $id"; fi
+              done
+              [ -z "$profiles" ] || set -- "$@" "${profiles# }"
+            done <<'EOF'
+          qwen3-tts:1.7b-customvoice qwen3-tts:1.7b-customvoice-whisper qwen3-tts:0.6b-customvoice-whisper
+          chattts:en chattts:whisper kokoro:82m kokoro:82m-whisper phonon:31m-en supertonic:3
+          pocket-tts:english_2m_2026-10 pocket-tts:french kitten-tts:mini-0.8 kitten-tts:nano-0.8-int8 kitten-tts:nano-0.1
+          EOF
           fi
-          if [ "$ALL" = true ] && [ "$same_models" = false ]; then
-            # One Mac per line. The lines take about equally long, and profiles that share model files sit
-            # together. Four Macs and a release's Liquid job are the five that GitHub's free plan runs at once.
-            # Pocket profiles share snapshots: the default, the smallest (SentencePiece) and French.
-            # KittenTTS: the default, the int8 quantization and a 0.1 checkpoint that names voices only by ID.
-            set -- \
-              "qwen3-tts:1.7b-customvoice qwen3-tts:1.7b-customvoice-whisper qwen3-tts:0.6b-customvoice-whisper" \
-              "qwen3-tts:0.6b-customvoice chattts:en chattts:whisper" \
-              "kokoro:82m kokoro:82m-whisper phonon:31m-en supertonic:3 pocket-tts:english_2026-10" \
-              "pocket-tts:english_2m_2026-10 pocket-tts:french kitten-tts:mini-0.8 kitten-tts:nano-0.8-int8 kitten-tts:nano-0.1"
-          else
-            set -- "qwen3-tts:0.6b-customvoice pocket-tts:english_2026-10"
-          fi
-          echo "inference=$inference" >> "$GITHUB_OUTPUT"
           echo "shards=$(jq -cn '$ARGS.positional' --args "$@")" >> "$GITHUB_OUTPUT"
       - name: Require Linux artifact identity
         if: inputs.native == true
@@ -315,7 +307,7 @@ jobs:
         id: pack
         env:
           # Reusable workflows inherit the caller's event; Release calls this on a tag push.
-          FORMAT: ${{ inputs.native == true && 'native' || (github.event_name == 'schedule' || github.event_name == 'push' && github.ref != 'refs/heads/main') && 'npm' || 'both' }}
+          FORMAT: ${{ inputs.native == true && 'native' || (github.event_name == 'push' && github.ref != 'refs/heads/main') && 'npm' || 'both' }}
         run: |
           set -euo pipefail
           echo "format=$FORMAT" >> "$GITHUB_OUTPUT"
@@ -602,7 +594,11 @@ jobs:
   # so the profiles are split across Macs. Every Mac downloads only its own profiles' model files.
   inference:
     needs: candidate
-    if: needs.candidate.outputs.inference == 'true' && !(github.event_name == 'workflow_dispatch' && (inputs.whisper_only == true || inputs.speech_only == true || inputs.speech_transcription == true))
+    # A release or a manual run. Pull requests and merges load no model here.
+    if: >-
+      github.event_name == 'push' && github.ref != 'refs/heads/main' ||
+      github.event_name == 'workflow_dispatch' &&
+      !(inputs.whisper_only == true || inputs.speech_only == true || inputs.speech_transcription == true)
     runs-on: macos-15
     timeout-minutes: 60
     strategy:
@@ -752,7 +748,7 @@ jobs:
             bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$LOCKS" "$RUNNER_TEMP/qwen-cache"
           fi
 
-  # A skipped job looks the same whether it was not selected, reused or never reached.
+  # A skipped job looks the same whether it was not selected or never reached.
   summary:
     needs: [linux, candidate, whisper_acceptance, speech_acceptance, speech_transcription_acceptance, inference]
     if: ${{ !cancelled() }}
@@ -775,7 +771,7 @@ jobs:
                 elif $unselected != null then "not run: " + $unselected
                 elif .candidate.result != "success" then "not run: the package was not built"
                 elif env.NATIVE == "true" then "not run"
-                else "not run: an earlier run passed with the same files" end;
+                else "not run: after a merge the team\u0027s own Mac loads two voices" end;
             def standalone($job; $selected):
               ran($job; if $selected == "true" then null else "not selected" end);
             "Candidate: " + (if env.NATIVE == "true" then "native" else "npm" end),

@@ -1,10 +1,12 @@
 name: Packages
 
-# A pull request that changes the modular runtime builds both platforms' packages and loads two voices on a Mac,
-# unless all changes are Windows-only. Linux and the Mac wait for nothing from each other. After the merge,
-# qwen-macos.yml checks the same the way a release does. Quality covers the Rust side of every pull request.
+# A pull request that changes the modular runtime builds and checks both platforms' packages, unless all changes
+# are Windows-only. It loads no model: after the merge the team's own Mac loads two voices, and a release loads them
+# in qwen-macos.yml. Linux and the Mac wait for nothing from each other. Quality covers the Rust side.
 #
-# The team's own Mac runs check_mac_packages.sh first. A hosted Mac does it when that Mac does not pass the commit.
+# The team's Mac runs check_mac_packages.sh first. A hosted Mac does it when that Mac does not pass the commit.
+#
+# After the merge, Linux runs here once more, and the team's Mac repeats its part on its own.
 on:
   pull_request:
     paths:
@@ -15,7 +17,16 @@ on:
       - 'src/modular/**'
       - '.github/workflows/packages.yml'
       - '.github/scripts/check_mac_packages.sh'
-      - '.github/scripts/check_native_pocket.sh'
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/qwen/**'
+      - '!packaging/qwen/**/*.md'
+      - 'packaging/build-macos.py'
+      - 'src/modular.rs'
+      - 'src/modular/**'
+      - '.github/workflows/packages.yml'
+      - '.github/scripts/check_mac_packages.sh'
 
 permissions:
   contents: read
@@ -74,6 +85,7 @@ jobs:
 
   # Whether a hosted Mac has to run the checks.
   scope:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -110,7 +122,7 @@ jobs:
   mac:
     needs: scope
     # Only a proven Windows-only change or a pass on the team's Mac skips this job, never a failure to tell.
-    if: ${{ !cancelled() && needs.scope.outputs.windows_only != 'true' && needs.scope.outputs.verified != 'true' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.scope.outputs.windows_only != 'true' && needs.scope.outputs.verified != 'true' }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -135,7 +147,7 @@ jobs:
         with:
           key: qwen-mac-${{ steps.kept.outputs.key }}
           path: ${{ runner.temp }}/kept
-      - name: Build the packages and pull two voices
+      - name: Build the packages
         run: bash .github/scripts/check_mac_packages.sh build "$RUNNER_TEMP"
-      - name: Check them offline
+      - name: Check them without models
         run: bash .github/scripts/check_mac_packages.sh check "$RUNNER_TEMP"
