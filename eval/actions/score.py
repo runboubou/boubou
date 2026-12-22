@@ -8,7 +8,7 @@ from cases import read
 
 NEGATIVES = {"chat", "trap", "unavailable"}
 STAGES = ("route", "generated", "proposal", "effect")
-HISTORY_SETS = ("history", "lantern")
+HISTORY_SETS = ("history", "lantern", "lantern_live")
 HISTORY_STAGES = ("route", "proposal")
 RUN_FIELDS = ("decision_model", "build", "model")
 HISTORY_FIELDS = {
@@ -134,7 +134,11 @@ def history_evidence(case, row, stage):
     output = response.get("output")
     if not isinstance(output, list):
         return {}
-    prefix_calls = {item["call_id"] for item in case["prefix"] if item["type"] == "function_call"}
+    # A live turn is spoken, and its row records the history that led to it.
+    live = "conversation" in case
+    prefix = row.get("prefix", []) if live else case["prefix"]
+    part_type, words = ("output_audio", "transcript") if live else ("output_text", "text")
+    prefix_calls = {item["call_id"] for item in prefix if item["type"] == "function_call"}
     seen_items = set()
     call_groups = defaultdict(list)
     text = []
@@ -170,9 +174,9 @@ def history_evidence(case, row, stage):
                 complete = False
                 continue
             for part in content:
-                if (isinstance(part, dict) and part.get("type") == "output_text"
-                        and isinstance(part.get("text"), str)):
-                    text.append(part["text"])
+                if (isinstance(part, dict) and part.get("type") == part_type
+                        and isinstance(part.get(words), str)):
+                    text.append(part[words])
                 else:
                     complete = False
         else:

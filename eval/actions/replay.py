@@ -1,5 +1,9 @@
-"""Replay fixed histories over Realtime. One fresh connection per trial. No function is ever executed."""
+"""Replay fixed histories or live conversations over Realtime. One fresh connection per trial.
+
+No function is ever executed.
+"""
 import argparse
+from itertools import groupby
 import json
 import time
 import urllib.request
@@ -10,7 +14,26 @@ from score import HISTORY_SETS
 TIMEOUT = 180
 
 
-def trial(ws, data, case, sample, decision_model):
+def carry_on(case, response, result):
+    """The history that a live reply leaves, and a simulated result for each of its calls."""
+    said, results = [], []
+    for item in response["output"]:
+        if item["type"] == "function_call":
+            said.append({key: item[key] for key in ("type", "name", "arguments", "call_id")})
+            results.append({"type": "function_call_output", "call_id": item["call_id"], "output": result})
+        else:
+            text = "".join(part["transcript"] for part in item["content"])
+            if text.strip():
+                said.append({"type": "message", "role": "assistant",
+                             "content": [{"type": "output_text", "text": text}]})
+    # A request must lead to a call, and the reply after its result to words alone.
+    if response["status"] != "completed" or not said or bool(results) != bool(case["expect"]):
+        raise ValueError(f"The conversation cannot go on after {case['id']}")
+    return said, results
+
+
+def trial(ws, data, turns, sample, decision_model):
+    """Yield one result per turn. A fixed case is a single turn after its prefix."""
     deadline = time.monotonic() + TIMEOUT
 
     def receive(kind):
@@ -26,34 +49,55 @@ def trial(ws, data, case, sample, decision_model):
         ws.send(json.dumps(event))
         return receive(kind)
 
+    if "session" in data:
+        session, reply = data["session"], {}
+    else:
+        session, reply = {"max_output_tokens": 128}, {"output_modalities": ["text"], "max_output_tokens": 128}
     receive("session.created")
     updated = send({"type": "session.update", "session": {
-        "type": "realtime", "tools": [], "tool_choice": "auto", "max_output_tokens": 128,
+        "type": "realtime", "tools": [], "tool_choice": "auto", **session,
         "decision_model": decision_model}}, "session.updated")
     if updated.get("decision_model_confirmed") is not True or updated["session"]["decision_model"] != decision_model:
         raise ValueError("The decision model setting was not confirmed")
-    for item in case["prefix"]:
+    prefix = turns[0]["prefix"]
+    for item in prefix:
         send({"type": "conversation.item.create", "item": item}, "conversation.item.created")
-    tools = [dict(type="function", **tool) for tool in offered(data, case)]
+    tools = [dict(type="function", **tool) for tool in offered(data, turns[0])]
     send({"type": "session.update", "session": {"type": "realtime", "tools": tools, "tool_choice": "auto"}},
          "session.updated")
-    line = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": case["line"]}]}
-    created = send({"type": "response.create", "response": {
-        "output_modalities": ["text"], "max_output_tokens": 128, "input": [line],
-        "metadata": {"eval_case": case["id"], "eval_sample": str(sample)}}}, "response.created")
-    done = receive("response.done")
-    return {"status": done["response"]["status"], "response_id": created["response"]["id"], "done": done}
+    for case in turns:
+        response = dict(reply, metadata={"eval_case": case["id"], "eval_sample": str(sample)})
+        asked = []
+        if "line" in case:
+            asked = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": case["line"]}]}]
+            response["input"] = asked
+        created = send({"type": "response.create", "response": response}, "response.created")
+        done = receive("response.done")
+        yield {"status": done["response"]["status"], "response_id": created["response"]["id"], "done": done,
+               "prefix": prefix}
+        if case is turns[-1]:
+            return
+        said, results = carry_on(case, done["response"], data["result"])
+        for item in results:
+            send({"type": "conversation.item.create", "item": item}, "conversation.item.created")
+        prefix = prefix + asked + said + results
 
 
 def replay(connect, data, samples, decision_model):
-    for case in data["cases"]:
+    for _, turns in groupby(data["cases"], key=lambda case: case.get("conversation", case["id"])):
+        turns = list(turns)
         for sample in range(samples):
+            results = []
             try:
                 with connect() as ws:
-                    result = trial(ws, data, case, sample, decision_model)
+                    for result in trial(ws, data, turns, sample, decision_model):
+                        results.append(result)
             except Exception as error:  # Any failure is an incomplete trial. Keep going, and never retry.
-                result = {"status": type(error).__name__, "error": str(error)}
-            yield {"id": case["id"], "sample": sample, "stage": "proposal", "decision_model": decision_model, **result}
+                results.append({"status": type(error).__name__, "error": str(error)})
+            # Turns that a live conversation never reached have no row. The scorer counts them as missing.
+            for case, result in zip(turns, results):
+                yield {"id": case["id"], "sample": sample, "stage": "proposal", "decision_model": decision_model,
+                       **result}
 
 
 def wait_until_idle(port):
