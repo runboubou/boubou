@@ -789,6 +789,103 @@ def check_provider(voice):
             assert parts[0].text == "Hello." and not end.error and read[-1] == 1999
 
     check_mlx_limits(voice, MLX, lookup)
+    asyncio.run(check_mlx_context(voice, MLX, lookup))
+
+
+async def check_mlx_context(voice, handler, lookup):
+    """An explicit reply that does not fit is refused before it changes anything. Every character is one token."""
+    from speech_to_speech.LLM import language_model
+    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse
+
+    def template(messages, tokenize, **options):
+        assert options == dict(add_generation_prompt=True, enable_thinking=False)
+        prompt = "".join(f"<{message['role']}>{message['content']}" for message in messages) + "<assistant>"
+        return {"input_ids": list(prompt)} if tokenize else prompt
+
+    def tokens(model, tokenizer, prompt, *, max_tokens, **options):
+        generated.append((len(prompt), max_tokens))
+        yield SimpleNamespace(text="Hello.", finish_reason="stop")
+
+    prompts, replies, sentences, scope, generated = Queue(), Queue(), Queue(), CancelScope(), []
+    service = RealtimeService(text_prompt_queue=prompts)
+    session = service.register()
+    state = service._state(session)
+    config = state.runtime_config
+    wire = AsyncMock()
+    with (patch.object(language_model, "mlx_stream_generate", tokens, create=True),
+          patch("torch.mps.empty_cache")):
+        model = handler(Event(), prompts, replies, setup_kwargs=dict(device="cpu", backend="mlx", cancel_scope=scope))
+        model.tokenizer = SimpleNamespace(apply_chat_template=template, encode=list)
+        model.gen_kwargs["max_new_tokens"] = 1024
+        processor = SimpleNamespace(queue_in=replies, queue_out=sentences)
+        speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
+        unit = SimpleNamespace(handlers=[model, processor, speaker], service=service, text_prompt_queue=prompts,
+                               cancel_scope=scope, session=SimpleNamespace(
+                                   session_id=session, released_at=None, transport=wire))
+        voice["order_replies"](unit)
+        route = voice["fit_context"](websocket_router._dispatch_client_event)
+
+        async def send(kind, **fields):
+            wire.reset_mock()
+            await route(unit, session, {"type": kind, "event_id": "client", **fields}, wire)
+            return [event for call in wire.send_events.await_args_list for event in call.args[0]]
+
+        def user(text):
+            return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+
+        def finish():
+            *_, end = model.process(prompts.get_nowait())
+            assert isinstance(end, EndOfResponse) and not end.error
+            assert list(speaker.process(end)) == [AUDIO_RESPONSE_DONE]
+            service.finish_response(session, response_key=end.response_key)
+
+        async def fits(size, response):
+            """Find the longest input that is accepted, and check that one more character is refused."""
+            before = config.chat.copy(deep=True)
+            refused, = await send("response.create", response={**response, "input": [user("字" * (size + 1))]})
+            assert (refused.type, refused.error.code, refused.error.param, refused.error.event_id) == (
+                "error", "input_too_long", "response", "client")
+            assert config.chat.buffer == before.buffer and prompts.empty()
+            assert not (state.in_response or state.response_pending)
+            assert [event.type for event in await send("response.create", response={
+                **response, "input": [user("字" * size)]})] == ["response.created"]
+            finish()
+            config.chat = before
+
+        async def room(response):
+            """The characters left for the input, measured from a short reply."""
+            before = config.chat.copy(deep=True)
+            await send("response.create", response={**response, "input": [user("字")]})
+            finish()
+            config.chat = before
+            prompt, reserve = generated[-1]
+            return 8192 - reserve - prompt + 1
+
+        await send("session.update", session={"type": "realtime", "instructions": "Be brief."})
+        await send("conversation.item.create", item=user("My name is Mara. " * 50))
+        cases = [({}, 1024), ({"max_output_tokens": 100}, 100), ({"max_output_tokens": "inf"}, 1024),
+                 ({"max_output_tokens": 4000}, 1024), ({"output_modalities": ["text"]}, 1024),
+                 ({"tools": [lookup]}, 1024), ({"tools": [lookup], "tool_choice": "none"}, 1024),
+                 ({"instructions": "Rhyme."}, 1024), ({"conversation": "none"}, 1024)]
+        for response, reserve in cases:
+            await fits(await room(response), response)
+            # The accepted prompt is the one that was counted, and it fills the budget.
+            assert generated[-1] == (8192 - reserve, reserve), (response, generated[-1])
+        config.session.max_output_tokens = 200
+        await fits(await room({}), {})
+        assert generated[-1] == (7992, 200)
+        config.session.max_output_tokens = None
+
+        # Forced calls and the decision model have their own prompts. They are not checked here.
+        long = [user("a" * 9000)]
+        for response in (dict(tools=[lookup], tool_choice="required"), dict(tools=[lookup])):
+            config.session.decision_model = "enabled" if "tool_choice" not in response else "disabled"
+            before = config.chat.copy(deep=True)
+            assert [event.type for event in await send("response.create", response={**response, "input": long})] == [
+                "response.created"]
+            prompts.get_nowait()
+            service.finish_response(session)
+            config.chat = before
 
 
 def check_mlx_limits(voice, handler, lookup):

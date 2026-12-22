@@ -343,7 +343,9 @@ If the request and its reply do not fit the model's context, Boubou rejects the 
 
 Automatic replies to speech are checked after transcription and tool selection, before generation. If the selected request does not fit, Boubou sends `response.created`, then an `error` with type `response_failed`, code `input_too_long` and param `response`, then a matching `response.done` with status `failed` and empty output. No assistant message or function call starts. The user transcript and earlier conversation remain available; reduce the context and retry on the same connection. The final transcription event can arrive after the failed response. If this automatic count fails, the reply fails without reporting an unmeasured overflow.
 
-This is separate from the `max_message_bytes` limit on one event. If counting an explicit event fails, the event applies unchecked. The macOS and Windows runners do not check yet.
+This is separate from the `max_message_bytes` limit on one event. If counting an explicit event fails, the event applies unchecked. The Windows runner does not check yet.
+
+On macOS, only an ordinary `response.create` is checked, with the same error. The request and its reply share 8,192 tokens on every Mac. The reply takes `max_output_tokens` from the response or session, and 1,024 when that is larger or not a number. Without a limit of your own, up to 7,168 tokens are left for instructions, tools, conversation and new input. Automatic replies to speech, a required or named function, and requests that the decision model checks can still go over it. This limit can rise later.
 
 ## Request errors
 
