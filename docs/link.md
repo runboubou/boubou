@@ -63,7 +63,7 @@ The desktop app on Apple silicon and Windows prepares the [verified component](.
 
 The decision model limits what you can offer:
 
-- **Keep descriptions short.** It reads at most 64 tokens of an action's name and description together. Languages differ: 46 Chinese characters can take 66 tokens. If one offered action is longer, every turn that the model checks fails without an action, even small talk. Link does not tell the app why.
+- **Keep descriptions short.** It reads at most 64 tokens of an action's name and description together. Languages differ: 46 Chinese characters can take 66 tokens. If one offered action is longer, every turn that the model checks fails without an action, even small talk. Link does not tell the app why. BouBou names the action, its tokens and the limit in a `Game link` line in the terminal, once per conversation, and in the log of a [local report](#local-reports), which the desktop apps save too.
 - **Offer a small set.** All offered actions share one scoring deadline of about five seconds. Windows scores on the CPU, so a long list can miss the deadline on a slow or busy PC. The turn then fails without an action.
 
 | Hello | Host | Wire version and ready welcome |

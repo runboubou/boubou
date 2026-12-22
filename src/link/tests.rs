@@ -2687,6 +2687,162 @@ fn malformed_ask_values_do_not_appear_in_diagnostics() {
     assert!(diagnostic.contains("Dropped") && !diagnostic.contains("720913"));
 }
 
+/// The runner's own sentence, so a new wording there cannot silently hide the author's line.
+fn too_long_message(tool: &str, tokens: &str, limit: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/qwen/boubou_decision.py");
+    let source = fs::read_to_string(path).unwrap();
+    let (_, call) = source.split_once("super().__init__(").unwrap();
+    let (call, _) = call.split_once(")\n").unwrap();
+    call.lines()
+        .map(|part| {
+            part.trim()
+                .trim_start_matches('f')
+                .trim_matches(['\'', '"'])
+        })
+        .collect::<String>()
+        .replace("{tool}", tool)
+        .replace("{tokens}", tokens)
+        .replace("{limit}", limit)
+}
+
+/// Fails the current reply as the runner does: an error without an ID, then the failed end.
+fn fail_reply(game: &mut Game, code: &str, param: &str, message: &str) {
+    let mut end = game.runner.events.pop_back().unwrap();
+    end["response"]["status"] = json!("failed");
+    end["response"]["status_details"] = json!({"error":{"type":code}});
+    game.runner.events.extend([
+        json!({"type":"error","error":{"type":"response_failed","code":code,"param":param,
+            "message":message}}),
+        end,
+    ]);
+    game.step(0);
+}
+
+fn notes(game: &mut Game) -> Vec<String> {
+    let shown = game.link.out.shown.drain(..);
+    shown
+        .filter_map(|shown| match shown {
+            Shown::Note(note) => Some(note),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_description_too_long_for_the_decision_model_is_named_to_the_author() {
+    let offered = Reply {
+        tools: ALL,
+        ..text_reply("")
+    };
+    let line = "The decision model reads at most 64 tokens of a tool's name and description. \
+                \"follow\" takes 66, so turns that offer it can fail. Shorten its description.";
+    let message = too_long_message("follow", "66", "64");
+    let fitting = Reply {
+        tools: &["wait"],
+        text: "",
+        calls: &[("c1", "wait", "{}")],
+    };
+    let replies = vec![Reply { ..offered }, Reply { ..offered }, fitting];
+    let mut game = Game::new(talk(), replies);
+    game.status(0, false);
+    notes(&mut game);
+    for (id, r#gen, expected) in [("g1", 1, vec![line.to_owned()]), ("g2", 2, vec![])] {
+        game.turn(id, r#gen, "Hello.");
+        fail_reply(&mut game, "invalid_value", "response.tools", &message);
+        assert_eq!(notes(&mut game), expected, "the screen gets it once");
+        assert_eq!(game.says().len() as u64, r#gen, "the turn still fails");
+        assert!(!game.mail().iter().any(|m| m["t"] == "act"));
+    }
+    let log = &game.link.out.log;
+    assert_eq!(log.iter().filter(|l| l.ends_with(line)).count(), 2);
+    assert!(!log.iter().any(|l| l.contains("Shorten the name")));
+    // The same conversation goes on with a turn that leaves the long tool out.
+    game.send(json!({"t":"turn", "id":"g3", "gen":3, "input":"Wait here.", "state":{}, "offered":["wait"]}));
+    game.step(0);
+    let act = game.mail().into_iter().find(|m| m["t"] == "act").unwrap();
+    assert_eq!(act["name"], "wait");
+    assert!(notes(&mut game).is_empty());
+
+    // The runner can also refuse the request before it creates a response.
+    let mut game = Game::new(talk(), vec![offered]);
+    game.status(0, false);
+    notes(&mut game);
+    game.turn("g1", 1, "Hello.");
+    let request = game.runner.events[0]["response"]["metadata"]["boubou_request"].clone();
+    game.runner.events.clear();
+    game.link.runner_event(
+        &json!({"type":"error","error":{"type":"invalid_request_error","event_id":request,
+            "code":"invalid_value","param":"response.tools","message":message}}),
+        game.now,
+    );
+    assert_eq!(notes(&mut game), [line]);
+    assert_eq!(game.says().len(), 1);
+}
+
+#[test]
+fn other_runner_errors_stay_private() {
+    let message = |tool, tokens, limit| too_long_message(tool, tokens, limit);
+    let good = message("follow", "66", "64");
+    for (code, param, message) in [
+        ("invalid_value", "response", good.clone()),
+        ("decision_model_unavailable", "response.tools", good.clone()),
+        ("invalid_value", "response.tools", "PRIVATE".into()),
+        // Not offered in this turn, and not a name an app can offer.
+        (
+            "invalid_value",
+            "response.tools",
+            message("PRIVATE", "66", "64"),
+        ),
+        (
+            "invalid_value",
+            "response.tools",
+            message("follow\u{1b}[J", "66", "64"),
+        ),
+        (
+            "invalid_value",
+            "response.tools",
+            message("follow", "PRIVATE", "64"),
+        ),
+        (
+            "invalid_value",
+            "response.tools",
+            message("follow", "64", "64"),
+        ),
+        (
+            "invalid_value",
+            "response.tools",
+            message("follow", "6.6", "64"),
+        ),
+        (
+            "invalid_value",
+            "response.tools",
+            message("follow", "99999999999", "64"),
+        ),
+        ("invalid_value", "response.tools", good + " PRIVATE 7"),
+    ] {
+        let reply = Reply {
+            tools: ALL,
+            ..text_reply("")
+        };
+        let mut game = Game::new(talk(), vec![reply]);
+        game.status(0, false);
+        notes(&mut game);
+        game.turn("g1", 1, "Hello.");
+        fail_reply(&mut game, code, param, &message);
+        assert!(notes(&mut game).is_empty(), "{message}");
+        let log = &game.link.out.log;
+        assert!(
+            log.iter()
+                .any(|l| l.ends_with("The runner reported an error."))
+        );
+        assert!(
+            !log.iter()
+                .any(|l| l.contains("PRIVATE") || l.contains("decision model"))
+        );
+        assert_eq!(game.says().len(), 1, "the turn still fails");
+    }
+}
+
 #[test]
 fn ask_errors_and_unsuccessful_terminals_discard_partial_text() {
     for status in [
