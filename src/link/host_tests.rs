@@ -809,8 +809,14 @@ fn the_first_turn_is_answered_once_if_the_microphone_stops_while_the_welcome_lan
         app(&mailbox, version, [status("k3h9x0qa", 3, first), turn(4)]);
         game.tick_with(&mut host, false).unwrap();
         stage.record();
-        let newer = until(&mut game, &mut host, &mailbox, |m| m["voice"] == false);
-        let mut answer = status("k3h9x0qa", 5, newer["s"].as_u64().unwrap());
+        // Version 1 was never offered voice, so no newer welcome follows.
+        let ack = if version == 1 {
+            first
+        } else {
+            let newer = until(&mut game, &mut host, &mailbox, |m| m["voice"] == false);
+            newer["s"].as_u64().unwrap()
+        };
+        let mut answer = status("k3h9x0qa", 5, ack);
         answer["gen"] = json!(1);
         app(&mailbox, version, [answer]);
         answered_once(&mut game, &mut host, &mailbox, 5);
