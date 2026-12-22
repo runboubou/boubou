@@ -46,6 +46,24 @@ static BOOL number(const char *text, unsigned long *value) {
     return YES;
 }
 
+// Voice processing adds private aggregates that only this process sees. They are not routes.
+// An aggregate that cannot be read stays in the census, so the probe stops instead of guessing.
+static BOOL privateAggregate(AudioDeviceID id) {
+    const AudioObjectPropertyAddress classAddress = { kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    UInt32 kind = 0;
+    if (!inventoryUInt32(id, &classAddress, &kind) || kind != kAudioAggregateDeviceClassID) return NO;
+    const AudioObjectPropertyAddress address = { kAudioAggregateDevicePropertyComposition, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    CFDictionaryRef composition = NULL;
+    UInt32 size = sizeof composition;
+    if (AudioObjectGetPropertyData(id, &address, 0, NULL, &size, &composition) != noErr || !composition) return NO;
+    CFTypeRef value = CFDictionaryGetValue(composition, CFSTR(kAudioAggregateDeviceIsPrivateKey));
+    int isPrivate = 0;
+    BOOL result = value && CFGetTypeID(value) == CFNumberGetTypeID() &&
+        CFNumberGetValue(value, kCFNumberIntType, &isPrivate) && isPrivate;
+    CFRelease(composition);
+    return result;
+}
+
 static NSData *devices(void) {
     const AudioObjectPropertyAddress address = { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
     UInt32 size = 0;
@@ -54,8 +72,11 @@ static NSData *devices(void) {
     NSMutableData *data = [NSMutableData dataWithLength:size];
     if (size && (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, data.mutableBytes) != noErr ||
                  size > data.length || size % sizeof(AudioDeviceID))) return nil;
-    data.length = size;
-    return data;
+    const AudioDeviceID *ids = data.bytes;
+    NSMutableData *census = [NSMutableData data];
+    for (NSUInteger i = 0; i < size / sizeof *ids; i++)
+        if (!privateAggregate(ids[i])) [census appendBytes:&ids[i] length:sizeof ids[i]];
+    return census;
 }
 
 static CFStringRef copyDeviceName(AudioDeviceID id) {
@@ -223,12 +244,15 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
         !pinned(engine.inputNode.audioUnit, engine.outputNode.audioUnit, inputID, outputID, snapshot)) return 1;
     AVAudioFormat *format = [engine.inputNode outputFormatForBus:0];
     if (format.sampleRate <= 0 || !format.channelCount) { fprintf(stderr, "invalid input format\n"); return 1; }
-    AVAudioFormat *markerFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:format.sampleRate channels:format.channelCount];
+    // The voice-processing input can have many more channels than the output.
+    AVAudioFormat *outputFormat = [engine.outputNode inputFormatForBus:0];
+    if (outputFormat.sampleRate <= 0 || !outputFormat.channelCount) { fprintf(stderr, "invalid output format\n"); return 1; }
+    AVAudioFormat *markerFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:format.sampleRate channels:outputFormat.channelCount];
     if (!markerFormat) { fprintf(stderr, "invalid marker format\n"); return 1; }
     AVAudioPlayerNode *player = [[AVAudioPlayerNode alloc] init];
     [engine attachNode:player];
     [engine connect:player to:engine.mainMixerNode format:markerFormat];
-    [engine connect:engine.mainMixerNode to:engine.outputNode format:format];
+    [engine connect:engine.mainMixerNode to:engine.outputNode format:outputFormat];
     [engine.inputNode installTapOnBus:0 bufferSize:1024 format:nil block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
         (void)when;
         if (!atomic_load_explicit(&captureEnabled, memory_order_acquire)) return;
@@ -297,7 +321,7 @@ static int engineProbe(AudioDeviceID inputID, AudioDeviceID outputID, NSData *sn
         return 1;
     }
     tone.frameLength = tone.frameCapacity;
-    for (AVAudioChannelCount channel = 0; channel < format.channelCount; channel++)
+    for (AVAudioChannelCount channel = 0; channel < markerFormat.channelCount; channel++)
         for (AVAudioFrameCount i = 0; i < tone.frameLength; i++)
             tone.floatChannelData[channel][i] = 0.05f * sinf(2.0f * (float)M_PI * 997.0f * i / (float)format.sampleRate);
     [player scheduleBuffer:tone atTime:nil options:AVAudioPlayerNodeBufferLoops completionHandler:nil];
