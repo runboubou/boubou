@@ -262,7 +262,7 @@ Each `answer` repeats the request's `id`. Match by ID, since a second request ca
 | --- | --- |
 | `done` | `text`, the complete model text, unchanged |
 | `cancelled` | None. A higher generation or new held speech cancels even before the request starts. |
-| `failed` | `reason` is `busy` (another request is pending), `too_long`, `timeout` or `error` (runner failure). |
+| `failed` | `reason` is `busy` (another request is pending), `too_long`, `timeout` or `error` (runner failure or, on Linux and Windows, an answer cut off by its token limit or a full context). |
 
 The 30-second deadline starts when BouBou handles the request. Queue time counts and partial output never extends it. A timeout or cancellation discards partial and late output. If the runner connection breaks, BouBou makes a final attempt to deliver ready answers, including a failure for an unfinished request, and final subtitles without sending another action proposal. If the app or session disconnects, discard unfinished work. No reply is guaranteed across disconnection.
 
