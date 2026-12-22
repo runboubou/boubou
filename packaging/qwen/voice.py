@@ -813,8 +813,10 @@ def order_replies(unit, link_line=None):
                 request.response = prepared.response
             if cancelled():
                 raise RuntimeError("Cancelled before generation")
-            track_finish = hasattr(request, "_boubou_token_limit")
-            if track_finish:
+            limited = hasattr(request, "_boubou_token_limit")
+            # Link sets no limit of its own, but the runner's can still cut a reply.
+            track_finish = limited or link_line is not None
+            if limited:
                 limit = request._boubou_token_limit
                 ceiling = model.gen_kwargs["max_new_tokens"]
                 if type(limit) is int and limit > 0 and (ceiling == -1 or limit < ceiling):

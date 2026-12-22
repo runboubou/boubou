@@ -57,8 +57,8 @@ The new version never offers some lines to the model. No expected fact depends o
 | --- | --- |
 | `accepted` | Answers that the version's own parser accepted, of `requests`. It is `saved` plus `nothing_new`. |
 | `nothing_new` | Accepted, but no new text was stored: an empty selection or only duplicates. An old answer that only drops facts counts here too. |
-| `rejected` | Finished answers that the parser refused. On macOS, this includes answers cut off at the token limit, because the server reports them as finished. |
-| `incomplete` | Failed or missing answers, and on Linux and Windows those cut off at the token limit. The parser never sees them. |
+| `rejected` | Finished answers that the parser refused. |
+| `incomplete` | Failed or missing answers, and those cut off at the token limit. The parser never sees them. |
 | `no_request` | Updates for which the version asked nothing |
 | `late` | Requests that took more than 30 seconds, including failed ones. BouBou would have given up on them. |
 | `carried` | Facts to keep from the starting memory |

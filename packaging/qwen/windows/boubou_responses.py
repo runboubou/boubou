@@ -6,7 +6,9 @@ from contextlib import contextmanager
 from itertools import islice
 from types import FunctionType
 
-from boubou_actions import _check_tool, _checked_stream, _decimal, _speech_deltas, _unique_fields, _validate_parameters
+from boubou_actions import (
+    _check_tool, _checked_stream, _decimal, _mark_cut, _speech_deltas, _unique_fields, _validate_parameters,
+)
 
 
 # On cards older than RTX 30, the driver compiles GPU code during the first request.
@@ -374,7 +376,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                     limit = request.get("max_output_tokens")
                     events = _checked_stream(api_response, limit)
                     parsed = super()._iter_stream_events(_speech_items(events) if speech else events)
-                    for event in _speech_deltas(parsed):
+                    for event in _speech_deltas(_mark_cut(parsed, limit)):
                         if isinstance(event, ToolCall):
                             pending.append(event)
                             continue
@@ -383,15 +385,10 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
                             continue
                         if isinstance(event, ProviderResponseEnd):
                             if event.status == "completed":
-                                # b11960 can mark a truncated call completed.
-                                if limit is not None and usage.output_tokens >= limit:
-                                    event.status = "incomplete"
-                                    event.reason = "max_output_tokens"
-                                else:
-                                    # Check the whole batch against this POST before releasing the first call.
-                                    for call in pending:
-                                        _check_tool(request, call.item)
-                                    yield from pending
+                                # Check the whole batch against this POST before releasing the first call.
+                                for call in pending:
+                                    _check_tool(request, call.item)
+                                yield from pending
                             if usage is not None:
                                 yield usage
                             # 1.1.0 copies provider errors into the voice response.
