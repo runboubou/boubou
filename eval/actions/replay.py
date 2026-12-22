@@ -23,7 +23,9 @@ def carry_on(case, response, result):
             results.append({"type": "function_call_output", "call_id": item["call_id"], "output": result})
         else:
             text = "".join(part["transcript"] for part in item["content"])
-            said.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+            if text.strip():
+                said.append({"type": "message", "role": "assistant",
+                             "content": [{"type": "output_text", "text": text}]})
     # A request must lead to a call, and the reply after its result to words alone.
     if response["status"] != "completed" or not said or bool(results) != bool(case["expect"]):
         raise ValueError(f"The conversation cannot go on after {case['id']}")

@@ -644,6 +644,21 @@ class Replay(unittest.TestCase):
         self.assertEqual((total["miss"], total["reply_call"], total["trap_call"], total["incomplete"]),
                          ([2, 3], [1, 3], [0, 3], [6, 9]))
 
+    def test_a_blank_reply_after_the_result_stops_the_conversation(self):
+        data = read("lantern_live")
+        data["cases"] = [case for case in data["cases"] if case["conversation"] == "bell"]
+        bell = HistoryCLI.call("ring_bell", '{"times":3}')
+        for blank in ("", " \t\n"):
+            with self.subTest(blank=blank):
+                outputs = [[bell], [self.spoken(blank)], [self.spoken("Lantern.")]]
+                sockets = []
+                rows = list(replay.replay(lambda: Socket(sockets, outputs=outputs), data, 1, "enabled"))
+                self.assertEqual([row["status"] for row in rows], ["completed", "completed", "ValueError"])
+                self.assertEqual(len(sockets[0].sent), 5)
+                total = score(data["cases"], rows, "proposal", 1, history_observations=[])["all"]
+                self.assertEqual((total["miss"], total["incomplete"], total["negative_failure"]),
+                                 ([0, 1], [2, 3], [1, 1]))
+
     def test_waits_for_the_previous_connection_to_finish(self):
         response = MagicMock()
         response.__enter__.return_value.read.side_effect = [b'{"state":"busy"}', b'{"state":"idle"}']
