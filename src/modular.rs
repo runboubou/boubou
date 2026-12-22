@@ -3342,6 +3342,26 @@ while True:
     }
 
     #[test]
+    fn a_runner_that_never_finishes_a_transcription_is_replaced_while_its_client_waits() {
+        let launches = with_fake_runner(
+            "hr",
+            |server, _| server.stop(),
+            |fake| {
+                let reply = fake.transcribe("hang");
+                assert!(reply.starts_with("HTTP/1.1 504 "), "{reply}");
+                assert_eq!(reply.matches("runner_timeout").count(), 1, "{reply}");
+                fake.until("replaced", || {
+                    fake.starts().len() == 2 && fake.state() == "idle"
+                });
+                let second = fake.transcribe("read");
+                assert!(second.ends_with(&fake.starts()[1].to_string()), "{second}");
+                fake.stop();
+            },
+        );
+        assert_eq!(launches, 2);
+    }
+
+    #[test]
     fn a_service_whose_runner_cannot_be_replaced_stays_unavailable() {
         // It exits, never becomes ready, or never confirms that it is idle.
         for mode in ["re", "rw", "rb"] {

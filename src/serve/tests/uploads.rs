@@ -1,5 +1,7 @@
 use super::*;
-use crate::serve::upload::{MAX_SPEECH_BODY, MAX_TRANSCRIPTION_BODY, RUNNER_IDLE, UPLOAD_IDLE};
+use crate::serve::upload::{
+    MAX_SPEECH_BODY, MAX_TRANSCRIPTION_BODY, RECOGNITION, RUNNER_IDLE, UPLOAD_IDLE,
+};
 
 fn expect(stream: &mut impl Read, bytes: &[u8]) {
     let mut actual = vec![0; bytes.len()];
@@ -768,8 +770,9 @@ fn a_post_waits_only_behind_posts_and_not_too_long() {
     let (door, links) = loopback(&cache, offers(runner.address), false);
     fs::remove_dir_all(cache).unwrap();
     let link = &links.here;
+    // The gateway keeps no time for speech, so the active POST outlasts the queue.
     let post = format!(
-        "POST /v1/audio/transcriptions HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
+        "POST /v1/audio/speech HTTP/1.1\r\nOrigin: null\r\nAuthorization: Bearer {}\r\n\
          Content-Length: 2\r\n\r\nab",
         key(link)
     );
@@ -1120,6 +1123,62 @@ fn a_started_reply_that_stalls_is_cut_short_but_a_slow_runner_is_waited_for() {
         held.write_all(part.as_bytes()).unwrap();
         thread::sleep(RUNNER_IDLE.mul_f32(0.6));
     }
+    drop(held);
+    ok(&read_all(&mut client));
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn a_transcription_without_a_result_in_time_ends_once() {
+    let cache = cache();
+    let runner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_door, links) = loopback(&cache, offers(runner.local_addr().unwrap()), false);
+    let link = &links.here;
+    let post = || {
+        let mut client = TcpStream::connect(address(link)).unwrap();
+        client.set_read_timeout(Some(RECOGNITION * 4)).unwrap();
+        write!(
+            client,
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nAuthorization: Bearer {}\r\n\
+             Content-Length: 2\r\n\r\n{{}}",
+            key(link)
+        )
+        .unwrap();
+        let held = runner_connection(&runner);
+        assert!(fixed_post(&held).ends_with(b"{}"));
+        (client, held)
+    };
+
+    // A result that starts just in time still arrives, however long its rest takes.
+    let (mut client, mut held) = post();
+    thread::sleep(RECOGNITION.mul_f32(0.8));
+    for part in ["HTTP/1.1 200 OK\r\n", "Content-Length: 2\r\n\r\n", "OK"] {
+        held.write_all(part.as_bytes()).unwrap();
+        thread::sleep(RECOGNITION.mul_f32(0.4));
+    }
+    drop(held);
+    ok(&read_all(&mut client));
+
+    // Nothing of an unfinished status line comes before the refusal, nor does a late result
+    // follow it.
+    for start in ["", "HTTP/1.1 200"] {
+        let (mut client, mut held) = post();
+        let sent = Instant::now();
+        held.write_all(start.as_bytes()).unwrap();
+        let reply = read_all(&mut client);
+        let waited = sent.elapsed();
+        assert!(
+            waited > RECOGNITION.mul_f32(0.9) && waited < RECOGNITION * 2,
+            "{waited:?}"
+        );
+        api_refusal(&reply, 504, "runner_timeout");
+        // The runner learns that nobody waits any more.
+        assert_eq!(held.read(&mut [0]).unwrap(), 0);
+        let _ = held.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+    }
+    let (mut client, mut held) = post();
+    held.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+        .unwrap();
     drop(held);
     ok(&read_all(&mut client));
     fs::remove_dir_all(cache).unwrap();

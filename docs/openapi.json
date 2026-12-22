@@ -2387,6 +2387,45 @@
               "queue_timeout",
               "runner_unavailable"
             ]
+          },
+          "504": {
+            "description": "Gateway Timeout. `runner_timeout`: no result 300 seconds after the voice runner had the whole recording. A result that arrives later is discarded.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "runner_timeout"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "x-boubou-codes": [
+              "runner_timeout"
+            ]
           }
         }
       },
@@ -3032,7 +3071,7 @@
       },
       "ErrorCode": {
         "type": "string",
-        "description": "Stable machine-readable code. Gateway codes: not_found, method_not_allowed, invalid_request, tls_required, device_denied, voice_access_denied, key_in_url, invalid_api_key, ambiguous_credentials, unsupported_profile, busy, body_too_large, queue_full, queue_timeout, upload_timeout, runner_unavailable, shutting_down. Voice runner codes: invalid_request, runner_unavailable, unsupported_media_type, invalid_input, input_too_long, invalid_format, unsupported_parameter, voice_not_found, file_too_large, invalid_audio, audio_too_long, empty_audio, runner_timeout, inference_failed.",
+        "description": "Stable machine-readable code. Gateway codes: not_found, method_not_allowed, invalid_request, tls_required, device_denied, voice_access_denied, key_in_url, invalid_api_key, ambiguous_credentials, unsupported_profile, busy, body_too_large, queue_full, queue_timeout, upload_timeout, runner_unavailable, runner_timeout, shutting_down. Voice runner codes: invalid_request, runner_unavailable, unsupported_media_type, invalid_input, input_too_long, invalid_format, unsupported_parameter, voice_not_found, file_too_large, invalid_audio, audio_too_long, empty_audio, runner_timeout, inference_failed.",
         "enum": [
           "not_found",
           "method_not_allowed",

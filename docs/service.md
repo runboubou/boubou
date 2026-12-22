@@ -48,7 +48,7 @@ The service keeps running, and capabilities report `unavailable`. The Realtime s
 
 If the old runner's processes do not exit, or the replacement does not become ready, the service stays `unavailable` and the log gives the reason. The service manager does not restart it, because Boubou is still running. Restart the service to try again.
 
-Boubou also replaces a runner that has not finished about 10 seconds after its request or session ended, for example when a client gives up on a long recording or a very long sentence. While a client still waits for a request that hangs, the runner is not replaced.
+Boubou also replaces a runner that has not finished about 10 seconds after its request or session ended, for example when a client gives up on a long recording or a very long sentence. A transcription ends with `504 runner_timeout` after 300 seconds, even if its client still waits, so a recognition that hangs also leads to a new runner.
 
 On Linux, systemd acts first if the kernel kills the runner to free memory: it stops the whole service and starts it again after 10 seconds. Keep that default for the full service. Boubou does not notice when only the language model's own process is killed.
 
