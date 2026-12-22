@@ -4,6 +4,7 @@
 import argparse
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -259,6 +260,8 @@ def main():
         for path in (cwd, home, voices):
             path.mkdir()
         env = {"PATH": "", "HOME": str(home), "BOUBOU_HOME": str(cache), "BOUBOU_VOICES_DIR": str(voices)}
+        if "HTTPS_PROXY" in os.environ:  # Inside deny_npm.py, downloads work only through its proxy.
+            env["HTTPS_PROXY"] = os.environ["HTTPS_PROXY"]
         if not args.cold_linux_pocket:
             cache.mkdir()
         else:
