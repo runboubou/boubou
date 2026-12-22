@@ -128,8 +128,6 @@ class LaunchTest(unittest.TestCase):
         self.gguf = self.model / qwen.NAME
         self.exe.write_bytes(b"fixture")
         self.gguf.write_bytes(b"test")
-        self.enterContext(patch.dict(build_llama.FILES, {self.exe.name: (7, hashlib.sha256(b"fixture").hexdigest())},
-                                     clear=True))
         self.enterContext(patch.multiple(qwen, SIZE=4, SHA256=hashlib.sha256(b"test").hexdigest()))
         self.enterContext(patch.dict(os.environ, LLAMA_API_KEY="external", LLAMA_ARG_HOST="0.0.0.0",
                                      GGML_BACKEND_PATH="other", HTTP_PROXY="http://127.0.0.1:1", NO_PROXY="",
@@ -194,14 +192,12 @@ class LaunchTest(unittest.TestCase):
         self.gpu.assert_called_with(1234, 2)
         self.assertEqual(len(keys), 2)
 
-    def test_reject_damaged_inputs_and_missing_device_before_spawn(self):
-        for path in (self.exe, self.gguf):
-            original = path.read_bytes()
-            path.write_bytes(original.upper())
-            with self.assertRaises(RuntimeError):
-                with self.launch():
-                    self.fail("Started with unverified files")
-            path.write_bytes(original)
+    def test_reject_a_damaged_model_and_missing_device_before_spawn(self):
+        self.gguf.write_bytes(b"TEST")
+        with self.assertRaises(RuntimeError):
+            with self.launch():
+                self.fail("Started with a damaged model")
+        self.gguf.write_bytes(b"test")
         self.gpu.side_effect = ValueError("private device")
         with self.assertRaises(RuntimeError):
             with self.launch():
@@ -223,8 +219,11 @@ class LaunchTest(unittest.TestCase):
             with redirect_stderr(io.StringIO()) as log, self.assertRaises(SystemExit):
                 check_llama.main(invalid)
             self.assertNotIn(str(self.model), log.getvalue())
+        with self.assertRaisesRegex(SystemExit, "not the pinned upstream files"):
+            check_llama.main(args)
         self.spawn.assert_not_called()
-        with redirect_stdout(io.StringIO()) as log:
+        files = {self.exe.name: (7, hashlib.sha256(b"fixture").hexdigest())}
+        with patch.dict(build_llama.FILES, files, clear=True), redirect_stdout(io.StringIO()) as log:
             check_llama.main(args)
         self.gpu.assert_called_once_with(1234, 2)
         self.spawn.assert_called_once()

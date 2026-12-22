@@ -111,6 +111,10 @@ def main(argv=None):
     if not args.model:
         return check(args.directory, luid=luid, node=node)
     try:
+        build_llama.verify(os.path.abspath(args.directory))
+    except (OSError, ValueError):
+        raise SystemExit("The server files are not the pinned upstream files") from None
+    try:
         with launch_llama.launch(args.directory, args.model[0], luid=luid, node=node):
             print("Verified Windows T1 on CUDA0 with full offload and authenticated access.")
     except RuntimeError as error:
