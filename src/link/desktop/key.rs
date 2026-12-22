@@ -5,6 +5,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const GUARD: Duration = Duration::from_millis(1);
 const SPREAD: Duration = Duration::from_micros(250);
 const LIFETIME: Duration = Duration::from_secs(1);
+/// How far the clocks may move apart in [`LIFETIME`] or longer and still count as slow drift.
+const DRIFT: Duration = Duration::from_micros(250);
 const LIMIT: usize = 32;
 
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +52,18 @@ impl Sample {
         };
         wall.checked_add(GUARD).is_some_and(|d| d >= earliest)
             && latest.checked_add(GUARD).is_some_and(|d| wall <= d)
+    }
+
+    /// Whether the clocks have certainly kept within a small drift of this pair.
+    fn drifted_little(self, next: Self) -> bool {
+        let (Some(wall), Some(earliest), Some(latest)) = (
+            next.wall.checked_sub(self.wall),
+            next.before.checked_duration_since(self.after),
+            next.after.checked_duration_since(self.before),
+        ) else {
+            return false;
+        };
+        latest <= wall + DRIFT && wall <= earliest + DRIFT
     }
 
     fn bucket(self, ms: u64) -> Option<(Instant, Instant)> {
@@ -144,6 +158,21 @@ impl Matcher {
                 .checked_duration_since(report.received)
                 .is_some_and(|age| age <= LIFETIME)
         });
+        // The clocks always drift apart by a few microseconds each second. Follow that between
+        // reports, or an idle hour looks like a clock change. A step over `DRIFT`, or an
+        // adjustment faster than `DRIFT` per `LIFETIME`, still adds up against the old anchor.
+        // Smaller ones move a stamp by less than `GUARD` in the time a report covers.
+        if self.reports.is_empty()
+            && self.anchor.is_some_and(|anchor| {
+                sample
+                    .before
+                    .checked_duration_since(anchor.after)
+                    .is_some_and(|age| age >= LIFETIME)
+                    && anchor.drifted_little(sample)
+            })
+        {
+            self.anchor = Some(sample);
+        }
         true
     }
 
@@ -282,6 +311,71 @@ mod tests {
             ..sample(base, 30)
         }));
         assert!(m.take_invalidated());
+    }
+
+    /// `sample(base, ms)` after the wall clock gained `micros`, or lost them if negative.
+    fn gained(base: Instant, ms: u64, micros: i64) -> Sample {
+        let sample = sample(base, ms);
+        let change = Duration::from_micros(micros.unsigned_abs());
+        Sample {
+            wall: if micros < 0 {
+                sample.wall - change
+            } else {
+                sample.wall + change
+            },
+            ..sample
+        }
+    }
+
+    #[test]
+    fn an_idle_hour_of_slow_drift_keeps_permission() {
+        const HOUR: u64 = 3_600_000;
+        let base = Instant::now();
+        for sign in [1, -1] {
+            let mut m = Matcher::new();
+            assert!(m.arm(sample(base, 0)));
+            for ms in (0..=HOUR).step_by(50) {
+                assert!(m.check(gained(base, ms, sign * (ms / 200) as i64)), "{ms}");
+            }
+            assert!(!m.take_invalidated());
+            // The wall clock is 18 ms off by now, and a report still maps to the right press.
+            let game = |ms| stamp(HOUR + ms).saturating_add_signed(sign * 18);
+            let receipt = gained(base, HOUR + 60, sign * 18_000);
+            assert!(m.report(game(10), game(40), receipt));
+            let press = |ms| base + Duration::from_millis(HOUR + ms);
+            assert!(m.claim(press(8), press(8), None).is_none());
+            assert!(m.claim(press(42), press(42), None).is_none());
+            assert!(m.claim(press(20), press(20), None).is_some());
+        }
+    }
+
+    #[test]
+    fn steps_and_fast_adjustments_are_not_followed() {
+        let base = Instant::now();
+        // Half a millisecond each second, then steps too small to fence on their own.
+        for change in [|ms| ms / 2, |ms| 600 * (ms / 5_000)] {
+            for sign in [1, -1] {
+                let mut m = Matcher::new();
+                assert!(m.arm(sample(base, 0)));
+                let fenced = (0..=20_000)
+                    .step_by(50)
+                    .find(|&ms| !m.check(gained(base, ms, sign * change(ms) as i64)));
+                assert!(fenced.is_some_and(|ms| change(ms) <= 1_200), "{fenced:?}");
+                assert!(m.take_invalidated());
+            }
+        }
+    }
+
+    #[test]
+    fn a_waiting_report_keeps_its_anchor() {
+        let base = Instant::now();
+        let mut m = Matcher::new();
+        assert!(m.arm(sample(base, 0)));
+        assert!(m.report(stamp(500), stamp(520), sample(base, 530)));
+        assert!(m.check(gained(base, 1_400, 200)));
+        assert_eq!(m.anchor.unwrap().wall, sample(base, 0).wall);
+        assert!(m.check(gained(base, 1_600, 200)));
+        assert_eq!(m.anchor.unwrap().wall, gained(base, 1_600, 200).wall);
     }
 
     #[test]
