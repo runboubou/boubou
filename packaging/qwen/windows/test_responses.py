@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -79,6 +80,8 @@ class Fixture(BaseHTTPRequestHandler):
         mode = self.server.mode
         if self.path == "/v1/responses/input_tokens" and isinstance(mode, tuple):
             mode = b'{"object":"response.input_tokens","input_tokens":42}'
+        if self.path == "/v1/responses/input_tokens" and mode == "length":  # One token per character.
+            mode = json.dumps({"object": "response.input_tokens", "input_tokens": len(json.dumps(body))}).encode()
         if mode in ("drop", "partial", "bad-status", "bad-chunk"):
             self.close_connection = True
         if mode == "drop":  # The complete POST arrived, but the client gets no response.
@@ -207,6 +210,59 @@ class ResponsesTest(unittest.TestCase):
             self.http.mode = b'{"object":"response.input_tokens","input_tokens":-1}'
             with self.assertRaises(ValueError):
                 model.link_context(body, current, body, "auto", reserve)
+
+    def test_link_drops_old_turns_and_forgets_only_a_turn_that_cannot_fit(self):
+        import voice
+        from speech_to_speech.LLM.chat import make_user_message
+        from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+        from speech_to_speech.pipeline.cancel_scope import CancelScope
+        from speech_to_speech.pipeline.messages import GenerateResponseRequest
+
+        self.http.mode = "length"
+        self.http.resume.set()
+        config = RuntimeConfig()
+        config.chat.size = 30  # The runner's own default.
+        prompts, generated, scope = Queue(), Queue(), CancelScope()
+        with boubou_responses.handler(self.server, Event(), prompts, generated, cancel_scope=scope) as model:
+            speaker = Mock(queue_in=Queue(), process=lambda item: iter((item,)))
+            unit = Mock(handlers=[model, Mock(queue_in=generated, queue_out=speaker.queue_in), speaker],
+                        text_prompt_queue=prompts, cancel_scope=scope)
+            voice.order_replies(unit, Mock(get=lambda: None))
+
+            def reply(*texts, **response):
+                """Return the end of the reply, the number of counts and the generated body, if any."""
+                for text in texts:
+                    config.chat.add_item(make_user_message(text))
+                scope.new_response()
+                self.http.requests.clear()
+                prompts.put(GenerateResponseRequest(runtime_config=config, response_key=str(object()), response={
+                    "output_modalities": ["audio"], "tools": [], "tool_choice": "none", **response}))
+                *_, end = model.process(prompts.get_nowait())
+                list(speaker.process(end))
+                counts = [body for path, _, body in self.http.requests if path.endswith("/input_tokens")]
+                bodies = [body for path, _, body in self.http.requests if path.endswith("/responses")]
+                if bodies:
+                    self.assertEqual(bodies[0]["input"], counts[-1]["input"])
+                    self.assertLessEqual(len(json.dumps(counts[-1])) + 128, 8192)
+                return end, len(counts), json.dumps(bodies[0]) if bodies else None
+
+            for i in range(25):
+                end, counts, sent = reply(f"{voice.CONTEXT_MARK} state<{i}> " + "x" * 500, f"words<{i}>")
+                self.assertIsNone(end.error)
+                self.assertLessEqual(counts, 2)
+                self.assertIn(f"state<{i}>", sent)
+                self.assertEqual(re.findall(r"state<(\d+)>", sent), re.findall(r"words<(\d+)>", sent))
+            before = list(config.chat.buffer)
+            end, _, sent = reply(f"{voice.CONTEXT_MARK} " + "y" * 9000, "What now?")
+            self.assertEqual(end._boubou_app_error, ("input_too_long", "response"))
+            self.assertIsNone(sent)
+            self.assertEqual(config.chat.buffer, before)
+            end, counts, sent = reply(**ASK)
+            self.assertEqual((end.error, counts), (None, 1))
+            self.assertNotIn("words<", sent)
+            end, counts, sent = reply(f"{voice.CONTEXT_MARK} small", "And now?")
+            self.assertEqual((end.error, counts), (None, 1))
+            self.assertIn("words<24>", sent)
 
     def test_limits_follow_the_resolved_turn_on_the_wire(self):
         from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig

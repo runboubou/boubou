@@ -507,6 +507,7 @@ def order_replies(unit, link_line=None):
     model_thread = None
     working = 0
     policy = prepared = live_chat = None
+    link_turn = summary = None
     track_finish = False
     finish_reason = None
     automatic = False
@@ -539,6 +540,8 @@ def order_replies(unit, link_line=None):
                 else:
                     actions.snapshot(item, is_out_of_band(item.response), CONTEXT_MARK, EVENT_MARK,
                                      link_line is not None)
+                    if linked_responses and not is_out_of_band(item.response):
+                        item._boubou_link_turn = actions.link_turn(item.runtime_config, CONTEXT_MARK, EVENT_MARK)
                     service = getattr(unit, "service", None)
                     if (link_line is None and _counting_model(unit) is model
                             and item.audio is None and item.prefetch_transaction is None
@@ -668,12 +671,14 @@ def order_replies(unit, link_line=None):
     def compact_when_idle(snapshot):
         # Rolling back a cancelled reply can trigger a deferred history
         # summary on another thread. It uses the same model as a reply.
-        nonlocal model_thread
+        nonlocal model_thread, summary
         key, generation, session = object(), scope.generation, unit.session
         if session is None or session.released_at is not None or not acquire(key, generation):
             raise RuntimeError("History compaction was interrupted.")
         try:
-            return compact(snapshot)
+            result = compact(snapshot)
+            summary = result.user_summary
+            return result
         finally:
             model_thread = None
             release(key)
@@ -699,35 +704,83 @@ def order_replies(unit, link_line=None):
     # after the app has narrowed it and any optional scorer has chosen its route.
     linked_responses = link_line is not None and local and not mlx
 
+    def count_request(active_chat, turn, options):
+        """The body, its measured context and the reply room, or None once the reply is cancelled."""
+        body, reserve = actions.preview(model, active_chat, turn.runtime_config, turn.response,
+                                        is_out_of_band(turn.response), selected=policy)
+        if cancelled():
+            return None
+        if linked_responses and hasattr(model, "link_context"):
+            result, reserve = model.link_context(body, turn, options, policy[1], reserve)
+        else:
+            result = _count_context(model, body)
+            if linked_responses and policy[1] not in ("assisted", "required"):
+                # The Linux handler drops the reply limit. Use the same budget for
+                # admission and generation. An uncapped reply needs the default room
+                # and gets the remaining slot.
+                tokens, capacity = result
+                reserve = (actions.requested_tokens(turn.runtime_config, turn.response)
+                           or max(reserve, capacity - tokens))
+                options["max_output_tokens"] = reserve
+        return None if cancelled() else (body, result, reserve)
+
+    def fit_link_turn(active_chat, live, turn, options, counted):
+        """Drop the oldest whole turns until this Link request fits. Change the live history only then.
+        Return the shorter chat and its count, or None once the reply is cancelled."""
+        turns, current, waiting = link_turn
+        older, *later = actions.older_turns(active_chat, turns, current, waiting, summary)
+        dropped = set()
+        while message := _context_overflow(*counted[1:]):
+            while not older and later:
+                older = later.pop(0)
+            if not older:
+                # This turn cannot fit even alone. Without it, the next one can.
+                with changed:
+                    if cancelled():
+                        return None
+                    actions.forget(live, {item for item, owner in turns.items() if owner == current})
+                raise _ContextOverflow(message)
+            number = (len(older) + 1) // 2
+            if not dropped:
+                # Estimate from the text what brings the prompt down to three quarters of its room.
+                # That leaves space for the next turns and for a longer reply. Later, drop half of the rest.
+                body, (tokens, capacity), reserve = counted
+                excess = 1 - 0.75 * (capacity - reserve) / max(1, tokens)
+                excess *= len(json.dumps(body, ensure_ascii=False, default=str))
+                number = 0
+                while number < len(older) and excess > 0:
+                    excess -= sum(len(item.model_dump_json(exclude={"response_item"})) for item in older[number])
+                    number += 1
+            dropped.update(item.id for items in older[:number] for item in items)
+            older = older[number:]
+            active_chat = active_chat.copy()
+            actions.forget(active_chat, dropped)
+            if (counted := count_request(active_chat, turn, options)) is None:
+                return None
+        with changed:
+            if cancelled():
+                return None
+            actions.forget(live, dropped)
+        return active_chat, counted
+
     def generate_if_current(*args, **kwargs):
         # Prompt preparation can outlast the response it belongs to.
         if cancelled():
             return
         body = None
         if (automatic or linked_responses) and "serialize_fn" not in kwargs and "request_fn" not in kwargs:
-            active_chat, _, turn, options = args
-            body, reserve = actions.preview(model, active_chat, turn.runtime_config, turn.response,
-                                            is_out_of_band(turn.response), selected=policy)
-            if cancelled():
+            active_chat, live, turn, options = args
+            if (counted := count_request(active_chat, turn, options)) is None:
                 return
-            if linked_responses and hasattr(model, "link_context"):
-                result, reserve = model.link_context(body, turn, options, policy[1], reserve)
-                # Keep the Windows handler's own streaming and speech limits.
-                body = None
-            else:
-                result = _count_context(model, body)
-                if linked_responses and policy[1] not in ("assisted", "required"):
-                    # The Linux handler drops the reply limit. Use the same budget for
-                    # admission and generation. An uncapped reply needs the default room
-                    # and gets the remaining slot.
-                    tokens, capacity = result
-                    reserve = (actions.requested_tokens(turn.runtime_config, turn.response)
-                               or max(reserve, capacity - tokens))
-                    options["max_output_tokens"] = reserve
-            if cancelled():
-                return
-            if message := _context_overflow(result, reserve):
-                raise _ContextOverflow(message)
+            if message := _context_overflow(*counted[1:]):
+                if link_turn is None:
+                    raise _ContextOverflow(message)
+                if (fitted := fit_link_turn(active_chat, live, turn, options, counted)) is None:
+                    return
+                active_chat, counted = fitted
+                args = active_chat, live, turn, options
+            # Keep the Windows handler's own streaming and speech limits.
+            body = None if linked_responses and hasattr(model, "link_context") else counted[0]
         if cancelled():
             return
         if prepared is not None and not mlx:
@@ -757,6 +810,7 @@ def order_replies(unit, link_line=None):
 
     def reply(request):
         nonlocal model_thread, policy, prepared, live_chat, track_finish, finish_reason, automatic, mlx_overflow
+        nonlocal link_turn
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -795,6 +849,7 @@ def order_replies(unit, link_line=None):
             handoff = getattr(request, "_boubou_prepared", None)
             session = getattr(request, "_boubou_automatic_session", None)
             automatic = session is not None
+            link_turn = getattr(request, "_boubou_link_turn", None)
             if automatic:
                 del request._boubou_automatic_session
                 request.runtime_config = runtime.model_copy(update={"session": session})
@@ -857,7 +912,7 @@ def order_replies(unit, link_line=None):
             track_finish, finish_reason = False, None
             if isolated:
                 provider.max_retries = retries
-            policy = prepared = live_chat = None
+            policy = prepared = live_chat = link_turn = None
             automatic = False
             mlx_overflow = None
             model_thread = None
