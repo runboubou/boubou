@@ -230,6 +230,42 @@ fn assemble(
     Ok(true)
 }
 
+/// macOS scans a library when a process first maps it, and Python maps hundreds one after another.
+/// Mapping them all here, in parallel, makes a first start much shorter. Later starts lose no time.
+#[cfg(target_os = "macos")]
+pub(super) fn scan_libraries(runner: &Runner, installed: &Path) {
+    use std::{os::fd::AsRawFd, ptr};
+    let libraries: Vec<_> = runner
+        .entries
+        .iter()
+        .map(|entry| installed.join(&entry.path))
+        .filter(|path| path.extension().is_some_and(|e| e == "so" || e == "dylib"))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let workers = thread::available_parallelism().map_or(4, |n| n.get().min(16));
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(path) = libraries.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Ok(file) = File::open(path) else {
+                        continue;
+                    };
+                    // macOS scans the file, then refuses the mapping: its signature is not registered.
+                    // SAFETY: nothing uses the page, and a mapping that succeeds is removed at once.
+                    unsafe {
+                        let access = libc::PROT_READ | libc::PROT_EXEC;
+                        let fd = file.as_raw_fd();
+                        let page = libc::mmap(ptr::null_mut(), 1, access, libc::MAP_PRIVATE, fd, 0);
+                        if page != libc::MAP_FAILED {
+                            libc::munmap(page, 1);
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// Fetches the changed members on several connections, each range retried as a download's is.
 /// False when the server ignores byte ranges.
 fn fetch(runner: &Runner, missing: &[&Entry], staging: &Path) -> Result<bool> {
@@ -475,6 +511,18 @@ mod tests {
             assert!(tree_matches(&installed, &runner.tree_sha256)?);
             assert_eq!(fs::read(old.join("script"))?, b"old script");
             assert_eq!(fs::read(root.join("hub/model.bin"))?, b"downloaded model");
+            Ok(())
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_library_that_cannot_be_scanned_does_not_stop_a_start() -> Result<()> {
+        fixture(|root| {
+            fs::write(root.join("text.so"), b"not a library")?;
+            fs::write(root.join("empty.dylib"), b"")?;
+            let entries = ["text.so", "empty.dylib", "missing.so"].map(|p| member(p, b"", 0).0);
+            scan_libraries(&runner(entries.into(), b"", String::new(), root)?, root);
             Ok(())
         })
     }

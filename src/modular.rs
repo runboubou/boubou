@@ -459,15 +459,20 @@ fn prepare_selected(
     };
     let paths = verified_model_paths(&owner_ids, &root, &files, &selected, offline, preparation)?;
     progress::step(Step::Start);
-    let Some(archive) = archive else {
-        return Ok((installed, paths));
-    };
-    assets::install_runtime(&archive, &installed, true, |staging| {
-        tree_matches(staging, &runner.tree_sha256)
-    })?;
-    if runner.url.is_some() {
-        fs::remove_file(&archive)?;
+    if let Some(archive) = archive {
+        assets::install_runtime(&archive, &installed, true, |staging| {
+            tree_matches(staging, &runner.tree_sha256)
+        })?;
+        if runner.url.is_some() {
+            fs::remove_file(&archive)?;
+        }
     }
+    // The runner starts meanwhile, and a stop request need not wait for macOS.
+    #[cfg(target_os = "macos")]
+    std::thread::spawn({
+        let installed = installed.clone();
+        move || incremental::scan_libraries(&runner, &installed)
+    });
     Ok((installed, paths))
 }
 
