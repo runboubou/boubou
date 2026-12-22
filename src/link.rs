@@ -137,6 +137,9 @@ pub(crate) struct Link {
     inherited: Option<String>,
     /// The `e` of the last epoch opened: only a `hello` of another opens one, even once it closed.
     opened: String,
+    /// The game whose status stopped, until the next epoch opens.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    quiet: Option<String>,
     /// The last unreadable line noted while no epoch is open, so it is noted once.
     unreadable: String,
     epoch: Option<Epoch>,
@@ -401,6 +404,7 @@ impl Link {
             started: false,
             inherited: None,
             opened: String::new(),
+            quiet: None,
             unreadable: String::new(),
             epoch: None,
             out: Out::default(),
@@ -519,6 +523,7 @@ impl Link {
 
     fn open(&mut self, message: Message, now: Instant, handled: u64) {
         self.close("a new epoch started");
+        self.quiet = None;
         self.opened.clone_from(&message.e);
         // A report covers only the turns of one load.
         self.out.turns.clear();
@@ -806,6 +811,7 @@ impl Link {
             return;
         };
         if now.duration_since(epoch.heard) > SILENT {
+            self.quiet = Some(epoch.hello.game.clone());
             return self.close("the game stopped sending its status");
         }
         if epoch.talking {

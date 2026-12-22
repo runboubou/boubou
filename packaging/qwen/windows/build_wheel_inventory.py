@@ -182,7 +182,8 @@ def notices(archive, files, headers, directory, texts):
     resolved = {item["member"] for item in declared}
     candidates = [
         collect(name) for name in files
-        if name not in resolved and NOTICE.search(name.rsplit("/", 1)[-1])
+        if name not in resolved
+        and (NOTICE.search(name.rsplit("/", 1)[-1]) or name in build_runtime.NOTICE_HEADERS)
     ]
     return declared, candidates
 
@@ -218,6 +219,8 @@ def omission(name):
         return "bytecode"
     if name.endswith(".onnx"):
         return "example model"
+    if name.startswith(build_runtime.HEADERS) and name not in build_runtime.NOTICE_HEADERS:
+        return "C++ header"
 
 
 def installed_files(archive, files, expected):

@@ -4,16 +4,28 @@ use super::*;
 #[cfg(any(windows, test))]
 pub(super) mod key;
 
+/// How long the runner stays loaded for a game that went quiet but still runs. Loading a save
+/// through the main menu takes longer than `SILENT`.
+#[cfg(any(windows, test))]
+pub(super) const KEPT: Duration = Duration::from_secs(120);
+
 #[cfg(any(windows, test))]
 pub(crate) struct DesktopGroup {
     games: Vec<Game>,
     /// The game that gets the runner, its epoch, and whether that has answered a ready welcome.
     selected: Option<(usize, String, bool)>,
+    /// While no game is selected: the last one, and until when the runner waits for it.
+    pub(super) kept: Option<(usize, Instant)>,
+    /// Whether a program of the game with this name runs.
+    running: Box<dyn FnMut(&str) -> bool + Send>,
 }
 
 #[cfg(any(windows, test))]
 impl DesktopGroup {
-    pub(crate) fn new(folders: Vec<PathBuf>) -> Result<Self> {
+    pub(crate) fn new(
+        folders: Vec<PathBuf>,
+        running: impl FnMut(&str) -> bool + Send + 'static,
+    ) -> Result<Self> {
         let mut unique = Vec::new();
         for folder in folders {
             let folder = folder.canonicalize().unwrap_or(folder);
@@ -27,6 +39,8 @@ impl DesktopGroup {
                 .map(Game::waiting)
                 .collect::<Result<_>>()?,
             selected: None,
+            kept: None,
+            running: Box::new(running),
         })
     }
 
@@ -51,6 +65,7 @@ impl DesktopGroup {
                 let answered = game.connected_app().is_some() || *answered && last == epoch;
                 self.selected = Some((*index, epoch.to_owned(), answered));
             } else if !game.linked() {
+                self.kept = Some((*index, Instant::now() + KEPT));
                 self.selected = None;
             }
         } else {
@@ -60,13 +75,26 @@ impl DesktopGroup {
                     .map(|epoch| (index, epoch.to_owned(), false))
             });
         }
+        self.kept.take_if(|(index, until)| {
+            let game = &self.games[*index];
+            let quiet = game.link.quiet.as_deref();
+            // Once it is back, it may stay paused for as long as it likes.
+            game.desktop_epoch().is_none()
+                && (Instant::now() >= *until || !quiet.is_some_and(&mut self.running))
+        });
         Ok(output)
     }
 
+    /// The folder of the game that the runner is for, and whether that game may start one now.
     pub(crate) fn selected_lease(&self) -> Option<(&Path, bool)> {
-        let (index, ..) = self.selected.as_ref()?;
-        let game = &self.games[*index];
-        game.desktop_epoch()?;
+        let index = match &self.selected {
+            Some((index, ..)) => {
+                self.games[*index].desktop_epoch()?;
+                *index
+            }
+            None => self.kept?.0,
+        };
+        let game = &self.games[index];
         Some((game.folders.first()?.as_path(), game.eligible()))
     }
 

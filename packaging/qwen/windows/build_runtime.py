@@ -40,6 +40,14 @@ ZIP_PACKAGES = {
     "mpmath", "narwhals", "openai", "packaging", "pydantic", "pygments", "rich", "starlette",
     "tzdata", "uvicorn",
 }
+# PyTorch's C++ headers are for compiling extensions. These also hold licenses or
+# copyright lines for code in its DLLs that its LICENSE and NOTICE files omit.
+HEADERS = "torch/include/"
+NOTICE_HEADERS = {
+    "torch/include/ATen/core/MT19937RNGEngine.h", "torch/include/ATen/native/Distributions.h",
+    "torch/include/ATen/native/Math.h", "torch/include/c10/util/BFloat16-math.h",
+    "torch/include/libittnotify.h",
+}
 DEPS_SHA256 = "ae3b559d01825b84cf5a4db3e3a026e6a375c39db2202478ff1d03649868ec70"
 
 
@@ -86,6 +94,8 @@ def unpack_wheels(wheels, site, deps):
             # man page and ONNX Runtime's example models. No console scripts are needed.
             for name in sorted(archive.namelist()):
                 if ".data/" in name or name.endswith(("/", ".pyc", ".onnx")):
+                    continue
+                if name.startswith(HEADERS) and name not in NOTICE_HEADERS:
                     continue
                 if name.partition("/")[0] in ZIP_PACKAGES:
                     # ZipInfo fixes the timestamp and stores bytes without a host-specific compressor.
