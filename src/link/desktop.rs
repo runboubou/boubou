@@ -16,6 +16,8 @@ pub(crate) struct DesktopGroup {
     selected: Option<(usize, String, bool)>,
     /// While no game is selected: the last one, and until when the runner waits for it.
     pub(super) kept: Option<(usize, Instant)>,
+    /// The last selected epoch, and whether its game's program ran when it was selected.
+    seen: (String, bool),
     /// Whether a program of the game with this name runs.
     running: Box<dyn FnMut(&str) -> bool + Send>,
 }
@@ -40,6 +42,7 @@ impl DesktopGroup {
                 .collect::<Result<_>>()?,
             selected: None,
             kept: None,
+            seen: Default::default(),
             running: Box::new(running),
         })
     }
@@ -48,6 +51,18 @@ impl DesktopGroup {
         &mut self,
         mut tick: impl FnMut(&mut Game, Option<&str>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        if let Some((index, epoch, _)) = &self.selected {
+            let link = &mut self.games[*index].link;
+            if let Some(current) = link.epoch.as_ref().filter(|current| current.e == *epoch) {
+                let game = &current.hello.game;
+                if self.seen.0 != *epoch {
+                    self.seen = (epoch.clone(), (self.running)(game));
+                }
+                // The game may run as another program than the one seen, so its status decides first.
+                link.ended =
+                    self.seen.1 && current.heard.elapsed() > STALE && !(self.running)(game);
+            }
+        }
         let selected = &self.selected;
         let mut output = None;
         for (index, game) in self.games.iter_mut().enumerate() {

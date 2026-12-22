@@ -183,7 +183,8 @@ while the game is paused. Below that, it names a game that BouBou knows, such as
 Project Zomboid. An open menu does not update itself.
 
 When a game goes silent for five seconds, the app ends its conversation and
-closes the microphone. If the game's program still runs, for example at its main
+closes the microphone. If the app saw the game's program run and it has ended,
+two seconds are enough. If the game's program still runs, for example at its main
 menu, the runner stays loaded for up to two minutes, so the next save links
 without loading it again. Meanwhile the menu says **Preparing**. The app stops
 the runner when the program ends, another game needs it or the time is up. A
