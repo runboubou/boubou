@@ -17,6 +17,7 @@ from functools import partial
 from http.client import HTTPResponse
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 # The macOS entry owns process setup, the chosen voices and the SDK fixes. Only engines and weights differ.
@@ -375,7 +376,7 @@ def arguments(model_id, cache, manifest, work):
         "--llm_backend", "responses-api", "--model_name", "qwen",
         "--responses_api_base_url", MODEL_URL, "--responses_api_api_key", "",
         *TTS[family](tts),
-    ], local_model(model)
+    ], local_models(model, cache)
 
 
 run = partial(voice.run, prepare=arguments)
@@ -395,7 +396,7 @@ def remove_crashed_loads(root):
                 lock = os.open("lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
             except FileNotFoundError:
                 # An older version made it, or its owner has yet to lock it. The launcher
-                # stops a load after five minutes, so after an hour nobody uses it.
+                # stops a load after an hour at most, so after that nobody uses it.
                 if time.time() - os.fstat(directory).st_mtime < 3600:
                     continue
             else:
@@ -417,6 +418,31 @@ def parakeet_folder(root):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             os.rename(lock.name, Path(work, "lock"))
         yield work
+
+
+@contextmanager
+def parakeet_in_cache(root):
+    """Make the pinned Parakeet loader unpack its weights in a parakeet_folder."""
+    import nano_parakeet
+    from nano_parakeet import _loader
+    from unittest.mock import patch
+
+    load = nano_parakeet.load_nemo_state_dict
+
+    def unpack(*args, **kwargs):
+        # Other threads may use tempfile during the load, so change it only for the loader's module.
+        with parakeet_folder(root) as work, \
+                patch.object(_loader, "tempfile", SimpleNamespace(mkdtemp=partial(mkdtemp, dir=work))):
+            return load(*args, **kwargs)
+
+    with patch.object(nano_parakeet, "load_nemo_state_dict", unpack):
+        yield
+
+
+@contextmanager
+def local_models(model, root):
+    with parakeet_in_cache(root), local_model(model):
+        yield
 
 
 def serve_transcription(cache, relative):
