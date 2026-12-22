@@ -1753,6 +1753,19 @@ fn key(cache: &Path, owner_only: bool) -> Result<String> {
             stored.display()
         )
     };
+    let unreadable = |error: io::Error| {
+        // The key itself is fine, and apps may have saved it.
+        let step = if error.kind() == ErrorKind::PermissionDenied {
+            format!(
+                "Boubou cannot read the key in {}. Make sure the user running Boubou owns that \
+                 file and has read access to it, then retry.",
+                stored.display()
+            )
+        } else {
+            damaged()
+        };
+        anyhow::Error::new(error).context(step)
+    };
     if !stored.exists() {
         let mut fresh = [0; 16];
         File::open("/dev/urandom")?.read_exact(&mut fresh)?;
@@ -1762,7 +1775,7 @@ fn key(cache: &Path, owner_only: bool) -> Result<String> {
     if owner_only {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&stored)
-            .with_context(damaged)?
+            .map_err(unreadable)?
             .permissions()
             .mode();
         ensure!(
@@ -1771,8 +1784,8 @@ fn key(cache: &Path, owner_only: bool) -> Result<String> {
             stored.display()
         );
     }
-    // Unreadable or not text is as damaged as the wrong length.
-    let key = fs::read(&stored).with_context(damaged)?;
+    // Something that is no file or not text is as damaged as the wrong length.
+    let key = fs::read(&stored).map_err(unreadable)?;
     let key = String::from_utf8_lossy(&key).trim().to_owned();
     if key.len() != 32 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!(damaged());
@@ -4341,6 +4354,33 @@ mod tests {
             let error = super::key(&cache, owner_only).unwrap_err();
             assert!(format!("{error:#}").starts_with(&step), "{error:#}");
         }
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_key_file_without_read_access_is_not_called_damaged() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root can read every file.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let cache = cache();
+        let made = super::key(&cache, true).unwrap();
+        let stored = cache.join("serve/key");
+        fs::set_permissions(&stored, fs::Permissions::from_mode(0o000)).unwrap();
+        for owner_only in [false, true] {
+            let error = super::key(&cache, owner_only).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Boubou cannot read the key in {}. Make sure the user running Boubou owns \
+                     that file and has read access to it, then retry.",
+                    stored.display()
+                )
+            );
+        }
+        fs::set_permissions(&stored, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(super::key(&cache, true).unwrap(), made);
         fs::remove_dir_all(cache).unwrap();
     }
 
