@@ -1,0 +1,66 @@
+{
+  "signers": {
+    "crt": {
+      "publisher": "CN=Microsoft Windows Software Compatibility Publisher, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+      "issuer_sha256": "8ef01bb5e07987053659e039e5a72580c88c444bc1a31ab412ce81a4ad53044e",
+      "eku": "1.3.6.1.4.1.311.10.3.26"
+    },
+    "crt-second": {
+      "publisher": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+      "issuer_sha256": "3dadfaf812dd1bbaef45834ccbd188f3cd97139e2ed1aca69c2dd63082142f8f",
+      "eku": "1.3.6.1.4.1.311.10.3.21"
+    },
+    "crt-second-in-wheels": {
+      "publisher": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+      "issuer_sha256": "56da8722afd94066ffe1e4595473a4854892b843a0827d53fb7d8f4aeed1e18b",
+      "eku": "1.3.6.1.4.1.311.10.3.21"
+    },
+    "onnxruntime": {
+      "publisher": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+      "issuer_sha256": "3dadfaf812dd1bbaef45834ccbd188f3cd97139e2ed1aca69c2dd63082142f8f",
+      "eku": "1.3.6.1.4.1.311.76.8.1"
+    },
+    "python": {
+      "publisher": "CN=Python Software Foundation, O=Python Software Foundation, L=Beaverton, S=Oregon, C=US",
+      "issuer_sha256": "46011ede1c147eb2bc731a539b7c047b7ee93e48b9d3c3ba710ce132bbdfac6b",
+      "eku": "1.3.6.1.5.5.7.3.3"
+    },
+    "intel": {
+      "publisher": "CN=Intel Corporation, O=Intel Corporation, S=California, C=US",
+      "issuer_sha256": "7fb0f58d71130abe724969f1cdc9b6a8d3274da18d059229b009a5b9b5557445",
+      "eku": "1.3.6.1.5.5.7.3.3"
+    },
+    "nvidia": {
+      "publisher": "CN=NVIDIA Corporation, OU=1005bk6, O=NVIDIA Corporation, L=Santa Clara, S=California, C=US",
+      "issuer_sha256": "46011ede1c147eb2bc731a539b7c047b7ee93e48b9d3c3ba710ce132bbdfac6b",
+      "eku": "1.3.6.1.5.5.7.3.3"
+    }
+  },
+  "files": {
+    "llm/cublas64_13.dll": ["nvidia"],
+    "llm/cublasLt64_13.dll": ["nvidia"],
+    "llm/cudart64_13.dll": ["nvidia"],
+    "llm/msvcp140.dll": ["crt", "crt-second"],
+    "llm/vcruntime140.dll": ["crt", "crt-second"],
+    "llm/vcruntime140_1.dll": ["crt", "crt-second"],
+    "py/DLLs/tcl86t.dll": ["python"],
+    "py/DLLs/tk86t.dll": ["python"],
+    "py/DLLs/zlib1.dll": ["python"],
+    "py/Lib/site-packages/llvmlite.libs/msvcp140-8f141b4454fa78db34bc1f28c571b4da.dll": ["crt", "crt-second-in-wheels"],
+    "py/Lib/site-packages/numpy.libs/msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll": ["crt", "crt-second-in-wheels"],
+    "py/Lib/site-packages/onnxruntime/capi/onnxruntime.dll": ["onnxruntime"],
+    "py/Lib/site-packages/onnxruntime/capi/onnxruntime_providers_shared.dll": ["onnxruntime"],
+    "py/Lib/site-packages/onnxruntime/capi/onnxruntime_pybind11_state.pyd": ["onnxruntime"],
+    "py/Lib/site-packages/pandas.libs/msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll": ["crt", "crt-second-in-wheels"],
+    "py/Lib/site-packages/soxr.libs/msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll": ["crt", "crt-second-in-wheels"],
+    "py/Lib/site-packages/torch/lib/libiomp5md.dll": ["intel"],
+    "py/Lib/site-packages/torch/lib/libiompstubs5md.dll": ["intel"],
+    "py/msvcp140.dll": ["crt", "crt-second"],
+    "py/msvcp140_1.dll": ["crt", "crt-second"],
+    "py/tcl/dde1.4/tcldde14.dll": ["python"],
+    "py/tcl/reg1.3/tclreg13.dll": ["python"],
+    "py/vcomp140.dll": ["crt", "crt-second"],
+    "py/vcruntime140.dll": ["crt", "crt-second"],
+    "py/vcruntime140_1.dll": ["crt", "crt-second"]
+  }
+}
