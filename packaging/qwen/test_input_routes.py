@@ -791,6 +791,8 @@ def check_provider(voice):
 
     check_mlx_limits(voice, MLX, lookup)
     asyncio.run(check_mlx_context(voice, MLX, lookup))
+    for case in LINK_CASES:
+        asyncio.run(check_mlx_link(case, voice, MLX, lookup))
     check_mlx_speech(voice, MLX)
 
 
@@ -1213,6 +1215,313 @@ async def check_mlx_context(voice, handler, lookup):
             finish()
             assert "Never mind." in str(config.chat.buffer) and "a" * 9000 not in str(config.chat.buffer)
             config.chat = saved[1].copy(deep=True)
+
+
+class MLXLink:
+    """A Link session on the pinned MLX handler. Every character of the prompt is one token.
+    Beside the system prompt and a reply, the context holds 3,300."""
+    ROOM, REPLY = 3300, 256
+
+    def __init__(self, voice, handler, lookup):
+        from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
+        from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE
+
+        self.STATE, self.EVENT = voice["CONTEXT_MARK"], voice["EVENT_MARK"]
+        self.voice, self.lookup, self.written, self.added = voice, lookup, "Hello.", 0
+        self.counted, self.generated, self.during_count = [], [], None
+        self.prompts, replies, sentences, self.scope = Queue(), Queue(), Queue(), CancelScope()
+        self.service = RealtimeService(text_prompt_queue=self.prompts)
+        self.session = self.service.register()
+        self.state = self.service._state(self.session)
+        self.config, self.wire = self.state.runtime_config, AsyncMock()
+        self.config.session.instructions = "Guide the user."
+        self.config.chat.size = 30  # The runner's own default.
+        with self.patched():
+            self.model = handler(Event(), self.prompts, replies, setup_kwargs=dict(
+                device="cpu", backend="mlx", cancel_scope=self.scope))
+            self.model.model = SimpleNamespace(args=SimpleNamespace(max_position_embeddings=100_000))
+            self.model.tokenizer = SimpleNamespace(apply_chat_template=self.template, encode=self.encode)
+            self.model.gen_kwargs["max_new_tokens"] = self.REPLY
+            self.processor = LMOutputProcessor(Event(), replies, sentences, setup_kwargs=dict(cancel_scope=self.scope))
+            self.speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
+            self.model.compactor = self.compact
+            self.unit = SimpleNamespace(
+                index=0, handlers=[self.model, self.processor, self.speaker], service=self.service,
+                text_prompt_queue=self.prompts, cancel_scope=self.scope, response_playing=Event(),
+                output_queue=Queue(), text_output_queue=Queue(),
+                session=SimpleNamespace(session_id=self.session, released_at=None, transport=self.wire))
+            voice["order_replies"](self.unit, SimpleNamespace(get=lambda: None))
+            self.generate = self.language_model.mlx_stream_generate
+        self.route = voice["actions"].negotiate(websocket_router._dispatch_client_event, Mock(), link=True)
+
+    @classmethod
+    async def connect(cls, *args):
+        link = cls(*args)
+        system = await link.reply(conversation="none", input=[])
+        link.model.model.args.max_position_embeddings = len(system) + cls.ROOM + cls.REPLY
+        return link
+
+    async def another(self):
+        return await self.connect(self.voice, type(self.model), self.lookup)
+
+    def patched(self):
+        from contextlib import ExitStack
+        from speech_to_speech.LLM import language_model
+
+        self.language_model, stack = language_model, ExitStack()
+        stack.enter_context(patch.object(language_model, "mlx_stream_generate", getattr(self, "generate", self.tokens),
+                                         create=True))
+        stack.enter_context(patch.object(self.voice["actions"], "mlx_keys", return_value=None))
+        stack.enter_context(patch("torch.mps.empty_cache"))
+        return stack
+
+    def compact(self, snapshot):
+        from speech_to_speech.LLM.chat import CompactionResult
+
+        return CompactionResult(user_summary="asked", assistant_summary="said")
+
+    def encode(self, text):
+        if text.endswith(("<assistant>", '<assistant>{"')):  # The pinned handler also counts the reply.
+            self.counted.append(text)
+            if self.during_count:
+                self.during_count()
+        return list(text)
+
+    def template(self, messages, tokenize, **options):
+        def text(message):
+            calls = message.get("tool_calls") or []
+            return message["content"] + "".join(f"<call {call['function']}>" for call in calls)
+
+        prompt = "".join(f"<{message['role']}>{text(message)}" for message in messages) + "<assistant>"
+        return {"input_ids": self.encode(prompt)} if tokenize else prompt
+
+    def tokens(self, model, tokenizer, prompt, *, max_tokens, **options):
+        self.generated.append(prompt)
+        assert len(prompt) + max_tokens <= model.args.max_position_embeddings
+        yield SimpleNamespace(text='lookup": {}}' if prompt.endswith('{"') else self.written, finish_reason="stop")
+
+    async def send(self, kind, expected, **fields):
+        self.wire.reset_mock()
+        await self.route(self.unit, self.session, {"type": kind, **fields}, self.wire)
+        assert [event.type for call in self.wire.send_events.await_args_list for event in call.args[0]] == [expected]
+
+    async def add(self, *items):
+        """Add input under client IDs, as the Rust host does. Return the IDs."""
+        ids = []
+        for item in items:
+            self.added += 1
+            ids.append(f"i{self.added}")
+            if isinstance(item, str):
+                item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": item}]}
+            await self.send("conversation.item.create", "conversation.item.created", item={**item, "id": ids[-1]})
+        return ids
+
+    async def result(self, call, output):
+        return await self.add({"type": "function_call_output", "call_id": call, "output": output})
+
+    async def reply(self, expected="completed", counts=None, **response):
+        """Ask for a reply. Return the prompt that was generated, or None if there was none."""
+        from speech_to_speech.pipeline.messages import EndOfResponse, TTSInput
+
+        self.counted.clear()
+        self.generated.clear()
+        self.scope.new_response()
+        await self.send("response.create", "response.created", response={
+            "tools": [], "tool_choice": "none", **response})
+        events = []
+        with self.patched():
+            for output in self.model.process(self.prompts.get_nowait()):
+                for item in self.processor.process(output):
+                    if isinstance(item, EndOfResponse):
+                        list(self.speaker.process(item))
+                        events += self.service.finish_response(self.session, response_key=item.response_key)
+                    elif not isinstance(item, TTSInput):
+                        events += self.service.dispatch_pipeline_event(self.session, item)
+        done, = (event.response for event in events if event.type == "response.done")
+        assert not (self.state.in_response or self.state.response_pending)
+        if expected == "input_too_long":
+            assert (done.status, done.output, done.status_details.error.type) == ("failed", [], expected)
+            error, = (event.error for event in events if event.type == "error")
+            assert (error.code, error.param) == ("input_too_long", "response")
+        else:
+            assert done.status == expected, done
+        if counts is not None:
+            assert len(self.counted) == counts, len(self.counted)
+        if expected != "completed":
+            assert not self.generated
+            return None
+        self.call = next((item.call_id for item in done.output if item.type == "function_call"), None)
+        prompt, = self.generated
+        # The prompt that was counted last is the one that is generated.
+        assert self.counted[-1] == prompt
+        return prompt
+
+    async def ask_for_call(self, state="port"):
+        """An old turn, then a turn whose reply is a call. Return the old and current IDs."""
+        old = await self.add(f"{self.STATE} old " + "x" * 2000, "Old words")
+        await self.reply()
+        asked = await self.add(f"{self.STATE} {state}", "Follow me")
+        self.written = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
+        await self.reply(tools=[self.lookup], tool_choice="auto")
+        self.written = "Hello."
+        assert self.call
+        return old, asked
+
+    def history(self):
+        return [item.id for item in self.config.chat.copy().buffer]
+
+
+async def link_drops_the_oldest_whole_turns(link):
+    cuts = first = 0
+    for i in range(40):
+        await link.add(f"{link.STATE} state<{i}> " + "x" * 400, f"words<{i}>")
+        prompt = await link.reply()
+        words = [n for n in range(40) if f"words<{n}>" in prompt]
+        assert words == [n for n in range(40) if f"state<{n}>" in prompt] == list(range(words[0], i + 1))
+        assert "Guide the user." in prompt
+        cut = words[0] != first
+        # One extra count when the turn fits, and one for each attempt to make room.
+        assert len(link.counted) == 2 + cut, (i, len(link.counted))
+        cuts, first = cuts + cut, words[0]
+        assert sum(getattr(item, "role", None) == "user" for item in link.config.chat.buffer) == 2 * len(words)
+    assert 1 < cuts < 20, cuts
+
+
+async def link_forgets_only_a_turn_that_cannot_fit(link):
+    await link.add(f"{link.STATE} old state", "Old words")
+    await link.reply(counts=2)
+    before, big = link.history(), "y" * 5000
+    for turn in ((f"{link.STATE} {big}", "What now?"), ("What now?", f"{link.STATE} {big}"),
+                 (f"{link.STATE} now", big), (f"{link.EVENT} bell {big}",)):
+        await link.add(*turn)
+        await link.reply("input_too_long", counts=2)
+        assert link.history() == before
+    await link.add(f"{link.STATE} new state", "New words")
+    prompt = await link.reply(counts=2)
+    assert all(text in prompt for text in ("old state", "Old words", "new state", "New words")) and "yyy" not in prompt
+
+
+async def link_keeps_a_call_with_its_result(link):
+    old, asked = await link.ask_for_call()
+    result = await link.result(link.call, "refused " + "z" * 1500)
+    # The reply to the result comes after the reply to an event.
+    event = await link.add(f"{link.EVENT} bell " + "b" * 300)
+    for _ in ("event", "result"):
+        prompt = await link.reply()
+        assert all(text in prompt for text in ("port", "Follow me", "'lookup'", "refused", "bell"))
+        assert "Old words" not in prompt
+    assert not {*old} & {*link.history()} and {*asked, *result, *event} <= {*link.history()}
+    # A result that cannot fit takes its whole turn with it, so no request is left to repeat.
+    link = await link.another()
+    old, asked = await link.ask_for_call()
+    before = link.history()
+    await link.result(link.call, "done " + "z" * 5000)
+    await link.reply("input_too_long")
+    assert link.history() == before[:before.index(asked[0])] and not link.config.chat._pending_tool_calls
+
+
+async def link_answers_past_a_call_without_a_result(link):
+    """Only the Mac runner answers a new message while an earlier call is still running."""
+    old, asked = await link.ask_for_call()
+    call = link.call
+    words = await link.add(f"{link.STATE} newer " + "n" * 2000, "Newer words")
+    prompt = await link.reply()
+    assert "Newer words" in prompt and "Follow me" not in prompt
+    assert link.history()[:2] == words
+    # The call comes back with its result, which still gets its reply.
+    await link.result(call, "done")
+    prompt = await link.reply()
+    assert "'lookup'" in prompt and "done" in prompt
+    items = link.config.chat.buffer
+    assert [item.call_id for item in items if item.type in ("function_call", "function_call_output")] == [call, call]
+
+
+async def link_fits_a_forced_call(link):
+    await link.add(f"{link.STATE} old " + "x" * 3000, "Old words")
+    await link.reply()
+    ids = await link.add(f"{link.STATE} port", "Follow me")
+    prompt = await link.reply(tools=[link.lookup], tool_choice="required")
+    assert link.call and prompt.endswith('{"')
+    assert "Follow me" in prompt and "Old words" not in prompt
+    assert link.history()[:2] == ids
+
+
+async def link_changes_nothing_after_a_cancel_or_a_failed_count(link):
+    for stop in ("cancel", "fail"):
+        link = await link.another()
+        await link.add(f"{link.STATE} old " + "x" * 2000, "Old words")
+        await link.reply()
+        await link.add(f"{link.STATE} new " + "y" * 2000, "New words")
+        before = link.history()
+        for at in (1, 2):  # The whole request, then the one without the old turn.
+            def interrupt():
+                if len(link.counted) == at:
+                    if stop == "fail":
+                        raise RuntimeError("No count")
+                    link.scope.cancel()
+                    link.service.handle_response_cancel(link.session)
+
+            link.during_count = interrupt
+            await link.send("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+            link.counted.clear()
+            link.generated.clear()
+            with link.patched():
+                *_, end = link.model.process(link.prompts.get_nowait())
+            list(link.speaker.process(end))
+            link.service.finish_response(link.session, response_key=end.response_key)
+            assert len(link.counted) == at and not link.generated
+            assert getattr(end, "_boubou_app_error", None) is None and "too long" not in str(end.error)
+            assert link.history() == before
+        link.during_count = None
+        prompt = await link.reply()
+        assert "New words" in prompt and "Old words" not in prompt
+
+
+async def link_ask_never_changes_the_history(link):
+    await link.add(f"{link.STATE} port", "Words")
+    await link.reply()
+    before = link.history()
+
+    async def ask(text, *expected):
+        return await link.reply(*expected, conversation="none", output_modalities=["text"], instructions="Summarize.",
+                                input=[{"type": "message", "role": "user", "content": [
+                                    {"type": "input_text", "text": text}]}])
+
+    await ask("y" * 5000, "input_too_long", 1)
+    # An answer is counted once, as before.
+    assert "port" not in await ask("Notes", "completed", 1)
+    assert link.history() == before
+
+
+async def link_keeps_a_history_summary_longest(link):
+    chat = link.config.chat
+    for i in range(31):  # The runner summarizes after 30 user messages.
+        await link.add(f"{link.EVENT} bell<{i}>")
+        await link.reply()
+    chat._compact_thread.join(5)
+    assert chat.buffer[0].content[0].text == "asked"
+    ids = await link.add(f"{link.STATE} port " + "y" * 3220, "Which bell?")
+    prompt = await link.reply()
+    assert "<user>asked<assistant>said" in prompt and "bell<" not in prompt
+    assert [item.id for item in chat.buffer if item.id in ids] == ids
+    # 60 user messages are the most the runner keeps. A turn that cannot fit beside any of them needs few counts.
+    link = await link.another()
+    for i in range(65):
+        await link.add(f"{link.EVENT} bell<{i}>")
+    assert len(link.history()) == 60
+    last = await link.add(f"{link.EVENT} " + "y" * 5000)
+    await link.reply("input_too_long")
+    assert len(link.counted) <= 8 and len(link.history()) == 59 and last[0] not in link.history()
+
+
+async def check_mlx_link(case, *args):
+    await case(await MLXLink.connect(*args))
+
+
+LINK_CASES = (link_drops_the_oldest_whole_turns, link_forgets_only_a_turn_that_cannot_fit,
+              link_keeps_a_call_with_its_result, link_answers_past_a_call_without_a_result, link_fits_a_forced_call,
+              link_changes_nothing_after_a_cancel_or_a_failed_count, link_ask_never_changes_the_history,
+              link_keeps_a_history_summary_longest)
 
 
 def check_mlx_limits(voice, handler, lookup):
