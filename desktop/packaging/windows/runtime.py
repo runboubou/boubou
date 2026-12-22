@@ -3,6 +3,7 @@
 `plan` copies every executable file of `py` and `llm` to a tree of its own, with a policy for
 verify_signatures.py and the list of files for us to sign. A vendor's signature stays only if
 vendors.json names that file. Any other signed file, and a file for another processor, stops the release.
+`lay` puts the signed files into a runner, and `pack` writes its archive and index.
 """
 
 import argparse
@@ -10,6 +11,7 @@ import json
 from pathlib import Path
 import shutil
 import struct
+import sys
 
 import pe
 import release
@@ -82,6 +84,37 @@ def compare(planned, signed):
     print(f"{len(names)} signed files hold the planned bytes")
 
 
+def lay(planned, signed, runner):
+    """Replace each file of a new build that has the planned bytes with its signed copy."""
+    names = (planned / "sign.txt").read_text(encoding="utf-8").splitlines()
+    for name in names:
+        path = runner / name.removeprefix("tree/")
+        stage.require(path.read_bytes() == (planned / name).read_bytes(), f"This build differs from the plan: {name}")
+        shutil.copyfile(signed / name, path)
+    print(f"{len(names)} signed files are in the runner")
+
+
+def pack(signed, runner, output):
+    """Write the archive and index of a complete runner whose executable files are exactly the signed ones."""
+    found = set()
+    for path in sorted(path for part in ("llm", "py") for path in (runner / part).rglob("*") if path.is_file()):
+        with path.open("rb") as file:
+            image = pe.inspect(file, path.stat().st_size, authenticode=True)
+        if image is not None:
+            name = path.relative_to(runner).as_posix()
+            copy = signed / "tree" / name
+            stage.require(copy.is_file() and path.read_bytes() == copy.read_bytes(), f"{name} is not the signed file")
+            found.add(name)
+    checked = {path.relative_to(signed / "tree").as_posix() for path in (signed / "tree").rglob("*") if path.is_file()}
+    stage.require(found == checked, f"Missing signed files: {sorted(checked - found)}")
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "packaging/qwen/windows"))
+    import build_archive
+
+    build_archive.write_archive(runner, output)
+    print(f"{len(found)} checked programs and libraries. Index SHA-256: {stage.digest_file(output / 'index.json')}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -91,11 +124,23 @@ def main():
     command = commands.add_parser("compare")
     command.add_argument("planned", type=Path, help="The output of `plan`")
     command.add_argument("signed", type=Path, help="The same folder after signing")
+    command = commands.add_parser("lay")
+    command.add_argument("planned", type=Path)
+    command.add_argument("signed", type=Path)
+    command.add_argument("runner", type=Path, help="A new build of `py` and `llm`")
+    command = commands.add_parser("pack")
+    command.add_argument("signed", type=Path)
+    command.add_argument("runner", type=Path, help="The folder with all six components")
+    command.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.command == "plan":
         plan(args.runner, args.output, vendors(), release.SIGNER)
-    else:
+    elif args.command == "compare":
         compare(args.planned, args.signed)
+    elif args.command == "lay":
+        lay(args.planned, args.signed, args.runner)
+    else:
+        pack(args.signed, args.runner, args.output)
 
 
 if __name__ == "__main__":

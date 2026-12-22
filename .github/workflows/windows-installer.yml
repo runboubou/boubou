@@ -1,7 +1,7 @@
 name: Windows installer
 
-# Builds and signs BouBou-Setup.exe and the runner's executable files from an existing v<version> tag, and keeps
-# the results as artifacts.
+# Builds and signs BouBou-Setup.exe and the Windows runner from an existing v<version> tag, and keeps the results
+# as artifacts.
 # It publishes nothing. Start it with `gh workflow run windows-installer.yml --ref v<version>`.
 # Only the three signing jobs can reach the certificate, and they build nothing.
 on:
@@ -368,5 +368,74 @@ jobs:
         with:
           name: windows-runtime-signatures
           path: windows-runtime-signatures.json
+          if-no-files-found: error
+          overwrite: true
+
+  # The archive's index gives the SHA-256 of every installed file, so only signed files may go in.
+  pack-runner:
+    needs: [runtime, sign-runtime, check-runtime]
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-runtime-unsigned
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-runtime
+      - name: Put the signed files into the runtime
+        env:
+          UNSIGNED: ${{ needs.runtime.outputs.sha256 }}
+          SIGNED: ${{ needs.sign-runtime.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          echo "$UNSIGNED  runtime.tar" | sha256sum -c -
+          echo "$SIGNED  runtime-signed.tar" | sha256sum -c -
+          mkdir plan signed
+          tar -xf runtime.tar -C plan
+          tar -xf runtime-signed.tar -C signed
+          rm runtime.tar runtime-signed.tar
+          python -B packaging/qwen/windows/build_runtime.py runner/py
+          python -B packaging/qwen/windows/build_llama.py runner/llm
+          python -B desktop/packaging/windows/runtime.py lay plan signed runner
+      - name: Add the models
+        env:
+          HF_HUB_OFFLINE: '1'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          export PYTHONUSERBASE="$PWD/runner/py" NVTOOLSEXT_PATH="$PWD/runner/py" TORCHINDUCTOR_CACHE_DIR="$RUNNER_TEMP/torch"
+          fetch() { curl --fail --location --retry 2 --retry-max-time 900 --connect-timeout 30 --max-time 900 --output "$@"; }
+          fetch qwen "$(cd packaging/qwen/windows && python -B -c 'import qwen; print(qwen.SOURCE, end="")')"
+          python -B packaging/qwen/windows/build_qwen.py qwen runner/model
+          rm qwen
+          fetch nemo "$(cd packaging/qwen/windows && python -B -c \
+            'import os, parakeet as p; print(f"https://huggingface.co/{p.MODEL}/resolve/{p.REVISION}/{os.path.basename(p.MODEL)}.nemo", end="")')"
+          # Converting the weights also shows that the signed Python and PyTorch run.
+          runner/py/python.exe -I -B packaging/qwen/windows/build_parakeet.py nemo runner/stt
+          rm nemo
+          python -B packaging/qwen/windows/build_pocket.py runner/tts
+          python -B packaging/qwen/windows/build_vad.py runner/vad
+      - name: Pack the runner
+        run: |
+          set -euo pipefail
+          python -B desktop/packaging/windows/runtime.py pack signed runner packed | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Run the signed files on speech
+        run: |
+          set -euo pipefail
+          runner/llm/llama-server.exe --version
+          runner/py/python.exe -I -B packaging/qwen/windows/check_runtime.py --pocket runner/tts --vad runner/vad
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-runner
+          path: packed
+          compression-level: 0
+          retention-days: 30
           if-no-files-found: error
           overwrite: true
