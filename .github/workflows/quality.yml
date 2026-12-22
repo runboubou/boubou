@@ -122,6 +122,11 @@ jobs:
           set -o pipefail
           python3 -m unittest discover -s eval/actions 2>&1 | tee "$RUNNER_TEMP/tests.log"
           grep -qx OK "$RUNNER_TEMP/tests.log" || { echo "::error::Some tests were skipped"; exit 1; }
+      - name: Memory evaluation
+        run: |
+          set -o pipefail
+          python3 -m unittest discover -s eval/memory 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          grep -qx OK "$RUNNER_TEMP/tests.log" || { echo "::error::Some tests were skipped"; exit 1; }
       - name: npm launcher
         run: |
           set -o pipefail
