@@ -708,6 +708,7 @@ class Context(Fixture):
             base_url=cuda.MODEL_URL, model_name="qwen", cancel_scope=scope, speculative_turns=tracker,
             compact_history=True))
         self.addCleanup(self.model.cleanup)
+        self.addCleanup(self.finish_summary, self.state.runtime_config.chat)
         self.speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
         self.processor = LMOutputProcessor(Event(), generated, sentences, setup_kwargs={"speculative_turns": tracker})
         self.unit = SimpleNamespace(service=self.service, handlers=[self.model, self.processor, self.speaker],
@@ -718,6 +719,11 @@ class Context(Fixture):
         negotiate = cuda.voice.actions.negotiate(websocket_router._dispatch_client_event, load or Mock())
         self.route = negotiate if link else cuda.voice._order_preparations(
             cuda.voice.keep_startup_voice(cuda.voice.fit_context(negotiate)))
+
+    def finish_summary(self, chat):
+        """A summary that outlives the server logs its error during another test."""
+        if chat._compact_thread:
+            chat._compact_thread.join(5)
 
     def send(self, kind, **fields):
         """Dispatch one client event and return the events sent back."""
