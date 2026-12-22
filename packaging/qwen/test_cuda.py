@@ -1057,7 +1057,7 @@ class Context(Fixture):
                 self.assertGreater(calls[0], 8192 - 256)
                 self.assertLess(calls[1], 8192 - 256)
                 self.assertNotIn("too long", str(end.error))
-                self.assertFalse(getattr(end, "_boubou_context_overflow", False))
+                self.assertIsNone(getattr(end, "_boubou_app_error", None))
                 self.assertEqual(self.link_history(), before)
                 self.link_items(f"{self.STATE} next", "Next words")
                 self.assertIn("Next words", self.link_reply())

@@ -254,7 +254,7 @@ class ResponsesTest(unittest.TestCase):
                 self.assertEqual(re.findall(r"state<(\d+)>", sent), re.findall(r"words<(\d+)>", sent))
             before = list(config.chat.buffer)
             end, _, sent = reply(f"{voice.CONTEXT_MARK} " + "y" * 9000, "What now?")
-            self.assertTrue(end._boubou_context_overflow)
+            self.assertEqual(end._boubou_app_error, ("input_too_long", "response"))
             self.assertIsNone(sent)
             self.assertEqual(config.chat.buffer, before)
             end, counts, sent = reply(**ASK)
