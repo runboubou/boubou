@@ -57,7 +57,6 @@ env:
   # Builds faster and caches less. A panic still names its file and line.
   CARGO_PROFILE_DEV_DEBUG: 0
 
-# No job needs another, so all run at the same time.
 jobs:
   checks:
     runs-on: windows-2025
@@ -70,7 +69,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy --target x86_64-pc-windows-msvc
           rustup default stable
-      # Only this job builds every dependency, so only it saves the cache that all jobs read.
+      # Only this job builds every dependency, so only it saves the cache that `desktop` and `runner` read too.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: windows
@@ -79,7 +78,8 @@ jobs:
       - name: Test
         run: cargo test --locked --target x86_64-pc-windows-msvc --all-targets
 
-  # The tray and Setup checks share the user's registry and tray, so they stay in this order on one machine.
+  # The tray and Setup checks both need boubou-desktop.exe. On one machine they must run one after the other,
+  # because both use the user's registry and tray.
   desktop:
     runs-on: windows-2025
     timeout-minutes: 15
@@ -163,14 +163,10 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
           rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: windows
-          save-if: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      # The next step builds offline.
+      # The next step builds offline and in its own folder, so of the cache it could use only the crates.
       - name: Download the crates
         run: cargo fetch --locked --target x86_64-pc-windows-msvc
       - name: Verify two unsigned Windows Setup fixtures without installing
