@@ -359,10 +359,7 @@ impl Game {
 
     #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn assistance_pending(&self) -> bool {
-        self.link
-            .epoch
-            .as_ref()
-            .is_some_and(|epoch| epoch.receipts.iter().any(|r| r.kind == Write::Decision))
+        self.link.epoch.as_ref().is_some_and(Epoch::deciding)
     }
 
     /// Whether held speech can go to the runner. It reads nothing while it loads the decision
