@@ -40,6 +40,8 @@ SIGNERS = [
      "issuer_sha256": "3dadfaf812dd1bbaef45834ccbd188f3cd97139e2ed1aca69c2dd63082142f8f",
      "eku": "1.3.6.1.4.1.311.10.3.21"},
 ]
+# Microsoft Root Certificate Authority 2011, which issued both issuing certificates.
+ROOT = "847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61"
 LEAVES = [
     "20453e514c4f7183a20945ebc7fb2480e6232b524826a95ad7305c7e0c30db45",
     "cb97e8e85e8e9321fb2646e9574efd17669b3b0581d24262ac7c8a227433a244",
@@ -52,10 +54,10 @@ TSA_ISSUER = "ebec1edd9e140d9c105cc62b15a915c5443ddc514a35e5773c09afb0274c7ba5"
 
 
 def owner(vendor=True):
-    entry = {"role": ROLE, "owner": "vendor" if vendor else "boubou", "signatures": copy.deepcopy(SIGNERS)}
     if vendor:
-        entry["upstream_sha256"] = REDIST[DLL]
-    return entry
+        return {"role": ROLE, "owner": "vendor", "signatures": copy.deepcopy(SIGNERS), "upstream_sha256": REDIST[DLL]}
+    return {"role": ROLE, "owner": "boubou", "signatures": [
+        {"publisher": signer["publisher"], "root_sha256": ROOT, "eku": signer["eku"]} for signer in SIGNERS]}
 
 
 def policy_bytes(files):
@@ -94,7 +96,9 @@ class PolicyTests(unittest.TestCase):
         for invalid in ({}, {PLACE: missing_hash}, {PLACE: missing_eku},
                         {PLACE: dict(owner(), extra="ignored")}, {PLACE: dict(owner(), signatures=[])},
                         {PLACE: dict(owner(), upstream_sha256="f" * 63)},
-                        {PLACE: dict(owner(), owner="boubou")}):
+                        {PLACE: dict(owner(), owner="boubou")},
+                        {PLACE: dict(owner(), signatures=owner(vendor=False)["signatures"])},
+                        {PLACE: dict(owner(vendor=False), signatures=owner()["signatures"])}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 verifier.read_policy(policy_bytes(invalid))
         duplicate = policy_bytes({PLACE: owner()}).replace(b'"schema_version": 1', b'"schema_version": 2, "schema_version": 1')
@@ -156,7 +160,7 @@ class NativeSignatures(NativeSignatureCase):
         self.assertEqual(inventory["policy_sha256"], digest(self.policy.read_bytes()))
         signatures = []
         for i, (esn, tsa_leaf, seconds) in enumerate(TSA):
-            signatures.append({"index": i, "signer": {**SIGNERS[i], "leaf_sha256": LEAVES[i]}, "timestamp": {
+            signatures.append({"index": i, "signer": {**SIGNERS[i], "leaf_sha256": LEAVES[i], "root_sha256": ROOT}, "timestamp": {
                 "publisher": f"CN=Microsoft Time-Stamp Service, OU=nShield TSS ESN:{esn}, OU=Microsoft America Operations, {LOCATION}",
                 "leaf_sha256": tsa_leaf, "issuer_sha256": TSA_ISSUER,
                 "utc": f"2026-10-23T14:42:{seconds}Z", "policy": "authenticode-timestamp",
@@ -174,6 +178,20 @@ class NativeSignatures(NativeSignatureCase):
                 entry = owner()
                 entry["signatures"][index][field] = wrong
                 self.run_cli({PLACE: entry}, failure=f"signature {index}: signer identity mismatch")
+
+    def test_our_files_need_the_root_and_only_record_the_issuer(self):
+        entry = owner(vendor=False)
+        inventory = self.run_cli({PLACE: entry})
+        self.assertEqual([signature["signer"] for signature in inventory["files"][0]["signatures"]],
+                         [{**signer, "leaf_sha256": leaf, "root_sha256": ROOT}
+                          for signer, leaf in zip(SIGNERS, LEAVES)])
+        self.output.unlink()
+        for field, wrong in (("publisher", SIGNERS[1]["publisher"]), ("root_sha256", SIGNERS[0]["issuer_sha256"]),
+                             ("eku", SIGNERS[1]["eku"])):
+            with self.subTest(field=field):
+                entry = owner(vendor=False)
+                entry["signatures"][0][field] = wrong
+                self.run_cli({PLACE: entry}, failure="signature 0: signer identity mismatch")
 
     def test_unlisted_secondary_signature_is_rejected(self):
         entry = owner()

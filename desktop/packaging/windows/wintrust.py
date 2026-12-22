@@ -250,7 +250,7 @@ def identity(signer):
             "issuer_sha256": cert_digest(certificate(signer, 1))}
 
 
-def has_eku(signer, oid):
+def ekus(signer):
     leaf = certificate(signer, 0)
     size = DWORD()
     flag = CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG
@@ -260,7 +260,9 @@ def has_eku(signer, oid):
     if not get_eku(leaf, flag, buf, C.byref(size)):
         raise C.WinError(C.get_last_error())
     usage = CERT_ENHKEY_USAGE.from_buffer(buf)
-    return oid.encode("ascii") in usage.rgpszUsageIdentifier[:usage.cUsageIdentifier] if usage.cUsageIdentifier else False
+    if not usage.cUsageIdentifier:
+        return []
+    return [oid.decode("ascii") for oid in usage.rgpszUsageIdentifier[:usage.cUsageIdentifier]]
 
 
 def checked_signer(signer, label):
@@ -317,11 +319,14 @@ def verify_signatures(path, handle, expected):
                 state = checked_signer(signer, "signer")
                 if get_signer(provider, 1, False, 0):
                     raise ValueError("ambiguous signer for selected signature")
-                actual = identity(signer)
+                # A trusted chain is complete, so its last certificate is the root.
+                root = cert_digest(certificate(signer, state.csCertChain - 1))
+                actual = {**identity(signer), "root_sha256": root}
                 eku = policy["eku"]
-                if (actual["publisher"] != policy["publisher"] or actual["issuer_sha256"] != policy["issuer_sha256"]
-                        or not has_eku(signer, eku)):
-                    raise ValueError(f"signer identity mismatch: {actual['publisher']}, issuer {actual['issuer_sha256']}")
+                usages = ekus(signer)
+                if eku not in usages or any(actual[key] != policy[key] for key in policy.keys() - {"eku"}):
+                    raise ValueError(f"signer identity mismatch: {actual['publisher']}, issuer {actual['issuer_sha256']}, "
+                                     f"root {root}, EKUs {', '.join(usages)}")
                 if state.csCounterSigners != 1:
                     raise ValueError(f"expected one verified timestamp, found {state.csCounterSigners}")
                 counter = get_signer(provider, 0, True, 0)

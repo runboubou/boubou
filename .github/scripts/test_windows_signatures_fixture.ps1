@@ -67,7 +67,7 @@ $leaf = $null
     $policy = Join-Path $dir 'signer.json'
     @{
         publisher = "CN=BouBou Test Signer $id"
-        issuer_sha256 = (Get-FileHash -LiteralPath $rootFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        root_sha256 = (Get-FileHash -LiteralPath $rootFile -Algorithm SHA256).Hash.ToLowerInvariant()
         eku = '1.3.6.1.5.5.7.3.3'
     } | ConvertTo-Json | Set-Content -LiteralPath $policy -Encoding utf8
     Write-Host 'Running no-timestamp native verification'
