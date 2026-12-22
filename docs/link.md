@@ -61,6 +61,11 @@ To request assistance, change the example hello to `"v":2` and add `"decision_mo
 
 The desktop app on Apple silicon and Windows prepares the [verified component](../packaging/qwen/README.md#optional-action-decisions) automatically for a live app that requests it. Keep sending status while the desktop is getting ready. Once chat is available, acknowledge its welcome with fresh, unpaused state and empty offers. The desktop can now download about 600 MB once and reuse the files offline. Turn **Action assistance** off in the BouBou menu to stop preparation and disable assisted actions. Turn it back on to resume. The CLI requires `boubou run <modular-model> --decision-model`. Public API requests cannot start a download. The Windows developer command has no decision model and answers `unavailable`.
 
+The decision model limits what you can offer:
+
+- **Keep descriptions short.** It reads at most 64 tokens of an action's name and description together. Languages differ: 46 Chinese characters can take 66 tokens. If one offered action is longer, every turn that the model checks fails without an action, even small talk. Link does not tell the app why.
+- **Offer a small set.** All offered actions share one scoring deadline of about five seconds. Windows scores on the CPU, so a long list can miss the deadline on a slow or busy PC. The turn then fails without an action.
+
 | Hello | Host | Wire version and ready welcome |
 | --- | --- | --- |
 | v1 | v1 or v2 | v1, native choice, no new field |

@@ -13,6 +13,14 @@ TALK = ("just reply in words: chatting, greeting, asking or answering a question
         "talking about plans or the past, or asking for something not listed here")
 
 
+class DescriptionTooLong(ValueError):
+    app_error = "invalid_value", "response.tools"
+
+    def __init__(self, tool, tokens, limit):
+        super().__init__(f'The name and description of the tool "{tool}" take {tokens} tokens, but the decision '
+                         f"model reads at most {limit}. Shorten the name or description.")
+
+
 class Decider:
     """Score one turn with the pinned R2-S1 encoder. The first option is always private."""
 
@@ -51,14 +59,15 @@ class Decider:
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="action", initializer=setup)
         self.gate = gate
 
-    def score(self, words, history, state, tools):
+    def score(self, words, history, state, tools, cancelled=lambda: False):
         gate = self.gate
         if not gate.acquire(blocking=False):
             raise TimeoutError("Decision model busy")
         # CUDA can spend several seconds initializing on this worker's first call.
         timeout = 10 if self._cold and self.device == "cuda" else 5
         try:
-            pending = self.worker.submit(self._score, words, history, state, tools, time.monotonic() + timeout)
+            pending = self.worker.submit(self._score, words, history, state, tools, time.monotonic() + timeout,
+                                         cancelled)
         except BaseException:
             gate.release()
             raise
@@ -66,7 +75,7 @@ class Decider:
         pending.add_done_callback(lambda _: gate.release())
         return pending.result(timeout=timeout)
 
-    def _score(self, words, history, state, tools, deadline):
+    def _score(self, words, history, state, tools, deadline, cancelled):
         """Share one prefix and question. No option sees any other option."""
         import torch
 
@@ -83,21 +92,26 @@ class Decider:
         context = self.tokenizer.encode("\n".join(context)).ids[:self.context_limit]
         # Bound the quadratic attention masks by packed tokens. All options share
         # the same prefix and reset positions, so only the final softmax is global.
-        scores, batch, size = [], [], 0
+        # Check every option before scoring, so a slow batch cannot hide one that is too long.
+        batches, size = [[]], 0
         for tool in [None, *tools]:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Decision deadline expired")
             option = TALK if tool is None else tool["name"] + ": " + (tool.get("description") or "")
             tokens = self.tokenizer.encode(" " + option, add_special_tokens=False).ids
             if len(tokens) > self.option_limit:
-                raise ValueError("Action description too long")
+                raise DescriptionTooLong(tool["name"], len(tokens), self.option_limit)
             tokens.append(self.tokenizer.token_to_id("[SEP]"))
-            if batch and size + len(tokens) > 2048:
-                scores.append(self._logits(context, batch))
-                batch, size = [], 0
-            batch.append(tokens)
+            if batches[-1] and size + len(tokens) > 2048:
+                batches.append([])
+                size = 0
+            batches[-1].append(tokens)
             size += len(tokens)
-        scores.append(self._logits(context, batch))
+        scores = []
+        for batch in batches:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Decision deadline expired")
+            if cancelled():
+                raise RuntimeError("Decision cancelled")
+            scores.append(self._logits(context, batch))
         scores = torch.cat(scores)
         probability, best = torch.stack((1 - scores.softmax(-1)[0], scores[1:].argmax())).tolist()
         if not math.isfinite(probability):
