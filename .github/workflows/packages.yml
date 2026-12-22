@@ -3,6 +3,8 @@ name: Packages
 # A pull request that changes the modular runtime builds both platforms' packages and loads two voices on a Mac,
 # unless all changes are Windows-only. Linux and the Mac wait for nothing from each other. After the merge,
 # qwen-macos.yml checks the same the way a release does. Quality covers the Rust side of every pull request.
+#
+# The team's own Mac runs check_mac_packages.sh first. A hosted Mac does it when that Mac does not pass the commit.
 on:
   pull_request:
     paths:
@@ -70,11 +72,16 @@ jobs:
           read -r -a locks <<< "$(cd "$RUNNER_TEMP/linux/qwen" && sha256sum runtime.json models.json | cut -d ' ' -f 1 | paste -sd ' ')"
           python3 -B packaging/qwen/smoke_native_cli.py "$dist/native/boubou-$version-linux-x64.tar.gz" --manifest-sha256 "${locks[@]}"
 
+  # Whether a hosted Mac has to run the checks.
   scope:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      statuses: read
     outputs:
       windows_only: ${{ steps.scope.outcome == 'success' && steps.scope.outputs.windows_only == 'true' }}
+      verified: ${{ steps.team.outputs.verified == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,11 +98,19 @@ jobs:
           set -euo pipefail
           git fetch --quiet --no-tags --no-recurse-submodules --unshallow origin "$GITHUB_SHA"
           python3 -I -B .github/scripts/qwen_macos_paths.py >> "$GITHUB_OUTPUT"
+      - name: Ask the team's Mac
+        id: team
+        # It runs nothing from forks.
+        if: steps.scope.outputs.windows_only != 'true' && github.event.pull_request.head.repo.id == github.repository_id
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B .github/scripts/team_mac.py packages
 
   mac:
     needs: scope
-    # Only a proven Windows-only change skips the Mac, never a failure to tell.
-    if: ${{ !cancelled() && needs.scope.outputs.windows_only != 'true' }}
+    # Only a proven Windows-only change or a pass on the team's Mac skips this job, never a failure to tell.
+    if: ${{ !cancelled() && needs.scope.outputs.windows_only != 'true' && needs.scope.outputs.verified != 'true' }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
