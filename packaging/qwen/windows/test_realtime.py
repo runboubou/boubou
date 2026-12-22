@@ -70,10 +70,18 @@ class RealtimeTest(unittest.TestCase):
         else:
             self.assertEqual(result.returncode, 0, result.stdout)
         self.assertNotIn(b"private-fixture", result.stdout)
+        responses = "/v1/responses"
         for path, headers, body in http.requests:
-            self.assertEqual((path, body["model"]), ("/v1/responses", "qwen"))
+            self.assertEqual(body["model"], "qwen")
             self.assertTrue(headers.get("Authorization", "").startswith("Bearer "))
             self.assertFalse("ambient-key" in str(headers))
+        if case == "service":
+            self.assertEqual([path for path, _, _ in http.requests],
+                             [responses] + [responses + "/input_tokens", responses] * 3)
+            for (_, _, count), (_, _, sent) in zip(http.requests[1::2], http.requests[2::2]):
+                self.assertEqual(count, {k: v for k, v in sent.items() if k not in ("stream", "max_output_tokens")})
+            return [body for _, _, body in http.requests[::2]]
+        self.assertTrue(all(path == responses for path, _, _ in http.requests))
         return [body for _, _, body in http.requests]
 
     def test_standalone(self):

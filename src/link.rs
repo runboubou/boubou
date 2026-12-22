@@ -1889,17 +1889,19 @@ impl Epoch {
                 .is_some_and(|(s, until)| game.ack >= s && now < until)
         {
             let speech = self.take_speech().expect("reviewed speech");
-            let next = self
-                .reviewed_tools(speech.tools, &review)
-                .and_then(|tools| {
-                    self.answer(
-                        speech.turn,
-                        speech.r#gen,
-                        tools,
-                        review.reply,
-                        review.tool_choice,
-                    )
-                });
+            let tools = self.reviewed_tools(speech.tools, &review);
+            if tools.is_none() {
+                out.note(format!("Rejected the reviewed offers for {}", speech.turn));
+            }
+            let next = tools.and_then(|tools| {
+                self.answer(
+                    speech.turn,
+                    speech.r#gen,
+                    tools,
+                    review.reply,
+                    review.tool_choice,
+                )
+            });
             if !matches!(next, Some(Next::Reply(_))) {
                 self.discard_transcript(speech.item.expect("transcribed speech"), out, now);
             } else if self.welcome.decision_turns.is_some() {
@@ -1928,7 +1930,14 @@ impl Epoch {
                     parameter, values, ..
                 } = offer
                 {
-                    entry["parameters"]["properties"][parameter]["enum"] = json!(values);
+                    let field = &mut entry["parameters"]["properties"][parameter];
+                    field["enum"] = json!(values);
+                    if let Some(property) = field.as_object_mut()
+                        && let Some(default) = property.get("default")
+                        && !values.iter().any(|choice| default == choice)
+                    {
+                        property.remove("default");
+                    }
                 }
                 Some(entry)
             })

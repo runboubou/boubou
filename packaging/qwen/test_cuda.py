@@ -787,10 +787,12 @@ class Context(Fixture):
         self.accept("conversation.item.create", "conversation.item.created", item=self.user("Where?"))
         with patch.object(self.model.client, "count_tokens", return_value=8192) as count, \
              patch.object(self.model.client, "context_tokens", return_value=8192):
-            for tokens, expected in [(7937, "failed"), (7936, "completed")]:
+            for tokens, limit, expected in [(7936, 257, "failed"), (7935, 257, "completed"), (7600, None, "completed")]:
                 count.return_value = tokens
-                self.accept("response.create", "response.created",
-                            response={"max_output_tokens": 256, "tools": [], "tool_choice": "none"})
+                response = {"tools": [], "tool_choice": "none"}
+                if limit is not None:
+                    response["max_output_tokens"] = limit
+                self.accept("response.create", "response.created", response=response)
                 events = self.events()
                 done = next(e.response for e in events if e.type == "response.done")
                 self.assertEqual(done.status, expected)
@@ -798,7 +800,9 @@ class Context(Fixture):
                     self.assertFalse(done.output)
                     self.assertEqual(done.status_details.error.type, "input_too_long")
                     self.assertEqual(len(self.posts("/v1/responses")), 1)  # Warm-up only.
-        self.assertEqual(count.call_count, 2)
+                else:
+                    self.assertEqual(self.posts("/v1/responses")[-1]["max_output_tokens"], limit or 8192 - tokens)
+        self.assertEqual(count.call_count, 3)
 
     def test_automatic_boundaries_and_same_connection_recovery(self):
         self.connect()

@@ -77,6 +77,8 @@ class Fixture(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.path, self.headers, body))
         mode = self.server.mode
+        if self.path == "/v1/responses/input_tokens" and isinstance(mode, tuple):
+            mode = b'{"object":"response.input_tokens","input_tokens":42}'
         if mode in ("drop", "partial", "bad-status", "bad-chunk"):
             self.close_connection = True
         if mode == "drop":  # The complete POST arrived, but the client gets no response.
@@ -183,19 +185,24 @@ class ResponsesTest(unittest.TestCase):
                 self.assertNotIn(name, headers)
 
     def test_selected_request_count_uses_the_same_local_model_and_actual_reply_limit(self):
+        from boubou_actions import preview
+
         with self.handler() as model:
             self.http.mode = b'{"object":"response.input_tokens","input_tokens":8120}'
-            body = {"model": "qwen", "input": "Look up the location.", "tools": [TOOL]}
-            turn = Mock(wants_audio=True)
-            turn.response.max_output_tokens = 96
-            self.assertEqual(model.link_context(body, turn, body, "auto", 256), ((8120, 8192), 96))
+            request = turn(tools=[TOOL], max_output_tokens=96, output_modalities=["audio"])
+            config = request.runtime_config
+            body, reserve = preview(model, config.chat, config, request.response, False, selected=([TOOL], "auto"))
+            current = Mock(wants_audio=True, response=request.response)
+            self.assertEqual(model.link_context(body, current, body, "auto", reserve), ((8120, 8192), 96))
             path, headers, sent = self.http.requests[-1]
             self.assertEqual(path, "/v1/responses/input_tokens")
             self.assertEqual(headers["Authorization"], "Bearer " + self.server.api_key)
-            self.assertEqual(sent, body)
+            self.assertEqual(sent["input"], body["input"])
+            self.assertEqual(sent["tools"][0]["name"], TOOL["name"])
+            self.assertNotIn("max_output_tokens", sent)
             self.http.mode = b'{"object":"response.input_tokens","input_tokens":-1}'
             with self.assertRaises(ValueError):
-                model.link_context(body, turn, body, "auto", 256)
+                model.link_context(body, current, body, "auto", reserve)
 
     def test_limits_follow_the_resolved_turn_on_the_wire(self):
         from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig

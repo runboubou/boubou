@@ -1401,7 +1401,9 @@ fn decision_turns_update_the_same_tool_in_declared_enum_order() {
         tools: &["give_item"],
         ..text_reply("OK.")
     };
-    let mut game = Game::with_hello(talk(), vec![reply(), reply()], decision_hello());
+    let mut hello = decision_hello();
+    hello["tools"][4]["parameters"]["properties"]["item"]["default"] = json!("pear");
+    let mut game = Game::with_hello(talk(), vec![reply(), reply()], hello);
     game.status(0, false);
     game.send(
         json!({"t":"turn","id":"g1","gen":1,"input":"Fruit?","state":{},
@@ -1414,9 +1416,11 @@ fn decision_turns_update_the_same_tool_in_declared_enum_order() {
     );
     game.step(0);
     let updates = &game.runner.sessions;
-    let items = |i: usize| &updates[i]["tools"][0]["parameters"]["properties"]["item"]["enum"];
-    assert_eq!(items(1), &json!(["apple", "pear"]));
-    assert_eq!(items(2), &json!(["tea"]));
+    let item = |i: usize| &updates[i]["tools"][0]["parameters"]["properties"]["item"];
+    assert_eq!(item(1)["enum"], json!(["apple", "pear"]));
+    assert_eq!(item(1)["default"], "pear");
+    assert_eq!(item(2)["enum"], json!(["tea"]));
+    assert!(item(2).get("default").is_none());
 }
 
 #[test]
@@ -1650,6 +1654,10 @@ fn reviewed_held_offers_can_only_narrow_and_do_not_use_the_next_heartbeat() {
     let subset = json!({"name":"give_item","parameter":"item","values":["apple"]});
     for (menu, expected) in [
         (Some(json!([subset])), Some(&["give_item"][..])),
+        (
+            Some(json!([subset, "follow"])),
+            Some(&["follow", "give_item"][..]),
+        ),
         (Some(json!([])), Some(&[][..])),
         (None, None),
         (Some(json!(["give_item"])), None),
@@ -1684,11 +1692,11 @@ fn reviewed_held_offers_can_only_narrow_and_do_not_use_the_next_heartbeat() {
         game.step(0);
         assert_eq!(game.runner.responses, u32::from(expected.is_some()));
         if expected.is_some_and(|tools| !tools.is_empty()) {
-            assert_eq!(
-                game.runner.sessions.last().unwrap()["tools"][0]["parameters"]["properties"]["item"]
-                    ["enum"],
-                json!(["apple"])
-            );
+            let tools = game.runner.sessions.last().unwrap()["tools"]
+                .as_array()
+                .unwrap();
+            let item = &tools.last().unwrap()["parameters"]["properties"]["item"];
+            assert_eq!(item["enum"], json!(["apple"]));
         }
     }
 }

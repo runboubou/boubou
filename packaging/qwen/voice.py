@@ -683,7 +683,9 @@ def order_replies(unit, link_line=None):
         # MLX converts generator errors to a generic terminal. Preserve the measured reason.
         text = getattr(model.model, "language_model", model.model)
         capacity = getattr(getattr(text, "args", None), "max_position_embeddings", None)
-        if capacity and (message := _context_overflow((tokens, capacity), max(0, reserve))):
+        if type(capacity) is not int or capacity <= 0:
+            raise RuntimeError("The loaded text model did not report its context size.")
+        if message := _context_overflow((tokens, capacity), max(1, reserve)):
             mlx_overflow = message
             raise _ContextOverflow(message)
 
@@ -708,6 +710,12 @@ def order_replies(unit, link_line=None):
                 body = None
             else:
                 result = _count_context(model, body)
+                if linked_responses and policy[1] not in ("assisted", "required"):
+                    # The Linux handler drops the reply limit. Use the same budget for
+                    # admission and generation. An uncapped reply gets the remaining slot.
+                    tokens, capacity = result
+                    reserve = actions.requested_tokens(turn.runtime_config, turn.response) or max(1, capacity - tokens)
+                    options["max_output_tokens"] = reserve
             if cancelled():
                 return
             if message := _context_overflow(result, reserve):

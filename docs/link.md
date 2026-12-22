@@ -117,7 +117,9 @@ The app starts `gen` at 0. Raise it for each typed turn or stop. BouBou ignores 
 
 `state` and `facts` are flat objects with string, number or boolean values. The app lists the functions for this decision in `offered`, in its chosen order, each name once. A string offers the matching function from `hello.tools` unchanged.
 
-With confirmed [decision turns](#decision-turns), a `turn`, app `status` or `event` can narrow one string argument per function. For example, `"offered":["look_up",{"name":"book","parameter":"seat","values":["aisle","window"]}]` limits `book` to those seats. Name a property under `parameters.properties` with `type: "string"` and select one or more distinct nonempty strings from its `enum`. BouBou omits the function if the property or any value is unknown. It keeps the original enum order. An optional argument can still be omitted. A supplied value must be in the offered set. A required argument must be present. The same restriction applies to the one correction.
+With confirmed [decision turns](#decision-turns), a `turn`, app `status` or `event` can narrow one string argument per function. For example, `"offered":["look_up",{"name":"book","parameter":"seat","values":["aisle","window"]}]` limits `book` to those seats. Name a property under `parameters.properties` with `type: "string"` and select one or more distinct nonempty strings from its `enum`. BouBou omits the function if the property or any value is unknown. It keeps the original enum order and hides a `default` outside that set.
+
+A required argument must be present. An optional argument can still be omitted. BouBou never inserts a default. When the app fills in an omitted value, it must choose from the current offer. BouBou checks supplied values against the offer on both the initial call and the one correction.
 
 On macOS and Linux, press Enter in BouBou to start speaking and Enter again to send. On Windows, hold Right Ctrl and release it to send, in the console window for the developer command or in the game for the desktop app. Starting a hold interrupts the current reply, including one still waiting for receipts, and cancels any queued or active `ask`. BouBou takes `state` and `offered` at the start of the hold. On the Windows developer desktop the hold starts when BouBou matches the press to the game report. It numbers speech turns `b1`, `b2`, … independently. A hold with no recognized words gets no reply. In both versions, BouBou waits for release and a transcript from that same hold before requesting a response. A late transcript cannot borrow the next hold's offers.
 
@@ -251,7 +253,9 @@ The app owns the catalogue and decides which tools to offer. Neither mailbox ver
 
 The transport must be able to carry the message. The selected runner must also fit the actual prompt and reply. This includes instructions, history, the current input and the tools used for generation. An isolated `ask` has its own input and no session tools. Link never silently shortens a list or switches to a different decision model.
 
-Linked llama.cpp runners count the selected request at the local server before generation. MLX checks the rendered prompt against the loaded text model's reported maximum positions. An overflow fails the reply without proposing an action. For `ask` the failure reason is `too_long`. Reduce the input or the offers for a new decision. A failed count is a runtime error, not a measurement of overflow.
+Linked llama.cpp runners count the selected request at the local server before generation. The Linux runner gives an uncapped native reply the remaining context. Windows uses its configured reply budget. MLX checks the rendered prompt against the loaded text model's reported maximum positions.
+
+An overflow fails the reply without proposing an action. For `ask` the failure reason is `too_long`. Reduce the input or the offers for a new decision. A failed count is a runtime error and does not establish overflow.
 
 ## Realtime mapping
 
