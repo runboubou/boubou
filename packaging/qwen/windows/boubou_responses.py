@@ -6,7 +6,9 @@ from contextlib import contextmanager
 from itertools import islice
 from types import FunctionType
 
-from boubou_actions import _check_tool, _checked_stream, _decimal, _speech_deltas, _unique_fields, _validate_parameters
+from boubou_actions import (
+    _check_tool, _checked_stream, _decimal, _mark_cut, _speech_deltas, _unique_fields, _validate_parameters,
+)
 
 
 # On cards older than RTX 30, the driver compiles GPU code during the first request.
@@ -175,21 +177,6 @@ def _spoken_events(events):
             deferred.clear()
         if isinstance(event, ProviderResponseEnd) and event.history_item_order:
             event.history_item_order = [i for i in event.history_item_order if i not in omitted]
-        yield event
-
-
-def _mark_cut(events, limit):
-    """Report a reply that used up its limit as cut off, before anything judges how it ends."""
-    from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd, Usage
-
-    usage = None
-    for event in events:
-        if isinstance(event, Usage):
-            usage = event
-        # b11960 can mark a truncated reply completed.
-        elif (isinstance(event, ProviderResponseEnd) and event.status == "completed"
-                and limit is not None and usage.output_tokens >= limit):
-            event.status, event.reason = "incomplete", "max_output_tokens"
         yield event
 
 

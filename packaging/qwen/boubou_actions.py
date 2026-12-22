@@ -525,6 +525,23 @@ def limit(config, response):
     return min(requested_tokens(config, response) or REPLY_TOKENS, REPLY_TOKENS)
 
 
+def _mark_cut(events, cap, context_tokens=None):
+    """Report a reply that used up its limit or the context as cut off, before anything judges how it ends."""
+    from speech_to_speech.LLM.base_openai_compatible_language_model import ProviderResponseEnd, Usage
+
+    usage = None
+    for event in events:
+        if isinstance(event, Usage):
+            usage = event
+        # b11960 can mark a truncated reply completed.
+        if (isinstance(event, ProviderResponseEnd) and event.status == "completed" and usage is not None
+                and (cap is not None and usage.output_tokens >= cap
+                     or context_tokens is not None
+                     and usage.input_tokens + usage.output_tokens >= context_tokens())):
+            event.status, event.reason = "incomplete", "max_output_tokens"
+        yield event
+
+
 def _speech_deltas(events):
     """Keep partial tool delimiters out of speech, including across provider chunks."""
     from speech_to_speech.LLM.base_openai_compatible_language_model import (
@@ -677,25 +694,13 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
         yield Usage(input_tokens=terminal.usage.input_tokens, output_tokens=terminal.usage.output_tokens)
         yield ProviderResponseEnd()
 
-    def mark_cut(events, cap):
-        # b11960 reports completed even if the limit or a full context cut the reply.
-        usage = None
-        for event in events:
-            if isinstance(event, Usage):
-                usage = event
-            if (isinstance(event, ProviderResponseEnd) and event.status == "completed" and usage is not None
-                    and (cap is not None and usage.output_tokens >= cap
-                         or usage.input_tokens + usage.output_tokens >= model.client.context_tokens())):
-                event.status, event.reason = "incomplete", "max_output_tokens"
-            yield event
-
     def native_events(stream):
         # Wait for the terminal and the actual HTTP end before releasing a call.
         # Stream ordinary speech immediately, holding only potential marker prefixes.
         pending = []
         cap = options.get("max_output_tokens")
         events = model._iter_stream_events(_checked_stream(stream, cap))
-        for event in _speech_deltas(mark_cut(events, cap)):
+        for event in _speech_deltas(_mark_cut(events, cap, model.client.context_tokens)):
             if cancelled():
                 return
             if isinstance(event, ToolCall):
