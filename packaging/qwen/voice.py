@@ -34,8 +34,9 @@ def local_module(name):
 actions = local_module("boubou_actions")
 
 
+# An exception with app_error is safe to show to the app. It gives the code and param of the error.
 class _ContextOverflow(Exception):
-    pass
+    app_error = "input_too_long", "response"
 
 
 class _PreparedCreate(NamedTuple):
@@ -829,7 +830,7 @@ def order_replies(unit, link_line=None):
                             end.error = message
                         if mlx_overflow:
                             end.error = mlx_overflow
-                            end._boubou_context_overflow = True
+                            end._boubou_app_error = _ContextOverflow.app_error
                         start_cleanup(key)
                 else:
                     if isinstance(output, LLMResponseChunk):
@@ -838,14 +839,15 @@ def order_replies(unit, link_line=None):
                     yield output
             if end is not None and not end.error and finish_reason == "length" and not cancelled():
                 end.status, end.reason = "incomplete", "max_output_tokens"
-        except _ContextOverflow as exc:
-            if not cancelled():
+        except Exception as exc:
+            app_error = getattr(exc, "app_error", None)
+            if app_error is None:
+                end = None
+            elif not cancelled():
                 end = EndOfResponse(response_key=key, cancel_generation=generation,
                                     turn_id=request.turn_id, turn_revision=request.turn_revision,
                                     error=str(exc))
-                end._boubou_context_overflow = True
-        except Exception:
-            end = None
+                end._boubou_app_error = app_error
         finally:
             _decision_turns.reset(token)
             if original_gen_kwargs is not None:
@@ -881,10 +883,10 @@ def order_replies(unit, link_line=None):
                 yield from prepare(item)
                 return
             terminal = tuple(prepare(item))
-            if getattr(item, "_boubou_context_overflow", False):
+            if app_error := getattr(item, "_boubou_app_error", None):
                 for event in terminal:
                     if isinstance(event, ResponseFailedEvent):
-                        event._boubou_context_overflow = True
+                        event._boubou_app_error = app_error
             if (terminal and isinstance(terminal[-1], EndOfResponse)) or item.response_key is None or stopped.is_set():
                 yield from terminal
                 return
@@ -1012,18 +1014,18 @@ def order_replies(unit, link_line=None):
     if service is not None and (link_line is not None or _checked_model(unit) is model):
         dispatch_pipeline = service.dispatch_pipeline_event
 
-        def dispatch_with_context_error(conn_id, event):
+        def dispatch_with_app_error(conn_id, event):
             events = dispatch_pipeline(conn_id, event)
-            if isinstance(event, ResponseFailedEvent) and getattr(event, "_boubou_context_overflow", False):
+            if isinstance(event, ResponseFailedEvent) and (app_error := getattr(event, "_boubou_app_error", None)):
                 for emitted in events:
                     if emitted.type == "error" and emitted.error.type == "response_failed":
-                        emitted.error.code, emitted.error.param = "input_too_long", "response"
+                        emitted.error.code, emitted.error.param = app_error
                         if link_line is not None:
                             # The terminal receipt, unlike error, carries the response ID.
-                            service._state(conn_id).response_error_type = "input_too_long"
+                            service._state(conn_id).response_error_type = app_error[0]
             return events
 
-        service.dispatch_pipeline_event = dispatch_with_context_error
+        service.dispatch_pipeline_event = dispatch_with_app_error
     model.process, model._generate, voice.process = track(reply), generate_if_current, track(synthesize)
     return local
 
@@ -1423,9 +1425,9 @@ def fit_context(dispatch):
                 return "changed"
             return "current"
 
-        async def reject(message, code):
+        async def reject(message, code, param="response"):
             event = service.make_error(message, "invalid_request_error")
-            event.error.code, event.error.param = code, "response"
+            event.error.code, event.error.param = code, param
             if isinstance(raw.get("event_id"), str):
                 event.error.event_id = raw["event_id"]
             await transport.send_events([event])
@@ -1475,6 +1477,8 @@ def fit_context(dispatch):
             event = overflow(service, raw, "response", result, reserve)
             if event is not None:
                 await transport.send_events([event])
+            elif app_error := getattr(error, "app_error", None):
+                await reject(str(error), *app_error)
             else:
                 log.warning("Decision model unavailable: %s", type(error).__name__)
                 await reject("The local decision model is unavailable.", "decision_model_unavailable")

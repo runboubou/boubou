@@ -274,12 +274,11 @@ class Controls(unittest.IsolatedAsyncioTestCase):
 
 
 class Decisions(unittest.TestCase):
-    def test_all_assisted_options_compete_with_one_speech_score(self):
-        import time
+    def decider(self):
         import torch
         from boubou_decision import Decider
 
-        # Independent option embeddings. Put the best option in the last batch.
+        # Independent option embeddings. Every option takes 64 tokens. The best is t64.
         model = Decider.__new__(Decider)
         model.device, model.context_limit, model.option_limit, model.window = "cpu", 256, 64, 128
         model.question = [1]
@@ -291,6 +290,13 @@ class Decisions(unittest.TestCase):
             backbone=lambda input_ids, **kw: SimpleNamespace(last_hidden_state=input_ids.float().unsqueeze(-1)),
             scorer=torch.nn.Identity(),
         )
+        return model
+
+    def test_all_assisted_options_compete_with_one_speech_score(self):
+        import time
+        import torch
+
+        model = self.decider()  # The best option is in the last batch.
         tools = [dict(TALK, name=f"t{i}") for i in range(65)]
         with patch.object(model, "_logits", wraps=model._logits) as batches:
             probability, best = model._score("Start.", [], {}, tools, time.monotonic() + 30)
@@ -298,6 +304,19 @@ class Decisions(unittest.TestCase):
         self.assertEqual(best, 64)
         expected = torch.tensor([64 / 65] * 65 + [128 / 65]).softmax(0)
         self.assertAlmostEqual(probability, 1 - expected[0].item())
+
+    def test_a_long_description_names_the_tool_and_the_limit(self):
+        import time
+
+        model = self.decider()
+        encode = model.tokenizer.encode.side_effect
+        model.tokenizer.encode.side_effect = lambda text, **kw: SimpleNamespace(
+            ids=[1] * 65 if text.startswith(" lookup:") else encode(text).ids)
+        tools = [TALK, dict(LOOKUP, description="PRIVATE")]
+        with self.assertRaises(ValueError) as raised:
+            model._score("Start.", [], {}, tools, time.monotonic() + 30)
+        self.assertEqual(str(raised.exception), 'The name and description of the tool "lookup" take 65 tokens, but '
+                         "the decision model reads at most 64. Shorten the description.")
 
     def test_decision_keeps_the_outcome_not_past_call_syntax(self):
         context = CONTEXT + ' {"output": "Confirmed."}'

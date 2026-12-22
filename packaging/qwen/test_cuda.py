@@ -1659,6 +1659,41 @@ class Context(Fixture):
         self.assertEqual(self.events()[-1].response.status, "completed")
         self.assertEqual(decider.score.call_count, 2)
 
+    def test_a_long_description_is_reported_to_the_app(self):
+        from unittest.mock import Mock
+
+        error = cuda.voice.local_module("boubou_decision").DescriptionTooLong("follow", 66, 64)
+        tool = {"type": "function", "name": "follow", "description": "PRIVATE",
+                "parameters": {"type": "object", "properties": {}}}
+        for reply in ("explicit", "automatic", "link"):
+            with self.subTest(reply):
+                decider = Mock(threshold=0.5)
+                decider.score.side_effect = error
+                self.connect(load=Mock(return_value=decider), link=reply == "link")
+                self.accept("session.update", "session.updated", session={
+                    "type": "realtime", "tools": [], "decision_model": "enabled"})
+                self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [tool]})
+                if reply == "explicit":
+                    events = self.send("response.create", response={"input": [self.user("Follow")]})
+                    kind = "invalid_request_error"
+                else:
+                    if reply == "link":
+                        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Follow"))
+                        self.accept("response.create", "response.created", response={})
+                    else:
+                        self.automatic("Follow")
+                    events, kind = self.events(), "response_failed"
+                    self.assertEqual((events[-1].response.status, events[-1].response.output), ("failed", []))
+                shown, = (event.error for event in events if event.type == "error")
+                self.assertEqual((shown.type, shown.code, shown.param, shown.message),
+                                 (kind, "invalid_value", "response.tools", str(error)))
+                self.assertEqual(len(self.posts("/v1/responses")), 1)  # Warm-up only.
+                # A choice that skips the decision model still works on the same connection.
+                self.accept("response.create", "response.created", response={
+                    "input": [self.user("Hello")], "tool_choice": "none", "output_modalities": ["text"]})
+                self.assertEqual(self.events()[-1].response.status, "completed")
+                decider.score.assert_called_once()
+
     def test_score_failure_preserves_provable_overflow_and_retry(self):
         from unittest.mock import Mock
 

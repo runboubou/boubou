@@ -1146,6 +1146,12 @@ async def check_mlx_context(voice, handler, lookup):
         decider.score.side_effect = RuntimeError("No score")
         refused, = await send("response.create", response={**asked, "tools": [lookup]})
         assert refused.error.code == "decision_model_unavailable"
+        decider.score.side_effect = voice["local_module"]("boubou_decision").DescriptionTooLong("lookup", 66, 64)
+        for refused in (await send("response.create", response={**asked, "tools": [lookup]}),
+                        heard("Look it up.") + finish("failed")):
+            error, = (event.error for event in refused if event.type == "error")
+            assert (error.code, error.param) == ("invalid_value", "response.tools") and '"lookup"' in error.message
+        config.chat, config._boubou_handled = before[0].copy(deep=True), dict(before[1])
         decider.score.side_effect = None
         assert config.chat.buffer == before[0].buffer and config._boubou_handled == before[1]
         assert prompts.empty() and not (state.in_response or state.response_pending)
@@ -1184,7 +1190,7 @@ async def check_mlx_context(voice, handler, lookup):
             heard("a" * 9000)
             during_count.append(scope.cancel)
             events = [item for output in model.process(prompts.get_nowait()) for item in processor.process(output)]
-            assert not any(getattr(item, "_boubou_context_overflow", False) for item in events)
+            assert not any(getattr(item, "_boubou_app_error", None) for item in events)
             for item in events:
                 if isinstance(item, EndOfResponse):
                     list(speaker.process(item))

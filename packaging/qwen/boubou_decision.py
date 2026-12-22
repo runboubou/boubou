@@ -13,6 +13,14 @@ TALK = ("just reply in words: chatting, greeting, asking or answering a question
         "talking about plans or the past, or asking for something not listed here")
 
 
+class DescriptionTooLong(ValueError):
+    app_error = "invalid_value", "response.tools"
+
+    def __init__(self, tool, tokens, limit):
+        super().__init__(f'The name and description of the tool "{tool}" take {tokens} tokens, but the decision '
+                         f"model reads at most {limit}. Shorten the description.")
+
+
 class Decider:
     """Score one turn with the pinned R2-S1 encoder. The first option is always private."""
 
@@ -90,7 +98,7 @@ class Decider:
             option = TALK if tool is None else tool["name"] + ": " + (tool.get("description") or "")
             tokens = self.tokenizer.encode(" " + option, add_special_tokens=False).ids
             if len(tokens) > self.option_limit:
-                raise ValueError("Action description too long")
+                raise DescriptionTooLong(tool["name"], len(tokens), self.option_limit)
             tokens.append(self.tokenizer.token_to_id("[SEP]"))
             if batch and size + len(tokens) > 2048:
                 scores.append(self._logits(context, batch))
