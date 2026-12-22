@@ -6,7 +6,8 @@ import runpy
 import sys
 from itertools import permutations, product
 from queue import Queue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -18,8 +19,8 @@ from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.LLM.chat import Chat, make_user_message
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import (
-    AssistantOutputEvent, AudioInputCompletedEvent, ResponseGenerationDoneEvent, SpeechStartedEvent,
-    SpeechStoppedEvent, TranscriptionCompletedEvent,
+    AssistantOutputEvent, AudioInputCompletedEvent, ResponseFailedEvent, ResponseGenerationDoneEvent,
+    SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent,
 )
 from speech_to_speech.pipeline.history import ResponseHistory
 from speech_to_speech.pipeline.messages import PIPELINE_END
@@ -790,6 +791,98 @@ def check_provider(voice):
 
     check_mlx_limits(voice, MLX, lookup)
     asyncio.run(check_mlx_context(voice, MLX, lookup))
+    check_mlx_speech(voice, MLX)
+
+
+def check_mlx_speech(voice, handler):
+    """The voice speaks each sentence while the reply is still being written, and the two never overlap."""
+    from speech_to_speech.LLM import language_model
+    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest, TTSInput
+    from speech_to_speech.utils.mlx_lock import MLXLockContext
+
+    sentences = [f"This is sentence number {n}." for n in range(20)]
+    prompts, replies, spoken, scope = Queue(), Queue(), Queue(), CancelScope()
+    log, busy, speaking, silent = [], Lock(), Event(), False
+
+    def tokens(*args, **kwargs):
+        for number, sentence in enumerate(sentences):
+            for word in sentence.split():
+                assert busy.acquire(blocking=False)
+                sleep(0.005)
+                busy.release()
+                log.append(("written", number))
+                last = number == len(sentences) - 1 and word.endswith(".")
+                yield SimpleNamespace(text=word + " ", finish_reason="stop" if last else None)
+
+    def speak(item):
+        if isinstance(item, EndOfResponse):
+            yield AUDIO_RESPONSE_DONE
+            return
+        with MLXLockContext(handler_name="voice"):
+            speaking.set()
+            while silent and not speaker.cancel_scope.is_stale(item.cancel_generation):
+                sleep(0.005)
+            for part in range(0 if silent else 3):
+                assert busy.acquire(blocking=False)
+                sleep(0.005)
+                busy.release()
+                log.append(("spoken", item.text))
+                yield b"\x01\x00"
+
+    service = RealtimeService(text_prompt_queue=prompts)
+    config = service._state(service.register()).runtime_config
+    with (patch.object(language_model, "mlx_stream_generate", tokens, create=True),
+          patch("torch.mps.empty_cache")):
+        model = handler(Event(), prompts, replies, setup_kwargs=dict(device="cpu", backend="mlx", cancel_scope=scope))
+        processor = SimpleNamespace(queue_in=replies, queue_out=spoken)
+        speaker = SimpleNamespace(queue_in=spoken, process=speak, cancel_scope=scope, backend="mlx")
+        voice["order_replies"](SimpleNamespace(handlers=[model, processor, speaker], service=service,
+                                               text_prompt_queue=prompts, cancel_scope=scope))
+
+        def reply():
+            log.clear()
+            scope.new_response()
+            outputs = []
+
+            def talk():
+                while True:
+                    item = spoken.get()
+                    outputs.extend(speaker.process(item))
+                    if isinstance(item, EndOfResponse):
+                        return
+
+            worker = Thread(target=talk, daemon=True)
+            worker.start()
+            prompts.put(GenerateResponseRequest(runtime_config=config, response={"output_modalities": ["audio"]}))
+            for output in model.process(prompts.get_nowait()):
+                if isinstance(output, EndOfResponse):
+                    assert not output.error
+                    spoken.put(output)
+                elif getattr(output, "text", None):
+                    spoken.put(TTSInput(text=output.text, runtime_config=config, response=output.response,
+                                        response_key=output.response_key, cancel_generation=output.cancel_generation))
+            worker.join(10)
+            assert not worker.is_alive()
+            return outputs
+
+        outputs = reply()
+        assert outputs[-1] == AUDIO_RESPONSE_DONE and not any(isinstance(o, ResponseFailedEvent) for o in outputs)
+        heard = [text for kind, text in log if kind == "spoken"][::3]
+        assert " ".join(heard).split() == " ".join(sentences).split(), heard
+        # The text is at most a few sentences ahead of the voice.
+        first = next(at for at, (kind, _) in enumerate(log) if kind == "spoken")
+        assert log[first - 1][1] < 5, log[:first]
+        # A cancel ends the wait for a sentence that has not made a sound.
+        silent = True
+        speaking.clear()
+        stopper = Thread(target=lambda: (speaking.wait(10), scope.cancel()))
+        stopper.start()
+        began = monotonic()
+        reply()
+        stopper.join()
+        assert not any(kind == "spoken" for kind, _ in log) and monotonic() - began < 5
+        silent = False
+        assert reply()[-1] == AUDIO_RESPONSE_DONE and log[-1][0] == "spoken"
 
 
 async def check_mlx_context(voice, handler, lookup):

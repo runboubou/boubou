@@ -72,6 +72,8 @@ class VoxCPMReader:
 
     # The Qwen3-TTS handler tells the kinds of weights apart by their config, and clones with Base.
     config = types.SimpleNamespace(tts_model_type="base")
+    # `generate` drops the handler's limit, and `token_count` is not in Qwen3-TTS's tokens.
+    ignores_max_tokens = True
 
     def __init__(self, model):
         self.model, self.sample_rate = model, model.sample_rate
