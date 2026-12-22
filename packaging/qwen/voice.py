@@ -727,18 +727,18 @@ def order_replies(unit, link_line=None):
     def fit_link_turn(active_chat, live, turn, options, counted):
         """Drop the oldest whole turns until this Link request fits. Change the live history only then.
         Return the shorter chat and its count, or None once the reply is cancelled."""
-        turns, needed = link_turn
-        older, summarized = actions.older_turns(active_chat, turns, needed, summary)
+        turns, current, waiting = link_turn
+        older, *later = actions.older_turns(active_chat, turns, current, waiting, summary)
         dropped = set()
         while message := _context_overflow(*counted[1:]):
-            if not older:
-                older, summarized = summarized, []  # Keep the summary for as long as anything else can go.
+            while not older and later:
+                older = later.pop(0)
             if not older:
                 # This turn cannot fit even alone. Without it, the next one can.
                 with changed:
                     if cancelled():
                         return None
-                    actions.forget(live, {item for item, owner in turns.items() if owner == needed[0]})
+                    actions.forget(live, {item for item, owner in turns.items() if owner == current})
                 raise _ContextOverflow(message)
             number = (len(older) + 1) // 2
             if not dropped:

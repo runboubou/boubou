@@ -939,12 +939,12 @@ class Context(Fixture):
 
     TOOL = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
 
-    def link_call(self):
+    def link_call(self, state="port"):
         """An old turn, then a turn whose reply is a call. Return the old and current IDs."""
         self.connect("limited", link=True)
         old = self.link_items(f"{self.STATE} old " + "x" * 4000, "Old words")
         self.link_reply()
-        asked = self.link_items(f"{self.STATE} port", "Follow me")
+        asked = self.link_items(f"{self.STATE} {state}", "Follow me")
         self.link_reply(tools=[self.TOOL], tool_choice="auto")
         return old, asked
 
@@ -962,8 +962,8 @@ class Context(Fixture):
                 for text in ("port", "Follow me", "refused", "bell"):
                     self.assertIn(text, sent)
                 self.assertNotIn("Old words", sent)
-        needed = cuda.voice.actions.link_turn(self.state.runtime_config, self.STATE, self.EVENT)[1]
-        self.assertEqual(needed, asked[:1])
+        current = cuda.voice.actions.link_turn(self.state.runtime_config, self.STATE, self.EVENT)[1]
+        self.assertEqual(current, asked[0])
         history = self.link_history()
         self.assertFalse(set(old) & set(history))
         self.assertLessEqual({*asked, *result, event}, set(history))
@@ -973,6 +973,32 @@ class Context(Fixture):
         self.link_items(self.output("done " + "z" * 9000))
         self.link_reply("input_too_long")
         self.assertEqual(self.link_history(), before[:before.index(asked[0])])
+
+    def test_link_keeps_a_waiting_result_behind_two_events(self):
+        old, asked = self.link_call()
+        result = self.link_items(self.output("refused: door locked"))
+        self.link_items(f"{self.EVENT} first " + "b" * 2500)
+        self.assertIn("door locked", self.link_reply())
+        second = self.link_items(f"{self.EVENT} second " + "b" * 5000)
+        for request in ("event", "result"):
+            with self.subTest(request=request):
+                sent = self.link_reply()
+                for text in ("Follow me", "door locked", "second"):
+                    self.assertIn(text, sent)
+                self.assertNotIn("first", sent)
+        self.assertLessEqual({*asked, *result, *second}, set(self.link_history()))
+
+    def test_link_drops_a_result_before_it_fails_an_event(self):
+        for state, result in (("port " + "x" * 5500, "started"), ("port", "done " + "z" * 9000)):
+            with self.subTest(result=result[:10]):
+                old, asked = self.link_call(state)
+                self.link_items(self.output(result))
+                event = self.link_items(f"{self.EVENT} bell " + "b" * 2500)
+                sent = self.link_reply()
+                self.assertIn("bell", sent)
+                self.assertNotIn("Follow me", sent)
+                self.assertEqual(self.link_history()[:1], event)
+                self.assertFalse({*old, *asked} & set(self.link_history()))
 
     def test_link_drops_a_call_with_a_result_that_came_after_a_newer_turn(self):
         self.link_call()
@@ -1048,8 +1074,8 @@ class Context(Fixture):
         self.finish_summary(chat)
         self.assertEqual(chat.buffer[0].content[0].text, "asked")
         # The new summary is no input for the next request.
-        needed = cuda.voice.actions.link_turn(self.state.runtime_config, self.STATE, self.EVENT)[1]
-        self.assertEqual(needed, last)
+        current = cuda.voice.actions.link_turn(self.state.runtime_config, self.STATE, self.EVENT)[1]
+        self.assertEqual([current], last)
         ids = self.link_items(f"{self.STATE} port " + "y" * 7250, "Which bell?")
         sent = self.link_reply()
         self.assertIn('"asked"', sent)
@@ -1068,6 +1094,30 @@ class Context(Fixture):
         self.assertLessEqual(count.call_count, 8)
         self.assertEqual(len(self.link_history()), 59)
         self.assertNotIn(ids[0], self.link_history())
+
+    def test_link_drops_a_summary_that_came_after_the_request(self):
+        from threading import Event
+
+        self.connect(link=True)
+        chat, release = self.state.runtime_config.chat, Event()
+        work = chat._compact_worker
+
+        def late(*args):
+            release.wait(10)
+            work(*args)
+
+        with patch.object(chat, "_compact_worker", late):
+            for i in range(11):
+                self.link_items(f"{self.EVENT} bell<{i}>")
+                self.link_reply()
+            ids = self.link_items(f"{self.STATE} port " + "y" * 7550, "Which bell?")
+            self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+            release.set()
+            self.finish_summary(chat)
+        self.assertEqual(chat.buffer[0].content[0].text, "asked")
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        self.assertEqual(self.link_history()[:2], ids)
+        self.assertNotIn('"asked"', json.dumps(self.replies()[-1]))
 
     def test_link_ask_never_changes_the_history(self):
         self.connect(link=True)

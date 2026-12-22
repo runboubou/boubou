@@ -197,11 +197,11 @@ def latest(config, context_mark, event_mark, turn_id, revision):
 
 
 def link_turn(config, context_mark, event_mark):
-    """Assign every history item to its turn and pick the turns that the next Link reply needs.
+    """Assign every history item to its turn. Pick the current turn and those to keep the longest.
 
     A turn is the app state and the user's words, in either order, or one event, with the replies,
     calls and results that followed. Call this once for each request, when it is queued.
-    Return each item's turn and the needed turns, starting with the current one."""
+    Return each item's turn, the current turn and the turns with a result that may still wait for its reply."""
     items = config.chat.copy().buffer
     known = getattr(config, "_boubou_turns", {})
     # Input for this request follows everything an earlier request saw. A new summary of old turns does not.
@@ -231,27 +231,39 @@ def link_turn(config, context_mark, event_mark):
             calls[item.call_id] = turn
     config._boubou_turns = turns
     results = [turns[item.id] for item in items if item.type == "function_call_output"]
-    if not users:  # A reply to a result, or a correction after one.
-        return turns, [results[-1] if results else turn]
-    needed = [turns[users[-1].id]]
-    if kind(users[-1]) == "event":
-        # The reply to this result may still be waiting behind the event.
-        needed.extend(turns[item.id] for item in fresh if item.type == "function_call_output")
-    return turns, needed
+    if users:
+        current = turns[users[-1].id]
+    else:  # A reply to a result, or a correction after one.
+        current = results[-1] if results else turn
+    waiting = set()
+    if not users or kind(users[-1]) == "event":
+        # Queued events come before the reply to a result. The user's next words cancel that reply.
+        waiting = getattr(config, "_boubou_waiting", set()) | {
+            turns[item.id] for item in fresh if item.type == "function_call_output"}
+    config._boubou_waiting = waiting = (waiting & set(results)) - {current}
+    return turns, current, waiting
 
 
-def older_turns(chat, turns, needed, summary):
-    """The items of each turn that can go, oldest first, then those of the runner's summary of old history."""
-    older, summarized = {}, {}
+def older_turns(chat, turns, current, waiting, summary):
+    """The items of each turn that can go, oldest first, in three groups. Ordinary turns go first,
+    then the runner's summary of old history, then the turns with a waiting result."""
+    older, summarized, kept = {}, {}, {}
+    new_summary = None
     for item in chat.buffer:
-        turn = turns.get(item.id)
-        if turn is None or turn in needed:  # Input that arrived after the request was queued has no turn yet.
-            continue
-        if summary is not None and getattr(item, "role", None) == "user" and item.content[:1] and (
-                item.content[0].text == summary):
+        role, turn = getattr(item, "role", None), turns.get(item.id)
+        if summary is not None and role == "user" and item.content[:1] and item.content[0].text == summary:
+            if turn is None:  # It arrived after the request was queued. Its other half comes next.
+                turn = new_summary = item.id
             summarized[turn] = []
-        (summarized if turn in summarized else older).setdefault(turn, []).append(item)
-    return list(older.values()), list(summarized.values())
+        else:
+            if turn is None and role == "assistant":
+                turn = new_summary
+            new_summary = None
+        if turn is None or turn == current:  # Other input that arrived after that has no turn yet.
+            continue
+        group = summarized if turn in summarized else kept if turn in waiting else older
+        group.setdefault(turn, []).append(item)
+    return [list(group.values()) for group in (older, summarized, kept)]
 
 
 def forget(chat, ids):
