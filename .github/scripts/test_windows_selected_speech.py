@@ -154,17 +154,21 @@ class ArchiveTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unexpected index profile"):
                 fixture.unpack(pair, work / "refused")
 
-    def test_copy_refuses_symlink(self):
+    def test_inputs_return_to_their_places_after_a_failure(self):
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)
-            source = work / "source"
-            source.mkdir()
-            try:
-                (source / "link").symlink_to(work, target_is_directory=True)
-            except OSError:
-                self.skipTest("symlink creation unavailable")
-            with self.assertRaisesRegex(RuntimeError, "reparse point"):
-                fixture.copy_tree(source, work / "copy")
+            for name in ("python", "pocket"):
+                (work / name).mkdir()
+                (work / name / "file").write_text(name)
+            scratch = work / "scratch"
+            scratch.mkdir()
+            with self.assertRaisesRegex(ValueError, "packing"):
+                with fixture.assembled(scratch, py=work / "python", tts=work / "pocket") as staged:
+                    self.assertEqual({p.relative_to(staged).as_posix() for p in staged.rglob("*")},
+                                     {"py", "py/file", "tts", "tts/file"})
+                    raise ValueError("packing")
+            self.assertEqual([(work / name / "file").read_text() for name in ("python", "pocket")],
+                             ["python", "pocket"])
 
 
 class HttpTest(unittest.TestCase):

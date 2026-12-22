@@ -10,7 +10,6 @@ import json
 import os
 import queue
 import re
-import shutil
 import signal
 import socket
 import stat
@@ -81,8 +80,8 @@ def require(condition, message):
 
 
 @contextmanager
-def task_directory():
-    temporary = tempfile.TemporaryDirectory(prefix="boubou-selected-")
+def task_directory(parent=None):
+    temporary = tempfile.TemporaryDirectory(prefix="boubou-selected-", dir=parent)
     try:
         yield Path(temporary.name)
     finally:
@@ -94,14 +93,20 @@ def task_directory():
                 raise
 
 
-def copy_tree(source, target):
-    # Never follow a junction, symlink or another reparse point out of the input.
-    for root, dirs, files in os.walk(source, followlinks=False):
-        for path in [Path(root), *(Path(root) / name for name in dirs + files)]:
-            info = path.lstat()
-            require(not stat.S_ISLNK(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400,
-                    "input contains a reparse point")
-    shutil.copytree(source, target, symlinks=True)
+@contextmanager
+def assembled(work, **inputs):
+    """One runner folder made of the inputs. They are renamed into it and back, since a copy takes minutes."""
+    staged = work / "stage"
+    staged.mkdir()
+    moved = []
+    try:
+        for name, source in inputs.items():
+            source.rename(staged / name)
+            moved.append((staged / name, source))
+        yield staged
+    finally:
+        for current, source in moved:
+            current.rename(source)
 
 
 def inventory(directory):
@@ -422,30 +427,23 @@ def main():
     require(sys.platform == "win32", "Windows is required")
     require(all(p.is_absolute() for p in (args.exe, args.python, args.pocket)), "absolute inputs required")
     require(args.exe.is_file() and args.python.is_dir() and args.pocket.is_dir(), "missing input")
-    drive = Path(tempfile.gettempdir()).anchor
+    drive = args.python.anchor
     get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
     get_drive_type.argtypes = [ctypes.c_wchar_p]
     get_drive_type.restype = ctypes.c_uint
-    require(drive and get_drive_type(drive) == 3, "a local fixed temporary volume is required")
+    require(drive and get_drive_type(drive) == 3, "inputs on a local fixed volume are required")
     with stage("console"):
         allocated = allocated_console()
     try:
-        with task_directory() as work:
-            with stage("stage inputs"):
-                staged = work / "stage"
-                staged.mkdir()
-                copy_tree(args.python, staged / "py")
-                copy_tree(args.pocket, staged / "tts")
+        with task_directory(args.python.parent) as work, task_directory() as temp:
+            with stage("archive"), assembled(work, py=args.python, tts=args.pocket) as staged:
                 inventory(staged / "tts")
-            with stage("archive"):
                 pair = work / "pair"
                 build_archive.write_archive(staged, pair, profile="speech")
             with stage("unpack"):
                 root = work / "Moved 语音"
                 pin = unpack(pair, root)
                 before = inventory(root / "tts")
-                temp = work / "temp"
-                temp.mkdir()
             command = [str(args.exe), "serve", "pocket-tts:english_2026-10", "--apis", "speech", "--headless",
                        "--local", "--require-key", "--runner", str(root), "--index", str(pair / "index.json"),
                        "--index-sha256", "0" * 64]
