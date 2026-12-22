@@ -99,6 +99,17 @@ class SocketAndTrace(unittest.TestCase):
             with self.assertRaises(shared.SmokeError):
                 assay.response(self.exchange(reply), time.monotonic() + 1)
 
+    def test_timeout_requires_the_gateways_own_answer(self):
+        def answer(status, body):
+            return self.exchange(b"HTTP/1.1 %s\r\nContent-Length: %d\r\n\r\n%s" % (status, len(body), body))
+
+        timeout = b'{"error":{"code":"runner_timeout"}}'
+        assay.timed_out(answer(b"504 Gateway Timeout", timeout), time.monotonic() + 1)
+        for status, body in ((b"200 OK", b'{"text":"hello"}'), (b"503 Service Unavailable", timeout),
+                             (b"504 Gateway Timeout", b'{"error":{"code":"runner_unavailable"}}')):
+            with self.assertRaises(shared.SmokeError):
+                assay.timed_out(answer(status, body), time.monotonic() + 1)
+
     def test_response_has_absolute_deadline(self):
         left, right = socket.socketpair()
         self.addCleanup(left.close)
@@ -132,14 +143,14 @@ class SocketAndTrace(unittest.TestCase):
             emit(2, "enter", "old", "A")
             emit(3, "boot", "new", ppid=50, sid=50, prior_group_gone=True)
             emit(4, "enter", "new", "B")
-            assay.check_trace(directory, 50, "disconnect", "old", final=True)
+            assay.check_trace(directory, 50, "old", final=True)
             emit(5, "enter", "new", "A")
             with self.assertRaises(shared.SmokeError):
-                assay.check_trace(directory, 50, "disconnect", "old", final=True)
+                assay.check_trace(directory, 50, "old", final=True)
             (directory / "event-5.json").unlink()
             emit(3, "boot", "new", ppid=50, sid=50, prior_group_gone=False)
             with self.assertRaises(shared.SmokeError):
-                assay.check_trace(directory, 50, "disconnect", "old", final=True)
+                assay.check_trace(directory, 50, "old", final=True)
 
 
 class Staging(unittest.TestCase):

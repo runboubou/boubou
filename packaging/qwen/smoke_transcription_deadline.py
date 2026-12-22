@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare verified, private inputs for packaged transcription characterization."""
+"""Check that a packaged service gives up on a held transcription and recovers."""
 
 import argparse
 import array
@@ -25,6 +25,9 @@ import smoke_speech_api as speech
 import smoke_transcription_api as shared
 
 require = shared.require
+
+# The gateway's limit for one recognition, in seconds.
+DEADLINE = 300
 
 
 def fixture_wav(path):
@@ -190,6 +193,19 @@ def no_reply(sock):
 
 
 def response(sock, deadline):
+    """The text of a transcription."""
+    value = reply(sock, deadline, 200)
+    require(isinstance(value.get("text"), str), "invalid transcription response")
+    return value["text"]
+
+
+def timed_out(sock, deadline):
+    """The gateway's one answer to a recognition that took too long."""
+    error = reply(sock, deadline, 504).get("error")
+    require(isinstance(error, dict) and error.get("code") == "runner_timeout", "unexpected timeout answer")
+
+
+def reply(sock, deadline, status):
     data = bytearray()
     while True:
         remaining = deadline - time.monotonic()
@@ -203,7 +219,7 @@ def response(sock, deadline):
     head, separator, body = bytes(data).partition(b"\r\n\r\n")
     require(bool(separator), "incomplete HTTP response")
     lines = head.split(b"\r\n")
-    require(re.fullmatch(rb"HTTP/1\.[01] 200(?: .*)?", lines[0]) is not None, "unexpected HTTP status")
+    require(re.fullmatch(rb"HTTP/1\.[01] %d(?: .*)?" % status, lines[0]) is not None, "unexpected HTTP status")
     headers = {}
     for line in lines[1:]:
         name, sep, value = line.partition(b":")
@@ -217,8 +233,8 @@ def response(sock, deadline):
         value = json.loads(body)
     except (ValueError, UnicodeDecodeError):
         raise shared.SmokeError("invalid transcription response") from None
-    require(isinstance(value, dict) and isinstance(value.get("text"), str), "invalid transcription response")
-    return value["text"]
+    require(isinstance(value, dict), "invalid transcription response")
+    return value
 
 
 def markers(text, expected, forbidden):
@@ -287,24 +303,19 @@ def group_gone(pid):
     return False
 
 
-def check_trace(directory, cli_pid, scenario, old, final=False):
+def check_trace(directory, cli_pid, old, final=False):
     records, boots = trace(directory, cli_pid)
-    require(len(boots) <= (2 if scenario == "disconnect" else 1), "unexpected replacement")
+    require(len(boots) <= 2, "unexpected replacement")
     require(boots and boots[0]["generation"] == old, "initial generation changed")
     if len(boots) == 2:
         require(boots[1].get("prior_group_gone") is True, "old worker group survived replacement")
     entries = [(item.get("fixture"), item.get("generation")) for item in records if item["event"] == "enter"]
     wanted = [("A", old)]
     if final:
-        require(len(boots) == (2 if scenario == "disconnect" else 1), "wrong generation count")
+        require(len(boots) == 2, "wrong generation count")
         wanted.append(("B", boots[-1]["generation"]))
     require(entries == wanted, "unexpected recognition trace")
-    releases = [item for item in records if item["event"] == "release"]
-    require(not any(item["event"] == "watchdog" for item in records), "fixture watchdog expired")
-    if scenario == "disconnect":
-        require(not releases, "disconnected fixture released")
-    elif final:
-        require(len(releases) == 1 and releases[0].get("generation") == old, "invalid release trace")
+    require(not any(item["event"] in ("release", "watchdog") for item in records), "held recognition ended")
     return boots
 
 
@@ -317,37 +328,36 @@ def run_scenario(port, key, cli_pid, directory, wavs, wordsets, profile, platfor
     require(len(boots) == 1 and not any(item["event"] == "enter" for item in records), "invalid preflight trace")
     old = boots[0]["generation"]
     fixture.arm(directory, old)
+    sent = time.monotonic()
     sock = post(port, key, wavs["A"])
     try:
         entries, _ = wait_event(directory, cli_pid, "enter", time.monotonic() + 30)
         require(len(entries) == 1 and entries[0].get("fixture") == "A" and entries[0].get("generation") == old,
                 "wrong held fixture")
         entered = entries[0]["monotonic_ns"] / 1e9
-        target = entered + (305 if scenario == "connected" else 80)
+        # The gateway starts counting just before recognition, so its answer is due after this.
+        target = entered + (DEADLINE - 10 if scenario == "connected" else 80)
         while time.monotonic() < target:
             no_reply(sock)
             require(capability(port, key, profile, platform, mode) == "busy", "held request not busy")
-            require(len(check_trace(directory, cli_pid, scenario, old)) == 1,
+            require(len(check_trace(directory, cli_pid, old)) == 1,
                     "worker replaced while client remained connected")
             time.sleep(min(0.1, max(0, target - time.monotonic())))
         no_reply(sock)
         require(capability(port, key, profile, platform, mode) == "busy", "held request not busy")
         no_reply(sock)
         if scenario == "connected":
-            with (directory / "release").open("x"):
-                pass
-            markers(response(sock, entered + 365), wordsets["A"], wordsets["B"])
-        else:
-            sock.close()
-            closed = time.monotonic()
-            wait_recovery(port, key, profile, platform, mode, closed)
+            timed_out(sock, entered + DEADLINE + 5)
+            require(time.monotonic() >= sent + DEADLINE, "answered too early")
+        sock.close()
+        wait_recovery(port, key, profile, platform, mode, time.monotonic())
         deadline = time.monotonic() + 60
         while capability(port, key, profile, platform, mode) != "idle":
             require(time.monotonic() < deadline, "service did not become idle")
             time.sleep(0.05)
         with post(port, key, wavs["B"]) as fresh:
             markers(response(fresh, time.monotonic() + 60), wordsets["B"], wordsets["A"])
-        check_trace(directory, cli_pid, scenario, old, final=True)
+        check_trace(directory, cli_pid, old, final=True)
         return old
     finally:
         sock.close()
@@ -371,7 +381,7 @@ def cleanup_groups(directory, cli_pid):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Manual packaged transcription deadline characterization")
+    parser = argparse.ArgumentParser(description="Manual packaged transcription deadline check")
     parser.add_argument("--scenario", required=True, choices=("connected", "disconnect"))
     parser.add_argument("--service", required=True, choices=("transcription", "full"))
     parser.add_argument("--archive", required=True, type=Path)
@@ -420,15 +430,14 @@ def main():
         finally:
             if pids:
                 cleanup_groups(directory, pids[0])
-        check_trace(directory, pids[0], args.scenario, old, final=True)
-    print(f"status=passed elapsed_seconds={time.monotonic() - started:.1f} markers=true "
-          f"generations={2 if args.scenario == 'disconnect' else 1}", flush=True)
+        check_trace(directory, pids[0], old, final=True)
+    print(f"status=passed elapsed_seconds={time.monotonic() - started:.1f} markers=true generations=2", flush=True)
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception:
-        print("deadline characterization failed; local inputs or observed behavior did not satisfy the assay",
+        print("deadline check failed; local inputs or observed behavior did not satisfy the assay",
               file=sys.stderr)
         sys.exit(1)

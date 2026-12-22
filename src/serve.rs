@@ -2047,6 +2047,7 @@ enum Refusal {
     BodyTooLarge,
     UploadTimeout,
     RunnerUnavailable,
+    RunnerTimeout,
     ShuttingDown,
 }
 
@@ -2167,6 +2168,11 @@ impl Refusal {
                 "runner_unavailable",
                 "The voice runner is not answering. Try again later, or ask the owner to restart boubou serve.",
             ),
+            Self::RunnerTimeout => (
+                "504 Gateway Timeout",
+                "runner_timeout",
+                "The recording took over 300 seconds to transcribe, so there is no result. Try a shorter recording, or ask the owner to check the recognition model.",
+            ),
             Self::ShuttingDown => (
                 "503 Service Unavailable",
                 "shutting_down",
@@ -2178,7 +2184,10 @@ impl Refusal {
             Self::InvalidKey => "authentication_error",
             Self::Busy => "conflict_error",
             Self::QueueFull => "rate_limit_error",
-            Self::QueueTimeout | Self::RunnerUnavailable | Self::ShuttingDown => "server_error",
+            Self::QueueTimeout
+            | Self::RunnerUnavailable
+            | Self::RunnerTimeout
+            | Self::ShuttingDown => "server_error",
             _ => "invalid_request_error",
         };
         let headers = match self {
@@ -2451,6 +2460,7 @@ fn answer(
                     upload::End::UploadTimeout => refuse(Refusal::UploadTimeout, &mut stream),
                     upload::End::Stalled => Ok(None),
                     upload::End::Unavailable => refuse(Refusal::RunnerUnavailable, &mut stream),
+                    upload::End::RunnerTimeout => refuse(Refusal::RunnerTimeout, &mut stream),
                     upload::End::ShuttingDown => refuse(Refusal::ShuttingDown, &mut stream),
                     upload::End::EarlyReply => {
                         let _ = finish_refused_upload(socket);

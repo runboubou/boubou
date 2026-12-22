@@ -1,8 +1,7 @@
 """Disposable recognition probe; copy beside voice.py only in a private assay workspace.
 
 The controller supplies SHA-256 digests of the two decoded, native float32 sample
-arrays. It arms after preflight and creates ``release`` only for the connected
-scenario. A claimed hold never succeeds merely because its watchdog expired.
+arrays. It arms after preflight. Creating ``release`` ends a hold. A claimed hold never succeeds merely because its watchdog expired.
 """
 
 import ast

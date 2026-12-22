@@ -17,6 +17,9 @@ pub(super) const UPLOAD_IDLE: Duration = Duration::from_secs(if cfg!(test) { 1 }
 /// How long a response the runner has started may go without a byte. Before it starts, a reply
 /// that is not streamed sends nothing until the work is done, so only the runner can see progress.
 pub(super) const RUNNER_IDLE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
+/// How long a recognition may take, from the last byte of the recording to the start of the
+/// result. The runner shows no progress and cannot stop partway, so only a new one ends it.
+pub(super) const RECOGNITION: Duration = RUNNER_IDLE;
 /// How long a runner that stopped taking the request has to answer it. It may already have
 /// refused the request without reading it all.
 const RUNNER_GRACE: Duration = Duration::from_secs(1);
@@ -31,6 +34,8 @@ pub(super) struct Post<'a> {
     /// Payload bytes this route accepts, and those announced so far.
     limit: u64,
     announced: u64,
+    /// How long the runner may take to start its response, if the gateway keeps that time.
+    patience: Option<Duration>,
 }
 
 pub(super) enum End {
@@ -42,6 +47,8 @@ pub(super) enum End {
     UploadTimeout,
     /// The runner stayed silent partway through its response. Closing shows the reply is cut short.
     Stalled,
+    /// The runner had the whole recording and did not start its response in time.
+    RunnerTimeout,
     /// The runner could not be reached, or failed before a final status reached the client.
     Unavailable,
     /// Boubou stopped before the runner's final status reached the client.
@@ -107,10 +114,11 @@ impl<'a> Post<'a> {
             }
             _ => return None,
         };
-        let limit = if path == "/v1/audio/speech" {
-            MAX_SPEECH_BODY
+        // The runner times a reading by its progress.
+        let (limit, patience) = if path == "/v1/audio/speech" {
+            (MAX_SPEECH_BODY, None)
         } else {
-            MAX_TRANSCRIPTION_BODY
+            (MAX_TRANSCRIPTION_BODY, Some(RECOGNITION))
         };
         Some(Self {
             api,
@@ -121,6 +129,7 @@ impl<'a> Post<'a> {
             line: Vec::new(),
             limit,
             announced: remaining,
+            patience,
         })
     }
 
@@ -169,6 +178,8 @@ impl<'a> Post<'a> {
         // and when the runner last sent part of a response it has started.
         let mut uploaded = Instant::now();
         let mut replied = None;
+        // When the runner had the whole request.
+        let mut sent = None;
         // The first failed write to the runner and when it happened. Nothing more is sent.
         let mut refused: Option<(io::Error, Instant)> = None;
         loop {
@@ -214,6 +225,9 @@ impl<'a> Post<'a> {
                 refused = Some((error, Instant::now()));
             }
             self.output.clear();
+            if refused.is_none() && self.complete() {
+                sent.get_or_insert_with(Instant::now);
+            }
             let reply = match receive(&mut runner, &mut buffer) {
                 Ok(Some(reply)) => reply,
                 // Closing with unread request bytes can reset the runner connection.
@@ -265,6 +279,12 @@ impl<'a> Post<'a> {
             } else if !self.complete() && uploaded.elapsed() > UPLOAD_IDLE {
                 client.head.clear();
                 return Ok(End::UploadTimeout);
+            } else if let (Some(sent), Some(patience)) = (sent, self.patience)
+                && sent.elapsed() > patience
+            {
+                // Closing the connection tells the runner that nobody waits for the result.
+                client.head.clear();
+                return Ok(End::RunnerTimeout);
             }
         }
     }
