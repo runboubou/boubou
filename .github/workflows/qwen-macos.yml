@@ -1,7 +1,7 @@
 name: Qwen Mac runtime
 
-# The packages as a release builds them, with real models. A release checks the two guided profiles and every
-# profile whose own model files changed since the last release. A manual run checks every profile, or only the
+# The packages as a release builds them, with real models. A release checks the two common profiles and every
+# listed profile whose own model files changed since the last release. A manual run checks every profile, or only the
 # standalone APIs it selects. The run's summary says what ran.
 on:
   # Without models: a merge that changes the runner or a Rust dependency renews what pull requests reuse.
@@ -41,7 +41,7 @@ on:
         type: string
         default: ''
       all_profiles:
-        description: Realtime profiles - check all, not only the two guided ones. Skipped if a box below is ticked
+        description: Realtime profiles - check all, not only the two common ones. Skipped if a box below is ticked
         type: boolean
         default: true
       whisper_only:
@@ -250,9 +250,10 @@ jobs:
       - name: Choose profiles
         id: profiles
         env:
-          ALL: ${{ inputs.all_profiles == true }}
+          # A pull request only tries the choice. It loads none of them.
+          ALL: ${{ inputs.all_profiles == true || github.event_name == 'pull_request' }}
         run: |
-          # The model files that only this profile uses, not the guided ones.
+          # The model files that only this profile uses, not the common ones.
           own_files() {
             jq -r --arg id "$2" '.[] | select(.profiles | index($id)
               and (index("qwen3-tts:0.6b-customvoice") or index("pocket-tts:english_2026-10") | not))

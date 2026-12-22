@@ -1,7 +1,7 @@
 name: Release
 
 # Pushing a v<version> tag (maintainers only) releases that version. It builds the
-# new package, checks it with the two guided voices and the models that changed
+# new package, checks it with the two common voices and the models that changed
 # since the last release, publishes that exact tarball, then waits until npm serves it.
 # A Qwen runner whose sources changed is built and
 # published as a GitHub release asset. Otherwise the package keeps the runner
@@ -52,7 +52,7 @@ jobs:
           set -euo pipefail
           last=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')
           git fetch --quiet --depth=1 origin tag "$last"
-          if git diff --exit-code --stat "$last" HEAD -- src/assets.rs src/assets/stream.rs src/backend.rs \
+          if git diff --exit-code --stat "$last" HEAD -- src/assets.rs src/assets src/backend.rs src/backend \
             src/liquid.rs src/profiles.rs src/realtime.rs .github/workflows/liquid-macos.yml; then
             echo "needed=false" >> "$GITHUB_OUTPUT"
           else

@@ -86,17 +86,21 @@ build() {
   cat "$work/missing"
   test ! -s "$work/missing"
 
-  # `pull` installs the runner before the models. A copy that is here already must be the same, file for file.
+  # The runner as `pull` installs it. A copy that is here already must be the same, file for file.
   if ! installed; then
     rm -rf "$(runtime)"
     mkdir -p "$(runtime)/installed"
     tar -xzf "$work/qwen/runner.tar.gz" -C "$(runtime)/installed"
-    installed
+    installed || { echo "::error::The runner does not match its manifest"; exit 1; }
   fi
 }
 
 voices() {
   explain
+  # Here `pull` installs the runner itself, from the archive.
+  rm -rf "$(runtime)"
+  mkdir -p "$(runtime)"
+  cp -c "$work/qwen/runner.tar.gz" "$(runtime)/"
   # Later pulls must reuse, never rewrite, files the first profile downloaded.
   pull "${profiles[0]}"
   model_files > "$work/before"
