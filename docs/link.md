@@ -98,7 +98,7 @@ The app and BouBou exchange `status` with the common `ack` and the following fie
 | Sender | Fields |
 | --- | --- |
 | App | `gen`, `paused` (boolean), `state` and `offered`. A negotiated v2 session can add a [speech review](#answer-a-question-from-the-app). |
-| BouBou | `b` and `mode`, one of `idle`, `listening`, `thinking` or `speaking` |
+| BouBou | `b` and `mode`, one of `idle`, `listening`, `thinking` or `speaking`. A negotiated v2 session can add [`mic`](#show-when-the-microphone-is-ready) while the talk key is held. |
 
 After each successful `welcome`, send current state and offers in a `status` that acknowledges it. BouBou queues a `status` on the tick that reads the first such unpaused update, even with no offers, and schedules the next periodic heartbeat for one second later. A typed turn carries its own state and offers.
 
@@ -223,6 +223,25 @@ Start over after every `welcome`, after a pause, when `voice` turns on and in a 
 
 Never report a key that merely stays down. An app can keep seeing it down after it was released in an overlay. A `key` does not replace `status`.
 
+#### Show when the microphone is ready
+
+The first press can open the microphone, and some headsets lose audio while they start. To tell the player when to speak, add `"mic_state":true` next to `"talk_key":true` in the `hello`. The `welcome` confirms it together with `talk_key`. Without the confirmation, no `mic` follows.
+
+While a reported press is held, BouBou's `status` then has `mic`. Its `key` is the `s` of your `key` message for that press.
+
+```json
+{"v":2,"e":"k3h9x0qa","s":52,"t":"status","b":"m2p7r4tz","ack":41,"mode":"listening","mic":{"key":41,"state":"ready"}}
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `preparing` | The microphone is opening, or audio went missing. Ask the player to wait. |
+| `ready` | Audio arrives without gaps. Ask the player to speak. |
+
+BouBou writes a new `status` when the state changes. `ready` can go back to `preparing`. `mic` is absent once the press ends, is dropped or loses its permission, and that `key` never returns. Ignore a `key` other than that of your latest press. If the player lets go before `ready`, say once that the microphone was not ready yet.
+
+`mode` keeps its meaning and does not say whether the microphone is ready.
+
 ## Isolated text
 
 Send an `ask` with a fresh non-empty string `id` and non-empty strings `instructions` and `input`. The app supplies all the information the request needs. For example, the following lines show a request and the corresponding element of the return array.
@@ -272,7 +291,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | `state` | A separate user `input_text` starting with `[context, not said by the user]` followed by the JSON object or [app text](#decision-turns) |
 | `turn.input` or held speech | A user `message` with `input_text`, or input audio |
 | v2 `hello.app_reply` | The private link verifies `audio.input.turn_detection.create_response:false` before confirming support. When the app hands a spoken question back, BouBou sends `response.create` in the same conversation. |
-| v2 `hello.talk_key` and `key` | Mailbox only |
+| v2 `hello.talk_key`, `hello.mic_state`, `key` and `status.mic` | Mailbox only |
 | `event` | A separate user item starting with `[event, not said by the user]`, then the kind, JSON facts or [app text](#decision-turns) and optional `(call ID)`. For generated replies, request a response with `tools:[]` and `tool_choice:"none"`. To let [decision turns](#decision-turns) choose an action, put the offered functions in `session.tools` and request the response without overrides. The mailbox handles `event.reply` through local voice playback. |
 | `say` | `response.output_audio_transcript.delta` or `response.output_text.delta`, with audio in `response.output_audio.delta` |
 | `act` and `result` | Collect `response.function_call_arguments.done`. Wait for a successful `response.done` before acting. Send a `function_call_output` item with the original `call_id`. For a `done` or `failed` follow-up, use the same response overrides as for an event. |

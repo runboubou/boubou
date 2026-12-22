@@ -1809,8 +1809,17 @@ pub(crate) struct DesktopKeyFixture {
 
 impl DesktopKeyFixture {
     pub(crate) fn new() -> Self {
+        Self::asking(true)
+    }
+
+    fn asking(mic_state: bool) -> Self {
         let mailbox = Mailbox::new();
-        let (mut game, mut host, _) = connected_game(&mailbox, true, "projectzomboid");
+        let mut greeting = hello("k3h9x0qa");
+        greeting["game"] = json!("projectzomboid");
+        if mic_state {
+            greeting["mic_state"] = json!(true);
+        }
+        let (mut game, mut host, _) = connected_by(&mailbox, true, greeting);
         host.hangs = true;
         app(&mailbox, 2, [turn(4)]);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1849,6 +1858,116 @@ impl DesktopKeyFixture {
         );
         self.next_s += 1;
         self.game.tick_with(&mut self.host, false).unwrap();
+    }
+
+    /// Waits until the app reads this in BouBou's status, without another tick.
+    pub(crate) fn reads_mic(&self, wanted: Value) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mail = self.mailbox.host();
+            if let Some(status) = mail.iter().find(|m| m["t"] == "status")
+                && status["mic"] == wanted
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{wanted}: {mail:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Ticks once, with the next heartbeat still far away.
+    fn tick(&mut self) {
+        self.game.beat = Instant::now() + Duration::from_secs(60);
+        self.game.tick_with(&mut self.host, false).unwrap();
+    }
+
+    /// The app reports a press, and it is accepted.
+    fn held(&mut self) -> u64 {
+        let (_, earliest, press, _) = key_times(self.sample);
+        let s = self.next_s;
+        self.key(100, 400);
+        let claim = self.game.claim_talk_key(Some(earliest), press, None);
+        assert!(claim.is_some());
+        self.game.key_accepted();
+        s
+    }
+}
+
+#[test]
+fn an_app_reads_when_the_microphone_is_ready() {
+    let mut f = DesktopKeyFixture::new();
+    let key = f.held();
+    // The open can block for long, so this one does not wait for a tick.
+    f.game.mic_opening();
+    f.reads_mic(json!({"key": key, "state": "preparing"}));
+    for (steady, state) in [(true, "ready"), (false, "preparing"), (true, "ready")] {
+        f.game.show_mic(Some(steady));
+        f.tick();
+        f.reads_mic(json!({"key": key, "state": state}));
+    }
+    // A newer report changes nothing until its press is accepted.
+    let (_, earliest, press, _) = key_times(f.sample);
+    let newer = f.next_s;
+    f.key(100, 400);
+    assert!(f.game.claim_talk_key(Some(earliest), press, None).is_some());
+    f.game.show_mic(Some(false));
+    f.tick();
+    f.reads_mic(json!({"key": key, "state": "preparing"}));
+    f.game.key_accepted();
+    f.game.show_mic(Some(true));
+    f.tick();
+    f.reads_mic(json!({"key": newer, "state": "ready"}));
+    // Once over, a press never returns.
+    f.game.show_mic(None);
+    f.tick();
+    f.reads_mic(Value::Null);
+    f.game.show_mic(Some(true));
+    assert_eq!(f.game.link.epoch.as_ref().unwrap().mic, None);
+}
+
+#[test]
+fn a_pause_or_a_new_welcome_ends_the_microphone_state() {
+    for pause in [true, false] {
+        let mut f = DesktopKeyFixture::new();
+        let key = f.held();
+        f.game.show_mic(Some(true));
+        f.tick();
+        f.reads_mic(json!({"key": key, "state": "ready"}));
+        if pause {
+            let welcome = f.game.link.epoch.as_ref().unwrap().key_welcome.unwrap();
+            let mut paused = status("k3h9x0qa", f.next_s, welcome);
+            paused["paused"] = json!(true);
+            app(&f.mailbox, 2, [paused]);
+        } else {
+            f.game.offer_desktop_voice(|_| false);
+        }
+        f.tick();
+        f.reads_mic(Value::Null);
+        // The hold ends only after this tick.
+        assert!(f.game.take_key_reset());
+        f.game.show_mic(Some(true));
+        f.tick();
+        f.reads_mic(Value::Null);
+    }
+}
+
+#[test]
+fn only_an_app_that_asks_gets_the_microphone_state() {
+    for asks in [true, false] {
+        let mut f = DesktopKeyFixture::asking(asks);
+        let confirmed = |f: &DesktopKeyFixture| {
+            let welcome = &f.game.link.epoch.as_ref().unwrap().welcome;
+            (welcome.talk_key, welcome.mic_state)
+        };
+        assert_eq!(confirmed(&f), (Some(true), asks.then_some(true)));
+        f.held();
+        f.game.mic_opening();
+        assert_eq!(f.game.link.epoch.as_ref().unwrap().mic.is_some(), asks);
+        // Both go and come back together.
+        f.game.offer_desktop_voice(|_| false);
+        assert_eq!(confirmed(&f), (None, None));
+        f.game.offer_desktop_voice(|_| true);
+        assert_eq!(confirmed(&f), (Some(true), asks.then_some(true)));
     }
 }
 
@@ -1917,7 +2036,7 @@ fn desktop_key_barriers_invalidate_queued_and_claimed_reports() {
                     receipt.before += Duration::from_millis(500);
                     receipt.after += Duration::from_millis(500);
                     receipt.wall += Duration::from_millis(500);
-                    assert!(epoch.key_matcher.report(up, at, receipt));
+                    assert!(epoch.key_matcher.report(7, up, at, receipt));
                     f.game.tick_with(&mut f.host, false).unwrap();
                 }
                 _ => unreachable!(),
@@ -2195,7 +2314,7 @@ fn desktop_grant_lapse_fences_before_status_recovery() {
         assert!(
             epoch
                 .key_matcher
-                .report(wall_ms + 10, wall_ms + 30, sample(40))
+                .report(7, wall_ms + 10, wall_ms + 30, sample(40))
         );
         let grant =
             extension.map(|seconds| now - Duration::from_secs(2) + Duration::from_secs(seconds));
@@ -2237,7 +2356,7 @@ fn desktop_key_pause_resume_invalidates_queued_and_claimed_permission() {
     };
     let matcher = &mut game.link.epoch.as_mut().unwrap().key_matcher;
     assert!(matcher.arm(sample(0)));
-    assert!(matcher.report(wall_ms + 10, wall_ms + 30, sample(40)));
+    assert!(matcher.report(7, wall_ms + 10, wall_ms + 30, sample(40)));
     let press = base + Duration::from_millis(20);
 
     let mut paused = status("k3h9x0qa", 4, s);
@@ -2315,7 +2434,7 @@ fn desktop_post_io_clock_check_fences_claimed_permission_before_grant_expires() 
             after: sample.after + Duration::from_millis(450),
             wall: sample.wall + Duration::from_millis(450),
         };
-        assert!(epoch.key_matcher.report(up, at, receipt));
+        assert!(epoch.key_matcher.report(7, up, at, receipt));
         assert!(epoch.key_matcher.claim(earliest, press, None).is_some());
         assert!(game.talk_until().is_some());
 

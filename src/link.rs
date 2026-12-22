@@ -206,6 +206,12 @@ struct Epoch {
     key_welcome: Option<u64>,
     #[cfg(any(windows, test))]
     staged_key_sample: Option<desktop::key::Sample>,
+    /// The `s` of the key message behind the press that is held.
+    #[cfg(any(windows, test))]
+    mic_key: Option<u64>,
+    mic: Option<Mic>,
+    /// What the last status said of it.
+    told_mic: Option<Mic>,
     decision_gate: DecisionGate,
     /// The highest `s` handled from the game.
     handled: u64,
@@ -548,6 +554,7 @@ impl Link {
             review_offers: None,
             event_reply: None,
             talk_key: None,
+            mic_state: None,
             tool_choice: None,
         };
         let session = if let (
@@ -608,6 +615,10 @@ impl Link {
             key_welcome: None,
             #[cfg(any(windows, test))]
             staged_key_sample: None,
+            #[cfg(any(windows, test))]
+            mic_key: None,
+            mic: None,
+            told_mic: None,
             decision_gate: DecisionGate::Open,
             catalogue: hello
                 .tools
@@ -746,7 +757,7 @@ impl Link {
             Body::Key(key) => {
                 if epoch.key_eligible(now) {
                     if let Some(sample) = desktop::key::Sample::now() {
-                        epoch.key_matcher.report(key.up, key.at, sample);
+                        epoch.key_matcher.report(message.s, key.up, key.at, sample);
                         if !epoch.key_matcher.armed() {
                             epoch.hard_fence_key();
                         }
@@ -864,10 +875,12 @@ impl Link {
         } else {
             Mode::Idle
         };
+        epoch.told_mic = epoch.mic;
         epoch.queue(Body::Status(Status {
             ack: epoch.handled,
             b: Some(self.b.clone()),
             mode: Some(mode),
+            mic: epoch.mic,
             r#gen: None,
             paused: None,
             state: None,
@@ -1116,12 +1129,20 @@ impl Epoch {
             .any(|receipt| receipt.kind == Write::Decision)
     }
 
+    /// A desktop welcome offers held speech only together with the key reports it needs.
+    #[cfg(any(windows, test))]
+    fn confirm_talk_key(&mut self, voice: bool) {
+        self.welcome.talk_key = voice.then_some(true);
+        self.welcome.mic_state = self.hello.mic_state.filter(|_| voice);
+    }
+
     fn confirm(&mut self, strategy: DecisionStatus) {
         // One welcome says both. Two would make the app acknowledge twice before it may act.
         #[cfg(any(windows, test))]
         if self.voice_waits && !self.deciding() {
             self.voice_waits = false;
-            (self.welcome.voice, self.welcome.talk_key) = (Some(true), Some(true));
+            self.welcome.voice = Some(true);
+            self.confirm_talk_key(true);
         }
         self.welcome.decision_model = Some(strategy);
         self.welcome.decision_turns = self
@@ -2963,7 +2984,7 @@ impl Game {
         }
         epoch.welcome.voice = Some(voice);
         if desktop {
-            epoch.welcome.talk_key = voice.then_some(true);
+            epoch.confirm_talk_key(voice);
         }
         // A welcome held back for a paused game would still say the opposite.
         let held = epoch
@@ -3075,6 +3096,50 @@ impl Game {
         Ok(())
     }
 
+    /// The press that claimed the last key report is accepted. Later states of the microphone
+    /// are about it.
+    #[cfg(any(windows, test))]
+    pub(crate) fn key_accepted(&mut self) {
+        if let Some(epoch) = &mut self.link.epoch {
+            let claimed = epoch.key_matcher.take_claimed();
+            epoch.mic_key = claimed.filter(|_| epoch.welcome.mic_state == Some(true));
+        }
+    }
+
+    /// Whether the microphone delivers audio during the press that is held, or `None` once it is
+    /// over. The next tick tells the app of a change.
+    #[cfg(any(windows, test))]
+    pub(crate) fn show_mic(&mut self, steady: Option<bool>) {
+        let Some(epoch) = &mut self.link.epoch else {
+            return;
+        };
+        if steady.is_none() {
+            epoch.mic_key = None;
+        }
+        epoch.mic = epoch.mic_key.zip(steady).map(|(key, steady)| Mic {
+            key,
+            state: if steady {
+                MicState::Ready
+            } else {
+                MicState::Preparing
+            },
+        });
+    }
+
+    /// Tells the app at once that its microphone opens, which can hold up the next tick.
+    #[cfg(any(windows, test))]
+    pub(crate) fn mic_opening(&mut self) {
+        self.show_mic(Some(false));
+        let link = &mut self.link;
+        if self.mailbox.is_some() && link.epoch.as_ref().is_some_and(|epoch| epoch.mic.is_some()) {
+            // The press has stopped any reply, and nothing listens yet.
+            link.heartbeat(false, false);
+            let now = Instant::now();
+            self.beat = now + HEARTBEAT;
+            publish_current(&self.writer, link, now);
+        }
+    }
+
     /// The held audio went to the runner.
     pub fn spoken(&mut self, now: Instant) {
         self.link.spoken(now);
@@ -3183,7 +3248,15 @@ impl Game {
             .epoch
             .as_mut()
             .is_some_and(|epoch| epoch.take_ready_status(now));
-        if first_status || now >= self.beat {
+        let mic_changed = link.epoch.as_mut().is_some_and(|epoch| {
+            // The caller drops the hold after this.
+            #[cfg(any(windows, test))]
+            if epoch.key_matcher.invalidated() {
+                (epoch.mic_key, epoch.mic) = (None, None);
+            }
+            epoch.mic != epoch.told_mic
+        });
+        if first_status || mic_changed || now >= self.beat {
             link.heartbeat(host.playing(), held);
             self.beat = now + HEARTBEAT;
         }

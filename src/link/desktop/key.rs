@@ -88,6 +88,8 @@ fn shift(at: Instant, nanos: i128) -> Option<Instant> {
 
 #[derive(Clone, Copy)]
 struct Report {
+    /// The `s` of the app's message.
+    s: u64,
     up: (Instant, Instant),
     at: (Instant, Instant),
     received: Instant,
@@ -100,6 +102,8 @@ pub(crate) struct Matcher {
     last: Option<Sample>,
     cutoff: Option<Instant>,
     reports: VecDeque<Report>,
+    /// The `s` of the last report claimed, until it is taken.
+    claimed: Option<u64>,
     invalidated: bool,
 }
 
@@ -110,6 +114,7 @@ impl Matcher {
             last: None,
             cutoff: None,
             reports: VecDeque::new(),
+            claimed: None,
             invalidated: false,
         }
     }
@@ -123,7 +128,17 @@ impl Matcher {
         self.last = None;
         self.cutoff = None;
         self.reports.clear();
+        self.claimed = None;
         self.invalidated = true;
+    }
+
+    pub(crate) fn invalidated(&self) -> bool {
+        self.invalidated
+    }
+
+    /// The `s` of the report that the accepted press claimed.
+    pub(crate) fn take_claimed(&mut self) -> Option<u64> {
+        self.claimed.take()
     }
 
     /// Sticky until read, including failures after a report has been claimed.
@@ -177,7 +192,7 @@ impl Matcher {
     }
 
     /// Sequence replay is filtered by the epoch before calling this method.
-    pub(crate) fn report(&mut self, up: u64, at: u64, receipt: Sample) -> bool {
+    pub(crate) fn report(&mut self, s: u64, up: u64, at: u64, receipt: Sample) -> bool {
         if !self.check(receipt) {
             return false;
         }
@@ -200,6 +215,7 @@ impl Matcher {
             return false;
         }
         self.reports.push_back(Report {
+            s,
             up,
             at,
             received: receipt.after,
@@ -235,7 +251,9 @@ impl Matcher {
                 found = Some(index);
             }
         }
-        self.reports.remove(found?).map(|report| report.at.1)
+        let report = self.reports.remove(found?)?;
+        self.claimed = Some(report.s);
+        Some(report.at.1)
     }
 }
 
@@ -260,14 +278,14 @@ mod tests {
         let base = Instant::now();
         let mut m = Matcher::new();
         assert!(m.arm(sample(base, 0)));
-        assert!(m.report(stamp(5), stamp(510), sample(base, 520)));
+        assert!(m.report(7, stamp(5), stamp(510), sample(base, 520)));
         let press = base + Duration::from_millis(12);
         assert_eq!(
             m.claim(press, press, None),
             Some(press + Duration::from_millis(500))
         );
         assert_eq!(m.claim(press, press, None), None);
-        assert!(m.report(stamp(5), stamp(510), sample(base, 520)));
+        assert!(m.report(7, stamp(5), stamp(510), sample(base, 520)));
         assert_eq!(m.claim(press - Duration::from_nanos(1), press, None), None);
     }
 
@@ -276,8 +294,8 @@ mod tests {
         let base = Instant::now();
         let mut m = Matcher::new();
         assert!(m.arm(sample(base, 0)));
-        assert!(m.report(stamp(10), stamp(642), sample(base, 650)));
-        assert!(m.report(stamp(700), stamp(800), sample(base, 810)));
+        assert!(m.report(7, stamp(10), stamp(642), sample(base, 650)));
+        assert!(m.report(7, stamp(700), stamp(800), sample(base, 810)));
         let p = base + Duration::from_millis(400);
         assert_eq!(m.claim(p, p, Some(base + Duration::from_millis(9))), None);
         assert!(m.claim(p, p, None).is_some());
@@ -297,7 +315,7 @@ mod tests {
             (stamp(2), u64::MAX),
             (stamp(2), stamp(100)),
         ] {
-            assert!(!m.report(up, at, sample(base, 10)));
+            assert!(!m.report(7, up, at, sample(base, 10)));
         }
         assert!(!m.check(Sample {
             wall: Duration::from_millis(1),
@@ -341,7 +359,7 @@ mod tests {
             // The wall clock is 18 ms off by now, and a report still maps to the right press.
             let game = |ms| stamp(HOUR + ms).saturating_add_signed(sign * 18);
             let receipt = gained(base, HOUR + 60, sign * 18_000);
-            assert!(m.report(game(10), game(40), receipt));
+            assert!(m.report(7, game(10), game(40), receipt));
             let press = |ms| base + Duration::from_millis(HOUR + ms);
             assert!(m.claim(press(8), press(8), None).is_none());
             assert!(m.claim(press(42), press(42), None).is_none());
@@ -371,7 +389,7 @@ mod tests {
         let base = Instant::now();
         let mut m = Matcher::new();
         assert!(m.arm(sample(base, 0)));
-        assert!(m.report(stamp(500), stamp(520), sample(base, 530)));
+        assert!(m.report(7, stamp(500), stamp(520), sample(base, 530)));
         assert!(m.check(gained(base, 1_400, 200)));
         assert_eq!(m.anchor.unwrap().wall, sample(base, 0).wall);
         assert!(m.check(gained(base, 1_600, 200)));
@@ -395,7 +413,7 @@ mod tests {
         let base = Instant::now();
         let mut m = Matcher::new();
         assert!(m.arm(sample(base, 0)));
-        assert!(m.report(stamp(10), stamp(300), sample(base, 750)));
+        assert!(m.report(7, stamp(10), stamp(300), sample(base, 750)));
         let p = base + Duration::from_millis(100);
         assert!(
             m.claim(p, base + Duration::from_millis(300), None)
@@ -414,7 +432,7 @@ mod tests {
         let base = Instant::now();
         let mut m = Matcher::new();
         assert!(m.arm(sample(base, 0)));
-        assert!(m.report(stamp(10), stamp(510), sample(base, 520)));
+        assert!(m.report(7, stamp(10), stamp(510), sample(base, 520)));
         let p = base + Duration::from_millis(11);
         assert!(m.claim(p, p, None).is_none());
         let p = base + Duration::from_millis(12);
@@ -437,18 +455,18 @@ mod tests {
         let base = Instant::now();
         let mut m = Matcher::new();
         assert!(m.arm(sample(base, 0)));
-        assert!(m.report(stamp(10), stamp(20), sample(base, 30)));
+        assert!(m.report(7, stamp(10), stamp(20), sample(base, 30)));
         assert!(m.check(sample(base, 1031)));
         let p = base + Duration::from_millis(15);
         assert!(m.claim(p, p, None).is_none());
         for _ in 0..LIMIT {
-            assert!(m.report(stamp(1100), stamp(1200), sample(base, 1210)));
+            assert!(m.report(7, stamp(1100), stamp(1200), sample(base, 1210)));
         }
-        assert!(!m.report(stamp(1100), stamp(1200), sample(base, 1210)));
+        assert!(!m.report(7, stamp(1100), stamp(1200), sample(base, 1210)));
         assert!(m.take_invalidated());
         assert!(m.arm(sample(base, 1300)));
         for _ in 0..2 {
-            assert!(m.report(stamp(1310), stamp(1320), sample(base, 1330)));
+            assert!(m.report(7, stamp(1310), stamp(1320), sample(base, 1330)));
         }
         let p = base + Duration::from_millis(1315);
         assert!(m.claim(p, p, None).is_none());
