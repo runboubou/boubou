@@ -5,6 +5,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.cargo/config.toml'
       - 'build.rs'
       - 'src/lib.rs'
       - 'src/bin/boubou/**'
@@ -43,6 +44,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.cargo/config.toml'
       - '.github/workflows/windows-host.yml'
   workflow_dispatch:
 
