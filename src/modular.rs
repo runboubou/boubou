@@ -728,14 +728,14 @@ fn start_private_pair(
     stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<Pair> {
     crate::check_cancel(stopped)?;
-    let mut speech = Server::start_speech(speech, patience, stopped)?;
+    let speech = Server::start_speech(speech, patience, stopped)?;
     crate::check_cancel(stopped)?;
-    let transcription =
-        Server::start_transcription_while(transcription, patience, stopped, || speech.check())?;
     let mut pair = Pair {
         speech,
-        transcription,
+        transcription: Server::begin_transcription(transcription)?,
     };
+    pair.transcription
+        .transcription_ready(patience, stopped, || pair.speech.check())?;
     crate::check_cancel(stopped)?;
     pair.speech.check()?;
     pair.transcription.check()?;
@@ -2515,20 +2515,15 @@ mod tests {
         result
     }
 
-    #[test]
-    fn speech_transcription_pair_starts_and_stops_both_private_listeners() -> Result<()> {
-        use std::net::TcpStream;
-        use std::sync::atomic::AtomicBool;
-        if crate::test_support::passed_alone() {
-            return Ok(());
-        }
-        let command = |path: &str| {
-            let mut command = Server::command("python3");
-            command.args([
-                "-I",
-                "-B",
-                "-c",
-                r#"
+    /// A private runner that takes 2 seconds to stop. It serves the API at `path`, or makes
+    /// the file `path` and keeps loading.
+    fn slow_to_stop(path: &str) -> Command {
+        let mut command = Server::command("python3");
+        command.args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
 import os, signal, socket, sys, time
 with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
     key = pipe.read()
@@ -2537,6 +2532,9 @@ def stop(*_):
     time.sleep(2)
     os._exit(0)
 signal.signal(signal.SIGTERM, stop)
+if not sys.argv[1].startswith("/v1/"):
+    open(sys.argv[1], "x").close()
+    time.sleep(30)
 listener.listen()
 while True:
     with listener.accept()[0] as peer:
@@ -2547,13 +2545,21 @@ while True:
         assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
         peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
 "#,
-                path,
-            ]);
-            command
-        };
+            path,
+        ]);
+        command
+    }
+
+    #[test]
+    fn speech_transcription_pair_starts_and_stops_both_private_listeners() -> Result<()> {
+        use std::net::TcpStream;
+        use std::sync::atomic::AtomicBool;
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
         let mut pair = start_private_pair(
-            command("/v1/audio/speech"),
-            command("/v1/audio/transcriptions"),
+            slow_to_stop("/v1/audio/speech"),
+            slow_to_stop("/v1/audio/transcriptions"),
             Duration::from_secs(5),
             &AtomicBool::new(false),
         )?;
@@ -2571,6 +2577,40 @@ while True:
             assert!(TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_stop_while_the_second_runner_loads_stops_both_at_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+        if crate::test_support::passed_alone() {
+            return;
+        }
+        let loading = env::temp_dir().join(format!("boubou-pair-loading-{}", std::process::id()));
+        let stopped = AtomicBool::new(false);
+        let (began, error) = std::thread::scope(|scope| {
+            let stop = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !loading.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                stopped.store(true, Ordering::SeqCst);
+                Instant::now()
+            });
+            let error = start_private_pair(
+                slow_to_stop("/v1/audio/speech"),
+                slow_to_stop(loading.to_str().unwrap()),
+                Duration::from_secs(10),
+                &stopped,
+            )
+            .err()
+            .expect("a stop must end the start");
+            (stop.join().unwrap(), error)
+        });
+        let took = began.elapsed().as_millis();
+        assert!(error.is::<crate::Cancelled>(), "{error}");
+        assert!((2000..3500).contains(&took), "{took} ms");
+        fs::remove_file(loading).unwrap();
     }
 
     #[test]
