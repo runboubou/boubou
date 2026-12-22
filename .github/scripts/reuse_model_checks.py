@@ -47,7 +47,7 @@ def successful(run, workflow, commit=None):
     # A pull request from a fork runs its own copy of the workflow, so its success proves nothing.
     return (run.get("conclusion") == "success" and run.get("status") == "completed"
             and run.get("path") == f".github/workflows/{workflow}"
-            and run["head_repository"]["id"] == run["repository"]["id"]
+            and (run["head_repository"] or {}).get("id") == run["repository"]["id"]
             and (commit is None or run.get("head_sha") == commit))
 
 

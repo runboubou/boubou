@@ -64,7 +64,7 @@ def ship_app(destination):
     """Place Boubou's own files beside a runner manifest, where `boubou` runs them."""
     for name in APP:
         if (HERE / name).is_dir():
-            shutil.copytree(HERE / name, destination / name)
+            shutil.copytree(HERE / name, destination / name, dirs_exist_ok=True)
         else:
             shutil.copy2(HERE / name, destination / name)
 

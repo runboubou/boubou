@@ -8,7 +8,7 @@ from unittest.mock import patch
 import reuse_model_checks as checks
 
 OWN = {"repository": {"id": 1}, "head_repository": {"id": 1}}
-FORK = {"head_repository": {"id": 2}}
+FORK, DELETED_FORK = {"head_repository": {"id": 2}}, {"head_repository": None}
 
 
 class RunnerReuseTests(unittest.TestCase):
@@ -36,7 +36,8 @@ class RunnerReuseTests(unittest.TestCase):
                "path": ".github/workflows/release.yml", "status": "completed", "conclusion": "success", **OWN}
         with patch.object(checks, "available"), patch.object(checks, "api") as api:
             for runs, expected in [([], False), ([run | {"conclusion": "failure"}], False),
-                                   ([run | {"head_sha": "b" * 40}], False), ([run | FORK], False), ([run], True)]:
+                                   ([run | {"head_sha": "b" * 40}], False), ([run | FORK], False),
+                                   ([run | DELETED_FORK, run], True)]:
                 api.return_value = {"workflow_runs": runs}
                 self.assertEqual(checks.published_release(build), expected)
 
