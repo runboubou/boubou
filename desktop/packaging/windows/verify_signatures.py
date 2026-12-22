@@ -3,9 +3,12 @@
 Policy schema 1: a nonempty `files` object keyed by exact slash-separated paths.
 Each file has a `role`, `owner` (`boubou` or `vendor`), and an ordered
 `signatures` list (primary, then secondaries). Each signature specifies the
-full Windows X.500 `publisher` (CN first), `issuer_sha256` (DER certificate),
-and required certificate `eku` OID. Vendor files require `upstream_sha256`
-for the complete upstream file. No signing identities are built in.
+full Windows X.500 `publisher` (CN first), a required certificate `eku` OID,
+and the SHA-256 of one DER certificate in the chain: `issuer_sha256` for vendor
+files, `root_sha256` for `boubou` files. Microsoft signs ours with an issuing
+certificate that can change between two signings, so the inventory records it
+and the policy does not. Vendor files require `upstream_sha256` for the
+complete upstream file. No signing identities are built in.
 
 Use a staging tree owned by the caller, with no concurrent producers. File
 handles deny write/delete sharing through inventory publication; the tree is
@@ -78,7 +81,9 @@ def read_policy(data):
                        if isinstance(entry, dict) and entry.get("owner") == "vendor"
                        else ("role", "owner", "signatures"), name)
         checked_text(entry["role"], f"{name} role")
+        anchor = "root_sha256"
         if entry["owner"] == "vendor":
+            anchor = "issuer_sha256"
             checked_text(entry["upstream_sha256"], f"{name} upstream SHA-256", SHA256)
         elif entry["owner"] != "boubou":
             raise ValueError(f"{name}: expected owner boubou or vendor")
@@ -86,9 +91,9 @@ def read_policy(data):
         if not isinstance(signatures, list) or not signatures:
             raise ValueError(f"{name}: expected at least the primary signature identity")
         for signature in signatures:
-            checked_object(signature, ("publisher", "issuer_sha256", "eku"), f"{name} signature")
+            checked_object(signature, ("publisher", anchor, "eku"), f"{name} signature")
             checked_text(signature["publisher"], f"{name} publisher")
-            checked_text(signature["issuer_sha256"], f"{name} issuing certificate SHA-256", SHA256)
+            checked_text(signature[anchor], f"{name} {anchor}", SHA256)
             checked_text(signature["eku"], f"{name} profile EKU", OID)
     return files
 
