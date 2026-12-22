@@ -1101,40 +1101,33 @@ def _order_preparations(dispatch):
         while (entry := pending.get(key)) is not None:
             if not connected(entry):
                 return
-            kind = raw.get("type")
-            cancel = None
+            kind, reservation = raw.get("type"), entry.reservation
             if kind == "response.cancel":
                 try:
                     cancel = ResponseCancelEvent.model_validate(raw)
                 except ValueError:
                     pass
-            # One extra slot lets the reader signal a cancellation at the normal cap.
-            if len(entry.waiting) >= (5 if cancel is not None else 4):
-                await asyncio.shield(entry.task)
-                if not connected(entry) and pending.get(key) is not None:
+                else:
+                    # Act before the waiting events. Behind them, it could stop a request sent after it.
+                    # An unadmitted create has no ID; the SDK ignores supplied IDs.
+                    if reservation is not None and (reservation.admitted or cancel.response_id is None):
+                        if isinstance(reservation, _Preparation):
+                            reservation.abandoned.set()
+                        else:
+                            reservation.withdrawn = True
+                        entry.reservation = None
+                    if entry.state.in_response or entry.state.response_pending:
+                        await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
                     return
+            if len(entry.waiting) >= 4:
+                entry.room.clear()
+                await entry.room.wait()
                 if not _connection_current(unit, session_id, transport, entry.owner, entry.state):
                     return
                 continue
 
             item = SimpleNamespace(raw=raw, action=None, withdrawn=False, admitted=False)
-            reservation = entry.reservation
-            if cancel is not None and reservation is not None:
-                if reservation.admitted:
-                    # The SDK owns an admitted response, including its creation barrier.
-                    if not entry.waiting:
-                        return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-                elif cancel.response_id is None:
-                    if isinstance(reservation, _Preparation):
-                        reservation.abandoned.set()
-                    else:
-                        reservation.withdrawn = True
-                    entry.reservation = None
-                    item.action = "skip"
-                else:
-                    # An unadmitted create has no ID; the SDK ignores supplied IDs.
-                    item.action = "skip"
-            elif kind == "response.create":
+            if kind == "response.create":
                 try:
                     ResponseCreateEvent.model_validate(raw)
                 except ValueError:
@@ -1151,7 +1144,7 @@ def _order_preparations(dispatch):
         if not isinstance(operation, _Preparation):
             return operation
         state = unit.service._conns.get(session_id)
-        entry = SimpleNamespace(owner=operation.owner, state=state, waiting=deque(),
+        entry = SimpleNamespace(owner=operation.owner, state=state, waiting=deque(), room=asyncio.Event(),
                                 reservation=operation, current=operation, task=None)
         pending[key] = entry
 
@@ -1159,6 +1152,7 @@ def _order_preparations(dispatch):
             if entry.current is not None:
                 entry.current.abandoned.set()
             entry.waiting.clear()
+            entry.room.set()
             if pending.get(key) is entry:
                 del pending[key]
                 if entry.owner is not None:
@@ -1186,7 +1180,8 @@ def _order_preparations(dispatch):
                     if not connected(entry) or not entry.waiting:
                         return
                     item = entry.waiting.popleft()
-                    if item.withdrawn or item.action == "skip":
+                    entry.room.set()
+                    if item.withdrawn:
                         current = None
                         continue
                     if item.action == "overlap":

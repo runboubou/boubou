@@ -1857,6 +1857,70 @@ class Context(Fixture):
 
                 asyncio.run(scenario())
 
+    def test_a_cancel_after_five_updates_does_not_wait_for_their_counts(self):
+        import asyncio
+        from queue import Queue
+        from threading import Event
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.1, 0)
+        self.connect("action", load=Mock(return_value=decider))
+        self.unit.output_queue, self.unit.text_output_queue = Queue(), Queue()
+        self.unit.response_playing = Event()
+        self.wire.discard_pending_audio = Mock()
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "tools": [], "decision_model": "enabled"})
+        tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
+        release, original = Event(), self.model.client.count_tokens
+
+        def count(**body):
+            if "Setting 1" in json.dumps(body):
+                release.wait(4)
+            return original(**body)
+
+        def emitted():
+            return [event for call in self.wire.send_events.await_args_list for event in call.args[0]]
+
+        async def scenario():
+            async def dispatch(kind, **fields):
+                await self.route(self.unit, self.session, {"type": kind, "event_id": "client", **fields}, self.wire)
+
+            async def app():
+                await dispatch("response.create", response={
+                    "input": [self.user("Old input")], "tools": [tool], "output_modalities": ["text"]})
+                for number in range(1, 6):
+                    await dispatch("session.update", session={
+                        "type": "realtime", "instructions": f"Setting {number}"})
+                await dispatch("response.cancel")
+                await dispatch("response.create", response={
+                    "input": [self.user("Fresh input")], "tools": [], "output_modalities": ["text"]})
+
+            self.wire.reset_mock()
+            with patch.object(self.model.client, "count_tokens", side_effect=count):
+                try:
+                    sending = asyncio.create_task(app())
+                    async with asyncio.timeout(3):
+                        while len(emitted()) < 2:
+                            await asyncio.sleep(0.01)
+                    created, done = emitted()
+                    self.assertEqual((created.type, done.type, done.response.status),
+                                     ("response.created", "response.done", "cancelled"))
+                    self.assertEqual(done.response.id, created.response.id)
+                    self.assertTrue(self.prompts.empty())
+                finally:
+                    release.set()
+                await sending
+                await asyncio.gather(*asyncio.all_tasks() - {asyncio.current_task()})
+            self.assertEqual([event.type for event in emitted()[2:]],
+                             ["session.updated"] * 5 + ["response.created"])
+            self.assertEqual([event.session.instructions for event in emitted()[2:7]],
+                             [f"Setting {number}" for number in range(1, 6)])
+
+        asyncio.run(scenario())
+        self.assertEqual(self.events()[-1].response.status, "completed")
+        self.assertIn("Fresh input", json.dumps(self.posts("/v1/responses")[-1]))
+
     def test_cancel_during_scoring_does_not_create_a_response(self):
         self.check_preparation_ownership("score", "cancel")
 
