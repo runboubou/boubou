@@ -1674,11 +1674,16 @@ def check_mlx_limits(voice, handler, lookup):
             assert " ".join(spoken).split() == ["Echo"] * (words if audio else 0)
             if status == "incomplete":
                 assert done.status_details.reason == "max_output_tokens"
-                assert resume or replies() == before
-            if automatic and not resume:
-                assert replies() == before + (status == "completed")
-                if status == "incomplete":
+                assert replies() == before + resume
+                if resume:
+                    # The runner keeps the delivered words of a reply that it carried on.
+                    kept = config.chat.buffer[-1]
+                    assert kept.role == "assistant" and kept.status == "incomplete"
+                    assert kept.content[0].text.split() == ["Echo"] * words
+                elif automatic:
                     assert config.chat.buffer[-1].content[0].text == "Say something."
+            elif automatic:
+                assert replies() == before + 1
             if mode == "overflow":
                 assert done.status_details.error.type == "input_too_long"
                 assert not done.output

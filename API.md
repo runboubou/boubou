@@ -349,7 +349,7 @@ With the packaged Linux language model, the voice runner checks `session.update`
 
 An ordinary reply stops at that `max_output_tokens`. Without a number, it can use the rest of the context. A reply that reaches the limit or fills the context ends with status `incomplete` and `max_output_tokens` in `status_details.reason`, even if it ended by itself on the last token. It starts no function call.
 
-On every platform, a reply that ends as `incomplete` stays out of the conversation but the user's message stays, so an app that wants to move on can delete that message with `conversation.item.delete`.
+On every platform, a reply that ends as `incomplete` stays out of the conversation but the user's message stays, so an app that wants to move on can delete that message with `conversation.item.delete`. There is one exception, on macOS with `turn_detection.min_interruption_words` above 0: if such a spoken reply was interrupted and then carried on, its delivered text stays as an assistant message with status `incomplete`.
 
 A `session.update` is checked only when it sets `instructions`, `tools`, `tool_choice`, `max_output_tokens`, `output_modalities` or `decision_model`.
 
