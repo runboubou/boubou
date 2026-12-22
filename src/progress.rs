@@ -713,18 +713,7 @@ mod tests {
     #[test]
     fn receiving_replaces_retry_even_when_the_standalone_label_is_unchanged() {
         // Isolate the process-global terminal owner from other parallel progress/download tests.
-        const CHILD: &str = "BOUBOU_PROGRESS_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "progress::tests::receiving_replaces_retry_even_when_the_standalone_label_is_unchanged"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
+        if crate::test_support::passed_alone() {
             return;
         }
         let mut state = fixture(false);

@@ -70,6 +70,11 @@ mod tests {
 
     #[test]
     fn one_writer_at_a_time_and_the_next_claims_after_it_ends() {
+        // A program that Windows starts gets no copy of the lock.
+        #[cfg(unix)]
+        if crate::test_support::passed_alone() {
+            return;
+        }
         let folder = Scratch::new("writer");
         let first = MailboxWriter::claim_in(&folder.0).unwrap();
         assert!(first.is_some());

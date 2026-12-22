@@ -2482,6 +2482,9 @@ mod tests {
     fn speech_transcription_pair_starts_and_stops_both_private_listeners() -> Result<()> {
         use std::net::TcpStream;
         use std::sync::atomic::AtomicBool;
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
         let command = |path: &str| {
             let mut command = Server::command("python3");
             command.args([
@@ -2530,6 +2533,9 @@ time.sleep(30)
     fn speech_transcription_second_failure_releases_first_listener() -> Result<()> {
         use std::net::TcpStream;
         use std::sync::atomic::AtomicBool;
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
         let dir = env::temp_dir().join(format!("boubou-pair-start-{}", std::process::id()));
         fs::create_dir(&dir)?;
         let result = (|| -> Result<()> {
@@ -2590,6 +2596,9 @@ time.sleep(30)
         use std::sync::atomic::AtomicBool;
         use std::time::Instant;
 
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
         let dir = env::temp_dir().join(format!("boubou-pair-peer-exit-{}", std::process::id()));
         fs::create_dir(&dir)?;
         let result = (|| -> Result<()> {
@@ -3401,27 +3410,42 @@ while True:
         assert_eq!(launches, 2);
     }
 
+    /// The first runner is killed, and the second one cannot take its place.
+    fn stays_unavailable(modes: &str) {
+        let launches = with_fake_runner(
+            modes,
+            |server, _| server.stop(),
+            |fake| {
+                fake.kill_runner();
+                fake.until("started again", || fake.starts().len() == 2);
+                fake.until("given up", || {
+                    assert_eq!(fake.state(), "unavailable");
+                    lock_is_free(fake.folder)
+                });
+                assert!(fake.transcribe("read").contains("runner_unavailable"));
+                fake.stop();
+            },
+        );
+        assert_eq!(launches, 2);
+    }
+
     #[test]
-    fn a_service_whose_runner_cannot_be_replaced_stays_unavailable() {
-        // It exits, never becomes ready, or never confirms that it is idle.
-        for mode in ["re", "rw", "rb"] {
-            let launches = with_fake_runner(
-                mode,
-                |server, _| server.stop(),
-                |fake| {
-                    fake.kill_runner();
-                    fake.until("started again", || fake.starts().len() == 2);
-                    fake.until("given up", || {
-                        assert_eq!(fake.state(), "unavailable", "{mode}");
-                        lock_is_free(fake.folder)
-                    });
-                    assert!(fake.transcribe("read").contains("runner_unavailable"));
-                    fake.stop();
-                },
-            );
-            assert_eq!(launches, 2, "{mode}");
-        }
-        // Nothing starts unless the old runner is known to be gone.
+    fn a_service_whose_new_runner_exits_stays_unavailable() {
+        stays_unavailable("re");
+    }
+
+    #[test]
+    fn a_service_whose_new_runner_never_becomes_ready_stays_unavailable() {
+        stays_unavailable("rw");
+    }
+
+    #[test]
+    fn a_service_whose_new_runner_never_confirms_that_it_is_idle_stays_unavailable() {
+        stays_unavailable("rb");
+    }
+
+    #[test]
+    fn nothing_starts_unless_the_old_runner_is_known_to_be_gone() {
         let failed = std::sync::atomic::AtomicBool::new(false);
         let launches = with_fake_runner(
             "rr",
@@ -3444,38 +3468,49 @@ while True:
         assert_eq!(launches, 1);
     }
 
-    #[test]
-    fn stopping_wins_over_replacing_the_runner() {
+    fn stopping_wins(modes: &str, starts: usize) {
         use std::{
             sync::atomic::Ordering::SeqCst,
             time::{Duration, Instant},
         };
-        // Before the new runner starts, while it loads, and while it is asked whether it is idle.
-        for (modes, starts) in [("rr", 1), ("rw", 2), ("rb", 2)] {
-            let mut began = None;
-            let launches = with_fake_runner(
-                modes,
-                |server, stopped| {
-                    server.stop()?;
-                    stopped.store(starts == 1, SeqCst);
-                    Ok(())
-                },
-                |fake| {
-                    fake.kill_runner();
-                    if starts == 2 {
-                        fake.until("started again", || fake.starts().len() == 2);
-                        // Long enough for the busy runner to be asked.
-                        std::thread::sleep(Duration::from_millis(400));
-                        fake.stop();
-                    }
-                    fake.until("stopped", || fake.stopped.load(SeqCst));
-                    began = Some(Instant::now());
-                },
-            );
-            assert_eq!(launches, starts, "{modes}");
-            // Well before loading gives up after eight seconds, or the idle check after four.
-            assert!(began.unwrap().elapsed() < Duration::from_secs(2), "{modes}");
-        }
+        let mut began = None;
+        let launches = with_fake_runner(
+            modes,
+            |server, stopped| {
+                server.stop()?;
+                stopped.store(starts == 1, SeqCst);
+                Ok(())
+            },
+            |fake| {
+                fake.kill_runner();
+                if starts == 2 {
+                    fake.until("started again", || fake.starts().len() == 2);
+                    // Long enough for the busy runner to be asked.
+                    std::thread::sleep(Duration::from_millis(400));
+                    fake.stop();
+                }
+                fake.until("stopped", || fake.stopped.load(SeqCst));
+                began = Some(Instant::now());
+            },
+        );
+        assert_eq!(launches, starts);
+        // Well before loading gives up after eight seconds, or the idle check after four.
+        assert!(began.unwrap().elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stopping_wins_before_the_new_runner_starts() {
+        stopping_wins("rr", 1);
+    }
+
+    #[test]
+    fn stopping_wins_while_the_new_runner_loads() {
+        stopping_wins("rw", 2);
+    }
+
+    #[test]
+    fn stopping_wins_while_the_new_runner_is_asked_whether_it_is_idle() {
+        stopping_wins("rb", 2);
     }
 
     #[test]

@@ -422,7 +422,7 @@ fn read_stream(mut reader: impl BufRead, mut emit: impl FnMut(Output) -> Result<
 mod tests {
     use super::*;
     use crate::profiles::LFM25;
-    use std::{fs, io, time::Instant};
+    use std::{fs, io, sync::atomic::AtomicU64, time::Instant};
 
     const END: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
 
@@ -542,13 +542,11 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "boubou-liquid-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
             Self(path)
@@ -634,6 +632,9 @@ http.server.HTTPServer(('127.0.0.1',port),Handler).serve_forever()
     #[cfg(unix)]
     #[test]
     fn phone_visits_reset_the_first_request_and_discard_partial_and_queued_audio() {
+        if crate::test_support::passed_alone() {
+            return;
+        }
         let fixture = Fixture::new();
         let assets = fixture.assets();
         let backend = Backend::start(&assets, &fixture.0, &AtomicBool::new(false)).unwrap();
@@ -679,6 +680,9 @@ http.server.HTTPServer(('127.0.0.1',port),Handler).serve_forever()
     #[cfg(unix)]
     #[test]
     fn owned_http_session_continues_resets_and_survives_interruption_without_stale_output() {
+        if crate::test_support::passed_alone() {
+            return;
+        }
         let fixture = Fixture::new();
         fixture.mode("complete");
         let assets = fixture.assets();

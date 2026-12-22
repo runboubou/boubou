@@ -1249,6 +1249,9 @@ fn a_transcription_without_a_result_in_time_ends_once() {
 
 #[test]
 fn stopping_admits_no_one_new_and_tells_waiting_requests_but_lets_the_runner_finish() {
+    if crate::test_support::passed_alone() {
+        return;
+    }
     let cache = cache();
     let runner = QueuedRunner::new();
     let (door, links) = loopback(&cache, offers(runner.address), false);

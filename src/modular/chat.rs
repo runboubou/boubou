@@ -1939,6 +1939,9 @@ for key in (None, 2**31, b"", b"a"*63, b"b"*65, b"x"*64, b"a"*64):
 
     #[test]
     fn the_startup_probe_uses_the_bound_port_and_a_new_key_each_launch() {
+        if crate::test_support::passed_alone() {
+            return;
+        }
         let mut previous = String::new();
         for _ in 0..2 {
             let mut command = Server::command("python3");
@@ -1995,6 +1998,9 @@ with listener.accept()[0] as probe, probe.makefile("rb") as request:
 
     #[test]
     fn a_runner_that_stops_after_startup_keeps_the_conversation_private() {
+        if crate::test_support::passed_alone() {
+            return;
+        }
         let mut command = Server::command("python3");
         command.args([
             "-I",

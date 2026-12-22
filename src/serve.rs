@@ -4466,6 +4466,8 @@ mod tests {
     fn audio_sent_before_the_conversation_was_ready_is_dropped() {
         let (door, link) = local();
         let mut page = plain(&link, key(&link)).unwrap();
+        // Like a browser. Otherwise the last frames can wait here for longer than the pause below.
+        page.get_ref().set_nodelay(true).unwrap();
         let frame =
             |sample: i16| tungstenite::Message::Binary(sample.to_le_bytes().repeat(320).into());
         // Two seconds of microphone pile up while the model prepares the conversation.
@@ -7051,6 +7053,9 @@ mod tests {
 
     #[test]
     fn stopping_boubou_discards_pending_approvals_without_waiting_for_a_key() {
+        if crate::test_support::passed_alone() {
+            return;
+        }
         let cache = cache();
         let (door, link) = lan(&cache, offers(model_server()), false);
         let mut robot = TcpStream::connect(address(&link)).unwrap();

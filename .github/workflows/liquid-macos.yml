@@ -22,6 +22,11 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0 # As in Quality, whose build cache this workflow reads.
+  # Every pull and every test hashes gigabytes of model files. Without optimization that takes 17 times longer.
+  FAST_HASH: profile.dev.package.sha2.opt-level=3
+
 concurrency:
   group: liquid-mac-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -39,17 +44,15 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Pinned files are verified by size and SHA-256 on every pull, so a cached copy is safe to reuse.
-      - name: Restore model files
-        id: models
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/Library/Caches/boubou
-          key: liquid-models-${{ hashFiles('src/profiles.rs') }}
+          shared-key: macos
+          save-if: false # Quality's Mac job does.
+      # The 4 GB of model files are not cached: restoring them takes longer than the download.
       - name: Download every Liquid profile
         run: |
           set -euo pipefail
-          cargo build --locked
+          cargo build --locked --config "$FAST_HASH"
+          cargo test --locked --config "$FAST_HASH" --lib --all-features --no-run & tests=$!
           for id in LFM3-Audio-2B LFM3-Omni-2B LFM2.5-Audio-1.5B; do
             # Downloads resume from the partial file, so a dropped connection only costs a retry.
             for attempt in 1 2 3; do
@@ -58,12 +61,7 @@ jobs:
               sleep $((attempt * 30))
             done
           done
-      - name: Save model files
-        if: steps.models.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/Library/Caches/boubou
-          key: ${{ steps.models.outputs.cache-primary-key }}
+          wait "$tests"
       - name: Real model conversations, offline
         run: |
           set -euo pipefail
@@ -76,7 +74,9 @@ jobs:
           # One test at a time: each one starts a model server that needs most of the runner's memory.
           # Hosted runners generate replies about 20 times slower than an Apple Silicon Mac, so the
           # 120-turn conversation and the 32K-token context renewal tests stay on a real Mac.
-          cargo test --locked --all-features -- --ignored --exact --test-threads=1 \
+          cargo test --locked --config "$FAST_HASH" --lib --all-features -- --ignored --exact --test-threads=1 \
             liquid::tests::official_models_handle_multiturn_cancellation_and_offline_restart \
             realtime::tests::liquid_backend_cancels_and_accepts_the_next_turn \
-            realtime::tests::capture_chunks_match_reference_input
+            realtime::tests::capture_chunks_match_reference_input | tee "$RUNNER_TEMP/tests.log"
+          # A renamed test must not pass by not running.
+          grep -q ' 3 passed' "$RUNNER_TEMP/tests.log"
