@@ -849,6 +849,32 @@ impl Options {
         self.headless
     }
 
+    /// The network address to serve besides loopback, if any. A service has one only when asked.
+    fn network(&self, headless: bool) -> Result<Option<Ipv4Addr>> {
+        if !headless {
+            return Ok(network_address().filter(|_| !self.local));
+        }
+        let found = network_address().filter(|_| self.lan);
+        ensure!(
+            found.is_some() || !self.lan,
+            "--lan found no private IPv4 address on Wi-Fi or Ethernet. Connect this computer \
+             to one first."
+        );
+        Ok(found)
+    }
+
+    /// Reports early what [`Door::open`] would refuse once the models are loaded: a missing
+    /// network address, a taken port or a bad key file. It keeps nothing: clients of a port held
+    /// while the models load would wait without an answer. It also makes no key.
+    pub fn check(&self, cache: &Path, headless: bool) -> Result<()> {
+        listen(self.port, self.network(headless)?)?;
+        // A folder that this user cannot enter hides whether it has a key. `key` reports that.
+        if !matches!(cache.join("serve/key").try_exists(), Ok(false)) {
+            key(cache, headless)?;
+        }
+        Ok(())
+    }
+
     /// Contacts no names service, as `--offline` promises no network.
     pub fn offline(mut self) -> Self {
         self.self_signed = true;
@@ -1207,17 +1233,7 @@ impl Door {
                     | Service::Speech(_)
                     | Service::SpeechTranscription { .. }
             );
-        let network = if headless {
-            let found = network_address().filter(|_| options.lan);
-            ensure!(
-                found.is_some() || !options.lan,
-                "--lan found no private IPv4 address on Wi-Fi or Ethernet. Connect this computer \
-                 to one first."
-            );
-            found
-        } else {
-            network_address().filter(|_| !options.local)
-        };
+        let network = options.network(headless)?;
         let profile = service.id();
         let (door, links) = Self::bind(
             options.port,
@@ -1297,18 +1313,7 @@ impl Door {
                     "Cannot prepare the HTTPS certificate. Delete the cache's serve folder and retry.",
                 )
             })?;
-        let listen = |address: Ipv4Addr| {
-            TcpListener::bind((address, port)).with_context(|| {
-                format!("Cannot listen on port {port}. Choose another with --port.")
-            })
-        };
-        let mut listener = listen(Ipv4Addr::LOCALHOST)?;
-        if network.is_some_and(|address| !address.is_loopback()) {
-            // Loopback came first because macOS lets every-address listeners share a port that
-            // another program holds on loopback, and the local link would then reach that program.
-            drop(listener);
-            listener = listen(Ipv4Addr::UNSPECIFIED)?;
-        }
+        let listener = listen(port, network)?;
         let port = listener.local_addr()?.port();
         let key = key(cache, headless)?;
         let named = network.zip(names.filter(|names| names.certificate().is_some()));
@@ -1712,6 +1717,22 @@ fn hold_until_free(folder: &Path) -> Result<File> {
     Ok(lock)
 }
 
+/// Listens on loopback, and on every other address too when there is a `network` to serve.
+fn listen(port: u16, network: Option<Ipv4Addr>) -> Result<TcpListener> {
+    let listen = |address: Ipv4Addr| {
+        TcpListener::bind((address, port))
+            .with_context(|| format!("Cannot listen on port {port}. Choose another with --port."))
+    };
+    let mut listener = listen(Ipv4Addr::LOCALHOST)?;
+    if network.is_some_and(|address| !address.is_loopback()) {
+        // Loopback came first because macOS lets every-address listeners share a port that
+        // another program holds on loopback, and the local link would then reach that program.
+        drop(listener);
+        listener = listen(Ipv4Addr::UNSPECIFIED)?;
+    }
+    Ok(listener)
+}
+
 /// An empty file that only its owner can read, also when it replaces one that others could.
 fn private(path: &Path) -> io::Result<File> {
     let mut options = fs::OpenOptions::new();
@@ -1725,13 +1746,40 @@ fn private(path: &Path) -> io::Result<File> {
 /// robot's settings keep working across starts. Deleting its file replaces it.
 fn key(cache: &Path, owner_only: bool) -> Result<String> {
     let folder = cache.join("serve");
-    let _held = hold(&folder)?;
+    let _held = hold(&folder).map_err(|error| {
+        // Such as a folder that one start with sudo made. Its key is fine, so keep it.
+        let denied = error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == ErrorKind::PermissionDenied);
+        if denied {
+            error.context(format!(
+                "Boubou cannot use the folder {}. Make sure the user running Boubou owns that \
+                 folder and everything in it, then retry.",
+                folder.display()
+            ))
+        } else {
+            error
+        }
+    })?;
     let stored = folder.join("key");
     let damaged = || {
         format!(
             "The key in {} is damaged. Delete that file and retry.",
             stored.display()
         )
+    };
+    let unreadable = |error: io::Error| {
+        // The key itself is fine, and apps may have saved it.
+        let step = if error.kind() == ErrorKind::PermissionDenied {
+            format!(
+                "Boubou cannot read the key in {}. Make sure the user running Boubou owns that \
+                 file and has read access to it, then retry.",
+                stored.display()
+            )
+        } else {
+            damaged()
+        };
+        anyhow::Error::new(error).context(step)
     };
     if !stored.exists() {
         let mut fresh = [0; 16];
@@ -1742,7 +1790,7 @@ fn key(cache: &Path, owner_only: bool) -> Result<String> {
     if owner_only {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&stored)
-            .with_context(damaged)?
+            .map_err(unreadable)?
             .permissions()
             .mode();
         ensure!(
@@ -1751,8 +1799,8 @@ fn key(cache: &Path, owner_only: bool) -> Result<String> {
             stored.display()
         );
     }
-    // Unreadable or not text is as damaged as the wrong length.
-    let key = fs::read(&stored).with_context(damaged)?;
+    // Something that is no file or not text is as damaged as the wrong length.
+    let key = fs::read(&stored).map_err(unreadable)?;
     let key = String::from_utf8_lossy(&key).trim().to_owned();
     if key.len() != 32 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!(damaged());
@@ -2172,7 +2220,7 @@ impl Refusal {
             Self::InvalidKey => (
                 "401 Unauthorized",
                 "invalid_api_key",
-                "Use the API key printed by boubou serve.",
+                "Use the API key from boubou serve. It prints the key or, as a service, the path of its key file.",
             ),
             Self::AmbiguousCredentials => (
                 "400 Bad Request",
@@ -3250,6 +3298,10 @@ mod tests {
             &format!("GET /v1/capabilities HTTP/1.1\r\nHost: {host}\r\n\r\n"),
         );
         api_refusal(&unauthenticated, 401, "invalid_api_key");
+        // A terminal shows the key, but a service only the path of its file.
+        assert!(
+            unauthenticated.contains("prints the key or, as a service, the path of its key file")
+        );
         let bad_framing = request(
             link,
             &format!(
@@ -4321,6 +4373,58 @@ mod tests {
             let error = super::key(&cache, owner_only).unwrap_err();
             assert!(format!("{error:#}").starts_with(&step), "{error:#}");
         }
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_key_file_without_read_access_is_not_called_damaged() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root can read every file.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let cache = cache();
+        let made = super::key(&cache, true).unwrap();
+        let stored = cache.join("serve/key");
+        fs::set_permissions(&stored, fs::Permissions::from_mode(0o000)).unwrap();
+        for owner_only in [false, true] {
+            let error = super::key(&cache, owner_only).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Boubou cannot read the key in {}. Make sure the user running Boubou owns \
+                     that file and has read access to it, then retry.",
+                    stored.display()
+                )
+            );
+        }
+        fs::set_permissions(&stored, fs::Permissions::from_mode(0o600)).unwrap();
+        // Another user can own the lock beside the key, or the whole folder. The early check
+        // reports both.
+        let folder = cache.join("serve");
+        let options = Options {
+            port: 0,
+            local: true,
+            require_key: false,
+            self_signed: true,
+            headless: true,
+            lan: false,
+            beside: Beside::ALL,
+        };
+        for (path, usual) in [(folder.join("lock"), 0o600), (folder.clone(), 0o700)] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            let error = options.check(&cache, true).unwrap_err();
+            fs::set_permissions(&path, fs::Permissions::from_mode(usual)).unwrap();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Boubou cannot use the folder {}. Make sure the user running Boubou owns \
+                     that folder and everything in it, then retry.",
+                    folder.display()
+                )
+            );
+        }
+        assert_eq!(super::key(&cache, true).unwrap(), made);
         fs::remove_dir_all(cache).unwrap();
     }
 

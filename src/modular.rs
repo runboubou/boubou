@@ -695,21 +695,51 @@ fn combined_commands(
     all(target_os = "linux", target_arch = "x86_64"),
     test
 ))]
+/// The runners of `--apis speech,transcription`. They stop at the same time, so that both fit in
+/// the time that a service manager allows.
+struct Pair {
+    speech: Server,
+    transcription: Server,
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    test
+))]
+impl Drop for Pair {
+    fn drop(&mut self) {
+        std::thread::scope(|scope| {
+            scope.spawn(|| self.speech.end());
+            self.transcription.end();
+        });
+    }
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    test
+))]
 fn start_private_pair(
     speech: Command,
     transcription: Command,
     patience: Duration,
     stopped: &std::sync::atomic::AtomicBool,
-) -> Result<(Server, Server)> {
+) -> Result<Pair> {
     crate::check_cancel(stopped)?;
-    let mut speech = Server::start_speech(speech, patience, stopped)?;
+    let speech = Server::start_speech(speech, patience, stopped)?;
     crate::check_cancel(stopped)?;
-    let mut transcription =
-        Server::start_transcription_while(transcription, patience, stopped, || speech.check())?;
+    let mut pair = Pair {
+        speech,
+        transcription: Server::begin_transcription(transcription)?,
+    };
+    pair.transcription
+        .transcription_ready(patience, stopped, || pair.speech.check())?;
     crate::check_cancel(stopped)?;
-    speech.check()?;
-    transcription.check()?;
-    Ok((speech, transcription))
+    pair.speech.check()?;
+    pair.transcription.check()?;
+    Ok(pair)
 }
 
 #[cfg(any(
@@ -721,7 +751,7 @@ fn start_speech_transcription(
     cache: &Path,
     offline: bool,
     stopped: &std::sync::atomic::AtomicBool,
-) -> Result<(Server, Server, crate::serve::TranscriptionBackend)> {
+) -> Result<(Pair, crate::serve::TranscriptionBackend)> {
     crate::check_cancel(stopped)?;
     let dir = release_dir()?;
     let host = runner(&dir)?.host;
@@ -752,9 +782,8 @@ fn start_speech_transcription(
         &paths,
         backend,
     )?;
-    let (speech, transcription) =
-        start_private_pair(speech, transcription, Duration::from_secs(300), stopped)?;
-    Ok((speech, transcription, backend))
+    let pair = start_private_pair(speech, transcription, Duration::from_secs(300), stopped)?;
+    Ok((pair, backend))
 }
 
 #[cfg(any(
@@ -767,8 +796,11 @@ pub(crate) fn serve_speech_transcription(
     options: &crate::serve::Options,
     stopped: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
-    let (mut speech, mut transcription, backend) =
-        start_speech_transcription(cache, offline, stopped)?;
+    let (mut pair, backend) = start_speech_transcription(cache, offline, stopped)?;
+    let Pair {
+        speech,
+        transcription,
+    } = &mut pair;
     let speech_api = speech.api(
         Some(speech_catalog()),
         crate::serve::Profile {
@@ -2483,24 +2515,26 @@ mod tests {
         result
     }
 
-    #[test]
-    fn speech_transcription_pair_starts_and_stops_both_private_listeners() -> Result<()> {
-        use std::net::TcpStream;
-        use std::sync::atomic::AtomicBool;
-        if crate::test_support::passed_alone() {
-            return Ok(());
-        }
-        let command = |path: &str| {
-            let mut command = Server::command("python3");
-            command.args([
-                "-I",
-                "-B",
-                "-c",
-                r#"
-import os, socket, sys, time
+    /// A private runner that takes 2 seconds to stop. It serves the API at `path`, or makes
+    /// the file `path` and keeps loading.
+    fn slow_to_stop(path: &str) -> Command {
+        let mut command = Server::command("python3");
+        command.args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+import os, signal, socket, sys, time
 with os.fdopen(int(os.environ.pop("BOUBOU_RUNNER_FD")), "rb") as pipe:
     key = pipe.read()
 listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
+def stop(*_):
+    time.sleep(2)
+    os._exit(0)
+signal.signal(signal.SIGTERM, stop)
+if not sys.argv[1].startswith("/v1/"):
+    open(sys.argv[1], "x").close()
+    time.sleep(30)
 listener.listen()
 while True:
     with listener.accept()[0] as peer:
@@ -2511,27 +2545,72 @@ while True:
         assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
         peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
 "#,
-                path,
-            ]);
-            command
-        };
-        let (mut speech, mut transcription) = start_private_pair(
-            command("/v1/audio/speech"),
-            command("/v1/audio/transcriptions"),
+            path,
+        ]);
+        command
+    }
+
+    #[test]
+    fn speech_transcription_pair_starts_and_stops_both_private_listeners() -> Result<()> {
+        use std::net::TcpStream;
+        use std::sync::atomic::AtomicBool;
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
+        let mut pair = start_private_pair(
+            slow_to_stop("/v1/audio/speech"),
+            slow_to_stop("/v1/audio/transcriptions"),
             Duration::from_secs(5),
             &AtomicBool::new(false),
         )?;
-        speech.check()?;
-        transcription.check()?;
-        let speech_address = speech.address;
-        let transcription_address = transcription.address;
+        pair.speech.check()?;
+        pair.transcription.check()?;
+        let speech_address = pair.speech.address;
+        let transcription_address = pair.transcription.address;
         assert_ne!(speech_address, transcription_address);
-        drop(speech);
-        drop(transcription);
+        // Each runner takes 2 seconds to stop, and both stop during the same two.
+        let began = std::time::Instant::now();
+        drop(pair);
+        let took = began.elapsed().as_millis();
+        assert!((2000..3500).contains(&took), "{took} ms");
         for address in [speech_address, transcription_address] {
             assert!(TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_stop_while_the_second_runner_loads_stops_both_at_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+        if crate::test_support::passed_alone() {
+            return;
+        }
+        let loading = env::temp_dir().join(format!("boubou-pair-loading-{}", std::process::id()));
+        let stopped = AtomicBool::new(false);
+        let (began, error) = std::thread::scope(|scope| {
+            let stop = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !loading.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                stopped.store(true, Ordering::SeqCst);
+                Instant::now()
+            });
+            let error = start_private_pair(
+                slow_to_stop("/v1/audio/speech"),
+                slow_to_stop(loading.to_str().unwrap()),
+                Duration::from_secs(10),
+                &stopped,
+            )
+            .err()
+            .expect("a stop must end the start");
+            (stop.join().unwrap(), error)
+        });
+        let took = began.elapsed().as_millis();
+        assert!(error.is::<crate::Cancelled>(), "{error}");
+        assert!((2000..3500).contains(&took), "{took} ms");
+        fs::remove_file(loading).unwrap();
     }
 
     #[test]

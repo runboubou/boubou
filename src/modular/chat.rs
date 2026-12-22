@@ -205,7 +205,6 @@ exec "$@" </dev/null
             LaunchMode::PositionalAddress,
             patience,
             stopped,
-            || Ok(()),
         )?;
         let session = Session::connect(
             stream,
@@ -222,12 +221,22 @@ exec "$@" </dev/null
         patience: Duration,
         stopped: &AtomicBool,
     ) -> Result<Self> {
-        Self::start_private(
+        Self::start_private(command, patience, stopped, PrivateApi::Transcription)
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        test
+    ))]
+    /// Starts a transcription runner without waiting for its models, so that its owner can already
+    /// stop it together with another runner. [`Self::transcription_ready`] waits for them.
+    pub(super) fn begin_transcription(mut command: Command) -> Result<Self> {
+        let channel = Channel::new(&mut command)?;
+        Self::begin(
             command,
-            patience,
-            stopped,
-            PrivateApi::Transcription,
-            || Ok(()),
+            Some(channel),
+            LaunchMode::Private(PrivateApi::Transcription),
         )
     }
 
@@ -236,19 +245,14 @@ exec "$@" </dev/null
         all(target_os = "linux", target_arch = "x86_64"),
         test
     ))]
-    pub(super) fn start_transcription_while(
-        command: Command,
+    pub(super) fn transcription_ready(
+        &mut self,
         patience: Duration,
         stopped: &AtomicBool,
         health: impl FnMut() -> Result<()>,
-    ) -> Result<Self> {
-        Self::start_private(
-            command,
-            patience,
-            stopped,
-            PrivateApi::Transcription,
-            health,
-        )
+    ) -> Result<()> {
+        let mode = LaunchMode::Private(PrivateApi::Transcription);
+        self.ready(mode, patience, stopped, health).map(|_| ())
     }
 
     #[allow(
@@ -260,7 +264,7 @@ exec "$@" </dev/null
         patience: Duration,
         stopped: &AtomicBool,
     ) -> Result<Self> {
-        Self::start_private(command, patience, stopped, PrivateApi::Speech, || Ok(()))
+        Self::start_private(command, patience, stopped, PrivateApi::Speech)
     }
 
     fn start_private(
@@ -268,7 +272,6 @@ exec "$@" </dev/null
         patience: Duration,
         stopped: &AtomicBool,
         api: PrivateApi,
-        health: impl FnMut() -> Result<()>,
     ) -> Result<Self> {
         let channel = Channel::new(&mut command)?;
         let (server, _) = Self::spawn(
@@ -277,7 +280,6 @@ exec "$@" </dev/null
             LaunchMode::Private(api),
             patience,
             stopped,
-            health,
         )?;
         Ok(server)
     }
@@ -329,20 +331,23 @@ exec "$@" </dev/null
             LaunchMode::PositionalAddress,
             patience,
             stopped,
-            || Ok(()),
         )
     }
 
     /// Starts the runner and waits until it listens, which it does once its models are loaded.
     fn spawn(
-        mut command: Command,
+        command: Command,
         channel: Option<Channel>,
         mode: LaunchMode,
         patience: Duration,
         stopped: &AtomicBool,
-        mut health: impl FnMut() -> Result<()>,
     ) -> Result<(Self, TcpStream)> {
-        let progress = crate::progress::Progress::new("Starting the local voice engine", None);
+        let mut server = Self::begin(command, channel, mode)?;
+        let stream = server.ready(mode, patience, stopped, || Ok(()))?;
+        Ok((server, stream))
+    }
+
+    fn begin(mut command: Command, channel: Option<Channel>, mode: LaunchMode) -> Result<Self> {
         let address = match &channel {
             Some(channel) => channel
                 .socket
@@ -387,7 +392,7 @@ exec "$@" </dev/null
                 })
             })
             .collect();
-        let mut server = Self {
+        Ok(Self {
             address,
             channel,
             child,
@@ -395,7 +400,18 @@ exec "$@" </dev/null
             readers,
             stopped: false,
             stuck: Arc::default(),
-        };
+        })
+    }
+
+    /// Waits until the runner listens. `health` can end the wait early.
+    fn ready(
+        &mut self,
+        mode: LaunchMode,
+        patience: Duration,
+        stopped: &AtomicBool,
+        mut health: impl FnMut() -> Result<()>,
+    ) -> Result<TcpStream> {
+        let progress = crate::progress::Progress::new("Starting the local voice engine", None);
         let deadline = Instant::now() + patience;
         progress.status(&format!(
             "Loading voice models{} (up to {}s)",
@@ -409,7 +425,7 @@ exec "$@" </dev/null
         loop {
             crate::check_cancel(stopped)?;
             health()?;
-            server.check()?;
+            self.check()?;
             // The port opens once the models are loaded.
             let probe_deadline = match mode {
                 LaunchMode::PositionalAddress => Instant::now() + Duration::from_millis(200),
@@ -418,7 +434,7 @@ exec "$@" </dev/null
                         Instant::now() < deadline,
                         "The modular voice runner did not become ready within {} seconds.{}",
                         patience.as_secs(),
-                        server.output()
+                        self.output()
                     );
                     deadline.min(Instant::now() + Duration::from_millis(200))
                 }
@@ -428,13 +444,13 @@ exec "$@" </dev/null
                 LaunchMode::Private(_) => probe_deadline.saturating_duration_since(Instant::now()),
             };
             if !remaining.is_zero()
-                && let Ok(stream) = TcpStream::connect_timeout(&address, remaining)
+                && let Ok(stream) = TcpStream::connect_timeout(&self.address, remaining)
             {
                 let ready = match mode {
                     LaunchMode::PositionalAddress => true,
                     LaunchMode::Private(api) => {
                         let probe = stream.try_clone()?;
-                        private_ready(probe, &server.channel()?.key, probe_deadline, api)
+                        private_ready(probe, &self.channel()?.key, probe_deadline, api)
                     }
                 };
                 if ready {
@@ -445,20 +461,20 @@ exec "$@" </dev/null
                             Instant::now() < deadline,
                             "The modular voice runner did not become ready within {} seconds.{}",
                             patience.as_secs(),
-                            server.output()
+                            self.output()
                         );
                     }
                     // Keep draining both pipes, but never collect speech or print it on a later failure.
-                    server.output.lock().expect("runner output lock").take();
+                    self.output.lock().expect("runner output lock").take();
                     progress.status("Models loaded");
-                    return Ok((server, stream));
+                    return Ok(stream);
                 }
             }
             ensure!(
                 Instant::now() < deadline,
                 "The modular voice runner did not become ready within {} seconds.{}",
                 patience.as_secs(),
-                server.output()
+                self.output()
             );
             thread::sleep(match mode {
                 LaunchMode::PositionalAddress => Duration::from_millis(200),
@@ -569,15 +585,20 @@ impl Server {
             thread::sleep(Duration::from_millis(10));
         }
     }
-}
 
-impl Drop for Server {
-    fn drop(&mut self) {
+    /// Stops a runner that was not stopped yet, and only prints a failure.
+    pub(super) fn end(&mut self) {
         if !self.stopped
             && let Err(error) = self.stop()
         {
             eprintln!("{error}\r");
         }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -1343,7 +1364,6 @@ time.sleep(20)
                 LaunchMode::PositionalAddress,
                 TIMEOUT * 2,
                 &AtomicBool::new(false),
-                || Ok(()),
             )
             .unwrap();
             let _ready = TcpStream::connect(std::env::var(OBSERVER).unwrap()).unwrap();
@@ -1978,7 +1998,6 @@ with listener.accept()[0] as probe, probe.makefile("rb") as request:
                 LaunchMode::PositionalAddress,
                 Duration::from_secs(10),
                 &stopped,
-                || Ok(()),
             )
             .unwrap();
             let error = Session::connect(
