@@ -27,7 +27,7 @@ use anyhow::{Result, bail, ensure};
 #[allow(unused_imports)] // Used only by the desktop app.
 pub(crate) use desktop_assistance::{Actions, ActionsOff, Status};
 #[cfg(windows)]
-pub(crate) use desktop_state::State;
+pub(crate) use desktop_state::{RESERVED, State};
 #[cfg(windows)]
 pub(crate) use desktop_trouble::{Trouble, VoiceOff};
 use held::Voice;
@@ -424,6 +424,7 @@ pub(crate) fn serve(
             return Ok(());
         }
         let lease = game.selected_lease();
+        RESERVED.store(game.holds(), Ordering::Release);
         let action = lifecycle.observe(
             lease.map(|(folder, _)| folder),
             lease.is_some_and(|(_, eligible)| eligible),

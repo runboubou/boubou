@@ -1,9 +1,24 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=native/audio.m");
     println!("cargo:rerun-if-changed=native/Info.plist");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    let system = env::var("CARGO_CFG_TARGET_OS").expect("Cargo sets CARGO_CFG_TARGET_OS");
+    if system == "windows" {
+        // Velopack's Setup for `boubou-setup` to carry. Only packaging has one.
+        println!("cargo:rerun-if-env-changed=BOUBOU_VELOPACK_SETUP");
+        let setup = env::var_os("BOUBOU_VELOPACK_SETUP").map_or_else(
+            || {
+                let none = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"))
+                    .join("no-velopack-setup");
+                fs::write(&none, []).expect("OUT_DIR is writable");
+                none
+            },
+            PathBuf::from,
+        );
+        println!("cargo:rustc-env=BOUBOU_VELOPACK_SETUP={}", setup.display());
+    }
+    if system != "macos" {
         return;
     }
 

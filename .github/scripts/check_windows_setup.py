@@ -1,0 +1,168 @@
+"""Install, update and recover the Windows desktop with BouBou Setup: it leaves a game alone, goes
+back when a version does not start, and finishes at the next sign-in after it was cut off."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging/windows"))
+import check_windows_desktop as smoke
+from check_windows_installer import APP, LOCAL_APP_DATA, PACKAGE, UNINSTALL, known_folder, require
+import pair
+import stage
+
+RECOVERY = "BouBouRecovery"
+# desktop/windows/setup.rs
+DONE, GAME, UNCHANGED, WENT_BACK, REMOVED = 0, 1, 3, 4, 5
+BROKEN = "0.0.12-boubouproof"
+
+
+def build(scratch):
+    """The three Setups: versions A and B, and one whose desktop never starts."""
+    _, receipts = pair.build_pair(scratch)
+    pair.verify_pair(scratch, receipts)
+    broken = scratch / "C"
+    broken.mkdir()
+    shutil.copyfile(Path(os.environ["SystemRoot"], "System32/where.exe"), broken / APP)
+    stage.pack(broken / APP, broken, version=BROKEN, tool=scratch / "tool")
+    setups = []
+    for slot in (*pair.SLOTS, "C"):
+        setups.append(scratch / f"BouBou-Setup-{slot}.exe")
+        pair.build_setup(scratch / "src", scratch / "target", pair.VERSIONS[1],
+                         scratch / slot / "pack" / stage.SETUP, setups[-1])
+    return setups
+
+
+class Machine:
+    def __init__(self, data):
+        self.data, self.root = data / "BouBou", known_folder(LOCAL_APP_DATA) / PACKAGE
+        self.exe, self.previous = self.root / "current" / APP, self.data / "previous"
+        self.env = dict(os.environ, LOCALAPPDATA=str(data))
+
+    def installed(self):
+        try:
+            manifest = (self.root / "current/sq.version").read_text(encoding="utf-8")
+        except OSError:
+            return None
+        return manifest.split("<version>")[1].split("</version>")[0]
+
+    def owner(self):
+        return smoke.user32.FindWindowW(smoke.CLASS, None)
+
+    def setup(self, path, expected):
+        code = subprocess.run([path, "--silent"], env=self.env, timeout=150).returncode
+        if code != expected:
+            log = self.data / "setup.log"
+            print(log.read_text(encoding="utf-8", errors="replace") if log.exists() else "No log",
+                  file=sys.stderr)
+        require(code == expected, f"{path.name} ended with {code}, not {expected}")
+
+    def settled(self, version, what):
+        """Version `version` runs, is what Windows lists, and nothing of a switch is left."""
+        smoke.wait(self.owner, f"BouBou to run {what}")
+        require(self.installed() == version, f"{self.installed()} is installed {what}, not {version}")
+        listed = smoke.value(UNINSTALL, "DisplayVersion")
+        require(listed and listed[0] == version.split("-")[0], f"Windows lists {listed} {what}")
+        require(not self.previous.exists() and smoke.value(smoke.RUN, RECOVERY) is None,
+                f"Setup left an unfinished switch {what}")
+        require((self.data / "models/proof").read_bytes() == b"model", f"Setup changed data {what}")
+
+    def quit(self):
+        if window := self.owner():
+            smoke.user32.PostMessageW(window, smoke.WM_CLOSE, 0, 0)
+        smoke.wait(lambda: not self.owner(), "BouBou to quit")
+
+    def cut(self, setup, moment, what):
+        """End Setup and what it started, as a power cut would."""
+        process = subprocess.Popen([setup, "--silent"], env=self.env)
+        deadline = time.monotonic() + 60
+        while not moment():
+            require(process.poll() is None and time.monotonic() < deadline, f"Missed {what}")
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], check=True, capture_output=True)
+        require(self.previous.exists(), f"Setup had already finished {what}")
+        require(smoke.value(smoke.RUN, RECOVERY) is not None, f"Nothing would recover {what}")
+        smoke.wait(lambda: not self.owner(), "the ended programs to close")
+
+
+def check(machine, a, b, broken, game_folder):
+    old, new = pair.VERSIONS
+    proof = machine.data / "models/proof"
+    proof.parent.mkdir(parents=True)
+    proof.write_bytes(b"model")
+
+    machine.setup(broken, REMOVED)
+    require(machine.installed() is None and smoke.value(UNINSTALL, "DisplayVersion") is None,
+            "Setup kept a first version that does not start")
+    machine.setup(a, DONE)
+    machine.settled(old, "after the first install")
+    machine.quit()
+
+    # A game that paused before its runner started counts too.
+    mailbox = game_folder / "Lua/Someone"
+    mailbox.mkdir(parents=True)
+    unused = machine.data / "no-runner"
+    owner, window = smoke.launch(machine.exe, machine.env, "--runner", unused, "--index", unused,
+                                 "--index-sha256", "0" * 64, "--game-folder", game_folder)
+    game = smoke.Game(mailbox, "k3h9x0qa")
+    for _ in range(3):
+        game.say(t="status", ack=0, gen=0, paused=True, state={}, offered=[])
+        time.sleep(0.5)
+    machine.setup(b, GAME)
+    require(owner.poll() is None and machine.owner() == window and machine.installed() == old,
+            "Setup did not leave a game alone")
+    require(smoke.value(smoke.RUN, RECOVERY) is None, "Setup changed something although a game runs")
+    time.sleep(6)  # BouBou gives a silent game up after five seconds.
+    machine.setup(b, DONE)
+    require(owner.wait(timeout=5) == 0, "The old version must quit by itself")
+    machine.settled(new, "after an update")
+
+    with open(machine.root / "current/sq.version", "rb"):  # Windows moves no folder with an open file.
+        machine.setup(a, UNCHANGED)
+    machine.settled(new, "after a failed rename")
+    machine.setup(broken, WENT_BACK)
+    machine.settled(new, "after a version that does not start")
+
+    machine.cut(a, machine.previous.exists, "before the new version was there")
+    command = smoke.value(smoke.RUN, RECOVERY)[0]
+    require(len(command) <= 260, "Windows runs no longer command at sign-in")
+    require(subprocess.run(command, env=machine.env, timeout=60).returncode == 0, "Recovery failed")
+    machine.settled(new, "after a cut before the new version was there")
+
+    machine.cut(a, lambda: machine.installed() == old, "after the new version was there")
+    # The person opens BouBou before anything else has run.
+    require(smoke.start(machine.exe, machine.env).wait(timeout=20) == 0, "The new version must step aside")
+    smoke.wait(lambda: not machine.previous.exists(), "BouBou to finish the switch", 60)
+    smoke.wait(lambda: smoke.value(smoke.RUN, RECOVERY) is None, "the recovery to end")
+    machine.settled(new, "after a cut with the new version there")
+    machine.quit()
+
+
+def main():
+    local = known_folder(LOCAL_APP_DATA)
+    require(not (local / PACKAGE).exists(), "BouBou is already installed here")
+    require(not smoke.user32.FindWindowW(smoke.CLASS, None), "BouBou already runs here")
+    settings = [(smoke.RUN, "BouBou"), (smoke.RUN, RECOVERY), (smoke.OWN, smoke.OFFERED)]
+    saved = [smoke.value(*setting) for setting in settings]
+    # Setup moves the installed version into the data folder, so both are on one volume.
+    with TemporaryDirectory(prefix="bp-", dir=os.environ["RUNNER_TEMP"]) as scratch, \
+            TemporaryDirectory(prefix="boubou-setup-", dir=local, ignore_cleanup_errors=True) as data:
+        setups = build(Path(scratch).resolve())
+        machine = Machine(Path(data))
+        try:
+            check(machine, *setups, Path(data) / "game")
+        finally:
+            smoke.end_launched()
+            subprocess.run(["taskkill", "/F", "/IM", APP], capture_output=True)
+            if (update := machine.root / "Update.exe").exists():
+                subprocess.run([update, "--uninstall", "--silent"], env=machine.env, timeout=90)
+            for setting, value in zip(settings, saved):
+                smoke.restore(*setting, value)
+    print("BouBou Setup installed, updated, left a game alone, and brought the version before back.")
+
+
+if __name__ == "__main__":
+    main()

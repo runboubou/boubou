@@ -20,7 +20,8 @@ import pe
 
 ROOT = Path(__file__).resolve().parents[3]
 APP = "boubou-desktop.exe"
-PACKAGE = "BouBouSetupProof"
+# Velopack replaces the folder of this name, so it is not `BouBou`, where the desktop keeps its data.
+PACKAGE = "BouBouApp"
 SETUP = f"{PACKAGE}-win-Setup.exe"
 STUB = f"{PACKAGE}.exe"
 INVENTORY = "setup-payload-inventory.json"

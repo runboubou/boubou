@@ -117,22 +117,26 @@ pub(super) fn turn_off(keys: &Keys) -> io::Result<()> {
 }
 
 fn set_run(keys: &Keys, command: &str) -> io::Result<()> {
-    let text: Vec<u8> = wide(command)
-        .iter()
-        .flat_map(|unit| unit.to_ne_bytes())
-        .collect();
-    write(&keys.run, NAME, REG_SZ, &text)
+    write_text(&keys.run, NAME, command)
 }
 
 fn delete_run(keys: &Keys) -> io::Result<()> {
+    delete(&keys.run, NAME)
+}
+
+pub(super) fn write_text(key: &str, name: &str, text: &str) -> io::Result<()> {
+    let text: Vec<u8> = wide(text)
+        .iter()
+        .flat_map(|unit| unit.to_ne_bytes())
+        .collect();
+    write(key, name, REG_SZ, &text)
+}
+
+/// Removes the value, if there is one.
+pub(super) fn delete(key: &str, name: &str) -> io::Result<()> {
     // SAFETY: both names are NUL-terminated and outlive the call.
-    let status = unsafe {
-        RegDeleteKeyValueW(
-            HKEY_CURRENT_USER,
-            wide(&keys.run).as_ptr(),
-            wide(NAME).as_ptr(),
-        )
-    };
+    let status =
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr()) };
     match status {
         ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
         error => Err(os(error)),

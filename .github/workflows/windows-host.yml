@@ -29,6 +29,7 @@ on:
       - 'packaging/qwen/windows/requirements.lock'
       - '.github/scripts/check_windows_desktop.py'
       - '.github/scripts/check_windows_installer.py'
+      - '.github/scripts/check_windows_setup.py'
       - '.github/scripts/test_windows_installer.py'
       - '.github/scripts/test_windows_signatures.py'
       - '.github/scripts/test_windows_signatures_fixture.ps1'
@@ -99,6 +100,6 @@ jobs:
           if-no-files-found: error
       - name: Exercise private Realtime sessions and process ownership
         run: python -B .github/scripts/check_windows_runner.py
-      - name: Verify two unsigned Windows Setup fixtures without installing
+      - name: Install, update and recover with BouBou Setup
         timeout-minutes: 9
-        run: python -B desktop/packaging/windows/pair.py
+        run: python -B .github/scripts/check_windows_setup.py

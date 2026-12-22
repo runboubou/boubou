@@ -423,7 +423,7 @@ class Receipt(unittest.TestCase):
                   "QuietUninstallString": (f'"{update}" --uninstall --silent', 1)}
         verify_receipt(fields.get, root, exe, update, VERSION)
         for key, corrupt in [
-            ("InstallLocation", (r"C:\Program Files\BouBouSetupProof", 1)),
+            ("InstallLocation", (r"C:\Program Files\BouBouApp", 1)),
             ("QuietUninstallString", (f'"{update}" --uninstall --silent --extra', 1)),
             ("QuietUninstallString", (f'"{update}" --uninstall --SILENT', 1)),
             ("QuietUninstallString", (r'"C:\Other\Update.exe" --uninstall --silent', 1)),

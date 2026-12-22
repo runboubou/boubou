@@ -1,4 +1,4 @@
-"""Build and inspect two disposable, unsigned Windows Setup fixtures; never install them."""
+"""Build and inspect two unsigned desktop versions, and BouBou Setup around any of them."""
 
 import copy
 import json
@@ -6,9 +6,9 @@ import mmap
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
-import tempfile
 import tomllib
 import zipfile
 
@@ -69,14 +69,25 @@ def set_fixture_version(source, manifest_template, lock_template, version):
     (source / "Cargo.lock").write_text(updated_lock, encoding="utf-8", newline="\n")
 
 
-def build_desktop(source, target, version, other_version):
+def cargo_build(source, target, version, binary, **more):
     env = os.environ.copy()
     env.update(CARGO_BUILD_BUILD_DIR=str(target), RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="",
-               CARGO_PROFILE_DEV_DEBUG="0")
-    result = subprocess.run(["cargo", "build", "--frozen", "--target", TARGET, "--target-dir", str(target),
-                             "-p", f"boubou@{version}", "--bin", "boubou-desktop",
-                             "--message-format=json-render-diagnostics"],
-                            cwd=source, env=env, stdout=subprocess.PIPE, text=True, timeout=420)
+               CARGO_PROFILE_DEV_DEBUG="0", **more)
+    return subprocess.run(["cargo", "build", "--frozen", "--target", TARGET, "--target-dir", str(target),
+                           "-p", f"boubou@{version}", "--bin", binary,
+                           "--message-format=json-render-diagnostics"],
+                          cwd=source, env=env, stdout=subprocess.PIPE, text=True, timeout=420)
+
+
+def build_setup(source, target, version, raw, out):
+    """Build BouBou Setup around Velopack's own Setup `raw`."""
+    cargo_build(source, target, version, "boubou-setup", BOUBOU_VELOPACK_SETUP=str(raw)).check_returncode()
+    shutil.copyfile(target / TARGET / "debug/boubou-setup.exe", out)
+    stage.require(raw.read_bytes() in out.read_bytes(), "BouBou Setup does not carry this version")
+
+
+def build_desktop(source, target, version, other_version):
+    result = cargo_build(source, target, version, "boubou-desktop")
     exe = target / TARGET / "debug" / stage.APP
     artifacts = []
     for line in result.stdout.splitlines():
@@ -140,21 +151,3 @@ def verify_pair(scratch, receipts):
         stage.require(records[0]["files"][role]["sha256"] != records[1]["files"][role]["sha256"],
                       f"Expected distinct {role} fixtures")
     return records
-
-
-def main():
-    root = os.environ["RUNNER_TEMP"]
-    with tempfile.TemporaryDirectory(prefix="bp-", dir=root) as folder:
-        scratch = Path(folder).resolve()
-        stage.require(len(str(scratch)) <= 100, "RUNNER_TEMP path is too long for Windows builds")
-        commit, receipts = build_pair(scratch)
-        records = verify_pair(scratch, receipts)
-        print(f"source commit: {commit}")
-        for slot, record in zip(SLOTS, records):
-            print(f"{slot}: {record['version']}")
-            for role in ("desktop", "full-package", "setup"):
-                print(f"  {role}: {record['files'][role]['sha256']}")
-
-
-if __name__ == "__main__":
-    main()
