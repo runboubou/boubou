@@ -150,8 +150,12 @@ fn glibc_version() -> Result<(u32, u32, u32)> {
     anyhow::bail!("glibc is only available on Linux")
 }
 
-/// Each card's compute capability, such as "8.6", on its own line. Empty without nvidia-smi.
+/// Each card's compute capability, such as "8.6", on its own line. Empty without nvidia-smi, and
+/// when the person chose cards for CUDA, because nvidia-smi can number them differently.
 fn compute_capabilities() -> String {
+    if env::var_os("CUDA_VISIBLE_DEVICES").is_some() {
+        return String::new();
+    }
     Command::new("nvidia-smi")
         .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
         .output()
