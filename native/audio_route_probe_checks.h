@@ -95,10 +95,16 @@ static inline const char *probe_channel_name(const struct probe_channel *channel
     return channel->signal ? "no-marker" : "silent";
 }
 
+// Voice processing also lists the selected output among the session's inputs. It is not another microphone
+// if it is known to have no input channels. -1 channels is unreadable, and device 0 is none.
+static inline uint32_t probe_output_only(uint32_t output, int input_channels) {
+    return input_channels == 0 ? output : 0;
+}
+
 // A device outside the census is a private aggregate or already gone, so it proves neither route.
-static inline void probe_use_add(struct probe_use *use, uint32_t device, uint32_t selected, bool in_census) {
+static inline void probe_use_add(struct probe_use *use, uint32_t device, uint32_t selected, uint32_t output_only, bool in_census) {
     if (device == selected) use->selected = true;
-    else if (in_census) use->other = true;
+    else if (in_census && device != output_only) use->other = true;
 }
 
 // Whether a device that the session used has been missing from its devices for too long.

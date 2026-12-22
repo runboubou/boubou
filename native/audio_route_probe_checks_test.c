@@ -98,12 +98,23 @@ static void check_markers(void) {
 
 static void check_devices(void) {
     struct probe_use use = idle;
-    probe_use_add(&use, 30, 10, false);
+    probe_use_add(&use, 30, 10, 0, false);
     assert(!use.selected && !use.other);
-    probe_use_add(&use, 10, 10, true);
+    probe_use_add(&use, 10, 10, 0, true);
     assert(use.selected && !use.other);
-    probe_use_add(&use, 20, 10, true);
+    probe_use_add(&use, 20, 10, 0, true);
     assert(use.selected && use.other);
+
+    // The selected speaker, 20, among the session's inputs. It counts if it has a microphone or may have one.
+    for (int channels = -1; channels <= 1; channels++) {
+        use = selected;
+        probe_use_add(&use, 20, 10, probe_output_only(20, channels), true);
+        assert(use.selected && use.other == (channels != 0));
+    }
+    // Any other device still counts.
+    use = selected;
+    probe_use_add(&use, 30, 10, probe_output_only(20, 0), true);
+    assert(use.other);
 }
 
 static void check_verdicts(void) {
