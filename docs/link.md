@@ -279,6 +279,8 @@ The transport must be able to carry the message. The selected runner must also f
 
 Linked llama.cpp runners count the selected request at the local server before generation. The Linux runner gives an uncapped native reply the remaining context, which must hold at least 256 tokens. Windows uses its configured reply budget. The macOS runner counts the prompt itself and uses the maximum length that the loaded text model reports.
 
+On macOS, every packaged Qwen model reports 262,144 tokens. This is far above the [8,192 tokens of a public Realtime session](../API.md#realtime-context-limit), and long prompts are slow. On a 16 GB Mac, a long conversation can miss the 30-second reply limit well before BouBou removes any turn.
+
 When a turn does not fit, BouBou removes enough of the oldest whole turns from the conversation history to make room. One turn is an event, or the state and the user's words, plus the replies, calls and results that followed. The instructions and the current turn always stay. A turn with an action result that may still need a reply goes last. Put lasting facts in `instructions` or repeat them in `state`.
 
 If the current turn does not fit even alone, its reply fails without proposing an action. BouBou forgets that turn only, so a smaller one can work next. Reduce the state, the input or the offers.
