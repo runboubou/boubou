@@ -260,7 +260,7 @@ Each `answer` repeats the request's `id`. Match by ID, since a second request ca
 
 | `status` | Other fields |
 | --- | --- |
-| `done` | `text`, the complete model text, unchanged |
+| `done` | `text`, the model text, unchanged. It is complete on Linux and Windows. On macOS, it can be cut off at the token limit. |
 | `cancelled` | None. A higher generation or new held speech cancels even before the request starts. |
 | `failed` | `reason` is `busy` (another request is pending), `too_long`, `timeout` or `error` (runner failure or, on Linux and Windows, an answer cut off by its token limit or a full context). |
 

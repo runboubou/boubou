@@ -389,19 +389,21 @@ class Handler(BaseHTTPRequestHandler):
                     "content": [{"type": "output_text", "text": '{"follow":{}}', "annotations": []}],
                 }], "usage": {"input_tokens": 100, "output_tokens": 5, "total_tokens": 105}}
                 self.wfile.write(("data: " + json.dumps({"type": "response.completed", "response": response}) + "\n\n").encode())
-            elif record.name == "limited":
+            elif record.name in ("limited", "partial"):
                 # A reply of 300 tokens. Like b11960, stop it early where needed and still report completed.
                 settings = ("stream", "temperature", "max_output_tokens")
                 prompt = {key: value for key, value in body.items() if key not in settings}
                 tokens = len(json.dumps(prompt, ensure_ascii=False, sort_keys=True))
                 used = min(300, body.get("max_output_tokens", 300), 8192 - tokens)
+                text = "Hi" if record.name == "limited" else "Hi </l"
                 item = {"type": "message", "id": "m", "role": "assistant", "status": "completed",
-                        "content": [{"type": "output_text", "text": "Hi", "annotations": []}]}
+                        "content": [{"type": "output_text", "text": text, "annotations": []}]}
                 if body.get("tools"):
                     item = {"type": "function_call", "id": "f", "call_id": "c", "status": "completed",
                             "name": body["tools"][0]["name"], "arguments": "{}"}
                 else:
-                    self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n')
+                    delta = {"type": "response.output_text.delta", "delta": text}
+                    self.wfile.write(("data: " + json.dumps(delta) + "\n\n").encode())
                 usage = {"input_tokens": tokens, "output_tokens": used, "total_tokens": tokens + used}
                 for event in ({"type": "response.output_item.done", "output_index": 0, "item": item},
                               {"type": "response.completed", "response": {
@@ -862,6 +864,33 @@ class Context(Fixture):
         self.accept("session.update", "session.updated", session={"type": "realtime", "max_output_tokens": 20})
         self.automatic("Hello")
         self.finished("incomplete", 20)
+
+    def test_a_reply_cut_inside_a_tag_is_incomplete(self):
+        for link in (False, True):
+            self.connect("partial", link=link)
+            for modality in ("text", "audio"):
+                with self.subTest(link=link, modality=modality):
+                    self.accept("response.create", "response.created", response={
+                        "input": [self.user("Hello")], "output_modalities": [modality], "max_output_tokens": 20})
+                    (item,) = self.finished("incomplete", 20)
+                    self.assertEqual((item.content[0].text or item.content[0].transcript).strip(), "Hi")
+            # A whole reply must not end inside possible tool markup.
+            self.accept("response.create", "response.created", response={
+                "input": [self.user("Hello")], "output_modalities": ["text"], "max_output_tokens": 301})
+            with self.assertLogs(level="ERROR"):
+                *_, done = self.events()
+            self.assertEqual(done.response.status, "failed")
+
+    def test_a_session_update_does_not_change_the_limit_of_a_queued_reply(self):
+        self.connect("limited")
+        for later in (301, "inf", 10):
+            with self.subTest(later=later):
+                self.accept("session.update", "session.updated", session={"type": "realtime", "max_output_tokens": 20})
+                self.accept("response.create", "response.created", response={
+                    "input": [self.user("Hello")], "output_modalities": ["text"]})
+                self.accept("session.update", "session.updated", session={
+                    "type": "realtime", "max_output_tokens": later})
+                self.finished("incomplete", 20)
 
     def test_a_reply_that_fills_the_context_is_incomplete(self):
         self.connect("limited")
