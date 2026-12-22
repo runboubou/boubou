@@ -77,19 +77,19 @@ class PrivateTranscription(unittest.TestCase):
         import numpy as np
 
         rate = 16000
-        for seconds in (0, 1, 40):
+        for seconds in (0, 1, 30):
             whole = np.ones(seconds * rate, np.float32)
             self.assertEqual([len(part) for part in cuda.voice.split_at_pauses(whole)], [len(whole)])
         # Any length gives parts of a useful size that hold every sample once and in order.
         noise = np.random.default_rng(1).uniform(-1, 1, 600 * rate).astype(np.float32)
-        for length in (40 * rate + 1, 50 * rate, 81 * rate, 600 * rate):
+        for length in (30 * rate + 1, 50 * rate, 81 * rate, 600 * rate):
             parts = list(cuda.voice.split_at_pauses(noise[:length]))
             self.assertTrue(np.array_equal(np.concatenate(parts), noise[:length]))
-            self.assertTrue(all(10 * rate <= len(part) <= 40 * rate for part in parts), [len(part) for part in parts])
+            self.assertTrue(all(10 * rate <= len(part) <= 30 * rate for part in parts), [len(part) for part in parts])
         # The cut is in the middle of the quietest moment near the end of the part, not in a click beside it.
-        spoken = noise[:60 * rate].copy()
+        spoken = noise[:50 * rate].copy()
         spoken[22 * rate:22 * rate + 4800] *= 0.01
-        spoken[26 * rate:26 * rate + 1600] = 0
+        spoken[24 * rate:24 * rate + 1600] = 0
         first, _ = cuda.voice.split_at_pauses(spoken)
         self.assertAlmostEqual(len(first), 22 * rate + 2400, delta=1)
 

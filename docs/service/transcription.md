@@ -28,7 +28,7 @@ On x86-64 Linux with glibc 2.39 or later, the transcription-only selection uses 
 boubou serve pocket-tts:english_2026-10 --apis transcription --headless --require-key
 ```
 
-The first start downloads the existing published Linux runtime if it is not already cached and the single pinned Parakeet model file (about 2.5 GB). The runtime is reused, not republished. No speech or language-model weights are needed. A direct CPU reference on one host peaked at approximately 5.2 GiB RSS; memory and startup time vary by host. A recording longer than 40 seconds is recognized in parts that are cut at pauses, so memory does not keep growing with its length. Use the ready address and owner-only key file as above. After preparation, add `--offline` for a cached restart.
+The first start downloads the existing published Linux runtime if it is not already cached and the single pinned Parakeet model file (about 2.5 GB). The runtime is reused, not republished. No speech or language-model weights are needed. A direct CPU reference on one host peaked at approximately 5.2 GiB RSS; memory and startup time vary by host. A recording is recognized in parts of at most 30 seconds that are cut at pauses, so memory does not keep growing with its length. Use the ready address and owner-only key file as above. After preparation, add `--offline` for a cached restart.
 
 ## If the voice runner exits or gets stuck
 

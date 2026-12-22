@@ -2421,8 +2421,11 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle):
         return response
 
 
-def split_at_pauses(samples, longest=40 * 16000, search=10 * 16000, pause=4800):
-    """Yield ordered views cut at the quietest interval near each balanced boundary."""
+def split_at_pauses(samples, longest=30 * 16000, search=5 * 16000, pause=4800):
+    """Yield ordered views cut at the quietest interval near each balanced boundary.
+
+    Parakeet skips more sentences in longer parts, and invents text for short silent parts.
+    """
     import numpy as np
 
     while len(samples) > longest:
@@ -2516,15 +2519,17 @@ def read_aloud(*, whisper_model=None):
         ears = next(handler for handler in unit.handlers if isinstance(handler, BaseSTTHandler))
         reader = ears
         tiny = parakeet = False
-        if sys.platform == "linux":
+        backend = {"linux": "nano_parakeet", "darwin": "mlx"}.get(sys.platform)
+        if backend:
             from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
 
             parakeet = (isinstance(ears, ParakeetTDTSTTHandler)
-                        and ears.backend == "nano_parakeet"
-                        and ears.model_name == "nvidia/parakeet-tdt-0.6b-v3")
+                        and ears.backend == backend
+                        and Path(ears.model_name).name == "parakeet-tdt-0.6b-v3")
         if parakeet:
             reader = copy(ears)
             reader.enable_live_transcription = False
+            reader.streaming_handler = None
         if whisper_model is not None:
             from speech_to_speech.STT.whisper_stt_handler import WhisperSTTHandler
 
@@ -2744,6 +2749,11 @@ def read_aloud(*, whisper_model=None):
                     failed_log = False
                     with console.capture():
                         heard = list(reader.process(VADAudio(audio=part, mode="final")))
+                    if parakeet and backend == "mlx":
+                        import mlx.core as mx
+
+                        # MLX keeps freed buffers by size, so every new length would add to them.
+                        mx.clear_cache()
                     if left.is_set():
                         raise Abandoned
                     failed = any(isinstance(said, TranscriptionFailure) for said in heard)

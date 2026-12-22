@@ -438,7 +438,7 @@ class FullServiceTranscription(unittest.TestCase):
             streaming.fixed_sentences = ["live words"]
             streaming.fixed_end_time = 1.25
             streaming.last_transcribed_length = 12345
-            for size in (639999, 640000, 640001, 1280001):
+            for size in (479999, 480000, 480001, 1280001):
                 model.calls.clear()
                 samples = ((np.arange(size, dtype=np.int32) % 30001 + 1) / 32768).astype(np.float32)
                 samples[-1] = 0.25
@@ -446,11 +446,11 @@ class FullServiceTranscription(unittest.TestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(response.json()["text"], " ".join(["marker"] * len(model.calls)))
                 self.assertEqual(response.json()["duration"], round(size / 16000, 3))
-                self.assertEqual(len(model.calls) == 1, size <= 640000)
-                self.assertTrue(all(len(call) <= 640000 for call in model.calls))
+                self.assertEqual(len(model.calls) == 1, size <= 480000)
+                self.assertTrue(all(len(call) <= 480000 for call in model.calls))
                 np.testing.assert_array_equal(np.concatenate(model.calls), samples)
             model.calls.clear()
-            samples = np.full(60 * 16000, 0.125, np.float32)
+            samples = np.full(50 * 16000, 0.125, np.float32)
             samples[22 * 16000:22 * 16000 + 4800] = 0
             result = self.post(client, samples, "verbose_json")
             self.assertEqual(result.json()["text"], "marker marker")
@@ -509,19 +509,27 @@ class FullServiceTranscription(unittest.TestCase):
                     self.assertEqual(response.status_code, 200, response.text)
                     self.assertEqual(len(model.calls), 1)
 
-    def test_parakeet_mac_does_not_split(self):
+    def test_parakeet_mac_cuts_long_recordings_and_releases_buffers(self):
         import numpy as np
 
-        with self.parakeet() as (ears, model):
+        samples = np.full(50 * 16000, 0.125, np.float32)
+        mlx = types.ModuleType("mlx")
+        mlx.core = Mock()
+        with self.parakeet() as (ears, model), patch.dict(sys.modules, {"mlx": mlx, "mlx.core": mlx.core}):
+            ears.backend, ears.model_name = "mlx", "/models/parakeet-tdt-0.6b-v3"
+            ears._process_mlx = model.transcribe
+            ears.streaming_handler.fixed_sentences = ["live words"]
             with self.service(recognizer=ears, platform="darwin") as (client, _):
-                response = self.post(client, np.full(42 * 16000, 0.125, np.float32))
-                self.assertEqual(response.status_code, 200, response.text)
-                self.assertEqual(len(model.calls), 1)
+                response = self.post(client, samples)
+                self.assertEqual(response.json(), {"text": "marker marker"})
+            np.testing.assert_array_equal(np.concatenate(model.calls), samples)
+            self.assertEqual(mlx.core.clear_cache.call_count, 2)
+            self.assertEqual(ears.streaming_handler.fixed_sentences, ["live words"])
 
     def test_parakeet_language_and_empty_results(self):
         import numpy as np
 
-        samples = np.full(60 * 16000, 0.125, np.float32)
+        samples = np.full(50 * 16000, 0.125, np.float32)
         with self.parakeet() as (ears, model), self.service(recognizer=ears) as (client, _):
             for codes, texts, expected in (
                 (["en", "en"], ["first", "last"], "en"),
