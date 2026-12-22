@@ -1,8 +1,9 @@
 name: Windows installer
 
-# Builds and signs BouBou-Setup.exe from an existing v<version> tag, and keeps the result as an artifact.
+# Builds and signs BouBou-Setup.exe and the runner's executable files from an existing v<version> tag, and keeps
+# the results as artifacts.
 # It publishes nothing. Start it with `gh workflow run windows-installer.yml --ref v<version>`.
-# Only the two signing jobs can reach the certificate, and they compile nothing.
+# Only the three signing jobs can reach the certificate, and they build nothing.
 on:
   workflow_dispatch:
 
@@ -232,5 +233,123 @@ jobs:
         with:
           name: windows-signatures
           path: windows-signatures.json
+          if-no-files-found: error
+          overwrite: true
+
+  # The runner's Python and language server. The models hold no executable files.
+  runtime:
+    needs: desktop # It checks the tag.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.plan.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Build the runtime and choose what to sign
+        id: plan
+        run: |
+          set -euo pipefail
+          python -B packaging/qwen/windows/build_runtime.py runner/py
+          python -B packaging/qwen/windows/build_llama.py runner/llm
+          python -B desktop/packaging/windows/runtime.py plan runner plan
+          tar -cf runtime.tar -C plan .
+          echo "sha256=$(sha256sum runtime.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-runtime-unsigned
+          path: runtime.tar
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  sign-runtime:
+    needs: runtime
+    environment: windows-signing
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      id-token: write # Azure sign-in
+    outputs:
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-runtime-unsigned
+      - name: Check that this run built the runtime
+        env:
+          SHA256: ${{ needs.runtime.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          echo "$SHA256  runtime.tar" | sha256sum -c -
+          mkdir runtime
+          tar -xf runtime.tar -C runtime
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE_NAME }}
+          files-catalog: ${{ github.workspace }}\runtime\sign.txt
+          description: BouBou
+          exclude-environment-credential: true
+          timeout: 1800
+      - name: Record the signed digest
+        id: digest
+        run: |
+          set -euo pipefail
+          tar -cf runtime-signed.tar -C runtime tree
+          echo "sha256=$(sha256sum runtime-signed.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-runtime
+          path: runtime-signed.tar
+          if-no-files-found: error
+          overwrite: true
+
+  check-runtime:
+    needs: [runtime, sign-runtime]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-runtime-unsigned
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-runtime
+      - name: Verify every file against the unsigned build
+        env:
+          UNSIGNED: ${{ needs.runtime.outputs.sha256 }}
+          SIGNED: ${{ needs.sign-runtime.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          echo "$UNSIGNED  runtime.tar" | sha256sum -c -
+          echo "$SIGNED  runtime-signed.tar" | sha256sum -c -
+          mkdir plan signed
+          tar -xf runtime.tar -C plan
+          tar -xf runtime-signed.tar -C signed
+          python -B desktop/packaging/windows/runtime.py compare plan signed
+          python -B desktop/packaging/windows/verify_signatures.py --root signed/tree --policy plan/policy.json \
+            --source-commit "$(git rev-parse HEAD)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output windows-runtime-signatures.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-runtime-signatures
+          path: windows-runtime-signatures.json
           if-no-files-found: error
           overwrite: true
