@@ -616,9 +616,11 @@ jobs:
           cd "$RUNNER_TEMP"
           npm install --prefix qwen-npm --no-audit --no-fund --ignore-scripts \
             "$(find "$PWD/candidate" -name "boubou-$VERSION.tgz")" "$(find "$PWD/candidate" -name "boubou-darwin-arm64-$VERSION.tgz")"
-          echo "CLI=$RUNNER_TEMP/qwen-npm/node_modules/.bin/boubou" >> "$GITHUB_ENV"
-          echo "BUNDLE=$RUNNER_TEMP/qwen-npm/node_modules/boubou-darwin-arm64/qwen" >> "$GITHUB_ENV"
-          echo "RUNNER_ARCHIVE=$(find "$PWD/candidate" -name runner.tar.gz)" >> "$GITHUB_ENV"
+          {
+            echo "CLI=$RUNNER_TEMP/qwen-npm/node_modules/.bin/boubou"
+            echo "BUNDLE=$RUNNER_TEMP/qwen-npm/node_modules/boubou-darwin-arm64/qwen"
+            echo "RUNNER_ARCHIVE=$(find "$PWD/candidate" -name runner.tar.gz)"
+          } >> "$GITHUB_ENV"
       - name: Require native artifact identities
         if: needs.candidate.outputs.format == 'native'
         env:
@@ -660,9 +662,11 @@ jobs:
           read -r runtime models <<< "$LOCKS"
           python3 -B packaging/qwen/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
             --manifest-sha256 "$runtime" "$models" --prepare-for-inference "$RUNNER_TEMP/qwen-native" "$RUNNER_TEMP/native-runner/runner.tar.gz"
-          echo "CLI=$RUNNER_TEMP/qwen-native/boubou" >> "$GITHUB_ENV"
-          echo "BUNDLE=$RUNNER_TEMP/qwen-native/qwen" >> "$GITHUB_ENV"
-          echo "RUNNER_ARCHIVE=$RUNNER_TEMP/native-runner/runner.tar.gz" >> "$GITHUB_ENV"
+          {
+            echo "CLI=$RUNNER_TEMP/qwen-native/boubou"
+            echo "BUNDLE=$RUNNER_TEMP/qwen-native/qwen"
+            echo "RUNNER_ARCHIVE=$RUNNER_TEMP/native-runner/runner.tar.gz"
+          } >> "$GITHUB_ENV"
       - name: Pull and verify model files
         env:
           BOUBOU_HOME: ${{ runner.temp }}/qwen-cache
