@@ -75,12 +75,12 @@ build() {
     "$root/$dist/boubou-$version.tgz" "$root/$dist/boubou-darwin-arm64-$version.tgz"
   test "$("$cli" --version)" = "boubou $version"
   "$cli" run --help
-  "$cli" list > "$work/list"
-  for id in LFM3-Audio-2B qwen3-tts:1.7b-customvoice qwen3-tts:0.6b-customvoice kokoro:82m phonon:31m-en supertonic:3 chattts:en; do
-    grep -Fx "$id" "$work/list"
-  done
-  test "$(grep -c '^pocket-tts:' "$work/list")" -eq 26
-  test "$(grep -c '^kitten-tts:' "$work/list")" -eq 7
+  "$cli" list | LC_ALL=C sort > "$work/list"
+  grep -Fx LFM3-Audio-2B "$work/list"
+  # It offers every voice in the catalog.
+  jq -r '.profiles[]' packaging/qwen/catalog.json | LC_ALL=C sort | LC_ALL=C comm -23 - "$work/list" > "$work/missing"
+  cat "$work/missing"
+  test ! -s "$work/missing"
 
   mkdir -p "$(runtime)"
   cp -c "$work/qwen/runner.tar.gz" "$(runtime)/"

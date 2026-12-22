@@ -89,6 +89,7 @@ class IndexedRunnerTests(unittest.TestCase):
                         self.assertRaises(SystemExit, main, output)
                         continue
                     main(output)
+                    main(output)
                     self.assertEqual(json.loads((output / "runtime.json").read_text()),
                                      {**manifest, "url": "https://example.com/new"})
                     self.assertTrue((output / "voice.py").is_file())
