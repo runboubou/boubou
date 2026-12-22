@@ -4,7 +4,7 @@ name: Retry
 # starts it again. Such a job has no steps. A run that a newer push replaced is cancelled as a whole and stays so.
 on:
   workflow_run:
-    workflows: [Quality, Packages, Qwen Mac runtime, Liquid Mac models]
+    workflows: [Quality, Packages, Qwen Mac runtime]
     types: [completed]
 
 permissions: {}

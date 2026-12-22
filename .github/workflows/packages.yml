@@ -1,10 +1,10 @@
 name: Packages
 
-# A pull request that changes the modular runtime builds both platforms' packages and loads two voices on a Mac,
-# unless all changes are Windows-only. Linux and the Mac wait for nothing from each other. After the merge,
-# qwen-macos.yml checks the same the way a release does. Quality covers the Rust side of every pull request.
+# A pull request that changes the modular runtime builds and checks both platforms' packages, unless all changes
+# are Windows-only. It loads no model: after the merge the team's own Mac loads two voices, and a release loads them
+# in qwen-macos.yml. Linux and the Mac wait for nothing from each other. Quality covers the Rust side.
 #
-# The team's own Mac runs check_mac_packages.sh first. A hosted Mac does it when that Mac does not pass the commit.
+# The team's Mac runs check_mac_packages.sh first. A hosted Mac does it when that Mac does not pass the commit.
 on:
   pull_request:
     paths:
@@ -15,7 +15,6 @@ on:
       - 'src/modular/**'
       - '.github/workflows/packages.yml'
       - '.github/scripts/check_mac_packages.sh'
-      - '.github/scripts/check_native_pocket.sh'
 
 permissions:
   contents: read
@@ -135,7 +134,7 @@ jobs:
         with:
           key: qwen-mac-${{ steps.kept.outputs.key }}
           path: ${{ runner.temp }}/kept
-      - name: Build the packages and pull two voices
+      - name: Build the packages
         run: bash .github/scripts/check_mac_packages.sh build "$RUNNER_TEMP"
-      - name: Check them offline
+      - name: Check them without models
         run: bash .github/scripts/check_mac_packages.sh check "$RUNNER_TEMP"

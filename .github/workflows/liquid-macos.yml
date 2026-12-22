@@ -2,20 +2,10 @@ name: Liquid Mac models
 
 # Runs the real Liquid model tests (marked #[ignore] for `cargo test`) on a
 # GitHub-hosted Mac: every Liquid profile is downloaded, then each test talks
-# to the real local server with speech from macOS `say`. Pull requests that
-# change the Liquid path run it; so do a weekly run and manual runs.
+# to the real local server with speech from macOS `say`. A release runs it when
+# the Liquid path changed since the last release. Start it by hand for a change
+# that needs the answer sooner.
 on:
-  pull_request:
-    paths:
-      - 'src/assets.rs'
-      - 'src/assets/stream.rs'
-      - 'src/backend.rs'
-      - 'src/liquid.rs'
-      - 'src/profiles.rs'
-      - 'src/realtime.rs'
-      - '.github/workflows/liquid-macos.yml'
-  schedule:
-    - cron: '41 5 * * 1'
   workflow_dispatch:
   workflow_call:
 
@@ -29,7 +19,7 @@ env:
 
 concurrency:
   group: liquid-mac-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   models:

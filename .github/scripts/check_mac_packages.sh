@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# What a pull request checks on a Mac: build this commit's packages, then load two voices with them.
-# After the merge, qwen-macos.yml checks the same again in the steps that a release uses.
+# Build this commit's Mac packages and check them. A pull request loads no model. After the merge, the team's Mac
+# also loads two voices.
 #
-#   check_mac_packages.sh build WORK   build the packages and pull both voices; needs the network
-#   check_mac_packages.sh check WORK   everything else, offline
+#   check_mac_packages.sh build WORK    build and install the packages; needs the network
+#   check_mac_packages.sh check WORK    everything that needs no model, offline
+#   check_mac_packages.sh voices WORK   pull two voices, then speak and listen with them offline
 #
 # Building the runner and listing the model files takes three minutes, and few pull requests change what
 # goes into them. A run on main keeps both for later runs, under a name made from their sources:
 #
-#   check_mac_packages.sh keep WORK    copy them from WORK/qwen to WORK/kept
-#   check_mac_packages.sh key          print that name
+#   check_mac_packages.sh keep WORK     copy them from WORK/qwen to WORK/kept
+#   check_mac_packages.sh key           print that name
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -60,10 +61,12 @@ binary() {
   cargo build --locked --release --bin boubou
 }
 
+# Most tests here say nothing when they fail.
+explain() { trap 'echo "::error::failed: $BASH_COMMAND"' ERR; }
+
 build() {
   [ ! -e "$dist" ] || { echo "The packages of this commit exist already: $root/$dist"; exit 1; }
-  # Most tests here say nothing when they fail.
-  trap 'echo "::error::failed: $BASH_COMMAND"' ERR
+  explain
   local kept
   kept="$work/kept/$(key)"
   mkdir "$work/qwen"
@@ -83,8 +86,17 @@ build() {
   cat "$work/missing"
   test ! -s "$work/missing"
 
-  mkdir -p "$(runtime)"
-  cp -c "$work/qwen/runner.tar.gz" "$(runtime)/"
+  # `pull` installs the runner before the models. A copy that is here already must be the same, file for file.
+  if ! installed; then
+    rm -rf "$(runtime)"
+    mkdir -p "$(runtime)/installed"
+    tar -xzf "$work/qwen/runner.tar.gz" -C "$(runtime)/installed"
+    installed
+  fi
+}
+
+voices() {
+  explain
   # Later pulls must reuse, never rewrite, files the first profile downloaded.
   pull "${profiles[0]}"
   model_files > "$work/before"
@@ -93,6 +105,15 @@ build() {
   done
   model_files > "$work/after"
   test -z "$(LC_ALL=C comm -23 "$work/before" "$work/after")"
+
+  local status=0
+  for id in "${profiles[@]}"; do
+    "$cli" pull "$id" --offline || { status=1; continue; }
+    python "$root/packaging/qwen/smoke.py" "$id" "$BOUBOU_HOME/qwen" "$bundle/models.json" || status=1
+    "$cli" doctor "$id" || status=1
+  done
+  bash .github/scripts/check_native_pocket.sh "$root/$dist/native" "$(locks)" "$BOUBOU_HOME" || status=1
+  return "$status"
 }
 # Downloads resume from the partial file, so a dropped connection only costs a retry.
 pull() {
@@ -106,12 +127,24 @@ model_files() {
   find "$BOUBOU_HOME/qwen/hub" -type f -exec stat -f '%i %m %N' {} + | LC_ALL=C sort
 }
 
+locks() { (cd "$work/qwen" && shasum -a 256 runtime.json models.json | cut -c 1-64 | paste -sd ' ' -); }
 runtime() { echo "$BOUBOU_HOME/qwen/runtimes/$(jq -er .sha256 "$bundle/runtime.json")"; }
+installed() {
+  (cd packaging/qwen && python3 -B -c 'import json, sys; from pathlib import Path; from build_runner import tree_digest
+sys.exit(tree_digest(Path(sys.argv[1])) != json.load(open(sys.argv[2]))["tree_sha256"])' \
+    "$(runtime)/installed" "$bundle/runtime.json")
+}
 python() { (cd "$work" && "$(runtime)/installed/bin/python3" -I -B "$@"); }
 imports() { python3 -B packaging/qwen/build_runner.py --check "$(runtime)/installed"; }
 actions() { python "$root/packaging/qwen/test_actions.py"; }
 routes() { python "$root/packaging/qwen/test_input_routes.py" "$bundle/voice.py"; }
 speech() { python "$root/packaging/qwen/test_speech.py" "$bundle/mac.py"; }
+native() {
+  local locks
+  read -r -a locks <<< "$(locks)"
+  python3 -B packaging/qwen/smoke_native_cli.py "$work/$dist/native/boubou-$version-darwin-arm64.tar.gz" \
+    --manifest-sha256 "${locks[@]}"
+}
 
 check() {
   # The packages must not need the folder that built them.
@@ -119,16 +152,7 @@ check() {
   trap 'mv "$work/target" "$root/"' EXIT
   sw_vers -productVersion
   sysctl hw.model hw.memsize
-  together imports actions routes speech
-  local id locks status=0
-  for id in "${profiles[@]}"; do
-    "$cli" pull "$id" --offline || { status=1; continue; }
-    python "$root/packaging/qwen/smoke.py" "$id" "$BOUBOU_HOME/qwen" "$bundle/models.json" || status=1
-    "$cli" doctor "$id" || status=1
-  done
-  locks=$(cd "$work/qwen" && shasum -a 256 runtime.json models.json | cut -c 1-64 | paste -sd ' ' -)
-  bash .github/scripts/check_native_pocket.sh "$work/$dist/native" "$locks" "$BOUBOU_HOME" || status=1
-  return "$status"
+  together imports actions routes speech native
 }
 
 "$1"
