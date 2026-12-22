@@ -3,8 +3,9 @@
 use super::{
     console::interrupt,
     runner::{Owner, SelectedMode},
+    verify,
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, bail};
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
@@ -66,15 +67,18 @@ pub(crate) fn serve(root: &Path, index: &Path, pin: &str, mode: SelectedMode) ->
             return owner.stop();
         }
         let address = owner.check()?.address;
-        ensure!(
-            Instant::now() < deadline,
-            "Timed out waiting for the {} service.",
-            match mode {
-                SelectedMode::Speech => "speech",
-                SelectedMode::Transcription => "transcription",
-                SelectedMode::SpeechTranscription => "speech and transcription",
-            }
-        );
+        if Instant::now() >= deadline {
+            // A damaged file may be the cause.
+            verify::recheck(root);
+            bail!(
+                "Timed out waiting for the {} service.",
+                match mode {
+                    SelectedMode::Speech => "speech",
+                    SelectedMode::Transcription => "transcription",
+                    SelectedMode::SpeechTranscription => "speech and transcription",
+                }
+            );
+        }
         if ready(address, deadline) {
             if stopped.load(Ordering::Acquire) {
                 return owner.stop();

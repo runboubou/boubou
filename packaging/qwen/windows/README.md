@@ -119,8 +119,15 @@ With an NVIDIA GPU, start a conversation from the same arguments:
 .\target\x86_64-pc-windows-msvc\debug\boubou.exe run .\runner .\t1\index.json --index-sha256 $pin
 ```
 
-The command verifies the installation again, starts the runner and waits up
-to five minutes for its models. Type a line and press Enter. The reply text
+The first run hashes every installed file again and leaves a file named
+`checked` in the runner folder. Later runs compare only the names, sizes and
+times of the files, so they start much sooner. After one of these changes,
+`boubou verify` finds a mismatch, or a runner fails to start or stops
+unexpectedly, the next run hashes everything again. The desktop app does the
+same. Delete `checked` to force it.
+
+The command then starts the runner and waits up to five minutes for its
+models. Type a line and press Enter. The reply text
 appears as it is spoken, and lines typed during a reply wait their turn. If
 the audio output cannot open, the command says so and shows replies as text
 only.
