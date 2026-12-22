@@ -563,7 +563,7 @@ enum IndexProfile {
     SpeechTranscription,
 }
 
-/// Hashes every file and changes nothing.
+/// Hashes every file. If one does not match, the next launch hashes them all too.
 pub(crate) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
     verify_until(root, index, pin, || Ok(()), IndexProfile::T1, false)
 }
@@ -671,7 +671,7 @@ fn verify_until(
     let hashed = launch && fs::read_to_string(root.join(CHECKED)).is_ok_and(|digest| digest == pin);
     let result = check_tree(root, tree, &[CHECKED], hashed, &check);
     check()?;
-    if launch && result.is_err() {
+    if result.is_err() {
         recheck(root);
     }
     result.context(Unverified(match profile {

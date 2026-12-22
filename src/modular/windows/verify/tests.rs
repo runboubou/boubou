@@ -889,7 +889,7 @@ fn launches_hash_the_files_once_and_again_after_a_failure() {
     let f = Fixture::new();
     let launch = |pin: &str| runner_until(&f.root, &f.index, pin, || Ok(()));
     let exe = f.root.join("py/python.exe");
-    // The command never relies on a launch, nor a launch on the command.
+    // A launch does not rely on the command.
     f.verify().unwrap();
     fs::write(&exe, b"PYTHON").unwrap();
     assert!(launch(&f.pin).is_err());
@@ -899,9 +899,16 @@ fn launches_hash_the_files_once_and_again_after_a_failure() {
 
     fs::write(&exe, b"PYTHON").unwrap();
     launch(&f.pin).unwrap();
-    assert!(f.verify().is_err());
     // Another index has not been matched yet.
     assert!(launch(&f.pin.to_uppercase()).is_err());
+    fs::write(&exe, b"python").unwrap();
+    launch(&f.pin).unwrap();
+
+    // The command does not rely on a launch, and the next launch finds what the command found.
+    fs::write(&exe, b"PYTHON").unwrap();
+    launch(&f.pin).unwrap();
+    assert!(f.verify().is_err());
+    assert!(launch(&f.pin).is_err());
     fs::write(&exe, b"python").unwrap();
 
     let extra = f.root.join("py/unexpected");
