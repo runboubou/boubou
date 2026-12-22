@@ -965,6 +965,7 @@ def order_replies(unit, link_line=None):
                 yield from consume(tracked(), generation, language, context, *args, **kwargs)
                 if track_finish and not context.interrupted:
                     finish_reason = reason
+                    context._boubou_cut_off = reason == "length"
 
         model._stream_tokens = stream
         # A reply that is still stopping can have its own limit in gen_kwargs.

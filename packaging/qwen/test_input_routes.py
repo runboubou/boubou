@@ -1237,7 +1237,8 @@ def check_mlx_limits(voice, handler, lookup):
             voice["order_replies"](unit, SimpleNamespace(get=lambda: None) if link else None)
 
         def run(cap, words, *, limit=None, session_limit=None, queued_update=None, modality="text",
-                status="incomplete", mode="length", bare=False, automatic=False, reissues=(), resume=False, **fields):
+                status="incomplete", mode="length", written="Echo", bare=False, automatic=False,
+                reissues=(), resume=False, **fields):
             config.session.max_output_tokens = session_limit
             scope.new_response()
             events, spoken, started, closed = [], [], [], []
@@ -1256,8 +1257,9 @@ def check_mlx_limits(voice, handler, lookup):
             def tokens(*_, max_tokens, **options):
                 started.append(max_tokens)
                 try:
-                    if mode == "stop":
-                        yield SimpleNamespace(text="Echo", finish_reason="stop")
+                    if mode in ("stop", "text tool", "cut off"):
+                        reason = "length" if mode == "cut off" else "stop"
+                        yield SimpleNamespace(text=written, finish_reason=reason)
                         return
                     assert 0 < max_tokens <= 512
                     for index in range(max_tokens):
@@ -1356,8 +1358,8 @@ def check_mlx_limits(voice, handler, lookup):
             if mode == "overflow":
                 assert done.status_details.error.type == "input_too_long"
                 assert not done.output
-            if mode == "native tool":
-                assert not any(item.type == "function_call" for item in done.output)
+            calls = [(item.name, item.arguments) for item in done.output or [] if item.type == "function_call"]
+            assert calls == ([("lookup", "{}")] if mode == "text tool" else []), (mode, done)
 
         return config, configured, run
 
@@ -1384,6 +1386,13 @@ def check_mlx_limits(voice, handler, lookup):
     run(3, 2, limit=3, mode="midstream", status="cancelled")
     run(3, 3, limit=3, mode="error", status="failed")
     run(1, 0, limit=1, tools=[lookup], mode="native tool", status="failed")
+    # Qwen's own form of a call, through the handler and the Realtime events.
+    call = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
+    for modality in ("audio", "text"):
+        run(512, 0, tools=[lookup], modality=modality, mode="text tool", written=call, status="completed")
+        run(512, 0, tools=[lookup], modality=modality, mode="stop", written=call.replace("lookup", "other"),
+            status="failed")
+        run(20, 0, limit=20, tools=[lookup], modality=modality, mode="cut off", written=call[:30])
     with patch.object(voice["actions"], "mlx_keys", return_value=lambda tokens, logits: logits):
         run(256, 0, limit=300, tools=[lookup], tool_choice="required", status="failed")
     run(512, 1, mode="stop", status="completed")  # Same worker after cancellation and failure.

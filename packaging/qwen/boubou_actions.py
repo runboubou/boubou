@@ -776,6 +776,8 @@ def mlx_keys(tokenizer, tools, choice):
     return constrain
 
 
+# The last chunk can end just before the ">".
+_BLOCK = re.compile(r"<(?:code|tool_call)(?:>|\Z)")
 _TEXT_CALL = re.compile(r"<tool_call>\s*<function=")
 _TEXT_VALUE = r"((?:(?!</?(?:tool_call|function|parameter)\b).)*)"
 _TEXT_PARAMETER = r"\s*<parameter=([^>\n]+)>" + _TEXT_VALUE + "</parameter>"
@@ -831,7 +833,7 @@ class _TextCall:
             arguments[name] = _text_argument(schema, name, text.removeprefix("\n").removesuffix("\n"))
         return ResponseFunctionToolCall(
             type="function_call", id=_generate_id("fc"), call_id=_generate_id("call"), name=tool.name,
-            arguments="{" + ", ".join(f"{json.dumps(name)}: {value}" for name, value in arguments.items()) + "}",
+            arguments="{" + ", ".join(f"{json.dumps(name)}: {text}" for name, text in arguments.items()) + "}",
             status="in_progress")
 
 
@@ -861,7 +863,7 @@ def _check_mlx_blocks(text, calls, lm):
         return json.loads(source, object_pairs_hook=_unique_fields, parse_float=_decimal)
 
     try:
-        while marker := re.search(r"<code>|<tool_call>", text):
+        while marker := _BLOCK.search(text):
             if marker[0] == lm.ENTER_CODE:
                 source, end, text = text[marker.end():].partition(lm.END_CODE)
                 node = ast.parse(source.strip(), mode="eval").body
@@ -939,13 +941,31 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
         if not tools:
             ctx.block_regex = lm.build_block_regex()
             ctx.enter_code, ctx.end_code = lm.ENTER_CODE, lm.END_CODE
-        pending = []
+        pending, said = [], False
+
+        def find_block():
+            # The pin strips whole blocks. Tags outside one would be spoken.
+            block = _BLOCK.search(ctx.raw_generated_text)
+            if _MARKUP.search(ctx.raw_generated_text[:block and block.start()]):
+                raise ValueError("Unexpected tool markup")
+            return block
+
         for chunk in generate(chat, language, gen, ctx, config, response):
             if chunk.tools or pending:
                 pending.append(chunk)
             else:
+                find_block()
+                said = said or bool(chunk.text.strip())
                 yield chunk
-        if pending and not cancelled() and not ctx.cancelled:
+        if cancelled() or ctx.cancelled:
+            return
+        block = find_block()
+        said = said or bool(ctx.printable_text.strip())
+        # Without tools, a call copied from the history is dropped if the reply also has words.
+        # A reply cut off inside a call ends as incomplete, not completed.
+        if block and not pending and (tools or not said) and not getattr(ctx, "_boubou_cut_off", False):
+            raise ValueError("Unusable function call")
+        if pending:
             if not getattr(ctx, "_boubou_finished", False):
                 raise ValueError("Incomplete tool stream")
             _check_mlx_blocks(ctx.raw_generated_text, (t for chunk in pending for t in chunk.tools), lm)
