@@ -23,6 +23,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/qwen-macos.yml'
+      - '.github/scripts/reuse_model_checks.py'
   schedule:
     - cron: '23 4 * * 1'
   workflow_dispatch:
@@ -200,7 +201,8 @@ jobs:
       - name: Build or reuse the relocatable arm64 runtime and lock the model files
         id: runner
         env:
-          REUSE: ${{ inputs.native != true && inputs.reuse == true }}
+          # A pull request that changes this workflow tries what a release does.
+          REUSE: ${{ inputs.native != true && (inputs.reuse == true || github.event_name == 'pull_request') }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
