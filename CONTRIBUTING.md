@@ -22,7 +22,7 @@ cargo test --locked --all-targets --all-features
 ```
 
 Tests cover protocol, download and lifecycle behavior with fakes. A pull
-request loads no real model. They run later:
+request loads no real model. Those run later:
 
 - **After a merge**, the team's own Mac speaks and listens with two voices on
   the newest commit of `main`, at most every half hour. The commit gets the
