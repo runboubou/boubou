@@ -511,6 +511,7 @@ class Pair(unittest.TestCase):
                                 pair.verify_pair(Path(root), receipts)
                 fixture.pack(fixture.entries.items())
                 fixture.bundle()
+                fixture.inventory()
             a, b = fixtures
             b.pack((b.entries | {b.app_member: a.app}).items())
             b.bundle()
