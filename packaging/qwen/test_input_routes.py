@@ -1366,6 +1366,8 @@ def check_mlx_limits(voice, handler, lookup):
             if status == "incomplete":
                 assert done.status_details.reason == "max_output_tokens"
                 assert resume or replies() == before
+            if automatic:
+                assert replies() == before + 1  # Even a cut one is reported completed and kept.
             if mode == "overflow":
                 assert done.status_details.error.type == "input_too_long"
                 assert not done.output
