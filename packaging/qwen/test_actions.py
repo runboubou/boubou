@@ -310,7 +310,7 @@ class Decisions(unittest.TestCase):
         from threading import Lock
 
         model = self.decider()
-        tools = [dict(TALK, name=f"t{i}") for i in range(65)]
+        tools = [dict(TALK, name=f"t{i}") for i in range(31)]  # The last one needs a second batch.
         with (ThreadPoolExecutor(max_workers=1) as model.worker,
               patch.object(model, "_logits", wraps=model._logits) as batches):
             model.gate = Lock()
@@ -326,11 +326,12 @@ class Decisions(unittest.TestCase):
         encode = model.tokenizer.encode.side_effect
         model.tokenizer.encode.side_effect = lambda text, **kw: SimpleNamespace(
             ids=[1] * 65 if text.startswith(" lookup:") else encode(text).ids)
-        tools = [TALK, dict(LOOKUP, description="PRIVATE")]
-        with self.assertRaises(ValueError) as raised:
+        tools = [TALK] * 40 + [dict(LOOKUP, description="PRIVATE")]  # A full batch comes first.
+        with patch.object(model, "_logits") as batches, self.assertRaises(ValueError) as raised:
             model._score("Start.", [], {}, tools, time.monotonic() + 30, lambda: False)
         self.assertEqual(str(raised.exception), 'The name and description of the tool "lookup" take 65 tokens, but '
-                         "the decision model reads at most 64. Shorten the description.")
+                         "the decision model reads at most 64. Shorten the name or description.")
+        batches.assert_not_called()
 
     def test_decision_keeps_the_outcome_not_past_call_syntax(self):
         context = CONTEXT + ' {"output": "Confirmed."}'

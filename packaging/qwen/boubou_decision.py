@@ -18,7 +18,7 @@ class DescriptionTooLong(ValueError):
 
     def __init__(self, tool, tokens, limit):
         super().__init__(f'The name and description of the tool "{tool}" take {tokens} tokens, but the decision '
-                         f"model reads at most {limit}. Shorten the description.")
+                         f"model reads at most {limit}. Shorten the name or description.")
 
 
 class Decider:
@@ -92,23 +92,26 @@ class Decider:
         context = self.tokenizer.encode("\n".join(context)).ids[:self.context_limit]
         # Bound the quadratic attention masks by packed tokens. All options share
         # the same prefix and reset positions, so only the final softmax is global.
-        scores, batch, size = [], [], 0
+        # Check every option before scoring, so a slow batch cannot hide one that is too long.
+        batches, size = [[]], 0
         for tool in [None, *tools]:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Decision deadline expired")
-            if cancelled():
-                raise RuntimeError("Decision cancelled")
             option = TALK if tool is None else tool["name"] + ": " + (tool.get("description") or "")
             tokens = self.tokenizer.encode(" " + option, add_special_tokens=False).ids
             if len(tokens) > self.option_limit:
                 raise DescriptionTooLong(tool["name"], len(tokens), self.option_limit)
             tokens.append(self.tokenizer.token_to_id("[SEP]"))
-            if batch and size + len(tokens) > 2048:
-                scores.append(self._logits(context, batch))
-                batch, size = [], 0
-            batch.append(tokens)
+            if batches[-1] and size + len(tokens) > 2048:
+                batches.append([])
+                size = 0
+            batches[-1].append(tokens)
             size += len(tokens)
-        scores.append(self._logits(context, batch))
+        scores = []
+        for batch in batches:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Decision deadline expired")
+            if cancelled():
+                raise RuntimeError("Decision cancelled")
+            scores.append(self._logits(context, batch))
         scores = torch.cat(scores)
         probability, best = torch.stack((1 - scores.softmax(-1)[0], scores[1:].argmax())).tolist()
         if not math.isfinite(probability):
