@@ -737,15 +737,22 @@ def check_provider(voice):
             scope.cancel()
         yield
 
-    def tokens(*args, **kwargs):
+    def tokens(*args, prompt_progress_callback, prefill_step_size, **kwargs):
+        # Like mlx-lm, read all but the last token of a 2,000-token prompt in steps.
+        read.clear()
+        for done in (*range(0, 1999, prefill_step_size), 1999):
+            read.append(done)
+            if done and cancel_prompt:
+                scope.cancel()
+            prompt_progress_callback(done, 2000)
         started.set()
         yield "Hello."
 
-    started, sent = Event(), []
-    model, run = wire(MLX, backend="mlx")
+    started, sent, read, cancel_prompt = Event(), [], [], False
     with (patch.object(language_model, "MLXLockContext", lock, create=True),
           patch.object(language_model, "mlx_stream_generate", tokens, create=True),
           patch("torch.mps.empty_cache")):
+        model, run = wire(MLX, backend="mlx")
         for interrupt in (True, False):
             *parts, end = run()
             assert isinstance(end, EndOfResponse) and not end.error
@@ -769,6 +776,16 @@ def check_provider(voice):
         sent.clear()
         *_, end = run(tools=[lookup], tool_choice="required")
         assert end.error and [messages[-1]["content"] for messages in sent] == [""]
+        # A cancel while the prompt is read stops at the next step. The next reply does not wait for the rest.
+        for options in ({}, dict(tools=[lookup], tool_choice="required")):
+            started.clear()
+            cancel_prompt = True
+            with patch.object(voice["actions"], "mlx_keys", return_value=None):
+                end, = run(**options)
+            assert isinstance(end, EndOfResponse) and read == [0, 512] and not started.is_set()
+            cancel_prompt = False
+            *parts, end = run()
+            assert parts[0].text == "Hello." and not end.error and read[-1] == 1999
 
     check_mlx_limits(voice, MLX, lookup)
 
@@ -797,7 +814,8 @@ def check_mlx_limits(voice, handler, lookup):
                                cancel_scope=scope, service=service, output_queue=Queue(), text_output_queue=Queue(),
                                response_playing=Event(), session=SimpleNamespace(
                                    session_id=session, released_at=None, pending_output_item=None))
-        voice["order_replies"](unit, SimpleNamespace(get=lambda: None) if link else None)
+        with patch.object(language_model, "mlx_stream_generate", None, create=True):
+            voice["order_replies"](unit, SimpleNamespace(get=lambda: None) if link else None)
 
         def run(cap, words, *, limit=None, session_limit=None, queued_update=None, modality="text",
                 status="incomplete", mode="length", bare=False, automatic=False, reissues=(), resume=False, **fields):
