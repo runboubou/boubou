@@ -34,8 +34,8 @@ export BOUBOU_HOME="$work/cache" BOUBOU_NO_UPDATE_CHECK=1
 together() {
   local names=() pids=() i status=0
   for i in "$@"; do
-    # Line by line, so that the log of a command that hangs says why.
-    { "$i" 2>&1 | sed -l "s/^/$i: /"; } &
+    # Line by line, so that the log of a command that hangs says why. In other locales sed stops at a stray byte.
+    { "$i" 2>&1 | LC_ALL=C sed -l "s/^/$i: /"; } &
     names+=("$i") pids+=($!)
   done
   for i in "${!pids[@]}"; do
