@@ -13,6 +13,8 @@ from unittest.mock import ANY, Mock, call, patch
 import boubou_speech
 import pocket
 
+CONTRACT = Path(__file__).resolve().parents[3] / "src/serve/vectors.json"
+
 
 class SpeechAppTest(unittest.TestCase):
     def test_prepares_and_loads_only_the_cpu_alba_model(self):
@@ -123,7 +125,7 @@ class PublicSpeechTest(unittest.IsolatedAsyncioTestCase):
     async def test_access_host_origin_and_disabled_routes(self):
         good = [(b"authorization", b"Bearer synthetic-key")]
         for headers in ([], [(b"authorization", b"Bearer wrong")],
-                        good * 2, good + [(b"host", b"127.0.0.1:12345")],
+                        good + [(b"host", b"127.0.0.1:12345")],
                         good + [(b"origin", b"https://example.invalid")]):
             response, reads = await self.request("/v1/audio/transcriptions", method="POST", headers=headers)
             self.assertIn(response[0]["status"], (401, 403))
@@ -150,9 +152,8 @@ class PublicSpeechTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn((b"authorization", b"Bearer synthetic-key"), scope["headers"])
         self.assertIn((b"boubou-runner-key", b"synthetic-key"), scope["headers"])
         self.assertEqual(body["body"], b"{}")
-        for method, path in (("GET", "/"), ("GET", "/v1/audio/speech"), ("POST", "/v1/models")):
-            response, _ = await self.request(path, method=method, headers=good)
-            self.assertEqual(response[0]["status"], 404)
+        response, _ = await self.request("/", headers=good)
+        self.assertEqual(response[0]["status"], 404)
         response, reads = await self.request("/v1/audio/speech", method="POST",
                                              headers=good + [(b"boubou-runner-key", b"fake")])
         self.assertEqual(response[0]["status"], 400)
@@ -457,6 +458,49 @@ class PublicCombinedTest(unittest.IsolatedAsyncioTestCase):
             self.release.set()
             await asyncio.gather(first, second)
         self.assertEqual([call[0] for call in self.calls], ["speech", "transcription"])
+
+
+class SharedContractTest(unittest.IsolatedAsyncioTestCase):
+    async def test_answers_like_the_gateway(self):
+        """The gateway runs the same list. Cross-origin access and OPTIONS differ on purpose."""
+        async def private(scope, receive, send):
+            self.fail("A refused request reached the runner")
+
+        key = b"synthetic-key"
+        apps = {
+            "speech": boubou_speech.public_speech_app(private, key, 12345),
+            "transcription": boubou_speech.public_transcription_app(private, key, 12345),
+            "speech,transcription": boubou_speech.public_speech_transcription_app(private, private, key, 12345),
+        }
+        requests = json.loads(CONTRACT.read_text("utf-8"))
+        for request, apis in ((request, apis) for request in requests for apis in request["apis"]):
+            with self.subTest(request["name"], apis=apis):
+                fill = lambda text: text.replace("{key}", key.decode()).encode()
+                path, _, query = fill(request["path"]).partition(b"?")
+                sent = []
+
+                async def receive():
+                    self.fail("A refusal waited for the body")
+
+                async def send(message):
+                    sent.append(message)
+
+                await apps[apis]({
+                    "type": "http", "method": request["method"], "path": path.decode(), "query_string": query,
+                    "headers": [(b"host", b"127.0.0.1:12345"),
+                                *((name.lower().encode(), fill(value)) for name, value in request["headers"])],
+                }, receive, send)
+                headers = dict(sent[0]["headers"])
+                body = json.loads(sent[1]["body"])
+                self.assertEqual(sent[0]["status"], request["status"])
+                for name in ("Allow", "Retry-After", "WWW-Authenticate"):
+                    expected = request["reply_headers"].get(name)
+                    self.assertEqual(headers.get(name.lower().encode()), expected and expected.encode())
+                if "body" in request:
+                    self.assertEqual(body, request["body"])
+                else:
+                    self.assertEqual({name: body["error"][name] for name in ("code", "type")}, request["error"])
+                    self.assertIsNone(body["error"]["param"])
 
 
 class CombinedServerTest(unittest.TestCase):
