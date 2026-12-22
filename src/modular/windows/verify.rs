@@ -326,11 +326,13 @@ const STRAYS: [&str; 2] = ["desktop.ini", "Thumbs.db"];
 /// More threads take CPU time from the running game.
 const THREADS: usize = 4;
 
-/// `strays` names extra files that may lie in the root, in any case.
+/// `strays` names extra files that may lie in the root, in any case. `hashed` files need only
+/// their size.
 fn check_tree(
     root: &Path,
     mut tree: Tree<'_>,
     strays: &[&str],
+    hashed: bool,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<()> {
     let mut pending = vec![(root.to_owned(), String::new())];
@@ -360,7 +362,13 @@ fn check_tree(
                 pending.push((item.path(), relative + "/"));
                 continue;
             };
-            files.push((item.path(), size, sha256));
+            if hashed {
+                // The folder's listing has the size, so nothing is opened and scanned.
+                let info = item.metadata()?;
+                ensure!(info.is_file() && info.len() == size);
+            } else {
+                files.push((item.path(), size, sha256));
+            }
         }
     }
     ensure!(tree.is_empty());
@@ -459,7 +467,7 @@ pub(super) fn decision_until(
         .iter()
         .map(|file| (file.path.as_str(), Some((file.size, file.sha256.as_str()))))
         .collect();
-    let result = check_tree(root, tree, &STRAYS, &check);
+    let result = check_tree(root, tree, &STRAYS, false, &check);
     check()?;
     result.with_context(|| {
         format!(
@@ -555,8 +563,19 @@ enum IndexProfile {
     SpeechTranscription,
 }
 
+/// Hashes every file and changes nothing.
 pub(crate) fn runner(root: &Path, index: &Path, pin: &str) -> Result<usize> {
-    runner_until(root, index, pin, || Ok(()))
+    verify_until(root, index, pin, || Ok(()), IndexProfile::T1, false)
+}
+
+/// A launch leaves this in the runner, with the digest of the index that every file matched. Later
+/// launches compare only names and sizes, until one fails. A new installation has no such file.
+const CHECKED: &str = "checked";
+
+/// Makes the next launch hash every file again.
+pub(super) fn recheck(root: &Path) {
+    // It may be gone already.
+    let _ = fs::remove_file(root.join(CHECKED));
 }
 
 pub(super) fn runner_until(
@@ -565,7 +584,7 @@ pub(super) fn runner_until(
     pin: &str,
     check: impl Fn() -> Result<()> + Sync,
 ) -> Result<usize> {
-    verify_until(root, index, pin, check, IndexProfile::T1)
+    verify_until(root, index, pin, check, IndexProfile::T1, true)
 }
 
 pub(super) fn speech_until(
@@ -574,7 +593,7 @@ pub(super) fn speech_until(
     pin: &str,
     check: impl Fn() -> Result<()> + Sync,
 ) -> Result<usize> {
-    verify_until(root, index, pin, check, IndexProfile::Speech)
+    verify_until(root, index, pin, check, IndexProfile::Speech, true)
 }
 
 pub(super) fn transcription_until(
@@ -583,7 +602,7 @@ pub(super) fn transcription_until(
     pin: &str,
     check: impl Fn() -> Result<()> + Sync,
 ) -> Result<usize> {
-    verify_until(root, index, pin, check, IndexProfile::Transcription)
+    verify_until(root, index, pin, check, IndexProfile::Transcription, true)
 }
 
 pub(super) fn speech_transcription_until(
@@ -592,7 +611,14 @@ pub(super) fn speech_transcription_until(
     pin: &str,
     check: impl Fn() -> Result<()> + Sync,
 ) -> Result<usize> {
-    verify_until(root, index, pin, check, IndexProfile::SpeechTranscription)
+    verify_until(
+        root,
+        index,
+        pin,
+        check,
+        IndexProfile::SpeechTranscription,
+        true,
+    )
 }
 
 fn verify_until(
@@ -601,6 +627,7 @@ fn verify_until(
     pin: &str,
     check: impl Fn() -> Result<()> + Sync,
     profile: IndexProfile,
+    launch: bool,
 ) -> Result<usize> {
     check()?;
     ensure!(
@@ -641,8 +668,12 @@ fn verify_until(
     };
     #[cfg(windows)]
     local(root).context(Unverified("Expected a local T1 runner."))?;
-    let result = check_tree(root, tree, &[], &check);
+    let hashed = launch && fs::read_to_string(root.join(CHECKED)).is_ok_and(|digest| digest == pin);
+    let result = check_tree(root, tree, &[CHECKED], hashed, &check);
     check()?;
+    if launch && result.is_err() {
+        recheck(root);
+    }
     result.context(Unverified(match profile {
         IndexProfile::T1 => "The installed T1 runner does not match the index.",
         IndexProfile::Speech => "The installed speech runner does not match the index.",
@@ -653,6 +684,10 @@ fn verify_until(
             "The installed speech-transcription runner does not match the index."
         }
     }))?;
+    if launch && !hashed {
+        // Without it, the next launch only takes longer.
+        let _ = fs::write(root.join(CHECKED), pin);
+    }
     Ok(index.entries.len())
 }
 

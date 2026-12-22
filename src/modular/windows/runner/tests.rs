@@ -1125,6 +1125,8 @@ fn owner_fixture() -> Result<()> {
     let root = Path::new("Moved 语音");
     let index = Path::new("pair/index.json");
     let pin = env::var("BOUBOU_TEST_PIN")?;
+    // Only a failure makes the next launch hash the files again.
+    let checked = root.join("checked");
     // A missing optional package leaves the verified base usable.
     let mut owner = Owner::with_decision_model(PathBuf::from("absent"));
     fs::write("case", "selection-unverified")?;
@@ -1209,7 +1211,11 @@ fn owner_fixture() -> Result<()> {
         wait(&case.join("action"))?;
         match name {
             "plain" => drop(std::mem::take(&mut owner)),
-            "failure" | "crash" => assert!(owner.check().is_err()),
+            "failure" | "crash" => {
+                assert!(checked.exists());
+                assert!(owner.check().is_err());
+                assert!(!checked.exists());
+            }
             "cancel" => {
                 cancelled.store(true, Ordering::Release);
                 wait(&case.join("retired"))?;
@@ -1224,6 +1230,7 @@ fn owner_fixture() -> Result<()> {
                 if name == "loading" {
                     let error = owner.connect(Duration::from_secs(30)).unwrap_err();
                     assert!(error.is::<Cancelled>(), "{error:#}");
+                    assert!(checked.exists());
                 } else {
                     owner.stop()?;
                 }

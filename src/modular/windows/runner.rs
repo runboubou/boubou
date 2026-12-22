@@ -242,6 +242,7 @@ impl Owner {
             match Running::launch(&job, root, decision, socket, endpoint, cancelled, select) {
                 Ok(running) => Some(running),
                 Err(error) => {
+                    verify::recheck(root);
                     retire(&job)?;
                     return Err(error);
                 }
@@ -310,6 +311,10 @@ impl Owner {
             .running
             .as_ref()
             .is_some_and(|run| run.child.cancelled());
+        if !cancelled && let Some(run) = &self.running {
+            // A damaged file may be the cause.
+            verify::recheck(&run.root);
+        }
         match self.stop() {
             Err(error) => error,
             Ok(()) if cancelled => Cancelled("T1 session cancelled.").into(),
@@ -501,6 +506,7 @@ impl Configured {
 }
 
 struct Running {
+    root: PathBuf,
     child: Arc<Child>,
     watcher: JoinHandle<Result<()>>,
     endpoint: Endpoint,
@@ -551,6 +557,7 @@ impl Running {
             }
         })?;
         Ok(Self {
+            root: root.to_owned(),
             child,
             watcher,
             endpoint,

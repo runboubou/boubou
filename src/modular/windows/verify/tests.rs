@@ -268,6 +268,7 @@ fn speech_verification_pins_index_and_checks_installed_bytes() {
     assert_eq!(speech_until(&root, &path, &pin, || Ok(())).unwrap(), 5);
     assert!(runner(&root, &path, &pin).is_err());
     assert!(speech_until(&root, &path, &"0".repeat(64), || Ok(())).is_err());
+    recheck(&root);
     fs::write(root.join("tts/model.safetensors"), b"MODEL").unwrap();
     assert!(speech_until(&root, &path, &pin, || Ok(())).is_err());
     fs::write(root.join("tts/model.safetensors"), b"model").unwrap();
@@ -881,6 +882,58 @@ fn rejects_changed_missing_additional_and_aliased_files() {
     fs::rename(&exe, &moved).unwrap();
     fs::rename(moved, f.root.join("py/PYTHON.exe")).unwrap();
     assert!(f.verify().is_err());
+}
+
+#[test]
+fn launches_hash_the_files_once_and_again_after_a_failure() {
+    let f = Fixture::new();
+    let launch = |pin: &str| runner_until(&f.root, &f.index, pin, || Ok(()));
+    let exe = f.root.join("py/python.exe");
+    // The command never relies on a launch, nor a launch on the command.
+    f.verify().unwrap();
+    fs::write(&exe, b"PYTHON").unwrap();
+    assert!(launch(&f.pin).is_err());
+    fs::write(&exe, b"python").unwrap();
+    assert_eq!(launch(&f.pin).unwrap(), FILES.len());
+    f.verify().unwrap();
+
+    fs::write(&exe, b"PYTHON").unwrap();
+    launch(&f.pin).unwrap();
+    assert!(f.verify().is_err());
+    // Another index has not been matched yet.
+    assert!(launch(&f.pin.to_uppercase()).is_err());
+    fs::write(&exe, b"python").unwrap();
+
+    let extra = f.root.join("py/unexpected");
+    type Change<'a> = &'a dyn Fn() -> std::io::Result<()>;
+    let changes: [Change; 3] = [
+        &|| fs::write(&exe, b"short"),
+        &|| fs::remove_file(&exe),
+        &|| fs::write(&extra, b""),
+    ];
+    for change in changes {
+        launch(&f.pin).unwrap();
+        change().unwrap();
+        assert!(launch(&f.pin).is_err());
+        // Repaired in place, but with the wrong contents.
+        fs::write(&exe, b"PYTHON").unwrap();
+        let _ = fs::remove_file(&extra);
+        assert!(launch(&f.pin).is_err());
+        fs::write(&exe, b"python").unwrap();
+    }
+
+    // A game that leaves during the check is no failure.
+    launch(&f.pin).unwrap();
+    let checks = AtomicUsize::new(0);
+    let cancelled = runner_until(&f.root, &f.index, &f.pin, || {
+        ensure!(checks.fetch_add(1, Ordering::Relaxed) < 4, "Cancelled");
+        Ok(())
+    });
+    assert_eq!(cancelled.unwrap_err().to_string(), "Cancelled");
+    fs::write(&exe, b"PYTHON").unwrap();
+    launch(&f.pin).unwrap();
+    recheck(&f.root);
+    assert!(launch(&f.pin).is_err());
 }
 
 #[test]
