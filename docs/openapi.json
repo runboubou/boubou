@@ -375,6 +375,37 @@
                         "max_wait_seconds": 30
                       }
                     }
+                  },
+                  "realtime_only": {
+                    "summary": "`serve --apis realtime`, as on Linux. A list with `realtime` loads the same models as the full service.",
+                    "value": {
+                      "object": "boubou.capabilities",
+                      "api_version": 1,
+                      "profile": "modular",
+                      "profile_id": "kokoro:82m",
+                      "model": "boubou",
+                      "state": "idle",
+                      "components": {
+                        "stt": "parakeet-tdt-0.6b-v3",
+                        "llm": "Qwen3.5-4B-Q4_K_M",
+                        "tts": "kokoro:82m"
+                      },
+                      "speech": null,
+                      "transcription": null,
+                      "realtime": {
+                        "ready": true,
+                        "sample_rate_hz": 24000,
+                        "tools": true,
+                        "decision_model": false,
+                        "turn_detection": [
+                          "server_vad"
+                        ],
+                        "item_retrieve": false,
+                        "item_truncate": false,
+                        "max_message_bytes": 65536
+                      },
+                      "queue": null
+                    }
                   }
                 }
               }
@@ -981,7 +1012,7 @@
             }
           },
           "400": {
-            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API.",
+            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API, or `--apis` leaves out this operation.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -1309,7 +1340,7 @@
             }
           },
           "400": {
-            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API; `invalid_input`: missing, blank or invalid input, including lone UTF-16 surrogates; `invalid_format`: unknown response_format; `unsupported_parameter`: a setting Boubou cannot apply; `voice_not_found`: strict_voice with a missing, blank or unlisted voice. Framing problems come from the gateway; body checks come from the voice runner.",
+            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API, or `--apis` leaves out this operation; `invalid_input`: missing, blank or invalid input, including lone UTF-16 surrogates; `invalid_format`: unknown response_format; `unsupported_parameter`: a setting Boubou cannot apply; `voice_not_found`: strict_voice with a missing, blank or unlisted voice. Framing problems come from the gateway; body checks come from the voice runner.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -1929,7 +1960,7 @@
             }
           },
           "400": {
-            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API; `unsupported_parameter`: a setting Boubou cannot apply; `invalid_format`: unknown response_format; `invalid_audio`: file cannot be decoded as audio, or exceeds 192 kHz or 8 channels; `empty_audio`: file has no audio frames. Framing problems come from the gateway; body checks come from the voice runner.",
+            "description": "Bad Request. `invalid_request`: malformed request; `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API, or `--apis` leaves out this operation; `unsupported_parameter`: a setting Boubou cannot apply; `invalid_format`: unknown response_format; `invalid_audio`: file cannot be decoded as audio, or exceeds 192 kHz or 8 channels; `empty_audio`: file has no audio frames. Framing problems come from the gateway; body checks come from the voice runner.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -2630,7 +2661,7 @@
             }
           },
           "400": {
-            "description": "Bad Request. `invalid_request`: malformed request or WebSocket handshake (not HTTP/1.1, or a `Host`, `Connection`, `Upgrade`, `Sec-WebSocket-*` field breaking the rules of its parameter); `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API.",
+            "description": "Bad Request. `invalid_request`: malformed request or WebSocket handshake (not HTTP/1.1, or a `Host`, `Connection`, `Upgrade`, `Sec-WebSocket-*` field breaking the rules of its parameter); `ambiguous_credentials`: more than one credential; `key_in_url`: query key over plaintext; `unsupported_profile`: Liquid profile has no voice API, or `--apis` leaves out this operation.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -3106,7 +3137,7 @@
       },
       "Capabilities": {
         "type": "object",
-        "description": "What this server and client can use. A modular profile fills the operations it permits. A Liquid profile sets every operation, `components`, `model` and `queue` to null. Stop on an unknown `api_version`. Treat missing flags as unsupported.",
+        "description": "What this server and client can use. A modular profile fills the operations it permits. A Liquid profile sets every operation, `components`, `model` and `queue` to null. `queue` is also null when neither audio POST is offered. Stop on an unknown `api_version`. Treat missing flags as unsupported.",
         "required": [
           "object",
           "api_version",
@@ -3148,10 +3179,7 @@
             "description": "`busy` while a Realtime visit, a phone call or an audio POST holds the voice runner, and until the runner confirms that it has finished that work. `unavailable` when the gateway has lost the private modular runner reservation."
           },
           "model": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": ["string", "null"],
             "enum": [
               "boubou",
               null
@@ -3186,7 +3214,7 @@
                 "type": "null"
               }
             ],
-            "description": "Null on Liquid and when the voice is private."
+            "description": "Null on Liquid, when the voice is private and when `--apis` leaves out `speech`."
           },
           "transcription": {
             "oneOf": [
@@ -3197,7 +3225,7 @@
                 "type": "null"
               }
             ],
-            "description": "Null on Liquid."
+            "description": "Null on Liquid and when `--apis` leaves out `transcription`."
           },
           "realtime": {
             "oneOf": [
@@ -3208,7 +3236,7 @@
                 "type": "null"
               }
             ],
-            "description": "Null on Liquid and when the voice is private."
+            "description": "Null on Liquid, when the voice is private and when `--apis` leaves out `realtime`."
           }
         },
         "additionalProperties": false

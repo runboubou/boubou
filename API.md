@@ -67,7 +67,7 @@ Read each operation by itself. The components only name the loaded models.
 | An operation is `null` | This server does not offer it to this client. |
 | An operation has `ready: false` | It is offered, but the gateway has lost the voice runner. `state` is `unavailable`. Boubou is starting a new runner, so check again after a moment. With `--apis speech` or `--apis speech,transcription`, `boubou serve` ends instead. If it stays `unavailable`, ask the owner to restart `boubou serve`. |
 | `state` is `busy` | A Realtime visit, a phone call or an audio POST holds the voice runner, and `state` does not say which. The operations stay `ready: true`. An audio POST [waits for its turn](#audio-posts) behind another audio POST, but gets `409 busy` during a visit or call. It can stay `busy` for a moment after that work ends, until the runner confirms that it has finished. An audio POST waits for that, and a new Realtime connection waits up to 2 seconds if no audio POST is in line. Otherwise, a new Realtime connection gets `409 busy`. If the runner does not confirm within about 10 seconds, Boubou [replaces it](docs/service.md#if-the-voice-runner-exits-or-gets-stuck), and POSTs still waiting get `503 runner_unavailable`. With `--apis speech` or `--apis speech,transcription` it is not replaced and stays `busy` until it finishes. |
-| A component is `null` | That model is not loaded. With `--apis speech,transcription`, both operations work while `llm` is `null`. |
+| A component is `null` | That model is not loaded. With `--apis speech,transcription`, both operations work while `llm` is `null`. With an `--apis` list that has `realtime`, all three are loaded even if `speech` or `transcription` is `null`. |
 
 ```python
 def check(capabilities, operation):
@@ -83,7 +83,7 @@ def check(capabilities, operation):
 
 While `api_version` is `1`, new fields and new `state` values can appear, and a component can become `null`. Ignore fields you do not know, go by `ready` for a `state` you do not know, and accept `null` for every component and operation. Removing a field or changing what it means needs a new `api_version`. [openapi.json](docs/openapi.json) describes exactly one build and rejects fields it does not list, so regenerate a strict client from the file of the build you support.
 
-If you generated a client from a development build before `state: "unavailable"` and `null` components were added, regenerate it. The old description allowed only `idle` and `busy`, `ready: true` and a string for every component. The six examples under `GET /capabilities` in [openapi.json](docs/openapi.json) cover these cases, and the tests compare them with what the server sends.
+If you generated a client from a development build before `state: "unavailable"` and `null` components were added, regenerate it. The old description allowed only `idle` and `busy`, `ready: true` and a string for every component. The seven examples under `GET /capabilities` in [openapi.json](docs/openapi.json) cover these cases, and the tests compare them with what the server sends.
 
 ## Voice access
 
@@ -147,6 +147,8 @@ On the Liquid phone page, keep the same `/talk` connection open for follow-ups. 
 ### Running as a service
 
 On Apple Silicon, [`--apis speech`](docs/service/speech.md) serves the locked Pocket English/Alba voice without loading STT or an LLM; [`--apis transcription`](docs/service/transcription.md) serves the locked Whisper recognizer without TTS or an LLM. Omitting `--apis` keeps the full service.
+
+On macOS and Linux, add `realtime` to the list for an app that needs live conversation, with any preset that has a voice API and any built-in voice. For example, `boubou serve kokoro:82m --apis realtime` offers Realtime without the audio POSTs and the voice list. Add `speech` for `POST /audio/speech` and `GET /audio/voices`, and `transcription` for `POST /audio/transcriptions`, as in `--apis realtime,speech`. The order does not matter. These lists load the same models as the full service, because Realtime needs all of them, and take the same options. Discovery, robot approvals, the phone page and `--headless` also work the same. An operation left out is `null` in `GET /capabilities`, and its routes answer `400 unsupported_profile`.
 
 To keep Boubou running for apps on this computer without a terminal, for example under launchd or systemd, run `boubou serve kokoro:82m --headless`. Add `--offline` once the model is downloaded. A service listens on loopback only unless you add `--lan`, and offers no phone page or `/talk`. It prints no key, QR code or key-bearing link. When it is ready it prints the API base and the path of the key file, `serve/key` in Boubou's cache. Apps read the key from that file, which must be readable only by its owner. Boubou refuses to start if other users can read it. A service never checks for updates, including through the npm launcher, and keeps running with stdin closed. When its service manager stops it with SIGTERM, Boubou stops accepting connections and releases the port at once. Requests it had already received but not yet passed to the voice runner get `503 shutting_down`. A connection still sending its request may simply be closed. An audio POST already at the runner gets up to 5 seconds to finish. After that, its program gets `503 shutting_down`, or, if the reply had started, a reply cut short. If Boubou is stuck writing to a program or runner that stopped reading, the connection may instead close without a status. A Realtime session [ends with close code 1001](#when-boubou-stops). Within about a second more, Boubou stops the runner, which has 10 seconds to exit, and Boubou exits with status 0. Allow at least 20 seconds for the stop, which is launchd's default. Started through the npm launcher, the launcher then ends by the same signal, which systemd treats as a clean stop. Liquid profiles have no voice API, so they cannot run headless. [Running Boubou as a service](docs/service.md) has example systemd and launchd files and a checklist for them.
 
@@ -345,7 +347,7 @@ This is separate from the `max_message_bytes` limit on one event. If counting an
 
 ## Request errors
 
-Boubou checks the size of the request head, then the route, method and upgrade, then the transport, credentials and voice access, before asking for approval or reserving the model. Refusals that a restart would not change, a Liquid profile's `unsupported_profile` and a private voice's `voice_access_denied`, come before `shutting_down`. When the gateway refuses a request, read `error.code` in the JSON response. This includes paths outside `/v1` and a refused phone connection. A `HEAD` response has no body. Errors from the model server can have a different format.
+Boubou checks the size of the request head, then the route, method and upgrade, then the transport, credentials and voice access, before asking for approval or reserving the model. Refusals that a restart would not change, `unsupported_profile` and a private voice's `voice_access_denied`, come before `shutting_down`. When the gateway refuses a request, read `error.code` in the JSON response. This includes paths outside `/v1` and a refused phone connection. A `HEAD` response has no body. Errors from the model server can have a different format.
 
 | Status and code | What to do |
 |---|---|
@@ -365,7 +367,7 @@ Boubou checks the size of the request head, then the route, method and upgrade, 
 | 400 `ambiguous_credentials` | Send one key by Bearer header, WebSocket offer or query. Remove duplicates even if they agree. |
 | 400 `key_in_url` | Remove the `key` query parameter entirely, even if its value is empty. Use a Bearer header or the browser offers. |
 | 401 `invalid_api_key` | Use the key printed by `serve`. The two placeholders work only in Bearer headers under the default rules above. |
-| 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. |
+| 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. On other models, `--apis` left out this operation. Restart `boubou serve` with it in the list, or without `--apis`. |
 | 409 `busy` | Wait for the active request or conversation to finish. |
 | 413 `body_too_large` | Keep speech JSON within 64 KiB and the whole transcription upload within 26 MiB. |
 | 413 `input_too_long` | Split the text into readings of at most 4,096 characters. |
