@@ -445,7 +445,8 @@ jobs:
           overwrite: true
 
   # Rehearses the choice of public files with the exact bytes of this run. A job that publishes must run this check
-  # on the files it is about to publish, and on the address that the player's page is about to use.
+  # on the whole release, with the Mac files and those already uploaded to a draft, and on the address that the
+  # player's page is about to use.
   public:
     needs: [sign, check, pack-runner]
     runs-on: ubuntu-24.04
@@ -475,7 +476,7 @@ jobs:
           INDEX: ${{ needs.pack-runner.outputs.index }}
         run: |
           set -euo pipefail
-          echo "$SETUP  public/BouBou-Setup.exe" | sha256sum -c -
           python -B desktop/packaging/windows/public_files.py public \
             --target "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/BouBou-Setup.exe" \
-            --signatures evidence/windows-signatures.json --runner-index "$INDEX" | tee -a "$GITHUB_STEP_SUMMARY"
+            --signatures evidence/windows-signatures.json \
+            --approved "BouBou-Setup.exe=$SETUP" --approved "index.json=$INDEX" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -55,11 +55,12 @@ def main():
         public.mkdir()
         shutil.copyfile(setup, public / release.BOUBOU_SETUP)
         target = f"{public_files.RELEASES}/v{stage.cargo_version()}/{release.BOUBOU_SETUP}"
-        stage.require(public_files.check(public, target, inventory) == stage.digest_file(setup),
+        approved = {release.BOUBOU_SETUP: stage.digest_file(setup)}
+        stage.require(public_files.check(public, target, inventory, approved) == stage.digest_file(setup),
                       "The player would get another Setup")
         shutil.copyfile(packed / stage.SETUP, public / "notes.txt")
         try:
-            public_files.check(public, target, inventory)
+            public_files.check(public, target, inventory, approved)
         except AssertionError as error:
             stage.require("velopack-setup" in str(error), f"Unexpected refusal: {error}")
         else:
