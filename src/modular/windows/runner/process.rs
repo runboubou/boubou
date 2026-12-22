@@ -6,6 +6,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File},
+    io::ErrorKind,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -58,9 +59,20 @@ pub(crate) fn random_hex<const N: usize>() -> Result<String> {
 
 struct Work(PathBuf);
 
+/// How long to try to delete the folder, which can delay the app's exit.
+const CLEANUP: Duration = Duration::from_secs(1);
+
 impl Drop for Work {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        // It is the working directory of the processes in the job. After they were ended,
+        // Windows can still keep it open for a moment (#811).
+        let deadline = Instant::now() + CLEANUP;
+        while let Err(error) = fs::remove_dir_all(&self.0) {
+            if error.kind() == ErrorKind::NotFound || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -206,6 +218,33 @@ fn empty_job_requires_proof_of_unassigned_child_exit() {
         job.record_unassigned_exit(wait);
         assert_eq!(job.retire().is_ok(), wait == WAIT_OBJECT_0);
     }
+}
+
+#[test]
+fn a_work_folder_that_is_still_open_is_deleted_a_little_later() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let job = Job::new().unwrap();
+    let path = job.work_dir().to_owned();
+    fs::write(path.join("left"), "").unwrap();
+    // Shared as a working directory is: nobody else may delete it.
+    let open = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&path)
+        .unwrap();
+    assert!(fs::remove_dir_all(&path).is_err() && path.exists());
+    let user = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        drop(open);
+    });
+    drop(job);
+    assert!(!path.exists());
+    user.join().unwrap();
 }
 
 pub(super) struct Process(OwnedHandle);
