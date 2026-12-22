@@ -10,8 +10,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    thread,
 };
 
 #[derive(Deserialize)]
@@ -320,15 +321,20 @@ fn matches_file(
 /// Explorer leaves these in folders that people open. They are never read.
 const STRAYS: [&str; 2] = ["desktop.ini", "Thumbs.db"];
 
+/// Microsoft Defender scans a file that has left memory before its next open returns. One
+/// thread waits about two minutes for the T1 runner's 32,000 files, four about 30 seconds.
+/// More threads take CPU time from the running game.
+const THREADS: usize = 4;
+
 /// `strays` names extra files that may lie in the root, in any case.
 fn check_tree(
     root: &Path,
     mut tree: Tree<'_>,
     strays: &[&str],
-    check: &impl Fn() -> Result<()>,
+    check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<()> {
     let mut pending = vec![(root.to_owned(), String::new())];
-    let mut buffer = vec![0; 1024 * 1024];
+    let mut files = Vec::new();
     while let Some((directory, prefix)) = pending.pop() {
         let info = directory.symlink_metadata()?;
         ensure!(ordinary(&info) && info.is_dir());
@@ -354,12 +360,27 @@ fn check_tree(
                 pending.push((item.path(), relative + "/"));
                 continue;
             };
-            let file = open(&item.path())?;
-            ensure!(matches_file(file, size, sha256, &mut buffer, check)?);
+            files.push((item.path(), size, sha256));
         }
     }
     ensure!(tree.is_empty());
-    Ok(())
+    let next = AtomicUsize::new(0);
+    let work = || -> Result<()> {
+        let mut buffer = vec![0; 1024 * 1024];
+        while let Some((path, size, sha256)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let file = open(path)?;
+            ensure!(matches_file(file, *size, sha256, &mut buffer, check)?);
+        }
+        Ok(())
+    };
+    // The first failure leaves the other threads nothing more to check.
+    let work = || work().inspect_err(|_| next.store(files.len(), Ordering::Relaxed));
+    thread::scope(|scope| {
+        let workers = [(); THREADS].map(|()| scope.spawn(work));
+        workers
+            .into_iter()
+            .try_for_each(|worker| worker.join().unwrap())
+    })
 }
 
 pub(crate) fn decision(root: &Path) -> Result<usize> {
@@ -427,7 +448,7 @@ impl DecisionTarget {
 pub(super) fn decision_until(
     root: &Path,
     package: &super::decision::Package,
-    check: impl Fn() -> Result<()>,
+    check: impl Fn() -> Result<()> + Sync,
 ) -> Result<usize> {
     check()?;
     #[cfg(windows)]
@@ -542,7 +563,7 @@ pub(super) fn runner_until(
     root: &Path,
     index: &Path,
     pin: &str,
-    check: impl Fn() -> Result<()>,
+    check: impl Fn() -> Result<()> + Sync,
 ) -> Result<usize> {
     verify_until(root, index, pin, check, IndexProfile::T1)
 }
@@ -551,7 +572,7 @@ pub(super) fn speech_until(
     root: &Path,
     index: &Path,
     pin: &str,
-    check: impl Fn() -> Result<()>,
+    check: impl Fn() -> Result<()> + Sync,
 ) -> Result<usize> {
     verify_until(root, index, pin, check, IndexProfile::Speech)
 }
@@ -560,7 +581,7 @@ pub(super) fn transcription_until(
     root: &Path,
     index: &Path,
     pin: &str,
-    check: impl Fn() -> Result<()>,
+    check: impl Fn() -> Result<()> + Sync,
 ) -> Result<usize> {
     verify_until(root, index, pin, check, IndexProfile::Transcription)
 }
@@ -569,7 +590,7 @@ pub(super) fn speech_transcription_until(
     root: &Path,
     index: &Path,
     pin: &str,
-    check: impl Fn() -> Result<()>,
+    check: impl Fn() -> Result<()> + Sync,
 ) -> Result<usize> {
     verify_until(root, index, pin, check, IndexProfile::SpeechTranscription)
 }
@@ -578,7 +599,7 @@ fn verify_until(
     root: &Path,
     index: &Path,
     pin: &str,
-    check: impl Fn() -> Result<()>,
+    check: impl Fn() -> Result<()> + Sync,
     profile: IndexProfile,
 ) -> Result<usize> {
     check()?;

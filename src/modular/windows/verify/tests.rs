@@ -762,13 +762,18 @@ fn a_full_drive_is_reported_with_the_missing_space_before_any_request() -> Resul
 #[test]
 fn cancelling_an_installation_check_leaves_it_untouched() {
     let f = Fixture::new();
-    let checks = std::cell::Cell::new(0);
-    let result = runner_until(&f.root, &f.index, &f.pin, || {
-        checks.set(checks.get() + 1);
-        ensure!(checks.get() < 5, "Cancelled");
-        Ok(())
-    });
-    assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+    // While listing the files and while hashing them.
+    for allowed in [4, 20] {
+        let checks = AtomicUsize::new(0);
+        let result = runner_until(&f.root, &f.index, &f.pin, || {
+            ensure!(
+                checks.fetch_add(1, Ordering::Relaxed) < allowed,
+                "Cancelled"
+            );
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+    }
     f.verify().unwrap();
 }
 
