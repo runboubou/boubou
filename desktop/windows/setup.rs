@@ -271,9 +271,15 @@ impl Setup {
     }
 
     fn uninstall(&self) {
-        let _ = Command::new(self.app.join("Update.exe"))
+        let removed = Command::new(self.app.join("Update.exe"))
             .args(["--uninstall", "--silent"])
-            .status();
+            .status()
+            .is_ok();
+        // Velopack removes the folder again three seconds later, with whatever is in it then.
+        let deadline = Instant::now() + 2 * FILE_WAIT;
+        while removed && self.app.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+        }
         let _ = fs::remove_dir_all(&self.app);
     }
 
