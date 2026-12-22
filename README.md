@@ -46,6 +46,8 @@ Start a local server with the BouBou CLI.
 boubou serve pocket-tts:english_2026-10 --local
 ```
 
+On Linux, this needs an NVIDIA card. Without one, add `--headless --apis speech,transcription` to serve only the two requests below.
+
 Once the server is ready, open another terminal. Generate a voice line, then transcribe the audio.
 
 ```sh
@@ -60,7 +62,7 @@ curl -fsS http://127.0.0.1:2682/v1/audio/transcriptions \
 
 </details>
 
-See `API.md` for connections and authentication, and `docs/openapi.json` for an OpenAPI 3.1 description of the same routes and their failures. On Apple Silicon, [speech-only](docs/service/speech.md) and [transcription-only](docs/service/transcription.md) services load only the selected API's models. Apps that communicate through local files can use the mailbox described in `docs/link.md`.
+See `API.md` for connections and authentication, and `docs/openapi.json` for an OpenAPI 3.1 description of the same routes and their failures. On Apple Silicon and x86-64 Linux, [speech-only](docs/service/speech.md) and [transcription-only](docs/service/transcription.md) services load only the selected API's models. Apps that communicate through local files can use the mailbox described in `docs/link.md`.
 
 ## Voice as an interface
 

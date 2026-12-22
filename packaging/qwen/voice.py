@@ -2366,7 +2366,7 @@ def _transcription_decoder(invalid, soundfile, soxr, np):
 
     def decode(recording, left):
         """Return the recording as one 16 kHz channel, the way the pipeline hears it, or a refusal."""
-        unreadable = invalid("file", "Send the recording as WAV, FLAC, Ogg or MP3.", "invalid_audio")
+        unreadable = invalid("file", "Send the recording as WAV, FLAC, MP3 or Ogg (Vorbis or Opus).", "invalid_audio")
         try:
             source = soundfile.SoundFile(recording)
         except Exception:
