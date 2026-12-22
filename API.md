@@ -347,7 +347,9 @@ When `boubou serve` is asked to stop, it closes an open Realtime session at once
 
 With the packaged Linux language model, the voice runner checks `session.update`, `conversation.item.create` and `response.create` before applying them. The model server counts the request for the reply that would follow: instructions, tools, conversation and new input. For an update or item, it assumes a reply in the session's `output_modalities`. A `response.create` is counted in its own `output_modalities`. Without them the reply speaks, even in a text-only session. Boubou keeps room for that reply: `max_output_tokens` from the response or session when it is a number, otherwise 256 tokens, and at most 256 for a required or named function. With the decision model enabled and `tool_choice: "auto"`, the check of an update or item leaves out the tools.
 
-An ordinary reply stops at that `max_output_tokens`. Without a number, it can use the rest of the context. A reply that reaches the limit or fills the context ends with status `incomplete` and `max_output_tokens` in `status_details.reason`, even if it ended by itself on the last token. It starts no function call and stays out of the conversation.
+An ordinary reply stops at that `max_output_tokens`. Without a number, it can use the rest of the context. A reply that reaches the limit or fills the context ends with status `incomplete` and `max_output_tokens` in `status_details.reason`, even if it ended by itself on the last token. It starts no function call.
+
+On every platform, a reply that is cut off this way stays out of the conversation but the user's message stays, so an app that wants to move on can delete that message with `conversation.item.delete`.
 
 A `session.update` is checked only when it sets `instructions`, `tools`, `tool_choice`, `max_output_tokens`, `output_modalities` or `decision_model`.
 
