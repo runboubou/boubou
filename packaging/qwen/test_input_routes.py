@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import torch
-from openai.types.realtime import RealtimeConversationItemFunctionCall
+from openai.types.realtime import RealtimeConversationItemFunctionCall, RealtimeFunctionTool
 from speech_to_speech.api.openai_realtime import websocket_router
 from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.LLM.chat import Chat, make_user_message
@@ -1674,9 +1674,16 @@ def check_mlx_limits(voice, handler, lookup):
             assert " ".join(spoken).split() == ["Echo"] * (words if audio else 0)
             if status == "incomplete":
                 assert done.status_details.reason == "max_output_tokens"
-                assert resume or replies() == before
-            if automatic:
-                assert replies() == before + 1  # Even a cut one is reported completed and kept.
+                assert replies() == before + resume
+                if resume:
+                    # The runner keeps the delivered words of a reply that it carried on.
+                    kept = config.chat.buffer[-1]
+                    assert kept.role == "assistant" and kept.status == "incomplete"
+                    assert kept.content[0].text.split() == ["Echo"] * words
+                elif automatic:
+                    assert config.chat.buffer[-1].content[0].text == "Say something."
+            elif automatic:
+                assert replies() == before + 1
             if mode == "overflow":
                 assert done.status_details.error.type == "input_too_long"
                 assert not done.output
@@ -1687,7 +1694,8 @@ def check_mlx_limits(voice, handler, lookup):
 
     config, configured, run = wire()
     run(3, 3, limit=3, modality="audio", session_limit=7, reissues=({"max_output_tokens": 2},))
-    run(512, 512, session_limit=7, automatic=True, reissues=({},), status="completed")
+    run(512, 512, session_limit=7, automatic=True, reissues=({},))
+    run(512, 512, automatic=True, resume=True)
     run(7, 7, session_limit=7, bare=True, reissues=({"max_output_tokens": 2},))
     run(7, 7, session_limit=7, bare=True, reissues=(
         {"tool_choice": "required", "tools": [lookup], "max_output_tokens": 2},
@@ -1719,7 +1727,16 @@ def check_mlx_limits(voice, handler, lookup):
     with patch.object(voice["actions"], "mlx_keys", return_value=lambda tokens, logits: logits):
         run(256, 0, limit=300, tools=[lookup], tool_choice="required", status="failed")
     run(512, 1, mode="stop", status="completed")  # Same worker after cancellation and failure.
-    run(512, 512, session_limit=7, automatic=True, status="completed")
+    run(512, 512, session_limit=7, automatic=True)
+    run(512, 1, mode="stop", automatic=True, status="completed")  # The next turn works.
+    configured["max_new_tokens"] = 1
+    run(1, 1, automatic=True)
+    run(1, 1, mode="stop", automatic=True, status="completed")  # A natural stop on the last allowed token.
+    configured["max_new_tokens"] = 512
+    functions = [RealtimeFunctionTool(**lookup)]
+    config.session.tools = functions
+    run(512, 0, automatic=True, mode="cut off", written=call[:30])
+    config.session.tools = []
 
     configured["max_new_tokens"] = -1
     run(3, 3, limit=3)
@@ -1731,7 +1748,12 @@ def check_mlx_limits(voice, handler, lookup):
     config.session.decision_model = "enabled"
     decider = SimpleNamespace(threshold=0.5, score=lambda *args: (0.0, 0))
     config._boubou_decider = lambda: decider
-    run(512, 512, limit=3, tools=[lookup], status="completed")
+    run(512, 512, limit=3, tools=[lookup])
+    config.chat.add_item(make_user_message("Look it up again."))
+    run(512, 1, limit=3, tools=[lookup], mode="stop", status="completed")
+    config.session.tools = functions
+    run(512, 512, automatic=True)
+    run(512, 1, mode="stop", automatic=True, status="completed")
     _, limits, link = wire(link=True)
     # Link ignores the public limits, but reports a reply that the runner's own limit cuts.
     ask = dict(conversation="none", input=[], tools=[], tool_choice="none")

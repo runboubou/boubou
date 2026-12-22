@@ -349,7 +349,7 @@ With the packaged Linux language model, the voice runner checks `session.update`
 
 An ordinary reply stops at that `max_output_tokens`. Without a number, it can use the rest of the context. A reply that reaches the limit or fills the context ends with status `incomplete` and `max_output_tokens` in `status_details.reason`, even if it ended by itself on the last token. It starts no function call.
 
-On every platform, a reply that ends as `incomplete` stays out of the conversation but the user's message stays, so an app that wants to move on can delete that message with `conversation.item.delete`.
+On every platform, a reply that ends as `incomplete` stays out of the conversation but the user's message stays, so an app that wants to move on can delete that message with `conversation.item.delete`. There is one exception, on macOS with `turn_detection.min_interruption_words` above 0: if such a spoken reply was interrupted and then carried on, its delivered text stays as an assistant message with status `incomplete`.
 
 A `session.update` is checked only when it sets `instructions`, `tools`, `tool_choice`, `max_output_tokens`, `output_modalities` or `decision_model`.
 
@@ -361,7 +361,7 @@ With the decision model enabled and `tool_choice: "auto"`, the model chooses bef
 
 This is separate from the `max_message_bytes` limit on one event. If counting an explicit event fails, the event applies unchecked. The Windows runner does not check yet.
 
-On macOS, the same events and automatic replies are checked in the same way, with the same errors. The request and its reply share 8,192 tokens on every Mac. The reply takes `max_output_tokens` from the response or session, and 1,024 when that is larger or not a number. That leaves at least 7,168 tokens for instructions, tools, conversation and new input. A required or named function, or one that the decision model selects, takes at most 256 for the reply. If the decision model selects no function, or the reply is automatic, the words always take 1,024. If they are cut off there, the reply still ends as `completed` and stays in the conversation. Keep requests much shorter if you can: on a 16 GB M1 Pro, the first text takes about 23 seconds at 7,168 tokens and about 10 seconds at 3,072.
+On macOS, the same events and automatic replies are checked in the same way, with the same errors. The request and its reply share 8,192 tokens on every Mac. The reply takes `max_output_tokens` from the response or session, and 1,024 when that is larger or not a number. That leaves at least 7,168 tokens for instructions, tools, conversation and new input. A required or named function, or one that the decision model selects, takes at most 256 for the reply. If the decision model selects no function, or the reply is automatic, the words always take 1,024. If the words are cut off at their limit, the reply ends as `incomplete` with `max_output_tokens` in `status_details.reason`. Unlike on Linux, a reply that ends by itself on its last token is `completed`. Keep requests much shorter if you can: on a 16 GB M1 Pro, the first text takes about 23 seconds at 7,168 tokens and about 10 seconds at 3,072.
 
 ## Request errors
 
