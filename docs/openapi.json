@@ -3034,7 +3034,7 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "The key printed by `boubou serve`, in one `Authorization` header. Required over the network, where only HTTPS or WSS is accepted (else 403 `tls_required`), except for an approved robot on `/realtime`, which may connect over WS without a key (see that operation). Send at most one credential; a second one of any kind gets 400 `ambiguous_credentials`."
+        "description": "The key from `boubou serve`, in one `Authorization` header. `boubou serve` prints the key or, as a service, the path of its key file. Required over the network, where only HTTPS or WSS is accepted (else 403 `tls_required`), except for an approved robot on `/realtime`, which may connect over WS without a key (see that operation). Send at most one credential; a second one of any kind gets 400 `ambiguous_credentials`."
       },
       "realtimeOffer": {
         "type": "apiKey",

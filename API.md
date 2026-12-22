@@ -384,7 +384,7 @@ Boubou checks the size of the request head, then the route, method and upgrade, 
 | 403 `device_denied` | Check the [terminal decision](#approving-a-robot). Time spent behind other prompts counts toward the deadline. An immediate refusal means too many robots were already waiting. Reconnect after a timeout or use WSS with the real key. |
 | 400 `ambiguous_credentials` | Send one key by Bearer header, WebSocket offer or query. Remove duplicates even if they agree. |
 | 400 `key_in_url` | Remove the `key` query parameter entirely, even if its value is empty. Use a Bearer header or the browser offers. |
-| 401 `invalid_api_key` | Use the key printed by `serve`. The two placeholders work only in Bearer headers under the default rules above. |
+| 401 `invalid_api_key` | Use the key from `serve`. It prints the key or, as a service, the path of its key file. The two placeholders work only in Bearer headers under the default rules above. |
 | 400 `unsupported_profile` | Liquid supports the phone page and returns an empty model list to admitted clients. For the voice API, switch to `kokoro:82m` and keep your access options. On other models, `--apis` left out this operation. Restart `boubou serve` with it in the list, or without `--apis`. |
 | 409 `busy` | Wait for the active request or conversation to finish. |
 | 413 `body_too_large` | Keep speech JSON within 64 KiB and the whole transcription upload within 26 MiB. |

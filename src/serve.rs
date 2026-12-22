@@ -2205,7 +2205,7 @@ impl Refusal {
             Self::InvalidKey => (
                 "401 Unauthorized",
                 "invalid_api_key",
-                "Use the API key printed by boubou serve.",
+                "Use the API key from boubou serve. It prints the key or, as a service, the path of its key file.",
             ),
             Self::AmbiguousCredentials => (
                 "400 Bad Request",
@@ -3283,6 +3283,10 @@ mod tests {
             &format!("GET /v1/capabilities HTTP/1.1\r\nHost: {host}\r\n\r\n"),
         );
         api_refusal(&unauthenticated, 401, "invalid_api_key");
+        // A terminal shows the key, but a service only the path of its file.
+        assert!(
+            unauthenticated.contains("prints the key or, as a service, the path of its key file")
+        );
         let bad_framing = request(
             link,
             &format!(
