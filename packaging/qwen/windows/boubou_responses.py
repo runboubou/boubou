@@ -9,6 +9,8 @@ from types import FunctionType
 from boubou_actions import _check_tool, _checked_stream, _decimal, _speech_deltas, _unique_fields, _validate_parameters
 
 
+# On cards older than RTX 30, the driver compiles GPU code during the first request.
+_WARMUP_TIMEOUT = 300
 _SPOKEN_SENTENCES = 2
 _SPOKEN_CHARACTERS = 160
 _TOO_LONG = "The reply is too long to read aloud."
@@ -324,10 +326,16 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
 
         # 1.1.0 constructs its own client in setup and requests six retries in
         # warmup. Bind only these two methods, leaving other handlers untouched.
+        warm_up = _bind(ResponsesApiModelHandler.warmup, WARMUP_MAX_RETRIES=0)
+
         class WindowsResponses(ResponsesApiModelHandler):
             checks_call_stream = True
             setup = _bind(ResponsesApiModelHandler.setup, OpenAI=client)
-            warmup = _bind(ResponsesApiModelHandler.warmup, WARMUP_MAX_RETRIES=0)
+
+            def warmup(self):
+                timeout, self.request_timeout = self.request_timeout, _WARMUP_TIMEOUT
+                warm_up(self)
+                self.request_timeout = timeout
 
             def link_context(self, request, turn, options, choice, reserve):
                 # Count through the same authenticated child connection policy as generation.

@@ -174,6 +174,8 @@ def launch(server_dir, model_dir, *, luid, node, _supervision: Supervision | Non
             # b11960 reads both system and user config files before CLI options.
             env = {"SystemRoot": os.environ["SystemRoot"], "PATH": "", "APPDATA": work, "PROGRAMDATA": work,
                    "TEMP": work, "TMP": work, "CUDA_VISIBLE_DEVICES": gpu, "LLAMA_API_KEY": key}
+            if "CUDA_CACHE_PATH" in os.environ:  # Outside the work folder, so compiled GPU code is kept.
+                env["CUDA_CACHE_PATH"] = os.environ["CUDA_CACHE_PATH"]
             # --device initializes CUDA during option parsing. Enable placement traces first.
             process = subprocess.Popen(
                 [root / "llama-server.exe", "-lv", "4", "--no-log-prefix", "--no-log-timestamps", "--log-colors", "off",

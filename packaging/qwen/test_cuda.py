@@ -307,6 +307,7 @@ assert sys.dont_write_bytecode
 assert host.endswith(".sock") and "--port" not in sys.argv
 assert not any("PRIVATE" in value for value in [*sys.argv, *os.environ.values()])
 assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+assert os.environ["CUDA_CACHE_PATH"].endswith("/.nv/ComputeCache") and "HOME" not in os.environ
 work = Path.cwd()
 assert work.stat().st_mode & 0o777 == 0o700
 record.write_text(json.dumps([os.getpid(), str(work), host]) + "\n")
