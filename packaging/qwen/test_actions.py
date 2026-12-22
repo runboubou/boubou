@@ -342,7 +342,7 @@ class Decisions(unittest.TestCase):
             with self.subTest(block=bad), self.assertRaises(ValueError):
                 next(native(first + bad))
 
-    def mlx_reply(self, pieces, tools, *, modality="audio", finished=True, cut_off=False):
+    def mlx_reply(self, pieces, tools, *, modality="audio", finished=True, cut_off=False, markup=False):
         """Stream text through the pinned MLX parser. Returns the spoken text and the calls, None if it fails."""
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
         from speech_to_speech.LLM import language_model as lm
@@ -376,7 +376,8 @@ class Decisions(unittest.TestCase):
                 text += ctx.printable_text
             except (ValueError, actions.UnusableCall):
                 calls = None
-        self.assertNotRegex(text, r"[<>]|tool_call|function|parameter")
+        if not markup:
+            self.assertNotRegex(text, r"[<>]|tool_call|function|parameter")
         return text.strip(), calls
 
     @mlx_pin
@@ -472,6 +473,40 @@ class Decisions(unittest.TestCase):
             for text in ("<function=lookup>\n</function>", "Sure.\n</tool_call>", "One. <function=lookup> Two. Three."):
                 self.assertIsNone(self.mlx_reply(list(text), tools)[1])
         self.assertEqual(self.mlx_reply(["No calls ", "here."], [LOOKUP]), ("No calls here.", []))
+
+    @mlx_pin
+    def test_mlx_stray_markup_around_a_call_is_refused(self):
+        lookup = "<tool_call>\n<function=lookup>\n<parameter=n>\n7\n</parameter>\n</function>\n</tool_call>"
+        native = '<tool_call>{"name": "lookup", "arguments": {"n": 7}}</tool_call>'
+        code = "<code>lookup(n=7)</code>"
+        for modality in ("audio", "text"):
+            for block in (lookup, native, code):
+                for stray in ("</tool_call>", "</function>\n</tool_call>", lookup.removeprefix("<tool_call>\n"),
+                              "</tool_call>\n" + native):
+                    for tools, said in (([LOOKUP], ""), ([], "It is open. ")):
+                        with self.subTest(modality=modality, block=block, stray=stray, tools=bool(tools)):
+                            text = f"{said}{block}\n{stray}"
+                            self.assertEqual(self.mlx_reply([text], tools, modality=modality), ("", None))
+                self.assertEqual(self.mlx_reply(list(block + " Done."), [LOOKUP], modality=modality),
+                                 ("Done.", [("lookup", {"n": 7})]))
+
+    @mlx_pin
+    def test_mlx_nothing_is_spoken_after_an_unusable_call(self):
+        for block in ('<tool_call>{"name": "other", "arguments": {}}</tool_call>', "<tool_call>[]</tool_call>",
+                      '<tool_call>{"name": "lookup", "arguments": {}}</tool_call>', "<code>other()</code>"):
+            text = block + " Done. The gate is open. Bye."
+            for modality in ("audio", "text"):
+                for pieces in (list(text), [text]):
+                    with self.subTest(block=block, modality=modality, pieces=len(pieces)):
+                        self.assertEqual(self.mlx_reply(pieces, [LOOKUP], modality=modality), ("", None))
+                self.assertEqual(self.mlx_reply(["One moment. ", *text], [LOOKUP], modality=modality),
+                                 ("One moment.", None))
+
+    @mlx_pin
+    def test_mlx_reply_without_tools_can_mention_other_tags(self):
+        for text in ('Use this. <pre><code class="js">x</code></pre> Ok.', "In F#, write f <| x. That works.",
+                     "End it with </code>. That works."):
+            self.assertEqual(self.mlx_reply(list(text), [], modality="text", markup=True), (text, []))
 
     def test_decimal_limits_match_the_numbers_on_the_wire(self):
         def parse(number, **limits):

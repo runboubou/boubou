@@ -1392,6 +1392,7 @@ def check_mlx_limits(voice, handler, lookup):
         run(512, 0, tools=[lookup], modality=modality, mode="text tool", written=call, status="completed")
         run(512, 0, tools=[lookup], modality=modality, mode="stop", written=call.replace("lookup", "other"),
             status="failed")
+        run(512, 0, tools=[lookup], modality=modality, mode="stop", written=call + "\n</tool_call>", status="failed")
         run(20, 0, limit=20, tools=[lookup], modality=modality, mode="cut off", written=call[:30])
     with patch.object(voice["actions"], "mlx_keys", return_value=lambda tokens, logits: logits):
         run(256, 0, limit=300, tools=[lookup], tool_choice="required", status="failed")

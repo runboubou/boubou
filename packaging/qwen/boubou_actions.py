@@ -783,6 +783,8 @@ _TEXT_VALUE = r"((?:(?!</?(?:tool_call|function|parameter)\b).)*)"
 _TEXT_PARAMETER = r"\s*<parameter=([^>\n]+)>" + _TEXT_VALUE + "</parameter>"
 _TEXT_BLOCK = re.compile(_TEXT_CALL.pattern + r"([^>\n]+)>((?:" + _TEXT_PARAMETER +
                          r")*)\s*</function>\s*</tool_call>", re.S)
+# An ordinary reply can mention other tags, such as </code>.
+_CALL_TAG = re.compile(r"</?(?:tool_call|function)\b", re.I)
 # Qwen's template writes earlier arguments with Python's spelling.
 _PYTHON_CONSTANTS = {"True": "true", "False": "false", "None": "null"}
 
@@ -853,6 +855,23 @@ def read_text_calls(lm):
         return calls or [_TextCall(block)]
 
     lm.find_json_tool_call_end, lm.parse_json_tool_call_block = find_end, read
+
+
+def _split_mlx_blocks(text, lm):
+    """The text around the call blocks, the number of whole blocks, and whether one is still open."""
+    outside, whole = [], 0
+    while marker := _BLOCK.search(text):
+        outside.append(text[:marker.start()])
+        block = text[marker.start():]
+        if marker[0] == lm.ENTER_CODE:
+            before, end, _ = block.partition(lm.END_CODE)
+            end = len(before) + len(end) if end else None
+        else:
+            end = lm.find_json_tool_call_end(block)
+        if end is None:
+            return outside, whole, True
+        whole, text = whole + 1, block[end:]
+    return [*outside, text], whole, False
 
 
 def _check_mlx_blocks(text, calls, lm):
@@ -943,23 +962,27 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
             ctx.enter_code, ctx.end_code = lm.ENTER_CODE, lm.END_CODE
         pending, said = [], False
 
-        def find_block():
-            # The pin strips whole blocks. Tags outside one would be spoken.
-            block = _BLOCK.search(ctx.raw_generated_text)
-            if _MARKUP.search(ctx.raw_generated_text[:block and block.start()]):
+        def check_blocks():
+            """Whether the reply has a call block. Refuse it before its next words are spoken."""
+            # The pin strips whole blocks. Tags outside them would be spoken.
+            outside, whole, unfinished = _split_mlx_blocks(ctx.raw_generated_text, lm)
+            if any((_MARKUP if tools else _CALL_TAG).search(text) for text in outside):
                 raise ValueError("Unexpected tool markup")
-            return block
+            # The pin skips a call that it cannot use, and goes on to speak the rest.
+            if tools and whole and not (pending or ctx.tools):
+                raise ValueError("Unusable function call")
+            return whole or unfinished
 
         for chunk in generate(chat, language, gen, ctx, config, response):
             if chunk.tools or pending:
                 pending.append(chunk)
             else:
-                find_block()
+                check_blocks()
                 said = said or bool(chunk.text.strip())
                 yield chunk
         if cancelled() or ctx.cancelled:
             return
-        block = find_block()
+        block = check_blocks()
         said = said or bool(ctx.printable_text.strip())
         # Without tools, a call copied from the history is dropped if the reply also has words.
         # A reply cut off inside a call ends as incomplete, not completed.
