@@ -23,6 +23,10 @@ on:
         description: Run model acceptance on native CLI archives without npm
         type: boolean
         default: false
+      published_runner:
+        description: Name an already published, identical Mac runner in the native archive, or fail
+        type: boolean
+        default: false
       linux_cold_pocket:
         description: Verify cold Linux native Pocket runtime and offline restart
         type: boolean
@@ -91,8 +95,13 @@ jobs:
           SPEECH: ${{ inputs.speech_only == true }}
           COMBINED: ${{ inputs.speech_transcription == true }}
           TAG: ${{ github.event.inputs.native_candidate_tag }}
+          PUBLISHED: ${{ inputs.published_runner == true }}
           COLD: ${{ inputs.linux_cold_pocket == true }}
         run: |
+          if [ "$PUBLISHED" = true ] && [ "$NATIVE" != true ]; then
+            echo "published_runner requires native=true" >&2
+            exit 1
+          fi
           if [ "$COLD" = true ] && { [ "$NATIVE" != true ] || [ -n "$TAG" ]; }; then
             echo "linux_cold_pocket requires native=true and no candidate tag" >&2
             exit 1
@@ -170,6 +179,7 @@ jobs:
       darwin-arm64-locks: ${{ steps.pack.outputs.darwin-arm64-locks }}
       linux-x64-locks: ${{ steps.pack.outputs.linux-x64-locks }}
       reused: ${{ steps.runner.outputs.reused }}
+      runner-url: ${{ steps.published.outputs.url }}
       native-id: ${{ steps.native-upload.outputs.artifact-id }}
       native-digest: ${{ steps.native-upload.outputs.artifact-digest }}
       runner-id: ${{ steps.runner-upload.outputs.artifact-id }}
@@ -220,6 +230,15 @@ jobs:
             python -B packaging/qwen/build_runner.py "$target" --url "$url"
           fi
           echo "reused=$reused" >> "$GITHUB_OUTPUT"
+      # This version's own address answers 404 unless its release uploaded a new runner.
+      - name: Use the identical published runner's address
+        id: published
+        if: inputs.published_runner == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url=$(python -B .github/scripts/published_runner.py "$RUNNER_TEMP/qwen")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
       - name: Choose profiles
         id: profiles
         env:
@@ -797,6 +816,7 @@ jobs:
             {
               tag: $tag, archives: $archives,
               version: $c.version, format: $c.format, shards: $c.shards, reused: $c.reused,
+              published_runner_url: $c["runner-url"],
               linux_binary_sha256: $l["binary-sha256"],
               artifacts: {
                 linux: {id: ($l["artifact-id"] | tonumber), digest: $l["artifact-digest"]},
