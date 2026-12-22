@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build npm packages and/or native CLI candidates from a clean commit on Apple Silicon."""
+"""Build npm packages and/or native CLI candidates from a clean commit: on Apple Silicon, or the Linux ones alone on Linux."""
 
 import argparse
 import hashlib
@@ -243,22 +243,28 @@ def main():
     args = parser.parse_args()
     native = args.format != "npm"
     npm = args.format != "native"
-    if native and not args.qwen:
+    on_mac = sys.platform == "darwin" and platform.machine() == "arm64"
+    if not on_mac and (args.qwen or not args.linux):
+        raise SystemExit("Build the Mac packages on an Apple Silicon Mac. Another computer takes --linux alone.")
+    if on_mac and native and not args.qwen:
         parser.error("--format native or both requires --qwen")
-    if sys.platform != "darwin" or platform.machine() != "arm64":
-        raise SystemExit("Build this candidate on an Apple Silicon Mac.")
     if output("git", "status", "--porcelain"):
         raise SystemExit(
             "Commit the reviewed packaging candidate before building its archive."
         )
-    subprocess.run(
-        ["cargo", "build", "--release", "--locked", "--offline", "--target-dir", str(ROOT / "target")],
-        cwd=ROOT,
-        check=True,
-    )
-    binary = ROOT / "target/release/boubou"
-    subprocess.run(["lipo", str(binary), "-verify_arch", "arm64"], check=True)
-    subprocess.run(["codesign", "--verify", "--strict", str(binary)], check=True)
+    platforms = {}
+    if on_mac:
+        subprocess.run(
+            ["cargo", "build", "--release", "--locked", "--offline", "--bin", "boubou", "--target-dir", str(ROOT / "target")],
+            cwd=ROOT,
+            check=True,
+        )
+        binary = ROOT / "target/release/boubou"
+        subprocess.run(["lipo", str(binary), "-verify_arch", "arm64"], check=True)
+        subprocess.run(["codesign", "--verify", "--strict", str(binary)], check=True)
+        platforms["darwin-arm64"] = (binary, args.qwen)
+    else:
+        binary = args.linux / "boubou"
     version = output(str(binary), "--version").split()[1]
     source = output("git", "rev-parse", "HEAD")
     if tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"] != version:
@@ -268,7 +274,6 @@ def main():
         if manifest["version"] != version:
             raise SystemExit("Cargo and npm package versions must match.")
     destination = ROOT / "target/dist" / source[:7]
-    platforms = {"darwin-arm64": (binary, args.qwen)}
     if args.linux:
         platforms["linux-x64"] = (args.linux / "boubou", args.linux / "qwen")
     native_destination = destination / "native"
@@ -310,9 +315,9 @@ def main():
         "source_url": f"https://github.com/runboubou/boubou/commit/{source}",
         "public_distribution_review": "pending",
     }
-    rustc = output("rustc", "--version")
     cargo_lock = {"cargo_lock_sha256": sha256(ROOT / "Cargo.lock")}
-    mac_build = {
+    mac_build = on_mac and {
+        "rustc": output("rustc", "--version"),
         "clang": output("xcrun", "clang", "--version").splitlines()[0],
         "sdk": output("xcrun", "--show-sdk-version"),
         **cargo_lock,
@@ -331,14 +336,14 @@ def main():
         if native:
             (staged / "native").mkdir()
             for key, receipt in receipts.items():
-                toolchain = {"rustc": rustc, **mac_build} if key == "darwin-arm64" else cargo_lock
+                toolchain = mac_build if key == "darwin-arm64" else cargo_lock
                 folder = temporary / key
                 write_build(folder, {**build, "format": "native", **toolchain, **receipt})
                 packed.append(pack_native(folder, temporary, staged / "native", native_name(version, key)))
         if npm:
             npm_tools = {"node": output("node", "--version"), "npm": output("npm", "--version")}
             for key, receipt in receipts.items():
-                toolchain = {"rustc": rustc, **npm_tools, **mac_build} if key == "darwin-arm64" else cargo_lock
+                toolchain = {**npm_tools, **mac_build} if key == "darwin-arm64" else cargo_lock
                 folder = temporary / key
                 npm_platform_manifest(folder, key, manifest)
                 write_build(folder, {**build, **toolchain, **receipt})

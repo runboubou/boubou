@@ -44,15 +44,17 @@ def api(path):
 
 
 def successful(run, workflow, commit=None):
+    # A pull request from a fork runs its own copy of the workflow, so its success proves nothing.
     return (run.get("conclusion") == "success" and run.get("status") == "completed"
             and run.get("path") == f".github/workflows/{workflow}"
+            and (run["head_repository"] or {}).get("id") == run["repository"]["id"]
             and (commit is None or run.get("head_sha") == commit))
 
 
 def published_release(build):
     commit, version = build["source_commit"], build["version"]
     available(commit)
-    runs = api(f"actions/runs?head_sha={commit}&status=success&per_page=30")["workflow_runs"]
+    runs = api(f"actions/workflows/release.yml/runs?head_sha={commit}&status=success")["workflow_runs"]
     return any(successful(run, "release.yml", commit) and run.get("head_branch") == f"v{version}"
                and run.get("event") == "push" for run in runs)
 

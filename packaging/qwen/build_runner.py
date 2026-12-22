@@ -65,7 +65,7 @@ def ship_app(destination):
     """Place Boubou's own files beside a runner manifest, where `boubou` runs them."""
     for name in APP:
         if (HERE / name).is_dir():
-            shutil.copytree(HERE / name, destination / name)
+            shutil.copytree(HERE / name, destination / name, dirs_exist_ok=True)
         else:
             shutil.copy2(HERE / name, destination / name)
 
@@ -162,12 +162,41 @@ def indexed_archive(root, archive):
     return entries
 
 
+def check(root, target):
+    """Import everything with a runner that was moved or installed, offline, and Boubou's scripts from this folder."""
+    # Phonemize an unlisted word as Kokoro does: spaCy's English model, then espeak-ng.
+    # KittenTTS phonemizes with the same espeak-ng data through its ONNX runtime.
+    script = f"""import runpy, sys, tempfile, {target["imports"]}
+from pathlib import Path
+from misaki import en, espeak
+from omnivoice import VoiceClonePrompt
+from speech_to_speech.LLM.chat import Chat, make_user_message
+runner = runpy.run_path(sys.argv[1])
+entries = [runpy.run_path(entry) for entry in sys.argv[2:]]
+assert VoiceClonePrompt.load(str(runner["VOICES"] / "omnivoice.prompt")).ref_text
+assert len((runner["VOICES"] / "chattts.txt").read_text().strip()) == 859
+runner["preserve_qwen_user_turns"]()
+chat = Chat(8)
+for text in ("Tell me a long story.", "Stop. What is the capital of France?"):
+    chat.add_item(make_user_message(text))
+assert [message["role"] for message in chat.to_transformers_chat()] == ["user", "user"]
+assert len(chat.buffer) == 2
+runner["read_aloud"]()
+with tempfile.TemporaryDirectory() as work:
+    runner["link_espeak_data"](Path(work))
+    assert en.G2P(fallback=espeak.EspeakFallback(british=False))("Boubou")[0]
+{target.get("check", "")}
+print({target["device"]})
+"""
+    subprocess.run([root / "bin/python3", "-I", "-B", "-c", script, *(HERE / name for name in target["entries"])],
+                   cwd=root.parent, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, help="a runner already here from the same sources is kept, not built again")
     parser.add_argument("--url", help="immutable public HTTPS URL for a thin package; otherwise bundle the archive")
-    parser.add_argument("--reuse", type=Path, metavar="RUNTIME_JSON",
-                        help="a published runner's manifest; download that runner instead of building while its sources are unchanged")
+    parser.add_argument("--check", action="store_true", help="OUTPUT is an installed runner: only import everything with it")
     args = parser.parse_args()
     target = TARGETS.get((platform.system(), platform.machine()))
     if target is None:
@@ -175,18 +204,20 @@ def main():
     if args.url is not None and not args.url.startswith("https://"):
         parser.error("supply an HTTPS archive URL")
     output = args.output.resolve()
+    if args.check:
+        check(output, target)
+        return
     output.mkdir(parents=True, exist_ok=True)
     # The metadata is written last and must describe a completed build.
     archive = output / "runner.tar.gz"
-    if archive.exists() or (output / "runtime.json").exists():
-        parser.error("use a fresh output directory")
-    published = json.loads(args.reuse.read_text()) if args.reuse else {}
-    if published.get("sources_sha256") == sources_digest(target):
-        # The same archive a release already verified, so people who installed it keep it.
-        download(published["url"], published["sha256"], archive)
-        shutil.copyfile(args.reuse, output / "runtime.json")
+    metadata = output / "runtime.json"
+    if archive.exists() or metadata.exists():
+        manifest = json.loads(metadata.read_text())
+        if (manifest["sources_sha256"], manifest["sha256"]) != (sources_digest(target), digest(archive)):
+            parser.error("use a fresh output directory")
+        metadata.write_text(json.dumps({**manifest, "url": args.url}, indent=2) + "\n")
         ship_app(output)
-        print(f"Reused {published['url']}")
+        print(f"Kept {archive} (sha256 {manifest['sha256']})")
         return
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)
@@ -224,32 +255,7 @@ def main():
         forget_records(root, removed)
         moved = stage / "relocated runtime"
         root.rename(moved)
-        # Phonemize an unlisted word as Kokoro does: spaCy's English model, then espeak-ng.
-        # KittenTTS phonemizes with the same espeak-ng data through its ONNX runtime.
-        check = f"""import runpy, sys, tempfile, {target["imports"]}
-from pathlib import Path
-from misaki import en, espeak
-from omnivoice import VoiceClonePrompt
-from speech_to_speech.LLM.chat import Chat, make_user_message
-runner = runpy.run_path(sys.argv[1])
-entries = [runpy.run_path(entry) for entry in sys.argv[2:]]
-assert VoiceClonePrompt.load(str(runner["VOICES"] / "omnivoice.prompt")).ref_text
-assert len((runner["VOICES"] / "chattts.txt").read_text().strip()) == 859
-runner["preserve_qwen_user_turns"]()
-chat = Chat(8)
-for text in ("Tell me a long story.", "Stop. What is the capital of France?"):
-    chat.add_item(make_user_message(text))
-assert [message["role"] for message in chat.to_transformers_chat()] == ["user", "user"]
-assert len(chat.buffer) == 2
-runner["read_aloud"]()
-with tempfile.TemporaryDirectory() as work:
-    runner["link_espeak_data"](Path(work))
-    assert en.G2P(fallback=espeak.EspeakFallback(british=False))("Boubou")[0]
-{target.get("check", "")}
-print({target["device"]})
-"""
-        subprocess.run([moved / "bin/python3", "-I", "-B", "-c", check, *(HERE / name for name in target["entries"])],
-                       cwd=stage, check=True)
+        check(moved, target)
         bundle = stage / "runner.tar.gz"
         entries = indexed_archive(moved, bundle)
         # Boubou checks the installed tree against this digest on every start, instead of re-reading the archive.
@@ -257,7 +263,7 @@ print({target["device"]})
                   "tree_sha256": tree_digest(moved), "sources_sha256": sources_digest(target),
                   "entries": entries, **target["host"]}
         bundle.rename(archive)
-        (output / "runtime.json").write_text(json.dumps(result, indent=2) + "\n")
+        metadata.write_text(json.dumps(result, indent=2) + "\n")
         ship_app(output)
         print(f"Built {archive} ({result['size']} bytes, sha256 {result['sha256']})")
 

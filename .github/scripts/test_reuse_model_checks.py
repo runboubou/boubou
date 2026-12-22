@@ -7,6 +7,9 @@ from unittest.mock import patch
 
 import reuse_model_checks as checks
 
+OWN = {"repository": {"id": 1}, "head_repository": {"id": 1}}
+FORK, DELETED_FORK = {"head_repository": {"id": 2}}, {"head_repository": None}
+
 
 class RunnerReuseTests(unittest.TestCase):
     def test_actual_checkout_receipt_is_required_and_ambiguous_logs_are_rejected(self):
@@ -30,10 +33,11 @@ class RunnerReuseTests(unittest.TestCase):
     def test_missing_or_failed_published_release_is_not_proof(self):
         build = {"source_commit": "a" * 40, "version": "0.1.0-beta.9"}
         run = {"head_sha": build["source_commit"], "head_branch": "v0.1.0-beta.9", "event": "push",
-               "path": ".github/workflows/release.yml", "status": "completed", "conclusion": "success"}
+               "path": ".github/workflows/release.yml", "status": "completed", "conclusion": "success", **OWN}
         with patch.object(checks, "available"), patch.object(checks, "api") as api:
             for runs, expected in [([], False), ([run | {"conclusion": "failure"}], False),
-                                   ([run | {"head_sha": "b" * 40}], False), ([run], True)]:
+                                   ([run | {"head_sha": "b" * 40}], False), ([run | FORK], False),
+                                   ([run | DELETED_FORK, run], True)]:
                 api.return_value = {"workflow_runs": runs}
                 self.assertEqual(checks.published_release(build), expected)
 
@@ -94,7 +98,7 @@ class LiquidReuseTests(unittest.TestCase):
     def test_reuse_requires_a_successful_real_model_step_on_matching_inputs(self):
         # A PR event names its head, but checkout tested a different merge commit.
         run = {"id": 1, "head_sha": "a" * 40, "html_url": "https://example.test/run/1",
-               "path": ".github/workflows/liquid-macos.yml", "status": "completed", "conclusion": "success"}
+               "path": ".github/workflows/liquid-macos.yml", "status": "completed", "conclusion": "success", **OWN}
         job = {"conclusion": "success", "steps": [{"name": "Real model conversations, offline", "conclusion": "success"}]}
         with patch.object(checks, "api") as api, patch.object(checks, "job_source", return_value=self.source):
             for conclusion in ["success", "skipped", "failure"]:
@@ -102,12 +106,13 @@ class LiquidReuseTests(unittest.TestCase):
                 changed["steps"][0]["conclusion"] = conclusion
                 api.side_effect = [{"workflow_runs": [run]}, {"jobs": [changed]}]
                 self.assertEqual(checks.liquid(), conclusion == "success")
-            api.side_effect = [{"workflow_runs": []}]
-            self.assertFalse(checks.liquid())
+            for runs in ([], [run | FORK]):
+                api.side_effect = [{"workflow_runs": runs}]
+                self.assertFalse(checks.liquid())
 
     def test_qwen_requires_matching_cli_integration_even_when_models_are_reusable(self):
         run = {"id": 2, "head_sha": self.source, "html_url": "https://example.test/run/2",
-               "path": ".github/workflows/qwen-macos.yml", "status": "completed", "conclusion": "success"}
+               "path": ".github/workflows/qwen-macos.yml", "status": "completed", "conclusion": "success", **OWN}
         job = {"conclusion": "success", "steps": [
             {"name": "Install the npm candidate outside the checkout", "conclusion": "success"},
             {"name": "Check offline speech inference through the loopback service", "conclusion": "success"}]}
@@ -141,7 +146,7 @@ class LiquidReuseTests(unittest.TestCase):
     def test_qwen_skips_native_and_requires_install_in_same_job(self):
         def run(id):
             return {"id": id, "head_sha": self.source, "html_url": f"https://example.test/{id}",
-                    "path": ".github/workflows/qwen-macos.yml", "status": "completed", "conclusion": "success"}
+                    "path": ".github/workflows/qwen-macos.yml", "status": "completed", "conclusion": "success", **OWN}
         install = {"name": "Install the npm candidate outside the checkout", "conclusion": "success"}
         infer = {"name": "Check offline speech inference through the loopback service", "conclusion": "success"}
         candidate = {"name": "candidate", "conclusion": "success"}
