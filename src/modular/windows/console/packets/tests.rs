@@ -899,40 +899,55 @@ fn reported_gaps_and_jumps_are_counted_apart() {
 
 #[test]
 fn the_microphone_is_steady_after_audio_without_a_gap() {
+    // From before the audio, so that a slow test does not look like a stall.
+    let now = Instant::now();
     let capture = Capture::new(RATE, 1).unwrap();
-    assert!(!capture.steady());
+    assert!(!capture.steady(now));
     record(&capture, 0, 180, false);
-    assert!(!capture.steady());
+    assert!(!capture.steady(now));
     record(&capture, 180, 200, false);
-    assert!(capture.steady());
+    assert!(capture.steady(now));
     // A gap, reported or not, starts over.
     capture.gap();
-    assert!(!capture.steady());
+    assert!(!capture.steady(now));
     record(&capture, 260, 440, false);
-    assert!(!capture.steady());
+    assert!(!capture.steady(now));
     record(&capture, 440, 460, false);
-    assert!(capture.steady());
+    assert!(capture.steady(now));
     record(&capture, 520, 540, false);
-    assert!(!capture.steady());
+    assert!(!capture.steady(now));
     record(&capture, 540, 720, false);
-    assert!(capture.steady());
+    assert!(capture.steady(now));
     capture.fail();
-    assert!(!capture.steady());
+    assert!(!capture.steady(now));
 }
 
 #[test]
 fn a_microphone_that_keeps_losing_audio_is_not_steady() {
+    let now = Instant::now();
     // Where AirPods lost audio (#707).
     let capture = Capture::new(RATE, 1).unwrap();
     let mut from = 0;
     for gap in [60, 180, 300, 420, 540] {
         for at in (from..gap).step_by(20) {
             record(&capture, at, at + 20, false);
-            assert!(!capture.steady(), "{at}");
+            assert!(!capture.steady(now), "{at}");
         }
         capture.gap();
         from = gap + 20;
     }
     record(&capture, from, from + 200, false);
-    assert!(capture.steady());
+    assert!(capture.steady(now));
+}
+
+#[test]
+fn a_microphone_that_goes_quiet_without_an_error_is_not_steady() {
+    let now = Instant::now();
+    let capture = Capture::new(RATE, 1).unwrap();
+    record(&capture, 0, 400, false);
+    assert!(capture.steady(now));
+    assert!(!capture.steady(Instant::now() + STALLED));
+    // A packet that cannot be kept is a gap too.
+    capture.write(&[f32::NAN], stamp(at(400_000_000), 1));
+    assert!(!capture.steady(now));
 }

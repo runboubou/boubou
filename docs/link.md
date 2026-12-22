@@ -238,7 +238,7 @@ While a reported press is held, BouBou's `status` then has `mic`. Its `key` is t
 | `preparing` | The microphone is opening, or audio went missing. Ask the player to wait. |
 | `ready` | Audio arrives without gaps. Ask the player to speak. |
 
-BouBou writes a new `status` when the state changes. `ready` can go back to `preparing`. `mic` is absent once the press ends, is dropped or loses its permission, and that `key` never returns. Ignore a `key` other than that of your latest press. If the player lets go before `ready`, say once that the microphone was not ready yet.
+BouBou writes a new `status` when the state changes. `ready` can go back to `preparing`. `mic` is absent once the press ends, reaches the 30-second limit, is dropped or loses its permission, and that `key` never returns. Ignore a `key` other than that of your latest press. If the player lets go before `ready`, say once that the microphone was not ready yet.
 
 `mode` keeps its meaning and does not say whether the microphone is ready.
 

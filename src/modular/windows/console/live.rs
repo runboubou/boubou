@@ -147,8 +147,8 @@ impl Hands for Live {
         self.lost || self.capture.dead()
     }
 
-    fn steady(&self) -> bool {
-        self.capture.steady()
+    fn steady(&self, now: Instant) -> bool {
+        self.capture.steady(now)
     }
 
     fn losses(&self) -> Losses {

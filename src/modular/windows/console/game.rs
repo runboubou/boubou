@@ -391,7 +391,7 @@ fn tick_game<S: Sink>(
             }
         }
         if desktop {
-            game.show_mic(voice.mic());
+            game.show_mic(voice.mic(Instant::now()));
         }
         Ok((changed, speech))
     });

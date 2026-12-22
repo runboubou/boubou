@@ -150,8 +150,8 @@ impl<S> Voice for Speech<S> {
         self.off().is_some()
     }
 
-    fn mic(&self) -> Option<bool> {
-        self.voice.mic()
+    fn mic(&self, now: Instant) -> Option<bool> {
+        self.voice.mic(now)
     }
 
     #[cfg(windows)]

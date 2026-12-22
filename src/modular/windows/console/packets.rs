@@ -31,6 +31,9 @@ const OPENING: Duration = Duration::from_millis(500);
 /// Audio without a gap until the microphone counts as steady. AirPods lost audio several times
 /// in the first half second (#707).
 const STEADY: Duration = Duration::from_millis(200);
+/// Without a packet for this long, a stream that reports no error has stalled. WASAPI delivers
+/// one about every 10 milliseconds.
+const STALLED: Duration = Duration::from_millis(100);
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 /// The packets shared between the audio thread and the console.
@@ -94,10 +97,14 @@ impl Capture {
         self.next.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The last `STEADY` of audio came without a gap, and the stream still runs.
-    pub(in crate::windows) fn steady(&self) -> bool {
+    /// The last `STEADY` of audio came without a gap, and more still arrives at `now`.
+    pub(in crate::windows) fn steady(&self, now: Instant) -> bool {
         let ring = self.ring();
-        !self.dead() && ring.run * 1_000 >= STEADY.as_millis() as u64 * u64::from(ring.rate)
+        !self.dead()
+            && ring.run * 1_000 >= STEADY.as_millis() as u64 * u64::from(ring.rate)
+            && ring
+                .heard
+                .is_some_and(|heard| now.saturating_duration_since(heard) < STALLED)
     }
 
     pub(in crate::windows) fn losses(&self) -> Losses {
@@ -187,6 +194,8 @@ struct Ring {
     total: u64,
     /// Frames kept since the last gap.
     run: u64,
+    /// When the last packet kept arrived.
+    heard: Option<Instant>,
     clock: Option<Clock>,
     /// How late the driver's times were on the clock, for the last packets since it
     /// was set. A hold takes packets out of the ring, but not out of here.
@@ -213,6 +222,7 @@ impl Ring {
             first: None,
             total: 0,
             run: 0,
+            heard: None,
             clock: None,
             late,
         })
@@ -245,6 +255,7 @@ impl Ring {
                 .chunks_exact(self.channels)
                 .any(|frame| mono(frame).is_err())
         {
+            self.run = 0;
             return true;
         }
         let observed = stamp.capture.as_nanos() * u128::from(self.rate);
@@ -292,6 +303,7 @@ impl Ring {
         });
         self.total += frames as u64;
         self.run += frames as u64;
+        self.heard = Some(Instant::now());
         self.head = (self.head + frames) % length;
         self.used += frames;
         true

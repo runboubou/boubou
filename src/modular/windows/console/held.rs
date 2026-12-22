@@ -71,7 +71,7 @@ pub(in crate::windows) trait Hands {
         false
     }
     /// The microphone delivers audio without gaps.
-    fn steady(&self) -> bool {
+    fn steady(&self, _now: Instant) -> bool {
         true
     }
     /// How often audio went missing, for the trace.
@@ -193,7 +193,7 @@ pub(in crate::windows) trait Voice {
         false
     }
     /// While an accepted press is held: whether the microphone delivers audio without gaps.
-    fn mic(&self) -> Option<bool> {
+    fn mic(&self, _now: Instant) -> Option<bool> {
         None
     }
     /// The effective desktop grant, including a microphone-opening extension.
@@ -239,8 +239,8 @@ impl<V: Voice> Voice for Option<V> {
         self.as_ref().is_some_and(V::stopped)
     }
 
-    fn mic(&self) -> Option<bool> {
-        self.as_ref().and_then(V::mic)
+    fn mic(&self, now: Instant) -> Option<bool> {
+        self.as_ref().and_then(|voice| voice.mic(now))
     }
 
     #[cfg(windows)]
@@ -286,8 +286,8 @@ impl<H: Hands> Voice for Held<H> {
         self.hands.stopped()
     }
 
-    fn mic(&self) -> Option<bool> {
-        matches!(self.state, State::Holding(_)).then(|| self.hands.steady())
+    fn mic(&self, now: Instant) -> Option<bool> {
+        matches!(self.state, State::Holding(_)).then(|| self.hands.steady(now))
     }
 
     fn discard(&mut self, now: Instant) {

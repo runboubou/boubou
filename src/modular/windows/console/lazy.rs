@@ -285,8 +285,8 @@ where
         self.off().is_some()
     }
 
-    fn mic(&self) -> Option<bool> {
-        self.warm.as_ref().and_then(|(_, held)| held.mic())
+    fn mic(&self, now: Instant) -> Option<bool> {
+        self.warm.as_ref().and_then(|(_, held)| held.mic(now))
     }
 }
 
