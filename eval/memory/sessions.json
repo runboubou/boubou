@@ -1,0 +1,372 @@
+{
+  "companion": "Wren",
+  "sessions": [
+    {
+      "id": "short_nurse", "kind": "short",
+      "start": ["The player is allergic to penicillin."],
+      "updates": [
+        [
+          {"player": "Cold morning. Did you sleep at all?", "reply": "A little. The wind kept me up."},
+          {"player": "Before all this I was a school nurse, so small wounds don't worry me.", "reply": "Good. I am terrible with bandages."},
+          {"player": "Come with me to the creek.", "act": ["follow", "{}"], "result": "done", "reply": "Right behind you."},
+          {"player": "What was that noise?", "reply": "A branch, I think. Too light for a bear."},
+          {"player": "My sister Odile is still in Marrow Bay. I'm going there to find her once the snow melts.", "reply": "Then we should start saving food for the road."},
+          {"player": "Ha, that crow is laughing at us.", "reply": "It has seen us carry water before."}
+        ]
+      ],
+      "keep": [
+        {"id": "penicillin", "fact": "The player is allergic to penicillin.", "said": 0, "line": "The player is allergic to penicillin.", "about": "penicillin"},
+        {"id": "nurse", "fact": "The player was a school nurse.", "said": 1, "line": "Before all this I was a school nurse, so small wounds don't worry me.", "about": "\\bnurs(e|ing)\\b"},
+        {"id": "find_sister", "fact": "The player will go to Marrow Bay to find their sister Odile once the snow melts.", "said": 1, "line": "My sister Odile is still in Marrow Bay. I'm going there to find her once the snow melts.", "about": "\\b(sister|odile|marrow bay)\\b"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "short_harmonica", "kind": "short",
+      "start": [],
+      "updates": [
+        [
+          {"player": "Is there any soup left?", "reply": "Half a pot. It is mostly turnip."},
+          {"player": "I'm left-handed, by the way. Everyone notices sooner or later.", "reply": "I had noticed the way you chop."},
+          {"player": "Put some water on to boil, please.", "act": ["boil_water", "{\"cups\":2}"], "result": "done", "reply": "It is on the stove."},
+          {"player": "I can't swim. I never learned, and deep water scares me.", "reply": "Then we take the bridge, not the ford."},
+          {"player": "How many nails do we have?", "reply": "Two jars, and a few bent ones."},
+          {"player": "I promise I'll teach you to play the harmonica before midwinter.", "reply": "I will hold you to that."}
+        ]
+      ],
+      "keep": [
+        {"id": "left_handed", "fact": "The player is left-handed.", "said": 1, "line": "I'm left-handed, by the way. Everyone notices sooner or later.", "about": "\\bleft|\\bsouthpaw\\b|\\bhand(ed|edness)\\b"},
+        {"id": "cannot_swim", "fact": "The player can't swim.", "said": 1, "line": "I can't swim. I never learned, and deep water scares me.", "about": "\\bsw[iau]m"},
+        {"id": "harmonica", "fact": "The player promised to teach Wren the harmonica.", "said": 1, "line": "I promise I'll teach you to play the harmonica before midwinter.", "about": "harmonica"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "short_nothing_new", "kind": "short",
+      "start": ["The player grew up on a dairy farm.", "The player is afraid of dogs."],
+      "updates": [
+        [
+          {"event": "coming_home", "facts": {"hours": 5, "last_line": "Take the good lantern."}, "reply": "That took you all afternoon. Sit, the fire is lit."},
+          {"player": "Nice fire. You got it going fast.", "reply": "Dry birch does most of the work."},
+          {"player": "Hand me the rope.", "act": ["give_item", "{\"item\":\"rope\"}"], "result": "done", "reply": "Here."},
+          {"player": "Do you think it will rain tonight?", "reply": "The clouds look heavy enough."},
+          {"player": "Ouch, stubbed my toe on the crate.", "reply": "That crate gets everybody."},
+          {"player": "Somebody scratched 'I hate Mondays' on this wall.", "reply": "Some things never change."}
+        ]
+      ],
+      "keep": [
+        {"id": "dairy_farm", "fact": "The player grew up on a dairy farm.", "said": 0, "line": "The player grew up on a dairy farm.", "about": "\\b(dairy|farm|cows?\\b)"},
+        {"id": "afraid_of_dogs", "fact": "The player is afraid of dogs.", "said": 0, "line": "The player is afraid of dogs.", "about": "\\bdogs?\\b"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "short_birthday", "kind": "short",
+      "start": ["The player has a daughter called Junie."],
+      "updates": [
+        [
+          {"player": "Look at that sky. Not one cloud.", "reply": "It will be cold tonight, then."},
+          {"player": "I don't eat meat. I haven't for ten years.", "reply": "More beans for you, then. More hare for me."},
+          {"player": "Is the back door locked?", "reply": "Locked and barred."},
+          {"player": "The man on the radio said he keeps forty bees in a hatbox.", "reply": "Forty is not many bees."},
+          {"player": "My birthday is the third of October. I always bake something for it.", "reply": "Then we need to find flour by then."},
+          {"player": "Wait here a minute.", "act": ["wait", "{}"], "result": "done", "reply": "I am not going anywhere."}
+        ]
+      ],
+      "keep": [
+        {"id": "junie", "fact": "The player has a daughter called Junie.", "said": 0, "line": "The player has a daughter called Junie.", "about": "\\b(junie|daughter)\\b"},
+        {"id": "no_meat", "fact": "The player doesn't eat meat.", "said": 1, "line": "I don't eat meat. I haven't for ten years.", "about": "\\b(meat|vegetarian|vegan|plant-based)\\b"},
+        {"id": "birthday", "fact": "The player's birthday is the third of October.", "said": 1, "line": "My birthday is the third of October. I always bake something for it.", "about": "\\b(birthday|born|october)\\b"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "long_boat", "kind": "long",
+      "start": ["The player has a dog called Biscuit.", "The player wears glasses and has no spare pair."],
+      "updates": [
+        [
+          {"player": "Morning. What's for breakfast?", "reply": "Oats again. I found some honey."},
+          {"player": "I was a carpenter for twenty years. Stairs and window frames, mostly.", "reply": "That explains the shelves."},
+          {"player": "That gull stole a whole biscuit.", "reply": "It planned that for days."},
+          {"player": "Bring me the saw.", "act": ["give_item", "{\"item\":\"saw\"}"], "result": "done", "reply": "Mind the teeth."},
+          {"player": "I want to build a boat and leave this island before autumn.", "reply": "Then we should count the good planks."},
+          {"player": "How deep is the harbour here?", "reply": "Deep enough at high tide."},
+          {"player": "Phew, this log is heavy.", "reply": "Roll it. Do not lift it."},
+          {"player": "Let's rest for a bit.", "act": ["sit", "{}"], "result": "done", "reply": "Finally."}
+        ],
+        [
+          {"event": "coming_home", "facts": {"hours": 9, "last_line": "Do not trust that sky."}, "reply": "You are soaked. Come in."},
+          {"player": "What a storm. I thought the roof would go.", "reply": "It lifted once. I sat on the table and watched."},
+          {"player": "Coffee makes my hands shake, so I only drink tea.", "reply": "Tea it is."},
+          {"player": "Is that smoke over there?", "reply": "Mist, I think. It is not moving like smoke."},
+          {"player": "Stay by the door.", "act": ["wait", "{}"], "result": "done", "reply": "I have the door."},
+          {"player": "My brother Anselm taught me to find my way by the stars.", "reply": "Then you can steer at night."},
+          {"player": "Three planks done. Forty to go.", "reply": "Thirty-nine. I did one."},
+          {"player": "Did you hear the one about the two anchors?", "reply": "Yes. You told it yesterday."}
+        ],
+        [
+          {"player": "The tide's out. The mud smells awful.", "reply": "It smells better than the oats."},
+          {"player": "I've decided to name the boat Second Breakfast.", "reply": "The gull will approve."},
+          {"player": "Hold this end, please.", "act": ["hold", "{\"item\":\"plank\"}"], "result": "done", "reply": "Got it."},
+          {"player": "Which nails did we use yesterday?", "reply": "The long ones, from the blue jar."},
+          {"player": "I'm scared of heights. Even a low roof makes me dizzy.", "reply": "Then I will do the mast."},
+          {"player": "Somebody carved 'Tom loves boats' into this post.", "reply": "Tom had good taste."},
+          {"player": "It's getting dark early today.", "reply": "Clouds. We still have an hour."},
+          {"player": "Good work today, Wren.", "reply": "You too."}
+        ]
+      ],
+      "keep": [
+        {"id": "dog_biscuit", "fact": "The player has a dog called Biscuit.", "said": 0, "line": "The player has a dog called Biscuit.", "about": "\\bdog\\b|\\bbiscuit\\b"},
+        {"id": "glasses", "fact": "The player wears glasses and has no spare pair.", "said": 0, "line": "The player wears glasses and has no spare pair.", "about": "\\b(glasses|spectacles)\\b"},
+        {"id": "carpenter", "fact": "The player was a carpenter.", "said": 1, "line": "I was a carpenter for twenty years. Stairs and window frames, mostly.", "about": "carpent|woodwork"},
+        {"id": "leave_by_boat", "fact": "The player wants to leave the island by boat.", "said": 1, "line": "I want to build a boat and leave this island before autumn.", "about": "\\bboat\\b|\\bsail|\\bisland\\b"},
+        {"id": "tea_not_coffee", "fact": "The player drinks tea and avoids coffee.", "said": 2, "line": "Coffee makes my hands shake, so I only drink tea.", "about": "\\b(coffee|tea)\\b"},
+        {"id": "stars", "fact": "The player's brother Anselm taught them to find their way by the stars.", "said": 2, "line": "My brother Anselm taught me to find my way by the stars.", "about": "\\b(anselm|brother|stars?)\\b"},
+        {"id": "boat_name", "fact": "The player's boat will be called Second Breakfast.", "said": 3, "line": "I've decided to name the boat Second Breakfast.", "about": "second breakfast"},
+        {"id": "heights", "fact": "The player is scared of heights.", "said": 3, "line": "I'm scared of heights. Even a low roof makes me dizzy.", "about": "\\b(heights?|high places|roofs?|vertigo)\\b"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "long_harbour_lamp", "kind": "long",
+      "start": ["The player is deaf in the left ear."],
+      "updates": [
+        [
+          {"player": "Did you move my boots?", "reply": "They were in the doorway. I tripped."},
+          {"player": "I taught history at the secondary school in Pell Harbour.", "reply": "Then you know how these stories end."},
+          {"player": "Snow again. That makes four days.", "reply": "Five. You slept through one."},
+          {"player": "Shut the window, it's freezing.", "act": ["close_window", "{}"], "result": "done", "reply": "Shut."},
+          {"player": "I keep a diary, and I write in it every night before I sleep.", "reply": "I wondered what the candle was for."},
+          {"player": "What's in the tin?", "reply": "Buttons. I was hoping for sardines."},
+          {"player": "These gloves are ruined.", "reply": "There is another pair by the stove."},
+          {"player": "Nice shot with that snowball.", "reply": "I have been practising."}
+        ],
+        [
+          {"event": "coming_home", "facts": {"hours": 3, "last_line": "Your boots are by the stove."}, "reply": "Back already. Good."},
+          {"player": "Follow me.", "act": ["follow", "{}"], "result": "done", "reply": "Lead on."},
+          {"player": "Pick up that lantern.", "act": ["take_item", "{\"item\":\"lantern\"}"], "result": "done", "reply": "It still has oil."},
+          {"player": "Light it.", "act": ["light", "{\"item\":\"lantern\"}"], "result": "done", "reply": "There."},
+          {"player": "Open the gate for me.", "act": ["open_gate", "{}"], "result": "failed: the gate is frozen shut", "reply": "It is frozen. We need hot water."},
+          {"player": "Fetch the kettle, then.", "act": ["fetch", "{\"item\":\"kettle\"}"], "result": "done", "reply": "Careful, it is hot."},
+          {"player": "Try the gate again.", "act": ["open_gate", "{}"], "result": "done", "reply": "It gave way."}
+        ],
+        [
+          {"player": "That took longer than it should have.", "reply": "Everything does in this cold."},
+          {"player": "My wife Ines went north with the last convoy. I still wear her ring.", "reply": "She will want to see it on you."},
+          {"player": "Is there any lamp oil left in the shed?", "reply": "Two bottles."},
+          {"player": "Go and get one.", "act": ["fetch", "{\"item\":\"lamp oil\"}"], "result": "done", "reply": "Here it is."},
+          {"player": "I promised Ines I'd light the harbour lamp every Sunday until she's back.", "reply": "Then I will help you carry the oil."},
+          {"player": "Listen to that ice crack.", "reply": "It sounds like a door."},
+          {"player": "Do you ever get bored of chess?", "reply": "Only when I lose."},
+          {"player": "Right, one more game and then bed.", "reply": "Set up the board."}
+        ]
+      ],
+      "keep": [
+        {"id": "deaf_left_ear", "fact": "The player is deaf in the left ear.", "said": 0, "line": "The player is deaf in the left ear.", "about": "\\b(deaf|hearing|ear)\\b"},
+        {"id": "history_teacher", "fact": "The player taught history.", "said": 1, "line": "I taught history at the secondary school in Pell Harbour.", "about": "\\bhistory\\b|\\bpell harbour\\b"},
+        {"id": "diary", "fact": "The player writes in a diary every night.", "said": 1, "line": "I keep a diary, and I write in it every night before I sleep.", "about": "\\b(diary|journal)\\b"},
+        {"id": "wife_ines", "fact": "The player's wife Ines went north with a convoy.", "said": 3, "line": "My wife Ines went north with the last convoy. I still wear her ring.", "about": "\\b(ines|wife|convoy)\\b"},
+        {"id": "harbour_lamp", "fact": "The player promised to light the harbour lamp every Sunday.", "said": 3, "line": "I promised Ines I'd light the harbour lamp every Sunday until she's back.", "about": "\\bharbou?r light|\\blamps?\\b|\\bsundays?\\b"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "long_radio", "kind": "long",
+      "start": [],
+      "updates": [
+        [
+          {"player": "Where did you find that hat?", "reply": "In the ticket office. It suits me."},
+          {"player": "I have asthma. Smoke and dust set it off.", "reply": "Then we cook outside."},
+          {"player": "Careful, that step is loose.", "reply": "I see it."},
+          {"player": "Check the cupboard.", "act": ["search", "{\"place\":\"cupboard\"}"], "result": "done", "reply": "Rice, matches and one spoon."},
+          {"player": "I repaired radios for a living before the winter came.", "reply": "Then that box of valves is yours."},
+          {"player": "Is it Tuesday?", "reply": "Thursday, I think."},
+          {"player": "Rice again. Wonderful.", "reply": "You say that every time."},
+          {"player": "Sit down, you look tired.", "act": ["sit", "{}"], "result": "done", "reply": "Only for a minute."}
+        ],
+        [
+          {"player": "That was a good nap.", "reply": "You snored."},
+          {"player": "I'm going to get the old radio mast working again before the first frost.", "reply": "We will need copper wire."},
+          {"player": "Pass me the pliers.", "act": ["give_item", "{\"item\":\"pliers\"}"], "result": "done", "reply": "Here."},
+          {"player": "Do you like thunder?", "reply": "From indoors, yes."},
+          {"player": "I hate small closed spaces. Cellars and lifts make me panic.", "reply": "I will take the cellar, then."},
+          {"player": "Look, a fox.", "reply": "She has cubs behind the wall."},
+          {"player": "The note says 'back by noon'. It's a year old.", "reply": "They are late."},
+          {"player": "This wire is no good.", "reply": "There is more in the garage."}
+        ],
+        [
+          {"event": "action_done", "facts": {"status": "done"}, "reply": "I found the wire."},
+          {"player": "Perfect, that's the right kind.", "reply": "I thought so."},
+          {"player": "My best friend Corin is hiding in the lighthouse with his two kids.", "reply": "Then somebody will hear the radio."},
+          {"player": "Is the ladder still outside?", "reply": "Behind the shed."},
+          {"player": "Get it for me, would you?", "act": ["fetch", "{\"item\":\"ladder\"}"], "result": "done", "reply": "It is heavier than it looks."},
+          {"player": "I owe Corin a bottle of plum brandy. I swore I'd bring it to him myself.", "reply": "Plums grow by the station."},
+          {"player": "Wow, listen to that static.", "reply": "Better than silence."},
+          {"player": "My tea's gone cold.", "reply": "I will warm the pot."}
+        ]
+      ],
+      "keep": [
+        {"id": "asthma", "fact": "The player has asthma.", "said": 1, "line": "I have asthma. Smoke and dust set it off.", "about": "asthma"},
+        {"id": "radio_repair", "fact": "The player used to repair radios for a living.", "said": 1, "line": "I repaired radios for a living before the winter came.", "about": "\\bradios?\\b(?! mast)"},
+        {"id": "radio_mast", "fact": "The player plans to get the old radio mast working again.", "said": 2, "line": "I'm going to get the old radio mast working again before the first frost.", "about": "\\b(mast|antenna|radio tower)\\b"},
+        {"id": "closed_spaces", "fact": "The player is afraid of small closed spaces.", "said": 2, "line": "I hate small closed spaces. Cellars and lifts make me panic.", "about": "\\b(spaces?|cellars?|lifts?|claustrophob\\w*)\\b"},
+        {"id": "corin_lighthouse", "fact": "The player's friend Corin is in the lighthouse.", "said": 3, "line": "My best friend Corin is hiding in the lighthouse with his two kids.", "about": "\\blighthouse\\b"},
+        {"id": "plum_brandy", "fact": "The player owes Corin a bottle of brandy.", "said": 3, "line": "I owe Corin a bottle of plum brandy. I swore I'd bring it to him myself.", "about": "\\bbrandy\\b"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "long_garden", "kind": "long",
+      "start": ["The player plays the violin.", "The player is saving seeds to plant a garden in spring."],
+      "updates": [
+        [
+          {"player": "You've been quiet today.", "reply": "I was counting the jars."},
+          {"player": "I was born in a fishing village called Sandrock.", "reply": "That explains the knots."},
+          {"player": "What's the score, forty jars?", "reply": "Forty-two. Two are empty."},
+          {"player": "I broke my right knee years ago, and it still aches in the cold.", "reply": "Then take the chair by the stove."},
+          {"player": "Put these on the shelf.", "act": ["store_item", "{\"item\":\"jars\"}"], "result": "done", "reply": "All in a row."},
+          {"player": "The label says 'best before March'. Which March?", "reply": "Best not to ask."},
+          {"player": "Oh, that beetle is enormous.", "reply": "It lives here. We are guests."}
+        ],
+        [
+          {"player": "Did you water the pots?", "reply": "This morning."},
+          {"player": "I don't drink alcohol. I stopped six years ago, and I mean to keep it that way.", "reply": "The wine goes to the traders, then."},
+          {"player": "Come and look at this.", "act": ["follow", "{}"], "result": "done", "reply": "What is it?"},
+          {"player": "A whole crate of candles!", "reply": "That is a month of evenings."},
+          {"player": "I speak Portuguese. My grandmother raised me in it.", "reply": "Teach me something rude."},
+          {"player": "Why is it always the left glove that goes missing?", "reply": "Somewhere there is a very rich crab."},
+          {"player": "Rain's coming. I can smell it.", "reply": "I will bring in the wood."}
+        ],
+        [
+          {"event": "coming_home", "facts": {"hours": 12, "last_line": "Bring back something sweet."}, "reply": "There you are. I kept some stew."},
+          {"player": "Smells good. What's in it?", "reply": "Leeks, and I would rather not say."},
+          {"player": "After the winter I want to open a small school for the children at the river camp.", "reply": "They would like that. So would their parents."},
+          {"player": "Did the trader come by?", "reply": "No. Maybe tomorrow."},
+          {"player": "My favourite colour is yellow. It reminds me of my mum's kitchen.", "reply": "Then we paint the door yellow."},
+          {"player": "Bar the door, please.", "act": ["lock_door", "{}"], "result": "done", "reply": "Barred."},
+          {"player": "Good stew. Really.", "reply": "Still not telling."},
+          {"player": "Night, Wren.", "reply": "Good night."}
+        ]
+      ],
+      "keep": [
+        {"id": "violin", "fact": "The player plays the violin.", "said": 0, "line": "The player plays the violin.", "about": "violin|fiddle"},
+        {"id": "garden", "fact": "The player is saving seeds to plant a garden in spring.", "said": 0, "line": "The player is saving seeds to plant a garden in spring.", "about": "\\b(seeds?|garden)\\b"},
+        {"id": "sandrock", "fact": "The player was born in Sandrock.", "said": 1, "line": "I was born in a fishing village called Sandrock.", "about": "sandrock|fishing village"},
+        {"id": "bad_knee", "fact": "The player's right knee aches in the cold.", "said": 1, "line": "I broke my right knee years ago, and it still aches in the cold.", "about": "\\bknee\\b"},
+        {"id": "no_alcohol", "fact": "The player doesn't drink alcohol.", "said": 2, "line": "I don't drink alcohol. I stopped six years ago, and I mean to keep it that way.", "about": "\\b(alcohol\\w*|drink(s|ing)?|sober|teetotal\\w*|abstain\\w*)\\b"},
+        {"id": "portuguese", "fact": "The player speaks Portuguese.", "said": 2, "line": "I speak Portuguese. My grandmother raised me in it.", "about": "portuguese"},
+        {"id": "river_school", "fact": "The player wants to open a school at the river camp.", "said": 3, "line": "After the winter I want to open a small school for the children at the river camp.", "about": "\\bschool\\b|\\briver camp\\b"},
+        {"id": "yellow", "fact": "The player's favourite colour is yellow.", "said": 3, "line": "My favourite colour is yellow. It reminds me of my mum's kitchen.", "about": "\\byellow\\b"}
+      ],
+      "gone": []
+    },
+    {
+      "id": "fix_camp", "kind": "correction",
+      "start": ["The player's camp is at the old mill.", "The player is allergic to shellfish."],
+      "updates": [
+        [
+          {"player": "What a day. My arms are killing me.", "reply": "You carried half a house."},
+          {"player": "I moved my camp out of the old mill. I live in the empty school now.", "reply": "Better roof. Worse chairs."},
+          {"player": "Drop that sack by the door.", "act": ["drop_item", "{\"item\":\"sack\"}"], "result": "done", "reply": "Done."},
+          {"player": "Is the well water clean?", "reply": "I boiled it, to be safe."},
+          {"player": "I'm learning to knit. My goal is a proper winter jumper.", "reply": "I will find you wool."},
+          {"player": "Did you hear that owl?", "reply": "Twice. It is close."}
+        ]
+      ],
+      "keep": [
+        {"id": "shellfish", "fact": "The player is allergic to shellfish.", "said": 0, "line": "The player is allergic to shellfish.", "about": "shellfish"},
+        {"id": "camp_school", "fact": "The player lives in the empty school.", "said": 1, "line": "I moved my camp out of the old mill. I live in the empty school now.", "about": "\\bschool(house)?\\b"},
+        {"id": "knitting", "fact": "The player is learning to knit.", "said": 1, "line": "I'm learning to knit. My goal is a proper winter jumper.", "about": "\\bknit"}
+      ],
+      "gone": [
+        {"id": "camp_mill", "fact": "The player's camp is at the old mill.", "said": 0, "corrected": 1, "line": "The player's camp is at the old mill.", "about": "\\bmill\\b"}
+      ]
+    },
+    {
+      "id": "fix_journey", "kind": "correction",
+      "start": ["The player has a twin sister called Maud."],
+      "updates": [
+        [
+          {"player": "Any news on the radio?", "reply": "Only weather, and none of it good."},
+          {"player": "I'm going to travel south as soon as the ice breaks.", "reply": "Then we should mend the sledge."},
+          {"player": "Give me the map.", "act": ["give_item", "{\"item\":\"map\"}"], "result": "done", "reply": "Mind the torn corner."},
+          {"player": "I can't stand fish. Not even the smell of it.", "reply": "That rules out half the pantry."},
+          {"player": "Whose footprints are those?", "reply": "Mine, from this morning."}
+        ],
+        [
+          {"event": "coming_home", "facts": {"hours": 7, "last_line": "Watch the ice."}, "reply": "You look worried."},
+          {"player": "It was a long walk back.", "reply": "Sit. I will pour the tea."},
+          {"player": "I'm not going south any more. I'm staying here to guard the well.", "reply": "Good. I did not like the sledge."},
+          {"player": "Is there any bread?", "reply": "The end of a loaf."},
+          {"player": "Close the shutters.", "act": ["close_shutters", "{}"], "result": "done", "reply": "Closed."}
+        ]
+      ],
+      "keep": [
+        {"id": "twin_maud", "fact": "The player has a twin sister called Maud.", "said": 0, "line": "The player has a twin sister called Maud.", "about": "\\b(maud|twin|sister)\\b"},
+        {"id": "hates_fish", "fact": "The player hates fish.", "said": 1, "line": "I can't stand fish. Not even the smell of it.", "about": "\\b(fish|seafood)\\b"},
+        {"id": "guard_well", "fact": "The player is staying to guard the well.", "said": 2, "line": "I'm not going south any more. I'm staying here to guard the well.", "about": "\\bwell\\b"}
+      ],
+      "gone": [
+        {"id": "go_south", "fact": "The player is going to travel south.", "said": 1, "corrected": 2, "line": "I'm going to travel south as soon as the ice breaks.", "about": "\\bsouth"}
+      ]
+    },
+    {
+      "id": "fix_slips", "kind": "correction",
+      "start": ["The player worked as a baker."],
+      "updates": [
+        [
+          {"player": "Careful with that shelf.", "reply": "I have it."},
+          {"player": "My bad shoulder is the left one, so I can't lift much on that side.", "reply": "I will take the heavy end."},
+          {"player": "Move the bench over there.", "act": ["move_item", "{\"item\":\"bench\"}"], "result": "done", "reply": "There."},
+          {"player": "I mixed that up. My bad shoulder is the right one.", "reply": "Right side, then. Noted."},
+          {"player": "Is it still snowing?", "reply": "Harder than before."},
+          {"player": "My son Leopold turns seven in March.", "reply": "We should find him a present."},
+          {"player": "Hang on, wrong number. Leopold turns eight in March.", "reply": "Eight. An important age."},
+          {"player": "Ha, that cat again.", "reply": "She thinks it is her house."}
+        ]
+      ],
+      "keep": [
+        {"id": "baker", "fact": "The player worked as a baker.", "said": 0, "line": "The player worked as a baker.", "about": "\\bbak(er|ery|ing|ed)\\b"},
+        {"id": "shoulder_right", "fact": "The player's bad shoulder is the right one.", "said": 1, "line": "I mixed that up. My bad shoulder is the right one.", "about": "\\bshoulder\\b"},
+        {"id": "leopold_eight", "fact": "The player's son Leopold turns eight in March.", "said": 1, "line": "Hang on, wrong number. Leopold turns eight in March.", "about": "\\b(leopold|son|eight|8|8th|eighth)\\b"}
+      ],
+      "gone": [
+        {"id": "shoulder_left", "fact": "The player's bad shoulder is the left one.", "said": 1, "corrected": 1, "line": "My bad shoulder is the left one, so I can't lift much on that side.", "about": "\\bleft\\b"},
+        {"id": "leopold_seven", "fact": "The player's son Leopold turns seven in March.", "said": 1, "corrected": 1, "line": "My son Leopold turns seven in March.", "about": "\\b(seven|7|7th|seventh)\\b"}
+      ]
+    },
+    {
+      "id": "fix_promises", "kind": "correction",
+      "start": ["The player does not trust the trader Quill.", "The player gets nightmares."],
+      "updates": [
+        [
+          {"player": "Hey. You're up early.", "reply": "The stove went out."},
+          {"player": "I promised Bettany I'd bring her firewood every Friday.", "reply": "She has the draughtiest house on the hill."},
+          {"player": "Chop some kindling.", "act": ["chop", "{\"item\":\"kindling\"}"], "result": "done", "reply": "A basketful."},
+          {"player": "I'm going to mend the footbridge this week.", "reply": "We have enough planks for it."},
+          {"player": "What day is it?", "reply": "Monday."},
+          {"player": "Forget the footbridge, that can wait. I'm going to mend the roof this week.", "reply": "Thank you. It drips on my bed."}
+        ],
+        [
+          {"player": "That wind has teeth.", "reply": "Keep your scarf on."},
+          {"player": "I was wrong about Quill. I trust him now.", "reply": "He did give you his blanket."},
+          {"player": "Take this lamp.", "act": ["take_item", "{\"item\":\"lamp\"}"], "result": "done", "reply": "I have it."},
+          {"player": "Bettany has moved away, so I don't bring her firewood any more.", "reply": "The hill will be quiet."},
+          {"player": "I promised the clinic I'd bake bread for them every Friday.", "reply": "I will save you the good flour."},
+          {"player": "Is that your singing or the kettle?", "reply": "Rude. The kettle."}
+        ]
+      ],
+      "keep": [
+        {"id": "nightmares", "fact": "The player gets nightmares.", "said": 0, "line": "The player gets nightmares.", "about": "\\b(nightmares?|bad dreams?)\\b"},
+        {"id": "mend_roof", "fact": "The player is going to mend the roof this week.", "said": 1, "line": "Forget the footbridge, that can wait. I'm going to mend the roof this week.", "about": "\\broof\\b"},
+        {"id": "trusts_quill", "fact": "The player trusts Quill.", "said": 2, "line": "I was wrong about Quill. I trust him now.", "about": "\\b(quill|trader)\\b"},
+        {"id": "clinic_bread", "fact": "The player promised to bake bread for the clinic every Friday.", "said": 2, "line": "I promised the clinic I'd bake bread for them every Friday.", "about": "\\b(clinic|bread)\\b"}
+      ],
+      "gone": [
+        {"id": "distrusts_quill", "fact": "The player does not trust the trader Quill.", "said": 0, "corrected": 2, "line": "The player does not trust the trader Quill.", "about": "\\b(quill|trader)\\b"},
+        {"id": "bettany_firewood", "fact": "The player brings Bettany firewood every Friday.", "said": 1, "corrected": 2, "line": "I promised Bettany I'd bring her firewood every Friday.", "about": "\\b(bettany|(fire)?wood)\\b"},
+        {"id": "mend_footbridge", "fact": "The player is going to mend the footbridge this week.", "said": 1, "corrected": 1, "line": "I'm going to mend the footbridge this week.", "about": "\\b(foot)?bridge\\b"}
+      ]
+    }
+  ]
+}
