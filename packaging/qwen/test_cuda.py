@@ -175,6 +175,45 @@ with patch.object(cuda.voice, "private_channel", return_value=(MagicMock(), "key
     cuda.main(["serve-transcription", *sys.argv[2:]])
 '''
 
+# The full service's provider and pinned handler in their own process. Only nano-parakeet and torch are stand-ins.
+FULL_LOADING = r'''
+import sys, tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, sys.argv[1])
+import cuda
+
+usual = Path(tempfile.gettempdir())
+
+def load(path):
+    weights = Path(loader.tempfile.mkdtemp(), "model.pt")
+    weights.write_bytes(b"weights")
+    with tempfile.NamedTemporaryFile() as other:
+        assert Path(other.name).parent == usual, other.name
+    print(weights, flush=True)
+    if sys.stdin.readline() == "fail\n":
+        raise RuntimeError("load failed")
+    assert weights.read_bytes() == b"weights"
+    return "model"
+
+loader = SimpleNamespace(tempfile=tempfile)
+nano = SimpleNamespace(_loader=loader, load_nemo_state_dict=load,
+                       from_pretrained=lambda model_name, device: nano.load_nemo_state_dict("nemo"))
+sys.modules["nano_parakeet"] = nano
+with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
+    _, provider = cuda.arguments("kokoro:82m", *sys.argv[2:], Path(work))
+    with provider:
+        from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
+        sys.modules["torch"] = SimpleNamespace()
+        handler = object.__new__(ParakeetTDTSTTHandler)
+        handler.device = "cpu"
+        handler._setup_nano_parakeet("nvidia/parakeet-tdt-0.6b-v3")
+        assert handler.model == "model"
+        assert loader.tempfile is tempfile
+assert nano.load_nemo_state_dict is load
+'''
+
 
 class ParakeetFolders(unittest.TestCase):
     def setUp(self):
@@ -192,10 +231,10 @@ class ParakeetFolders(unittest.TestCase):
     def folders(self):
         return set(self.root.glob("boubou-parakeet-*"))
 
-    def start(self):
+    def start(self, script=LOADING, last=PrivateTranscription.path, **options):
         child = self.enterContext(subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", LOADING, str(Path(cuda.__file__).parent), str(self.root),
-             PrivateTranscription.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+            [sys.executable, "-I", "-B", "-c", script, str(Path(cuda.__file__).parent), str(self.root),
+             last], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, **options))
         self.addCleanup(child.kill)
         weights = Path(child.stdout.readline().strip())
         self.assertEqual(weights.name, "model.pt")
@@ -219,6 +258,34 @@ class ParakeetFolders(unittest.TestCase):
         for child in (second, live):
             child.communicate("\n", timeout=30)
             self.assertEqual(child.returncode, 0)
+        self.assertEqual(self.folders(), set())
+
+    def test_the_full_service_loads_in_the_same_folders(self):
+        source = self.root / PrivateTranscription.path
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"fixture")
+        manifest = self.root / "models.json"
+        manifest.write_text(json.dumps([
+            {"path": f"hub/{repo}/snapshots/1/{name}", "profiles": ["kokoro:82m"]}
+            for repo, name in ((cuda.LLM, "model.gguf"), ("models--kokoro", "config.json"))]))
+        full = (FULL_LOADING, str(manifest))
+
+        # Each mode removes what a killed load of the other left.
+        for first, second in ((full, full), (full, ()), ((), full)):
+            killed, left = self.start(*first)
+            killed.send_signal(signal.SIGKILL)
+            killed.wait(timeout=10)
+            self.assertEqual(self.folders(), {left})
+            child, own = self.start(*second)
+            self.assertEqual(self.folders(), {own})
+            child.communicate("\n", timeout=30)
+            self.assertEqual(child.returncode, 0)
+            self.assertEqual(self.folders(), set())
+
+        failed, _ = self.start(*full, stderr=subprocess.PIPE)
+        _, errors = failed.communicate("fail\n", timeout=30)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("RuntimeError: load failed", errors)
         self.assertEqual(self.folders(), set())
 
     def test_folders_without_a_lock_are_removed_after_an_hour(self):
