@@ -30,18 +30,16 @@ bundle="$modules/boubou-darwin-arm64/qwen"
 profiles=(qwen3-tts:0.6b-customvoice pocket-tts:english_2026-10)
 export BOUBOU_HOME="$work/cache" BOUBOU_NO_UPDATE_CHECK=1
 
-# Run commands side by side, then print each one's output. Fails if one failed.
+# Run commands side by side, each with its name before its output. Fails if one failed.
 together() {
   local names=() pids=() i status=0
   for i in "$@"; do
-    "$i" > "$work/$i.log" 2>&1 &
+    # Line by line, so that the log of a command that hangs says why.
+    { "$i" 2>&1 | sed -l "s/^/$i: /"; } &
     names+=("$i") pids+=($!)
   done
   for i in "${!pids[@]}"; do
     wait "${pids[$i]}" || { status=1; echo "::error::${names[$i]} failed"; }
-    echo "::group::${names[$i]}"
-    cat "$work/${names[$i]}.log"
-    echo "::endgroup::"
   done
   return "$status"
 }
@@ -63,6 +61,9 @@ binary() {
 }
 
 build() {
+  [ ! -e "$dist" ] || { echo "The packages of this commit exist already: $root/$dist"; exit 1; }
+  # Most tests here say nothing when they fail.
+  trap 'echo "::error::failed: $BASH_COMMAND"' ERR
   local kept
   kept="$work/kept/$(key)"
   mkdir "$work/qwen"
