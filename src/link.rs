@@ -714,6 +714,11 @@ impl Link {
                     && !paused
                     && epoch.welcome.decision_model == Some(DecisionStatus::Enabled)
                     && epoch.awaiting_state.is_some_and(|s| ack >= s)
+                    // One still waiting is the first to say that assistance is on.
+                    && !epoch
+                        .waiting
+                        .iter()
+                        .any(|body| matches!(body, Body::Welcome(_)))
                 {
                     epoch.decision_gate = DecisionGate::Open;
                 }
@@ -1096,6 +1101,14 @@ impl Epoch {
     fn configuring(&self) -> bool {
         self.promoting
             || (self.version == 2 && self.talking && self.welcome.decision_model.is_none())
+    }
+
+    /// The runner has yet to answer a change of action assistance.
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn deciding(&self) -> bool {
+        self.receipts
+            .iter()
+            .any(|receipt| receipt.kind == Write::Decision)
     }
 
     fn confirm(&mut self, strategy: DecisionStatus) {
@@ -1520,10 +1533,7 @@ impl Epoch {
             && self.welcome.voice == Some(true)
             && self.welcome.talk_key == Some(true)
             && !self.configuring()
-            && !self
-                .receipts
-                .iter()
-                .any(|receipt| receipt.kind == Write::Decision)
+            && !self.deciding()
             && !self.promoting
             && self.provisional_welcome.is_none()
             && !self
@@ -2930,8 +2940,12 @@ impl Game {
         };
         let offered = voice(&epoch.hello.game);
         let desktop = desktop || epoch.guarded_promotion;
-        let voice =
-            offered && (!desktop || (epoch.version == 2 && epoch.hello.talk_key == Some(true)));
+        // The runner reads nothing while it loads the decision model, so nobody would hear speech.
+        // The first setup needs no word of this: its welcome waits until the runner has answered.
+        let loading = !epoch.configuring() && epoch.deciding();
+        let voice = offered
+            && !(desktop && loading)
+            && (!desktop || (epoch.version == 2 && epoch.hello.talk_key == Some(true)));
         if voice == before {
             return;
         }

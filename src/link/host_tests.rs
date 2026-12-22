@@ -1753,9 +1753,13 @@ fn connected(mailbox: &Mailbox, voice: bool) -> (Game, Scripted, u64) {
 }
 
 fn connected_game(mailbox: &Mailbox, voice: bool, name: &str) -> (Game, Scripted, u64) {
-    let (mut game, mut host) = waiting(mailbox);
     let mut greeting = hello("k3h9x0qa");
     greeting["game"] = json!(name);
+    connected_by(mailbox, voice, greeting)
+}
+
+fn connected_by(mailbox: &Mailbox, voice: bool, mut greeting: Value) -> (Game, Scripted, u64) {
+    let (mut game, mut host) = waiting(mailbox);
     greeting["talk_key"] = json!(true);
     app(mailbox, 2, [greeting]);
     game.tick_with(&mut host, false).unwrap();
@@ -2596,6 +2600,86 @@ fn a_microphone_that_works_again_is_offered_on_the_same_conversation() {
     }
     assert!(game.linked());
     assert_eq!(host.restarts, restarts);
+}
+
+#[test]
+fn the_game_hears_that_voice_is_off_while_action_assistance_loads() {
+    for (decides, withdrawn) in [(true, false), (false, false), (true, true)] {
+        let mailbox = Mailbox::new();
+        let mut greeting = hello("k3h9x0qa");
+        greeting["decision_model"] = json!("enabled");
+        let (mut game, mut host, s) = connected_by(&mailbox, true, greeting);
+        let welcomes = |mailbox: &Mailbox| {
+            let mut mail = mailbox.host();
+            mail.retain(|m| m["t"] == "welcome");
+            mail
+        };
+        // One pass of the desktop, which always offers its microphone.
+        let pass = |game: &mut Game, host: &mut Scripted| {
+            game.offer_desktop_voice(|_| true);
+            game.tick_with(host, false).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(game.talk_until().is_some());
+
+        host.decides = decides;
+        host.withheld = true;
+        assert!(game.configure_assistance(true));
+        let off = loop {
+            pass(&mut game, &mut host);
+            if let Some(off) = welcomes(&mailbox).pop().filter(|m| m["s"] != s) {
+                break off;
+            }
+            assert!(Instant::now() < deadline);
+        };
+        assert_eq!((&off["voice"], &off["text"]), (&json!(false), &json!(true)));
+        assert_eq!((&off["e"], off.get("talk_key")), (&json!("k3h9x0qa"), None));
+        let loading = off["s"].as_u64().unwrap();
+        let mut paused = status("k3h9x0qa", 4, s);
+        paused["paused"] = json!(true);
+        app(&mailbox, 2, [paused]);
+        for _ in 0..5 {
+            pass(&mut game, &mut host);
+        }
+        assert_eq!(welcomes(&mailbox), [off]);
+        assert!(!game.takes_speech() && game.talk_until().is_none());
+
+        // The runner answers during the pause. The game has only seen the welcome before that.
+        if withdrawn {
+            game.withdraw_assistance();
+        }
+        host.withheld = false;
+        while game.assistance_pending() {
+            pass(&mut game, &mut host);
+            assert!(Instant::now() < deadline);
+        }
+        app(&mailbox, 2, [status("k3h9x0qa", 5, loading)]);
+        let enabled = decides && !withdrawn;
+        let on = loop {
+            pass(&mut game, &mut host);
+            let epoch = game.link.epoch.as_ref().unwrap();
+            assert!(!enabled || epoch.decision_gate == DecisionGate::WaitingForApp);
+            if let Some(on) = welcomes(&mailbox).pop().filter(|m| m["voice"] == true) {
+                break on;
+            }
+            assert!(Instant::now() < deadline);
+        };
+        assert_eq!(on["talk_key"], true);
+        let state = if enabled { "enabled" } else { "unavailable" };
+        assert_eq!(on["decision_model"], state);
+        app(
+            &mailbox,
+            2,
+            [status("k3h9x0qa", 6, on["s"].as_u64().unwrap())],
+        );
+        while game.talk_until().is_none() {
+            pass(&mut game, &mut host);
+            assert!(Instant::now() < deadline);
+        }
+        assert_eq!(game.assistance(), Some(enabled));
+        assert!(game.takes_speech() && host.restarts.len() == 1);
+    }
 }
 
 #[test]
