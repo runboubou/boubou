@@ -22,7 +22,7 @@ cargo test --locked --all-targets --all-features
 ```
 
 Tests cover protocol, download and lifecycle behavior with fakes. CI also runs
-the real models on GitHub-hosted Macs: the Liquid tests marked `#[ignore]` in
+the real models on Macs: the Liquid tests marked `#[ignore]` in
 [liquid-macos.yml](.github/workflows/liquid-macos.yml) and the Qwen voices in
 [packages.yml](.github/workflows/packages.yml) for a pull request, then in
 [qwen-macos.yml](.github/workflows/qwen-macos.yml) after the merge. Three ignored tests stay on
