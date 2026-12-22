@@ -612,7 +612,10 @@ fn a_held_press_says_whether_the_microphone_is_ready() {
         (rig.voice.mic(rig.base), talk.openings.len()),
         (Some(true), 1)
     );
-    rig.voice.discard(rig.at(610));
+    // The key is up, although the end of its audio is still to come.
+    rig.release(620);
+    rig.tick_with(&mut talk, 620);
+    assert!(rig.voice.busy());
     assert_eq!(rig.voice.mic(rig.base), None);
 }
 
