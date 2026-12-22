@@ -330,7 +330,9 @@ If cleanup takes more than 10 seconds, the runner stops and the connection close
 
 ## Failed Realtime replies
 
-When a reply fails, Boubou sends an `error` event with `response_failed` in `error.type`, then `response.done` with status `failed`. Only that status decides whether a reply succeeded. Discard any text or audio that arrived before the failure. A reply that fails before its first words has none.
+When a reply fails, Boubou sends an `error` event with `response_failed` in `error.type`, then `response.done` with status `failed`. Only that status decides whether a reply succeeded. Discard any text or audio that arrived before the failure. A reply that fails before its first words has none. With Qwen3-TTS on a Mac, a reply also fails if one piece of its speech, usually a sentence, takes more than about two minutes, because the voice cannot finish it.
+
+On a Mac with Qwen3-TTS or Kokoro, the text of a spoken reply arrives as the reply is spoken, not all at once. The text of a long reply can take as long to arrive as its speech takes to make. Text-only replies are not affected.
 
 While the connection stays open, you can send the next `response.create` after `response.done`. If the failed reply was an automatic answer to speech, the events that end that speech, from `input_audio_buffer.speech_stopped` to its transcript, can arrive after `response.done`.
 

@@ -130,7 +130,7 @@ class Qwen(Qwen3TTSHandler):
         self.speaker = self._initial_speaker = "Ryan"
         self.language, self.backend = language, "mlx"
         self.ref_text = self.ref_audio = self.instruct = None
-        self.gen_kwargs, self.streaming_chunk_size = {}, 4
+        self.gen_kwargs, self.streaming_chunk_size, self.max_new_tokens = {}, 4, 1536
         self.model = SimpleNamespace(config=SimpleNamespace(tts_model_type="custom_voice"),
                                      generate_custom_voice=self.generate)
 
@@ -598,6 +598,28 @@ async def check(handler, names, folder, language):
             assert "PRIVATE" not in said[-1].message
             assert list(voice.process(EndOfResponse(response_key=key))) == [AUDIO_RESPONSE_DONE]
             assert list(voice.process(TTSInput(text="Hello.", response_key="next"))) == [startup]
+
+        # A sentence that uses all the voice tokens a piece of speech can have was cut before its end.
+        # A short sentence has a lower limit with room to spare.
+        def measured(max_tokens, **options):
+            limits.append(max_tokens)
+            yield SimpleNamespace(token_count=4)
+            yield SimpleNamespace(token_count=max_tokens - 4 - unused)
+
+        # Mac clones in other languages use models that set their own length.
+        for text, unused, own, cut in (("Word " * 1000, 0, False, True), ("Word " * 1000, 1, False, False),
+                                       ("Hello.", 0, False, False), ("Word " * 1000, -1000, True, False)):
+            limits, key = [], f"{text[:5]}-{unused}"
+            voice.model.ignores_max_tokens = own
+            voice.model.generate_custom_voice = measured
+            try:
+                said = list(voice.process(TTSInput(text=text, response_key=key)))
+            finally:
+                voice.model.generate_custom_voice = original
+                del voice.model.ignores_max_tokens
+            assert limits == [360 if text == "Hello." else 1536], limits
+            assert len(said) == 2 + cut and isinstance(said[-1], ResponseFailedEvent) == cut, said
+            assert list(voice.process(EndOfResponse(response_key=key))) == [AUDIO_RESPONSE_DONE]
 
     def post(raw=None, media=b"application/json", **fields):
         incoming, outgoing = asyncio.Queue(), asyncio.Queue()

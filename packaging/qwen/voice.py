@@ -495,6 +495,9 @@ def order_replies(unit, link_line=None):
     if model.queue_out is not processor.queue_in or processor.queue_out is not voice.queue_in:
         raise RuntimeError("The runner's speech pipeline changed.")
     changed, stop_speech = threading.Condition(), threading.Event()
+    # Clear while an MLX voice has a sentence but no sound yet.
+    voice_started = threading.Event()
+    voice_started.set()
     enqueue, cancel = prompts.put, scope.cancel
     process, generate = model.process, model._generate
     stopped = model.stop_event
@@ -917,12 +920,17 @@ def order_replies(unit, link_line=None):
             # Some voices sample the generation only after the speculative gate.
             voice.cancel_scope = SimpleNamespace(generation=generation, is_stale=interrupted)
             stop_speech.clear()
+        if isinstance(item, TTSInput) and getattr(voice, "backend", None) == "mlx":
+            voice_started.clear()
         try:
-            yield from speak(item)
+            for output in speak(item):
+                voice_started.set()
+                yield output
         except Exception:
             start_cleanup(key)
             yield failure(item)
         finally:
+            voice_started.set()
             voice.cancel_scope = scope
 
     if isinstance(voice, PocketTTSHandler):
@@ -945,6 +953,12 @@ def order_replies(unit, link_line=None):
                         reason = getattr(token, "finish_reason", None)
                         context._boubou_finished = reason == "stop"
                         yield token
+                        # The voice needs the MLX lock that this reply holds. Let it speak each sentence
+                        # as soon as it is written. The lock comes back when that sentence is made.
+                        if not voice_started.is_set():
+                            with language_model.suspend_mlx_lock(model._mlx_generation_stream):
+                                while not voice_started.wait(0.05) and not cancelled():
+                                    pass
 
                 yield from consume(tracked(), generation, language, context, *args, **kwargs)
                 if track_finish and not context.interrupted:
@@ -2654,6 +2668,25 @@ def read_aloud(*, whisper_model=None):
                 finished = True
             return blocks
 
+        def complete(generate):
+            def blocks(timer, speech, label, max_tokens, **kwargs):
+                left = max_tokens
+
+                def counted(**options):
+                    nonlocal left
+                    for part in speech(**options):
+                        left -= getattr(part, "token_count", 0)
+                        yield part
+
+                yield from generate(timer, counted, label=label, max_tokens=max_tokens, **kwargs)
+                # Below the voice's own limit, the handler allows more tokens than the text should need.
+                if (left <= 0 and max_tokens >= voice.max_new_tokens
+                        and not getattr(voice.model, "ignores_max_tokens", False)):
+                    raise RuntimeError("The voice reached its limit before the end of the text.")
+            return blocks
+
+        if qwen and hasattr(voice, "_stream_mlx_generation"):
+            voice._stream_mlx_generation = complete(voice._stream_mlx_generation)
         if qwen:
             voice._process_custom_voice = confirm(voice._process_custom_voice)
             voice._process_voice_design = confirm(voice._process_voice_design)
