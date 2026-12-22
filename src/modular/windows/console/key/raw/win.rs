@@ -9,14 +9,19 @@ use super::{CONTROL, Keyboard, Message, Reader, Report, decode};
 use std::cell::Cell;
 use std::io;
 use std::mem;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WAIT_FAILED, WPARAM,
+    ERROR_CLASS_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WAIT_FAILED, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SYNCHRONIZATION_SYNCHRONIZE,
+    SetWaitableTimer, TIMER_MODIFY_STATE,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, VK_RCONTROL,
 };
@@ -88,26 +93,62 @@ pub(in crate::windows) fn spawn(
     }
 }
 
-/// Ends the key thread's waits.
-struct Alarm;
+/// Ends the key thread's waits on time. A wait's own timeout ends on the system
+/// clock tick, 15.6 ms apart by default, which would make a read find the key
+/// up long before a press and blur when the press began.
+struct Alarm {
+    /// A high-resolution timer. Without one, waits end on the tick.
+    timer: Option<OwnedHandle>,
+}
 
 impl Alarm {
     fn new() -> Self {
-        Self
+        // SAFETY: a timer needs neither attributes nor a name. Waiting on it
+        // and setting it are the two rights asked for.
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                ptr::null(),
+                ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                SYNCHRONIZATION_SYNCHRONIZE | TIMER_MODIFY_STATE,
+            )
+        };
+        Self {
+            // SAFETY: the call returned a new handle that nothing else owns.
+            timer: (!timer.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(timer) }),
+        }
     }
 
-    /// Waits for input on this thread for at most `period`.
+    /// Waits for input on this thread for at most about `period`.
     fn wait(&self, period: Duration) {
+        let timer = self.start(period);
         let millis =
             u32::try_from(period.as_millis()).map_or(LONGEST, |millis| millis.min(LONGEST));
-        // SAFETY: no handles are passed, so the call only waits for this thread's
-        // input or the timeout.
+        // SAFETY: the slice holds the timer, which `self` keeps open, or nothing.
+        // Input and the timeout end the wait too.
         let woke = unsafe {
-            MsgWaitForMultipleObjectsEx(0, ptr::null(), millis, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            MsgWaitForMultipleObjectsEx(
+                timer.as_slice().len() as u32,
+                timer.as_slice().as_ptr(),
+                millis,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
         };
         if woke == WAIT_FAILED {
             thread::sleep(period);
         }
+    }
+
+    /// Starts the timer over. `None` if there is no timer or Windows refuses.
+    fn start(&self, period: Duration) -> Option<HANDLE> {
+        let timer = self.timer.as_ref()?.as_raw_handle();
+        // A negative time counts from now, in units of 100 ns.
+        let due = -i64::try_from(period.as_nanos() / 100).ok()?;
+        // SAFETY: the timer is open, `due` outlives the call, and no routine
+        // runs at the end.
+        let started = unsafe { SetWaitableTimer(timer, &due, 0, None, ptr::null(), 0) != 0 };
+        started.then_some(timer)
     }
 }
 
