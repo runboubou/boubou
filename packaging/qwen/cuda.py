@@ -122,11 +122,12 @@ def bind_model(model, ready, stack):
         env["LD_LIBRARY_PATH"] = str(Path(sysconfig.get_paths()["purelib"], "nvidia/cu13/lib"))
         # Without HOME, the driver would not keep the GPU code that it compiles.
         env["CUDA_CACHE_PATH"] = os.environ.get("CUDA_CACHE_PATH") or str(Path.home() / ".nv/ComputeCache")
+        # By default the server keeps up to 8 GB of old prompts in RAM. Ordinary conversations are as fast without them.
         server = subprocess.Popen(
             [sys.executable, "-I", "-B", "-S", "-c", START_MODEL, str(os.getpid()),
              voice.RUNNER / "llama-b11960/llama-server", "-m", model, "--alias", "qwen", "--host", "model.sock",
              "-ngl", "999", "-c", str(CONTEXT_TOKENS), "-np", "1", "-fa", "on", "--reasoning", "off",
-             "--no-mmproj", "--no-webui", "--offline", "--log-disable"],
+             "--cache-ram", "0", "--no-mmproj", "--no-webui", "--offline", "--log-disable"],
             cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         stack.callback(stop_model, server)
