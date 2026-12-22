@@ -1,11 +1,7 @@
 //! What the desktop app's menu says about the game link while it has a runner.
 
 use super::key::front::name;
-use std::sync::{Mutex, PoisonError, atomic::AtomicBool};
-
-/// Whether a game uses BouBou, even one that paused before its runner started. Setup changes
-/// nothing then.
-pub(crate) static RESERVED: AtomicBool = AtomicBool::new(false);
+use std::sync::{Mutex, PoisonError};
 
 /// Fixed words and names, so nothing that a game sends can show in the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

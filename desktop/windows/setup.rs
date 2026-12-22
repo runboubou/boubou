@@ -133,6 +133,8 @@ impl Setup {
             Err(Trouble::Unchanged)
         } else if self.velopack().is_ok()
             && self.starts()
+            // A version counts only once it is on disk, or a power cut could leave empty files.
+            && patient(|| flush(&self.app)).is_ok()
             && (!update || patient(|| self.commit()).is_ok())
         {
             Ok(())
@@ -246,9 +248,8 @@ impl Setup {
         }
     }
 
-    /// From here on the new version counts, so it must be on disk first.
+    /// From here on the new version counts.
     fn commit(&self) -> io::Result<()> {
-        flush(&self.app)?;
         let old = self.data.join("old");
         let _ = fs::remove_dir_all(&old);
         fs::rename(&self.previous, &old)?;

@@ -27,7 +27,7 @@ use anyhow::{Result, bail, ensure};
 #[allow(unused_imports)] // Used only by the desktop app.
 pub(crate) use desktop_assistance::{Actions, ActionsOff, Status};
 #[cfg(windows)]
-pub(crate) use desktop_state::{RESERVED, State};
+pub(crate) use desktop_state::State;
 #[cfg(windows)]
 pub(crate) use desktop_trouble::{Trouble, VoiceOff};
 use held::Voice;
@@ -368,6 +368,11 @@ pub(crate) fn run(
         },
     )
 }
+
+/// Whether a game uses BouBou, even one that paused before its runner started. Setup changes
+/// nothing then.
+#[cfg(windows)]
+pub(crate) static RESERVED: AtomicBool = AtomicBool::new(false);
 
 /// Answers games for this user from the desktop app, with no console. The runner starts for a
 /// live game, and a game that says hello while it loads is told to wait. The player types in the
