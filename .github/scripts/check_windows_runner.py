@@ -506,7 +506,13 @@ def exercise(case, host):
             # An accepted connection can keep an exclusive address in TIME_WAIT.
             # Check the Realtime listener directly after both processes exit.
             with socket.socket() as probe:
-                # Windows can retry the SYN before reporting WSAECONNREFUSED.
+                # Windows repeats a refused SYN for two seconds. SIO_TCP_INITIAL_RTO turns that off:
+                # TCP_INITIAL_RTO_PARAMETERS with the usual round trip time and no retransmission.
+                no_retry = struct.pack("<HBx", 0xFFFF, 0xFE)
+                winsock = ctypes.WinDLL("ws2_32", use_last_error=True)
+                if winsock.WSAIoctl(ctypes.c_void_p(probe.fileno()), ctypes.c_uint32(0x98000011), no_retry,
+                                    len(no_retry), None, 0, ctypes.byref(ctypes.c_uint32()), None, None):
+                    raise ctypes.WinError(ctypes.get_last_error())
                 probe.settimeout(5)
                 result = probe.connect_ex((LOOPBACK, int(port)))
                 assert result == 10061, f"{name}: expected WSAECONNREFUSED, got {result}"
