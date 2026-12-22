@@ -1,5 +1,6 @@
 """Run Launch with stock Linux Python. Run the full suite with the pinned Linux interpreter."""
 
+import errno
 import json
 import os
 import re
@@ -254,6 +255,14 @@ class ParakeetFolders(unittest.TestCase):
             work = Path(self.enterContext(cuda.parakeet_folder(self.root)))
         unlink.assert_called()
         self.assertEqual(self.folders(), {crashed, work})
+
+    def test_a_file_system_without_locks_leaves_the_folder_to_the_age_rule(self):
+        with patch("fcntl.flock", side_effect=OSError(errno.ENOLCK, "No locks available")) as flock, \
+                cuda.parakeet_folder(self.root) as work:
+            flock.assert_called_once()
+            self.assertFalse(Path(work, "lock").exists())
+            cuda.remove_crashed_loads(self.root)
+            self.assertEqual(self.folders(), {Path(work)})
 
     def test_another_start_never_finds_a_new_folder_free(self):
         rename = os.rename
