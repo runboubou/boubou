@@ -1327,7 +1327,7 @@ def fit_context(dispatch):
         if candidate is None:
             return None
         chat, config, response, instructions = candidate
-        session, tools, choice, forced = config.session, [], "none", None
+        session, tools, choice, forced, assisted = config.session, [], "none", None, False
         if not is_out_of_band(response):
             fields = {key: getattr(response, key) for key in ("tools", "tool_choice")
                       if getattr(response, key, None) is not None}
@@ -1356,7 +1356,8 @@ def fit_context(dispatch):
         if forced is not None:
             return actions.mlx_prompt(model, messages, forced, "required"), actions.limit(config, response)
         reserve, asked = model.reply_ceiling, actions.requested_tokens(config, response)
-        if asked is not None and (reserve <= 0 or asked < reserve):
+        # The words of a reply that the decision model checked are not capped by the app's limit.
+        if asked is not None and not assisted and (reserve <= 0 or asked < reserve):
             reserve = asked
         return messages, max(1, reserve)
 

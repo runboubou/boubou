@@ -959,7 +959,8 @@ async def check_mlx_context(voice, handler, lookup):
         cases = [({}, 1024), ({"max_output_tokens": 100}, 100), ({"max_output_tokens": "inf"}, 1024),
                  ({"max_output_tokens": 4000}, 1024), ({"output_modalities": ["text"]}, 1024),
                  ({"tools": [lookup]}, 1024), ({"tools": [lookup], "tool_choice": "none"}, 1024),
-                 ({"instructions": "Rhyme."}, 1024), ({"conversation": "none"}, 1024)]
+                 ({"instructions": "Rhyme."}, 1024), ({"conversation": "none"}, 1024),
+                 ({"conversation": "none", "max_output_tokens": 100}, 100)]
         for response, reserve in cases:
             await fits(await room(response), response)
             # The accepted prompt is the one that was counted, and it fills the budget.
@@ -1032,6 +1033,9 @@ async def check_mlx_context(voice, handler, lookup):
         assert [event.type for event in await send("session.update", session=settings(tools=described)("a" * 9000))] == [
             "session.updated"]
         assert (await send("conversation.item.create", item=user("a" * 9000)))[0].error.param == "item"
+        # The app's limit does not shorten its words, so they still need the full room.
+        config.session.max_output_tokens = 100
+        assert (await send("conversation.item.create", item=user("a" * 5500)))[0].type == "error"
         config.session, config.chat = saved[0].model_copy(deep=True), saved[1].copy(deep=True)
         # An item that waits for the current reply counts toward the next one, with those already waiting.
         await send("response.create")
