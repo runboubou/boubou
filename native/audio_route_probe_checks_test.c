@@ -152,6 +152,40 @@ static void check_verdicts(void) {
         assert(probe_verdict(&run) == PROBE_INCONCLUSIVE);
     }
 
+    // The session leaves a selected device that stays listed. A shorter gap is tolerated.
+    for (int direction = 0; direction < 2; direction++) {
+        run = started();
+        sample = steady();
+        if (direction) sample.output = idle; else sample.input = idle;
+        for (int i = 0; i < 2 * PROBE_GAP_SAMPLES - 1; i++) {
+            hear(&run, 1, 9, 8, sound(0.05, 0, 0));
+            probe_observe(&run, i == PROBE_GAP_SAMPLES - 1 ? steady() : sample);
+        }
+        assert(probe_verdict(&run) == PROBE_CLEAN);
+        for (int i = 0; i < PROBE_GAP_SAMPLES; i++) {
+            hear(&run, 1, 9, 8, sound(0.05, 0, 0));
+            probe_observe(&run, i ? sample : steady());
+        }
+        assert(probe_verdict(&run) == PROBE_CLEAN);
+        hear(&run, 1, 9, 8, sound(0.05, 0, 0));
+        probe_observe(&run, sample);
+        probe_observe(&run, steady());
+        assert(probe_verdict(&run) == PROBE_INCONCLUSIVE);
+    }
+
+    // The marker stops although buffers keep coming, as silence or as values that cannot be judged.
+    for (int broken = 0; broken < 2; broken++) {
+        struct probe_tones lost = sound(0, 0, 0);
+        if (broken) lost.energy = 0.0 / 0.0;
+        run = started();
+        hear(&run, 4, 9, 8, lost);
+        hear(&run, 5, 9, 2, sound(0.05, 0, 0));
+        assert(probe_verdict(&run) == PROBE_CLEAN);
+        hear(&run, 11, 9, 8, lost);
+        hear(&run, 10, 9, 8, sound(0.05, 0, 0));
+        assert(probe_verdict(&run) == PROBE_INCONCLUSIVE);
+    }
+
     // No marker, and the marker of the other microphone.
     run = (struct probe_run){0};
     hear(&run, 10, 9, 0, sound(0, 0, 0));
@@ -163,7 +197,7 @@ static void check_verdicts(void) {
 
     // Buffers stop although both devices stay.
     run = started();
-    for (int i = 0; i < PROBE_STALL_SAMPLES - 1; i++) probe_observe(&run, steady());
+    for (int i = 0; i < PROBE_GAP_SAMPLES - 1; i++) probe_observe(&run, steady());
     assert(probe_verdict(&run) == PROBE_CLEAN);
     probe_observe(&run, steady());
     assert(probe_verdict(&run) == PROBE_INCONCLUSIVE);

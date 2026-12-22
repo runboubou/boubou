@@ -5,6 +5,7 @@
 // To repeat a measurement (macOS 14 or later; earlier versions always end inconclusive):
 // 1. Quiet the room. Play a steady 440 Hz tone into the microphone under test, and 880 Hz into the
 //    default one if it is another, so that neither hears the other's tone. The probe plays 997 Hz.
+//    Keep the tones on until the probe exits: a 440 Hz marker that stops makes the run inconclusive.
 // 2. Run --list, then --engine INPUT_INDEX OUTPUT_INDEX SECONDS from a terminal. Do not confirm yet.
 // 3. Start an observer in a separate process. Every 100 ms it should translate the
 //    probe's process ID with kAudioHardwarePropertyTranslatePIDToProcessObject, read
@@ -49,12 +50,12 @@ static enum probe_verdict report(const struct probe_run *run) {
                probe_channel_name(&run->channel[i]), run->channel[i].power440, run->channel[i].power880);
     printf("devices input_lost=%d output_lost=%d census_changed=%d unreadable=%d"
            " session_input_seen=%d session_output_seen=%d session_input_other=%d session_output_other=%d"
-           " readback_input_other=%d readback_output_other=%d\n",
+           " session_input_left=%d session_output_left=%d readback_input_other=%d readback_output_other=%d\n",
            run->input_lost, run->output_lost, run->census_changed, run->unreadable,
            run->session_input_seen, run->session_output_seen, run->session_input_other, run->session_output_other,
-           run->readback_input_other, run->readback_output_other);
+           run->session_input_left, run->session_output_left, run->readback_input_other, run->readback_output_other);
     enum probe_verdict verdict = probe_verdict(run);
-    printf("verdict=%s input_stalled=%d\n", probe_verdict_name(verdict), run->input_stalled);
+    printf("verdict=%s input_stalled=%d marker_lost=%d\n", probe_verdict_name(verdict), run->input_stalled, run->marker_lost);
     fflush(stdout);
     return verdict;
 }

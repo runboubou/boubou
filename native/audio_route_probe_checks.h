@@ -16,7 +16,8 @@ static inline bool probe_pins_match(int input_status, size_t input_size, uint32_
         output_size == sizeof(uint32_t) && actual_input == input && actual_output == output && same_census;
 }
 
-enum { PROBE_CHANNELS = 64, PROBE_SAMPLE_MS = 100, PROBE_STALL_SAMPLES = 10 };
+// One second without buffers, the marker or a selected device is too long a gap for a clean run.
+enum { PROBE_CHANNELS = 64, PROBE_SAMPLE_MS = 100, PROBE_GAP_SAMPLES = 10 };
 
 // Sums over one channel of one buffer: squared samples, and samples times each tone.
 struct probe_tones { double energy, cos440, sin440, cos880, sin880; };
@@ -43,8 +44,10 @@ struct probe_run {
     bool input_lost, output_lost, census_changed, unreadable;
     bool session_input_seen, session_output_seen, session_input_other, session_output_other;
     bool readback_input_other, readback_output_other;
-    bool input_stalled;
-    unsigned quiet_samples, channels;
+    bool session_input_left, session_output_left;
+    bool input_stalled, marker_heard, marker_lost;
+    unsigned quiet_samples, input_gap, output_gap, channels;
+    double marker_gap; // seconds
     uint64_t buffers, sampled_buffers;
     struct probe_channel channel[PROBE_CHANNELS];
 };
@@ -61,6 +64,7 @@ static inline bool probe_heard(double *streak, double power, double mean, double
 static inline void probe_hear(struct probe_run *run, const struct probe_buffer *buffer) {
     run->buffers++;
     if (run->channels < buffer->channels) run->channels = buffer->channels;
+    bool marked = false;
     for (unsigned i = 0; i < buffer->channels; i++) {
         const struct probe_tones *tones = &buffer->tones[i];
         struct probe_channel *channel = &run->channel[i];
@@ -76,9 +80,12 @@ static inline void probe_hear(struct probe_run *run, const struct probe_buffer *
         channel->power440 += power440;
         channel->power880 += power880;
         if (mean >= 5e-9) channel->signal = true;
-        if (probe_heard(&channel->streak440, power440, mean, buffer->seconds)) channel->heard440 = true;
+        if (probe_heard(&channel->streak440, power440, mean, buffer->seconds)) channel->heard440 = marked = true;
         if (probe_heard(&channel->streak880, power880, mean, buffer->seconds)) channel->heard880 = true;
     }
+    if (marked) run->marker_heard = true;
+    run->marker_gap = marked ? 0 : run->marker_gap + buffer->seconds;
+    if (run->marker_heard && run->marker_gap * 1000 >= PROBE_GAP_SAMPLES * PROBE_SAMPLE_MS) run->marker_lost = true;
 }
 
 static inline const char *probe_channel_name(const struct probe_channel *channel) {
@@ -94,6 +101,12 @@ static inline void probe_use_add(struct probe_use *use, uint32_t device, uint32_
     else if (in_census) use->other = true;
 }
 
+// Whether a device that the session used has been missing from its devices for too long.
+static inline bool probe_left(unsigned *gap, bool seen, struct probe_use use) {
+    *gap = seen && !use.selected ? *gap + 1 : 0;
+    return *gap >= PROBE_GAP_SAMPLES;
+}
+
 // Call every PROBE_SAMPLE_MS while the session runs.
 static inline void probe_observe(struct probe_run *run, struct probe_sample sample) {
     if (!sample.census_read || !sample.input.readable || !sample.output.readable) run->unreadable = true;
@@ -104,11 +117,13 @@ static inline void probe_observe(struct probe_run *run, struct probe_sample samp
     }
     if (sample.input.selected) run->session_input_seen = true;
     if (sample.output.selected) run->session_output_seen = true;
+    if (probe_left(&run->input_gap, run->session_input_seen, sample.input)) run->session_input_left = true;
+    if (probe_left(&run->output_gap, run->session_output_seen, sample.output)) run->session_output_left = true;
     if (sample.input.other) run->session_input_other = true;
     if (sample.output.other) run->session_output_other = true;
     run->quiet_samples = run->buffers && run->buffers == run->sampled_buffers ? run->quiet_samples + 1 : 0;
     run->sampled_buffers = run->buffers;
-    if (run->quiet_samples >= PROBE_STALL_SAMPLES) run->input_stalled = true;
+    if (run->quiet_samples >= PROBE_GAP_SAMPLES) run->input_stalled = true;
 }
 
 static inline void probe_read_back(struct probe_run *run, struct probe_use input, struct probe_use output) {
@@ -123,13 +138,11 @@ static inline enum probe_verdict probe_verdict(const struct probe_run *run) {
     if (run->session_input_other || run->session_output_other ||
         run->readback_input_other || run->readback_output_other) return PROBE_UNEXPECTED_SWITCH;
     if (run->input_lost || run->output_lost) return PROBE_ROUTE_LOST;
-    bool heard440 = false, heard880 = false;
-    for (unsigned i = 0; i < run->channels; i++) {
-        heard440 |= run->channel[i].heard440;
-        heard880 |= run->channel[i].heard880;
-    }
+    bool heard880 = false;
+    for (unsigned i = 0; i < run->channels; i++) heard880 |= run->channel[i].heard880;
     if (run->census_changed || run->unreadable || run->input_stalled ||
-        !run->session_input_seen || !run->session_output_seen || !heard440 || heard880) return PROBE_INCONCLUSIVE;
+        !run->session_input_seen || !run->session_output_seen || run->session_input_left || run->session_output_left ||
+        !run->marker_heard || run->marker_lost || heard880) return PROBE_INCONCLUSIVE;
     return PROBE_CLEAN;
 }
 
