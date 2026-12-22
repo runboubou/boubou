@@ -868,7 +868,8 @@ impl Options {
     /// while the models load would wait without an answer. It also makes no key.
     pub fn check(&self, cache: &Path, headless: bool) -> Result<()> {
         listen(self.port, self.network(headless)?)?;
-        if cache.join("serve/key").exists() {
+        // A folder that this user cannot enter hides whether it has a key. `key` reports that.
+        if !matches!(cache.join("serve/key").try_exists(), Ok(false)) {
             key(cache, headless)?;
         }
         Ok(())
@@ -1745,7 +1746,21 @@ fn private(path: &Path) -> io::Result<File> {
 /// robot's settings keep working across starts. Deleting its file replaces it.
 fn key(cache: &Path, owner_only: bool) -> Result<String> {
     let folder = cache.join("serve");
-    let _held = hold(&folder)?;
+    let _held = hold(&folder).map_err(|error| {
+        // Such as a folder that one start with sudo made. Its key is fine, so keep it.
+        let denied = error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == ErrorKind::PermissionDenied);
+        if denied {
+            error.context(format!(
+                "Boubou cannot use the folder {}. Make sure the user running Boubou owns that \
+                 folder and everything in it, then retry.",
+                folder.display()
+            ))
+        } else {
+            error
+        }
+    })?;
     let stored = folder.join("key");
     let damaged = || {
         format!(
@@ -4384,6 +4399,31 @@ mod tests {
             );
         }
         fs::set_permissions(&stored, fs::Permissions::from_mode(0o600)).unwrap();
+        // Another user can own the lock beside the key, or the whole folder. The early check
+        // reports both.
+        let folder = cache.join("serve");
+        let options = Options {
+            port: 0,
+            local: true,
+            require_key: false,
+            self_signed: true,
+            headless: true,
+            lan: false,
+            beside: Beside::ALL,
+        };
+        for (path, usual) in [(folder.join("lock"), 0o600), (folder.clone(), 0o700)] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            let error = options.check(&cache, true).unwrap_err();
+            fs::set_permissions(&path, fs::Permissions::from_mode(usual)).unwrap();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Boubou cannot use the folder {}. Make sure the user running Boubou owns \
+                     that folder and everything in it, then retry.",
+                    folder.display()
+                )
+            );
+        }
         assert_eq!(super::key(&cache, true).unwrap(), made);
         fs::remove_dir_all(cache).unwrap();
     }
