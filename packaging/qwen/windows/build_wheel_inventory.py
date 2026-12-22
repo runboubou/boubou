@@ -219,6 +219,8 @@ def omission(name):
         return "bytecode"
     if name.endswith(".onnx"):
         return "example model"
+    if name in build_runtime.OTHER_CPUS:
+        return "other processor"
     if name.startswith(build_runtime.HEADERS) and name not in build_runtime.NOTICE_HEADERS:
         return "C++ header"
     if "/tests/" in name and name.partition("/")[0] not in build_runtime.ZIP_PACKAGES:
