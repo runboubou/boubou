@@ -1080,6 +1080,56 @@ fn a_kept_runner_is_released_when_nobody_can_come_back_for_it() {
     }
 }
 
+#[test]
+fn a_quiet_game_is_let_go_sooner_once_its_program_has_ended() {
+    // Whether its program was seen and still runs, for how long it was quiet, and if the link closes.
+    for (seen, runs, quiet, closes) in [
+        (true, false, 2_500, true),
+        (true, false, 1_000, false),
+        (true, true, 2_500, false),
+        (true, true, 5_500, true),
+        // BouBou cannot recognize this program.
+        (false, false, 2_500, false),
+        (false, false, 5_500, true),
+    ] {
+        let mailbox = Mailbox::new();
+        let running = Arc::new(AtomicBool::new(seen));
+        let still = Arc::clone(&running);
+        let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], move |_| {
+            still.load(Ordering::Relaxed)
+        })
+        .unwrap();
+        let mut host = Scripted::default();
+        for line in [hello("k3h9x0qa"), status("k3h9x0qa", 2, 0)] {
+            mailbox.app(&[line]);
+            group_tick(&mut group, &mut host, false).unwrap();
+        }
+        group_tick(&mut group, &mut host, false).unwrap();
+        running.store(runs, Ordering::Relaxed);
+        group
+            .poll(|game, _| {
+                game.link.epoch.as_mut().unwrap().heard -= Duration::from_millis(quiet);
+                Ok(None::<()>)
+            })
+            .unwrap();
+        group_tick(&mut group, &mut host, false).unwrap();
+        let mut open = None;
+        group
+            .poll(|game, _| {
+                open = Some(game.link.epoch.is_some());
+                Ok(None::<()>)
+            })
+            .unwrap();
+        assert_eq!(open, Some(!closes), "{seen} {runs} {quiet}");
+        // Only a game that still runs keeps the runner for its next save.
+        assert_eq!(
+            group.selected_lease().is_some(),
+            !closes || runs,
+            "{seen} {runs} {quiet}"
+        );
+    }
+}
+
 /// As if BouBou had last looked at this mailbox so much earlier.
 fn away(game: &mut Game, ms: u64) {
     let time = Duration::from_millis(ms);

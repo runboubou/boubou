@@ -142,6 +142,8 @@ pub(crate) struct Link {
     /// The game whose status stopped, until the next epoch opens.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     quiet: Option<String>,
+    /// The program of the game ended, so its status will not come back.
+    ended: bool,
     /// The last unreadable line noted while no epoch is open, so it is noted once.
     unreadable: String,
     epoch: Option<Epoch>,
@@ -407,6 +409,7 @@ impl Link {
             inherited: None,
             opened: String::new(),
             quiet: None,
+            ended: false,
             unreadable: String::new(),
             epoch: None,
             out: Out::default(),
@@ -526,6 +529,7 @@ impl Link {
     fn open(&mut self, message: Message, now: Instant, handled: u64) {
         self.close("a new epoch started");
         self.quiet = None;
+        self.ended = false;
         self.opened.clone_from(&message.e);
         // A report covers only the turns of one load.
         self.out.turns.clear();
@@ -812,7 +816,8 @@ impl Link {
         let (Some(epoch), out) = (&mut self.epoch, &mut self.out) else {
             return;
         };
-        if now.duration_since(epoch.heard) > SILENT {
+        let patience = if self.ended { STALE } else { SILENT };
+        if now.duration_since(epoch.heard) > patience {
             self.quiet = Some(epoch.hello.game.clone());
             return self.close("the game stopped sending its status");
         }
