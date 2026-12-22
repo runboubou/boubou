@@ -2504,7 +2504,9 @@ listener = socket.socket(fileno=int(os.environ.pop("BOUBOU_RUNNER_SOCKET")))
 listener.listen()
 while True:
     with listener.accept()[0] as peer:
-        request = peer.recv(1024)
+        request = b""
+        while not request.endswith(b"\r\n\r\n") and (part := peer.recv(1024)):
+            request += part
         assert request.startswith(("POST " + sys.argv[1] + " HTTP/1.1\r\n").encode())
         assert b"Boubou-Runner-Key: " + key + b"\r\n" in request
         peer.sendall(b"HTTP/1.1 415 Unsupported Media Type\r\n\r\n")
