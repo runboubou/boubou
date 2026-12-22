@@ -13,42 +13,44 @@ concurrency:
   group: quality-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # Only backtraces need debug information. Builds are faster and caches smaller without it.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
-  quality:
+  mac:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # tests/packaging.rs runs the npm launcher.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - name: Rust toolchains
+      - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup toolchain install 1.91 --profile minimal
+          rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
+      # The key names every installed Rust version. 1.91 comes later, so a job with only stable can share this cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Format
-        run: cargo fmt --all -- --check
+        with:
+          shared-key: macos
+      - name: Rust toolchain, minimum version
+        run: rustup toolchain install 1.91 --profile minimal
       # Each package alone, so Boubou is tested with the dependency features it ships with.
       - name: Clippy
         run: |
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo clippy --locked -p boubou-names --all-targets -- -D warnings
+      # The tests spend most of their time waiting, so many more run at once than there are cores.
       - name: Test
         run: |
-          cargo test --locked --all-targets --all-features
+          cargo test --locked --all-targets --all-features -- --test-threads="${RUST_TEST_THREADS:-16}"
           cargo test --locked -p boubou-names
       - name: Minimum supported Rust version
         run: cargo +1.91 check --locked --workspace --all-targets --all-features
-      - name: Review gate
-        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
-      - name: Action evaluation
-        run: python3 -m unittest discover -s eval/actions
-      - name: npm launcher
-        run: node --test packaging/cli.test.cjs
       - name: Native playback cancellation
         run: |
           clang -O2 -fobjc-arc -mmacosx-version-min=13.0 -framework AVFoundation -framework Foundation -framework CoreAudio native/audio_tests.m -o "$RUNNER_TEMP/boubou-audio-tests"
@@ -67,6 +69,42 @@ jobs:
           status=0
           "$RUNNER_TEMP/audio-route-probe" --raw 0 0 </dev/null >/dev/null 2>&1 || status=$?
           test "$status" -eq 1
+
+  # Checks that need neither a Mac nor a build.
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+      - name: Format
+        run: cargo fmt --all -- --check
+      # Python and Node also succeed when tests are skipped. A full run ends in a bare OK, or in "skipped 0".
+      - name: Review gate
+        run: |
+          set -o pipefail
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py' 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          grep -qx OK "$RUNNER_TEMP/tests.log" || { echo "::error::Some tests were skipped"; exit 1; }
+      - name: Action evaluation
+        run: |
+          set -o pipefail
+          python3 -m unittest discover -s eval/actions 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          grep -qx OK "$RUNNER_TEMP/tests.log" || { echo "::error::Some tests were skipped"; exit 1; }
+      - name: npm launcher
+        run: |
+          set -o pipefail
+          node --test packaging/cli.test.cjs | tee "$RUNNER_TEMP/tests.log"
+          grep -q ' skipped 0$' "$RUNNER_TEMP/tests.log" || { echo "::error::Some tests were skipped"; exit 1; }
+          # Node counts a file without tests as one test.
+          ! grep -q ' tests 1$' "$RUNNER_TEMP/tests.log" || { echo "::error::No tests ran"; exit 1; }
 
   linux:
     runs-on: ubuntu-24.04
@@ -95,7 +133,7 @@ jobs:
           cargo clippy --locked -p boubou-names --all-targets -- -D warnings
       - name: Test
         run: |
-          cargo test --locked --all-targets --all-features
+          cargo test --locked --all-targets --all-features -- --test-threads="${RUST_TEST_THREADS:-16}"
           cargo test --locked -p boubou-names
       # A chosen microphone or speaker, on a private sound server with virtual devices.
       - name: Chosen audio devices
@@ -143,3 +181,15 @@ jobs:
             grep -q "(__main__\.$class\." "$RUNNER_TEMP/test_cuda.log" ||
               { echo "::error::test_cuda.py ran no $class tests"; exit 1; }
           done
+
+  # Merging requires this check. A skipped or cancelled job fails it too.
+  quality:
+    needs: [mac, scripts, linux, linux-realtime]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"

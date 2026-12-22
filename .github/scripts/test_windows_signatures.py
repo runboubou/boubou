@@ -309,7 +309,7 @@ class NativeNoTimestamp(NativeSignatureCase):
 
 
 def load_tests(loader, _tests, _pattern):
-    # The cross-platform quality job exercises the same policy tests. Native CI
+    # The Quality workflow exercises the same policy tests. Native CI
     # opts into the real trust tests by supplying the built unsigned executable.
     return loader.loadTestsFromTestCase(PolicyTests)
 
