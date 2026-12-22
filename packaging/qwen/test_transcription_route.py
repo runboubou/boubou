@@ -438,7 +438,7 @@ class FullServiceTranscription(unittest.TestCase):
             streaming.fixed_sentences = ["live words"]
             streaming.fixed_end_time = 1.25
             streaming.last_transcribed_length = 12345
-            for size in (639999, 640000, 640001, 1280001):
+            for size in (479999, 480000, 480001, 1280001):
                 model.calls.clear()
                 samples = ((np.arange(size, dtype=np.int32) % 30001 + 1) / 32768).astype(np.float32)
                 samples[-1] = 0.25
@@ -446,15 +446,15 @@ class FullServiceTranscription(unittest.TestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(response.json()["text"], " ".join(["marker"] * len(model.calls)))
                 self.assertEqual(response.json()["duration"], round(size / 16000, 3))
-                self.assertEqual(len(model.calls) == 1, size <= 640000)
-                self.assertTrue(all(len(call) <= 640000 for call in model.calls))
+                self.assertEqual(len(model.calls) == 1, size <= 480000)
+                self.assertTrue(all(len(call) <= 480000 for call in model.calls))
                 np.testing.assert_array_equal(np.concatenate(model.calls), samples)
             model.calls.clear()
-            samples = np.full(60 * 16000, 0.125, np.float32)
-            samples[22 * 16000:22 * 16000 + 4800] = 0
+            samples = np.full(45 * 16000, 0.125, np.float32)
+            samples[17 * 16000:17 * 16000 + 4800] = 0
             result = self.post(client, samples, "verbose_json")
             self.assertEqual(result.json()["text"], "marker marker")
-            self.assertLess(abs(len(model.calls[0]) - (22 * 16000 + 2400)), 4800)
+            self.assertLess(abs(len(model.calls[0]) - (17 * 16000 + 2400)), 4800)
             self.assertIs(ears.streaming_handler, streaming)
             self.assertEqual(streaming.fixed_sentences, ["live words"])
             self.assertEqual(streaming.fixed_end_time, 1.25)
@@ -509,29 +509,38 @@ class FullServiceTranscription(unittest.TestCase):
                     self.assertEqual(response.status_code, 200, response.text)
                     self.assertEqual(len(model.calls), 1)
 
-    def test_parakeet_mac_does_not_split(self):
+    def test_parakeet_mac_cuts_at_pauses_and_releases_buffers(self):
         import numpy as np
 
-        with self.parakeet() as (ears, model):
+        samples = np.full(18 * 16000, 0.125, np.float32)
+        samples[6 * 16000:8 * 16000] = samples[11 * 16000:12 * 16000] = 0
+        mlx = types.ModuleType("mlx")
+        mlx.core = Mock()
+        with self.parakeet() as (ears, model), patch.dict(sys.modules, {"mlx": mlx, "mlx.core": mlx.core}):
+            ears.backend, ears.model_name = "mlx", "/models/parakeet-tdt-0.6b-v3"
+            ears._process_mlx = model.transcribe
+            ears.streaming_handler.fixed_sentences = ["live words"]
             with self.service(recognizer=ears, platform="darwin") as (client, _):
-                response = self.post(client, np.full(42 * 16000, 0.125, np.float32))
-                self.assertEqual(response.status_code, 200, response.text)
-                self.assertEqual(len(model.calls), 1)
+                response = self.post(client, samples)
+                self.assertEqual(response.json(), {"text": "marker marker marker"})
+            self.assertEqual([len(call) / 16000 for call in model.calls], [7, 4.5, 6.5])
+            self.assertEqual(mlx.core.clear_cache.call_count, 3)
+            self.assertEqual(ears.streaming_handler.fixed_sentences, ["live words"])
 
     def test_parakeet_language_and_empty_results(self):
         import numpy as np
 
-        samples = np.full(60 * 16000, 0.125, np.float32)
+        samples = np.full(39 * 16000, 0.125, np.float32)
         with self.parakeet() as (ears, model), self.service(recognizer=ears) as (client, _):
-            for codes, texts, expected in (
-                (["en", "en"], ["first", "last"], "en"),
-                (["en", "fr"], ["first", "last"], ""),
-                (["en", None], ["first", "last"], ""),
-                (["en"], ["first", ""], "en"),
-                (["en", RuntimeError("private diagnostic")], ["first", "last"], ""),
+            for code, texts, expected in (
+                ("en", ["first", "last"], "en"),
+                (None, ["first", "last"], ""),
+                ("en", ["first", ""], "en"),
+                (RuntimeError("private diagnostic"), ["first", "last"], ""),
             ):
                 model.outcomes[:] = texts
-                ears._detect_language_from_text.side_effect = codes
+                # Each part alone looks like another language. Only the whole text counts.
+                ears._detect_language_from_text.side_effect = [*["fr"] * len(list(filter(None, texts))), code]
                 result = self.post(client, samples, "verbose_json")
                 self.assertEqual(result.status_code, 200, result.text)
                 self.assertEqual(result.json()["language"], expected)

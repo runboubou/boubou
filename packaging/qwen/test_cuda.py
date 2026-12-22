@@ -33,6 +33,7 @@ class PrivateTranscription(unittest.TestCase):
             full.assert_called_once_with("serve", "ordinary", "--flag")
 
     def test_private_loader_uses_only_opened_asset_and_restores_state(self):
+        import numpy as np
         from unittest.mock import MagicMock
 
         with tempfile.TemporaryDirectory() as cache:
@@ -70,28 +71,44 @@ class PrivateTranscription(unittest.TestCase):
             self.assertEqual(list(Path(cache).glob("boubou-parakeet-*")), [])
             listener.__exit__.assert_called_once()
             app = uvicorn.Config.call_args.args[0]
-            self.assertEqual(app[1]("samples"), ("heard", None))
+            self.assertEqual(app[1](np.ones(16000, np.float32)), ("heard", None))
             server.run.assert_called_once_with(sockets=[listener])
 
     def test_long_recordings_are_cut_at_pauses(self):
         import numpy as np
 
         rate = 16000
-        for seconds in (0, 1, 40):
+        for seconds in (0, 1, 30):
             whole = np.ones(seconds * rate, np.float32)
             self.assertEqual([len(part) for part in cuda.voice.split_at_pauses(whole)], [len(whole)])
         # Any length gives parts of a useful size that hold every sample once and in order.
         noise = np.random.default_rng(1).uniform(-1, 1, 600 * rate).astype(np.float32)
-        for length in (40 * rate + 1, 50 * rate, 81 * rate, 600 * rate):
+        for length in (30 * rate + 1, 50 * rate, 81 * rate, 600 * rate):
             parts = list(cuda.voice.split_at_pauses(noise[:length]))
             self.assertTrue(np.array_equal(np.concatenate(parts), noise[:length]))
-            self.assertTrue(all(10 * rate <= len(part) <= 40 * rate for part in parts), [len(part) for part in parts])
+            self.assertTrue(all(5 * rate <= len(part) <= 30 * rate for part in parts), [len(part) for part in parts])
         # The cut is in the middle of the quietest moment near the end of the part, not in a click beside it.
         spoken = noise[:60 * rate].copy()
         spoken[22 * rate:22 * rate + 4800] *= 0.01
         spoken[26 * rate:26 * rate + 1600] = 0
-        first, _ = cuda.voice.split_at_pauses(spoken)
+        first = next(cuda.voice.split_at_pauses(spoken))
         self.assertAlmostEqual(len(first), 22 * rate + 2400, delta=1)
+
+    def test_phrases_are_cut_in_every_long_pause(self):
+        import numpy as np
+
+        rate = 16000
+        noise = np.random.default_rng(1).uniform(-1, 1, 70 * rate).astype(np.float32)
+        # Quiet at the start and end stays with the speech beside it. A short pause does not cut.
+        for start, seconds in ((0, 1), (5, 0.5), (8, 0.4), (12, 9), (69, 1)):
+            noise[start * rate:int((start + seconds) * rate)] *= 0.001
+        parts = list(cuda.voice.split_into_phrases(noise))
+        self.assertTrue(np.array_equal(np.concatenate(parts), noise))
+        self.assertEqual([len(part) / rate for part in parts[:2]], [5.24, 11.26])
+        self.assertTrue(all(len(part) <= 30 * rate for part in parts))
+        for seconds in (0, 0.01, 30):
+            whole = np.ones(int(seconds * rate), np.float32)
+            self.assertEqual([len(part) for part in cuda.voice.split_into_phrases(whole)], [len(whole)])
 
     def test_tiny_pause_windows_cover_the_recording(self):
         import numpy as np

@@ -419,7 +419,7 @@ def serve_transcription(cache, relative):
                         tempfile.tempdir = previous_tempdir
 
             def recognize(samples):
-                texts = (model.transcribe(part).strip() for part in voice.split_at_pauses(samples))
+                texts = (model.transcribe(part).strip() for part in voice.split_into_phrases(samples))
                 return " ".join(filter(None, texts)), None
 
             app = voice._private_transcription_app(key, recognize)

@@ -2421,7 +2421,7 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle):
         return response
 
 
-def split_at_pauses(samples, longest=40 * 16000, search=10 * 16000, pause=4800):
+def split_at_pauses(samples, longest=30 * 16000, search=10 * 16000, pause=4800):
     """Yield ordered views cut at the quietest interval near each balanced boundary."""
     import numpy as np
 
@@ -2432,6 +2432,24 @@ def split_at_pauses(samples, longest=40 * 16000, search=10 * 16000, pause=4800):
         yield samples[:cut]
         samples = samples[cut:]
     yield samples
+
+
+def split_into_phrases(samples):
+    """Yield ordered views cut in every pause of half a second, and within 30 s.
+
+    Parakeet can skip whole sentences, without an error, when a part has long pauses.
+    """
+    import numpy as np
+
+    frame = 320  # 20 ms
+    frames = samples[:len(samples) // frame * frame].reshape(-1, frame)
+    level = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+    quiet = level < max(0.001, 0.03 * np.percentile(level, 95)) if len(level) else level
+    edges = np.flatnonzero(np.diff(quiet, prepend=0, append=0))
+    cuts = [(start + end) // 2 * frame for start, end in zip(edges[::2], edges[1::2])
+            if end - start >= 25 and start > 0 and end < len(level)]
+    for phrase in np.split(samples, cuts):
+        yield from split_at_pauses(phrase)
 
 
 def read_aloud(*, whisper_model=None):
@@ -2516,15 +2534,17 @@ def read_aloud(*, whisper_model=None):
         ears = next(handler for handler in unit.handlers if isinstance(handler, BaseSTTHandler))
         reader = ears
         tiny = parakeet = False
-        if sys.platform == "linux":
+        backend = {"linux": "nano_parakeet", "darwin": "mlx"}.get(sys.platform)
+        if backend:
             from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
 
             parakeet = (isinstance(ears, ParakeetTDTSTTHandler)
-                        and ears.backend == "nano_parakeet"
-                        and ears.model_name == "nvidia/parakeet-tdt-0.6b-v3")
+                        and ears.backend == backend
+                        and Path(ears.model_name).name == "parakeet-tdt-0.6b-v3")
         if parakeet:
             reader = copy(ears)
             reader.enable_live_transcription = False
+            reader.streaming_handler = None
         if whisper_model is not None:
             from speech_to_speech.STT.whisper_stt_handler import WhisperSTTHandler
 
@@ -2733,7 +2753,7 @@ def read_aloud(*, whisper_model=None):
                 if tiny and len(samples) > 30 * 16000:
                     parts = split_at_pauses(samples, longest=25 * 16000, search=5 * 16000)
                 elif parakeet:
-                    parts = split_at_pauses(samples)
+                    parts = split_into_phrases(samples)
                 else:
                     parts = (samples,)
                 for part in parts:
@@ -2744,6 +2764,11 @@ def read_aloud(*, whisper_model=None):
                     failed_log = False
                     with console.capture():
                         heard = list(reader.process(VADAudio(audio=part, mode="final")))
+                    if parakeet and backend == "mlx":
+                        import mlx.core as mx
+
+                        # MLX keeps freed buffers by size, so every new length would add to them.
+                        mx.clear_cache()
                     if left.is_set():
                         raise Abandoned
                     failed = any(isinstance(said, TranscriptionFailure) for said in heard)
@@ -2753,7 +2778,7 @@ def read_aloud(*, whisper_model=None):
                         raise RuntimeError("Recognition failed.")
                     if text:
                         texts.append(text)
-                    if heard and (text or not (tiny or parakeet)):
+                    if heard and not parakeet and (text or not tiny):
                         languages.append((heard[-1].language_code or "").removesuffix("-auto"))
                 text = " ".join(texts)
             except Abandoned:
@@ -2769,7 +2794,14 @@ def read_aloud(*, whisper_model=None):
             if response_format == "json":
                 return {"text": text}
             # Without segments: a client that filters them by confidence would drop the text.
-            language = languages[0] if languages and all(code == languages[0] for code in languages) else ""
+            if parakeet:
+                # A phrase can be too short to tell its language, so use the whole text.
+                try:
+                    language = reader._detect_language_from_text(text) or ""
+                except Exception:
+                    language = ""
+            else:
+                language = languages[0] if languages and all(code == languages[0] for code in languages) else ""
             return {"task": "transcribe", "language": language,
                     "duration": round(len(samples) / 16000, 3), "text": text}
 
