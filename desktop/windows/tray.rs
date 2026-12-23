@@ -5,12 +5,13 @@ use super::{
     assistance, icon,
     owner::{CLASS, LEAVE, LEAVING},
     startup::{self, Keys, Startup},
+    voice,
 };
-use crate::windows::console::{RESERVED, State, Status, Trouble, VoiceOff};
+use crate::windows::console::{Approvals, RESERVED, State, Status, Switch, Trouble, VoiceOff};
 use std::{
     io, mem, ptr,
     sync::{
-        Mutex, OnceLock, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
@@ -56,6 +57,7 @@ const TRY_AGAIN: usize = 3;
 const MICROPHONE_SETTINGS: usize = 4;
 const ACTION_ASSISTANCE: usize = 5;
 const TRY_ACTIONS_AGAIN: usize = 6;
+const VOICE: usize = 7;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -77,9 +79,12 @@ pub(super) static ACTIONS: Mutex<Option<Status>> = Mutex::new(None);
 /// Set to try action assistance again. The game link clears it.
 pub(super) static RETRY_ACTIONS: AtomicBool = AtomicBool::new(false);
 
+/// The programs that may give an app voice. The game link reads the stored ones when it starts.
+pub(super) static APPROVALS: OnceLock<Arc<Approvals>> = OnceLock::new();
+
 /// What opened the menu decides where focus goes when it is dismissed.
 #[derive(Clone, Copy)]
-enum From {
+pub(super) enum From {
     /// The icon, which gets keyboard focus back.
     Icon,
     /// A second launch, which hands focus back to the window the person was using.
@@ -245,7 +250,8 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
 }
 
 /// The rows: the name and state, the connected game, what is wrong and what to do about it, the
-/// two switches, then Quit. While games get no answer, `trouble` hides `state` and `voice_off`.
+/// switches, then Quit. A connected app in the shared folder that asks for voice has a switch too.
+/// While games get no answer, `trouble` hides `state` and `voice_off`.
 /// `actions` shows only while a game is connected.
 unsafe fn fill(
     menu: HMENU,
@@ -307,6 +313,12 @@ unsafe fn fill(
         let start = startup == Startup::On;
         switch(START_WITH_WINDOWS, "Start with Windows", start);
         switch(ACTION_ASSISTANCE, "Action assistance", assistance);
+        if let (None, Some(State::Connected(_, Some(voice)))) = (trouble, state) {
+            let checked = if voice.on { MF_CHECKED } else { 0 };
+            let grayed = if voice.fixed { MF_GRAYED } else { 0 };
+            let label = wide(&voice.label());
+            AppendMenuW(menu, MF_STRING | checked | grayed, VOICE, label.as_ptr());
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, QUIT, quit.as_ptr());
     }
@@ -320,7 +332,11 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             return;
         }
         let trouble = *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = STATE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        // One dialog at a time.
+        if let Some(State::Connected(_, Some(voice))) = &mut state {
+            voice.fixed |= !voice.on && voice::choosing();
+        }
         let voice_off = *VOICE_OFF.lock().unwrap_or_else(PoisonError::into_inner);
         // Read each time, so a change in Windows Startup apps shows at once.
         let keys = Keys::user();
@@ -369,18 +385,48 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             START_WITH_WINDOWS => toggle_startup(window, &keys, startup),
             // Settings comes to the front. If it can't open, this ends like Escape.
             MICROPHONE_SETTINGS if open_settings(window, "ms-settings:privacy-microphone") => {}
+            // The dialog comes to the front, and gives the focus back when it closes.
+            VOICE if change_voice(window, state, from, previous) => {}
             // A click elsewhere already moved the foreground where the person wanted it. After
-            // Escape, Try again or Action assistance, BouBou still has it: give it back to the
-            // window a second launch came from, or to the icon.
+            // Escape, Try again or a switch, BouBou still has it.
             _ if GetForegroundWindow() != window => {}
-            _ => match from {
-                From::Launch if !previous.is_null() && previous != window => {
-                    SetForegroundWindow(previous);
-                }
-                From::Icon | From::Launch => notify(window, NIM_SETFOCUS, |_| {}),
-            },
+            _ => give_focus_back(window, from, previous),
         }
     }
+}
+
+/// To the window a second launch came from, or to the icon.
+pub(super) unsafe fn give_focus_back(window: HWND, from: From, previous: HWND) {
+    // SAFETY: a window that is gone only makes the calls fail.
+    unsafe {
+        match from {
+            From::Launch if !previous.is_null() && previous != window => {
+                SetForegroundWindow(previous);
+            }
+            From::Icon | From::Launch => notify(window, NIM_SETFOCUS, |_| {}),
+        }
+    }
+}
+
+/// Withdraws the approval of the app whose row was chosen, or asks for its program. `false` if no
+/// dialog opens. The game link then closes the microphone and tells the app and the menu.
+fn change_voice(window: HWND, state: Option<State>, from: From, previous: HWND) -> bool {
+    let (Some(State::Connected(_, Some(Switch { app_id, on, .. }))), Some(approvals)) =
+        (state, APPROVALS.get())
+    else {
+        return false;
+    };
+    if on {
+        approvals.withdraw(&app_id);
+        // If Windows does not remove the stored one, this still holds until BouBou ends.
+        let _ = voice::store(&Keys::user(), &app_id, None);
+        return false;
+    }
+    let (window, previous) = (window as usize, previous as usize);
+    voice::ask(app_id, approvals, move || {
+        // SAFETY: the handles were valid, and a window that is gone only makes the calls fail.
+        unsafe { give_focus_back(window as HWND, from, previous as HWND) }
+    })
 }
 
 /// The menu shows the result the next time it opens. Windows settings keep a choice made there.
@@ -654,6 +700,36 @@ mod tests {
         }
         // Or it would also clear a trouble that came while the menu was open.
         assert_ne!(TRY_ACTIONS_AGAIN, TRY_AGAIN);
+    }
+
+    #[test]
+    fn a_connected_app_can_have_a_switch_for_its_voice() {
+        for (on, fixed) in [(false, false), (true, false), (true, true), (false, true)] {
+            let switch = Switch {
+                app_id: "com.example.reader".into(),
+                on,
+                fixed,
+            };
+            let name = Some("com.example.reader".to_owned());
+            let state = State::Connected(name.clone(), Some(switch.clone()));
+            let said = rows(None, Some(&state), None);
+            let mut expected = rows(None, Some(&State::Connected(name, None)), None);
+            let at = expected.len() - 2;
+            assert_eq!(expected[at - 1].1, ACTION_ASSISTANCE);
+            expected.insert(at, row(&switch.label(), if fixed { 0 } else { VOICE }));
+            assert_eq!(said, expected);
+            // SAFETY: the menu is created, read and destroyed here.
+            unsafe {
+                let menu = CreatePopupMenu();
+                assert!(!menu.is_null());
+                fill(menu, None, Some(&state), None, None, Startup::Off, false);
+                let state = GetMenuState(menu, at as u32, MF_BYPOSITION);
+                assert_eq!(state & MF_CHECKED != 0, on);
+                DestroyMenu(menu);
+            }
+            let trouble = Some(Trouble::Sound);
+            assert_eq!(rows(trouble, Some(&state), None), rows(trouble, None, None));
+        }
     }
 
     #[test]

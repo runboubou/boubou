@@ -10,6 +10,7 @@ mod icon;
 mod owner;
 mod startup;
 mod tray;
+mod voice;
 
 use crate::windows::console::{self, Actions, Approvals, Approved, Trouble};
 use clap::Parser;
@@ -140,7 +141,8 @@ struct Developer {
     /// A folder that holds an app's mailbox, or a game's data folder. Repeat for more.
     #[arg(long = "game-folder", value_name = "FOLDER", requires = "runner")]
     game_folders: Vec<PathBuf>,
-    /// The program in which an app in the shared folder can get voice. Repeat for more apps.
+    /// The program in which an app in the shared folder can get voice, in this launch only. Repeat
+    /// for more apps. The menu cannot change it.
     #[arg(
         long = "voice-program",
         value_name = "APP_ID=PATH",
@@ -216,7 +218,10 @@ impl GameLink {
         let thread = thread::Builder::new()
             .name("game link".into())
             .spawn(move || {
-                let approvals = Approvals::new(runner.approved, Approved::new()).into();
+                // Here, because looking for a program can wait for a disk or the network.
+                let stored = console::restore(voice::stored(&startup::Keys::user()));
+                let approvals =
+                    tray::APPROVALS.get_or_init(|| Approvals::new(runner.approved, stored).into());
                 attempts::run(&tray::TROUBLE, &flag, Trouble::Failed, || {
                     // The desktop types no lines. `flag` alone ends the host.
                     let (_typing, typed) = mpsc::channel();
@@ -225,7 +230,7 @@ impl GameLink {
                         &runner.index,
                         &runner.pin,
                         runner.game_folders.clone(),
-                        &approvals,
+                        approvals,
                         flag.clone(),
                         typed,
                         &tray::VOICE_OFF,

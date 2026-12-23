@@ -3,8 +3,10 @@
 //! removing it; then the choice belongs to Windows settings.
 
 use std::{
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions, TryLockError},
     io, mem,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     ptr,
 };
@@ -13,8 +15,9 @@ use windows_sys::Win32::{
         ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE, WIN32_ERROR,
     },
     System::Registry::{
-        HKEY_CURRENT_USER, REG_DWORD, REG_ROUTINE_FLAGS, REG_SZ, RRF_NOEXPAND, RRF_RT_ANY,
-        RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, REG_ROUTINE_FLAGS, REG_SZ, RRF_NOEXPAND,
+        RRF_RT_ANY, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey, RegDeleteKeyValueW,
+        RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
     },
 };
 
@@ -124,10 +127,9 @@ fn delete_run(keys: &Keys) -> io::Result<()> {
     delete(&keys.run, NAME)
 }
 
-pub(super) fn write_text(key: &str, name: &str, text: &str) -> io::Result<()> {
-    let text: Vec<u8> = wide(text)
-        .iter()
-        .flat_map(|unit| unit.to_ne_bytes())
+pub(super) fn write_text(key: &str, name: &str, text: impl AsRef<OsStr>) -> io::Result<()> {
+    let text: Vec<u8> = (text.as_ref().encode_wide().chain([0]))
+        .flat_map(u16::to_ne_bytes)
         .collect();
     write(key, name, REG_SZ, &text)
 }
@@ -210,6 +212,61 @@ pub(super) fn read(key: &str, name: &str, kind: REG_ROUTINE_FLAGS) -> io::Result
     }
 }
 
+/// Every text value of a key. One of another type or without a plain name is left out.
+pub(super) fn texts(key: &str) -> io::Result<Vec<(String, OsString)>> {
+    let mut open = ptr::null_mut();
+    // SAFETY: the name is NUL-terminated and outlives the call, which writes a key handle.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            wide(key).as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut open,
+        )
+    };
+    match status {
+        ERROR_SUCCESS => {}
+        ERROR_FILE_NOT_FOUND => return Ok(Vec::new()),
+        error => return Err(os(error)),
+    }
+    let mut names = Vec::new();
+    // The longest name that Windows allows, with its NUL.
+    let mut name = vec![0; 16_384];
+    loop {
+        let mut length = name.len() as u32;
+        // SAFETY: the key is open, and `length` is the size of `name`. It becomes the length of the
+        // name without its NUL.
+        let status = unsafe {
+            RegEnumValueW(
+                open,
+                names.len() as u32,
+                name.as_mut_ptr(),
+                &mut length,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            break;
+        }
+        names.push(String::from_utf16(&name[..length as usize]));
+    }
+    // SAFETY: the key was opened above and is not used again.
+    unsafe { RegCloseKey(open) };
+    let text = |name: String| {
+        let data = read(key, &name, RRF_RT_REG_SZ | RRF_NOEXPAND).ok()??;
+        let units: Vec<_> = (data.as_chunks::<2>().0.iter())
+            .map(|&pair| u16::from_ne_bytes(pair))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        Some((name, OsString::from_wide(&units)))
+    };
+    Ok(names.into_iter().flatten().filter_map(text).collect())
+}
+
 /// Writes the value, creating its key if needed.
 pub(super) fn write(key: &str, name: &str, kind: u32, data: &[u8]) -> io::Result<()> {
     // SAFETY: the names are NUL-terminated and `data` is readable for its length.
@@ -233,7 +290,7 @@ fn os(error: WIN32_ERROR) -> io::Error {
     io::Error::from_raw_os_error(error as i32)
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub(super) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
