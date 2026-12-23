@@ -90,11 +90,15 @@ def chattts(work):
         def sample_random_speaker(self):
             return speaker
 
+        # ChatTTS splits a text into a batch, and the handler streams only its first sentence.
+        def infer(self, text, stream=False, *args, **kwargs):
+            kwargs.setdefault("split_text", not stream)
+            return super().infer(text, stream, *args, **kwargs)
+
     ChatTTS.Chat = Chat
     # The upstream handler loads ChatTTS from asset/ in the working directory, linked here by arguments().
     os.chdir(work)
-    # ChatTTS splits a multi-sentence input into a batch, and the handler streams only its first sentence.
-    return ["--tts", "chatTTS", "--chat_tts_device", "cpu", "--stream_batch_sentences", "1"]
+    return ["--tts", "chatTTS", "--chat_tts_device", "cpu"]
 
 
 # Speech options per profile family, given the speech model that profile owns.
@@ -106,7 +110,8 @@ TTS = {
                             "--kokoro_voice", str(Path(path, "voices/af_heart.safetensors"))],
     # 0.1 and 0.2 checkpoints name voices only by ID. On 0.8 this ID is Bruno, the upstream default.
     "kitten-tts": lambda path: ["--tts", "kitten", "--kitten_model_name", path, "--kitten_voice", "expr-voice-3-m"],
-    "phonon": lambda path: ["--tts", "phonon", "--phonon_tts_model_name", path, "--phonon_tts_language", "en"],
+    "phonon": lambda path: ["--tts", "phonon", "--phonon_tts_model_name", path, "--phonon_tts_language", "en",
+                            "--phonon_tts_max_trailing_silence_ms", "120"],
     "pocket-tts": pocket,
     "supertonic": supertonic,
     "chattts": chattts,
@@ -231,7 +236,7 @@ def arguments(model_id, cache, manifest, work):
         "--mac-optimal-settings",
         "--vad", "silero", "--smart_turn_model_path", str(cache / "smart-turn/smart-turn-v3.2-cpu.onnx"),
         *stt,
-        "--llm_backend", "mlx-lm", "--model_name", snapshots[llm],
+        "--llm_backend", "mlx-lm", "--model_name", snapshots[llm], "--stream_batch_sentences", "1",
         *speech,
     ]
 
@@ -324,6 +329,20 @@ def drop_failure_text():
     if not isinstance(getattr(llm, "PROVIDER_FAILURE_FALLBACK", None), str):
         raise RuntimeError("The runner's failure text changed.")
     llm.PROVIDER_FAILURE_FALLBACK = ""
+
+
+def speak_by_sentence():
+    """Split replies with Boubou's rules, so that a voice gets each sentence as soon as it is complete."""
+    from importlib import import_module
+
+    names = ["base_openai_compatible_language_model"]
+    if sys.platform == "darwin":
+        names.append("language_model")
+    for name in names:
+        llm = import_module(f"speech_to_speech.LLM.{name}")
+        if not callable(getattr(llm, "sent_tokenize_preserving_markdown_code", None)):
+            raise RuntimeError("The runner's sentence splitter changed.")
+        llm.sent_tokenize_preserving_markdown_code = lambda text, tokenizer: actions.speech_pieces(text)
 
 
 # Pocket splits only at the plain marks.
@@ -3521,6 +3540,7 @@ def run(command, model, cache, manifest, *extra, prepare=None):
         keep_heard_wide_text()
         disable_tool_prefetch()
         drop_failure_text()
+        speak_by_sentence()
         use_listener(listener)
         wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None))
         set_spoken_rules()

@@ -490,6 +490,21 @@ class EarlyStop(unittest.TestCase):
         self.assertIs(signal.getsignal(signal.SIGTERM), previous)
 
 
+class Options(unittest.TestCase):
+    def test_phonon_speaks_each_sentence_without_an_option_that_linux_lacks(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
+            root = Path(folder)
+            (root / "work").mkdir()
+            (root / "models.json").write_text(json.dumps([
+                {"path": f"hub/{repo}/snapshots/pinned/{name}", "profiles": ["phonon:31m-en"]}
+                for repo, name in ((cuda.LLM, "model.gguf"), ("models--gradium--phonon-31m-en", "config.json"))]))
+            options, _ = cuda.arguments("phonon:31m-en", root / "cache", root / "models.json", root / "work")
+        self.assertEqual(options[options.index("--stream_batch_sentences") + 1], "1")
+        self.assertIn("--phonon_tts_language", options)
+        self.assertNotIn("--phonon_tts_max_trailing_silence_ms", options)
+        self.assertIn("--phonon_tts_max_trailing_silence_ms", cuda.voice.TTS["phonon"]("weights"))
+
+
 class ModelMetadata(unittest.TestCase):
     def test_every_advertised_profile_and_voice_has_assets(self):
         catalog = lock_models.CATALOG
@@ -733,6 +748,16 @@ class Handler(BaseHTTPRequestHandler):
                     "content": [{"type": "output_text", "text": '{"follow":{}}', "annotations": []}],
                 }], "usage": {"input_tokens": 100, "output_tokens": 5, "total_tokens": 105}}
                 self.wfile.write(("data: " + json.dumps({"type": "response.completed", "response": response}) + "\n\n").encode())
+            elif record.name == "sentences":
+                call = {"type": "function_call", "id": "f", "call_id": "c", "status": "completed",
+                        "name": body["tools"][0]["name"], "arguments": "{}"}
+                usage = {"input_tokens": 9, "output_tokens": 9, "total_tokens": 18}
+                for event in (*({"type": "response.output_text.delta", "delta": char}
+                                for char in "Sure. I will look. Dr. Li has it! One"),
+                              {"type": "response.output_item.done", "output_index": 0, "item": call},
+                              {"type": "response.completed", "response": {
+                                  "status": "completed", "output": [call], "usage": usage}}):
+                    self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
             elif record.name in ("limited", "partial"):
                 # A reply of 300 tokens. Like b11960, stop it early where needed and still report completed.
                 settings = ("stream", "temperature", "max_output_tokens")
@@ -2038,6 +2063,29 @@ class Context(Fixture):
         count = self.posts("/v1/responses/input_tokens")[-1]
         self.reply()
         self.assertEqual(count["input"], self.posts("/v1/responses")[-1]["input"])
+
+    def test_each_sentence_is_spoken_on_its_own_and_before_a_call(self):
+        from speech_to_speech.LLM import base_openai_compatible_language_model as llm
+        from speech_to_speech.pipeline.messages import EndOfResponse, LLMResponseChunk
+
+        self.enterContext(patch.object(llm, "sent_tokenize_preserving_markdown_code", None))
+        with self.assertRaisesRegex(RuntimeError, "sentence splitter changed"):
+            cuda.voice.speak_by_sentence()
+        llm.sent_tokenize_preserving_markdown_code = str
+        cuda.voice.speak_by_sentence()
+        self.connect("sentences")
+        self.model.stream_batch_sentences = 1
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Look it up."))
+        tool = {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+        self.accept("response.create", "response.created", response={"output_modalities": ["audio"], "tools": [tool]})
+        said = []
+        for output in self.model.process(self.prompts.get_nowait()):
+            if isinstance(output, EndOfResponse):
+                self.assertIsNone(output.error)
+                list(self.speaker.process(output))
+            elif isinstance(output, LLMResponseChunk):
+                said += [tool.name for tool in output.tools] or [output.text]
+        self.assertEqual(said, ["Sure. I will look.", "Dr. Li has it!", "One", "lookup"])
 
     def test_a_failed_reply_sends_an_error_and_no_text(self):
         from speech_to_speech.LLM import base_openai_compatible_language_model as llm

@@ -1167,3 +1167,122 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
         ctx.tools.append(result)
         yield LLMResponseChunk(tools=[result], language_code=language, runtime_config=config, response=response,
                                turn_id=ctx.turn_id, turn_revision=ctx.turn_revision, cancel_generation=gen)
+
+
+# Letters written without spaces between words: Chinese characters and Japanese kana.
+_CJK = "\u3005-\u3007\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\U00020000-\U0003ffff"
+_WIDE_ENDS = "。！？｡؟।॥"
+_ENDS = ".!?…" + _WIDE_ENDS
+_CLOSERS = "\"'”’)\\]}»」』）】》"
+# What can end a sentence or open Markdown. Marks take the closing quotes and stray Markdown right after them.
+# As in both pins, emphasis starts at the edge of a word.
+_SCAN = re.compile(
+    rf"(?P<end>[{_ENDS}](?:[{_ENDS}{_CLOSERS}]|[*_`]+(?=[\s{_ENDS}{_CLOSERS}]))*)"
+    rf"|(?P<ticks>`+)"
+    rf"|(?<![*_])(?<![^\W{_CJK}])(?P<emphasis>\*{{1,3}}|_{{1,3}})(?=[^\s*_])")
+_SPAN_END = re.compile(rf"[{_ENDS}][{_ENDS}{_CLOSERS}*_]*$")
+_AFTER_SPAN = re.compile(rf"[{_ENDS}{_CLOSERS}]*")
+# How far Markdown may hold text back while its closing mark is missing.
+_MARKDOWN_LIMIT = 300
+_LETTER = re.compile(r"[^\W_]")
+_LIST_NUMBER = re.compile(r"(?:^|\n)[\W_]*\d{1,3}$")
+_ABBREVIATION = re.compile(
+    r"\b(?:Mr|Mrs|Ms|Mx|Dr|Prof|Rev|Hon|Gen|Col|Maj|Capt|Lt|Sgt|Gov|Sen|Rep|St|[Ee]\.g|[Ii]\.e)$"
+    r"|(?<![\w'’])[A-ZÀ-ÖØ-Þ]$")
+# "plan B.", "Main St." and "you and I." end a sentence all the same.
+_NO_ABBREVIATION = re.compile(
+    r"\b(?:(?i:answer|appendix|block|building|category|choice|class|column|drive|exhibit|exit|figure|form|gate"
+    r"|grade|group|hall|hepatitis|key|lane|letter|level|line|model|option|part|phase|plan|platform|point|room"
+    r"|route|row|seat|section|series|side|size|step|table|team|terminal|type|unit|version|vitamin|wing|zone)"
+    r" [A-Z]|[A-Z][\w'’]* St|[a-z]+ I)$")
+
+
+def _words(text):
+    letters = re.compile(f"[{_CJK}]")
+    return (len(letters.findall(text))
+            + sum(any(map(str.isalnum, word)) for word in letters.sub(" ", text).split()))
+
+
+def _markdown_end(text, mark, complete):
+    """Where the Markdown opened by `mark` ends. None while more text can close it, 0 if it is plain text."""
+    start, ticks = mark.start(), mark["ticks"]
+    if ticks and len(ticks) >= 3 and not text[text.rfind("\n", 0, start) + 1:start].strip():
+        line = text.find("\n", start)
+        if "`" not in text[mark.end():line if line >= 0 else None]:
+            close = line >= 0 and re.compile(rf"^[ \t]*`{{{len(ticks)},}}[ \t\r]*$", re.M).search(text, line + 1)
+            return close.end() if close else None
+    run, sign = len(mark[0]), re.escape(mark[0][0])
+    # Bold and italics can close together.
+    closing = f"{sign}{{{run}}}" if ticks else rf"(?<!\s)(?:{sign}{{{run}}}|{sign}{{3}})"
+    limit = text.find("\n", start, start + _MARKDOWN_LIMIT + 1)
+    line_ends = limit >= 0
+    if not line_ends:
+        limit = start + _MARKDOWN_LIMIT
+    close = re.compile(f"(?<!{sign}){closing}(?!{sign})").search(text, mark.end(), limit + 1)
+    if close and close.end() <= limit:
+        return close.end()
+    return 0 if complete or line_ends or len(text) > limit else None
+
+
+def _sentence_ends(text, sentence, mark, end, following):
+    """Whether the marks at `mark`, with their closing quotes up to `end`, end the sentence from `sentence`."""
+    marks = "".join(char for char in text[mark:end] if char in _ENDS)
+    spaced = text[end].isspace()
+    if any(char in _WIDE_ENDS for char in marks):
+        return text[end] not in "，、；："
+    if "!" in marks or "?" in marks:
+        # Without a space it can be an address or an operator.
+        return spaced or re.match(f"[{_CJK}]", text[following]) is not None
+    if marks != ".":
+        return text[following].isupper()
+    before = text[sentence:mark]
+    if not spaced or _LIST_NUMBER.search(before):
+        return False
+    # "No. 5" is a number, but "2. No. 3. Maybe." has an answer.
+    if re.search(r"[^\W\d_][\W\d_]*\bNos?$", before) and text[following].isdigit():
+        return False
+    if _ABBREVIATION.search(before) and not _NO_ABBREVIATION.search(before):
+        return False
+    return not text[following].islower() or "```" in text[end:following]
+
+
+def _first_piece(text, complete):
+    """The length of the first piece that more text cannot change, or None."""
+    at = sentence = numbers = 0
+    while mark := _SCAN.search(text, at):
+        start, at = mark.span()
+        if not mark["end"]:
+            closed = _markdown_end(text, mark, complete)
+            if closed is None:
+                return None
+            if not closed:
+                continue
+            ending = mark["emphasis"] and _SPAN_END.search(text[at:closed - len(mark[0])])
+            if not ending:
+                at = closed
+                continue
+            start = at + ending.start()
+            at = _AFTER_SPAN.match(text, closed).end()
+        following = _LETTER.search(text, at)
+        if following is None:
+            return None
+        if _sentence_ends(text, sentence, start, at, following.start()):
+            if _words(text[:at]) - numbers >= 3:
+                return at
+            sentence = at
+        elif text[at].isspace() and _LIST_NUMBER.search(text[sentence:start]):
+            numbers += 1
+    return None
+
+
+def speech_pieces(text, complete=False):
+    """Split a reply into the pieces a voice speaks, each of at least three words.
+
+    More text never changes any piece but the last. With `complete`, the text ends here, so Markdown
+    that is still open, other than a code fence, is plain text.
+    """
+    pieces, text = [], text.lstrip()
+    while end := _first_piece(text, complete):
+        pieces.append(text[:end])
+        text = text[end:].lstrip()
+    return [*pieces, text.rstrip()] if text else pieces

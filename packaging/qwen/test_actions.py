@@ -1,7 +1,10 @@
 """Exercise action policy against both packaged Realtime SDKs, without model weights."""
 
 import json
+import os
+import random
 import sys
+import tempfile
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
@@ -803,6 +806,212 @@ class Decisions(unittest.TestCase):
                         '{"lookup":{"n":1,"n":2}}', '{"talk":{},"talk":{}}', 'null', '{"talk":{}} more'):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 parse(invalid)
+
+
+FENCE = "```python\n" + "".join(f'print("Line {n}. Then go on. Now!")\n' for n in range(12)) + "```"
+BOLD = "**" + "This goes on for a while. " * 16
+# Each text as its pieces, joined by a bar.
+PIECES = """
+J. R. Smith lived here. | He was a doctor.
+1. Open the door. | 2. Take the key.
+1. Yes. 2. No. 3. Maybe so.
+1. Stop. 2. Go. 3. Wait here please.
+Really?! Yes.
+Bring it to No. 5 Main St.
+Okay. I will open the door. | Then we go in.
+你好。请开门！ | 真的吗？ | 好的。
+We go with plan B. | Then we leave.
+You got a grade A. | It is in room C. | Go and look.
+You and I. | We should go now.
+He lives on Main St. | It is a quiet road.
+Dr. Smith met Mrs. Jones today. | They talked, e.g. about St. Louis.
+Well... I do not know. | Wait… What is that over there?
+He left the house... and came back. | I saw him.
+It costs 3.5 dollars today. | Version 1.2.3 is out now.
+See https://example.com/find?q=One now. | It has a map.
+He said "Go home right now." | Then he left us.
+“你今天好吗？”，他问我。 | 然后他走了。
+你好!我们现在走吧。 | Then we go home.
+今日は晴れです。 | 散歩に行きましょう。
+**Stop right there now.** | Then come to me. | *Do it. Do it now* please.
+Type `a. B. C. D` in the box. | Then run it.
+这是**重要的事情。真的**吗？ | 好的，我们走吧。
+Two times 3 * 4 is 24. | Then add 5 * 6 to it.
+Things to buy today. | - Milk and eggs. | - Bread and butter.
+Go home right now. 😀 !!!
+!!! ???
+The end of it. | (See the note.) | Then go on.
+""".strip().replace(" | - ", "\n- ").splitlines()
+PIECES = [line.replace("\n- ", " | - ").split(" | ") for line in PIECES] + [
+    ["Here is the code.", FENCE + "\n\nThat is all of it.", "Run it now."],
+    [BOLD.split(". ")[0] + ".", *["This goes on for a while."] * 15, "** This is the end."],
+    ["She was *very tired of it.", "So she left the room."],
+]
+
+
+def joined(pieces):
+    return " ".join(pieces).replace(" - ", "\n- ").replace(" ```python", "\n\n```python")
+
+
+class SpeechPieces(unittest.TestCase):
+    def openai_loop(self, deltas):
+        """Speak streamed text through the loop that Linux uses."""
+        from speech_to_speech.LLM import base_openai_compatible_language_model as lm
+
+        model = SimpleNamespace(stream_batch_sentences=1, _chunk=lambda turn, text: text,
+                                _turn_is_cancelled=lambda *_: False, _turn_is_latest=lambda *_: True,
+                                _turn_output_allowed=lambda *_: True)
+        turn = SimpleNamespace(turn_id=None, turn_revision=None, wants_audio=True)
+        yield from lm.BaseOpenAICompatibleHandler._consume_streaming(
+            model, (lm.TextDelta(text=delta) for delta in deltas), lm._GenState(), turn)
+
+    def mlx_loop(self, deltas, tools=()):
+        """Speak streamed text through the loop that a Mac uses. A call comes out as its name."""
+        from speech_to_speech.LLM import language_model as lm
+
+        class Model(lm.BaseLanguageModelHandler):
+            cancel_scope = speculative_turns = _mlx_generation_stream = None
+            stop_event, stream_batch_sentences = Mock(is_set=lambda: False), 1
+            __init__ = _load_model = _generate = lambda self, *args: None
+
+        ctx = lm.StreamContext()
+        if tools:
+            ctx = lm.StreamContext(function_tools=[lm.FunctionTool(**tool) for tool in tools], enter_code=lm.ENTER_CODE,
+                                   block_regex=lm.build_block_regex(), end_code=lm.END_CODE)
+        for chunk in Model()._stream_tokens(iter(deltas), None, None, ctx):
+            yield from (tool.name for tool in chunk.tools)
+            if chunk.text:
+                yield chunk.text
+        if ctx.printable_text.strip():
+            yield ctx.printable_text.strip()
+
+    def loop(self):
+        """This runner's own loop with Boubou's splitter, and without the removal of Markdown."""
+        from speech_to_speech.LLM import base_openai_compatible_language_model as module
+
+        platform, loop, modules = "linux", self.openai_loop, [module]
+        if hasattr(function_call, "find_json_tool_call_end"):
+            from speech_to_speech.LLM import language_model
+            platform, loop = "darwin", self.mlx_loop
+            modules.append(language_model)
+        for module in modules:
+            for name in ("sent_tokenize_preserving_markdown_code", "remove_markdown", "remove_unspeechable"):
+                self.enterContext(patch.object(module, name, str))
+        with patch.object(sys, "platform", platform):
+            voice.speak_by_sentence()
+        return loop
+
+    @staticmethod
+    def stream(deltas):
+        """The pieces of a text that arrives in parts, split as the runners' loops do it."""
+        pieces, held = [], ""
+        for delta in deltas:
+            held += delta
+            *ready, last = actions.speech_pieces(held) or [""]
+            if ready:
+                pieces += ready
+                held = last + held[len(held.rstrip()):]
+        return pieces + ([held.strip()] if held.strip() else [])
+
+    @staticmethod
+    def cuts(text, chance):
+        at = sorted(chance.randrange(len(text) + 1) for _ in range(chance.randint(1, 12)))
+        return [text[start:end] for start, end in zip([0, *at], [*at, len(text)])]
+
+    def test_the_way_a_text_arrives_does_not_change_its_pieces(self):
+        chance = random.Random(1018)
+        for pieces in PIECES:
+            text = joined(pieces)
+            # Only the end of the text shows that this mark stays open.
+            held = [text] if "*very" in text else pieces
+            with self.subTest(text=text[:60]):
+                self.assertEqual(actions.speech_pieces(text, complete=True), pieces)
+                self.assertEqual(actions.speech_pieces(text), held)
+                self.assertEqual(self.stream(text), held)
+                for _ in range(199):
+                    self.assertEqual(self.stream(self.cuts(text, chance)), held)
+
+    def test_random_text_keeps_every_character_and_its_pieces(self):
+        chance = random.Random(8101)
+        parts = ("a", "B", " ", " ", "\n", ".", ".", "!", "?", "…", "。", "？", "*", "**", "_", "`", "```", "1", "12",
+                 "No", "Dr", "I", "plan ", "你好", '"', "”", "(", ")", "word ", "Word ", "😀", ",", "，", "```\n", "-")
+        for _ in range(1500):
+            text = "".join(chance.choices(parts, k=chance.randint(1, 60)))
+            pieces = actions.speech_pieces(text)
+            with self.subTest(text=text):
+                self.assertEqual("".join("".join(pieces).split()), "".join(text.split()))
+                self.assertTrue(len(pieces) < 2 or all(any(map(str.isalnum, piece)) for piece in pieces), pieces)
+                self.assertEqual(self.stream(text), pieces)
+                self.assertEqual(self.stream(self.cuts(text, chance)), pieces)
+
+    def test_an_open_fence_is_never_split(self):
+        self.assertEqual(actions.speech_pieces(FENCE[:-3]), [FENCE[:-3].strip()])
+        self.assertEqual(actions.speech_pieces(FENCE[:-3], complete=True), [FENCE[:-3].strip()])
+
+    def test_the_runner_speaks_the_same_pieces(self):
+        chance, loop = random.Random(168), self.loop()
+        for pieces in PIECES:
+            text = joined(pieces)
+            held = [text] if "*very" in text else pieces
+            with self.subTest(text=text[:60]):
+                for deltas in ([text], text, *(self.cuts(text, chance) for _ in range(5))):
+                    self.assertEqual(list(loop(deltas)), held)
+
+    def test_a_sentence_leaves_before_the_next_one_ends(self):
+        text = "I will open the door. Then we go in and take the key."
+        read = []
+        first = next(self.loop()(read.append(char) or char for char in text))
+        self.assertEqual((first, "".join(read)), ("I will open the door.", "I will open the door. T"))
+
+    @mlx_pin
+    def test_words_before_a_call_are_spoken_first_and_its_markup_never(self):
+        text = 'I will look it up! Wait a moment <tool_call>{"name": "lookup", "arguments": {"n": 7}}</tool_call>'
+        loop = self.loop()
+        self.assertEqual(list(loop(text, [LOOKUP])), ["I will look it up!", "Wait a moment", "lookup"])
+        start = text.index("<tool_call>")
+        for end in range(start, len(text)):
+            self.assertEqual("".join(loop(text[:end], [LOOKUP])).replace(" ", ""), "Iwilllookitup!Waitamoment")
+
+    def test_a_changed_runner_is_refused(self):
+        from speech_to_speech.LLM import base_openai_compatible_language_model as hosted
+
+        with patch.object(hosted, "sent_tokenize_preserving_markdown_code", None), \
+                self.assertRaisesRegex(RuntimeError, "sentence splitter changed"):
+            voice.speak_by_sentence()
+
+    @mlx_pin
+    def test_a_batch_option_of_the_user_wins(self):
+        from speech_to_speech.s2s_pipeline import parse_arguments
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
+            root = Path(folder)
+            (root / "models.json").write_text(json.dumps([
+                {"path": f"hub/models--{repo}/snapshots/pinned/config.json", **owner} for repo, owner in (
+                    ("mlx-community--parakeet-tdt-0.6b-v3", {}), ("mlx-community--Qwen3.5-4B-4bit", {}),
+                    ("gradium--phonon-31m-en", {"profile": "phonon:31m-en"}))]))
+            options = voice.arguments("phonon:31m-en", root / "cache", root / "models.json", root)
+        for extra, size in (([], 1), (["--stream-batch-sentences", "3"], 3)):
+            parsed = str(parse_arguments([*options, *extra]))
+            self.assertIn(f"stream_batch_sentences': {size}", parsed)
+            self.assertIn("max_trailing_silence_ms': 120", parsed)
+
+    def test_chattts_streams_every_sentence_of_a_piece(self):
+        calls = []
+
+        class Chat:
+            def infer(self, text, stream=False, lang=None, split_text=True, params_infer_code=None):
+                calls.append((text, stream, split_text))
+
+        self.addCleanup(os.chdir, os.getcwd())
+        with tempfile.TemporaryDirectory() as work, \
+                patch.dict(sys.modules, ChatTTS=SimpleNamespace(Chat=Chat)):
+            voice.chattts(work)
+            chat = object.__new__(sys.modules["ChatTTS"].Chat)
+            os.chdir("/")
+        chat.infer("Okay. Here it is.", params_infer_code=None, stream=True)  # As 1.1.0 calls it.
+        chat.infer("Okay. Here it is.")
+        chat.infer("Okay. Here it is.", stream=True, split_text=True)
+        self.assertEqual([call[1:] for call in calls], [(True, False), (False, True), (True, True)])
 
 
 if __name__ == "__main__":
