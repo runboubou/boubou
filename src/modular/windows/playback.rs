@@ -213,6 +213,12 @@ impl Speaker {
         Ok(())
     }
 
+    /// Drops what the device has not taken of that fade.
+    pub(in crate::windows) fn cut(&mut self) -> Result<(), PlaybackError> {
+        self.lock()?.cut();
+        Ok(())
+    }
+
     /// Samples waiting for the device, excluding its current buffer.
     pub(in crate::windows) fn pending_samples(&self) -> Result<usize, PlaybackError> {
         let queue = self.lock()?;

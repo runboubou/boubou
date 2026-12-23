@@ -224,7 +224,7 @@ where
         {
             // Before the open, which can take long while the player already talks.
             cut = talk.press(runner, sink)?;
-            // A game silences its reply only on the next pass, which the open delays.
+            // A game silences its reply only after this tick, which the open delays.
             sink.clear().map_err(playback)?;
             // A boundary queued by the talker or speaker invalidates this exact press.
             let keys = self.cold.as_mut().expect("cold key");
@@ -240,6 +240,8 @@ where
                 return Ok(cut.then_some(Output::Interrupted));
             }
             keys.drop_press();
+            // The open can hold the speaker up, and a fade would play after that hole.
+            sink.cut().map_err(playback)?;
             talk.opening();
             match connect(&mut self.cold, &mut self.open) {
                 Ok(Some((stream, mut held))) => {
