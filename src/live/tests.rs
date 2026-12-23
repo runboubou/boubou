@@ -26,10 +26,9 @@ impl Device for DeviceQueue {
         self.1.take()
     }
 
-    fn clear(&mut self) -> Result<()> {
-        self.0.clear();
+    fn clear(&mut self) -> Result<usize> {
         self.1.clear();
-        Ok(())
+        Ok(self.0.drain(..).count())
     }
 
     fn pending_samples(&self) -> usize {
@@ -48,7 +47,7 @@ fn long_reply_drains_in_order_even_after_two_minutes_without_model_output() {
     let mut panel = Panel::new(false);
     let total = 24_000 * 131;
     for range in [0..17, 17..24_000 * 70, 24_000 * 70..total] {
-        speaker.push(range.map(|i| i as i16).collect());
+        speaker.push(range.map(|i| i as i16).collect(), None);
     }
     let start = Instant::now();
     let mut played = 0;
@@ -73,19 +72,76 @@ fn interruption_drops_both_the_scheduled_audio_and_the_unscheduled_tail() {
     let mut speaker = Speaker::new();
     let mut device = DeviceQueue::default();
     let mut panel = Panel::new(false);
-    speaker.push(vec![1; 24_000 * 31]);
-    speaker.push(vec![2; 300]);
+    speaker.push(vec![1; 24_000 * 31], None);
+    speaker.push(vec![2; 300], None);
     speaker
         .refill(&mut device, &mut panel, Instant::now())
         .unwrap();
     assert_eq!(device.pending_samples(), PLAYBACK_AHEAD);
     speaker.clear(&mut device, &mut panel).unwrap();
-    speaker.push(vec![3, -4]);
+    speaker.push(vec![3, -4], None);
     speaker.finish();
     speaker
         .refill(&mut device, &mut panel, Instant::now())
         .unwrap();
     assert_eq!(device.0, [3, -4]);
+}
+
+#[test]
+fn a_stop_tells_how_much_of_each_item_was_heard() {
+    const MS: usize = 24;
+    // The speech of each item, how much of it all plays before the stop, and what was heard of the
+    // items that did not play whole.
+    type Case<'a> = (&'a [(&'a str, usize)], usize, &'a [(&'a str, usize)]);
+    let cases: &[Case] = &[
+        (&[("a", 2_000)], 1_000, &[("a", 1_000)]),
+        (&[("a", 700), ("a", 1_300)], 1_999, &[("a", 1_999)]),
+        // Two items of one reply, or of two.
+        (&[("a", 1_000), ("b", 1_000)], 400, &[("a", 400), ("b", 0)]),
+        (&[("a", 1_000), ("b", 1_000)], 1_000, &[("b", 0)]),
+        (&[("a", 1_000), ("b", 1_000)], 1_500, &[("b", 500)]),
+        // The device never got the last two seconds, or all but 100 ms of a chunk.
+        (&[("a", 7_000)], 0, &[("a", 0)]),
+        (
+            &[("a", 4_900), ("b", 1_000)],
+            4_000,
+            &[("a", 4_000), ("b", 0)],
+        ),
+        // Too short to start before more of it comes.
+        (&[("a", 100)], 0, &[("a", 0)]),
+        (&[("a", 2_000)], 2_000, &[]),
+        (&[], 0, &[]),
+    ];
+    for (speech, plays, expected) in cases {
+        let mut speaker = Speaker::new();
+        let mut device = DeviceQueue::default();
+        let mut panel = Panel::new(false);
+        let now = Instant::now();
+        // An older reply that played whole.
+        speaker.push(vec![1; 200 * MS], Some("old"));
+        speaker.finish();
+        speaker.refill(&mut device, &mut panel, now).unwrap();
+        play(&mut device, 0);
+        for &(item, ms) in *speech {
+            speaker.push(vec![1; ms * MS], Some(item));
+        }
+        speaker.refill(&mut device, &mut panel, now).unwrap();
+        device.0.drain(..plays * MS);
+        let heard: Vec<_> = (speaker.clear(&mut device, &mut panel).unwrap().iter())
+            .map(|event| {
+                assert_eq!(event["type"], "conversation.item.truncate");
+                assert_eq!(event["content_index"], 0);
+                let item = event["item_id"].as_str().unwrap().to_owned();
+                (item, event["audio_end_ms"].as_u64().unwrap() as usize)
+            })
+            .collect();
+        let expected: Vec<_> = (expected.iter())
+            .map(|&(item, ms)| (item.to_owned(), ms))
+            .collect();
+        assert_eq!(heard, expected, "{speech:?}");
+        // Another stop has nothing to add.
+        assert!(speaker.clear(&mut device, &mut panel).unwrap().is_empty());
+    }
 }
 
 /// Plays what the device holds, then leaves it dry.
@@ -105,7 +161,7 @@ fn an_end_marker_reaches_the_device_after_its_reply_and_is_no_unplayed_audio() {
     let lines = trace::traced(|| {
         // The second reply is here before the device has room for all of the first.
         for _ in 0..2 {
-            speaker.push(vec![1; PLAYBACK_AHEAD + PLAYBACK_CHUNK]);
+            speaker.push(vec![1; PLAYBACK_AHEAD + PLAYBACK_CHUNK], None);
             speaker.finish();
         }
         for _ in 0..4 {
@@ -114,7 +170,7 @@ fn an_end_marker_reaches_the_device_after_its_reply_and_is_no_unplayed_audio() {
         }
         // Nothing plays between two replies.
         play(&mut device, 1_000);
-        speaker.push(vec![1; 2_880]);
+        speaker.push(vec![1; 2_880], None);
         speaker.refill(&mut device, &mut panel, now).unwrap();
         play(&mut device, 0);
         assert!(!speaker.playing(&device));
@@ -156,7 +212,7 @@ impl Clock {
         let mut heard = 0;
         for _ in 0..ms / 10 {
             if arriving > 0 {
-                self.speaker.push(vec![1; arriving * 24]);
+                self.speaker.push(vec![1; arriving * 24], None);
             }
             (self.speaker)
                 .refill(&mut self.device, &mut self.panel, self.now)
@@ -243,14 +299,14 @@ fn a_reply_that_waits_behind_another_follows_it_without_a_pause() {
     // The second has no end yet. It is long enough, or there is enough left of the first.
     for (first, second) in [(10, 120), (200, 10)] {
         let mut clock = Clock::new();
-        clock.speaker.push(vec![1; first * 24]);
+        clock.speaker.push(vec![1; first * 24], None);
         clock.speaker.finish();
-        clock.speaker.push(vec![2; second * 24]);
+        clock.speaker.push(vec![2; second * 24], None);
         assert_eq!(clock.pass(first + second, 0), first + second);
     }
     // Otherwise it gets a reserve of its own, after the end of the first.
     let mut clock = Clock::new();
-    clock.speaker.push(vec![1; 50 * 24]);
+    clock.speaker.push(vec![1; 50 * 24], None);
     clock.speaker.finish();
     assert_eq!(clock.pass(100, 5), 50);
     assert_eq!(clock.pass(130, 5), 0);
@@ -431,10 +487,9 @@ impl Device for Speakers {
     fn take_stats(&mut self) -> Option<Stats> {
         self.meter.take()
     }
-    fn clear(&mut self) -> Result<()> {
-        self.queued.clear();
+    fn clear(&mut self) -> Result<usize> {
         self.meter.clear();
-        Ok(())
+        Ok(self.queued.drain(..).count())
     }
     fn pending_samples(&self) -> usize {
         self.queued.len()
@@ -800,7 +855,7 @@ fn the_loop_traces_one_line_for_each_reply_and_none_for_the_wait_between_them() 
         fn take_stats(&mut self) -> Option<Stats> {
             self.0.borrow_mut().take_stats()
         }
-        fn clear(&mut self) -> Result<()> {
+        fn clear(&mut self) -> Result<usize> {
             self.0.borrow_mut().clear()
         }
         fn pending_samples(&self) -> usize {

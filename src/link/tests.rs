@@ -4084,9 +4084,9 @@ impl Device for Quiet {
         None
     }
 
-    fn clear(&mut self) -> Result<()> {
+    fn clear(&mut self) -> Result<usize> {
         anyhow::ensure!(!self.fail_clear, "test audio clear failed");
-        Ok(())
+        Ok(0)
     }
 
     fn check_error(&self) -> Result<()> {
@@ -5002,7 +5002,7 @@ fn live_stop_joins_the_writer_before_clearing_audio() {
             self.quiet.take_stats()
         }
 
-        fn clear(&mut self) -> Result<()> {
+        fn clear(&mut self) -> Result<usize> {
             self.clears += 1;
             assert_eq!(
                 self.staged.try_recv(),

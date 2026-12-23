@@ -90,11 +90,14 @@ impl Device for Remote {
         Ok(())
     }
 
-    fn clear(&mut self) -> Result<()> {
-        let epoch = self.playback.lock().expect("audio playback lock").clear();
+    fn clear(&mut self) -> Result<usize> {
+        let mut playback = self.playback.lock().expect("audio playback lock");
+        let unplayed = playback.pending;
+        let epoch = playback.clear();
+        drop(playback);
         let clear = json!({"clear": epoch}).to_string();
         let _ = self.outgoing.send(Message::Text(clear.into()));
-        Ok(())
+        Ok(unplayed)
     }
 
     fn pending_samples(&self) -> usize {
@@ -315,7 +318,7 @@ mod tests {
         });
 
         // Interrupting drops what is queued; a late report for it must not retire new speech.
-        remote.clear().unwrap();
+        assert_eq!(remote.clear().unwrap(), 3_000 - CHUNK);
         assert_eq!(remote.pending_samples(), 0);
         assert_eq!(
             browser.read().unwrap(),

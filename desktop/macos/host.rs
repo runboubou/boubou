@@ -251,8 +251,8 @@ impl Device for Captions {
     fn finish(&mut self) -> Result<()> {
         Ok(())
     }
-    fn clear(&mut self) -> Result<()> {
-        Ok(())
+    fn clear(&mut self) -> Result<usize> {
+        Ok(0)
     }
     fn pending_samples(&self) -> usize {
         0

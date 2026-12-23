@@ -175,6 +175,8 @@ int main(void) {
             [host.lock unlock];
             require(host, played > 0, "positive control: no actual playback acknowledgments");
 
+            // Not a whole number of buffers: the one that is playing counts in part.
+            AVAudioFramePosition playing = [host playerTime];
             uint64_t nextEpoch = CFSwapInt64HostToLittle(1);
             NSError *clearError = nil;
             require(host, [host clear:[NSData dataWithBytes:&nextEpoch length:8] error:&clearError], "could not interrupt playback");
@@ -182,13 +184,17 @@ int main(void) {
                 [host.lock lock];
                 NSUInteger obsolete = host.events.count;
                 NSData *cleared = [host.events firstObject];
-                BOOL clearAcknowledged = obsolete == 1 && cleared.length == 13 &&
+                BOOL clearAcknowledged = obsolete == 1 && cleared.length == 21 &&
                     ((const uint8_t *)cleared.bytes)[0] == 5 && readU64(cleared, 5) == 1;
                 [host.events removeAllObjects];
                 BOOL failed = host.failure != nil;
                 [host.lock unlock];
                 require(host, !failed && clearAcknowledged, "clear acknowledgment missing or obsolete playback acknowledgments leaked");
                 require(host, host.queuedSamples == 0, "cancelled samples remain pending");
+                double unplayed = readU64(cleared, 13);
+                fprintf(stderr, "NATIVE_UNPLAYED samples=%.0f expected=%.0f\n", unplayed, 400.0 * 480 - playing);
+                require(host, playing > 0 && fabs(unplayed - (400.0 * 480 - playing)) < 2400,
+                        "the clear reported the wrong unplayed length");
 
                 NSMutableData *nextPayload = [payload mutableCopy];
                 memcpy(nextPayload.mutableBytes, &nextEpoch, 8);

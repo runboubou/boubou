@@ -2517,6 +2517,36 @@ def print_literally():
     console.print = show_literally
 
 
+def trust_heard_position(dispatch):
+    """Drop the runner's own estimate of what still plays once the client tells where playback stopped.
+
+    At the next speech or cancel, the macOS pin would take that estimate off the client's position too.
+    It still needs the estimate if it did not apply that position, or if newer audio plays.
+    Upstream 1.1.0, which the Linux runner pins, keeps every reply whole."""
+    from speech_to_speech.api.openai_realtime.handlers.response import ResponseHandler
+
+    if not hasattr(ResponseHandler, "truncate_unplayed_audio"):
+        return dispatch
+
+    async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
+        await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
+        if raw.get("type") != "conversation.item.truncate":
+            return
+        event = unit.service.parse_client_event(raw)
+        if event is None:
+            return
+        state = unit.service._state(session_id)
+        newest = next((item for item, segments in reversed(state.assistant_audio_segments.items())
+                       if any(segment[1] for segment in segments)), None)
+        # The pin leaves an item that is still in progress to the cancel that follows.
+        in_progress = state.in_response and any(
+            str(pending["item_id"]) == event.item_id for pending in state.pending_text_outputs)
+        if event.item_id == newest and not in_progress:
+            transport.discard_pending_audio()
+
+    return route
+
+
 def wait_for_speech(runner_key, link_key=None, decision_dir=None):
     from speech_to_speech.api.openai_realtime import server, websocket_router
     create_app = server.create_app
@@ -2528,7 +2558,7 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
         return local_module("boubou_decision").Decider(decision_dir, device, gate=gate)
 
     websocket_router._dispatch_client_event = actions.negotiate(
-        websocket_router._dispatch_client_event, load_decider, link=bool(link_key)
+        trust_heard_position(websocket_router._dispatch_client_event), load_decider, link=bool(link_key)
     )
     link_line = None
     if link_key:

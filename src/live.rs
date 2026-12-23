@@ -6,7 +6,7 @@ use crate::{
     Conversation, Output, Terminal,
     audio::{Audio, CaptureFrame, CapturedAudio, Device, Route},
     gaps::{self, Chunks, Hold},
-    link::Game,
+    link::{Game, HEARD},
     modular::{Server, Session},
     next_event, progress,
     talk::{Note, Panel},
@@ -15,7 +15,9 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use crossterm::event::{Event, KeyCode, KeyModifiers};
+use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -86,6 +88,24 @@ impl<'a> Model<'a> {
             Self::Liquid(chat, _) => chat.poll(),
             Self::Modular(_, session) => session.poll(),
         }
+    }
+
+    /// The conversation item that the last speech from `poll` belongs to. Liquid has none.
+    fn item(&self) -> Option<&str> {
+        match self {
+            Self::Liquid(..) => None,
+            Self::Modular(_, session) => session.item(),
+        }
+    }
+
+    /// Tells the runner where the speaker stopped. It has to know of the cancel before.
+    fn stopped(&mut self, heard: Vec<Value>) -> Result<()> {
+        if let Self::Modular(_, session) = self {
+            for event in heard {
+                session.send_event(event)?;
+            }
+        }
+        Ok(())
     }
 
     /// A local turn ended. Liquid sends it once the speaker is idle. The runner answers a held
@@ -206,10 +226,14 @@ impl Input {
 const PLAYBACK_AHEAD: usize = 5 * 24_000;
 /// Native playback is acknowledged per buffer. Refill before the speaker runs dry.
 const PLAYBACK_CHUNK: usize = 2_400;
+/// The macOS runner forgets the audio of older items too.
+const ITEMS_KEPT: usize = 32;
 
 pub(crate) struct Speaker {
     /// Speech that the device has no room for yet. `None` is the end of a reply.
     chunks: Chunks,
+    /// The conversation items of the latest speech, each with its samples so far.
+    items: VecDeque<(String, usize)>,
     hold: Hold,
     offset: usize,
     scheduled: usize,
@@ -220,6 +244,7 @@ impl Speaker {
     pub(crate) fn new() -> Self {
         Self {
             chunks: Chunks::new(),
+            items: VecDeque::new(),
             hold: Hold::default(),
             offset: 0,
             scheduled: 0,
@@ -231,7 +256,16 @@ impl Speaker {
         self.chunks.iter().any(Option::is_some) || audio.pending_samples() > 0
     }
 
-    pub(crate) fn push(&mut self, pcm: Vec<i16>) {
+    pub(crate) fn push(&mut self, pcm: Vec<i16>, item: Option<&str>) {
+        if let Some(item) = item {
+            if self.items.back().is_none_or(|(last, _)| last != item) {
+                if self.items.len() == ITEMS_KEPT {
+                    self.items.pop_front();
+                }
+                self.items.push_back((item.to_owned(), 0));
+            }
+            self.items.back_mut().expect("the item of this speech").1 += pcm.len();
+        }
         self.chunks.push_back(Some(pcm));
     }
 
@@ -243,16 +277,38 @@ impl Speaker {
     /// Drops what the device has no room for yet.
     pub(crate) fn forget(&mut self) {
         self.chunks.clear();
+        self.items.clear();
         self.hold = Hold::default();
         self.offset = 0;
     }
 
-    pub(crate) fn clear(&mut self, audio: &mut dyn Device, panel: &mut Panel) -> Result<()> {
+    /// Stops the speech. Returns what the runner has to know about it, once it knows of the cancel:
+    /// how much of each item that did not play whole was heard. No item means that all was.
+    pub(crate) fn clear(
+        &mut self,
+        audio: &mut dyn Device,
+        panel: &mut Panel,
+    ) -> Result<Vec<Value>> {
+        let waiting = self.chunks.iter().flatten().map(Vec::len).sum::<usize>() - self.offset;
+        let items = std::mem::take(&mut self.items);
         self.forget();
-        audio.clear()?;
+        let mut unplayed = waiting + audio.clear()?;
         gaps::report(|| audio.take_stats());
         panel.silenced();
-        Ok(())
+        let mut heard = Vec::new();
+        for (item, samples) in items.into_iter().rev() {
+            if unplayed == 0 {
+                break;
+            }
+            let cut = samples.min(unplayed);
+            unplayed -= cut;
+            heard.push(json!({
+                "type": "conversation.item.truncate", "event_id": HEARD, "item_id": item,
+                "content_index": 0, "audio_end_ms": (samples - cut) / 24
+            }));
+        }
+        heard.reverse();
+        Ok(heard)
     }
 
     pub(crate) fn refill(
@@ -496,8 +552,9 @@ fn take_turns(
                         "pause.key",
                         format_args!("queued_samples={}", audio.pending_samples()),
                     );
-                    speaker.clear(audio, panel)?;
+                    let heard = speaker.clear(audio, panel)?;
                     model.pause()?;
+                    model.stopped(heard)?;
                     input = Input::new(manual);
                     trace("pause.latched", format_args!(""));
                     panel.note(Note::Paused);
@@ -584,8 +641,11 @@ fn take_turns(
                 }
                 Output::Heard(text) => panel.heard(&text),
                 Output::Text(text) => panel.reply(label, &text),
-                Output::Audio(pcm) => speaker.push(pcm),
-                Output::SpeechStarted if speaker.playing(audio) => speaker.clear(audio, panel)?,
+                Output::Audio(pcm) => speaker.push(pcm, model.item()),
+                Output::SpeechStarted if speaker.playing(audio) => {
+                    let heard = speaker.clear(audio, panel)?;
+                    model.stopped(heard)?;
+                }
                 Output::Done => {
                     panel.reply_done();
                     speaker.finish();
@@ -651,7 +711,8 @@ fn begin_turn(
     }
     let playing = speaker.playing(audio);
     if model.interrupt(playing)? || playing {
-        speaker.clear(audio, panel)?;
+        let heard = speaker.clear(audio, panel)?;
+        model.stopped(heard)?;
         panel.note(Note::Interrupted);
     }
     panel.reply_close();

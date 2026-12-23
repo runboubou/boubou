@@ -5,6 +5,7 @@
 use crate::{
     Output,
     audio::CaptureFrame,
+    link::HEARD,
     live,
     voice::{FRAME, MAX_TURN_SAMPLES, Segment},
 };
@@ -668,6 +669,8 @@ pub(crate) struct Session {
     response: Option<String>,
     /// A reply the user talked over. Its late audio and text are discarded.
     muted: Option<String>,
+    /// The conversation item of the last speech that `poll` returned.
+    item: Option<String>,
     /// Turns end when the held audio does, not when the runner hears a pause.
     push_to_talk: bool,
     /// The key is held. A reply created now answers an earlier turn, which key-down cancelled.
@@ -714,6 +717,7 @@ impl Session {
             outgoing: Vec::new(),
             response: None,
             muted: None,
+            item: None,
             push_to_talk,
             held: false,
         })
@@ -799,6 +803,10 @@ impl Session {
         Ok(true)
     }
 
+    pub(crate) fn item(&self) -> Option<&str> {
+        self.item.as_deref()
+    }
+
     pub(crate) fn poll(&mut self) -> Result<Option<Output>> {
         let Some(event) = self.read()? else {
             return Ok(None);
@@ -812,6 +820,8 @@ impl Session {
             .or_else(|| event["response"]["id"].as_str());
         let muted = id.is_some() && id == self.muted.as_deref();
         Ok(match event["type"].as_str().unwrap_or_default() {
+            // The runner keeps its own estimate of what was heard.
+            "error" if event["error"]["event_id"] == HEARD => None,
             "error" => bail!(ReplyFailed(format!(
                 "Modular runtime: {}",
                 event["error"]["message"]
@@ -844,6 +854,7 @@ impl Session {
                     bytes.len() % 2 == 0,
                     "The modular runtime returned an incomplete PCM16 sample"
                 );
+                self.item = event["item_id"].as_str().map(str::to_owned);
                 let pcm = bytes.as_chunks::<2>().0.iter().copied();
                 Some(Output::Audio(pcm.map(i16::from_le_bytes).collect()))
             }
@@ -1828,6 +1839,138 @@ time.sleep(20)
             "Cancel is sent once per reply"
         );
         assert_eq!(next(&mut session), Output::Audio(vec![3]));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_stop_tells_the_runner_what_was_heard_after_any_cancel() {
+        use crate::{audio::Device, gaps::Stats, live::Intent, talk::Panel};
+        use std::sync::atomic::AtomicUsize;
+
+        /// Plays the first 100 ms and no more. The runner and the controls see how far it is.
+        struct Slow {
+            queued: usize,
+            got: Arc<AtomicUsize>,
+        }
+        impl Device for Slow {
+            fn enqueue(&mut self, pcm: &[i16]) -> Result<()> {
+                self.queued += pcm.len();
+                self.got.fetch_max(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<()> {
+                self.got.store(2, Ordering::SeqCst);
+                Ok(())
+            }
+            fn clear(&mut self) -> Result<usize> {
+                let unplayed = self.pending_samples();
+                self.queued = 0;
+                Ok(unplayed)
+            }
+            fn pending_samples(&self) -> usize {
+                self.queued.saturating_sub(2_400)
+            }
+            fn take_stats(&mut self) -> Option<Stats> {
+                None
+            }
+            fn check_error(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        /// Gives one intent once the device got the speech, or its end.
+        struct Once(Option<Intent>, usize, Arc<AtomicUsize>);
+        impl live::Controls for Once {
+            fn next(&mut self, _: &mut Panel) -> Result<Option<Intent>> {
+                Ok(self.0.take_if(|_| self.2.load(Ordering::SeqCst) >= self.1))
+            }
+        }
+
+        let mut server = Server {
+            address: (Ipv4Addr::LOCALHOST, 0).into(),
+            channel: None,
+            child: Command::new("sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+            output: Arc::default(),
+            readers: Vec::new(),
+            stopped: false,
+            stuck: Arc::default(),
+        };
+        // Esc, Enter to talk, and speech that the runner heard itself.
+        for intent in [Some(Intent::Pause), Some(Intent::Talk), None] {
+            for done in [false, true] {
+                let got = Arc::new(AtomicUsize::new(0));
+                let stopped = Arc::new(AtomicBool::new(false));
+                let (seen, stop, wait) = (got.clone(), stopped.clone(), 1 + usize::from(done));
+                let (mut session, runner) = session(move |socket| {
+                    let mut speech = audio("r1", &[1; 4_800]);
+                    speech["item_id"] = json!("said");
+                    send(
+                        socket,
+                        json!({"type":"response.created","response":{"id":"r1"}}),
+                    );
+                    send(socket, speech);
+                    if done {
+                        send(
+                            socket,
+                            json!({"type":"response.done","response":{"id":"r1","status":"completed"}}),
+                        );
+                    }
+                    if intent.is_none() {
+                        while seen.load(Ordering::SeqCst) < wait {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        send(socket, json!({"type":"input_audio_buffer.speech_started"}));
+                    }
+                    let mut events = Vec::new();
+                    while events.last() != Some(&json!("conversation.item.truncate")) {
+                        let event = receive(socket);
+                        if event["type"] == "conversation.item.truncate" {
+                            assert_eq!(event["item_id"], "said");
+                            assert_eq!(event["audio_end_ms"], 100);
+                        }
+                        events.push(event["type"].clone());
+                    }
+                    stop.store(true, Ordering::SeqCst);
+                    // The runner cancels a reply itself when it hears speech.
+                    let expected: &[&str] = if done || intent.is_none() {
+                        &["conversation.item.truncate"]
+                    } else {
+                        &["response.cancel", "conversation.item.truncate"]
+                    };
+                    assert_eq!(events, expected, "{intent:?} {done}");
+                    while socket.read().is_ok() {}
+                });
+                let (_frames, captured) = std::sync::mpsc::channel();
+                live::drive(
+                    live::Model::Modular(&mut server, &mut session),
+                    &mut Slow {
+                        queued: 0,
+                        got: got.clone(),
+                    },
+                    &captured,
+                    &stopped,
+                    intent == Some(Intent::Talk),
+                    None,
+                    &mut Once(intent, wait, got),
+                )
+                .unwrap();
+                drop(session);
+                runner.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_position_does_not_end_the_conversation() {
+        let (mut session, server) = session(|socket| {
+            let refused = json!({"message":"No such item.","event_id":HEARD});
+            send(socket, json!({"type":"error","error":refused}));
+            send(socket, heard("Go on."));
+        });
+        assert_eq!(next(&mut session), Output::Heard("Go on.".into()));
         server.join().unwrap();
     }
 
