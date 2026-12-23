@@ -1166,8 +1166,37 @@ def order_replies(unit, link_line=None):
     return local
 
 
+def _number(value):
+    """The number that the runner's parser reads from a JSON value, or None. A boolean is not a number."""
+    if isinstance(value, str):
+        for parse in (int, float):
+            try:
+                return parse(value)
+            except ValueError:
+                pass
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _within(low, high=float("inf"), whole=False):
+    def accepts(value):
+        number = _number(value)
+        return number is not None and low <= number <= high and (not whole or number % 1 == 0)
+    return accepts
+
+
+# Settings checked before the runner parses an event: the full path, the test and what it accepts.
+# An absent or null setting always passes.
+SETTING_RULES = (
+    ("session.audio.input.turn_detection.threshold", _within(0, 1), "a number from 0 to 1"),
+    ("session.audio.input.turn_detection.silence_duration_ms", _within(0, whole=True),
+     "a whole number of at least 0"),
+    ("session.audio.input.turn_detection.prefix_padding_ms", _within(0, 30000, whole=True),
+     "a whole number from 0 to 30000"),
+)
+
+
 def keep_startup_voice(dispatch):
-    """Reject public voice choices before the runner merges settings or queues a reply."""
+    """Reject public voice choices and invalid settings before the runner merges settings or queues a reply."""
     def voice_field(raw):
         kind = raw.get("type")
         if kind not in ("session.update", "response.create"):
@@ -1183,12 +1212,29 @@ def keep_startup_voice(dispatch):
         if settings.get("voice") is not None:
             return field + ".voice"
 
+    def invalid_setting(raw):
+        settings = raw.get("session")
+        if (raw.get("type") != "session.update" or not isinstance(settings, dict)
+                or settings.get("type") == "transcription"):
+            return None
+        for param, accepts, expected in SETTING_RULES:
+            value = raw
+            for key in param.split("."):
+                value = value.get(key) if isinstance(value, dict) else None
+            if value is not None and not accepts(value):
+                return param, expected
+
     async def route(unit, session_id, raw, transport, *, transport_kind="websocket"):
-        param = voice_field(raw) if transport_kind == "websocket" else None
-        if param is None:
+        public = transport_kind == "websocket"
+        if public and (param := voice_field(raw)):
+            code, message = "unsupported_parameter", "Omit the voice field to use the startup voice."
+        elif public and (invalid := invalid_setting(raw)):
+            param, expected = invalid
+            code, message = "invalid_value", f"{param} must be {expected}."
+        else:
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
-        event = unit.service.make_error("Omit the voice field to use the startup voice.", "invalid_request_error")
-        event.error.code, event.error.param = "unsupported_parameter", param
+        event = unit.service.make_error(message, "invalid_request_error")
+        event.error.code, event.error.param = code, param
         if isinstance(raw.get("event_id"), str):
             event.error.event_id = raw["event_id"]
         await transport.send_events([event])

@@ -167,6 +167,54 @@ async def push_to_talk():
     assert runner.vad.iterator.min_silence_samples == 16000 * 30
 
 
+def detection(settings):
+    return {"type": "session.update", "session": {"type": "realtime", "audio": {"input": {
+        "turn_detection": settings if settings is None else {"type": "server_vad", **settings}}}}}
+
+
+async def detection_refusals(voice):
+    """A setting outside its range refuses the whole event and leaves the session as it was."""
+    runner = Runner()
+    config = runner.service._state(runner.session).runtime_config
+    route = voice["keep_startup_voice"](websocket_router._dispatch_client_event)
+
+    async def update(settings, **session):
+        event = dict(detection(settings), event_id="client")
+        event["session"].update(session)
+        runner.transport.send_events.reset_mock()
+        await route(runner.unit, runner.session, event, runner.transport)
+        (sent,), = (call.args[0] for call in runner.transport.send_events.await_args_list)
+        return sent
+
+    assert (await update({"threshold": 0.3, "silence_duration_ms": 700, "prefix_padding_ms": 900})).type == \
+        "session.updated"
+    before = config.session.model_dump()
+    whole = -1, 0.5, "0.5", "-1", True, False, "nan", float("inf"), "x", [], {}
+    for field, expected, values in (
+            ("threshold", "a number from 0 to 1", (-1, -0.01, 1.01, "2", True, False, float("nan"), "nan", "x", [])),
+            ("silence_duration_ms", "a whole number of at least 0", whole),
+            ("prefix_padding_ms", "a whole number from 0 to 30000", (*whole, 30001))):
+        path = "session.audio.input.turn_detection." + field
+        for value in values:
+            sent = await update({field: value, "create_response": False}, instructions="Changed.")
+            assert sent.type == "error", (field, value, sent)
+            assert (sent.error.type, sent.error.code, sent.error.param, sent.error.event_id, sent.error.message) == (
+                "invalid_request_error", "invalid_value", path, "client", f"{path} must be {expected}."), sent
+            assert config.session.model_dump() == before, (field, value)
+    assert (await update({"threshold": -1}, voice="Luna")).error.code == "unsupported_parameter"
+    assert (await update({"threshold": -1}, type="transcription")).error.type == "invalid_session_type"
+
+    for settings in ({"threshold": 0, "silence_duration_ms": 0, "prefix_padding_ms": 0},
+                     {"threshold": 1, "silence_duration_ms": 10 ** 30, "prefix_padding_ms": 30000},
+                     {"threshold": "0.5", "silence_duration_ms": "700", "prefix_padding_ms": 900.0},
+                     dict.fromkeys(("threshold", "silence_duration_ms", "prefix_padding_ms"))):
+        sent = await update(settings)
+        assert sent.type == "session.updated", sent
+        stored = sent.session.audio.input.turn_detection
+        for field, value in settings.items():
+            assert getattr(stored, field) == {"0.5": 0.5, "700": 700}.get(value, value), (field, stored)
+
+
 async def link_holds():
     """Delay VAD until two spoken holds and an intervening silent tap have all ended."""
     runner = Runner()
@@ -2645,6 +2693,7 @@ if __name__ == "__main__":
     for soft_ended in (False, True):
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
+    asyncio.run(detection_refusals(voice))
     asyncio.run(manual_turns(voice))
     asyncio.run(mode_updates_only_on_change())
     asyncio.run(manual_filter_and_unregistered_session())
