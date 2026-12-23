@@ -423,7 +423,7 @@ def parakeet_folder(root):
 
 def give_back_load_memory():
     """Return the more than 2 GiB that a finished Parakeet load freed, but glibc would keep, to the system."""
-    # Lower malloc thresholds do so too, but make recognition about 1.5 times as slow.
+    # Lower malloc thresholds do so too, but make recognition on a CPU about 1.5 times as slow.
     # Other C libraries lack this call.
     with suppress(AttributeError):
         ctypes.CDLL(None).malloc_trim(0)
