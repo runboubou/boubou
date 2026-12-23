@@ -24,7 +24,6 @@ import numpy as np
 import soundfile
 from rich.color import ColorSystem
 from speech_to_speech.api.openai_realtime import server
-from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 from speech_to_speech.pipeline import AUDIO_RESPONSE_DONE, CancelScope, EndOfResponse, TTSInput
 from speech_to_speech.pipeline.console import console
 from speech_to_speech.pipeline.events import ResponseFailedEvent
@@ -192,13 +191,12 @@ def failed(received, status=500, code="inference_failed"):
     assert error["param"] is None and error["message"] and "PRIVATE" not in str(body)
 
 
+@patch("speech_to_speech.TTS.qwen3_tts_handler.PIPELINE_SR", 24000)  # As speak_at_24k() sets it.
 async def check_failures(voice, post, unit, name):
     """Run the pinned worker, including Qwen's own exception handling and end marker."""
     calls = []
     samples = np.full(128, 4096, dtype="<i2")
-    converter = StreamingPcm16Resampler(16000, 24000)
-    prefix = converter.push(samples.tobytes())
-    complete = prefix + converter.flush()
+    complete = samples.tobytes()
 
     def generate(text, speaker, **options):
         calls.append((text, speaker))
@@ -206,7 +204,7 @@ async def check_failures(voice, post, unit, name):
             raise RuntimeError("PRIVATE model error")
         if text == "Empty this time.":
             return
-        yield samples.astype(np.float32) / 32768, 16000, None
+        yield samples.astype(np.float32) / 32768, 24000, None
         if text == "Partial this time.":
             raise RuntimeError("PRIVATE model error")
 
@@ -233,7 +231,7 @@ async def check_failures(voice, post, unit, name):
                         assert "PRIVATE" not in str(error)
                     head, body = received.get_nowait(), received.get_nowait()
                     assert head["status"] == 200 and dict(head["headers"])[b"boubou-voice"] == name.lower().encode()
-                    assert body["body"] == prefix and body["more_body"] and received.empty()
+                    assert body["body"] == complete and body["more_body"] and received.empty()
                 else:
                     await task
                     failed(received)
@@ -845,8 +843,7 @@ async def check(handler, names, folder, language):
     assert voice.queue_in.empty()
 
     first, last = np.arange(161, dtype="<i2"), np.arange(-162, 0, dtype="<i2").tobytes()
-    converter = StreamingPcm16Resampler(16000, 24000)
-    expected = converter.push(first.tobytes() + last) + converter.flush()
+    expected = first.tobytes() + last
     if named_voices:
         # A reading must stay on the same built-in speaker across changes to the folder.
         def rename():

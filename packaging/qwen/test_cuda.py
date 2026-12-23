@@ -3117,9 +3117,13 @@ class Context(Fixture):
         from queue import Queue
         from threading import Event
         import audio_receipts
+        from speech_to_speech.api.openai_realtime.handlers import audio
         from speech_to_speech.arguments_classes.vad_arguments import VADHandlerArguments
         from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 
+        for owner, name in ((audio, "StreamingPcm16Resampler"), (audio.AudioHandler, "encode_audio_chunk")):
+            self.enterContext(patch.object(owner, name, getattr(owner, name)))
+        cuda.voice._send_at_24k()
         detector, tracker, packaged = self.end_input_on_request(), SpeculativeTurnTracker(), VADHandlerArguments()
         self.connect(tracker=tracker)
         self.unit.input_queue = Queue()
