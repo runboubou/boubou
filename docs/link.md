@@ -460,7 +460,7 @@ After the confirmation, BouBou leaves out only that rule in this epoch. The [tok
 
 ### Choose a voice
 
-Name a voice in `voices` under the engine that speaks, which is the part before the colon in `boubou run kokoro:82m`. On Windows it is `pocket-tts`. ASCII letter case does not matter. The voice then speaks every reply, exact line and fallback line of the epoch.
+Name a voice in `voices` under the engine that speaks, which is the part before the colon in `boubou run kokoro:82m`. On Windows it is `pocket-tts`. ASCII letter case does not matter. The voice then speaks every reply, exact line and fallback line of the epoch. Kokoro has an exception, described below.
 
 | Engine | Voices |
 | --- | --- |
@@ -476,10 +476,10 @@ To learn which voice speaks, add `"voice_id":true` to a v2 `hello`. The successf
 "voice_id":"af_bella"
 ```
 
-- Compare it with your request without regard to letter case. Another ID means that BouBou declined the request. The one exception is an internal KittenTTS ID such as `expr-voice-3-f`: a KittenTTS 0.8 model answers with the name, here `luna`.
+- Compare it with your request without regard to letter case. Another ID means that BouBou declined the request.
 - `default` is the model's own voice when BouBou was started without a voice name. Pocket TTS and Qwen3-TTS have a name even then, such as `alba` or `aiden`.
 - `custom` is a voice that BouBou does not name, such as a clone.
-- A model that follows the player's language can use another Kokoro voice for a reply in another language.
+- When the player speaks another language, any Kokoro model can answer in that language's default voice, even if the reply is in English. `voice_id` stays the same.
 - If the field is missing, the host is older. It passes any name on to the engine, which can ignore it.
 
 ## Realtime mapping

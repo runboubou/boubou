@@ -4250,6 +4250,16 @@ while True:
         assert!(others.contains(&("expr-voice-3-f", "Luna".into())));
         let others = voices("kitten-tts:mini-0.1", None, None, "").others;
         assert!(others.contains(&("Luna", "expr-voice-3-f".into())));
+        // The app gets back the name it used, also for the voice that already speaks.
+        for id in [kitten, "kitten-tts:mini-0.1"] {
+            for startup in [None, Some("Luna")] {
+                let voices = voices(id, startup, None, "");
+                for asked in ["Luna", "EXPR-voice-3-f"] {
+                    let speaking = voices.speaking(Some(&asked.into()));
+                    assert_eq!(speaking, asked.to_lowercase(), "{id} {startup:?}");
+                }
+            }
+        }
         fs::remove_dir_all(cache).unwrap();
     }
 
