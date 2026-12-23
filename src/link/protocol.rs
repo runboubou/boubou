@@ -1,7 +1,7 @@
 //! Mailbox v1 and v2.
 //! See `docs/link.md` for the contract and `vectors/` for the shared examples.
 
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, ser::CharEscape};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -74,6 +74,19 @@ pub struct Hello {
     pub mic_state: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
+    /// The tokens that a prompt and its reply share. Any value reads, so that the runner can
+    /// answer a bad one with its range.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_budget: Option<Value>,
+}
+
+/// Keeps an explicit null apart from an omitted field.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 impl Hello {
@@ -104,6 +117,7 @@ impl Hello {
             talk_key: None,
             mic_state: None,
             tool_choice: None,
+            context_budget: None,
         }
     }
 }
@@ -167,7 +181,7 @@ impl Offer {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Welcome {
     pub b: String,
@@ -202,6 +216,18 @@ pub struct Welcome {
     pub mic_state: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<bool>,
+    /// Only for an app that sent `context_budget`, once the runner has confirmed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_budget: Option<ContextBudget>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextBudget {
+    /// What each prompt and its reply can use together.
+    pub total_tokens: u64,
+    /// The most that an app can ask for.
+    pub maximum_tokens: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -224,6 +250,25 @@ pub enum Tier {
 pub struct Refusal {
     pub code: Code,
     pub fix: String,
+    /// The refused setting and its range, only with `unsupported_setting`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<u64>,
+}
+
+impl Refusal {
+    pub fn new(code: Code, fix: impl Into<String>) -> Self {
+        Self {
+            code,
+            fix: fix.into(),
+            field: None,
+            minimum: None,
+            maximum: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -235,6 +280,8 @@ pub enum Code {
     UnsupportedModel,
     BelowMinimum,
     TooLong,
+    /// Only for an app that sent the setting.
+    UnsupportedSetting,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -537,6 +584,9 @@ impl Message {
         if object.get("mic").is_some_and(|value| !value.is_object()) {
             return Err("mic must be an object, otherwise omit it".into());
         }
+        if welcome && object.get("context_budget").is_some_and(|v| !v.is_object()) {
+            return Err("confirm context_budget with an object, otherwise omit it".into());
+        }
         // Legacy greetings treat this as an extension.
         if hello && (reader == 1 || v == 1) {
             object.remove("decision_model");
@@ -549,6 +599,7 @@ impl Message {
             object.remove("talk_key");
             object.remove("mic_state");
             object.remove("tool_choice");
+            object.remove("context_budget");
         }
         for key in [
             "decision_turns",
@@ -717,10 +768,27 @@ impl Message {
                     (welcome.decision_turns.is_none()
                         && welcome.app_reply.is_none()
                         && welcome.event_reply.is_none()
-                        && welcome.talk_key.is_none())
+                        && welcome.talk_key.is_none()
+                        && welcome.context_budget.is_none())
                         || self.v == 2 && welcome.error.is_none(),
                     "only a successful v2 welcome can confirm capabilities",
                 )?;
+                rule(
+                    welcome.context_budget.is_none_or(|budget| {
+                        (1..=budget.maximum_tokens).contains(&budget.total_tokens)
+                    }),
+                    "a context budget is between 1 and its maximum",
+                )?;
+                if let Some(error) = &welcome.error {
+                    let refused = error.code == Code::UnsupportedSetting;
+                    rule(
+                        error.field.is_some() == refused
+                            && error.minimum.is_some() == refused
+                            && error.maximum.is_some() == refused
+                            && (self.v == 2 || !refused),
+                        "only a v2 unsupported_setting names a field and its range",
+                    )?;
+                }
                 let ready = [
                     welcome.voice.is_some(),
                     welcome.text.is_some(),

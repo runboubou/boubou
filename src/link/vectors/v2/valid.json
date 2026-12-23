@@ -43,5 +43,10 @@
   {"v": 2, "e": "k3h9x0qa", "s": 12, "t": "delivery", "b": "m2p7r4tz", "turn": "g3", "gen": 2, "say": 10, "status": "interrupted"},
   {"v": 2, "e": "k3h9x0qa", "s": 14, "t": "delivery", "b": "m2p7r4tz", "turn": "g4", "gen": 3, "say": 13, "status": "failed"},
   {"v": 2, "e": "k3h9x0qa", "s": 8, "t": "status", "gen": 1, "ack": 7, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "offered": [{"name": "book", "parameter": "seat", "values": ["aisle"]}]}},
-  {"v": 2, "e": "k3h9x0qa", "s": 8, "t": "status", "gen": 1, "ack": 7, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "offered": []}}
+  {"v": 2, "e": "k3h9x0qa", "s": 8, "t": "status", "gen": 1, "ack": 7, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "offered": []}},
+  {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "context_budget": {"total_tokens": 33002}},
+  {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "context_budget": {}},
+  {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "context_budget": {"total_tokens": null}},
+  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "context_budget": {"total_tokens": 33002, "maximum_tokens": 262144}},
+  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "unsupported_setting", "fix": "Ask for 257 to 32768 tokens.", "field": "context_budget.total_tokens", "minimum": 257, "maximum": 32768}}
 ]

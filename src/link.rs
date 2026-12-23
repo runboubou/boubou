@@ -114,18 +114,15 @@ impl Ready {
 
     /// The runner is still loading. The app keeps its epoch and waits.
     pub fn waiting() -> Self {
-        Self::Refuse(Refusal {
-            code: Code::NotReady,
-            fix: GETTING_READY.into(),
-        })
+        Self::Refuse(Refusal::new(Code::NotReady, GETTING_READY))
     }
 
     /// Liquid models take no tools.
     pub fn liquid() -> Self {
-        Self::Refuse(Refusal {
-            code: Code::UnsupportedModel,
-            fix: "Choose a modular model in BouBou: Liquid models cannot act in a game.".into(),
-        })
+        Self::Refuse(Refusal::new(
+            Code::UnsupportedModel,
+            "Choose a modular model in BouBou: Liquid models cannot act in a game.",
+        ))
     }
 }
 
@@ -399,6 +396,9 @@ fn session_settings(hello: &Hello, engine: &str) -> Value {
     if hello.decision_turns.is_some() {
         session["decision_turns"] = json!(true);
     }
+    if let Some(budget) = &hello.context_budget {
+        session["context_budget"] = budget.clone();
+    }
     session
 }
 
@@ -543,10 +543,10 @@ impl Link {
         };
         // This side reads its version and the one before; the game reads its own and the one before.
         let refusal = if message.v > VERSION + 1 {
-            Some(Refusal {
-                code: Code::UpdateBoubou,
-                fix: "Update BouBou: this version of the game's mod needs a newer one.".into(),
-            })
+            Some(Refusal::new(
+                Code::UpdateBoubou,
+                "Update BouBou: this version of the game's mod needs a newer one.",
+            ))
         } else {
             match &self.ready {
                 Ready::Refuse(refusal) => Some(refusal.clone()),
@@ -569,6 +569,7 @@ impl Link {
             talk_key: None,
             mic_state: None,
             tool_choice: None,
+            context_budget: None,
         };
         let session = if let (
             Ready::Talk {
@@ -676,14 +677,14 @@ impl Link {
             first.text = None;
             first.model = None;
             first.tier = None;
-            first.error = Some(Refusal {
-                code: Code::NotReady,
-                fix: if inherited {
-                    "BouBou restarted. Start a new epoch.".into()
+            first.error = Some(Refusal::new(
+                Code::NotReady,
+                if inherited {
+                    "BouBou restarted. Start a new epoch."
                 } else {
-                    "Wait for BouBou to finish setting up the session.".into()
+                    "Wait for BouBou to finish setting up the session."
                 },
-            });
+            ));
         }
         epoch.queue(Body::Welcome(first));
         self.epoch = Some(epoch);
@@ -935,6 +936,17 @@ impl Link {
                 // only the conversation, so the app can still talk.
                 epoch.hello.decision_turns = None;
             }
+            if epoch.runner_session.is_none()
+                && let Some(asked) = &epoch.hello.context_budget
+                && let Ok(budget) = serde_json::from_value::<ContextBudget>(
+                    event["context_budget_confirmed"].clone(),
+                )
+                && asked
+                    .get("total_tokens")
+                    .is_none_or(|total| *total == budget.total_tokens)
+            {
+                epoch.welcome.context_budget = Some(budget);
+            }
             if epoch.hello.app_reply.is_some() {
                 let detection = &session["audio"]["input"]["turn_detection"];
                 let required = reviewed_detection();
@@ -971,6 +983,8 @@ impl Link {
             let kind = epoch.acknowledge(index, now).kind;
             if kind == Write::Decision {
                 epoch.confirm(DecisionStatus::Unavailable);
+            } else if kind == Write::Session && epoch.refuse_budget(&event["error"], out) {
+                // The next tick ends the session. The app can start a new epoch.
             } else if kind != Write::DiscardedCall
                 || event["error"]["type"] != "invalid_conversation_item"
             {
@@ -1130,6 +1144,45 @@ impl Epoch {
         (welcome.voice, welcome.text) = (Some(*voice), Some(true));
         (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
         self.write(Write::Session, session, out, now);
+    }
+
+    /// Refuses the epoch if the runner's error is about its context budget, and says which
+    /// values the runner takes.
+    fn refuse_budget(&mut self, error: &Value, out: &mut Out) -> bool {
+        let (Some(_), Some(minimum), Some(maximum)) = (
+            &self.hello.context_budget,
+            error["minimum"].as_u64(),
+            error["maximum"].as_u64(),
+        ) else {
+            return false;
+        };
+        if error["param"] != "session.context_budget.total_tokens" {
+            return false;
+        }
+        let fix = format!(
+            "The game's mod must ask for a context budget of {minimum} to {maximum} tokens."
+        );
+        out.note(format!("Epoch {} refused: {fix}", self.e));
+        out.shown.push(Shown::Note(format!(
+            "Cannot link with {} {}. {fix}",
+            self.hello.game, self.hello.game_version
+        )));
+        self.talking = false;
+        self.promoting = false;
+        self.receipts.clear();
+        self.welcome = Welcome {
+            b: self.welcome.b.clone(),
+            boubou: self.welcome.boubou.clone(),
+            error: Some(Refusal {
+                field: Some("context_budget.total_tokens".into()),
+                minimum: Some(minimum),
+                maximum: Some(maximum),
+                ..Refusal::new(Code::UnsupportedSetting, fix)
+            }),
+            ..Welcome::default()
+        };
+        self.queue(Body::Welcome(self.welcome.clone()));
+        true
     }
 
     fn configuring(&self) -> bool {
