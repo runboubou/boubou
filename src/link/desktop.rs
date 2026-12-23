@@ -11,9 +11,60 @@ pub(super) mod key;
 #[cfg(any(windows, test))]
 pub(super) const KEPT: Duration = Duration::from_secs(120);
 
+/// Once a second, looks for mailboxes and appends a game for each new one. No game is ever removed
+/// or moved, so an index stays valid. A mailbox that cannot be opened is tried again the next time.
+///
+/// Two games never have the same real folder. One that no longer has a mailbox of its own, because
+/// it is gone or its app was renamed, waits without one until it is found again. A conversation
+/// keeps its folder until it ends.
+pub(crate) fn find_games(mailboxes: &mut Mailboxes, games: &mut Vec<Game>) {
+    let now = Instant::now();
+    if !mailboxes.due(now) {
+        return;
+    }
+    for note in mailboxes.look(now) {
+        crate::trace("link", format_args!("{note:?}"));
+    }
+    let mut keepers: Vec<_> = (games.iter().enumerate())
+        .filter(|(_, game)| game.keeps_mailbox(now) || game.writer.pending())
+        .filter_map(|(index, game)| {
+            let folder = game.mailboxes.folders().next()?;
+            let real = folder.canonicalize().unwrap_or_else(|_| folder.into());
+            // A folder that became a link to another yields to the game that is there.
+            Some((real != folder, index, real))
+        })
+        .collect();
+    keepers.sort();
+    let mut taken = HashSet::new();
+    let mut watching = vec![false; games.len()];
+    for (_, index, real) in keepers {
+        watching[index] = taken.insert(real);
+    }
+    for (folder, app_id) in mailboxes.found() {
+        if !taken.insert(folder.into()) {
+            continue;
+        }
+        let known = (games.iter()).position(|game| game.mailboxes.is_one(folder, app_id));
+        if let Some(index) = known {
+            watching[index] = true;
+        } else if app_id.is_none() || games.len() < finder::LISTED {
+            let mailbox = Mailboxes::one(folder.into(), app_id.map(Into::into));
+            if let Ok(game) = Game::new(mailbox, Ready::waiting()) {
+                games.push(game);
+                watching.push(true);
+            }
+        }
+    }
+    for (game, watching) in games.iter_mut().zip(watching) {
+        game.watch(watching);
+    }
+}
+
 #[cfg(any(windows, test))]
 pub(crate) struct DesktopGroup {
-    games: Vec<Game>,
+    pub(super) mailboxes: Mailboxes,
+    /// Only `find_games` adds to them.
+    pub(super) games: Vec<Game>,
     /// The game that gets the runner, its epoch, and whether that has answered a ready welcome.
     selected: Option<(usize, String, bool)>,
     /// While no game is selected: the last one, and until when the runner waits for it.
@@ -27,36 +78,28 @@ pub(crate) struct DesktopGroup {
 #[cfg(any(windows, test))]
 impl DesktopGroup {
     pub(crate) fn new(
-        folders: Vec<PathBuf>,
+        mailboxes: impl Into<Mailboxes>,
         running: impl FnMut(&str) -> bool + Send + 'static,
-    ) -> Result<Self> {
-        let mut unique = Vec::new();
-        for folder in folders {
-            let folder = folder.canonicalize().unwrap_or(folder);
-            if !unique.contains(&folder) {
-                unique.push(folder);
-            }
-        }
-        Ok(Self {
-            games: unique
-                .into_iter()
-                .map(Game::waiting)
-                .collect::<Result<_>>()?,
+    ) -> Self {
+        Self {
+            mailboxes: mailboxes.into(),
+            games: Vec::new(),
             selected: None,
             kept: None,
             seen: Default::default(),
             running: Box::new(running),
-        })
+        }
     }
 
     pub(crate) fn poll<T>(
         &mut self,
         mut tick: impl FnMut(&mut Game, Option<&str>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        find_games(&mut self.mailboxes, &mut self.games);
         if let Some((index, epoch, _)) = &self.selected {
             let link = &mut self.games[*index].link;
             if let Some(current) = link.epoch.as_ref().filter(|current| current.e == *epoch) {
-                let game = &current.hello.game;
+                let game = known_as(&link.app_id, &current.hello);
                 if self.seen.0 != *epoch {
                     self.seen = (epoch.clone(), (self.running)(game));
                 }
@@ -121,11 +164,12 @@ impl DesktopGroup {
         self.selected_lease().is_some() || self.games.iter().any(|game| game.reserved().is_some())
     }
 
-    /// The app that has answered its welcome, until its conversation ends.
+    /// The name to look up of the app that has answered its welcome, until its conversation ends.
     pub(crate) fn connected(&self) -> Option<&str> {
         let (index, _, answered) = self.selected.as_ref()?;
-        let epoch = self.games[*index].link.epoch.as_ref()?;
-        answered.then_some(&epoch.hello.game)
+        let link = &self.games[*index].link;
+        let epoch = link.epoch.as_ref()?;
+        answered.then(|| known_as(&link.app_id, &epoch.hello))
     }
 
     #[cfg(windows)]
@@ -150,8 +194,12 @@ impl DesktopGroup {
 }
 
 impl Game {
-    pub(crate) fn waiting(folder: PathBuf) -> Result<Self> {
-        Self::new(vec![folder], Ready::waiting())
+    /// Whether this game has its folder. Without it, it reads and writes nothing.
+    fn watch(&mut self, watching: bool) {
+        self.watching = watching;
+        if !watching && self.mailbox.take().is_some() {
+            self.link.close("its folder is gone or has another name");
+        }
     }
 
     /// Takes back an action that is still on its way, since nothing would hear its result.
@@ -221,7 +269,7 @@ impl Game {
         if current.version == 2 && current.hello.decision_model == Some(DecisionRequest::Enabled) {
             current.decision_gate = DecisionGate::WaitingForFiles;
         }
-        let offered = voice(&current.hello.game);
+        let offered = voice(known_as(&self.link.app_id, &current.hello));
         let voice = offered && current.version == 2 && current.hello.talk_key == Some(true);
         current.promote(&Ready::t1(voice), &mut self.link.out, Instant::now());
         current.confirm_talk_key(voice);
@@ -265,8 +313,9 @@ impl Game {
     /// keep the answer. `None` if the app's welcome offers no voice.
     #[cfg(any(windows, test))]
     pub(crate) fn talk_until(&self) -> Option<(&str, Instant)> {
-        let app = self.connected_app()?;
+        self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
+        let app = known_as(&self.link.app_id, &epoch.hello);
         let status = epoch.game.as_ref()?;
         epoch
             .key_eligible(Instant::now())

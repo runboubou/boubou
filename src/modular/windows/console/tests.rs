@@ -925,7 +925,7 @@ fn a_runner_that_ended_while_no_game_was_linked_is_released() {
     static OFF: AtomicBool = AtomicBool::new(false);
     static MENU: Mutex<Option<Status>> = Mutex::new(None);
     let mut games = game::Games::Desktop {
-        group: DesktopGroup::new(Vec::new(), |_| true).unwrap(),
+        group: Box::new(DesktopGroup::new(Vec::new(), |_| true)),
         lease: None,
         stop: Default::default(),
         actions: &mut Actions::new(Default::default(), &OFF, &OFF, &MENU),

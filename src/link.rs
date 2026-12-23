@@ -385,6 +385,12 @@ fn linked_note(hello: &Hello) -> String {
     )
 }
 
+/// The name that says which game this is. An app in the shared folder has an ID instead, which must
+/// not match the name of a game, so it gets the one name that no `hello` can have.
+fn known_as<'a>(app_id: &Option<String>, hello: &'a Hello) -> &'a str {
+    if app_id.is_none() { &hello.game } else { "" }
+}
+
 fn session_settings(hello: &Hello, engine: &str) -> Value {
     let mut session = json!({
         "type": "realtime",
@@ -832,7 +838,7 @@ impl Link {
         };
         let patience = if self.ended { STALE } else { SILENT };
         if now.duration_since(epoch.heard) > patience {
-            self.quiet = Some(epoch.hello.game.clone());
+            self.quiet = Some(known_as(&self.app_id, &epoch.hello).into());
             return self.close("the game stopped sending its status");
         }
         if epoch.talking {
@@ -2961,6 +2967,11 @@ fn without(text: &str, home: &Path) -> String {
     out + &text[from..]
 }
 
+/// A new `Game::runner_key`, also for a runner that starts before there is a game.
+pub(crate) fn runner_key() -> Result<String> {
+    token::<16>()
+}
+
 #[cfg(unix)]
 fn token<const N: usize>() -> Result<String> {
     let mut bytes = [0; N];
@@ -2971,7 +2982,7 @@ fn token<const N: usize>() -> Result<String> {
 /// The places a game keeps its mailbox: under the home folder, each game folder of
 /// `mailboxes.json` with its own mailbox paths, then each of `given` with all of those paths and
 /// by itself. A place found twice is listed once.
-pub(crate) fn folders(given: Vec<PathBuf>) -> Vec<PathBuf> {
+fn folders(given: Vec<PathBuf>) -> Vec<PathBuf> {
     places(include_str!("link/mailboxes.json"), dirs::home_dir(), given)
 }
 
@@ -3021,6 +3032,8 @@ pub(crate) trait Host {
 /// conversation, with push to talk.
 pub(crate) struct Game {
     mailboxes: Mailboxes,
+    /// Only a desktop app can take its folder away.
+    watching: bool,
     link: Link,
     /// A launcher secret, separate from the boot token the game sees.
     pub(crate) runner_key: String,
@@ -3041,8 +3054,9 @@ impl Game {
         )));
         Ok(Self {
             mailboxes,
+            watching: true,
             link,
-            runner_key: token::<16>()?,
+            runner_key: runner_key()?,
             mailbox: None,
             writer: Writer::start(writer::attempt)?,
             beat: Instant::now(),
@@ -3094,7 +3108,7 @@ impl Game {
         let Some(before) = epoch.welcome.voice else {
             return;
         };
-        let offered = voice(&epoch.hello.game);
+        let offered = voice(known_as(&self.link.app_id, &epoch.hello));
         let desktop = desktop || epoch.guarded_promotion;
         // The runner reads nothing while it loads the decision model, so nobody would hear speech.
         // The first setup needs no word of this: its welcome waits until the runner has answered.
@@ -3325,6 +3339,7 @@ impl Game {
         let newest = self
             .mailboxes
             .folders()
+            .filter(|_| self.watching)
             .filter_map(|folder| {
                 let changed = fs::metadata(folder.join("to_boubou.txt"))
                     .ok()?

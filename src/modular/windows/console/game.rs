@@ -15,7 +15,7 @@ pub(in crate::windows) enum Games<'a> {
     None,
     Single(Box<Game>),
     Desktop {
-        group: DesktopGroup,
+        group: Box<DesktopGroup>,
         lease: Option<std::path::PathBuf>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         actions: &'a mut Actions,

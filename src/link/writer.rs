@@ -256,7 +256,7 @@ impl Writer {
     }
 
     /// Whether the latest snapshot has yet to reach the game.
-    #[cfg(any(windows, test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(super) fn pending(&self) -> bool {
         let state = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.wanted.is_some() && !state.delivered

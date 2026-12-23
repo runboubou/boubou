@@ -1,5 +1,5 @@
 //! Apps that make their own folder in `~/.boubou/apps`, under a home folder of the test's own.
-use super::*;
+use super::{desktop::DesktopGroup, *};
 
 const READER: &str = "com.example.reader";
 
@@ -439,4 +439,401 @@ fn a_huge_shared_folder_is_read_and_watched_only_in_part() {
         mailboxes.look(Instant::now() + HEARTBEAT);
     }
     assert_eq!(mailboxes.folders().count(), 256);
+}
+
+/// A pass of the desktop that lists the folders again now, not only a second after the last time.
+fn desktop_pass(group: &mut DesktopGroup, host: &mut Scripted) {
+    group.mailboxes.expire();
+    group_tick(group, host, false).unwrap();
+}
+
+fn desktop_until(
+    group: &mut DesktopGroup,
+    host: &mut Scripted,
+    mailbox: &Mailbox,
+    wanted: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        group_tick(group, host, false).unwrap();
+        if let Some(found) = mailbox.host().into_iter().find(&wanted) {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "{:?}", mailbox.host());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Says hello and waits until the desktop gives this app its runner.
+fn desktop_link(
+    group: &mut DesktopGroup,
+    host: &mut Scripted,
+    mailbox: &Mailbox,
+    version: u64,
+    greeting: Value,
+) -> u64 {
+    let epoch = greeting["e"].as_str().unwrap().to_owned();
+    app(mailbox, version, [greeting]);
+    desktop_until(group, host, mailbox, |m| {
+        m["e"] == epoch && m["error"]["code"] == "not_ready"
+    });
+    app(mailbox, version, [status(&epoch, 2, 1)]);
+    let ready = desktop_until(group, host, mailbox, welcomed(&epoch));
+    ready["s"].as_u64().unwrap()
+}
+
+fn custom(id: &str, epoch: &str, voice: &str) -> Value {
+    let mut greeting = hello_as(id, epoch);
+    greeting["instructions"] = json!(format!("You are {id}."));
+    greeting["voices"] = json!({"pocket-tts": voice});
+    greeting["tools"] = json!([{"name": voice, "description": "Act.",
+        "parameters": {"type": "object", "properties": {}}}]);
+    greeting
+}
+
+#[test]
+fn a_desktop_finds_an_app_later_and_the_next_one_waits_for_it() {
+    for version in [1, 2] {
+        let home = Home::new();
+        let mut host = Scripted::default();
+        let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
+        desktop_pass(&mut group, &mut host);
+        assert!(group.games.is_empty() && !home.apps().exists());
+
+        let reader = home.add(READER);
+        let began = Instant::now();
+        let greeting = custom(READER, "k3h9x0qa", "alba");
+        let ack = desktop_link(&mut group, &mut host, &reader, version, greeting);
+        assert!(began.elapsed() < 4 * HEARTBEAT);
+        let folder = reader.0.canonicalize().unwrap();
+        let lease = Some((folder.as_path(), true));
+        assert_eq!(group.selected_lease(), lease);
+        app(
+            &reader,
+            version,
+            [status("k3h9x0qa", 3, ack), {
+                let mut words = turn(4);
+                words["offered"] = json!(["alba"]);
+                words
+            }],
+        );
+
+        // The reply plays while the next app makes its folder.
+        host.playing = true;
+        desktop_until(&mut group, &mut host, &reader, |m| m["t"] == "say");
+        let (silenced, sent) = (host.silenced, host.sent.len());
+        let writer = home.add("com.example.writer");
+        let greeting = custom("com.example.writer", "m4j0y1rb", "marius");
+        app(&writer, version, [greeting]);
+        desktop_pass(&mut group, &mut host);
+        app(&writer, version, [status("m4j0y1rb", 2, 0)]);
+        desktop_until(&mut group, &mut host, &writer, |m| {
+            m["error"]["code"] == "not_ready" && m["error"]["fix"] == "BouBou is in use."
+        });
+        desktop_until(&mut group, &mut host, &writer, |m| {
+            m["t"] == "status" && m["ack"] == 2
+        });
+        assert_eq!((host.silenced, host.sent.len()), (silenced, sent));
+        assert_eq!(
+            (group.selected_lease(), &host.restarts[..]),
+            (lease, &[true][..])
+        );
+        host.playing = false;
+        let say = desktop_until(&mut group, &mut host, &reader, |m| m["final"] == true);
+        assert_eq!(say["text"], "Hello.");
+        let own = |host: &Scripted, id: &str, voice: &str| {
+            let session = &host.sent[0]["session"];
+            assert_eq!(session["instructions"], format!("You are {id}."));
+            assert_eq!(session["audio"]["output"]["voice"], voice);
+            let all = json!(host.sent).to_string();
+            let other = if voice == "alba" { "marius" } else { "alba" };
+            assert!(all.contains(voice) && !all.contains(other), "{all}");
+        };
+        own(&host, READER, "alba");
+
+        // Only its silence hands the runner over.
+        host.sent.clear();
+        group_tick(&mut group, &mut host, true).unwrap();
+        app(&writer, version, [status("m4j0y1rb", 3, 0)]);
+        let ready = desktop_until(&mut group, &mut host, &writer, welcomed("m4j0y1rb"));
+        let mut words = turn(5);
+        (words["e"], words["offered"]) = (json!("m4j0y1rb"), json!(["marius"]));
+        let ack = ready["s"].as_u64().unwrap();
+        app(&writer, version, [status("m4j0y1rb", 4, ack), words]);
+        desktop_until(&mut group, &mut host, &writer, |m| m["final"] == true);
+        own(&host, "com.example.writer", "marius");
+        assert_eq!(host.restarts, [true, false, true]);
+        let order: Vec<_> = (group.games.iter())
+            .map(|game| game.mailboxes.folders().next().unwrap().to_owned())
+            .collect();
+        assert_eq!(order, [folder, writer.0.canonicalize().unwrap()]);
+    }
+}
+
+#[test]
+fn a_desktop_app_without_a_fresh_running_status_starts_no_runner() {
+    let home = Home::new();
+    let mut host = Scripted::default();
+    let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
+    let old = home.add("com.example.old");
+    old.app(&[
+        hello_as("com.example.old", "k3h9x0qa"),
+        status("k3h9x0qa", 2, 0),
+    ]);
+    old.date(-2 * SILENT.as_millis() as i64);
+    let silent = home.add("com.example.silent");
+    silent.app(&[hello_as("com.example.silent", "k3h9x0qb")]);
+    let paused = home.add("com.example.paused");
+    paused.app(&[hello_as("com.example.paused", "k3h9x0qc")]);
+    let wrong = home.add("com.example.wrong");
+    wrong.app(&[hello_as(READER, "k3h9x0qd")]);
+    desktop_pass(&mut group, &mut host);
+    let mut pause = status("k3h9x0qc", 2, 0);
+    pause["paused"] = json!(true);
+    paused.app(&[pause]);
+    wrong.app(&[status("k3h9x0qd", 2, 0)]);
+    for _ in 0..3 {
+        desktop_pass(&mut group, &mut host);
+        assert_eq!(group.selected_lease(), None);
+    }
+    let refused = desktop_until(&mut group, &mut host, &wrong, |m| m["t"] == "welcome");
+    assert_eq!(refused["error"]["code"], "update_mod");
+    assert_eq!(group.games.len(), 3);
+    assert!(old.host().is_empty() && host.restarts.is_empty());
+}
+
+#[test]
+fn an_app_in_the_shared_folder_is_never_a_known_game() {
+    let game = "projectzomboid";
+    for shared in [true, false] {
+        let home = Home::new();
+        let mailbox = if shared {
+            home.add(game)
+        } else {
+            let shipped = Mailbox(home.0.0.join("Zomboid/Lua/Someone"));
+            fs::create_dir_all(&shipped.0).unwrap();
+            shipped
+        };
+        let mut host = Scripted::default();
+        // As the Windows desktop does: its program is in front, and only its name counts.
+        let known = move |name: &str| name == game;
+        let mut group = DesktopGroup::new(home.watch(&[]), known);
+        let pass = |group: &mut DesktopGroup, host: &mut Scripted| {
+            group
+                .poll(|game, selected| {
+                    if let Some(epoch) = selected {
+                        game.activate_desktop(epoch, "test-runner-key", known);
+                        game.offer_desktop_voice(known);
+                    }
+                    host.loading = selected.is_none();
+                    game.tick_with(host, false)?;
+                    Ok(None::<()>)
+                })
+                .unwrap();
+        };
+        let mut greeting = hello_as(game, "k3h9x0qa");
+        greeting["talk_key"] = json!(true);
+        app(&mailbox, 2, [greeting]);
+        pass(&mut group, &mut host);
+        app(&mailbox, 2, [status("k3h9x0qa", 2, 0)]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let welcome = loop {
+            pass(&mut group, &mut host);
+            let mail = mailbox.host();
+            if let Some(ready) = mail.iter().find(|m| welcomed("k3h9x0qa")(m)) {
+                break ready.clone();
+            }
+            assert!(Instant::now() < deadline, "{mail:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(welcome["voice"], !shared);
+        let ack = welcome["s"].as_u64().unwrap();
+        app(&mailbox, 2, [status("k3h9x0qa", 3, ack)]);
+        while group.connected().is_none() {
+            assert!(Instant::now() < deadline);
+            pass(&mut group, &mut host);
+        }
+        assert_eq!(group.connected(), Some(if shared { "" } else { game }));
+        if shared {
+            assert!(!mailbox.host().iter().any(|m| m["voice"] == true));
+            assert!(group.games[0].talk_until().is_none());
+        }
+        // The runner stays only for a game that BouBou can still see.
+        away(&mut group.games[0], SILENT.as_millis() as u64 + 1_000);
+        pass(&mut group, &mut host);
+        assert_eq!(group.selected_lease().is_some(), !shared);
+    }
+}
+
+/// How many games may read and write in a folder.
+fn watching(group: &DesktopGroup) -> Vec<bool> {
+    group.games.iter().map(|game| game.watching).collect()
+}
+
+#[test]
+fn a_desktop_app_keeps_its_folder_until_it_leaves_even_if_that_was_renamed() {
+    let home = Home::new();
+    let mut host = Scripted::default();
+    let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
+    let old = home.add("com.example.old");
+    let greeting = hello_as("com.example.old", "k3h9x0qa");
+    let ack = desktop_link(&mut group, &mut host, &old, 1, greeting);
+
+    let new = Mailbox(home.apps().join(READER));
+    fs::rename(&old.0, &new.0).unwrap();
+    link(&new.0, &old.0);
+    for _ in 0..3 {
+        desktop_pass(&mut group, &mut host);
+    }
+    assert_eq!(watching(&group), [true]);
+    app(&new, 1, [status("k3h9x0qa", 3, ack), turn(4)]);
+    desktop_until(&mut group, &mut host, &new, |m| m["final"] == true);
+    assert_eq!(host.restarts, [true]);
+
+    group_tick(&mut group, &mut host, true).unwrap();
+    // Its last message goes out before the folder changes hands.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watching(&group) != [false, true] {
+        assert!(Instant::now() < deadline);
+        desktop_pass(&mut group, &mut host);
+    }
+    let greeting = hello_as(READER, "m4j0y1rb");
+    desktop_link(&mut group, &mut host, &new, 1, greeting);
+    assert_eq!(watching(&group), [false, true]);
+    let boot = &group.games[1].link.b;
+    assert!(
+        new.host()
+            .iter()
+            .all(|m| m["b"].is_null() || m["b"] == *boot)
+    );
+}
+
+#[test]
+fn two_desktop_games_never_share_a_real_folder() {
+    let (home, elsewhere, gone) = (Home::new(), Mailbox::new(), Mailbox::new());
+    let (first, second) = (elsewhere.0.join("a"), elsewhere.0.join("b"));
+    fs::create_dir(&first).unwrap();
+    let mut host = Scripted::default();
+    // Given twice, and later linked from another given place and from the shared folder.
+    let given = [first.as_path(), &first.join("."), &second, &gone.0];
+    let mut group = DesktopGroup::new(home.watch(&given), |_| false);
+    desktop_pass(&mut group, &mut host);
+    assert_eq!(watching(&group), [true, true]);
+    link(&first, &second);
+    fs::create_dir_all(home.apps()).unwrap();
+    link(&first, &home.apps().join(READER));
+    let app = Mailbox(first);
+    app.app(&[hello("k3h9x0qa")]);
+    fs::remove_dir(&gone.0).unwrap();
+    desktop_pass(&mut group, &mut host);
+    assert_eq!(watching(&group), [true, false]);
+    // It comes back in its place, and its game with it.
+    fs::create_dir(&gone.0).unwrap();
+    desktop_pass(&mut group, &mut host);
+    assert_eq!(watching(&group), [true, true]);
+    // A place that was a folder of its own can become a link too.
+    let greeting = hello("m4j0y1rb");
+    desktop_link(&mut group, &mut host, &app, 1, greeting);
+    fs::remove_dir(&gone.0).unwrap();
+    link(&app.0, &gone.0);
+    desktop_pass(&mut group, &mut host);
+    assert_eq!(watching(&group), [true, false]);
+    assert_eq!(host.restarts, [true]);
+}
+
+/// A given place in the shared folder is an app's, even if the app makes it after the start.
+#[test]
+fn a_desktop_game_given_in_the_shared_folder_needs_its_app_id() {
+    let home = Home::new();
+    let place = home.apps().join("projectzomboid");
+    let mut host = Scripted::default();
+    let mut group = DesktopGroup::new(home.watch(&[&place]), |_| true);
+    desktop_pass(&mut group, &mut host);
+    assert!(group.games.is_empty());
+    let mailbox = home.add("projectzomboid");
+    mailbox.app(&[hello("k3h9x0qa")]);
+    let refused = desktop_until(&mut group, &mut host, &mailbox, |m| m["t"] == "welcome");
+    assert_eq!(refused["error"]["code"], "update_mod");
+    let greeting = hello_as("projectzomboid", "m4j0y1rb");
+    desktop_link(&mut group, &mut host, &mailbox, 1, greeting);
+    assert_eq!(watching(&group), [true]);
+}
+
+#[test]
+fn a_moved_desktop_game_yields_to_the_one_in_its_place() {
+    let (home, first, second) = (Home::new(), Mailbox::new(), Mailbox::new());
+    let mut host = Scripted::default();
+    let mut group = DesktopGroup::new(home.watch(&[&first.0, &second.0]), |_| false);
+    desktop_link(&mut group, &mut host, &first, 1, hello("k3h9x0qa"));
+    second.app(&[hello("m4j0y1rb")]);
+    desktop_pass(&mut group, &mut host);
+    second.app(&[status("m4j0y1rb", 2, 0)]);
+    desktop_pass(&mut group, &mut host);
+    assert!(group.games.iter().all(|game| game.reserved().is_some()));
+
+    fs::remove_dir_all(&first.0).unwrap();
+    link(&second.0, &first.0);
+    desktop_pass(&mut group, &mut host);
+    assert_eq!(watching(&group), [false, true]);
+    // It gave its session back, so the other one gets the runner.
+    second.app(&[status("m4j0y1rb", 3, 0)]);
+    desktop_until(&mut group, &mut host, &second, welcomed("m4j0y1rb"));
+    assert_eq!(host.restarts, [true, false, true]);
+}
+
+#[test]
+fn a_desktop_game_with_a_write_on_its_way_keeps_its_folder() {
+    let home = Home::new();
+    let mut host = Scripted::default();
+    let mut group = DesktopGroup::new(home.watch(&[]), |_| false);
+    let old = home.add("com.example.old");
+    let greeting = hello_as("com.example.old", "k3h9x0qa");
+    desktop_link(&mut group, &mut host, &old, 1, greeting);
+    // Nothing can replace a folder of this name.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while group.games[0].writer.pending() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let blocked = old.0.join("to_game.json");
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    group_tick(&mut group, &mut host, true).unwrap();
+    assert_eq!(group.selected_lease(), None);
+
+    let new = Mailbox(home.apps().join(READER));
+    fs::rename(&old.0, &new.0).unwrap();
+    link(&new.0, &old.0);
+    desktop_pass(&mut group, &mut host);
+    assert_eq!(watching(&group), [true]);
+    fs::remove_dir(new.0.join("to_game.json")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watching(&group) != [false, true] {
+        assert!(Instant::now() < deadline);
+        desktop_pass(&mut group, &mut host);
+    }
+}
+
+/// An app that keeps changing its ID adds no games without end.
+#[test]
+fn a_desktop_has_a_limited_number_of_apps_but_always_its_fixed_places() {
+    let (home, given) = (Home::new(), Mailbox::new());
+    let mut host = Scripted::default();
+    let mut group = DesktopGroup::new(home.watch(&[&given.0]), |_| false);
+    for n in 0..256 {
+        let place = home.0.0.join(format!("gone{n}"));
+        let mailbox = Mailboxes::one(place, Some(format!("app{n}")));
+        group
+            .games
+            .push(Game::new(mailbox, Ready::waiting()).unwrap());
+    }
+    let reader = home.add(READER);
+    reader.app(&[hello_as(READER, "k3h9x0qa")]);
+    desktop_pass(&mut group, &mut host);
+    assert_eq!(group.games.len(), 257);
+    assert!(
+        group.games[256]
+            .mailboxes
+            .is_one(&given.0.canonicalize().unwrap(), None)
+    );
 }

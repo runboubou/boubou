@@ -10,10 +10,12 @@ use std::{
 };
 
 /// The most entries read in the shared folder at a time, and the most mailboxes watched.
-const LISTED: usize = 256;
+pub(super) const LISTED: usize = 256;
 
 struct Mailbox {
     folder: PathBuf,
+    /// Where it was at the last listing, without links. `None` if it did not exist.
+    real: Option<PathBuf>,
     /// Its name in the shared folder, which `hello.game` must equal.
     app_id: Option<String>,
 }
@@ -36,6 +38,7 @@ impl From<Vec<PathBuf>> for Mailboxes {
     fn from(fixed: Vec<PathBuf>) -> Self {
         let watched = fixed.into_iter().map(|folder| Mailbox {
             folder,
+            real: None,
             app_id: None,
         });
         Self {
@@ -52,6 +55,28 @@ impl Mailboxes {
     /// The shipped places, those of each `given` folder and the shared folder of this user.
     pub fn new(given: Vec<PathBuf>) -> Self {
         Self::shared(dirs::home_dir(), folders(given))
+    }
+
+    /// Only this folder, which requires `app_id` if there is one.
+    #[cfg(any(target_os = "macos", windows, test))]
+    pub(super) fn one(folder: PathBuf, app_id: Option<String>) -> Self {
+        let mut one = Self::from(vec![folder]);
+        one.watched[0].app_id = app_id;
+        one
+    }
+
+    /// Whether these are `one` of this folder and app ID.
+    #[cfg(any(target_os = "macos", windows, test))]
+    pub(super) fn is_one(&self, folder: &Path, app_id: Option<&str>) -> bool {
+        matches!(&self.watched[..], [one] if one.folder == folder && one.app_id.as_deref() == app_id)
+    }
+
+    /// Where each mailbox was at the last listing, without links, and the app ID that it requires.
+    /// One that did not exist is left out.
+    #[cfg(any(target_os = "macos", windows, test))]
+    pub(super) fn found(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
+        (self.watched.iter())
+            .filter_map(|mailbox| Some((mailbox.real.as_deref()?, mailbox.app_id.as_deref())))
     }
 
     pub(super) fn shared(home: Option<PathBuf>, fixed: Vec<PathBuf>) -> Self {
@@ -86,10 +111,15 @@ impl Mailboxes {
         })
     }
 
+    /// Whether the next `look` lists the folders.
+    pub fn due(&self, now: Instant) -> bool {
+        now >= self.due
+    }
+
     /// Once a second, watches the mailboxes in the shared folder that came into use. Returns
     /// notes for the player, which can hold any file name.
     pub fn look(&mut self, now: Instant) -> Vec<String> {
-        if now < self.due {
+        if !self.due(now) {
             return Vec::new();
         }
         self.due = now + HEARTBEAT;
@@ -98,6 +128,9 @@ impl Mailboxes {
 
     fn list(&mut self) -> Vec<String> {
         let mut notes = Vec::new();
+        for mailbox in &mut self.watched {
+            mailbox.real = mailbox.folder.canonicalize().ok();
+        }
         let Some(shared) = &self.apps else {
             return notes;
         };
@@ -120,21 +153,20 @@ impl Mailboxes {
         // renamed.
         let mut watched: Vec<Option<PathBuf>> = Vec::new();
         self.watched.retain_mut(|mailbox| {
-            let real = mailbox.folder.canonicalize().ok();
-            if let Some(real) = &real
+            if let Some(real) = &mailbox.real
                 && let Some(name) = name_in(&apps, real, &mailbox.folder)
             {
                 let Some(id) = name.to_str().filter(|name| is_app_id(name)) else {
                     ignore(name);
                     return false;
                 };
-                if watched.iter().flatten().any(|other| other == real) {
+                if watched.contains(real) {
                     return false;
                 }
                 mailbox.folder = shared.join(id);
                 mailbox.app_id = Some(id.into());
             }
-            watched.push(real);
+            watched.extend(mailbox.real.clone());
             true
         });
         let Ok(entries) = fs::read_dir(shared) else {
@@ -154,7 +186,7 @@ impl Mailboxes {
             let changed = (before.as_ref()).is_some_and(|old| old.get(&name) != Some(&stamp));
             stamps.insert(name.clone(), stamp);
 
-            if watched.iter().flatten().any(|other| *other == real) {
+            if watched.contains(&real) {
                 continue;
             }
             if let Some(id) = name.to_str().filter(|name| is_app_id(name)) {
@@ -163,9 +195,10 @@ impl Mailboxes {
                 if (changed || is_recent(modified)) && !alias && self.watched.len() < LISTED {
                     self.watched.push(Mailbox {
                         folder,
+                        real: Some(real.clone()),
                         app_id: Some(id.into()),
                     });
-                    watched.push(Some(real));
+                    watched.push(real);
                 }
             } else {
                 ignore(name);
