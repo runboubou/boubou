@@ -3827,6 +3827,9 @@ def run(command, model, cache, manifest, *extra, prepare=None):
             link_espeak_data(work)
         set_reply_language(reply_rule(model, options, extra))
         from speech_to_speech.s2s_pipeline import run_pipeline_command
+        # That import points PyTorch's cache at the installed package. Correct it before the calls below:
+        # they import modules that create the folder at once, and the runner would fail its integrity check.
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
         preserve_qwen_user_turns()
         keep_heard_wide_text()
         disable_tool_prefetch()
@@ -3839,8 +3842,6 @@ def run(command, model, cache, manifest, *extra, prepare=None):
         speak_at_24k()
         whisper_model = option(options, "--stt-model-name") if option(options, "--stt") == "whisper" else None
         read_aloud(whisper_model=whisper_model)
-        # Upstream sets this to its package directory during import.
-        os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(work / "inductor")
         with provider:
             run_pipeline_command(command, [*options, *extra])
 
