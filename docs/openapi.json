@@ -100,6 +100,7 @@
                       "realtime": {
                         "ready": true,
                         "sample_rate_hz": 24000,
+                        "default_sample_rate_hz": 16000,
                         "tools": true,
                         "decision_model": false,
                         "turn_detection": [
@@ -165,6 +166,7 @@
                       "realtime": {
                         "ready": true,
                         "sample_rate_hz": 24000,
+                        "default_sample_rate_hz": 16000,
                         "tools": true,
                         "decision_model": false,
                         "turn_detection": [
@@ -230,6 +232,7 @@
                       "realtime": {
                         "ready": false,
                         "sample_rate_hz": 24000,
+                        "default_sample_rate_hz": 16000,
                         "tools": true,
                         "decision_model": false,
                         "turn_detection": [
@@ -395,6 +398,7 @@
                       "realtime": {
                         "ready": true,
                         "sample_rate_hz": 24000,
+                        "default_sample_rate_hz": 16000,
                         "tools": true,
                         "decision_model": false,
                         "turn_detection": [
@@ -3414,7 +3418,12 @@
             "type": "boolean"
           },
           "sample_rate_hz": {
-            "const": 24000
+            "const": 24000,
+            "description": "The rate to set in `session.update` for both input and output."
+          },
+          "default_sample_rate_hz": {
+            "const": 16000,
+            "description": "The rate of a direction whose format or rate is left out or null."
           },
           "tools": {
             "type": "boolean",
