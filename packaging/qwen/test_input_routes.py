@@ -1307,11 +1307,12 @@ async def check_mlx_context(voice, handler, lookup):
 
     def tokens(model, tokenizer, prompt, *, max_tokens, **options):
         generated.append((len(prompt), max_tokens))
+        sent.append("".join(prompt))
         # The key and its opening quote are already in a private prompt.
         yield SimpleNamespace(text='lookup": {}}' if prompt.endswith('{"') else "Hello.", finish_reason="stop")
 
     prompts, replies, sentences, scope, generated = Queue(), Queue(), Queue(), CancelScope(), []
-    during_count, turns, decider = [], SpeculativeTurnTracker(), Mock(threshold=0.5)
+    during_count, turns, decider, sent = [], SpeculativeTurnTracker(), Mock(threshold=0.5), []
     service = RealtimeService(text_prompt_queue=prompts, speculative_turns=turns)
     session = service.register()
     state = service._state(session)
@@ -1395,6 +1396,31 @@ async def check_mlx_context(voice, handler, lookup):
             await fits(await room(response), response)
             # The accepted prompt is the one that was counted, and it fills the budget.
             assert generated[-1] == (8192 - reserve, reserve), (response, generated[-1])
+
+        # With exact instructions, an isolated text reply gets nothing else in its system message.
+        async def system(**response):
+            before = config.chat.copy(deep=True)
+            await send("response.create", response={"input": [user("Notes")], **response})
+            finish()
+            config.chat = before
+            return sent[-1].removeprefix("<system>").rpartition("<user>Notes<assistant>")[0]
+
+        model.current_date, exact = True, {"exact_instructions": True}
+        isolated = {"conversation": "none", **text}
+        others = ({}, text, {"conversation": "none"}, {"tools": [lookup]})
+        before = [await system(**response) for response in (*others, isolated)]
+        assert all("Today is" in prompt and "Always reply in French." in prompt for prompt in before), before
+        receipt, = await send("session.update", session={"type": "realtime", **exact})
+        assert receipt.exact_instructions_confirmed is True
+        for words in ("  Answer in German, plain text.\n", 'Return only JSON like {"room": 41}. Keep {session_prompt}.'):
+            assert await system(**isolated, instructions=words) == words, sent[-1]
+            await fits(await room({**isolated, "instructions": words}), {**isolated, "instructions": words})
+            assert generated[-1] == (7168, 1024)
+        assert await system(**isolated) == "Be brief."
+        assert [await system(**response) for response in others] == before[:-1]
+        await send("session.update", session={"type": "realtime", "exact_instructions": False})
+        assert [await system(**response) for response in (*others, isolated)] == before
+        model.current_date = False
         for limit in (200, 2000):
             config.session.max_output_tokens = limit
             await fits(await room({}), {})
