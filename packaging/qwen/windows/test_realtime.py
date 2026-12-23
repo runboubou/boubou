@@ -387,7 +387,7 @@ def check_application(runner, key, link):
     assert vad.smart_turn_analyzer is not None
     assert stt.backend == "nano_parakeet" and stt.device == tts.device == "cpu"
     assert (tts.voice, tts.language) == ("alba", "english_2026-10")
-    assert vad.sample_rate == stt.sample_rate == tts.sample_rate == 16000
+    assert vad.sample_rate == stt.sample_rate == 16000 and tts.sample_rate == 24000
     assert isinstance(model, ResponsesApiModelHandler) and model.stream and not model.enable_lang_prompt
     assert model.queue_in is notifier.queue_out is unit.text_prompt_queue
     assert model.queue_out is processor.queue_in
@@ -402,7 +402,7 @@ def check_application(runner, key, link):
     def read(item):
         # The fixture supplies 64 ms of 24 kHz audio to the real Pocket handler.
         blocks = list(tts.process(item))
-        assert [len(block) for block in blocks] == [512, 512]
+        assert [len(block) for block in blocks] == [768, 768]
         return b"".join(block.tobytes() for block in blocks)
 
     with TestClient(runner.app) as client:

@@ -57,10 +57,9 @@ def _unit(pipeline, vad_dir, create_model, stop_event, ledger):
                            parakeet_tdt_model_name=parakeet.MODEL),
         llm_backend=select(model, model_name="qwen", responses_api_stream=True,
                            init_chat_prompt=boubou_voice.PROMPT, compact_history=False),
-        # 1.1.0 resamples from a fixed 16 kHz pipeline to the client's requested rate.
         tts_backend=select(pipeline.TTS_BACKENDS[profile.tts], pocket_tts_device="cpu",
                            pocket_tts_language=pocket.LANGUAGE, pocket_tts_voice="alba",
-                           pocket_tts_sample_rate=16000),
+                           pocket_tts_sample_rate=boubou_voice.SPEECH_RATE),
     )
 
 
@@ -89,6 +88,7 @@ def _prepare(pocket_dir, vad_dir, parakeet_dir, runner_key, link_key):
     boubou_voice.wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None))
     boubou_voice.set_spoken_rules()
     boubou_voice.end_input_on_request()
+    boubou_voice.speak_at_24k()
     return pipeline
 
 

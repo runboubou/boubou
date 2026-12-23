@@ -345,6 +345,174 @@ def speak_by_sentence():
         llm.sent_tokenize_preserving_markdown_code = lambda text, tokenizer: actions.speech_pieces(text)
 
 
+SPEECH_RATE = 24000
+
+
+def _replace(owner, name, value):
+    if not hasattr(owner, name):
+        raise RuntimeError(f"The runner's {name} changed.")
+    setattr(owner, name, value)
+
+
+def speak_at_24k():
+    """Keep speech at 24 kHz, the rate of most voices. Both pins reduce every voice to 16 kHz.
+
+    The microphone and speech recognition stay at 16 kHz. So does the speech of a client that sets no rate."""
+    from speech_to_speech import s2s_pipeline
+
+    _send_at_24k()
+    build = getattr(s2s_pipeline, "_build_pipeline_unit", None)
+
+    def with_voice_at_24k(*args, **options):
+        unit = build(*args, **options)
+        (voice,) = (handler for handler in unit.handlers
+                    if type(handler).__module__.startswith("speech_to_speech.TTS."))
+        _voice_at_24k(voice)
+        return unit
+
+    _replace(s2s_pipeline, "_build_pipeline_unit", with_voice_at_24k)
+
+
+def _send_at_24k():
+    """Let the Realtime service take speech from the voice at 24 kHz."""
+    from base64 import b64encode
+
+    from speech_to_speech.api.openai_realtime.handlers import audio, response
+
+    Resampler, encode = audio.StreamingPcm16Resampler, audio.AudioHandler.encode_audio_chunk
+
+    def resampler(source, target):
+        # PIPELINE_SAMPLE_RATE stays 16000 in this module, because microphone input uses it too.
+        # Only input has it as the target. As the source of output, it is wrong.
+        return Resampler(source if target == 16000 else SPEECH_RATE, target)
+
+    def encode_audio_chunk(handler, conn_id, pcm, response_key=None):
+        state = handler._state(conn_id)
+        held, held_key = state.output_audio_resampler, state.output_audio_resampler_key
+        events = encode(handler, conn_id, pcm, response_key)
+        # The pinned handler sets a resampler for a client that asks for a rate. Otherwise it sends `pcm` as it is.
+        if state.output_audio_resampler is not None or not pcm:
+            return events
+        delta = events[-1]
+        key = delta.response_id, delta.item_id, 16000
+        if held_key != key:
+            held = Resampler(SPEECH_RATE, 16000)
+        # finish_audio_output() sends the rest of the item from here.
+        state.output_audio_resampler, state.output_audio_resampler_key = held, key
+        if pcm := held.push(pcm):
+            delta.delta = b64encode(pcm).decode("ascii")
+        else:
+            events.pop()
+        return events
+
+    audio.StreamingPcm16Resampler, audio.AudioHandler.encode_audio_chunk = resampler, encode_audio_chunk
+    if not hasattr(response.ResponseHandler, "record_audio_samples"):
+        return  # Only the macOS pin counts the samples it sent, to keep what the user heard.
+    from speech_to_speech.api.openai_realtime import false_interruption, transports, websocket_router
+
+    # The router uses its rate for a log line, and for WebRTC input, which Boubou does not package.
+    for module in (transports, response, false_interruption, websocket_router):
+        _replace(module, "PIPELINE_SAMPLE_RATE", SPEECH_RATE)
+    _replace(false_interruption, "MAX_RETAINED_AUDIO_SAMPLES", SPEECH_RATE * 600)
+    for function in (false_interruption.resume_rewind_samples, false_interruption.apply_fade_in):
+        if "sample_rate" not in (function.__kwdefaults__ or {}):
+            raise RuntimeError(f"The runner's {function.__name__} changed.")
+        function.__kwdefaults__["sample_rate"] = SPEECH_RATE
+
+
+def _voice_at_24k(voice):
+    """Make a loaded voice return 24 kHz."""
+    import numpy as np
+
+    module = sys.modules[type(voice).__module__]
+    name, size = module.__name__.rpartition(".")[2], "blocksize"
+
+    def unchanged(samples, **options):
+        return samples
+
+    if name == "pocket_tts_handler":
+        _replace(voice, "sample_rate", SPEECH_RATE)
+    elif name == "qwen3_tts_handler":
+        _replace(module, "PIPELINE_SR", SPEECH_RATE)
+    elif name == "phonon_tts_handler" or (name in ("supertonic_tts_handler", "omnivoice_handler")
+                                          and hasattr(module, "PIPELINE_SAMPLE_RATE")):
+        _replace(module, "PIPELINE_SAMPLE_RATE", SPEECH_RATE)
+    elif name in ("supertonic_tts_handler", "omnivoice_handler"):
+        # It converts to a fixed 16 kHz. With two thirds of the real rate, the same samples are 24 kHz.
+        _replace(module, "padded_waveform_blocks", lambda samples, rate, blocksize: original(
+            samples, round(rate * 16000 / SPEECH_RATE), blocksize))
+        # Not from `module`: another pipeline may have replaced it there already.
+        from speech_to_speech.TTS.pcm_blocks import padded_waveform_blocks as original
+    elif name in ("kokoro_handler", "kitten_tts_handler"):
+        from scipy import signal
+
+        owner = module
+        if name == "kokoro_handler":
+            # Kokoro imports it from SciPy for each sentence.
+            owner, speak = signal, getattr(voice, f"_process_{voice.backend}")
+            if "resample_poly" not in speak.__code__.co_varnames:
+                raise RuntimeError("The runner's resample_poly changed.")
+        resample = getattr(owner, "resample_poly", None)
+
+        def resample_poly(samples, *args, **options):
+            return samples if not args and options == {"up": 2, "down": 3} else resample(samples, *args, **options)
+
+        _replace(owner, "resample_poly", resample_poly)
+    elif name == "chatTTS_handler":
+        size = "chunk_size"
+        _replace(module, "librosa", SimpleNamespace(resample=unchanged))
+        if hasattr(module, "PCMBlockBuffer"):  # The macOS pin.
+            _replace(module, "soxr", SimpleNamespace(
+                ResampleStream=lambda *args, **options: SimpleNamespace(resample_chunk=unchanged)))
+        else:
+            class WithoutPadding:
+                """NumPy for a handler that fills up every streamed chunk with silence."""
+                pad = staticmethod(lambda samples, widths: samples)
+
+                def __getattr__(self, name):
+                    return getattr(np, name)
+
+            _replace(module, "np", WithoutPadding())
+    elif name == "facebookmms_handler":
+        import librosa
+
+        size = "chunk_size"
+        _replace(module, "librosa", SimpleNamespace(resample=lambda samples, orig_sr, target_sr: librosa.resample(
+            samples, orig_sr=orig_sr, target_sr=SPEECH_RATE)))
+    else:
+        return _raise_to_24k(voice)
+    # A block keeps its length in time, and so does the silence that fills up the last one.
+    _replace(voice, size, getattr(voice, size, 0) * SPEECH_RATE // 16000)
+
+
+def _raise_to_24k(voice):
+    """Convert the 16 kHz speech of any other voice, with one resampler for each reply."""
+    import numpy as np
+    from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
+    from speech_to_speech.pipeline.messages import EndOfResponse
+
+    process = voice.process
+    reply = resampler = None
+
+    def speak(item):
+        nonlocal reply, resampler
+        if resampler is None or reply != (item.cancel_generation, item.response_key):
+            reply = item.cancel_generation, item.response_key
+            resampler = StreamingPcm16Resampler(16000, SPEECH_RATE)
+        ended = isinstance(item, EndOfResponse)
+        for output in process(item):
+            pcm = resampler.flush() if ended else resampler.push(
+                output if isinstance(output, bytes) else output.tobytes())
+            if pcm and not (ended and item.cleanup_only):
+                yield np.frombuffer(pcm, "<i2")
+            if ended:
+                yield output
+        if ended:
+            resampler = None
+
+    voice.process = speak
+
+
 # Pocket splits only at the plain marks.
 WIDE_MARKS = str.maketrans("。｡．！？，、；：", "...!?,,;:")
 CLOSERS = "\"'”’)\\]»」』）】》"
@@ -1126,7 +1294,8 @@ def order_replies(unit, link_line=None):
                 voice_started.set()
                 if isinstance(output, np.ndarray) and output.size:
                     if pause:
-                        output = np.concatenate((np.zeros(16 * SENTENCE_PAUSE_MS, output.dtype), output))
+                        silence = np.zeros(SPEECH_RATE // 1000 * SENTENCE_PAUSE_MS, output.dtype)
+                        output = np.concatenate((silence, output))
                     pause, heard = False, key
                 yield output
         except Exception:
@@ -3239,7 +3408,6 @@ def read_aloud(*, whisper_model=None):
 
     def with_speech(pool, **options):
         from copy import copy
-        from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
         from speech_to_speech.STT.mlx_audio_whisper_handler import MLXAudioWhisperSTTHandler
 
         unit = pool[0]
@@ -3421,8 +3589,6 @@ def read_aloud(*, whisper_model=None):
             sentences = await asyncio.to_thread(actions.speech_pieces, text, complete=True)
             scope = unit.cancel_scope
             key, spoken = f"speech-{next(readings)}", queue.Queue(maxsize=32)
-            # Keep one filter across blocks, including the samples held back until flush().
-            resampler = StreamingPcm16Resampler(16000, 24000)
             take_turn(unit)
             generation, done = scope.generation, False
             mouth.reading = key, spoken
@@ -3448,10 +3614,7 @@ def read_aloud(*, whisper_model=None):
                         raise RuntimeError("The voice did not finish.")
                     if isinstance(audio, bytes) and audio == AUDIO_RESPONSE_DONE:
                         done = True
-                        block = resampler.flush()
-                    else:
-                        block = resampler.push(audio if isinstance(audio, bytes) else audio.tobytes())
-                    if block:
+                    elif block := audio if isinstance(audio, bytes) else audio.tobytes():
                         yield block
             finally:
                 mouth.reading = None
@@ -3594,6 +3757,7 @@ def run(command, model, cache, manifest, *extra, prepare=None):
         wait_for_speech(runner_key, link_key, os.environ.pop("BOUBOU_DECISION_MODEL", None))
         set_spoken_rules()
         end_input_on_request()
+        speak_at_24k()
         whisper_model = option(options, "--stt-model-name") if option(options, "--stt") == "whisper" else None
         read_aloud(whisper_model=whisper_model)
         # Upstream sets this to its package directory during import.

@@ -54,12 +54,12 @@ def check(service, session, vad, update):
         assert (audio["input"]["format"], audio["output"]["format"]) == (pcm(heard), pcm(spoken)), audio
         assert (audio["output"]["speed"], audio["output"]["voice"]) == (1, None), audio
 
-        # The rates in use: 48,000 samples in, and half a second of the pipeline's 16 kHz voice out.
+        # The rates in use: 48,000 samples in, and half a second of the 24 kHz voice out.
         silence = base64.b64encode(bytes(2 * 48000)).decode()
         service._state(session).audio_remainder = b""
         chunks = service.handle_audio_append(session, type("Append", (), {"audio": silence}))
         assert abs(len(chunks) * 512 - 48000 * 16000 // (heard or 16000)) < 1024, (len(chunks), heard)
-        events = service.encode_audio_chunk(session, bytes(2 * 8000))
+        events = service.encode_audio_chunk(session, bytes(2 * 12000))
         samples = sum(len(base64.b64decode(item.delta)) // 2 for item in events
                       if item.type == "response.output_audio.delta")
         assert abs(samples - (spoken or 16000) // 2) < 512, (samples, spoken)

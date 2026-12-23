@@ -681,8 +681,9 @@ the runner exits with status 1. Never replay a turn after failure.
 The builder copies [voice.py](../voice.py) unchanged as `boubou_voice.py`.
 Its hooks apply to the whole process. The context suppresses Python logs
 and conversation output to keep replies private. Send `boubou.input_audio_boundary`
-at the end of held input. The handlers exchange 16 kHz mono PCM. Request
-24 kHz playback in `session.update` so Realtime resamples the output.
+at the end of held input. The microphone and recognition run at 16 kHz mono,
+and speech stays at 24 kHz. Request 24 kHz playback in `session.update`.
+Without a rate, Realtime converts the speech to 16 kHz.
 
 The [Responses handler](boubou_responses.py) streams
 subsequent calls to the same IPv4 loopback `/v1/responses` endpoint without

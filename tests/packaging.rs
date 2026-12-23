@@ -1228,6 +1228,8 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             assert realtime.server.create_app.__name__ == "with_speech"
             # Boubou can end its input on every runner host.
             assert realtime.websocket_router._dispatch_client_event.__name__ == "dispatch_route"
+            # Every runner keeps its voice at 24 kHz.
+            assert pipeline._build_pipeline_unit.__name__ == "with_voice_at_24k"
             # The server must start with speculative tool follow-ups disabled.
             assert replies.ResponseHandler().maybe_start_tool_followup_prefetch("session") is False
             # A failed reply must not send upstream's English apology.
@@ -1262,6 +1264,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
         package.__path__ = []
         pipeline = types.ModuleType("speech_to_speech.s2s_pipeline")
         pipeline.run_pipeline_command = run_pipeline
+        pipeline._build_pipeline_unit = None
         llm = types.ModuleType("speech_to_speech.LLM")
         llm.__path__ = []
         chat = types.ModuleType("speech_to_speech.LLM.chat")

@@ -330,7 +330,7 @@ def warm_librosa():
     import librosa
     import numpy
 
-    librosa.resample(numpy.zeros(2400, numpy.float32), orig_sr=24000, target_sr=16000)
+    librosa.resample(numpy.zeros(1600, numpy.float32), orig_sr=16000, target_sr=voice.SPEECH_RATE)
 
 
 def arguments(model_id, cache, manifest, work):

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import re
 import runpy
+import subprocess
 import sys
 from itertools import permutations, product
 from pathlib import Path
@@ -1269,7 +1270,7 @@ def check_kokoro_pause(voice):
     def sound(text):
         return np.full(0 if text == "Silent." else 2400, 0.5, dtype=np.float32)
 
-    for backend, pause in (("mlx", 2560), ("kokoro", 0)):
+    for backend, pause in (("mlx", 3840), ("kokoro", 0)):
         scope, prompts, spoken = CancelScope(), Queue(), Queue()
         speaker = Kokoro(Event(), spoken, Queue(), setup_kwargs=dict(backend=backend))
         model = SimpleNamespace(queue_in=prompts, queue_out=Queue(), stop_event=Event(), process=None, _generate=None)
@@ -2251,7 +2252,7 @@ async def check_exhausted_audio_replay(voice):
         voice["_public_mlx_token_limits"](service)
         session = service.register()
         wire = asyncio.Queue()
-        # Hold the playback clock still so all 512 original samples are replayed.
+        # Hold the playback clock still so all 768 original samples are replayed.
         transport = WebSocketTransport(SimpleNamespace(application_state=WebSocketState.CONNECTED, send_json=wire.put),
                                        clock=lambda: 0.0)
         unit = PipelineUnit(index=0, service=service, cancel_scope=scope, should_listen=listen,
@@ -2270,15 +2271,13 @@ async def check_exhausted_audio_replay(voice):
             return events
 
         async with app.router.lifespan_context(app):
-            await send("session.update", session={"type": "realtime", "audio": {
-                "output": {"format": {"type": "audio/pcm", "rate": 24000}}}})
-            await until("session.updated")
+            # Without a rate the client gets 16 kHz. The resampler holds back the end of the reply.
             await send("response.create", response={"output_modalities": ["audio"], "max_output_tokens": 1})
             original = (await until("response.created"))[-1]["response"]["id"]
             request = prompts.get_nowait()
             tags = dict(response_key=request.response_key, cancel_generation=scope.generation)
             output.put(AssistantOutputEvent(text="Echo", **tags))
-            output.put(AudioOutput(audio=b"\x01\x00" * 512, **tags))
+            output.put(AudioOutput(audio=b"\x01\x00" * 768, **tags))
             output.put(AssistantResponseDoneEvent(status="incomplete", reason="max_output_tokens", **tags))
 
             if outcome == "ordinary":
@@ -2310,10 +2309,10 @@ async def check_exhausted_audio_replay(voice):
             count = sum(len(base64.b64decode(event["delta"])) // 2 for event in audio[:-1])
             if success:
                 assert done["status_details"]["reason"] == "max_output_tokens"
-                assert count == 768, (outcome, count)
+                assert count == 512, (outcome, count)
             else:
                 assert audio[:-1] == [replay_delta], (outcome, count)
-                assert 0 < count < 768, (outcome, count)
+                assert 0 < count < 512, (outcome, count)
 
 
 async def check_interruptions(outcome):
@@ -2653,7 +2652,7 @@ async def check_interruptions(outcome):
         def pcm(events):
             return b"".join(base64.b64decode(e["delta"]) for e in events if e["type"] == "response.output_audio.delta")
 
-        assert len(pcm(reading)) == 768 * 2 and pcm(reading) == pcm(normal)
+        assert len(pcm(reading)) == 512 * 2 and pcm(reading) == pcm(normal)
         assert line.strip() not in str(reading) and LINK_KEY not in str(reading)
         assert not any(e["type"].startswith("response.function_call") for e in reading)
         failed = await done(await speak("failure", "Private failure."), "failed")
@@ -2872,6 +2871,8 @@ if __name__ == "__main__":
     voice = runpy.run_path(sys.argv[1])
     voice["disable_tool_prefetch"]()
     voice["end_input_on_request"]()
+    voice["_send_at_24k"]()
+    subprocess.run([sys.executable, "-I", "-B", Path(__file__).with_name("speech_receipts.py"), sys.argv[1]], check=True)
     check_marked_items(voice)
     check_pocket_text(voice)
     check_kokoro_pause(voice)
