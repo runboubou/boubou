@@ -401,6 +401,6 @@ Boubou checks the size of the request head, then the route, method and upgrade, 
 | 504 `runner_timeout` | The voice produced no audio for 300 seconds and the reading was stopped, or a transcription had no result after 300 seconds. Try a shorter recording, or ask the owner to check the voice or recognition model before trying again. |
 | 500 `inference_failed` | Speech synthesis failed before audio was sent, or recognition failed. Ask the owner to check the voice or recognition model before trying again. |
 
-For both audio POSTs, disable automatic retries in the OpenAI SDK (`max_retries=0` in Python or `maxRetries: 0` in JavaScript). If the reply is lost, the work may already have started.
+For both audio POSTs, disable automatic retries in the OpenAI SDK (`max_retries=0` in Python or `maxRetries: 0` in JavaScript). If the reply is lost, the work may already have started. A browser can also send the POST again by itself when the connection closes before the reply starts, so one `fetch()` can run the work twice. Your app cannot detect this.
 
 Browsers can preflight each path with `OPTIONS`, including on a private network. A `204` lists the method and allowed headers, including `Authorization`, `Content-Type` and SDK metadata. It grants no access. Send the API key with the actual request. Cross-origin clients can read `Allow`, `Retry-After`, `Boubou-Voice` and `WWW-Authenticate` when present.
