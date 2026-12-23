@@ -144,8 +144,10 @@ selected. Shortcuts with Right Ctrl count as talking, so use the left one for
 those.
 
 A game can take the conversation over through its [mailbox](../../../docs/link.md).
-The command watches the usual game folders. `--game-folder <FOLDER>` adds a folder
-that holds an app's mailbox, or a game's data folder. Repeat it for more.
+The command watches the usual game folders and the
+[shared folder](../../../docs/link.md#the-shared-folder), where any app can make its
+own. `--game-folder <FOLDER>` adds a folder that holds an app's mailbox, or a
+game's data folder. Repeat it for more.
 Start the game before or after the command. A game that says hello while the
 runner loads is told to wait, then links without loading its save again.
 When a game links, the current reply or recording stops. Until the game leaves,
