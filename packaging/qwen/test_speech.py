@@ -817,11 +817,18 @@ async def check(handler, names, folder, language):
         await refused("stream_format", "unsupported_parameter", stream_format=value)
     for value in (None, 1, True, ["audio"]):
         await refused("stream_format", stream_format=value)
+    # test_cuda.py checks more values of these on the speech-only service.
+    for key, value in (("language", "en"), ("lang_code", "a"), ("emotion", "happy"), ("style", "cheerful"),
+                       ("sample_rate", 16000), ("volume", 0.5), ("pitch", 2), ("temperature", 0.7),
+                       ("top_p", 0.9), ("seed", 1)):
+        await refused(key, "unsupported_parameter", **{key: value})
 
     # Neutral controls keep a buffered reading, up to the longest input.
     for value in ("\U0001f600" * 4096, f" {'a' * 4094} "):
         task, _, received = post(raw=body(input=value, speed=1.0, instructions=" ", stream_format="audio",
-                                           model="tts-1", metadata={"input": None}))
+                                           model="tts-1", metadata={"input": None}, language="auto",
+                                           lang_code="", emotion=" ", style=None, sample_rate=24000, volume=1.0,
+                                           pitch=0, temperature=None, top_p=None, seed=None))
         sentence = await take()
         assert sentence.text.strip() == value.strip()
         emit(sentence, np.ones(160, dtype="<i2"))

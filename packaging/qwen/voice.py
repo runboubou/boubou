@@ -2961,6 +2961,25 @@ def _private_transcription_app(key, recognize):
     return runner_access(key)(app)
 
 
+def _hint(value):
+    return _blank(value) or value == "auto"
+
+
+# Reading controls that no voice applies: the field, the test and what it accepts. An absent or null field passes.
+SPEECH_RULES = (
+    ("language", _hint, '"auto", blank or omitted'),
+    ("lang_code", _hint, '"auto", blank or omitted'),
+    ("emotion", _blank, "blank or omitted"),
+    ("style", _blank, "blank or omitted"),
+    ("sample_rate", _only(24000), "24000 or omitted"),
+    ("volume", _only(1), "1 or omitted"),
+    ("pitch", _only(0), "0 or omitted"),
+    ("temperature", _only(), "omitted"),
+    ("top_p", _only(), "omitted"),
+    ("seed", _only(), "omitted"),
+)
+
+
 def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle):
     import asyncio
     import math
@@ -3105,6 +3124,10 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle):
             return invalid("stream_format", "Omit stream_format or set it to audio.")
         if stream_format != "audio":
             return invalid("stream_format", "Use stream: true for audio streaming.", "unsupported_parameter")
+        for field, accepts, expected in SPEECH_RULES:
+            value = fields.get(field)
+            if value is not None and not accepts(value):
+                return invalid(field, f"{field} must be {expected}.", "unsupported_parameter")
 
         name, strict = fields.get("voice", ""), fields.get("strict_voice", False)
         if not isinstance(name, str):
