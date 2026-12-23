@@ -5,6 +5,7 @@ import os
 import random
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
@@ -951,6 +952,14 @@ class SpeechPieces(unittest.TestCase):
                 self.assertTrue(len(pieces) < 2 or all(any(map(str.isalnum, piece)) for piece in pieces), pieces)
                 self.assertEqual(self.stream(text), pieces)
                 self.assertEqual(self.stream(self.cuts(text, chance)), pieces)
+
+    def test_no_text_keeps_the_runner_busy_for_long(self):
+        for text in ("a" + "\n" * 2047 + "A. " * 683, "\nA. " * 1024, "A. " * 1365, "\n1. a " * 682, '? ." ' * 819):
+            for complete in (False, True):
+                start = time.process_time()
+                actions.speech_pieces(text, complete)
+                with self.subTest(text=text[-5:], complete=complete):
+                    self.assertLess(time.process_time() - start, 3)  # The first one once took 40 seconds.
 
     def test_an_open_fence_is_never_split(self):
         self.assertEqual(actions.speech_pieces(FENCE[:-3]), [FENCE[:-3].strip()])
