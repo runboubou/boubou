@@ -487,9 +487,10 @@ def serve_transcription(cache, relative):
             with os.fdopen(os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as weights:
                 if not stat.S_ISREG(os.fstat(weights.fileno()).st_mode):
                     raise ValueError("Parakeet file is not regular")
-                import nano_parakeet
-                import torch
-                import uvicorn
+                with voice.exit_on_term():
+                    import nano_parakeet
+                    import torch
+                    import uvicorn
 
                 def local_file(*, repo_id, filename):
                     if repo_id != model_id or filename != "parakeet-tdt-0.6b-v3.nemo":
@@ -516,7 +517,8 @@ def serve_transcription(cache, relative):
                     texts.append(model.transcribe(part).strip())
                 return " ".join(filter(None, texts)), None
 
-            app = voice._private_transcription_app(key, recognize)
+            with voice.exit_on_term():
+                app = voice._private_transcription_app(key, recognize)
             uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
         finally:
             signal.signal(signal.SIGTERM, previous)

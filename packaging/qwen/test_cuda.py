@@ -423,6 +423,53 @@ class ParakeetFolders(unittest.TestCase):
             self.assertEqual([path.name for path in Path(work).iterdir()], ["lock"])
 
 
+# Stands in for a library. SIGTERM arrives during its import, which swallows the exception as NumPy's does.
+SWALLOWS = """
+import signal
+try:
+    signal.raise_signal(signal.SIGTERM)
+except SystemExit:
+    pass
+"""
+
+
+class EarlyStop(unittest.TestCase):
+    """The real entries in their own processes. Only the first library that each imports is a stand-in."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (self.root / "libraries").mkdir()
+        (self.root / "tmp").mkdir()
+
+    def check(self, library, script, mode, paths):
+        (self.root / "libraries" / f"{library}.py").write_text(SWALLOWS)
+        for path in paths:
+            file = self.root / "cache" / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"fixture")
+        key, write = os.pipe()
+        os.write(write, b"a" * 64)
+        os.close(write)
+        with os.fdopen(key), socket.create_server(("127.0.0.1", 0)) as listener:
+            runner = subprocess.run(
+                [sys.executable, "-B", str(Path(cuda.__file__).with_name(script)), mode,
+                 str(self.root / "cache"), *paths],
+                env={**os.environ, "PYTHONPATH": str(self.root / "libraries"), "TMPDIR": str(self.root / "tmp"),
+                     "BOUBOU_RUNNER_FD": str(key), "BOUBOU_RUNNER_SOCKET": str(listener.fileno())},
+                pass_fds=(key, listener.fileno()), capture_output=True, text=True, timeout=30)
+        self.assertEqual(runner.returncode, 128 + signal.SIGTERM, runner.stderr)
+        self.assertEqual(list((self.root / "tmp").iterdir()), [])
+
+    def test_parakeet(self):
+        self.check("nano_parakeet", "cuda.py", "serve-transcription", [PrivateTranscription.path])
+
+    def test_the_previous_handler_returns(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        with cuda.voice.exit_on_term():
+            self.assertIsNot(signal.getsignal(signal.SIGTERM), previous)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
+
 class ModelMetadata(unittest.TestCase):
     def test_every_advertised_profile_and_voice_has_assets(self):
         catalog = lock_models.CATALOG
