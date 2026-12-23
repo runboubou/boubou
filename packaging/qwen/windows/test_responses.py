@@ -244,7 +244,9 @@ class ResponsesTest(unittest.TestCase):
             unit = Mock(handlers=[model, Mock(queue_in=generated, queue_out=speaker.queue_in), speaker],
                         text_prompt_queue=prompts, cancel_scope=scope)
             voice.order_replies(unit, Mock(get=lambda: None))
-            self.assertEqual(unit.service.context_limits(config, None), (8192, 8192, 256))
+            for requested, room in ((None, 256), ("inf", 256), (16, 16), (2000, 2000)):
+                self.assertEqual(unit.service.context_limits(config, Mock(max_output_tokens=requested)),
+                                 (8192, 8192, room))
 
             def reply(*texts, **response):
                 """Return the end of the reply, the number of counts and the generated body, if any."""

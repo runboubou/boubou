@@ -972,11 +972,8 @@ def order_replies(unit, link_line=None):
     def context_limits(config, response):
         """What a Link session can choose from: the default budget, the largest one and the room that a reply takes."""
         if not mlx:
-            windows = hasattr(model, "link_context")
-            context = (model if windows else model.client).context_tokens()
-            room = actions.limit(config, response) if windows else (
-                actions.requested_tokens(config, response) or actions.REPLY_TOKENS)
-            return context, context, room
+            context = (model if hasattr(model, "link_context") else model.client).context_tokens()
+            return context, context, actions.requested_tokens(config, response) or actions.REPLY_TOKENS
         text = getattr(model.model, "language_model", model.model)
         capacity = getattr(getattr(text, "args", None), "max_position_embeddings", None)
         if type(capacity) is not int or capacity <= 0:
