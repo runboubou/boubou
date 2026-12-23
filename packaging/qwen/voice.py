@@ -77,7 +77,7 @@ def spell_numbers(text):
 def chattts(work):
     import ChatTTS
 
-    speaker = (VOICES / "chattts.txt").read_text().strip()
+    speaker = (VOICES / "chattts.txt").read_text(encoding="utf-8").strip()
 
     class Chat(ChatTTS.Chat):
         # ChatTTS drops digits unless a text normalizer is registered, and the upstream handler registers none.
