@@ -11,10 +11,11 @@
 #include <unistd.h>
 
 // Private pipe protocol: byte kind, UInt32 LE payload length, then payload.
-// Commands: 1 playback (UInt64 epoch + PCM16/24k), 2 clear (epoch), 3 quit.
+// Commands: 1 playback (UInt64 epoch + PCM16/24k), 2 clear (epoch), 3 quit, 4 end of a reply (epoch).
 // Events: 1 ready, 2 capture (UInt64 host ticks + flags + PCM16/16k),
 // 3 played (epoch + count), 4 error, 5 clear applied (epoch),
-// 6 route discontinuity (epoch + discarded playback count), 7 device inventory (JSON, --devices only).
+// 6 route discontinuity (epoch + discarded playback count), 7 device inventory (JSON, --devices only),
+// 8 silence inside a reply (epoch + missing samples), before the buffer that came too late is played.
 enum { SPEECH_PRESENT = 1, SPEECH_UNAVAILABLE = 2, PLAYBACK_QUEUED = 4 };
 
 typedef struct {
@@ -220,6 +221,8 @@ static NSError *audioError(NSString *description) {
     BOOL _tapInstalled;
     BOOL _stopped;
     BOOL _recovering;
+    AVAudioFramePosition _scheduledEnd; // where the last buffer ends, in 24 kHz player time
+    BOOL _replying; // more of the reply can follow that buffer
     dispatch_block_t _deferredCommand;
     dispatch_queue_t _voiceQueue;
     AudioObjectPropertyListenerBlock _voiceListener;
@@ -248,6 +251,7 @@ static NSError *audioError(NSString *description) {
 - (void)finishWithStatus:(int)status;
 - (BOOL)playback:(NSData *)payload error:(NSError **)error;
 - (BOOL)clear:(NSData *)payload error:(NSError **)error;
+- (BOOL)finish:(NSData *)payload error:(NSError **)error;
 - (void)stop;
 @end
 
@@ -541,6 +545,14 @@ static NSError *audioError(NSString *description) {
     dispatch_async(dispatch_get_main_queue(), ^{ [self stop]; exit(status); });
 }
 
+// Player time runs while the player is on, also without audio, and restarts at 0 when it stops.
+- (AVAudioFramePosition)playerTime {
+    AVAudioTime *rendered = self.player.lastRenderTime;
+    AVAudioTime *time = rendered ? [self.player playerTimeForNodeTime:rendered] : nil;
+    if (!time.isSampleTimeValid || time.sampleRate <= 0) return 0;
+    return MAX(0, (AVAudioFramePosition)llround(time.sampleTime * 24000.0 / time.sampleRate));
+}
+
 - (BOOL)playback:(NSData *)payload error:(NSError **)error {
     if (payload.length < 8 || (payload.length - 8) % 2 != 0) {
         *error = audioError(@"Malformed playback packet");
@@ -566,6 +578,13 @@ static NSError *audioError(NSString *description) {
         memcpy(&value, bytes + 8 + index * 2, 2);
         buffer.floatChannelData[0][index] = (int16_t)CFSwapInt16LittleToHost(value) / 32768.0f;
     }
+    AVAudioFramePosition now = [self playerTime];
+    if (_replying && now > _scheduledEnd) {
+        uint64_t missing[] = {CFSwapInt64HostToLittle(incomingEpoch), CFSwapInt64HostToLittle((uint64_t)(now - _scheduledEnd))};
+        [self emit:8 payload:[NSData dataWithBytes:missing length:sizeof missing]];
+    }
+    _scheduledEnd = MAX(_scheduledEnd, now) + (AVAudioFramePosition)count;
+    _replying = YES;
     self.queuedSamples += count;
     atomic_store_explicit(&_playbackQueued, YES, memory_order_relaxed);
     __weak AVAudioEngine *weakEngine = self.engine;
@@ -592,10 +611,19 @@ static NSError *audioError(NSString *description) {
     self.epoch = readU64(payload, 0);
     // stop discards scheduled audio and the currently rendered buffer.
     [self.player stop];
+    _scheduledEnd = 0;
+    _replying = NO;
     self.queuedSamples = 0;
     atomic_store_explicit(&_playbackQueued, NO, memory_order_relaxed);
     if (self.engine.isRunning) [self.player play];
     [self emit:5 payload:payload];
+    return YES;
+}
+
+// Buffers that are still scheduled play on. The wait for the next reply is no gap.
+- (BOOL)finish:(NSData *)payload error:(NSError **)error {
+    if (payload.length != 8) { *error = audioError(@"Malformed finish packet"); return NO; }
+    if (readU64(payload, 0) == self.epoch) _replying = NO;
     return YES;
 }
 
@@ -625,6 +653,8 @@ static NSError *audioError(NSString *description) {
         self.observer = nil;
     }
     [self stopVoiceDetection];
+    _scheduledEnd = 0;
+    _replying = NO;
     self.queuedSamples = 0;
     atomic_store_explicit(&_playbackQueued, NO, memory_order_relaxed);
     [self.player stop];
@@ -715,6 +745,7 @@ int main(int argc, const char *argv[]) {
                         [host afterRecovery:^{
                             if (kind == 1) [host playback:payload error:&commandError];
                             else if (kind == 2) [host clear:payload error:&commandError];
+                            else if (kind == 4) [host finish:payload error:&commandError];
                             else commandError = audioError(@"Unknown audio command");
                             dispatch_semaphore_signal(applied);
                         }];

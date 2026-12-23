@@ -7,20 +7,26 @@
 use super::CapturedAudio;
 #[cfg(target_os = "linux")]
 use super::{Device, Gate, Route, Speech, devices::Pinned, reference::Reference};
+use crate::gaps::Meter;
 use anyhow::{Result, bail};
 use std::{
     collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 #[cfg(target_os = "linux")]
 use {
     super::CaptureFrame,
+    crate::gaps::Stats,
     anyhow::Context,
     cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
     std::{
         path::Path,
         sync::{
-            Arc, Mutex,
+            Mutex,
             atomic::AtomicBool,
             mpsc::{self, Receiver, TrySendError},
         },
@@ -58,11 +64,13 @@ impl Audio {
         crate::check_cancel(stopped)?;
         let host = cpal::default_host();
         let error = Arc::new(Mutex::new(None));
-        let report = |error: &Arc<Mutex<Option<String>>>| {
+        let report = |error: &Arc<Mutex<Option<String>>>, xruns: Arc<AtomicUsize>| {
             let error = Arc::clone(error);
             move |cause: cpal::Error| {
                 // cpal recovers from underruns and overruns itself; anything else stops a stream.
-                if !matches!(cause.kind(), cpal::ErrorKind::Xrun) {
+                if matches!(cause.kind(), cpal::ErrorKind::Xrun) {
+                    xruns.fetch_add(1, Ordering::Relaxed);
+                } else {
                     fail(&error, format!("The audio device stopped: {cause}"));
                 }
             }
@@ -114,13 +122,18 @@ impl Audio {
                             .unwrap_or_else(Instant::now);
                         heard(pcm, first);
                     },
-                    report(&error),
+                    // Nobody reads how often the microphone's own buffer ran over.
+                    report(&error, Arc::default()),
                     None,
                 )
                 .context("Cannot record 16 kHz mono audio from the default microphone")?;
             defaults.push((input, "Cannot start the microphone"));
         }
-        let playback = Arc::new(Mutex::new(Playback::default()));
+        let mut playback = Playback::new();
+        // The sound server does not tell whether a chosen speaker ran dry.
+        playback.meter.reports_xruns = route.speaker.is_none();
+        let xruns = Arc::clone(&playback.xruns);
+        let playback = Arc::new(Mutex::new(playback));
         let (queue, failure) = (Arc::clone(&playback), Arc::clone(&error));
         let fill = move |pcm: &mut [i16]| {
             queue.lock().expect("audio playback lock").fill(pcm);
@@ -137,7 +150,7 @@ impl Audio {
                 .build_output_stream(
                     config(PLAYBACK_RATE),
                     move |pcm: &mut [i16], _: &cpal::OutputCallbackInfo| fill(pcm),
-                    report(&error),
+                    report(&error, xruns),
                     None,
                 )
                 .context("Cannot play 24 kHz mono audio on the default speaker")?;
@@ -163,14 +176,26 @@ impl Device for Audio {
         self.playback.lock().expect("audio playback lock").push(pcm)
     }
 
+    fn finish(&mut self) -> Result<()> {
+        let mut playback = self.playback.lock().expect("audio playback lock");
+        playback.meter.finish();
+        Ok(())
+    }
+
     /// The device plays out at most its current buffer.
     fn clear(&mut self) -> Result<()> {
-        self.playback.lock().expect("audio playback lock").0.clear();
+        self.playback.lock().expect("audio playback lock").clear();
         Ok(())
     }
 
     fn pending_samples(&self) -> usize {
-        self.playback.lock().expect("audio playback lock").0.len()
+        let playback = self.playback.lock().expect("audio playback lock");
+        playback.samples.len()
+    }
+
+    fn take_stats(&mut self) -> Option<Stats> {
+        let mut playback = self.playback.lock().expect("audio playback lock");
+        playback.meter.take()
     }
 
     fn check_error(&self) -> Result<()> {
@@ -287,24 +312,48 @@ impl Frames {
 }
 
 /// Speech waiting for the speaker, bounded like the macOS playback queue.
-#[derive(Default)]
-struct Playback(VecDeque<i16>);
+const MAX_QUEUED: usize = PLAYBACK_RATE as usize * 30;
+
+/// Its storage is reserved up front, so the device callback never waits for it to grow.
+struct Playback {
+    samples: VecDeque<i16>,
+    meter: Meter,
+    /// Underruns that the device reported since the last callback.
+    xruns: Arc<AtomicUsize>,
+}
 
 impl Playback {
+    fn new() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(MAX_QUEUED),
+            meter: Meter::default(),
+            xruns: Arc::default(),
+        }
+    }
+
     fn push(&mut self, pcm: &[i16]) -> Result<()> {
-        if self.0.len() + pcm.len() > PLAYBACK_RATE as usize * 30 {
+        if self.samples.len() + pcm.len() > MAX_QUEUED {
             bail!(
                 "The response exceeded the 30-second playback queue. Interrupt it and try a shorter question."
             );
         }
-        self.0.extend(pcm);
+        self.samples.extend(pcm);
+        self.meter.push(pcm);
         Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.meter.clear();
     }
 
     /// Fills a device buffer, padding with silence once speech runs out.
     fn fill(&mut self, pcm: &mut [i16]) {
+        self.meter.underran(self.xruns.swap(0, Ordering::Relaxed));
+        let speech = pcm.len().min(self.samples.len());
+        self.meter.played(speech, pcm.len() - speech);
         for sample in pcm {
-            *sample = self.0.pop_front().unwrap_or(0);
+            *sample = self.samples.pop_front().unwrap_or(0);
         }
     }
 }
@@ -312,6 +361,7 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gaps::Stats;
 
     #[test]
     fn callbacks_become_20_ms_frames_timed_by_their_first_sample() {
@@ -343,14 +393,15 @@ mod tests {
 
     #[test]
     fn playback_drains_in_order_pads_silence_and_stays_bounded() {
-        let mut playback = Playback::default();
+        let mut playback = Playback::new();
         playback.push(&[1, 2, 3]).unwrap();
         let mut device = [9; 2];
         playback.fill(&mut device);
-        assert_eq!((device, playback.0.len()), ([1, 2], 1));
+        assert_eq!((device, playback.samples.len()), ([1, 2], 1));
         let mut device = [9; 3];
         playback.fill(&mut device);
         assert_eq!(device, [3, 0, 0]);
+        let capacity = playback.samples.capacity();
         playback.push(&vec![1; 24_000 * 30]).unwrap();
         assert!(
             playback
@@ -359,6 +410,56 @@ mod tests {
                 .to_string()
                 .contains("30-second playback queue")
         );
+        // A full queue never reallocates under the device callback's lock.
+        assert_eq!(playback.samples.capacity(), capacity);
+    }
+
+    #[test]
+    fn the_device_callback_counts_gaps_the_reserve_and_underruns() {
+        for (reserve, expected) in [
+            (0, "gaps=1 gap_ms=60 longest_ms=60 low_ms=0 device_xruns=1"),
+            (
+                300,
+                "gaps=0 gap_ms=0 longest_ms=0 low_ms=240 device_xruns=1",
+            ),
+        ] {
+            let mut playback = Playback::new();
+            playback.meter.reports_xruns = true;
+            // 20 ms periods, as `config` asks for.
+            let play = |playback: &mut Playback, ms: usize| {
+                for _ in 0..ms / 20 {
+                    playback.fill(&mut [0; 480]);
+                }
+            };
+            play(&mut playback, 200);
+            playback.push(&vec![1; (100 + reserve) * 24]).unwrap();
+            play(&mut playback, 160);
+            assert_eq!(playback.meter.take(), Some(Stats::First));
+            playback.xruns.fetch_add(1, Ordering::Relaxed);
+            playback.push(&[1; 100 * 24]).unwrap();
+            playback.meter.finish();
+            play(&mut playback, 600);
+            let Some(Stats::Reply(reply)) = playback.meter.take() else {
+                panic!("the reply has ended");
+            };
+            assert_eq!(reply.to_string(), expected);
+            assert_eq!(playback.meter.take(), None);
+
+            // A stop drops the rest and ends the reply.
+            playback.push(&[1; 100 * 24]).unwrap();
+            play(&mut playback, 20);
+            playback.clear();
+            play(&mut playback, 100);
+            assert!(playback.samples.is_empty());
+            assert_eq!(playback.meter.take(), Some(Stats::First));
+            let Some(Stats::Reply(reply)) = playback.meter.take() else {
+                panic!("the reply was stopped");
+            };
+            assert_eq!(
+                reply.to_string(),
+                "gaps=0 gap_ms=0 longest_ms=0 low_ms=100 device_xruns=0"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -1,4 +1,4 @@
-// Exercise cancellation and graph recovery with silence and synthetic capture.
+// Exercise cancellation, gap reports and graph recovery with silence and synthetic capture.
 // The output device is real; no input node or microphone is opened.
 #define main boubouAudioEntry
 #include "audio.m"
@@ -78,6 +78,49 @@ static void checkRecovery(OutputHost *host, NSData *payload) {
     });
 }
 
+static NSArray<NSData *> *takeEvents(AudioHost *host) {
+    [host.lock lock];
+    NSArray<NSData *> *events = [host.events copy];
+    [host.events removeAllObjects];
+    BOOL failed = host.failure != nil;
+    [host.lock unlock];
+    require(host, !failed, "audio failed while checking gaps");
+    return events;
+}
+
+// The last buffer of the reply, `scheduled` samples long, was queued at uptime `began`. The player
+// has been dry for about 200 ms.
+static void checkGaps(OutputHost *host, NSData *payload, NSTimeInterval began, double scheduled) {
+    NSError *error = nil;
+    double expected = (NSProcessInfo.processInfo.systemUptime - began) * 24000 - scheduled;
+    require(host, [host playback:payload error:&error], "could not queue a late buffer");
+    NSArray<NSData *> *events = takeEvents(host);
+    require(host, events.count == 1 && events[0].length == 21 && ((const uint8_t *)events[0].bytes)[0] == 8 &&
+            readU64(events[0], 5) == host.epoch, "a late buffer did not report one gap");
+    double missing = readU64(events[0], 13);
+    fprintf(stderr, "NATIVE_GAP missing_samples=%.0f expected=%.0f\n", missing, expected);
+    // A device callback can take tens of milliseconds on a virtual machine.
+    require(host, fabs(missing - expected) < 2400, "the gap has the wrong length");
+
+    // The reply ends while that buffer is still queued, and the next one comes after a wait.
+    uint64_t epoch = CFSwapInt64HostToLittle(host.epoch);
+    NSData *finish = [NSData dataWithBytes:&epoch length:sizeof epoch];
+    require(host, [host finish:finish error:&error], "could not end the reply");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        NSError *nextError = nil;
+        require(host, [host playback:payload error:&nextError] && [host finish:finish error:&nextError],
+                "could not queue the next reply");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            NSArray<NSData *> *played = takeEvents(host);
+            require(host, played.count == 2 && host.queuedSamples == 0, "the replies did not play whole");
+            for (NSData *event in played) {
+                require(host, ((const uint8_t *)event.bytes)[0] == 3, "the wait between two replies is a gap");
+            }
+            checkRecovery(host, payload);
+        });
+    });
+}
+
 static void checkInventory(void) {
     const char *automatic[] = {"audio"};
     const char *manual[] = {"audio", "--manual"};
@@ -150,6 +193,7 @@ int main(void) {
                 NSMutableData *nextPayload = [payload mutableCopy];
                 memcpy(nextPayload.mutableBytes, &nextEpoch, 8);
                 NSError *playError = nil;
+                NSTimeInterval began = NSProcessInfo.processInfo.systemUptime;
                 for (int i = 0; i < 5; i++) {
                     require(host, [host playback:nextPayload error:&playError], "next playback did not start");
                 }
@@ -161,7 +205,7 @@ int main(void) {
                     [host.lock unlock];
                     require(host, !failed && completed == 5 && host.queuedSamples == 0, "next playback did not complete normally");
                     fprintf(stderr, "NATIVE_CANCEL buffers=400 clear_applied=1 obsolete_acks=0 overflow=0 next_epoch_completed=5 pending_samples=0\n");
-                    checkRecovery(host, nextPayload);
+                    checkGaps(host, nextPayload, began, 5 * 480);
                 });
             });
         });

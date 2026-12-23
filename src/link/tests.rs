@@ -2,7 +2,7 @@
 //! speech-to-speech server.
 
 use super::*;
-use crate::{audio::Device, live::Speaker, talk::Panel};
+use crate::{audio::Device, gaps::Stats, live::Speaker, talk::Panel};
 use std::sync::{
     atomic::AtomicBool,
     mpsc::{Receiver, Sender, channel},
@@ -3139,6 +3139,14 @@ impl Device for Quiet {
         panic!("unexpected playback");
     }
 
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn take_stats(&mut self) -> Option<Stats> {
+        None
+    }
+
     fn clear(&mut self) -> Result<()> {
         anyhow::ensure!(!self.fail_clear, "test audio clear failed");
         Ok(())
@@ -4047,6 +4055,14 @@ fn live_stop_joins_the_writer_before_clearing_audio() {
     impl Device for CheckClear<'_> {
         fn enqueue(&mut self, pcm: &[i16]) -> Result<()> {
             self.quiet.enqueue(pcm)
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            self.quiet.finish()
+        }
+
+        fn take_stats(&mut self) -> Option<Stats> {
+            self.quiet.take_stats()
         }
 
         fn clear(&mut self) -> Result<()> {

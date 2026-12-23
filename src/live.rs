@@ -5,6 +5,7 @@
 use crate::{
     Conversation, Output, Terminal,
     audio::{Audio, CaptureFrame, CapturedAudio, Device, Route},
+    gaps,
     link::Game,
     modular::{Server, Session},
     next_event, progress,
@@ -208,7 +209,8 @@ const PLAYBACK_AHEAD: usize = 5 * 24_000;
 const PLAYBACK_CHUNK: usize = 2_400;
 
 pub(crate) struct Speaker {
-    pub(crate) chunks: VecDeque<Vec<i16>>,
+    /// Speech that the device has no room for yet. `None` is the end of a reply.
+    chunks: VecDeque<Option<Vec<i16>>>,
     offset: usize,
     scheduled: usize,
     last_progress: Instant,
@@ -225,13 +227,28 @@ impl Speaker {
     }
 
     pub(crate) fn playing(&self, audio: &dyn Device) -> bool {
-        !self.chunks.is_empty() || audio.pending_samples() > 0
+        self.chunks.iter().any(Option::is_some) || audio.pending_samples() > 0
+    }
+
+    pub(crate) fn push(&mut self, pcm: Vec<i16>) {
+        self.chunks.push_back(Some(pcm));
+    }
+
+    /// The reply has no more speech. The device learns it once it has all of it.
+    pub(crate) fn finish(&mut self) {
+        self.chunks.push_back(None);
+    }
+
+    /// Drops what the device has no room for yet.
+    pub(crate) fn forget(&mut self) {
+        self.chunks.clear();
+        self.offset = 0;
     }
 
     pub(crate) fn clear(&mut self, audio: &mut dyn Device, panel: &mut Panel) -> Result<()> {
-        self.chunks.clear();
-        self.offset = 0;
+        self.forget();
         audio.clear()?;
+        gaps::report(|| audio.take_stats());
         panel.silenced();
         Ok(())
     }
@@ -242,6 +259,7 @@ impl Speaker {
         panel: &mut Panel,
         now: Instant,
     ) -> Result<()> {
+        gaps::report(|| audio.take_stats());
         let pending = audio.pending_samples();
         if pending == 0 || pending < self.scheduled {
             self.last_progress = now;
@@ -251,9 +269,15 @@ impl Speaker {
             "Audio playback stopped making progress. Check the output device and restart."
         );
         self.scheduled = pending;
-        while self.scheduled < PLAYBACK_AHEAD
-            && let Some(chunk) = self.chunks.front()
-        {
+        while let Some(chunk) = self.chunks.front() {
+            let Some(chunk) = chunk else {
+                audio.finish()?;
+                self.chunks.pop_front();
+                continue;
+            };
+            if self.scheduled >= PLAYBACK_AHEAD {
+                break;
+            }
             let room = (PLAYBACK_AHEAD - self.scheduled).min(PLAYBACK_CHUNK);
             let end = (self.offset + room).min(chunk.len());
             let pcm = &chunk[self.offset..end];
@@ -537,12 +561,16 @@ pub(crate) fn drive(
                 }
                 Output::Heard(text) => panel.heard(&text),
                 Output::Text(text) => panel.reply(label, &text),
-                Output::Audio(pcm) => speaker.chunks.push_back(pcm),
+                Output::Audio(pcm) => speaker.push(pcm),
                 Output::SpeechStarted if speaker.playing(audio) => {
                     speaker.clear(audio, &mut panel)?
                 }
-                Output::Done => panel.reply_done(),
-                Output::SpeechStarted | Output::Interrupted => {}
+                Output::Done => {
+                    panel.reply_done();
+                    speaker.finish();
+                }
+                // The rest of an interrupted reply is muted, and so is its end.
+                Output::SpeechStarted | Output::Interrupted => speaker.finish(),
             }
         }
         speaker.refill(audio, &mut panel, Instant::now())?;
@@ -551,6 +579,7 @@ pub(crate) fn drive(
     }
     drop(writing);
     audio.clear()?;
+    gaps::report(|| audio.take_stats());
     if let Some(game) = owner {
         game.finish(None);
     }
