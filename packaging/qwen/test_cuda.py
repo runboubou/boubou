@@ -3113,6 +3113,11 @@ class Context(Fixture):
             "type": "realtime", "audio": {"input": {"turn_detection": None}}})
         return record, transcribe
 
+    def test_speech_keeps_its_pitch_length_and_treble(self):
+        checked = subprocess.run([sys.executable, "-I", "-B", Path(__file__).with_name("speech_receipts.py"),
+                                  cuda.voice.__file__], capture_output=True, text=True, timeout=120)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
     def test_a_session_reports_the_audio_settings_in_use(self):
         from queue import Queue
         from threading import Event

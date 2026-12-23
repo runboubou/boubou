@@ -4,6 +4,7 @@ import asyncio
 import base64
 import re
 import runpy
+import subprocess
 import sys
 from itertools import permutations, product
 from pathlib import Path
@@ -2871,6 +2872,7 @@ if __name__ == "__main__":
     voice["disable_tool_prefetch"]()
     voice["end_input_on_request"]()
     voice["_send_at_24k"]()
+    subprocess.run([sys.executable, "-I", "-B", Path(__file__).with_name("speech_receipts.py"), sys.argv[1]], check=True)
     check_marked_items(voice)
     check_pocket_text(voice)
     check_kokoro_pause(voice)
