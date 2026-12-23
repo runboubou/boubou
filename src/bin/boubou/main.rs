@@ -19,6 +19,7 @@ mod windows;
 #[allow(dead_code)]
 #[path = "../.."]
 mod shared {
+    pub(crate) mod gaps;
     pub(crate) mod link;
     pub(crate) mod owner;
     pub(crate) mod trace;
@@ -26,9 +27,14 @@ mod shared {
 }
 #[cfg(windows)]
 use shared::{
+    gaps,
     trace::{self, trace},
     voice,
 };
+#[cfg(all(test, target_os = "linux"))]
+#[allow(dead_code)]
+#[path = "../../gaps.rs"]
+mod gaps;
 #[cfg(all(test, target_os = "linux"))]
 #[allow(dead_code)]
 #[path = "../../trace.rs"]

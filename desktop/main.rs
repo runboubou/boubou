@@ -24,6 +24,7 @@ mod windows;
 #[allow(dead_code)]
 #[path = "../src"]
 mod shared {
+    pub(crate) mod gaps;
     pub(crate) mod link;
     pub(crate) mod owner;
     pub(crate) mod trace;
@@ -31,6 +32,7 @@ mod shared {
 }
 #[cfg(windows)]
 use shared::{
+    gaps,
     trace::{self, trace},
     voice,
 };

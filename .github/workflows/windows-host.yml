@@ -9,6 +9,7 @@ on:
       - 'build.rs'
       - 'src/lib.rs'
       - 'src/bin/boubou/**'
+      - 'src/gaps.rs'
       - 'src/link.rs'
       - 'src/link/**'
       - 'src/owner.rs'
