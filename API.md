@@ -46,8 +46,8 @@ A modular profile returns `model: "boubou"`, the current speech components and t
   "realtime": {
     "ready": true, "sample_rate_hz": 24000, "default_sample_rate_hz": 16000,
     "tools": true, "decision_model": false,
-    "turn_detection": ["server_vad"], "item_retrieve": false, "item_truncate": false,
-    "max_message_bytes": 65536
+    "turn_detection": ["server_vad", "manual"], "max_turn_seconds": 60, "min_input_ms": 32,
+    "item_retrieve": false, "item_truncate": false, "max_message_bytes": 65536
   },
   "queue": {"max_waiters": 8, "max_wait_seconds": 30}
 }
@@ -349,7 +349,14 @@ A `response.create` works before the first user message, for example with `instr
 
 ## Requesting a reply to committed speech
 
-With `turn_detection: null`, you can send `response.create` right after `input_audio_buffer.commit` or `input_audio_buffer.committed`. You do not have to wait for the transcript. Boubou holds the request until every turn committed before it has been transcribed, then checks its size and answers with those words in the conversation. Events that you send after it wait behind it in order.
+Your app can end each turn itself, for example with a push-to-talk button, if `realtime.turn_detection` in [capabilities](#discover-before-recording) lists `manual`. That is only the name in capabilities, not a value to send:
+
+1. Send `turn_detection: null` in `session.update` and wait for `session.updated`.
+2. Send the audio with `input_audio_buffer.append`. A pause does not end the turn. To discard it, send `input_audio_buffer.clear`.
+3. Send `input_audio_buffer.commit` and wait for `input_audio_buffer.committed`. No reply starts by itself.
+4. Send `response.create`.
+
+You can also send `response.create` right after the commit. You never have to wait for the transcript. Boubou holds the request until every turn committed before it has been transcribed, then checks its size and answers with those words in the conversation. Events that you send after it wait behind it in order.
 
 - If a transcript is empty or fails, the reply still starts. It answers the conversation without that turn. To avoid that, wait for `conversation.item.input_audio_transcription.completed` and look at `transcript` before you ask for a reply.
 - `response.cancel` withdraws a held request. No event follows for that request, and you can send the next one. The committed words stay in the conversation.
@@ -357,7 +364,11 @@ With `turn_detection: null`, you can send `response.create` right after `input_a
 - A second `response.create` fails with `conversation_already_has_active_response` in both `error.code` and `error.type`, as it does during a reply.
 - A request with `conversation: "none"` does not wait.
 
-A commit with less than 32 ms of audio returns an `error` with `input_audio_buffer_commit_empty` in both `error.code` and `error.type`. It keeps the audio, so you can add more and commit again.
+A turn can hold `max_turn_seconds` of audio, 60 seconds. One sample more discards the whole turn with `input_audio_buffer_too_long` in `error.code`, and later audio is ignored until you send `input_audio_buffer.clear`.
+
+A commit with less than `min_input_ms` of audio, 32 ms, returns an `error` with `input_audio_buffer_commit_empty` in both `error.code` and `error.type`. It keeps the audio, so you can add more and commit again.
+
+If the owner started the service with their own speech pipeline options, `profile_id` is `custom`. Capabilities then list only `server_vad` and leave out both limits, because turns that the app ends have not been tested with such pipelines.
 
 ## Realtime tool choice
 
