@@ -1267,7 +1267,7 @@ def check_mlx_speech(voice, handler):
 
 
 def check_kokoro_pause(voice):
-    """Kokoro on MLX trims each sentence, so two sentences of one reply get a pause. PyTorch keeps enough silence."""
+    """Kokoro on MLX trims each line, so two of one reply get a pause. PyTorch keeps enough silence."""
     from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, TTSInput
     from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
 
@@ -1276,8 +1276,9 @@ def check_kokoro_pause(voice):
             self.backend, self.blocksize, self.speed = backend, 512, 1.0
             self.voice = self._initial_voice = "af_heart"
             self.lang_code = self._initial_lang_code = "a"
-            self._pipeline = lambda text, **options: iter([SimpleNamespace(audio=sound(text)[None])])
-            self.pipeline = lambda text, **options: iter([("", "", sound(text))])
+            self._pipeline = lambda text, **options: (
+                SimpleNamespace(audio=sound(line)[None]) for line in text.split("\n"))
+            self.pipeline = lambda text, **options: (("", "", sound(line)) for line in text.split("\n"))
 
     def sound(text):
         return np.full(0 if text == "Silent." else 2400, 0.5, dtype=np.float32)
@@ -1300,6 +1301,10 @@ def check_kokoro_pause(voice):
             first, rest = blocks[0], blocks[1:]
             assert not first[:quiet].any() and np.array_equal(first[quiet:], alone[0]), (backend, key, text)
             assert np.array_equal(np.concatenate(rest), np.concatenate(alone[1:])), (backend, key, text)
+        # A short line stays in one piece with the next one.
+        lines = np.concatenate(list(speaker.process(TTSInput(text="One.\nTwo."))))
+        one = np.concatenate(alone)
+        assert np.array_equal(lines, np.concatenate((one, np.zeros(pause, one.dtype), one))), (backend, len(lines))
         end = list(speaker.process(EndOfResponse(response_key="b")))
         assert end == [AUDIO_RESPONSE_DONE], end
 

@@ -16,6 +16,7 @@ import numpy as np
 from scipy import signal
 from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
+from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import AssistantOutputEvent
 from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, TTSInput
 
@@ -170,7 +171,7 @@ def check_edges(voice_at_24k):
     def silence(ms):
         return np.full(RATE * ms // 1000, 0.0005, np.float32)  # Not zero, unlike what fills up the last block.
 
-    word = np.concatenate((np.full(2400, 0.5, np.float32), np.full(1440, 0.003, np.float32)))  # With a quiet end.
+    word = np.concatenate((np.full(2400, 0.5, np.float32), np.full(1440, 0.0015, np.float32)))  # With a quiet end.
     long = np.concatenate((silence(300), word, silence(400)))
     short = np.concatenate((silence(90), word, silence(140)))
     for piece, shortened in ((long, np.concatenate((silence(100), word, silence(150)))),
@@ -189,6 +190,31 @@ def check_edges(voice_at_24k):
             count = len(expected)
             assert np.array_equal(speech[:count], (expected * 32768).astype("<i2")), (name, backend, len(speech), count)
             assert len(speech) - count < 768 and not speech[count:].any(), (name, backend, len(speech), count)
+
+
+def check_pause(runner):
+    """Two sentences of Kokoro are about 300 ms apart, in two pieces or on two lines of one."""
+    quiet = np.full(RATE * 3 // 10, 0.0005, np.float32)
+    piece = np.concatenate((quiet, np.full(2400, 0.5, np.float32), quiet))
+    for name, kind, _, settings in voices(piece):
+        if name != "kokoro":
+            continue
+        settings.update(
+            pipeline=lambda text, **options: (("", "", piece) for _ in text.split("\n")),
+            _pipeline=lambda text, **options: (SimpleNamespace(audio=piece[None]) for _ in text.split("\n")))
+        voice = build(name, kind, settings)
+        runner["_voice_at_24k"](voice)
+        prompts, replies = Queue(), Queue()
+        model = SimpleNamespace(queue_in=prompts, queue_out=replies, stop_event=Event(), process=None, _generate=None)
+        runner["order_replies"](SimpleNamespace(
+            handlers=[model, SimpleNamespace(queue_in=replies, queue_out=voice.queue_in), voice],
+            text_prompt_queue=prompts, cancel_scope=CancelScope()))
+        for texts in (("One.", "Two."), ("One.\nTwo.",)):
+            speech = np.concatenate([block for text in texts for block in voice.process(
+                TTSInput(text=text, response_key=str(texts), cancel_generation=0))])
+            gaps = np.diff(np.flatnonzero(np.abs(speech / 32768) > 0.01))
+            pauses = gaps[gaps > 1] * 1000 / RATE
+            assert len(pauses) == 1 and 250 <= pauses[0] <= 350, (voice.backend, texts, pauses)
 
 
 def check_realtime():
@@ -300,4 +326,5 @@ if __name__ == "__main__":
     runner = runpy.run_path(sys.argv[1])
     check_voices(runner["speak_at_24k"])
     check_edges(runner["_voice_at_24k"])
+    check_pause(runner)
     check_realtime()

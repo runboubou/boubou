@@ -762,7 +762,7 @@ def name_active_reply(service):
     service.handle_response_create = handle
 
 
-# MLX leaves 5 ms on each side of a sentence, so two are 300 ms apart.
+# MLX leaves 5 ms on each side of a line, so two are 300 ms apart.
 SENTENCE_PAUSE_MS = 290
 # The longest exact line that a Link host can send.
 LINE_CHARACTERS = 4096
@@ -1383,14 +1383,19 @@ def order_replies(unit, link_line=None):
             stop_speech.clear()
         if isinstance(item, TTSInput) and getattr(voice, "backend", None) == "mlx":
             voice_started.clear()
-        # Kokoro on MLX trims the silence around each sentence. Put a pause between two of one reply.
+        # Kokoro on MLX trims the silence around each line. Put a pause between two of one reply.
         pause = kokoro and key is not None and key == heard
+        line = None
         spoken = False
         try:
             for output in speak(item):
                 voice_started.set()
                 spoken = True
                 if isinstance(output, np.ndarray) and output.size:
+                    # The blocks of one line are views of the same array. A filled-up last block is a copy.
+                    if kokoro and output.base is not None:
+                        pause = pause or line is not None and output.base is not line
+                        line = output.base
                     if pause:
                         silence = np.zeros(SPEECH_RATE // 1000 * SENTENCE_PAUSE_MS, output.dtype)
                         output = np.concatenate((silence, output))
