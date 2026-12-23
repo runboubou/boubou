@@ -2385,7 +2385,7 @@ async def check_interruptions(outcome):
             if name == "follow-up":
                 assert finish_model.wait(5)
                 log.append("model returned")
-            if name in ("follow-up", "broken"):
+            if name in ("follow-up", "broken", "slow"):
                 yield LLMResponseChunk(**fields, text="stale")
 
     class Processor(LMOutputProcessor):
@@ -2464,6 +2464,9 @@ async def check_interruptions(outcome):
 
         def _generate_audio(self, text, voice):
             log.append((text, voice))
+            if text == "slow":
+                assert release_decoder.wait(5)
+                log.append("voice returned")
             if text == "Private failure.":
                 raise ValueError(text)
             return np.full(768, 0.25, dtype=np.float32)
@@ -2492,7 +2495,7 @@ async def check_interruptions(outcome):
     # Keep language detection out of this test on the older runner.
     processor._observe_assistant_language = lambda text: None
     pocket = Pocket()
-    if outcome in ("public", "link"):
+    if outcome in ("public", "link", "busy voice"):
         speaker = Kitten(stop, sentences, output)
     else:
         fake = SimpleNamespace(TTSModel=SimpleNamespace(load_model=lambda **kw: pocket))
@@ -2667,6 +2670,23 @@ async def check_interruptions(outcome):
         message = dict(type="message", role="user", content=[dict(type="input_text", text="Look it up.")])
         if outcome == "public":
             await check_public_voice(message)
+            return
+        if outcome == "busy voice":
+            # The voice cannot stop inside a sentence. The app hears of the cancel at once, and the next reply waits.
+            slow = await create("slow", input=[message], tools=[])
+            while ("slow", "startup") not in log:
+                await asyncio.sleep(0.01)
+            await send("response.cancel")
+            events = await done(slow, "cancelled")
+            assert "voice returned" not in log
+            following = await create("next", input=[message], tools=[])
+            await asyncio.sleep(0.5)
+            assert log == ["model slow", ("slow", "startup")] and wire.empty(), log
+            release_decoder.set()
+            events += await done(following, "completed")
+            assert log[2:] == ["voice returned", "model next", ("next", "startup")], log
+            audio = [event for event in events if event["type"] == "response.output_audio.delta"]
+            assert audio and {event["response_id"] for event in audio} == {following}
             return
         if outcome == "link":
             await check_link(message)
@@ -2886,7 +2906,7 @@ if __name__ == "__main__":
           patch.object(websocket_router, "create_app", websocket_router.create_app),
           patch.object(websocket_router, "_dispatch_client_event", websocket_router._dispatch_client_event)):
         voice["wait_for_speech"](b"a" * 64)
-        for outcome in ("public", "release", "timeout", "shutdown", "shutdown timeout", "compact"):
+        for outcome in ("public", "busy voice", "release", "timeout", "shutdown", "shutdown timeout", "compact"):
             asyncio.run(check_interruptions(outcome))
     voice["wait_for_speech"](b"a" * 64, link_key=LINK_KEY)
     asyncio.run(link_holds())
