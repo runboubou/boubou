@@ -259,6 +259,8 @@ impl Matcher {
                 && report.at.1.max(hi) - lo <= COVERED
             {
                 if found.is_some() {
+                    // Nothing tells which one is about this press. The reports of a quick double
+                    // tap can do this too, if both arrive before the first claim.
                     self.fence();
                     self.ambiguous = true;
                     return None;
@@ -549,6 +551,31 @@ mod tests {
             assert!(m.arm(sample(base, 0)));
             assert!(m.report(7, stamp(200), stamp(204), sample(base, 210)));
             assert_eq!(m.claim(lo, hi, Some(at(overlay))).is_some(), kept);
+        }
+    }
+
+    #[test]
+    fn a_double_tap_fences_only_if_both_reports_come_before_the_first_claim() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        for late in [false, true] {
+            let mut m = Matcher::new();
+            assert!(m.arm(sample(base, 0)));
+            // The game saw the key up only once between the taps, so `up` of the second report
+            // is `at` of the first.
+            assert!(m.report(7, stamp(84), stamp(100), sample(base, 105)));
+            if late {
+                assert!(m.report(8, stamp(100), stamp(133), sample(base, 136)));
+            }
+            assert_eq!(m.claim(at(97), at(101), None).is_some(), !late);
+            assert_eq!(m.armed(), !late);
+            if late {
+                assert!(m.arm(sample(base, 140)));
+            } else {
+                assert!(m.report(8, stamp(100), stamp(133), sample(base, 136)));
+            }
+            assert!(m.report(9, stamp(300), stamp(316), sample(base, 320)));
+            assert!(m.claim(at(310), at(314), Some(at(129))).is_some());
         }
     }
 
