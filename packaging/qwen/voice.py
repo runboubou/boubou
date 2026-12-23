@@ -973,7 +973,7 @@ def order_replies(unit, link_line=None):
         """What a Link session can choose from: the default budget, the largest one and the room that a reply takes."""
         if not mlx:
             context = (model if hasattr(model, "link_context") else model.client).context_tokens()
-            return context, context, actions.requested_tokens(config, response) or actions.REPLY_TOKENS
+            return context, context, actions.limit(config, response)
         text = getattr(model.model, "language_model", model.model)
         capacity = getattr(getattr(text, "args", None), "max_position_embeddings", None)
         if type(capacity) is not int or capacity <= 0:
@@ -1008,7 +1008,6 @@ def order_replies(unit, link_line=None):
             body, reserve = actions.mlx_messages(active_chat.to_transformers_chat), model.gen_kwargs["max_new_tokens"]
             if policy[1] in ("assisted", "required"):
                 body = actions.mlx_prompt(model, body, *policy)
-                reserve = actions.limit(turn.runtime_config, turn.response)
             tokens, _ = _count_context(model, body)
             return None if cancelled() else (body, (tokens, mlx_capacity(turn.runtime_config)), max(1, reserve))
         body, reserve = actions.preview(model, active_chat, turn.runtime_config, turn.response,
@@ -1028,6 +1027,10 @@ def order_replies(unit, link_line=None):
                 reserve = (actions.requested_tokens(turn.runtime_config, turn.response)
                            or max(reserve, capacity - tokens))
                 options["max_output_tokens"] = reserve
+        if linked_responses and policy[1] in ("assisted", "required"):
+            tokens, capacity = result
+            reserve = actions.call_limit(turn.runtime_config, turn.response, capacity - tokens)
+            options["max_output_tokens"] = reserve
         return None if cancelled() else (body, result, reserve)
 
     def fit_link_turn(active_chat, live, turn, options, counted):
@@ -1210,7 +1213,9 @@ def order_replies(unit, link_line=None):
                 raise RuntimeError("Cancelled before generation")
             if mlx:
                 reserve, limit = request._boubou_budget
-                fill_context = limit is None and policy[1] not in ("required", "assisted")
+                if policy[1] in ("required", "assisted"):
+                    reserve, limit = actions.mlx_budget(request.runtime_config, request.response, actions.REPLY_TOKENS)
+                fill_context = limit is None
                 # Only this worker can generate or compact until the reply releases its key.
                 original_gen_kwargs = model.gen_kwargs
                 model.gen_kwargs = dict(original_gen_kwargs, max_new_tokens=reserve)

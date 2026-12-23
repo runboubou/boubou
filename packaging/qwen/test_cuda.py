@@ -821,12 +821,15 @@ class Handler(BaseHTTPRequestHandler):
                                   "status": "completed", "output": [call], "usage": usage}}):
                     self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
             elif record.name in ("limited", "partial"):
-                # A reply of 300 tokens. Like b11960, stop it early where needed and still report completed.
+                # A reply of 300 tokens or a private call of 600. Like b11960, stop it early where needed and still
+                # report completed.
                 settings = ("stream", "temperature", "max_output_tokens")
                 prompt = {key: value for key, value in body.items() if key not in settings}
                 tokens = len(json.dumps(prompt, ensure_ascii=False, sort_keys=True))
-                used = min(300, body.get("max_output_tokens", 300), 8192 - tokens)
+                used = min(600 if "json_schema" in body else 300, body.get("max_output_tokens", 8192), 8192 - tokens)
                 text = "Hi" if record.name == "limited" else "Hi </l"
+                if "json_schema" in body:
+                    text = json.dumps({"follow": {"note": "a" * 600}})
                 item = {"type": "message", "id": "m", "role": "assistant", "status": "completed",
                         "content": [{"type": "output_text", "text": text, "annotations": []}]}
                 if body.get("tools"):
@@ -1874,6 +1877,103 @@ class Context(Fixture):
                 "max_output_tokens": limit})
             self.assertEqual(len(self.finished(status, limit)), proposed)
 
+    NOTE = {"type": "function", "name": "follow", "parameters": {
+        "type": "object", "properties": {"note": {"type": "string"}}, "additionalProperties": False}}
+
+    def called(self, status, limit):
+        """End the queued private reply, whose request must carry `limit`. Only a completed one gives its call."""
+        events = self.events()
+        sent = self.posts("/v1/responses")[-1]
+        self.assertIn("json_schema", sent)
+        self.assertEqual(sent.get("max_output_tokens"), limit)
+        done = events[-1].response
+        self.assertEqual(done.status, status)
+        calls = [json.loads(event.arguments) for event in events
+                 if event.type == "response.function_call_arguments.done"]
+        self.assertEqual(calls, [{"note": "a" * 600}] if status == "completed" else [])
+        self.assertEqual(sum(item.type == "function_call" for item in done.output), len(calls))
+
+    def test_a_function_uses_exactly_the_requested_limit(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.9, 0)
+        self.connect("limited", load=Mock(return_value=decider))
+        config = self.state.runtime_config
+        named = {"type": "function", "name": "follow"}
+        for choice, decision in (("required", "disabled"), (named, "disabled"), ("auto", "enabled")):
+            for fields in ({"tools": [], "tool_choice": "auto"}, {"decision_model": decision},
+                           {"tools": [self.NOTE], "tool_choice": choice}):
+                self.accept("session.update", "session.updated", session={"type": "realtime", **fields})
+            for limit, sent, status in ((None, 256, "failed"), (100, 100, "failed"), (600, 600, "failed"),
+                                        (2000, 2000, "completed"), ("inf", None, "completed")):
+                for typed in (True, False):
+                    with self.subTest(choice=choice, limit=limit, typed=typed):
+                        before = config.chat.copy(deep=True)
+                        config.session.max_output_tokens = 300 if typed and limit else limit
+                        if typed:
+                            self.accept("response.create", "response.created", response={
+                                "input": [self.user("Follow me")], "output_modalities": ["text"],
+                                **({"max_output_tokens": limit} if limit else {})})
+                        else:
+                            self.automatic("Follow me")
+                        self.called(status, sent)
+                        config.chat = before
+
+    def test_a_function_call_needs_room_in_the_context(self):
+        self.connect("limited")
+        chat = self.state.runtime_config.chat.copy(deep=True)
+
+        def request(size, limit):
+            self.state.runtime_config.chat = chat.copy(deep=True)
+            return {"input": [self.user("a" * size)], "tools": [self.NOTE], "tool_choice": "required",
+                    "output_modalities": ["text"], "max_output_tokens": limit}
+
+        self.accept("response.create", "response.created", response=request(1, 2000))
+        self.called("completed", 2000)
+        used = len(json.dumps(self.posts("/v1/responses/input_tokens")[-1], ensure_ascii=False, sort_keys=True)) - 1
+        # It fitted when a call kept only 256 tokens free.
+        self.refuse("response.create", "response", response=request(8192 - used - 1999, 2000))
+        self.accept("response.create", "response.created", response=request(8192 - used - 2000, 2000))
+        self.called("completed", 2000)
+        for room, status in ((256, "failed"), (600, "failed"), (601, "completed")):
+            with self.subTest(room=room):
+                self.accept("response.create", "response.created", response=request(8192 - used - room, "inf"))
+                self.called(status, None)
+        self.refuse("response.create", "response", response=request(8192 - used - 255, "inf"))
+
+    def test_a_long_function_call_still_follows_its_schema(self):
+        self.connect("limited")
+        tool = {**self.NOTE, "parameters": {
+            "type": "object", "properties": {"note": {"type": "string", "maxLength": 599}}}}
+        self.accept("response.create", "response.created", response={
+            "input": [self.user("Follow me")], "tools": [tool], "tool_choice": "required",
+            "output_modalities": ["text"], "max_output_tokens": 2000})
+        self.called("failed", 2000)
+
+    def test_a_link_function_uses_the_limit_that_was_reserved(self):
+        self.connect("limited", link=True)
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "context_budget": {"total_tokens": 4000}})
+        self.accept("conversation.item.create", "conversation.item.created", item=self.user("Follow me"))
+        chat = self.state.runtime_config.chat.copy(deep=True)
+        with patch.object(self.model.client, "count_tokens") as count:
+            for limit, tokens, sent, status in (
+                    (None, 3744, 256, "failed"), (100, 3900, 100, "failed"), (2000, 2000, 2000, "completed"),
+                    ("inf", 3400, 600, "failed"), ("inf", 1000, 3000, "completed")):
+                with self.subTest(limit=limit, tokens=tokens):
+                    count.return_value = tokens
+                    self.state.runtime_config.chat = chat.copy(deep=True)
+                    self.accept("response.create", "response.created", response={
+                        "tools": [self.NOTE], "tool_choice": "required",
+                        **({"max_output_tokens": limit} if limit else {})})
+                    self.called(status, sent)
+            count.return_value = 2001
+            self.state.runtime_config.chat = chat.copy(deep=True)
+            self.accept("response.create", "response.created", response={
+                "tools": [self.NOTE], "tool_choice": "required", "max_output_tokens": 2000})
+            self.assertEqual(self.events()[-1].response.status_details.error.type, "input_too_long")
+
     def test_a_cut_link_answer_is_incomplete(self):
         self.connect("limited", link=True)
         response = {"conversation": "none", "output_modalities": ["text"], "tools": [], "tool_choice": "none",
@@ -2111,7 +2211,8 @@ class Context(Fixture):
         session = self.state.runtime_config.session
         for choice, requested, reserve in (("auto", 64, 64), ("auto", 1024, 1024),
                                            ("auto", None, 256), ("required", 64, 64),
-                                           ("required", 1024, 256)):
+                                           ("required", 1024, 1024), ("required", None, 256),
+                                           ("required", "inf", 256)):
             with self.subTest(choice=choice, requested=requested):
                 session.tool_choice = choice
                 session.max_output_tokens = requested
@@ -2578,7 +2679,7 @@ class Context(Fixture):
         generation = self.posts("/v1/responses")[-1]
         self.assertEqual(count, {key: value for key, value in generation.items()
                                  if key not in ("stream", "temperature", "max_output_tokens")})
-        self.assertEqual(generation["max_output_tokens"], 256)
+        self.assertEqual(generation["max_output_tokens"], 1024)
         body = json.dumps(count, ensure_ascii=False)
         self.assertIn("Earlier result", body)
         self.assertIn("跟随我", body)

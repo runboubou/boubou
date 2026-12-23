@@ -1516,9 +1516,14 @@ async def check_mlx_context(voice, handler, lookup):
         named = {"type": "function", "name": "lookup"}
         for response, reserve in (({"tools": [lookup], "tool_choice": "required"}, 256),
                                   ({"tools": [lookup, other], "tool_choice": named}, 256),
-                                  ({"tools": [lookup], "tool_choice": named, "max_output_tokens": 100}, 100)):
+                                  ({"tools": [lookup], "tool_choice": named, "max_output_tokens": 100}, 100),
+                                  ({"tools": [lookup], "tool_choice": "required", "max_output_tokens": 2000}, 2000),
+                                  ({"tools": [lookup], "tool_choice": named, "max_output_tokens": 2000}, 2000)):
             await fits(await room(response), response)
             assert generated[-1] == (8192 - reserve, reserve)
+        forced = {"tools": [lookup], "tool_choice": "required"}
+        await fits(await room(forced), {**forced, "max_output_tokens": "inf"})
+        assert generated[-1] == (8192 - 256, 256)
 
         def heard(text, turn=(None, None), **options):
             """An automatic reply to speech. Returns the events before the model runs."""
@@ -1584,6 +1589,9 @@ async def check_mlx_context(voice, handler, lookup):
         await speech(1024)
         config.session.tool_choice = "required"
         await speech(256)
+        config.session.max_output_tokens = 2000
+        await speech(2000)
+        config.session.max_output_tokens = None
         config.session.tools, config.session.tool_choice = [], "auto"
 
         # The decision model picks the prompt first. Only that prompt counts.
@@ -1600,11 +1608,11 @@ async def check_mlx_context(voice, handler, lookup):
             await fits(await room({}), {})
             assert generated[-1] == (8192 - reserve, reserve)
             config._boubou_handled = handled
-        # The words of a reply without a function follow the limit too. A function takes at most 256.
+        # Words and functions follow the limit alike.
         for score, limits in ((0.1, (100, 2000)), (0.9, (100, 2000))):
             decider.score.return_value = score, 0
             for limit in limits:
-                reserve = limit if score < 0.5 else min(limit, 256)
+                reserve = limit
                 handled = dict(config._boubou_handled)
                 config.session.max_output_tokens = limit
                 await speech(reserve)
@@ -1621,11 +1629,20 @@ async def check_mlx_context(voice, handler, lookup):
         refused, = await send("response.create", response={"max_output_tokens": 8192})
         assert (refused.error.code, refused.error.param) == ("invalid_value", "response.max_output_tokens")
         handled, before = dict(config._boubou_handled), config.chat.copy(deep=True)
-        await send("response.create", response={"input": [user("Hello")], "max_output_tokens": "inf"})
-        finish()
-        prompt, limit = generated[-1]
-        assert prompt + limit == 8192 and limit > 1024
-        config.chat, config._boubou_handled = before, handled
+        for score in (0.1, 0.9):
+            decider.score.return_value = score, 0
+            await send("response.create", response={"input": [user("Hello")], "max_output_tokens": "inf"})
+            finish()
+            prompt, limit = generated[-1]
+            assert prompt + limit == 8192 and limit > 1024
+            config.chat, config._boubou_handled = before.copy(deep=True), dict(handled)
+            config.session.max_output_tokens = "inf"
+            heard("Hello.")
+            finish()
+            prompt, limit = generated[-1]
+            assert prompt + limit == 8192 and limit > 1024
+            config.session.max_output_tokens = None
+            config.chat, config._boubou_handled = before.copy(deep=True), dict(handled)
         large = {**lookup, "description": "b" * 9000}
         decider.score.return_value = 0.1, 0
         history, asked = len(config.chat.buffer), {"input": [user("Hello")], "tools": [large], "max_output_tokens": 100}
@@ -2036,6 +2053,10 @@ async def link_keeps_room_for_the_limit_that_was_asked_for(link):
             assert len(await request(size)) == total - reserve and link.limit == reserve
             link.config.chat.buffer.clear()
             await request(size + 1, "input_too_long")
+        await link.add("Look it up.")
+        prompt = await link.reply(tools=[link.lookup], tool_choice="required", max_output_tokens=own)
+        assert link.limit == (total - len(prompt) if own == "inf" else reserve)
+        await link.result(link.call, "Done.")
 
 
 class WideLink(MLXLink):
@@ -2155,6 +2176,10 @@ def check_mlx_limits(voice, handler, lookup):
                         reason = "length" if mode == "cut off" else "stop"
                         yield SimpleNamespace(text=written, finish_reason=reason)
                         return
+                    if mode == "long call":
+                        for index, text in enumerate(('lookup": {"note": "', *["a"] * 600, '"}}')):
+                            yield SimpleNamespace(text=text, finish_reason="stop" if index == 601 else None)
+                        return
                     assert 0 < max_tokens < 8192
                     for index in range(max_tokens):
                         last = index == max_tokens - 1
@@ -2263,7 +2288,9 @@ def check_mlx_limits(voice, handler, lookup):
                 assert done.status_details.error.type == "input_too_long"
                 assert not done.output
             calls = [(item.name, item.arguments) for item in done.output or [] if item.type == "function_call"]
-            assert calls == ([("lookup", "{}")] if mode == "text tool" else []), (mode, done)
+            assert calls == {"text tool": [("lookup", "{}")],
+                             "long call": [("lookup", '{"note": "' + "a" * 600 + '"}')]}.get(mode, []), (mode, done)
+            assert len(calls) == sum(event.type == "response.function_call_arguments.done" for event in events)
 
         return config, model, run
 
@@ -2306,10 +2333,15 @@ def check_mlx_limits(voice, handler, lookup):
             status="failed")
         run(512, 0, tools=[lookup], modality=modality, mode="stop", written=call + "\n</tool_call>", status="failed")
         run(20, 0, limit=20, tools=[lookup], modality=modality, mode="cut off", written=call[:30])
+    note = {**lookup, "parameters": {"type": "object", "properties": {"note": {"type": "string"}}}}
     with patch.object(voice["actions"], "mlx_keys", return_value=lambda tokens, logits: logits):
-        run(256, 0, limit=300, tools=[lookup], tool_choice="required", status="failed")
+        run(300, 0, limit=300, tools=[lookup], tool_choice="required", status="failed")
+        run(300, 0, limit=300, session_limit=7, tools=[lookup], tool_choice="required", modality="audio",
+            status="failed", reissues=({"max_output_tokens": 2},))
+        for limit, cap in ((2000, 2000), ("inf", 8191)):
+            run(cap, 0, limit=limit, tools=[note], tool_choice="required", mode="long call", status="completed")
         # A function reply that starts again keeps its limit too.
-        for limit, cap in ((100, 100), (None, 256), ("inf", 256)):
+        for limit, cap in ((100, 100), (None, 256), (2000, 2000), ("inf", 8191)):
             run(cap, 0, session_limit=limit, tools=[lookup], tool_choice="required", modality="audio",
                 status="failed", reissues=({"max_output_tokens": 2}, {"max_output_tokens": 3}))
     run(512, 1, mode="stop", status="completed")  # Same worker after cancellation and failure.
