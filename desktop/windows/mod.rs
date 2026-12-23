@@ -51,13 +51,10 @@ pub fn main() -> ExitCode {
     }
     // No console: standard handles may be closed, so failures only set the exit code.
     // With options that don't parse the app still starts, and its menu says how to correct them.
-    let runner = Developer::try_parse()
-        .map_err(|_| Trouble::Options)
-        .and_then(Developer::into_runner)
-        .unwrap_or_else(|trouble| {
-            tray::explain(trouble);
-            None
-        });
+    let runner = Developer::read(std::env::args_os().collect()).unwrap_or_else(|trouble| {
+        tray::explain(trouble);
+        None
+    });
     let claimed = data_folder().and_then(|folder| Ok((Owner::claim(&folder)?, folder)));
     let (_owner, folder) = match claimed {
         Ok((Some(owner), folder)) => (owner, folder),
@@ -144,9 +141,11 @@ struct Developer {
     #[arg(long = "game-folder", value_name = "FOLDER", requires = "runner")]
     game_folders: Vec<PathBuf>,
     /// The program in which an app in the shared folder can get voice. Repeat for more apps.
-    // Without a value it is empty, which is as wrong as any other.
-    #[arg(long = "voice-program", value_name = "APP_ID=PATH", requires = "runner",
-        num_args = 0..=1, default_missing_value = "")]
+    #[arg(
+        long = "voice-program",
+        value_name = "APP_ID=PATH",
+        requires = "runner"
+    )]
     voice_programs: Vec<OsString>,
 }
 
@@ -161,6 +160,29 @@ struct Runner {
 }
 
 impl Developer {
+    /// The runner that these arguments ask for, if any, or which option to correct.
+    fn read(args: Vec<OsString>) -> Result<Option<Runner>, Trouble> {
+        if let Ok(developer) = Self::try_parse_from(&args) {
+            return developer.into_runner();
+        }
+        // If the rest is a complete runner, only `--voice-program` can be wrong. A path without
+        // its quotes leaves several values behind the option, so they go with it.
+        let mut voice = false;
+        let rest = args.iter().filter(|arg| {
+            let arg = arg.as_encoded_bytes();
+            if arg.starts_with(b"--") {
+                voice = arg.starts_with(b"--voice-program");
+            }
+            !voice
+        });
+        match Self::try_parse_from(rest) {
+            Ok(Self {
+                runner: Some(_), ..
+            }) => Err(Trouble::VoiceProgram),
+            _ => Err(Trouble::Options),
+        }
+    }
+
     fn into_runner(self) -> Result<Option<Runner>, Trouble> {
         let (Some(root), Some(index), Some(pin)) = (self.runner, self.index, self.index_sha256)
         else {
@@ -309,16 +331,14 @@ mod tests {
 
     #[test]
     fn a_wrong_voice_program_starts_no_runner() {
-        let runner = |voice: &[&str]| {
-            let args = [
-                "boubou-desktop",
-                "--runner=r",
-                "--index=i",
-                "--index-sha256=d",
-            ];
-            let args = args.iter().chain(voice);
-            Developer::try_parse_from(args).unwrap().into_runner()
-        };
+        let read = |args: &[&str]| Developer::read(args.iter().map(OsString::from).collect());
+        let full = [
+            "boubou-desktop",
+            "--runner=r",
+            "--index=i",
+            "--index-sha256=d",
+        ];
+        let runner = |voice: &[&str]| read(&[&full, voice].concat());
         let program = std::env::current_exe().unwrap();
         let of = |id: &str| format!("--voice-program={id}={}", program.display());
         let (reader, writer) = (of("com.example.reader"), of("com.example.writer"));
@@ -338,8 +358,30 @@ mod tests {
             &["--voice-program=com.example.reader"],
             &["--voice-program="],
             &["--voice-program"],
+            &["--voice-program", "--game-folder=g"],
+            // A path without its quotes.
+            &["--voice-program", r"a.b=C:\Program", r"Files\R\R.exe"],
+            &[
+                r"--voice-program=a.b=C:\My",
+                "-",
+                r"Apps\R.exe",
+                "--game-folder=g",
+            ],
         ] {
             assert_eq!(runner(wrong), Err(Trouble::VoiceProgram), "{wrong:?}");
+        }
+
+        // Here the other options are wrong, whatever the voice program is.
+        for wrong in [
+            &[&*reader, "--game-folder", r"C:\My", "Games"][..],
+            &[&reader, "--unknown"],
+            &["--game-folder"],
+        ] {
+            assert_eq!(runner(wrong), Err(Trouble::Options), "{wrong:?}");
+        }
+        for args in [&full[..1], &full[..3]] {
+            let args = [args, &["--voice-program", "a.b=C:", "R.exe"]].concat();
+            assert_eq!(read(&args), Err(Trouble::Options), "{args:?}");
         }
     }
 }

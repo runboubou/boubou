@@ -313,7 +313,8 @@ BouBou accepts the option only if all of these hold:
 
 The last two rules look at the file that a link leads to. If one option breaks a
 rule, no runner starts and the menu says **BouBou cannot use a program given for
-voice**. Correct it and start the app again.
+voice**. The same happens if a path with spaces has no quotes. Correct it and
+start the app again.
 
 ### Optional action decisions
 
