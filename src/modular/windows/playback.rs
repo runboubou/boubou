@@ -93,7 +93,9 @@ impl Queue {
     }
 }
 
-/// Underruns and a refused real-time priority leave the stream playing.
+/// Underruns leave the stream playing. So would a refused real-time priority, but cpal 0.18.2
+/// never reports that as `RealtimeDenied` on Windows. It asks for a high priority instead, and
+/// if Windows refuses that too, it reports `BackendError`, which counts as a lost device.
 fn fatal(kind: cpal::ErrorKind) -> bool {
     !matches!(
         kind,

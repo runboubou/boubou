@@ -31,7 +31,7 @@ sha2 = "0.11"
 tungstenite = "0.30"
 
 [target.'cfg(windows)'.dependencies]
-cpal = "0.18"
+cpal = { version = "0.18", features = ["realtime"] }
 dirs = "7"
 sonora-common-audio = "0.3"
 windows = { version = "0.62.2", default-features = false, features = [
