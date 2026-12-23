@@ -1175,6 +1175,7 @@ class Context(Fixture):
 
     def test_an_audio_setting_that_does_nothing_is_refused_and_a_reply_continues(self):
         self.connect()
+        self.service.stt_supported_languages = {"en"}
 
         def refuse(kind, param, body):
             (event,) = self.send(kind, **{param.split(".")[0]: body})
@@ -1185,7 +1186,8 @@ class Context(Fixture):
         before = self.state.runtime_config.session.model_dump()
         for field, value in (
                 ("turn_detection.type", {"type": "semantic_vad"}), ("noise_reduction", {"type": "near_field"}),
-                ("turn_detection.min_interruption_words", {"type": "server_vad", "min_interruption_words": 2})):
+                ("turn_detection.min_interruption_words", {"type": "server_vad", "min_interruption_words": 2}),
+                ("transcription.language", {"language": "xx"})):
             refuse("session.update", "session.audio.input." + field,
                    {"type": "realtime", "instructions": "Changed.", "audio": {"input": {field.split(".")[0]: value}}})
             self.assertEqual(self.state.runtime_config.session.model_dump(), before)

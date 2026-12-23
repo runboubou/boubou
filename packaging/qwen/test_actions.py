@@ -316,6 +316,7 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.route = voice.keep_startup_voice(self.route)
+        voice.name_refused_language(self.service)
         # Only the macOS pin does.
         self.reads_interruption = hasattr(self.service, "session_min_interruption_words")
 
@@ -417,6 +418,34 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(prompts.qsize(), int(active))
                     self.assertEqual((self.state.current_response_id, self.state.in_response,
                                       self.unit.cancel_scope.generation), before)
+
+    async def test_the_pinned_handler_refuses_a_language_by_name(self):
+        async def language(value):
+            return await self.dispatch(instructions="must not stick", audio={"input": {"transcription": {
+                "language": value}}})
+
+        path, before = "session.audio.input.transcription.language", self.cfg.session.model_dump()
+        self.service.stt_supported_languages = {"en"}
+        self.service.stt_auto_reset_supported = False
+        for value in ("xx", " ", "auto"):
+            with self.subTest(value):
+                self.assert_unsupported(await language(value), path)
+        if self.reads_interruption:
+            from speech_to_speech.speech_languages import SpeechLanguageCapabilities
+
+            fixed = SpeechLanguageCapabilities(languages=frozenset({"en", "de"}), supports_language_selection=False)
+            with patch.object(self.service, "stt_language_capabilities", fixed):
+                event = await language("de")
+            self.assertIn("cannot accept a per-session language hint", event.error.message)
+            self.assert_unsupported(event, path)
+            # The pin's other refusals name no language.
+            for settings in ({"reasoning": {"effort": "Language "}},
+                             {"audio": {"input": {"turn_detection": {"type": "server_vad",
+                                                                       "min_interruption_words": -1}}}}):
+                event = await self.dispatch(**settings)
+                self.assertEqual((event.error.type, event.error.code), ("invalid_request_error", None))
+        self.assertEqual(self.cfg.session.model_dump(), before)
+        self.assertEqual((await language("en")).type, "session.updated")
 
 
 class Decisions(unittest.TestCase):

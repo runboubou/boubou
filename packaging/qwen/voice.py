@@ -522,6 +522,21 @@ def _public_mlx_token_limits(service):
     return snapshot
 
 
+def name_refused_language(service):
+    """Add the code and field that the pinned handler leaves out when it cannot take transcription.language."""
+    update = service.handle_session_update
+
+    def handle(conn_id, event):
+        refused = update(conn_id, event)
+        # Every language message of both pins opens like this, and no other refusal of an update does.
+        if refused is not None and refused.error.message.startswith(("Auto ", "Language ", "The active ")):
+            refused.error.code = "unsupported_parameter"
+            refused.error.param = "session.audio.input.transcription.language"
+        return refused
+
+    service.handle_session_update = handle
+
+
 def order_replies(unit, link_line=None):
     """Admit one reply at a time. Its model and voice can still stream together."""
     import threading
@@ -1147,6 +1162,8 @@ def order_replies(unit, link_line=None):
     service = getattr(unit, "service", None)
     if service is not None and link_line is not None and local:
         service.context_limits = context_limits
+    if service is not None and link_line is None:
+        name_refused_language(service)
     if service is not None and (link_line is not None or _checked_model(unit) is model):
         dispatch_pipeline = service.dispatch_pipeline_event
 
