@@ -1949,7 +1949,12 @@ fn another_game_links_once_the_epoch_of_the_first_ends() {
         let (a, b, mut game, mut host) = owned(false);
         if folder_gone {
             // The writer may still be busy in it, so it is moved and not removed.
-            fs::rename(&a.0, b.0.join("gone")).unwrap();
+            // Windows refuses the move while a file in it is open.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while let Err(error) = fs::rename(&a.0, b.0.join("gone")) {
+                assert!(Instant::now() < deadline, "{error}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         knock(&b);
         game.tick_with(&mut host, false).unwrap();
