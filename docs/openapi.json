@@ -3578,7 +3578,7 @@
       },
       "SpeechRequest": {
         "type": "object",
-        "description": "One UTF-8 JSON object with each key at most once and only finite numbers. Unknown fields are ignored.",
+        "description": "One UTF-8 JSON object with each key at most once and only finite numbers. Fields not listed here are ignored.",
         "required": [
           "input"
         ],
@@ -3633,6 +3633,83 @@
             "const": "audio",
             "default": "audio",
             "description": "Any other string gets `unsupported_parameter`; a non-string gets `invalid_request`."
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Must be `auto`, empty or whitespace. Any other value gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
+            "pattern": "^(auto|\\s*)$"
+          },
+          "lang_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Must be `auto`, empty or whitespace. Any other value gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
+            "pattern": "^(auto|\\s*)$"
+          },
+          "emotion": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Must be empty or whitespace. Any other value gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
+            "pattern": "^\\s*$"
+          },
+          "style": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Must be empty or whitespace. Any other value gets `unsupported_parameter`. Blank means empty after Python `str.strip()` (whitespace as in `str.isspace()`); the `pattern` only approximates that rule.",
+            "pattern": "^\\s*$"
+          },
+          "sample_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "enum": [
+              24000,
+              null
+            ],
+            "description": "Any other value gets `unsupported_parameter`."
+          },
+          "volume": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "enum": [
+              1,
+              null
+            ],
+            "description": "Any other value gets `unsupported_parameter`."
+          },
+          "pitch": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "enum": [
+              0,
+              null
+            ],
+            "description": "Any other value gets `unsupported_parameter`."
+          },
+          "temperature": {
+            "type": "null",
+            "description": "Any other value gets `unsupported_parameter`."
+          },
+          "top_p": {
+            "type": "null",
+            "description": "Any other value gets `unsupported_parameter`."
+          },
+          "seed": {
+            "type": "null",
+            "description": "Any other value gets `unsupported_parameter`."
           }
         }
       },
