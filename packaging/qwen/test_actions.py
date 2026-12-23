@@ -751,7 +751,15 @@ class Decisions(unittest.TestCase):
         for text in (lookup[:40], "One moment. " + lookup[:40]):
             self.assertEqual(self.mlx_reply(list(text), [LOOKUP], finished=False, cut_off=True)[1], [])
             self.assertIsNone(self.mlx_reply(list(text), [LOOKUP], finished=False)[1])
-        self.assertIsNone(self.mlx_reply(list(lookup), [LOOKUP], finished=False, cut_off=True)[1])
+        # So does one whose call was complete, but the call is not released.
+        self.assertEqual(self.mlx_reply(list(lookup), [LOOKUP], finished=False, cut_off=True), ("", []))
+        self.assertIsNone(self.mlx_reply(list(lookup), [LOOKUP], finished=False)[1])
+        # All its words are kept.
+        reply = f"Sure. {lookup} It is red. It is blue. {lookup} It is gre"
+        for modality in ("audio", "text"):
+            for pieces in (list(reply), [reply]):
+                text, calls = self.mlx_reply(pieces, [LOOKUP], modality=modality, finished=False, cut_off=True)
+                self.assertEqual(("".join(text.split()), calls), ("Sure.Itisred.Itisblue.Itisgre", []))
         # Tags outside a block are never spoken.
         for tools in ([], [LOOKUP]):
             for text in ("<function=lookup>\n</function>", "Sure.\n</tool_call>", "One. <function=lookup> Two. Three."):

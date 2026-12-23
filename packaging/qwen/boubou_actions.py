@@ -632,9 +632,23 @@ def parse(text, tools, choice):
 REPLY_TOKENS = 256
 
 
+def _requested_limit(config, response):
+    return getattr(response, "max_output_tokens", None) or getattr(config.session, "max_output_tokens", None)
+
+
 def requested_tokens(config, response):
-    requested = getattr(response, "max_output_tokens", None) or getattr(config.session, "max_output_tokens", None)
+    requested = _requested_limit(config, response)
     return requested if type(requested) is int and requested > 0 else None
+
+
+def mlx_budget(config, response, default):
+    """The tokens to keep free for a Mac reply in words, and the most it can use. The second is None
+    when that is the rest of the context."""
+    if (requested := requested_tokens(config, response)) is not None:
+        return requested, requested
+    # The owner's own runner options can remove the default limit with -1.
+    endless = _requested_limit(config, response) == "inf" or default <= 0
+    return max(1, default), None if endless else default
 
 
 def context_budget(config, default):
@@ -1136,6 +1150,10 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
         if block and not pending and (tools or not said) and not getattr(ctx, "_boubou_cut_off", False):
             raise ValueError("Unusable function call")
         if pending:
+            if getattr(ctx, "_boubou_cut_off", False):
+                # The reply ends as incomplete, with all its words but without its calls.
+                yield from (chunk for chunk in pending if not chunk.tools)
+                return
             if not getattr(ctx, "_boubou_finished", False):
                 raise ValueError("Incomplete tool stream")
             _check_mlx_blocks(ctx.raw_generated_text, (t for chunk in pending for t in chunk.tools), lm)

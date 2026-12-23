@@ -623,24 +623,12 @@ def finish_pocket_streams(voice, stop, on_failure):
 
 
 def _public_mlx_token_limits(service):
-    """Keep client limits across retries and token exhaustion across audio resumption."""
+    """Keep token budgets across retries and token exhaustion across audio resumption."""
     response = service.response
-    create, suspend = service.handle_response_create, response._suspended_reply
+    suspend, suspend_idle = response._suspended_reply, response.suspend_idle_reply
     reissue, resume = response.reissue_suspended, response.resume_suspended
     finish = response.finish_response
-    admission = ContextVar("mlx_response_admission", default=None)
-    use_request_limit = object()
-
-    def admit(state, limit, call, *args):
-        token = admission.set((state, limit))
-        try:
-            return call(*args)
-        finally:
-            admission.reset(token)
-
-    def client_create(conn_id, event):
-        # The inbound router calls the service facade; server reissues call the handler directly.
-        return admit(service._state(conn_id), use_request_limit, create, conn_id, event)
+    reissued = ContextVar("mlx_reissued_budget", default=None)
 
     def suspended_reply(conn_id, turn_id):
         reply = suspend(conn_id, turn_id)
@@ -648,20 +636,29 @@ def _public_mlx_token_limits(service):
             return None
         state = service._state(conn_id)
         if reply.reissue:
-            key, limit = getattr(state, "_boubou_admission_limit", (None, None))
-            if key is not None and key == state.current_response_key:
-                reply._boubou_admission_limit = limit
+            reply._boubou_budget = getattr(state, "_boubou_budgets", {}).get(state.current_response_key)
         elif (reply.response_key is not None and state.response_incomplete
               and state.response_incomplete_reason == "max_output_tokens"):
             # The ordered done event is not replayed if only audio is still draining.
             reply._boubou_token_exhausted = True
         return reply
 
-    def reissue_reply(conn_id):
+    def suspend_idle_reply(conn_id, event):
         state = service._state(conn_id)
-        if hasattr(state.suspended, "_boubou_admission_limit"):
-            return admit(state, state.suspended._boubou_admission_limit, reissue, conn_id)
-        return reissue(conn_id)
+        earlier = state.suspended
+        suspend_idle(conn_id, event)
+        if state.suspended is not earlier and state.suspended.reissue:
+            # An automatic reply that was still queued.
+            state.suspended._boubou_budget = next(
+                (budget for key, budget in reversed(getattr(state, "_boubou_budgets", {}).items())
+                 if key in state.pending_response_keys), None)
+
+    def reissue_reply(conn_id):
+        token = reissued.set(getattr(service._state(conn_id).suspended, "_boubou_budget", None))
+        try:
+            return reissue(conn_id)
+        finally:
+            reissued.reset(token)
 
     def resume_reply(conn_id):
         state = service._state(conn_id)
@@ -685,28 +682,23 @@ def _public_mlx_token_limits(service):
             return events
         return finish(conn_id, status, reason, response_key=response_key, **kwargs)
 
-    def snapshot(request, *, ordinary):
-        source = admission.get()
-        if source is None:
-            return
-        state, limit = source
-        if state.current_response_key != request.response_key:
-            return
-        if limit is use_request_limit:
-            limit = getattr(request.response, "max_output_tokens", None)
-            if limit is None:
-                limit = request.runtime_config.session.max_output_tokens
-        # A forced or assisted attempt can be interrupted and retried as ordinary.
-        state._boubou_admission_limit = request.response_key, limit
-        if ordinary:
-            request._boubou_token_limit = limit
+    def keep_budget(request, budget):
+        """Return the request's budget and session limit, or the earlier ones if it repeats an interrupted reply."""
+        budget = reissued.get() or budget
+        for state in service._conns.values():
+            if state.runtime_config is request.runtime_config:
+                live = {state.current_response_key, *state.pending_response_keys}
+                # A forced or assisted attempt can be interrupted and retried as ordinary.
+                state._boubou_budgets = {**{key: kept for key, kept in getattr(state, "_boubou_budgets", {}).items()
+                                            if key in live}, request.response_key: budget}
+        return budget
 
-    service.handle_response_create = client_create
     response._suspended_reply = suspended_reply
+    response.suspend_idle_reply = suspend_idle_reply
     response.reissue_suspended = reissue_reply
     response.resume_suspended = resume_reply
     response.finish_response = finish_reply
-    return snapshot
+    return keep_budget
 
 
 ACTIVE_REPLY = "conversation_already_has_active_response"
@@ -788,8 +780,9 @@ def order_replies(unit, link_line=None):
     finish_reason = None
     automatic = False
     mlx_overflow = None
+    fill_context = False
     mlx = getattr(model, "backend", None) == "mlx"
-    token_limit = _public_mlx_token_limits(unit.service) if mlx and link_line is None else None
+    keep_budget = _public_mlx_token_limits(unit.service) if mlx and link_line is None else None
     local = (mlx or
              (getattr(model, "stream", False) and
               (getattr(model, "checks_call_stream", False) or
@@ -825,9 +818,14 @@ def order_replies(unit, link_line=None):
                                     and item.response_key in state.pending_response_keys
                                     for state in getattr(service, "_conns", {}).values())):
                         item._boubou_automatic_session = item.runtime_config.session.model_copy(deep=True)
-                if token_limit is not None:
-                    ordinary = not assisted and item._boubou_action[1] not in ("required", "assisted")
-                    token_limit(item, ordinary=ordinary)
+                if mlx:
+                    budget = (actions.mlx_budget(item.runtime_config, item.response, model.reply_ceiling),
+                              item.runtime_config.session.max_output_tokens)
+                    item._boubou_budget, session_limit = (
+                        keep_budget(item, budget) if keep_budget is not None else budget)
+                    if not assisted:
+                        # A function reply takes its own limit from the session's.
+                        item._boubou_action = *item._boubou_action[:-1], session_limit
         enqueue(item, *args, **kwargs)
 
     def stale(generation):
@@ -983,7 +981,8 @@ def order_replies(unit, link_line=None):
         capacity = getattr(getattr(text, "args", None), "max_position_embeddings", None)
         if type(capacity) is not int or capacity <= 0:
             raise RuntimeError("The loaded text model did not report its context size.")
-        return min(MLX_CONTEXT_TOKENS, capacity), capacity, max(1, model.reply_ceiling)
+        room, _ = actions.mlx_budget(config, response, model.reply_ceiling)
+        return min(MLX_CONTEXT_TOKENS, capacity), capacity, room
 
     def mlx_capacity(config):
         """The most tokens that the prompt and reply can use together."""
@@ -1108,6 +1107,13 @@ def order_replies(unit, link_line=None):
         if policy is not None:
             tools, choice = policy
             if mlx:
+                if fill_context:
+                    turn = SimpleNamespace(runtime_config=args[-2], response=args[-1])
+                    if (counted := count_request(args[0], turn, None)) is None:
+                        return
+                    _, (tokens, capacity), reserve = counted
+                    # MLX does not stop at the end of the context.
+                    model.gen_kwargs["max_new_tokens"] = max(reserve, capacity - tokens)
                 return (yield from actions.mlx(model, generate, tools, choice, cancelled, *args,
                                                check_context=check_mlx_context, **kwargs))
             if (local or automatic) and hasattr(model, "_tool_call"):
@@ -1147,7 +1153,7 @@ def order_replies(unit, link_line=None):
 
     def reply(request):
         nonlocal model_thread, policy, prepared, live_chat, finish_reason, automatic, mlx_overflow
-        nonlocal link_turn
+        nonlocal link_turn, fill_context
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -1205,13 +1211,12 @@ def order_replies(unit, link_line=None):
                 request.response = prepared.response
             if cancelled():
                 raise RuntimeError("Cancelled before generation")
-            if hasattr(request, "_boubou_token_limit"):
-                limit = request._boubou_token_limit
-                ceiling = model.gen_kwargs["max_new_tokens"]
-                if type(limit) is int and limit > 0 and (ceiling == -1 or limit < ceiling):
-                    # Only this worker can generate or compact until the reply releases its key.
-                    original_gen_kwargs = model.gen_kwargs
-                    model.gen_kwargs = dict(original_gen_kwargs, max_new_tokens=limit)
+            if mlx:
+                reserve, limit = request._boubou_budget
+                fill_context = limit is None and policy[1] not in ("required", "assisted")
+                # Only this worker can generate or compact until the reply releases its key.
+                original_gen_kwargs = model.gen_kwargs
+                model.gen_kwargs = dict(original_gen_kwargs, max_new_tokens=reserve)
             for output in process(request):
                 if isinstance(output, EndOfResponse):
                     end = output
@@ -1249,7 +1254,7 @@ def order_replies(unit, link_line=None):
             if isolated:
                 provider.max_retries = retries
             policy = prepared = live_chat = link_turn = None
-            automatic = False
+            automatic = fill_context = False
             mlx_overflow = None
             model_thread = None
             model.cancel_scope = scope
@@ -1903,9 +1908,8 @@ def fit_context(dispatch):
         from speech_to_speech.LLM.utils import current_date_for_prompt
         from speech_to_speech.utils.utils import is_out_of_band
 
-        session, tools, choice = config.session, [], "none"
-        assisted, private = selected is not None, None
-        if assisted:
+        session, tools, choice, private = config.session, [], "none", None
+        if selected is not None:
             functions, choice = selected
         elif not is_out_of_band(response):
             fields = {key: getattr(response, key) for key in ("tools", "tool_choice")
@@ -1914,8 +1918,7 @@ def fit_context(dispatch):
                 functions, choice = actions.effective(session, fields)
             except ValueError:
                 return None  # Tool negotiation refuses it.
-            assisted = choice == "auto" and getattr(session, "decision_model", None) == "enabled"
-            if assisted:
+            if choice == "auto" and getattr(session, "decision_model", None) == "enabled":
                 choice = "none"  # Like preview(), count the plain speech that is always one outcome.
             elif choice == "auto":
                 tools = fields.get("tools", session.tools)
@@ -1931,11 +1934,8 @@ def fit_context(dispatch):
         messages = actions.mlx_messages(chat.to_transformers_chat)
         if private is not None:
             return actions.mlx_prompt(model, messages, functions, private), actions.limit(config, response)
-        reserve, asked = model.reply_ceiling, actions.requested_tokens(config, response)
-        # The words of a reply that the decision model checked are not capped by the app's limit.
-        if asked is not None and not assisted and (reserve <= 0 or asked < reserve):
-            reserve = asked
-        return messages, max(1, reserve)
+        reserve, _ = actions.mlx_budget(config, response, model.reply_ceiling)
+        return messages, reserve
 
     async def count(model, request):
         try:
@@ -1945,11 +1945,17 @@ def fit_context(dispatch):
             return None, error
 
     def overflow(service, raw, param, result, reserve):
-        message = _context_overflow(result, reserve)
+        code, message = "input_too_long", _context_overflow(result, reserve)
+        asked = _number((raw.get(param) or {}).get("max_output_tokens"), whole=True) if param != "item" else None
+        if result is not None and asked is not None and result[1] <= asked < float("inf"):
+            # No shorter request can make room for this reply.
+            code, param = "invalid_value", param + ".max_output_tokens"
+            message = (f"{param} must be below {result[1]}, the number of tokens that the context holds "
+                       "for a request and its reply.")
         if message is None:
             return None
         event = service.make_error(message, "invalid_request_error")
-        event.error.code, event.error.param = "input_too_long", param
+        event.error.code, event.error.param = code, param
         if isinstance(raw.get("event_id"), str):
             event.error.event_id = raw["event_id"]
         return event
