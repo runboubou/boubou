@@ -2890,6 +2890,160 @@ class Context(Fixture):
                     self.assertIn(text, sent)
                 decider.score.assert_called_once()
 
+    def end_input_on_request(self):
+        """Install the hook until the test ends. Return the real voice detector, without its model."""
+        from unittest.mock import MagicMock, Mock
+        from speech_to_speech.api.openai_realtime import websocket_router
+        from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
+        from speech_to_speech.LLM.audio_input_notifier import AudioInputNotifier
+        from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
+
+        torch = MagicMock()
+        torch.hub.load.return_value = Mock(), None
+        self.enterContext(patch.dict(sys.modules, torch=torch))
+        from speech_to_speech.VAD.vad_handler import VADHandler
+
+        for owner, name in ((websocket_router, "_dispatch_client_event"), (VADHandler, "process"),
+                            (VADHandler, "on_session_end"), (RealtimeService, "dispatch_pipeline_event"),
+                            (RealtimeService, "unregister"), (RuntimeConfig, "create_response_enabled"),
+                            (TranscriptionNotifier, "process_pipeline_event"),
+                            (AudioInputNotifier, "process_pipeline_event")):
+            self.enterContext(patch.object(owner, name, getattr(owner, name)))
+        cuda.voice.end_input_on_request()
+        return VADHandler
+
+    def connect_speech(self, detector, load=None):
+        """Connect with turn detection off and scripted recognition. Return the two steps that follow a commit."""
+        from queue import Queue
+        from threading import Event
+        from speech_to_speech.pipeline.messages import PIPELINE_END, Transcription
+        from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+        from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
+        from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
+
+        class Ears(BaseSTTHandler):
+            def setup(self, results):
+                self.results, self.speculative_turns = iter(results), tracker
+
+            def process(self, audio):
+                result = next(self.results)
+                if isinstance(result, Exception):
+                    raise result
+                yield Transcription(text=result, turn_id=audio.turn_id, turn_revision=audio.turn_revision)
+
+        tracker, listen, recorded, heard, text = SpeculativeTurnTracker(), Event(), Queue(), Queue(), Queue()
+        listen.set()
+        self.connect("action" if load else "context", load, tracker=tracker)
+        self.unit.input_queue = Queue()
+        vad = detector(Event(), self.unit.input_queue, recorded, setup_kwargs=dict(
+            should_listen=listen, speculative_turns=tracker, text_output_queue=text, smart_turn=False))
+
+        def publish():
+            events = []
+            while not text.empty():
+                events += self.service.dispatch_pipeline_event(self.session, text.get_nowait())
+            return [event.type for event in events]
+
+        def record():
+            self.unit.input_queue.put(PIPELINE_END)
+            vad.run()
+            return publish()
+
+        def transcribe(*results):
+            Ears(Event(), recorded, heard, setup_args=(results,)).run()
+            TranscriptionNotifier(Event(), heard, Queue(), setup_kwargs={"text_output_queue": text}).run()
+            return publish()
+
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "audio": {"input": {"turn_detection": None}}})
+        return record, transcribe
+
+    def test_a_reply_waits_for_the_transcript_of_committed_speech(self):
+        import asyncio
+        import base64
+        from unittest.mock import Mock
+
+        audio = base64.b64encode(b"\1\0" * 2048).decode()
+        tool = {"type": "function", "name": "follow", "parameters": {
+            "type": "object", "properties": {}, "additionalProperties": False}}
+        text = {"output_modalities": ["text"]}
+        detector = self.end_input_on_request()
+        for case in ("commit", "committed", "decision", "long", "empty", "failed", "cancel", "disconnect"):
+            with self.subTest(case=case):
+                decider = Mock(threshold=0.5)
+                decider.score.return_value = (0.9, 0)
+                record, transcribe = self.connect_speech(
+                    detector, Mock(return_value=decider) if case == "decision" else None)
+                if case == "decision":
+                    self.accept("session.update", "session.updated", session={
+                        "type": "realtime", "tools": [], "decision_model": "enabled"})
+                self.accept("conversation.item.create", "conversation.item.created", item=self.user("Earlier."))
+
+                def counts():
+                    return self.posts("/v1/responses/input_tokens")
+
+                async def send(kind, **fields):
+                    await asyncio.wait_for(self.route(self.unit, self.session, {
+                        "type": kind, "event_id": "client", **fields}, self.wire), 1)
+
+                def sent():
+                    return [event for call in self.wire.send_events.await_args_list for event in call.args[0]]
+
+                async def settle():
+                    await asyncio.wait_for(asyncio.gather(
+                        *asyncio.all_tasks() - {asyncio.current_task()}, return_exceptions=True), 5)
+
+                async def scenario():
+                    self.wire.reset_mock()
+                    counted = len(counts())
+                    await send("input_audio_buffer.append", audio=audio)
+                    await send("input_audio_buffer.commit")
+                    if case != "commit":
+                        self.assertIn("input_audio_buffer.committed", record())
+                    await send("response.create", response={**text, "tools": [tool]} if case == "decision" else text)
+                    await asyncio.sleep(0.05)
+                    self.assertEqual((sent(), len(counts()), self.prompts.empty()), ([], counted, True))
+                    if case == "commit":
+                        record()
+                    elif case in ("cancel", "disconnect"):
+                        if case == "cancel":
+                            await send("response.cancel")
+                        else:  # The router cancels the scope of a released session.
+                            self.unit.session.released_at = 1
+                            self.unit.cancel_scope.cancel()
+                        await settle()
+                        self.assertFalse(hasattr(self.unit.session, "_boubou_preparation_cleanup"))
+                        transcribe("Withdrawn.")
+                        self.assertEqual((sent(), len(counts()), self.prompts.empty()), ([], counted, True))
+                        if case == "disconnect":
+                            return
+                        await send("input_audio_buffer.append", audio=audio)
+                        await send("input_audio_buffer.commit")
+                        await send("response.create", response=text)
+                        record()
+                    result = {"long": "a" * 9000, "empty": "", "failed": RuntimeError("PRIVATE")}.get(
+                        case, "New words.")
+                    self.assertEqual(transcribe(result)[-1], "conversation.item.input_audio_transcription." + (
+                        "failed" if case == "failed" else "completed"))
+                    await settle()
+
+                asyncio.run(scenario())
+                if case == "disconnect":
+                    continue
+                event, = sent()
+                if case == "long":  # The words are counted before the reply starts.
+                    self.assertEqual((event.type, event.error.code), ("error", "input_too_long"))
+                    self.assertTrue(self.prompts.empty())
+                    continue
+                self.assertEqual(event.type, "response.created")
+                self.assertEqual(self.events()[-1].response.status, "completed")
+                self.assertTrue(self.prompts.empty())
+                for path in ("/v1/responses/input_tokens", "/v1/responses"):
+                    body = json.dumps(self.posts(path)[-1]["input"])
+                    self.assertIn("Earlier.", body)
+                    self.assertEqual("New words." in body, case not in ("empty", "failed"), path)
+
     def test_a_failed_count_applies_the_event(self):
         self.connect("count-error")
         with self.assertLogs(level="WARNING") as logs:
