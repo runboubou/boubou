@@ -264,6 +264,17 @@ Separate [HTTP readings](#audio-posts) and the [local game link](docs/link.md#re
 
 A `response.create` works before the first user message, for example with `instructions` that ask for a greeting. The same goes for a reply outside the conversation with an empty `input`. The Windows runner builds its requests with the same code as Linux, but this has not been tried there yet.
 
+## Requesting a reply to committed speech
+
+With `turn_detection: null`, you can send `response.create` right after `input_audio_buffer.commit` or `input_audio_buffer.committed`. You do not have to wait for the transcript. Boubou holds the request until every turn committed before it has been transcribed, then checks its size and answers with those words in the conversation. Events that you send after it wait behind it in order.
+
+- If a transcript is empty or fails, the reply still starts. It answers the conversation without that turn. To avoid that, wait for `conversation.item.input_audio_transcription.completed` and look at `transcript` before you ask for a reply.
+- `response.cancel` withdraws a held request. No event follows for that request, and you can send the next one. The committed words stay in the conversation.
+- A second `response.create` fails with `conversation_already_has_active_response`, as it does during a reply.
+- A request with `conversation: "none"` does not wait.
+
+A commit with less than 32 ms of audio returns an `error` with `input_audio_buffer_commit_empty` in both `error.code` and `error.type`. It keeps the audio, so you can add more and commit again.
+
 ## Realtime tool choice
 
 Apps choose which functions to expose for each decision. BouBou preserves the requested set and validates proposals against it. There is no protocol quota on the number of functions. The size of a serialized event and the capacity of the selected model are separate constraints. See the context checks below and the [Link contract](docs/link.md#content-limit).
