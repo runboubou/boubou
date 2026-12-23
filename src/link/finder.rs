@@ -54,7 +54,16 @@ impl From<Vec<PathBuf>> for Mailboxes {
 impl Mailboxes {
     /// The shipped places, those of each `given` folder and the shared folder of this user.
     pub fn new(given: Vec<PathBuf>) -> Self {
-        Self::shared(dirs::home_dir(), folders(given))
+        let all = Self::shared(dirs::home_dir(), folders(given));
+        // Windows does not take the home folder from an environment variable.
+        #[cfg(debug_assertions)]
+        if let Some(apps) = std::env::var_os("BOUBOU_TEST_APPS") {
+            return Self {
+                apps: Some(apps.into()),
+                ..all
+            };
+        }
+        all
     }
 
     /// Only this folder, which requires `app_id` if there is one.
