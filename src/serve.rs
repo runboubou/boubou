@@ -126,6 +126,8 @@ const RELEASE_QUEUE_WAIT: u64 = 30;
 const MAX_INPUT_CHARS: usize = 4096;
 const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_SECONDS: u64 = 600;
+const MAX_TURN_SECONDS: u64 = 60;
+const MIN_INPUT_MS: u64 = 32;
 
 /// A plain or TLS connection.
 trait Stream: Read + Write + Send {}
@@ -495,6 +497,13 @@ impl Api {
                 "item_retrieve": false, "item_truncate": false,
                 "max_message_bytes": MAX_MESSAGE
             });
+            // Turns that the client ends are tested with the packaged pipelines only.
+            if id != "custom" {
+                let realtime = &mut result["realtime"];
+                realtime["turn_detection"] = json!(["server_vad", "manual"]);
+                realtime["max_turn_seconds"] = MAX_TURN_SECONDS.into();
+                realtime["min_input_ms"] = MIN_INPUT_MS.into();
+            }
         }
         result
     }
@@ -7242,8 +7251,22 @@ mod tests {
         assert_eq!(single["profile_id"], api.profile.id);
         assert_eq!(single["components"]["tts"], api.profile.id);
         assert_eq!(single["speech"]["voice_selection"], false);
-        api.voices = None;
+        let turns = |value: &serde_json::Value| {
+            ["turn_detection", "max_turn_seconds", "min_input_ms"]
+                .map(|name| value["realtime"].get(name).cloned())
+        };
+        let manual = serde_json::json!(["server_vad", "manual"]);
+        assert_eq!(
+            turns(&single),
+            [Some(manual), Some(60.into()), Some(32.into())]
+        );
         api.profile.id = "custom";
+        let custom = api.capabilities("idle");
+        assert_eq!(
+            turns(&custom),
+            [Some(serde_json::json!(["server_vad"])), None, None]
+        );
+        api.voices = None;
         let private = api.capabilities("idle");
         assert_eq!(private["profile_id"], "custom");
         assert!(private["realtime"].is_null());

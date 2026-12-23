@@ -104,8 +104,11 @@
                         "tools": true,
                         "decision_model": false,
                         "turn_detection": [
-                          "server_vad"
+                          "server_vad",
+                          "manual"
                         ],
+                        "max_turn_seconds": 60,
+                        "min_input_ms": 32,
                         "item_retrieve": false,
                         "item_truncate": false,
                         "max_message_bytes": 65536
@@ -170,8 +173,11 @@
                         "tools": true,
                         "decision_model": false,
                         "turn_detection": [
-                          "server_vad"
+                          "server_vad",
+                          "manual"
                         ],
+                        "max_turn_seconds": 60,
+                        "min_input_ms": 32,
                         "item_retrieve": false,
                         "item_truncate": false,
                         "max_message_bytes": 65536
@@ -236,8 +242,11 @@
                         "tools": true,
                         "decision_model": false,
                         "turn_detection": [
-                          "server_vad"
+                          "server_vad",
+                          "manual"
                         ],
+                        "max_turn_seconds": 60,
+                        "min_input_ms": 32,
                         "item_retrieve": false,
                         "item_truncate": false,
                         "max_message_bytes": 65536
@@ -402,8 +411,11 @@
                         "tools": true,
                         "decision_model": false,
                         "turn_detection": [
-                          "server_vad"
+                          "server_vad",
+                          "manual"
                         ],
+                        "max_turn_seconds": 60,
+                        "min_input_ms": 32,
                         "item_retrieve": false,
                         "item_truncate": false,
                         "max_message_bytes": 65536
@@ -3438,9 +3450,19 @@
             "items": {
               "type": "string",
               "enum": [
-                "server_vad"
+                "server_vad",
+                "manual"
               ]
-            }
+            },
+            "description": "`manual` means that the client can end turns itself with `turn_detection: null`. It is not a value to send."
+          },
+          "max_turn_seconds": {
+            "const": 60,
+            "description": "Seconds of audio that a turn ended by the client can hold. Present when `turn_detection` lists `manual`."
+          },
+          "min_input_ms": {
+            "const": 32,
+            "description": "Milliseconds of audio that a turn ended by the client needs. Present when `turn_detection` lists `manual`."
           },
           "item_retrieve": {
             "const": false
