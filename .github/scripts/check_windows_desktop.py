@@ -491,7 +491,7 @@ def check_games(exe, data, env):
         says(exe, env, owner, CONNECTED)
         answered(game, "Before.")
         if game.welcome().get("voice") is not False:
-            raise AssertionError("BouBou must offer no voice to a game that it does not know")
+            raise AssertionError("The welcome of this game must say voice: false")
         # The runner stops in the middle of this turn.
         game.type("Fail now.")
         explained(exe, env, owner, FAILED)
