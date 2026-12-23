@@ -673,7 +673,7 @@
       socket.binaryType = 'arraybuffer';
       socket.onopen = () => show('you', 'Stop', 'Listening. Pause and Boubou answers; speak and it stops.');
       socket.onclose = () => end(talk, document.body.dataset.state
-        ? 'Boubou stopped or the connection dropped.'
+        ? 'The conversation ended or the connection dropped.'
         : key ? 'Boubou is not running, is talking with someone else, or this link no longer has the right key.'
           : 'Boubou is not running, is talking with someone else, or needs the whole link that it printed.');
       socket.onmessage = ({ data }) => {

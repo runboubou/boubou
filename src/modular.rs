@@ -3078,10 +3078,12 @@ def converse(peer, nonce):
             time.sleep(0.5)
             os._exit(1)
         if os.path.exists(folder + "/events"):
-            with open(folder + "/events", "rb") as events:
-                for event in events.read().splitlines():
-                    send_event(peer, event)
+            with open(folder + "/events", "rb") as file:
+                events = file.read().splitlines()
+            # Before sending, because the test may answer with the next events.
             os.remove(folder + "/events")
+            for event in events:
+                send_event(peer, event)
         try:
             if not peer.recv(4096):
                 return
@@ -3476,11 +3478,12 @@ while True:
         use serde_json::json;
         let test = "modular::tests::a_failed_reply_ends_only_its_own_phone_call";
         // Each failure is printed, in this order.
-        let printed: [(&str, &[u8]); 3] = [
+        let printed: [(&str, &[u8]); 4] = [
             (
-                "The conversation ended: Modular runtime: \"No voice.\"",
+                "Could not continue the conversation with the browser: Modular runtime: \"No voice.\"",
                 b"",
             ),
+            ("The conversation ended. Open the link again", b""),
             ("could not answer (status: failed)", b""),
             ("Called again.", b""),
         ];

@@ -909,7 +909,7 @@ pub(super) fn from_browser(
             && error.is::<ReplyFailed>()
         {
             // If the runner exits after all, waiting for the next visitor notices.
-            eprintln!("The conversation ended: {error:#}");
+            eprintln!("Could not continue the conversation with the browser: {error:#}");
             continue;
         }
         if !browser.left() {
