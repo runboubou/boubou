@@ -370,9 +370,13 @@ The maximum is the model's limit, not a promise about speed or free memory. Long
 
 An action that the app or the decision model requires can use 256 tokens on every runner.
 
+When a reply reaches its limit, BouBou speaks the words so far to their end and sends them as the final `say`. It reads no fallback line and sends no action from that reply. The model does not remember a cut reply in later turns, so put what matters in `state`.
+
+At a default limit, a reply without words fails, and so does one that BouBou was preparing with the [decision model](#optional-decision-model).
+
 To choose another limit, add `"max_output_tokens":60` to a v2 `hello`. Any whole number from 1 can be sent. It counts for every reply of the epoch: to typed words, held speech, events and action results, and for each `ask`. A long limit takes room from the prompt, because BouBou keeps that many tokens free for the reply.
 
-The successful `welcome` repeats the limit in effect, `"max_output_tokens":60`. If the field is missing, the host or runner is older and has confirmed nothing. The conversation still works, and a reply that is cut off counts as failed.
+The successful `welcome` repeats the limit in effect, `"max_output_tokens":60`. If the field is missing, the host or runner is older and has confirmed nothing. The conversation still works, but BouBou does not tell the app when a reply is cut off.
 
 The limit must be below the [context budget](#choose-the-context-budget) in effect. Otherwise one error `welcome` names the largest one:
 
@@ -382,15 +386,14 @@ The limit must be below the [context budget](#choose-the-context-budget) in effe
 
 Only heartbeats follow in that epoch. Start a new epoch with another value.
 
-After the confirmation, BouBou tells the app about each reply that reached the limit:
+After the confirmation, BouBou marks each reply that reached the limit, even one without words:
 
 ```json
 {"v":2,"e":"k3h9x0qa","s":3,"t":"say","turn":"g1","gen":1,"text":"The ferry leaves at nine from the","final":true,"incomplete":true}
 ```
 
-- The final `say` keeps the text so far. BouBou speaks that text and no fallback line. Windows leaves an unfinished last sentence out of a spoken reply, so its text can be empty. A `delivery` then says `failed`, otherwise how the playback ended.
-- BouBou sends no action from that reply. If the limit cuts off a required action, or one that BouBou was preparing with the [decision model](#optional-decision-model), the reply fails as usual, without `incomplete`.
-- The model does not remember a cut reply in later turns. Put what matters in `state`.
+- Windows leaves an unfinished last sentence out of a spoken reply, so its text can be empty. A `delivery` then says `failed`, otherwise how the playback ended.
+- If the limit cuts off a required action, or one that BouBou was preparing with the [decision model](#optional-decision-model), the reply fails as usual, without `incomplete`.
 - An `ask` fails with `"reason":"max_output_tokens"`. BouBou discards its partial text.
 
 A limit is not a style. For short lines, also ask for them in `instructions`.

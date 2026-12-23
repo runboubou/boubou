@@ -1992,13 +1992,17 @@ fn decision_turns_use_reviewed_state_with_the_original_speech_offers() {
 
 #[test]
 fn decision_turns_distinguish_empty_and_missing_audio_from_text_only() {
-    for (text, expected) in [
-        ("", "failed"),
-        ("Transcript without samples", "failed"),
-        ("Incomplete stream", "failed"),
-        ("Written answer", "text_only"),
+    for (cut, text, expected) in [
+        (false, "", "failed"),
+        (false, "Transcript without samples", "failed"),
+        (false, "Incomplete stream", "failed"),
+        (false, "Written answer", "text_only"),
+        (true, "", "failed"),
+        (true, "Incomplete stream", "failed"),
+        (true, "Written answer", "text_only"),
     ] {
         let mut game = Game::with_hello(talk(), vec![text_reply(text)], decision_hello());
+        game.runner.cut = cut;
         game.send(json!({"t":"turn","id":"g1","gen":1,"input":"Hello","state":{},"offered":[]}));
         if expected == "text_only" {
             text_only(&mut game);
@@ -3116,7 +3120,7 @@ fn limited(replies: Vec<Reply>, confirmed: bool) -> Game {
 }
 
 #[test]
-fn a_cut_reply_keeps_its_words_only_for_an_app_whose_limit_is_confirmed() {
+fn a_cut_reply_keeps_its_words_and_only_a_confirmed_app_learns_of_the_cut() {
     for confirmed in [true, false] {
         for kind in ["typed", "held", "event", "follow-up"] {
             for text in ["Take the second", ""] {
@@ -3149,16 +3153,16 @@ fn a_cut_reply_keeps_its_words_only_for_an_app_whose_limit_is_confirmed() {
                 let last = mail.iter().rfind(|m| m["t"] == "say").unwrap();
                 assert_eq!(last["final"], true, "{case}");
                 Message::parse_for(&last.to_string(), 2).unwrap();
-                if confirmed {
+                let incomplete = confirmed.then_some(&Value::Bool(true));
+                assert_eq!(last.get("incomplete"), incomplete, "{case}");
+                if confirmed || !text.is_empty() {
                     assert_eq!(last["text"], text, "{case}");
-                    assert_eq!(last["incomplete"], true, "{case}");
                     assert!(game.runner.readings.is_empty(), "{case}");
                     let record = game.link.out.turns.back().unwrap();
                     assert_eq!(record.reply, text, "{case}");
                 } else {
                     let answers = matches!(kind, "typed" | "held");
                     assert_eq!(last["text"], if answers { "Say that again?" } else { "" });
-                    assert!(last.get("incomplete").is_none(), "{case}");
                     assert_eq!(game.runner.readings.len(), usize::from(answers), "{case}");
                 }
             }
@@ -3168,36 +3172,39 @@ fn a_cut_reply_keeps_its_words_only_for_an_app_whose_limit_is_confirmed() {
 
 #[test]
 fn a_cut_reply_sends_no_action_and_the_next_one_is_whole() {
-    let cut = Reply {
-        text: "On my",
-        ..FOLLOW_CALL
+    let replies = || {
+        let cut = Reply {
+            text: "On my",
+            ..FOLLOW_CALL
+        };
+        let whole = Reply {
+            tools: ALL,
+            ..text_reply("Here.")
+        };
+        vec![cut, whole]
     };
-    let mut game = limited(
-        vec![
-            cut,
-            Reply {
-                tools: ALL,
-                ..text_reply("Here.")
-            },
-        ],
-        true,
-    );
-    game.runner.cut = true;
-    game.turn("g1", 1, "Follow me.");
-    game.step(0);
-    game.step(0);
-    assert!(game.mail().iter().all(|m| m["t"] != "act"));
-    let failed = "failed: the reply did not finish";
-    assert_eq!(game.runner.outputs, [("c1".into(), failed.into())]);
-    game.turn("g2", 2, "Where are you?");
-    game.step(0);
-    let mail = game.mail();
-    let last = mail.iter().rfind(|m| m["t"] == "say").unwrap();
-    assert_eq!(
-        (&last["turn"], &last["text"]),
-        (&json!("g2"), &json!("Here."))
-    );
-    assert!(last.get("incomplete").is_none());
+    let mut plain = Game::new(talk(), replies());
+    plain.status(0, false);
+    for mut game in [limited(replies(), true), limited(replies(), false), plain] {
+        game.runner.cut = true;
+        game.turn("g1", 1, "Follow me.");
+        game.step(0);
+        game.step(0);
+        assert!(game.mail().iter().all(|m| m["t"] != "act"));
+        assert_eq!(game.says().last().unwrap(), "On my");
+        let failed = "failed: the reply did not finish";
+        assert_eq!(game.runner.outputs, [("c1".into(), failed.into())]);
+        game.turn("g2", 2, "Where are you?");
+        game.step(0);
+        let mail = game.mail();
+        let last = mail.iter().rfind(|m| m["t"] == "say").unwrap();
+        assert_eq!(
+            (&last["turn"], &last["text"]),
+            (&json!("g2"), &json!("Here."))
+        );
+        assert!(last.get("incomplete").is_none());
+        assert!(game.runner.readings.is_empty());
+    }
 }
 
 #[test]
@@ -3207,6 +3214,8 @@ fn only_a_confirmed_token_limit_explains_an_unfinished_answer() {
         (true, "incomplete", "content_filter", "error"),
         (true, "failed", "max_output_tokens", "error"),
         (false, "incomplete", "max_output_tokens", "error"),
+        (false, "incomplete", "content_filter", "error"),
+        (false, "failed", "max_output_tokens", "error"),
     ] {
         for spoken in [false, true] {
             let reply = Reply {
@@ -3224,7 +3233,7 @@ fn only_a_confirmed_token_limit_explains_an_unfinished_answer() {
             end["response"]["status_details"] = json!({"reason": detail});
             game.step(0);
             if spoken {
-                let kept = reason == "max_output_tokens";
+                let kept = (status, detail) == ("incomplete", "max_output_tokens");
                 assert_eq!(game.says(), [if kept { "Room" } else { "Say that again?" }]);
             } else {
                 let answer = json!({"id":"a","status":"failed","reason":reason});

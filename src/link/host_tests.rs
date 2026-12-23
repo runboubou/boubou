@@ -625,7 +625,7 @@ fn each_epoch_gets_its_own_reply_limit_or_the_range() {
 }
 
 #[test]
-fn a_reply_cut_at_a_confirmed_limit_plays_to_its_end() {
+fn a_reply_cut_at_its_limit_plays_to_its_end() {
     for confirmed in [true, false] {
         let mailbox = Mailbox::new();
         let mut host = Scripted {
@@ -650,20 +650,12 @@ fn a_reply_cut_at_a_confirmed_limit_plays_to_its_end() {
         let mail = mailbox.host();
         let say = mail.iter().find(|m| m["final"] == true).unwrap();
         assert_eq!(host.played, [1, -2]);
-        if confirmed {
-            assert_eq!(delivery["status"], "completed");
-            assert_eq!(
-                (&say["text"], &say["incomplete"]),
-                (&json!("Hello."), &json!(true))
-            );
-            // The turn itself silences what played before it.
-            assert_eq!(host.silenced, silenced + 1);
-        } else {
-            assert_eq!(delivery["status"], "failed");
-            assert_eq!(say["text"], "");
-            assert!(say.get("incomplete").is_none());
-            assert_eq!(host.silenced, silenced + 2);
-        }
+        assert_eq!(delivery["status"], "completed");
+        assert_eq!(say["text"], "Hello.");
+        let incomplete = confirmed.then_some(&Value::Bool(true));
+        assert_eq!(say.get("incomplete"), incomplete);
+        // The turn itself silences what played before it.
+        assert_eq!(host.silenced, silenced + 1);
     }
 }
 
