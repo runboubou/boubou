@@ -590,7 +590,7 @@ fn keep_serving(
             return Err(failed);
         };
         eprintln!("{lost} Starting it again.");
-        let replaced = (|| {
+        let replaced = door.close_on_stop(stopped, || {
             // Two runners at once could need more memory than the computer has.
             stop(server)?;
             // A page that connected before the port closed would talk to no one.
@@ -599,7 +599,7 @@ fn keep_serving(
             let mut next = launch()?;
             door.replace(service(&next)?, stopped, || next.check())?;
             anyhow::Ok(next)
-        })();
+        });
         match replaced {
             Ok(next) => {
                 *server = next;
