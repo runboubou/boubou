@@ -30,11 +30,17 @@ pub(crate) use desktop_assistance::{Actions, ActionsOff, Status};
 #[cfg(windows)]
 pub(crate) use desktop_state::State;
 #[cfg(windows)]
+#[allow(unused_imports)] // Used only by the desktop app.
+pub(crate) use desktop_state::Switch;
+#[cfg(windows)]
 pub(crate) use desktop_trouble::{Trouble, VoiceOff};
 use held::Voice;
 #[cfg(windows)]
 #[allow(unused_imports)] // Used only by the desktop app.
-pub(crate) use key::front::{Approved, win::approve};
+pub(crate) use key::front::{
+    Approvals, Approved,
+    win::{approve, choose, restore},
+};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -401,7 +407,7 @@ pub(crate) static RESERVED: AtomicBool = AtomicBool::new(false);
 /// Otherwise the error says why games get no answer, as when another BouBou already answers them.
 /// Meanwhile `voice_off` says why the connected game has no voice, and `state` how far the game
 /// with the runner has come. `actions` gives a game that asks for it action assistance. Only
-/// `approved` gives an app in the shared folder voice.
+/// `approvals` gives an app in the shared folder voice, and it can change any time.
 #[cfg(windows)]
 #[allow(dead_code)] // Called only by the desktop app.
 #[allow(clippy::too_many_arguments)]
@@ -410,7 +416,7 @@ pub(crate) fn serve(
     index: &std::path::Path,
     pin: &str,
     game_folders: Vec<std::path::PathBuf>,
-    approved: &Approved,
+    approvals: &std::sync::Arc<Approvals>,
     stop: std::sync::Arc<AtomicBool>,
     typed: Receiver<io::Result<String>>,
     voice_off: &'static std::sync::Mutex<Option<VoiceOff>>,
@@ -433,11 +439,12 @@ pub(crate) fn serve(
     let mut game = game::Games::Desktop {
         group: Box::new(link::desktop::DesktopGroup::new(
             link::Mailboxes::new(game_folders),
-            key::front::win::running(approved.clone()),
+            key::front::win::running(approvals.clone()),
         )),
         lease: None,
         stop: stop.clone(),
         actions,
+        approvals: approvals.clone(),
     };
     let mut lifecycle = Lifecycle::default();
     let mut out = io::sink();
@@ -519,7 +526,7 @@ pub(crate) fn serve(
         }
         let mut speaker = None::<Speaker>;
         speaker.reopen().map_err(playback)?;
-        let mut speech = desktop_speech::Speech::start(voice_off, approved.clone());
+        let mut speech = desktop_speech::Speech::start(voice_off, approvals.clone());
         let result = converse(
             &mut game,
             &mut owner,

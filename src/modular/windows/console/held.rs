@@ -5,6 +5,7 @@
 
 use super::super::capture::hold::{DRAIN_WAIT, Delivery, Hold, Outcome, Press, PressPermit};
 use super::super::turn::{Holds, Output, Requirement, Sink, Talk};
+use super::desktop_state::Switch;
 use super::packets::Losses;
 use crate::shared::link::app::App;
 use crate::trace::Refusal;
@@ -233,7 +234,11 @@ pub(in crate::windows) trait Voice {
     fn offers(&mut self, _app: App) -> bool {
         false
     }
-    /// The same for a conversation that begins. `app` may run as another program than
+    /// What the menu can say about voice in `app`, if the person decides about that there.
+    fn switch(&self, _app: App) -> Option<Switch> {
+        None
+    }
+    /// The same as `offers` for a conversation that begins. `app` may run as another program than
     /// the one before it.
     fn offers_first(&mut self, _app: App) -> bool {
         false

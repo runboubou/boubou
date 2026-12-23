@@ -134,3 +134,89 @@ fn a_link_counts_as_the_program_that_it_leads_to() {
         assert_eq!(from_options(&[wrong], &windows), None);
     }
 }
+
+#[test]
+fn a_refused_choice_names_its_rule_and_keeps_the_approval() {
+    let folder = Folder::new();
+    let windows = folder.0.join("Windows");
+    let system = folder.add("Windows/System32/tool.exe");
+    let reader = folder.add("Reader.exe");
+    let real = reader.canonicalize().unwrap();
+    let approvals = Approvals::default();
+    let choose = |program: &Path| approvals.approve("a", program, &windows);
+    let kept = || approvals.of("a").is_some_and(|kept| kept.covers(&real));
+    assert_eq!(choose(&reader), Ok(real.clone()));
+    assert!(approvals.take_changed() && !approvals.take_changed());
+    for (wrong, why) in [
+        (folder.add("java.exe"), Refused::Runtime),
+        (folder.add("Windows/python.EXE"), Refused::Runtime),
+        (system, Refused::System),
+        (folder.add("Reader.txt"), Refused::File),
+        (folder.0.join("Absent.exe"), Refused::File),
+        ("Reader.exe".into(), Refused::File),
+    ] {
+        assert_eq!(choose(&wrong), Err(why), "{wrong:?}");
+        assert!(kept() && !approvals.take_changed(), "{wrong:?}");
+    }
+    // Only for the app in the row.
+    assert!(approvals.of("b").is_none());
+    let rules = [Refused::File, Refused::Runtime, Refused::System].map(Refused::rule);
+    for (rule, names) in rules
+        .iter()
+        .zip([".exe file", "java.exe", "Windows folder"])
+    {
+        assert!(rule.contains(names) && rule.ends_with('.'), "{rule}");
+    }
+}
+
+#[test]
+fn an_option_wins_over_what_is_stored() {
+    let path = |name: &str| (name.to_owned(), PathBuf::from(name));
+    let given = Approved::from([("a".to_owned(), PathBuf::from("given"))]);
+    let approvals = Approvals::new(given, [path("a"), path("b")].into());
+    for (app_id, program, given) in [("a", "given", true), ("b", "b", false)] {
+        let approval = approvals.of(app_id).unwrap();
+        assert!(approval.covers(Path::new(program)) && approval.given == given);
+    }
+    assert!(!approvals.take_changed());
+    approvals.withdraw("b");
+    assert!(approvals.of("b").is_none() && approvals.take_changed());
+}
+
+#[test]
+fn a_stored_approval_counts_only_for_the_program_it_was_made_for() {
+    let folder = Folder::new();
+    let windows = folder.0.join("Windows");
+    fs::create_dir(&windows).unwrap();
+    let real = folder.0.canonicalize().unwrap();
+    let reader = folder.add("Reader.exe").canonicalize().unwrap();
+    let mut stored = vec![
+        ("com.example.reader".to_owned(), reader.clone()),
+        ("Reader".into(), reader.clone()),
+        ("moved".into(), real.join("Moved.exe")),
+        (
+            "runtime".into(),
+            folder.add("java.exe").canonicalize().unwrap(),
+        ),
+        ("empty".into(), PathBuf::new()),
+    ];
+    #[cfg(unix)]
+    {
+        // Its place now leads to another program.
+        std::os::unix::fs::symlink(&reader, real.join("Link.exe")).unwrap();
+        stored.push(("link".into(), real.join("Link.exe")));
+    }
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut kept = Approved::from([stored[0].clone()]);
+    #[cfg(windows)]
+    {
+        // As a person writes it.
+        let plain = reader.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+        stored.push(("plain".into(), plain.into()));
+        kept.insert("plain".into(), reader.clone());
+    }
+    assert_eq!(from_stored(stored.clone(), &windows), kept);
+    // Without the Windows folder, no program is known to be outside it.
+    stored.truncate(1);
+    assert_eq!(from_stored(stored, &real.join("absent")), Approved::new());
+}
