@@ -1,5 +1,6 @@
 """Run the pinned HF conversation on an NVIDIA GPU, using only assets prepared by Boubou."""
 
+import ctypes
 import fcntl
 import importlib.util
 import json
@@ -487,6 +488,11 @@ def serve_transcription(cache, relative):
                             model = nano_parakeet.from_pretrained(model_id, device="cpu")
                     finally:
                         tempfile.tempdir = previous_tempdir
+
+            # The load frees about 2.4 GiB that glibc would keep. Other C libraries lack this call.
+            # Lower malloc thresholds free it too, but make recognition about 1.5 times as slow.
+            with suppress(AttributeError):
+                ctypes.CDLL(None).malloc_trim(0)
 
             def recognize(samples):
                 texts = (model.transcribe(part).strip() for part in voice.split_at_pauses(samples))
