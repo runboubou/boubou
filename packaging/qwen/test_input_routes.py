@@ -1423,6 +1423,21 @@ def check_kokoro_languages(voice):
         assert spoken == [(*english, "Come in and wait.")], (backend, spoken)
         assert isinstance(said[-2], ResponseFailedEvent) and said[-1] == AUDIO_RESPONSE_DONE, (backend, said)
         assert say("Hello again.", key="next")[1] == [(*english, "Hello again.")]
+    # No voice reads these, whichever spoke last. The next reply is normal.
+    for before, chosen in (("Hello.", english), ("你好。", chinese), ("こんにちは。", japanese), ("नमस्ते।", hindi)):
+        say, exact = kokoro_unit(voice, "mlx")
+        assert say(before)[1] == [(*chosen, before)]
+        for number, text in enumerate(("안녕하세요.", "Привет, мир!", "مَرْحَبًا؟", "สวัสดีครับ ที่นี่")):
+            for language in (None, "ko"):
+                with patch.object(logging.getLogger(voice["__name__"]), "warning") as warning:
+                    assert say(text, language, f"reply-{number}-{language}") == ([], []), (before, text)
+                    assert warning.call_count == 1, text
+        assert say("Hello again.", key="next")[1] == [(*english, "Hello again.")]
+    # Only the Hindi voice reads Devanagari, and a quoted word does not choose it.
+    say, exact = kokoro_unit(voice, "mlx")
+    assert say("In Hindi, नमस्ते means hello and is the usual greeting.")[1] == [
+        (*english, "In Hindi,   means hello and is the usual greeting.")]
+    assert say("नमस्ते दोस्त, привет।")[1] == [(*hindi, "नमस्ते दोस्त,  ।")]
     # An HTTP reading keeps the startup voice.
     say, exact = kokoro_unit(voice, "mlx")
     assert say("Hello 你好，请开门。", key="speech-0")[1][0][:2] == english

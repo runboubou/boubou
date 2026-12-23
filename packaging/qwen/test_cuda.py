@@ -548,7 +548,7 @@ class SpeechFields(unittest.TestCase):
 
 class KokoroText(unittest.TestCase):
     """The pinned Kokoro handler in the full service, up to the call into the model. The runner has no
-    Chinese or Japanese voice, and an English one says "Chinese letter" for each character."""
+    voice for Chinese, Japanese or Hindi, and an English one says "Chinese letter" for each character."""
 
     def setUp(self):
         from queue import Queue
@@ -613,9 +613,23 @@ class KokoroText(unittest.TestCase):
                 self.assertEqual(self.say("Hello again.", None, "next")[1], ["Hello again."])
         self.assertEqual(len(logs.output), 4)
         self.assertFalse(re.search(r"[\u3000-\u9fff]|Sure", str(logs.output)))
-        # Other scripts are not reduced to such a phrase.
-        for text in ("¿Qué tal? 12 €, αβγ.", "안녕하세요.", "Привет."):
-            self.assertEqual(self.say(text)[1], [text])
+
+    def test_a_conversation_leaves_out_every_script_that_the_voice_cannot_read(self):
+        for number, text in enumerate((
+                "안녕하세요.", "안녕하세요.", "Привет, мир!", "за\u0301мок и\u0306.", "مَرْحَبًا؟", "สวัสดีครับ ที่นี่", "नमस्ते, क्या हाल है?",
+                "Η Αθήνα είναι η πόλη.", "שָׁלוֹם", "Բարև", "გამარჯობა", "வணக்கம்", "か\u3099")):
+            with self.subTest(text=text), self.assertLogs(cuda.voice.__name__, "WARNING") as logs:
+                self.assertEqual(self.say(text, "ko", f"reply-{number}"), ([], []))
+                (spoken,) = self.say(f"Sure, 3 €. {text}", None, f"reply-{number}")[1]
+                self.assertRegex(spoken, r"^Sure, 3 €\. [\s.,!?؟]*$")
+                self.assertEqual(self.say("Hello again.", None, f"next-{number}")[1], ["Hello again."])
+            self.assertEqual(len(logs.output), 1)
+            self.assertNotRegex(str(logs.output), "Sure|[^\0-\x7f]")
+        # A single Greek letter is a symbol, which the voice names.
+        with self.assertNoLogs(cuda.voice.__name__, "WARNING"):
+            for text in ("¿Qué tal? 12 €, cafe\u0301, Łódź, 5 µm, 1ª, ½, x², Ⅳ, Ｂ２, ①.", "Good 👍🏽 ❤️ 👩‍💻 1️⃣!", "٣ or ३ ฿?",
+                         "The value of π is 3.14.", "Δx is 2 Ω and α is 5°.", "12."):
+                self.assertEqual(self.say(text)[1], [text])
 
     def test_an_exact_line_fails(self):
         from speech_to_speech.api.openai_realtime.service import RealtimeService
@@ -624,7 +638,7 @@ class KokoroText(unittest.TestCase):
 
         service = RealtimeService(text_prompt_queue=self.unit.text_prompt_queue)
         config = service._state(service.register()).runtime_config
-        for number, line in enumerate(("你好，请开门。", "Open the door, 小明, and come in.")):
+        for number, line in enumerate(("你好，请开门。", "Open the door, 小明, and come in.", "Привет.", "Say नमस्ते to her.")):
             self.line.put(line)
             self.unit.text_prompt_queue.put(
                 GenerateResponseRequest(runtime_config=config, response=None, response_key=f"line-{number}"))
@@ -647,13 +661,13 @@ class KokoroText(unittest.TestCase):
             self.spoken.clear()
             return self.client.post("/v1/audio/speech", json={"input": text, "response_format": "pcm"})
 
-        for text in ("你好，请开门。", "こんにちは！"):
+        for text in ("你好，请开门。", "こんにちは！", "안녕하세요.", "Привет!", "नमस्ते।", "สวัสดี"):
             reply = post(text)
             self.assertEqual((reply.status_code, reply.json()["error"]["code"], reply.json()["error"]["param"]),
                              (400, "invalid_input", "input"))
             self.assertFalse(self.spoken)
             # Nothing says what a reading leaves out, so one with a few such words is read as it is.
-            for text in ("Say 你好 to greet a friend.", "Hello again."):
+            for text in ("Say 你好 to greet a friend.", "Say Привет to greet a friend.", "π", "Hello again."):
                 self.assertEqual(post(text).status_code, 200)
                 self.assertEqual(self.spoken, [("af_heart", text)])
 

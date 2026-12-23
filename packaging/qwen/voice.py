@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from bisect import bisect_left
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
@@ -777,13 +778,37 @@ LINE_CHARACTERS = 4096
 
 HAN = "\u3005-\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff"
 KANA = "\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\uff66-\uff9f"
+DEVANAGARI = "\u0900-\u097f\ua8e0-\ua8ff"
+GREEK = "\u0370-\u03ff\u1f00-\u1fff"
+# Latin letters with their accented, phonetic, full-width and mathematical forms, and letters used as symbols.
+LATIN = ("\0-\u036f\u1d00-\u1eff\u2000-\u2bff\u2c60-\u2c7f\u3200-\u33ff\ua720-\ua7ff\uab30-\uab6f"
+         "\ufb00-\ufb06\uff21-\uff5a\U0001d400-\U0001d7ff\U0001f000-\U0001faff")
+# What a Kokoro language reads besides Latin letters. The Chinese voice garbles kana.
+KOKORO_SCRIPTS = {"h": DEVANAGARI, "j": HAN + KANA, "z": HAN}
 
 
-def kokoro_text(code, text):
-    """Leave out the characters that Kokoro cannot read in a language: any other voice says only
-    "Chinese letter" for each Han character or kana, and the Chinese voice garbles kana."""
-    unread = {"j": "", "z": KANA}.get(code, HAN + KANA)
-    return re.sub(f"[{unread}]+", " ", text) if unread else text
+def kokoro_text(codes, text):
+    """Leave out the letters that Kokoro cannot read in any of these languages. It would spell them, such as
+    "Chinese letter" for each Han character, or mumble them. Digits, punctuation and symbols stay.
+
+    A Greek letter on its own stays too: it is a symbol such as π, and the voice says its name. Text with
+    a Greek word, which is two letters in a row, loses all its Greek.
+    """
+    own = LATIN + "".join(KOKORO_SCRIPTS.get(code, "") for code in codes)
+    if not re.search(f"[{GREEK}]{{2}}", text):
+        own += GREEK
+    other = re.compile(rf"(?![{own}])[^\W\d_]")
+    left, unread = [], False
+    for character in text:
+        after = unread
+        # An accent or a vowel sign belongs to the letter before it.
+        if not unicodedata.category(character).startswith("M"):
+            unread = other.match(character) is not None
+        if not unread:
+            left.append(character)
+        elif not after:
+            left.append(" ")
+    return "".join(left)
 
 
 def kokoro_language(voice, text, language, japanese=False):
@@ -794,7 +819,7 @@ def kokoro_language(voice, text, language, japanese=False):
     """
     code = voice._lang_and_voice_for(language)[0] if language else voice.lang_code
     han, kana, hindi, words = (len(re.findall(script, text)) for script in (
-        f"[{HAN}]", f"[{KANA}]", "[\u0900-\u097f]", "[A-Za-z\u00c0-\u024f]+"))
+        f"[{HAN}]", f"[{KANA}]", f"[{DEVANAGARI}]", "[A-Za-z\u00c0-\u024f]+"))
     # One foreign word does not change the voice. A word has about two Han characters, so a Chinese or
     # Japanese voice also keeps a sentence with as many foreign words as its own.
     if han * (2 if code in "jz" else 1) + kana > words:
@@ -1474,7 +1499,7 @@ def order_replies(unit, link_line=None):
                 if readable != text:
                     if key != warned:
                         logging.getLogger(__name__).warning(
-                            "Kokoro's voice cannot read the Chinese or Japanese characters of a reply.")
+                            "Kokoro's voice cannot read some of the letters in a reply.")
                     warned = key
                     if key is not None and key == reading:
                         raise RuntimeError("The voice cannot read the whole text.")
@@ -3517,7 +3542,7 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle, reada
         if any("\ud800" <= c <= "\udfff" for c in text):
             return invalid("input", "Send input as valid Unicode text.", "invalid_input")
         if not readable(text):
-            return invalid("input", "This voice cannot read Chinese or Japanese characters.", "invalid_input")
+            return invalid("input", "This voice cannot read the writing system of this text.", "invalid_input")
         wanted = fields.get("response_format", "wav")
         if not isinstance(wanted, str):
             return invalid("response_format", "Set response_format to wav or pcm.")
