@@ -4,7 +4,10 @@
 //! endpoint's mix format. The session volume and the default device stay unchanged.
 
 use crate::gaps::{Meter, fade};
-use std::collections::{TryReserveError, VecDeque};
+use std::{
+    collections::{TryReserveError, VecDeque},
+    time::{Duration, Instant},
+};
 #[cfg(windows)]
 use {
     crate::gaps::{Stats, Tail},
@@ -18,6 +21,9 @@ use {
 const RATE: u32 = 24_000;
 /// Speech waiting for the device, bounded like the Linux and macOS playback queues.
 const MAX_QUEUED: usize = RATE as usize * 30;
+/// The device asks for audio every 10 ms. Its buffer is filled each time and holds little more
+/// than two of these periods, so after a longer wait it has run dry or stood still.
+const LATE: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 // Linux tests build the queue without the Windows stream that reports device errors.
@@ -56,6 +62,8 @@ struct Queue {
     samples: VecDeque<i16>,
     /// How many of them still fade out a stopped reply.
     fading: usize,
+    /// When the device last asked for audio.
+    asked: Option<Instant>,
     /// It cannot know when WASAPI got audio too late: cpal 0.18.2 does not report that.
     meter: Meter,
 }
@@ -67,6 +75,7 @@ impl Queue {
         Ok(Self {
             samples,
             fading: 0,
+            asked: None,
             meter: Meter::default(),
         })
     }
@@ -84,6 +93,21 @@ impl Queue {
     fn clear(&mut self) {
         self.fading = fade(&mut self.samples);
         self.meter.clear();
+    }
+
+    /// Drops what the device has not taken of a fade.
+    fn cut(&mut self) {
+        self.samples.drain(..std::mem::take(&mut self.fading));
+    }
+
+    /// The device asks for audio. After a hole, a fade would be a burst of a reply that has
+    /// already ended.
+    fn supply(&mut self, pcm: &mut [i16], now: Instant) {
+        let last = self.asked.replace(now);
+        if last.is_some_and(|last| now.saturating_duration_since(last) > LATE) {
+            self.cut();
+        }
+        self.fill(pcm);
     }
 
     /// Fills a device buffer, padding with silence once speech runs out.
@@ -140,7 +164,7 @@ impl Speaker {
                     buffer_size: cpal::BufferSize::Default,
                 },
                 move |pcm: &mut [i16], _: &cpal::OutputCallbackInfo| match source.lock() {
-                    Ok(mut queue) => queue.fill(pcm),
+                    Ok(mut queue) => queue.supply(pcm, Instant::now()),
                     // Never panic on the audio thread.
                     Err(_) => pcm.fill(0),
                 },
@@ -258,6 +282,44 @@ mod tests {
             panic!("the next reply has ended");
         };
         assert_eq!((stats.len(), next.gaps, next.low), (2, 0, 100));
+    }
+
+    #[test]
+    fn nothing_of_a_stopped_reply_plays_after_a_hole() {
+        // The device asks this long after the last time. The stop came 1 ms after that.
+        for (wait, faded) in [(10, true), (20, true), (21, false), (55, false)] {
+            let mut queue = Queue::new().unwrap();
+            let start = Instant::now();
+            queue.push(&[1_000; 4_800]).unwrap();
+            queue.supply(&mut [0; 528], start);
+            queue.clear();
+            // A new reply behind the fade plays whole, whenever the device takes it.
+            queue.push(&[7; 100]).unwrap();
+            let mut device = [9; 528];
+            queue.supply(&mut device, start + Duration::from_millis(wait));
+            let next = if faded { 240 } else { 0 };
+            assert!(device[..next].is_sorted_by(|a, b| a >= b));
+            assert_eq!(device[..next].first().is_some_and(|&s| s > 990), faded);
+            assert_eq!(device[next..next + 100], [7; 100], "{wait} ms");
+            assert_eq!(device[next + 100..], vec![0; 428 - next]);
+            assert_eq!((queue.samples.len(), queue.fading), (0, 0));
+            assert!(matches!(queue.meter.take(), Some(Stats::First)));
+            assert!(matches!(queue.meter.take(), Some(Stats::Reply(_))));
+        }
+
+        // The rest of a fade goes the same way, and speech that is not stopped never does.
+        let mut queue = Queue::new().unwrap();
+        let start = Instant::now();
+        queue.push(&[1_000; 4_800]).unwrap();
+        queue.supply(&mut [0; 240], start);
+        queue.clear();
+        queue.supply(&mut [0; 100], start + Duration::from_millis(5));
+        let mut device = [9; 240];
+        queue.supply(&mut device, start + Duration::from_millis(60));
+        assert_eq!(device, [0; 240]);
+        queue.push(&[1_000; 240]).unwrap();
+        queue.supply(&mut device, start + Duration::from_millis(120));
+        assert_eq!(device, [1_000; 240]);
     }
 
     #[test]
