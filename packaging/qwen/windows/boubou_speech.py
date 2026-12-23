@@ -151,7 +151,8 @@ def transcription_app(directory, key):
     torch.set_num_threads(2)
     model = parakeet.load_model(Path(directory).absolute())
 
-    def recognize(samples):
+    def recognize(samples, left):
+        # One call takes the whole recording, so it cannot stop once the client has left.
         return model.transcribe(samples).strip(), None
 
     return boubou_voice._private_transcription_app(key, recognize)

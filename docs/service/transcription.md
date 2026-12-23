@@ -38,4 +38,4 @@ In a systemd unit for this service, add `OOMPolicy=continue`. By default, system
 
 If the old runner's processes do not exit, or the replacement does not become ready, the service stays `unavailable` and the log gives the reason. The service manager does not restart it, because Boubou is still running. Restart the service to try again.
 
-Boubou also replaces a runner that has not finished about 10 seconds after its request ended, for example when a client gives up on a long recording. A transcription ends with `504 runner_timeout` after 300 seconds, even if its client still waits, so a recognition that hangs also leads to a new runner.
+Boubou also replaces a runner that has not finished about 10 seconds after its request ended, for example when a client gives up on a long recording on a Mac. On Linux, recognition stops after the part it is on, which rarely takes that long. A transcription ends with `504 runner_timeout` after 300 seconds, even if its client still waits, so a recognition that hangs also leads to a new runner.

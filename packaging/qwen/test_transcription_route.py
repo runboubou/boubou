@@ -187,7 +187,7 @@ class PrivateTranscriptionApp(unittest.TestCase):
                 return samples
             return tracked
 
-        def recognize(samples):
+        def recognize(samples, left):
             calls.append(len(samples))
             if len(calls) == 1:
                 entered.set()
@@ -219,7 +219,7 @@ class PrivateTranscriptionApp(unittest.TestCase):
     def test_idle_is_confirmed_only_after_an_abandoned_recognition_returns(self):
         entered, release = threading.Event(), threading.Event()
 
-        def recognize(samples):
+        def recognize(samples, left):
             entered.set()
             if not release.wait(5):
                 raise AssertionError("recognizer was not released")
@@ -260,6 +260,40 @@ class PrivateTranscriptionApp(unittest.TestCase):
         with TestClient(app) as client:
             self.assertEqual(client.get("/private/idle").status_code, 403)
 
+    def test_a_recognizer_that_stops_when_the_client_leaves_reports_no_failure(self):
+        entered = threading.Event()
+
+        def recognize(samples, left):
+            if entered.is_set():
+                return "next", "en"
+            entered.set()
+            if not left.wait(5):
+                raise AssertionError("the recognizer was not told that the client left")
+            raise voice.Abandoned
+
+        app = voice._private_transcription_app(self.key, recognize)
+        body = (b'--x\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n\r\n'
+                + self.recording() + b"\r\n--x--\r\n")
+
+        async def leave():
+            incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+            incoming.put_nowait({"type": "http.request", "body": body})
+            scope = {"type": "http", "method": "POST", "path": "/v1/audio/transcriptions", "query_string": b"",
+                     "headers": [(b"boubou-runner-key", self.key),
+                                 (b"content-type", b"multipart/form-data; boundary=x")],
+                     "asgi": {"spec_version": "2.3"}}
+            answer = asyncio.create_task(app(scope, incoming.get, outgoing.put))
+            self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+            incoming.put_nowait({"type": "http.disconnect"})
+            await asyncio.wait_for(answer, 10)
+            return (await outgoing.get())["status"]
+
+        self.assertEqual(asyncio.run(leave()), 400)
+        with TestClient(app, headers={"boubou-runner-key": self.key.decode()}) as client:
+            self.assertEqual(client.get("/private/idle").status_code, 204)
+            result = client.post("/v1/audio/transcriptions", files={"file": ("a.wav", self.recording())})
+            self.assertEqual(result.json(), {"text": "next"})
+
     def test_abandoned_request_waiting_for_recognizer_does_not_start(self):
         entered, release, decoded = threading.Event(), threading.Event(), threading.Event()
         abandoned = threading.Event()
@@ -279,7 +313,7 @@ class PrivateTranscriptionApp(unittest.TestCase):
         def register(app, transcribe, **kwargs):
             captured["transcribe"] = transcribe
 
-        def recognize(samples):
+        def recognize(samples, left):
             entered.set()
             if not release.wait(5):
                 raise AssertionError("recognizer was not released")
