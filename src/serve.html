@@ -706,9 +706,14 @@
     for (let i = 0; i < pcm.length; i++) samples[i] = pcm[i] / 32768;
     const source = speaker.createBufferSource();
     source.buffer = buffer;
-    source.connect(speaker.destination);
-    // Chunks play back to back; after a gap, a short lead absorbs network jitter.
-    const at = Math.max(talk.next, speaker.currentTime + 0.05);
+    // Everything until the next stop plays through one gain, which fades it out then.
+    if (!talk.gain) {
+      talk.gain = speaker.createGain();
+      talk.gain.connect(speaker.destination);
+    }
+    source.connect(talk.gain);
+    // Chunks play back to back. Once nothing is left to play, a short lead absorbs network jitter.
+    const at = talk.next > speaker.currentTime ? talk.next : speaker.currentTime + 0.05;
     // Silence inside a reply, with the lead, because the listener hears that too.
     const gap = talk.replying ? Math.round((at - talk.next) * 24000) : 0;
     talk.replying = true;
@@ -730,7 +735,12 @@
   }
 
   function clear(talk, epoch) {
-    for (const source of talk.playing) source.stop();
+    // A fade of 10 ms, so that the stop does not click.
+    const now = talk.speaker.currentTime, silent = now + 0.01;
+    talk.gain?.gain.setValueAtTime(1, now);
+    talk.gain?.gain.linearRampToValueAtTime(0, silent);
+    talk.gain = null;
+    for (const source of talk.playing) source.stop(silent);
     talk.playing.clear();
     character.hush();
     talk.epoch = epoch;
