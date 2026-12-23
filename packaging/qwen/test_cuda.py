@@ -1347,7 +1347,7 @@ class Context(Fixture):
 
     def test_link_computes_the_smallest_budget_from_the_reply_room(self):
         self.connect(link=True)
-        for limit, total, minimum in ((None, 33002, 257), (None, 256, 257), (100, 100, 101), ("inf", 256, 257)):
+        for limit, total, minimum in ((None, 33002, 257), (None, 256, 257), (100, 1, 2), ("inf", 256, 257)):
             session = {"type": "realtime", "context_budget": {"total_tokens": total}}
             if limit is not None:
                 session["max_output_tokens"] = limit
@@ -1356,6 +1356,27 @@ class Context(Fixture):
         self.accept("session.update", "session.updated", session={"type": "realtime", "max_output_tokens": 100})
         event, = self.send("session.update", session={"type": "realtime", "context_budget": {"total_tokens": 101}})
         self.assertEqual(event.context_budget_confirmed, {"total_tokens": 101, "maximum_tokens": 8192})
+
+    def test_link_uses_the_reply_limit_of_the_session_and_reports_each_cut(self):
+        self.connect("limited", link=True)
+        ask = {"conversation": "none", "output_modalities": ["text"], "input": [self.user("Notes")]}
+        event, = self.send("session.update", session={"type": "realtime", "max_output_tokens": 8192})
+        self.assertEqual((event.error.param, event.error.maximum), ("session.max_output_tokens", 8191))
+        for limit, status in ((60, "incomplete"), (2000, "completed")):
+            receipt, = self.send("session.update", session={"type": "realtime", "max_output_tokens": limit})
+            self.assertIs(receipt.max_output_tokens_confirmed, True)
+            self.accept("conversation.item.create", "conversation.item.created", item=self.user("Where?"))
+            # A reply that speaks, such as one to a held question or an action result, and an isolated request.
+            for kind, extra in (("output_audio_transcript", {}), ("output_text", ask)):
+                with self.subTest(limit=limit, kind=kind):
+                    self.accept("response.create", "response.created",
+                                response={"tools": [], "tool_choice": "none", **extra})
+                    *events, done = self.events()
+                    self.assertEqual(self.posts("/v1/responses")[-1]["max_output_tokens"], limit)
+                    self.assertEqual([e.delta for e in events if e.type == f"response.{kind}.delta"], ["Hi"])
+                    self.assertEqual((done.type, done.response.status), ("response.done", status))
+                    if status == "incomplete":
+                        self.assertEqual(done.response.status_details.reason, "max_output_tokens")
 
     def link_items(self, *items):
         """Add input under client IDs, as the Rust host does. Return the IDs."""

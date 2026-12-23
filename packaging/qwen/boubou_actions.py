@@ -98,28 +98,36 @@ def negotiate(dispatch, load, *, link=False):
         except ValueError as exc:
             return await reject(str(exc), "Invalid tools or tool choice.")
         for confirmation in (*(flag + "_confirmed" for flag in SESSION_FLAGS), "decision_model_confirmed",
-                             "context_budget_confirmed", "host_deadlines_confirmed"):
+                             "context_budget_confirmed", "max_output_tokens_confirmed", "host_deadlines_confirmed"):
             if confirmation in settings or confirmation in raw:
                 return await reject(confirmation, "Confirmation is server-only.")
-        budget = None
-        if field == "session" and "context_budget" in settings:
-            if not link:
-                return await reject("context_budget", "Omit context_budget.", "unsupported_parameter")
-            # A runner that cannot count requests leaves the budget unconfirmed.
-            if context_limits := getattr(unit.service, "context_limits", None):
-                asked = settings["context_budget"]
+        budget = cap = None
+        if field == "session" and "context_budget" in settings and not link:
+            return await reject("context_budget", "Omit context_budget.", "unsupported_parameter")
+        # A runner that cannot count requests leaves the budget and the reply limit unconfirmed.
+        if link and field == "session" and (context_limits := getattr(unit.service, "context_limits", None)):
+            asked = settings.get("max_output_tokens")
+            cap = asked if type(asked) is int and asked > 0 else None
+            if "context_budget" in settings or cap is not None:
                 # The first read on Linux asks the model server.
                 default, maximum, room = await asyncio.to_thread(
-                    context_limits, cfg, SimpleNamespace(max_output_tokens=settings.get("max_output_tokens")))
-                total = asked.get("total_tokens", default) if isinstance(asked, dict) else None
-                if type(total) is not int or not room < total <= maximum:
-                    return await reject("context_budget.total_tokens",
-                                        f"Choose a whole number of tokens from {room + 1} to {maximum}.",
-                                        minimum=room + 1, maximum=maximum)
-                budget = {"total_tokens": total, "maximum_tokens": maximum}
+                    context_limits, cfg, SimpleNamespace(max_output_tokens=asked))
+                total = context_budget(cfg, default)
+                if "context_budget" in settings:
+                    asked = settings["context_budget"]
+                    total = asked.get("total_tokens", default) if isinstance(asked, dict) else None
+                    # A reply limit in the same update that does not fit the budget is itself at fault.
+                    room = room if cap is None else 1
+                    if type(total) is not int or not room < total <= maximum:
+                        return await reject("context_budget.total_tokens",
+                                            f"Choose a whole number of tokens from {room + 1} to {maximum}.",
+                                            minimum=room + 1, maximum=maximum)
+                    budget = {"total_tokens": total, "maximum_tokens": maximum}
+                if cap is not None and (message := limit_error("session.max_output_tokens", cap, total)):
+                    return await reject("max_output_tokens", message, minimum=1, maximum=total - 1)
         host_deadlines = link and field == "session" and getattr(unit.service, "host_deadlines", False)
         flags = {flag: settings[flag] for flag in SESSION_FLAGS if flag in settings}
-        if "decision_model" not in settings and not flags and budget is None and not host_deadlines:
+        if "decision_model" not in settings and not flags and budget is None and cap is None and not host_deadlines:
             if field == "response" and isinstance(settings.get("tool_choice"), dict):
                 raw = dict(raw, response=dict(settings, tools=tools, tool_choice=choice))
             return await dispatch(unit, session_id, raw, transport, transport_kind=transport_kind)
@@ -163,6 +171,8 @@ def negotiate(dispatch, load, *, link=False):
                         event.host_deadlines_confirmed = True
                     if budget and getattr(event.session, "context_budget", None) == settings["context_budget"]:
                         event.context_budget_confirmed = budget
+                    if cap is not None and getattr(event.session, "max_output_tokens", None) == cap:
+                        event.max_output_tokens_confirmed = True
                     for flag, asked in flags.items():
                         if getattr(event.session, flag, None) == asked:
                             setattr(event, flag + "_confirmed", True)
@@ -660,6 +670,14 @@ def mlx_budget(config, response, default):
 def context_budget(config, default):
     """The tokens that a prompt and its reply share: the Link session's own choice, or the runner's default."""
     return (getattr(config.session, "context_budget", None) or {}).get("total_tokens", default)
+
+
+def limit_error(param, asked, context):
+    """Refuse a reply limit as large as the whole context. No shorter request can make room for that reply."""
+    if context <= asked < math.inf:
+        return (f"{param} must be below {context}, the number of tokens that the context holds "
+                "for a request and its reply.")
+    return None
 
 
 def limit(config, response):

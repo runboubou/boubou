@@ -2134,6 +2134,26 @@ async def link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model(link):
         assert (await link.choose({"total_tokens": limit}, "error")).error.minimum == limit + 1
 
 
+async def link_uses_the_reply_limit_of_the_session(link):
+    link = WideLink(link.voice, type(link.model), link.lookup)
+
+    async def choose(limit, expected="session.updated"):
+        await link.send("session.update", expected, session={"type": "realtime", "max_output_tokens": limit})
+        (event,), = link.wire.send_events.await_args.args
+        return event
+
+    error = (await choose(8192, "error")).error
+    assert (error.param, error.minimum, error.maximum) == ("session.max_output_tokens", 1, 8191)
+    for limit in (60, 2000):
+        assert (await choose(limit)).max_output_tokens_confirmed is True
+        await link.add("Look it up.")
+        for fields in ({}, {"conversation": "none", "output_modalities": ["text"]},
+                       {"tools": [link.lookup], "tool_choice": "required"}):
+            await link.reply(**fields)
+            assert link.limit == limit, (limit, fields)
+        await link.result(link.call, "Done.")
+
+
 async def check_mlx_link(case, *args):
     await case(await MLXLink.connect(*args))
 
@@ -2143,7 +2163,8 @@ LINK_CASES = (link_drops_the_oldest_whole_turns, link_forgets_only_a_turn_that_c
               link_changes_nothing_after_a_cancel_or_a_failed_count, link_ask_never_changes_the_history,
               link_keeps_a_history_summary_longest, link_keeps_room_for_the_limit_that_was_asked_for,
               link_gives_each_session_exactly_its_own_budget,
-              link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model)
+              link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model,
+              link_uses_the_reply_limit_of_the_session)
 
 
 def check_mlx_limits(voice, handler, lookup):

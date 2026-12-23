@@ -1972,11 +1972,9 @@ def fit_context(dispatch):
     def overflow(service, raw, param, result, reserve):
         code, message = "input_too_long", _context_overflow(result, reserve)
         asked = _number((raw.get(param) or {}).get("max_output_tokens"), whole=True) if param != "item" else None
-        if result is not None and asked is not None and result[1] <= asked < float("inf"):
-            # No shorter request can make room for this reply.
-            code, param = "invalid_value", param + ".max_output_tokens"
-            message = (f"{param} must be below {result[1]}, the number of tokens that the context holds "
-                       "for a request and its reply.")
+        if (result is not None and asked is not None
+                and (refusal := actions.limit_error(f"{param}.max_output_tokens", asked, result[1]))):
+            code, param, message = "invalid_value", param + ".max_output_tokens", refusal
         if message is None:
             return None
         event = service.make_error(message, "invalid_request_error")
