@@ -3421,9 +3421,11 @@ while True:
                         let file = format!("talks-{}", fake.starts().last().unwrap());
                         // Starting the runner was the first one.
                         let talks = || {
-                            let file = fs::read_to_string(fake.folder.join(&file)).unwrap();
-                            file.lines().count()
+                            let file = fs::read_to_string(fake.folder.join(&file));
+                            file.unwrap_or_default().lines().count()
                         };
+                        // The runner may record it only after Boubou counts as started.
+                        fake.until("started", || talks() > 0);
                         let before = talks();
                         let mut page = fake.visit("/talk").unwrap();
                         fake.until("talking", || talks() > before);
