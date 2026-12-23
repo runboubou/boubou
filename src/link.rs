@@ -3,6 +3,7 @@
 //! BouBou replaces `to_game.json` with every message the game has not acknowledged. The app
 //! supplies the instructions and tools. See `docs/link.md` for the Realtime mapping.
 
+pub(crate) mod app;
 #[cfg(any(target_os = "macos", windows, test))]
 pub(crate) mod desktop;
 mod finder;
@@ -20,6 +21,8 @@ mod writer;
 #[cfg(windows)]
 use crate::windows::runner::random_hex as token;
 use anyhow::{Context, Result};
+#[cfg(any(windows, test))]
+use app::App;
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub(crate) use finder::Mailboxes;
 pub(crate) use protocol::DeliveryStatus;
@@ -140,7 +143,7 @@ pub(crate) struct Link {
     inherited: Option<String>,
     /// The `e` of the last epoch opened: only a `hello` of another opens one, even once it closed.
     opened: String,
-    /// The game whose status stopped, until the next epoch opens.
+    /// The `game` whose status stopped, until the next epoch opens.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     quiet: Option<String>,
     /// The program of the game ended, so its status will not come back.
@@ -383,12 +386,6 @@ fn linked_note(hello: &Hello) -> String {
         "Linked with {} {} · {}",
         hello.game, hello.game_version, hello.name
     )
-}
-
-/// The name that says which game this is. An app in the shared folder has an ID instead, which must
-/// not match the name of a game, so it gets the one name that no `hello` can have.
-fn known_as<'a>(app_id: &Option<String>, hello: &'a Hello) -> &'a str {
-    if app_id.is_none() { &hello.game } else { "" }
 }
 
 fn session_settings(hello: &Hello, engine: &str) -> Value {
@@ -838,7 +835,7 @@ impl Link {
         };
         let patience = if self.ended { STALE } else { SILENT };
         if now.duration_since(epoch.heard) > patience {
-            self.quiet = Some(known_as(&self.app_id, &epoch.hello).into());
+            self.quiet = Some(epoch.hello.game.clone());
             return self.close("the game stopped sending its status");
         }
         if epoch.talking {
@@ -3095,22 +3092,22 @@ impl Game {
         self.offer_voice(|_| false);
     }
 
-    /// Says whether held speech works for the game of this name. A linked game is told of a
+    /// Says whether held speech works for this app. A linked game is told of a
     /// change by a new welcome on its epoch, or by the one that ends its setup.
     #[cfg(any(windows, test))]
-    pub(crate) fn offer_voice(&mut self, voice: impl FnOnce(&str) -> bool) {
+    pub(crate) fn offer_voice(&mut self, voice: impl FnOnce(App) -> bool) {
         self.update_voice(voice, false);
     }
 
     #[cfg(any(windows, test))]
-    fn update_voice(&mut self, voice: impl FnOnce(&str) -> bool, desktop: bool) {
+    fn update_voice(&mut self, voice: impl FnOnce(App) -> bool, desktop: bool) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
         };
         let Some(before) = epoch.welcome.voice else {
             return;
         };
-        let offered = voice(known_as(&self.link.app_id, &epoch.hello));
+        let offered = voice(App::of(self.link.app_id.as_deref(), &epoch.hello.game));
         let desktop = desktop || epoch.guarded_promotion;
         // The runner reads nothing while it loads the decision model, so nobody would hear speech.
         // The first setup needs no word of this: its welcome waits until the runner has answered.

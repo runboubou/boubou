@@ -1,33 +1,112 @@
-//! Whether the talk key is meant for the linked game (#181 §3.6). The mailbox
-//! names no window or process, so the key counts only while a known program of
-//! that game is in front. Anything unclear leaves typing only. The same programs
-//! tell whether a game that went quiet still runs.
+//! Whether the talk key is meant for the linked app (#181 §3.6). The mailbox
+//! names no window or process, so the key counts only while a program that BouBou
+//! knows or the host approved for that app is in front. Anything unclear leaves
+//! typing only. The same programs tell whether an app that went quiet still runs.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use crate::shared::link::app::App;
+pub(crate) use approved::Approved;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The name of each known game, and its programs that can take held speech, by
-/// the `game` of its `hello`. List only a program that runs nothing but that
-/// game: `java.exe` runs any Java app.
-const GAMES: &[(&str, &str, &[&str])] = &[(
-    "projectzomboid",
-    "Project Zomboid",
-    &["ProjectZomboid64.exe"],
-)];
+pub(crate) mod approved;
 
-/// The programs that count as a game, and until when that matters.
-type Term = (&'static [&'static str], Instant);
+/// An app of a shipped mailbox. `mailboxes.json` lists only programs that run nothing but that
+/// app: `java.exe` runs any Java app.
+#[derive(Deserialize)]
+struct Known {
+    /// The `game` of its `hello`.
+    id: String,
+    /// Its name for people.
+    name: String,
+    /// The file names of its programs that can take held speech.
+    programs: Vec<String>,
+}
 
-/// Until when the linked game takes held speech, and the programs that count as
-/// that game. The console keeps it up to date, and the key thread asks it at
+static KNOWN: LazyLock<Vec<Known>> = LazyLock::new(|| {
+    #[derive(Deserialize)]
+    struct Folder {
+        #[serde(default)]
+        apps: Vec<Known>,
+    }
+    let shipped = include_str!("../../../../link/mailboxes.json");
+    let folders: Vec<Folder> = serde_json::from_str(shipped).expect("valid mailbox list");
+    folders.into_iter().flat_map(|folder| folder.apps).collect()
+});
+
+/// The program file of a process.
+pub(in crate::windows) struct Image {
+    path: PathBuf,
+    /// Its real path, looked up when first needed and then kept, or `None` if that failed.
+    real: OnceLock<Option<PathBuf>>,
+}
+
+impl Image {
+    pub(in crate::windows) fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            real: OnceLock::new(),
+        }
+    }
+
+    fn real(&self) -> Option<&Path> {
+        let real = || self.path.canonicalize().ok();
+        self.real.get_or_init(real).as_deref()
+    }
+}
+
+/// The programs that count as an app. Windows ignores case in file names.
+#[derive(Clone, PartialEq)]
+enum Programs {
+    /// Any program with one of these file names.
+    Named(&'static [String]),
+    /// Only the program at this real path.
+    At(Arc<Path>),
+}
+
+impl Programs {
+    /// Those of `app`, if any are known. An app in the shared folder has only the one that the
+    /// host approved for its ID, even if that ID is the `game` of a shipped app.
+    fn of(app: App, approved: &Approved) -> Option<Self> {
+        match app {
+            App::Shared(id) => Some(Self::At(approved.get(id)?.as_path().into())),
+            App::Named(game) => Some(Self::Named(&known(game)?.programs)),
+        }
+    }
+
+    fn count(&self, image: &Image) -> bool {
+        match self {
+            Self::Named(programs) => {
+                let path = image.path.to_string_lossy();
+                let name = path.rsplit('\\').next().unwrap_or_default();
+                programs
+                    .iter()
+                    .any(|program| program.eq_ignore_ascii_case(name))
+            }
+            Self::At(program) => image
+                .real()
+                .is_some_and(|real| real.as_os_str().eq_ignore_ascii_case(&**program)),
+        }
+    }
+}
+
+/// The programs that count as an app, and until when that matters.
+type Term = (Programs, Instant);
+
+/// Until when the linked app takes held speech, and the programs that count as
+/// that app. The console keeps it up to date, and the key thread asks it at
 /// every read of the key.
 #[derive(Default)]
-pub(in crate::windows) struct Grant(Mutex<State>);
+pub(in crate::windows) struct Grant {
+    approved: Approved,
+    state: Mutex<State>,
+}
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct State {
     talk: Option<Term>,
-    /// The game whose program is looked for in front, to learn whether it can have
+    /// The app whose program is looked for in front, to learn whether it can have
     /// held speech at all.
     look: Option<Term>,
     /// That program has been in front.
@@ -35,23 +114,40 @@ struct State {
 }
 
 impl Grant {
-    /// Replaces the last grant with a game and the time until which it takes
-    /// held speech. `None`, or a game with no known program, withdraws it. The trace tells
+    pub(in crate::windows) fn new(approved: Approved) -> Self {
+        Self {
+            approved,
+            state: Mutex::default(),
+        }
+    }
+
+    /// Whether the talk key can ever count for `app`.
+    pub(in crate::windows) fn knows(&self, app: App) -> bool {
+        Programs::of(app, &self.approved).is_some()
+    }
+
+    fn term(&self, app: Option<(App, Instant)>) -> Option<Term> {
+        app.and_then(|(app, until)| Some((Programs::of(app, &self.approved)?, until)))
+    }
+
+    /// Replaces the last grant with an app and the time until which it takes
+    /// held speech. `None`, or an app with no known program, withdraws it. The trace tells
     /// when the grant comes and goes, because a press made without one is never seen.
-    pub(in crate::windows) fn set(&self, talk: Option<(&str, Instant)>) {
-        let talk = term(talk);
+    pub(in crate::windows) fn set(&self, talk: Option<(App, Instant)>) {
+        let talk = self.term(talk);
+        let opens = talk.is_some();
         let before = std::mem::replace(&mut self.state().talk, talk);
-        match (before, talk) {
-            (None, Some(_)) => crate::trace("key.opened", format_args!("")),
-            (Some(_), None) => crate::trace("key.closed", format_args!("")),
+        match (before.is_some(), opens) {
+            (false, true) => crate::trace("key.opened", format_args!("")),
+            (true, false) => crate::trace("key.closed", format_args!("")),
             _ => {}
         }
     }
 
-    /// Looks for a program of this game in front until the given time. `None`, or a
-    /// game with no known program, stops that.
-    pub(in crate::windows) fn look(&self, game: Option<(&str, Instant)>) {
-        self.state().look = term(game);
+    /// Looks for a program of this app in front until the given time. `None`, or an
+    /// app with no known program, stops that.
+    pub(in crate::windows) fn look(&self, app: Option<(App, Instant)>) {
+        self.state().look = self.term(app);
     }
 
     /// Whether a program looked for has been in front since the last `forget`. A
@@ -60,19 +156,19 @@ impl Grant {
         self.state().seen
     }
 
-    /// The next game may run as another program.
+    /// The next app may run as another program.
     pub(in crate::windows) fn forget(&self) {
         self.state().seen = false;
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The actual deadline, including any temporary microphone-opening extension.
     #[cfg(windows)]
     pub(in crate::windows) fn until(&self) -> Option<Instant> {
-        self.state().talk.map(|(_, until)| until)
+        self.state().talk.as_ref().map(|(_, until)| *until)
     }
 
     /// Extends a live grant from the instant sampled under the lock.
@@ -93,59 +189,43 @@ impl Grant {
         true
     }
 
-    /// Whether the talk key counts at `now`. `front` reads the path of the
-    /// program in front, and is asked only while the grant or a look lasts.
+    /// Whether the talk key counts at `now`. `front` reads the program in front, and is
+    /// asked only while the grant or a look lasts.
     pub(in crate::windows) fn allows<'a>(
         &self,
         now: Instant,
-        front: impl FnOnce() -> Option<&'a str>,
+        front: impl FnOnce() -> Option<&'a Image>,
     ) -> bool {
-        // Copied, so the console never waits for `front`.
-        let State { talk, look, seen } = *self.state();
+        // Copied, so the console never waits for the files.
+        let State { talk, look, seen } = self.state().clone();
         let lasts = |term: &Term| now < term.1;
         let (talk, look) = (talk.filter(lasts), look.filter(|look| !seen && lasts(look)));
         if talk.is_none() && look.is_none() {
             return false;
         }
-        let Some(path) = front() else {
+        let Some(image) = front() else {
             return false;
         };
-        let counts = |term: Option<Term>| term.is_some_and(|(programs, _)| runs(programs, path));
-        if counts(look) {
-            self.state().seen = true;
-        }
-        counts(talk)
+        let counts = |(programs, _): &Term| programs.count(image);
+        let (talk, look) = (talk.filter(counts), look.filter(counts));
+        // The console may have gone on to another app meanwhile.
+        let mut state = self.state();
+        let stands = |found: Option<Term>, now: &Option<Term>| {
+            let both = found.zip(now.as_ref());
+            both.is_some_and(|(found, now)| found.0 == now.0)
+        };
+        state.seen |= stands(look, &state.look);
+        stands(talk, &state.talk)
     }
 }
 
-fn term(game: Option<(&str, Instant)>) -> Option<Term> {
-    game.and_then(|(game, until)| Some((programs(game)?, until)))
-}
-
-/// The programs that count as `game`, if any are known.
-fn programs(game: &str) -> Option<&'static [&'static str]> {
-    let (_, _, programs) = GAMES.iter().find(|(known, ..)| *known == game)?;
-    Some(programs)
+fn known(game: &str) -> Option<&'static Known> {
+    KNOWN.iter().find(|known| known.id == game)
 }
 
 /// The name of `game` for people, if it is known.
 pub(in crate::windows) fn name(game: &str) -> Option<&'static str> {
-    let (_, name, _) = GAMES.iter().find(|(known, ..)| *known == game)?;
-    Some(name)
-}
-
-/// Whether the talk key can ever count for `game`.
-pub(in crate::windows) fn known(game: &str) -> bool {
-    programs(game).is_some()
-}
-
-/// Whether the program at `path` is one of `programs`. Windows ignores case in
-/// file names.
-fn runs(programs: &[&str], path: &str) -> bool {
-    let name = path.rsplit('\\').next().unwrap_or_default();
-    programs
-        .iter()
-        .any(|program| program.eq_ignore_ascii_case(name))
+    Some(&known(game)?.name)
 }
 
 #[cfg(windows)]

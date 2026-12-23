@@ -1,6 +1,7 @@
 use super::super::super::playback::PlaybackError;
 use super::super::super::turn::{FakeSink, Requirement, Runner, Script, queue::Queue};
 use super::super::clock::{Anchor, DEVICE_SLACK};
+use super::super::key::front::{Image, approved::tests::Folder};
 use super::super::key::raw::{self, Reader, Report};
 use super::super::key::{Gate, POLL, Sample, watch};
 use super::super::packets::Capture;
@@ -15,11 +16,12 @@ use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{LazyLock, OnceLock, mpsc};
 use std::thread;
 
-const GAME: &str = "projectzomboid";
-const PROGRAM: &str = r"C:\Games\PZ\ProjectZomboid64.exe";
+const GAME: App = App::Named("projectzomboid");
+const OTHER: App = App::Named("example");
+static PROGRAM: LazyLock<Image> = LazyLock::new(|| Image::new(r"C:\Games\PZ\ProjectZomboid64.exe"));
 const RATE: u32 = 16_000;
 const ALWAYS: [(u64, u64); 1] = [(0, u64::MAX)];
 
@@ -41,7 +43,7 @@ fn says(menu: Menu) -> Option<VoiceOff> {
 /// The game's program is in front, and the key thread looks.
 fn in_front<S>(speech: &mut Speech<S>) {
     speech.offers(GAME);
-    speech.grant.allows(Instant::now(), || Some(PROGRAM));
+    speech.grant.allows(Instant::now(), || Some(&*PROGRAM));
 }
 
 /// Waits for what another thread does within moments.
@@ -56,6 +58,8 @@ fn soon(mut done: impl FnMut() -> bool) {
 /// The linked game.
 #[derive(Default)]
 struct Linked {
+    /// Another app than `GAME`.
+    app: Option<App<'static>>,
     /// Until when its latest status lets the player talk.
     until: Option<Instant>,
     /// It has been told of a press, and not yet that the press is over.
@@ -87,8 +91,8 @@ impl Talk for Linked {
         self.open = false;
     }
 
-    fn talk_until(&self) -> Option<(&str, Instant)> {
-        Some((GAME, self.until?))
+    fn talk_until(&self) -> Option<(App<'_>, Instant)> {
+        Some((self.app.unwrap_or(GAME), self.until?))
     }
 }
 
@@ -109,6 +113,8 @@ struct Keyboard {
     down: Vec<(u64, u64)>,
     /// When the game is in front.
     front: Vec<(u64, u64)>,
+    /// The game's program.
+    program: &'static Image,
 }
 
 impl Keyboard {
@@ -124,7 +130,7 @@ impl Keyboard {
         let previous = self.base + ms(self.at);
         self.at = at;
         let now = self.base + ms(self.at);
-        let front = || during(&self.front, self.at).then_some(PROGRAM);
+        let front = || during(&self.front, self.at).then_some(self.program);
         let sample = Sample {
             eligible: grant.allows(now, front),
             away: !grant.allows(now, front),
@@ -224,11 +230,12 @@ fn rig(
     front: &[(u64, u64)],
     opening: impl FnMut(&mut Keyboard) -> Result<(), MicError> + 'static,
 ) -> Rig {
-    rig_at(Instant::now(), down, front, opening)
+    rig_at(Instant::now(), Approved::new(), down, front, opening)
 }
 
 fn rig_at(
     base: Instant,
+    approved: Approved,
     down: &[(u64, u64)],
     front: &[(u64, u64)],
     mut opening: impl FnMut(&mut Keyboard) -> Result<(), MicError> + 'static,
@@ -240,6 +247,7 @@ fn rig_at(
         at: 0,
         down: down.to_vec(),
         front: front.to_vec(),
+        program: &PROGRAM,
     }));
     let opens = Rc::new(Cell::new(0));
     let unreadable = Arc::new(AtomicBool::new(false));
@@ -257,6 +265,7 @@ fn rig_at(
     let now = Rc::clone(&clock);
     let speech = Speech::new(
         menu,
+        approved,
         false,
         |link, grant| {
             let link = Arc::new(link);
@@ -377,8 +386,8 @@ fn stalled_clear_cannot_revive_a_grant_or_reopen_the_same_press() {
                 assert_eq!(r.opens.get(), 1);
                 assert!(r.speech.busy());
                 assert!(r.runner.expected.is_some());
-                assert!(grant.allows(r.base + ms(clear_at) + OPENING - ms(1), || Some(PROGRAM)));
-                assert!(!grant.allows(r.base + ms(clear_at) + OPENING, || Some(PROGRAM)));
+                assert!(grant.allows(r.base + ms(clear_at) + OPENING - ms(1), || Some(&*PROGRAM)));
+                assert!(!grant.allows(r.base + ms(clear_at) + OPENING, || Some(&*PROGRAM)));
                 continue;
             }
             assert_eq!(r.opens.get(), 0);
@@ -388,7 +397,7 @@ fn stalled_clear_cannot_revive_a_grant_or_reopen_the_same_press() {
             assert!(!r.speech.stopped());
             assert_eq!(says(r.menu), None);
             assert!(r.speech.offers(GAME));
-            assert!(!grant.allows(r.base + ms(clear_at), || Some(PROGRAM)));
+            assert!(!grant.allows(r.base + ms(clear_at), || Some(&*PROGRAM)));
 
             r.status(2044);
             r.clock.set(r.base + ms(2044));
@@ -431,7 +440,7 @@ fn stalled_mailbox_report_does_not_open_a_microphone() {
 
     let mut fixture = DesktopKeyFixture::new();
     let base = fixture.base();
-    let mut r = rig_at(base, &[(100, 480)], &ALWAYS, |_| Ok(()));
+    let mut r = rig_at(base, Approved::new(), &[(100, 480)], &ALWAYS, |_| Ok(()));
     in_front(&mut r.speech);
     r.speech
         .tick(
@@ -489,7 +498,7 @@ fn desktop_mailbox_report_admits_only_the_matching_press() {
     ] {
         let mut fixture = DesktopKeyFixture::new();
         let base = fixture.base();
-        let mut r = rig_at(base, down, &ALWAYS, |_| Ok(()));
+        let mut r = rig_at(base, Approved::new(), down, &ALWAYS, |_| Ok(()));
         r.sink.pending = 4500;
         in_front(&mut r.speech);
         r.speech
@@ -566,7 +575,7 @@ fn a_press_without_a_game_report_says_so_in_the_trace() {
 
     let mut fixture = DesktopKeyFixture::new();
     let base = fixture.base();
-    let mut r = rig_at(base, &[(100, 480)], &ALWAYS, |_| Ok(()));
+    let mut r = rig_at(base, Approved::new(), &[(100, 480)], &ALWAYS, |_| Ok(()));
     in_front(&mut r.speech);
     let lines = crate::trace::traced(|| {
         for at in [0, 112, 500] {
@@ -649,7 +658,7 @@ fn raw_disagreement_requires_a_fresh_desktop_press() {
         }
         let now = base + ms(at);
         let sample = reader
-            .read(&mut || grant.allows(now, || Some(PROGRAM)))
+            .read(&mut || grant.allows(now, || Some(&*PROGRAM)))
             .unwrap();
         let sample = Sample {
             before: now,
@@ -800,10 +809,12 @@ impl<R: Holds, S: Sink> Guest<R, S> for Steps {
         _: &mut Console<'_, impl Write>,
     ) -> Result<Floor> {
         let now = Instant::now();
-        self.counted.push(self.grant.allows(now, || Some(PROGRAM)));
+        self.counted
+            .push(self.grant.allows(now, || Some(&*PROGRAM)));
         let (floor, talks) = self.steps.pop_front().unwrap();
         if matches!(floor, Floor::Speech) {
             let mut game = Linked {
+                app: None,
                 until: talks.then_some(now + ms(60_000)),
                 open: false,
                 reports: None,
@@ -853,14 +864,14 @@ fn the_talk_key_counts_only_while_the_game_takes_held_speech() {
     .unwrap();
     let (t, f) = (true, false);
     assert_eq!(link.counted, [f, t, f, t, f, t, f, t, f, t]);
-    assert!(!grant.allows(Instant::now(), || Some(PROGRAM)));
+    assert!(!grant.allows(Instant::now(), || Some(&*PROGRAM)));
 }
 
 #[test]
 fn voice_is_offered_only_where_it_can_work() {
     let mut rig = rig(&[(100, 200)], &ALWAYS, |_| Err(MicError::NoDevice));
     in_front(&mut rig.speech);
-    assert!(rig.speech.offers(GAME) && !rig.speech.offers("example"));
+    assert!(rig.speech.offers(GAME) && !rig.speech.offers(OTHER));
     // The microphone does not open.
     rig.status(0);
     rig.tick(0);
@@ -868,7 +879,7 @@ fn voice_is_offered_only_where_it_can_work() {
     assert!(rig.speech.stopped() && !rig.speech.offers(GAME));
 
     // Windows denies the microphone, so not even the key is read.
-    let mut speech = denied(menu());
+    let mut speech = denied(menu(), Approved::new());
     in_front(&mut speech);
     assert!(speech.stopped() && !speech.offers(GAME));
 
@@ -876,6 +887,7 @@ fn voice_is_offered_only_where_it_can_work() {
     let menu = menu();
     let mut speech = Speech::new(
         menu,
+        Approved::new(),
         false,
         refused,
         unopened,
@@ -894,7 +906,15 @@ fn voice_is_offered_only_where_it_can_work() {
             let _ = left.recv();
         }))
     };
-    let mut speech = Speech::new(menu, false, thread, unopened, || Some(Ok(())), Instant::now);
+    let mut speech = Speech::new(
+        menu,
+        Approved::new(),
+        false,
+        thread,
+        unopened,
+        || Some(Ok(())),
+        Instant::now,
+    );
     // Dropped before `speech`, which waits for the thread, if an assertion fails.
     let stay = stay;
     in_front(&mut speech);
@@ -911,7 +931,11 @@ fn voice_is_offered_only_where_it_can_work() {
 fn voice_waits_until_the_games_own_program_has_been_in_front() {
     let mut rig = rig(&[(100, 200), (300, 400)], &ALWAYS, |_| Ok(()));
     let (_, grant) = rig.keyboard.borrow().started.clone().unwrap();
-    let front = |path| grant.allows(Instant::now(), || Some(path));
+    let front = |path| {
+        let image = Image::new(path);
+        grant.allows(Instant::now(), || Some(&image))
+    };
+    let program = r"C:\Games\PZ\ProjectZomboid64.exe";
     assert!(!rig.speech.offers_first(GAME));
     // Started from a `.bat` file, the game is this program for as long as it runs.
     for _ in 0..3 {
@@ -921,17 +945,79 @@ fn voice_waits_until_the_games_own_program_has_been_in_front() {
     // Nothing is broken, so the menu names no reason.
     assert_eq!(says(rig.menu), None);
     // Looking takes no key.
-    assert!(!front(PROGRAM));
+    assert!(!front(program));
     assert_eq!(rig.opens.get(), 0);
     assert!(rig.speech.offers(GAME));
     // Another window, a pause and a change of game do not take that back.
     front(r"C:\Windows\explorer.exe");
     rig.speech.discard(Instant::now());
-    assert!(!rig.speech.offers("example") && rig.speech.offers(GAME));
+    assert!(!rig.speech.offers(OTHER) && rig.speech.offers(GAME));
     // The next conversation can belong to another program.
     assert!(!rig.speech.offers_first(GAME));
-    front(PROGRAM);
+    front(program);
     assert!(rig.speech.offers(GAME));
+}
+
+/// An app in the shared folder, what the host approved for it, and that program in front.
+fn approved_app() -> (Folder, App<'static>, Approved, &'static Image) {
+    let folder = Folder::new();
+    let program = folder.add("Reader.exe");
+    let approved = [("com.example.reader".into(), program.canonicalize().unwrap())].into();
+    let image = Box::leak(Box::new(Image::new(program)));
+    (folder, App::Shared("com.example.reader"), approved, image)
+}
+
+#[test]
+fn an_approved_app_gets_voice_from_its_program_in_front_and_loses_a_hold_with_it() {
+    let (folder, app, approved, program) = approved_app();
+    let down = [(100, 500), (600, 900), (1_100, 1_300)];
+    let front = [(0, 700), (1_000, 2_000)];
+    let mut rig = rig_at(Instant::now(), approved, &down, &front, |_| Ok(()));
+    rig.game.app = Some(app);
+    rig.keyboard.borrow_mut().program = program;
+    let grant = Arc::clone(&rig.speech.grant);
+    let look = |image: &Image| grant.allows(Instant::now(), || Some(image));
+    assert!(!rig.speech.offers_first(app));
+    for other in [&*PROGRAM, &Image::new(folder.add("Copy/Reader.exe"))] {
+        assert!(!look(other) && !rig.speech.offers(app));
+    }
+    // Looking takes no key.
+    assert!(!look(program) && rig.speech.offers(app));
+    // Nor does it help an app that has no approval.
+    for other in [App::Shared("projectzomboid"), OTHER] {
+        assert!(!rig.speech.offers(other));
+    }
+
+    rig.status(0);
+    rig.tick(0);
+    rig.tick(110);
+    rig.record(110, 510);
+    rig.tick(510);
+    assert_eq!((rig.opens.get(), rig.sent()), (1, 1));
+    // The app loses the foreground in the middle of the next hold.
+    rig.tick(610);
+    assert!(rig.speech.busy());
+    rig.record(610, 910);
+    rig.tick(710);
+    assert!(rig.over() && !rig.speech.stopped());
+    rig.tick(910);
+    assert_eq!((rig.opens.get(), rig.sent()), (1, 1));
+    // Back in front, only a fresh press talks. It has to open the microphone again.
+    rig.tick(1_050);
+    assert_eq!(rig.opens.get(), 1);
+    rig.tick(1_110);
+    assert_eq!(rig.opens.get(), 2);
+}
+
+#[test]
+fn an_approved_app_gets_no_voice_while_windows_denies_the_microphone() {
+    let (_folder, app, approved, program) = approved_app();
+    let menu = menu();
+    let mut speech = denied(menu, approved);
+    assert!(!speech.offers_first(app));
+    speech.grant.allows(Instant::now(), || Some(program));
+    assert!(speech.grant.seen() && !speech.offers(app));
+    assert_eq!(says(menu), Some(VoiceOff::Denied));
 }
 
 fn unopened() -> Result<Microphone<()>, MicError> {
@@ -939,9 +1025,10 @@ fn unopened() -> Result<Microphone<()>, MicError> {
 }
 
 /// A session in which Windows denies the microphone from the start.
-fn denied(menu: Menu) -> Speech<()> {
+fn denied(menu: Menu, approved: Approved) -> Speech<()> {
     Speech::new(
         menu,
+        approved,
         true,
         |_, _| panic!("started the key thread"),
         unopened,
@@ -1070,7 +1157,7 @@ fn voice_turns_off_only_if_windows_keeps_refusing_the_key() {
                 refusals,
                 ..Raw::default()
             });
-            let mut allowed = move || grant.allows(Instant::now(), || Some(PROGRAM));
+            let mut allowed = move || grant.allows(Instant::now(), || Some(&*PROGRAM));
             Ok(thread::spawn(move || {
                 watch(
                     || reader.read(&mut allowed),
@@ -1087,9 +1174,18 @@ fn voice_turns_off_only_if_windows_keeps_refusing_the_key() {
             let capture = Arc::new(Capture::new(RATE, 1).unwrap());
             Ok(microphone((), capture, Instant::now()))
         };
-        let mut speech = Speech::new(menu, false, thread, open, || Some(Ok(())), Instant::now);
+        let mut speech = Speech::new(
+            menu,
+            Approved::new(),
+            false,
+            thread,
+            open,
+            || Some(Ok(())),
+            Instant::now,
+        );
         soon(|| speech.offers(GAME));
         let mut game = Linked {
+            app: None,
             until: Some(Instant::now() + ms(60_000)),
             open: false,
             reports: None,
@@ -1111,19 +1207,19 @@ fn voice_turns_off_only_if_windows_keeps_refusing_the_key() {
 #[test]
 fn only_a_game_that_would_get_voice_puts_a_reason_in_the_menu() {
     let menu = menu();
-    let mut speech = denied(menu);
+    let mut speech = denied(menu, Approved::new());
     // No game has asked yet.
     speech.discard(Instant::now());
     assert_eq!(says(menu), None);
     // The last one has loaded another save, which asks again.
-    for (game, why) in [
-        ("example", None),
+    for (app, why) in [
+        (OTHER, None),
         (GAME, Some(VoiceOff::Denied)),
-        ("example", None),
+        (OTHER, None),
         (GAME, Some(VoiceOff::Denied)),
         (GAME, Some(VoiceOff::Denied)),
     ] {
-        assert!(!speech.offers(game));
+        assert!(!speech.offers(app));
         assert_eq!(says(menu), why);
         speech.discard(Instant::now());
         assert_eq!(says(menu), why);
@@ -1143,7 +1239,7 @@ struct Session {
 impl Session {
     fn counts(&self) -> bool {
         let grant = self.grant.get().unwrap();
-        grant.allows(Instant::now(), || Some(PROGRAM))
+        grant.allows(Instant::now(), || Some(&*PROGRAM))
     }
 }
 
@@ -1193,6 +1289,7 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
     let (keys, microphones) = (Arc::clone(session), Arc::clone(session));
     let mut speech = Speech::new(
         menu(),
+        Approved::new(),
         false,
         move |link, grant| {
             assert!(keys.grant.set(grant).is_ok());
@@ -1236,6 +1333,7 @@ fn talk(session: &Arc<Session>, end: fn() -> Result<()>) -> Result<()> {
     let (mut runner, mut sink) = (Script::default(), FakeSink::default());
     let until = Instant::now() + ms(60_000);
     let mut game = Linked {
+        app: None,
         until: Some(until),
         open: false,
         reports: None,
@@ -1272,7 +1370,7 @@ fn every_end_takes_the_reason_out_of_the_menu() {
     for end in ENDS {
         let mut said = None;
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let mut speech = denied(menu);
+            let mut speech = denied(menu, Approved::new());
             speech.offers(GAME);
             said = says(menu);
             end()
@@ -1287,7 +1385,7 @@ fn every_end_takes_the_reason_out_of_the_menu() {
 #[test]
 fn two_sessions_in_turn_start_the_real_key_thread() {
     for _ in 0..2 {
-        let mut speech = Speech::start(menu());
+        let mut speech = Speech::start(menu(), Approved::new());
         in_front(&mut speech);
         assert_eq!(speech.offers(GAME), !super::super::mic::consent::denied());
     }

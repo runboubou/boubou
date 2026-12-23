@@ -6,6 +6,7 @@
 use super::super::capture::hold::{DRAIN_WAIT, Delivery, Hold, Outcome, Press, PressPermit};
 use super::super::turn::{Holds, Output, Requirement, Sink, Talk};
 use super::packets::Losses;
+use crate::shared::link::app::App;
 use crate::trace::Refusal;
 use anyhow::Result;
 use cpal::StreamInstant;
@@ -228,13 +229,13 @@ pub(in crate::windows) trait Voice {
     fn grant_until(&self) -> Option<Instant> {
         None
     }
-    /// Whether to offer held speech to `game`. Only the desktop app asks.
-    fn offers(&mut self, _game: &str) -> bool {
+    /// Whether to offer held speech to `app`. Only the desktop app asks.
+    fn offers(&mut self, _app: App) -> bool {
         false
     }
-    /// The same for a conversation that begins. `game` may run as another program than
+    /// The same for a conversation that begins. `app` may run as another program than
     /// the one before it.
-    fn offers_first(&mut self, _game: &str) -> bool {
+    fn offers_first(&mut self, _app: App) -> bool {
         false
     }
 }
@@ -275,12 +276,12 @@ impl<V: Voice> Voice for Option<V> {
         self.as_ref().and_then(V::grant_until)
     }
 
-    fn offers(&mut self, game: &str) -> bool {
-        self.as_mut().is_some_and(|voice| voice.offers(game))
+    fn offers(&mut self, app: App) -> bool {
+        self.as_mut().is_some_and(|voice| voice.offers(app))
     }
 
-    fn offers_first(&mut self, game: &str) -> bool {
-        self.as_mut().is_some_and(|voice| voice.offers_first(game))
+    fn offers_first(&mut self, app: App) -> bool {
+        self.as_mut().is_some_and(|voice| voice.offers_first(app))
     }
 
     fn discard(&mut self, now: Instant) {

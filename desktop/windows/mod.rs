@@ -11,7 +11,7 @@ mod owner;
 mod startup;
 mod tray;
 
-use crate::windows::console::{self, Actions, Trouble};
+use crate::windows::console::{self, Actions, Approved, Trouble};
 use clap::Parser;
 use owner::{Owner, data_folder};
 use std::{
@@ -51,13 +51,10 @@ pub fn main() -> ExitCode {
     }
     // No console: standard handles may be closed, so failures only set the exit code.
     // With options that don't parse the app still starts, and its menu says how to correct them.
-    let runner = match Developer::try_parse() {
-        Ok(developer) => developer.into_runner(),
-        Err(_) => {
-            tray::explain(Trouble::Options);
-            None
-        }
-    };
+    let runner = Developer::read(std::env::args_os().collect()).unwrap_or_else(|trouble| {
+        tray::explain(trouble);
+        None
+    });
     let claimed = data_folder().and_then(|folder| Ok((Owner::claim(&folder)?, folder)));
     let (_owner, folder) = match claimed {
         Ok((Some(owner), folder)) => (owner, folder),
@@ -143,6 +140,13 @@ struct Developer {
     /// A folder that holds an app's mailbox, or a game's data folder. Repeat for more.
     #[arg(long = "game-folder", value_name = "FOLDER", requires = "runner")]
     game_folders: Vec<PathBuf>,
+    /// The program in which an app in the shared folder can get voice. Repeat for more apps.
+    #[arg(
+        long = "voice-program",
+        value_name = "APP_ID=PATH",
+        requires = "runner"
+    )]
+    voice_programs: Vec<OsString>,
 }
 
 /// A runner to answer games with.
@@ -152,16 +156,46 @@ struct Runner {
     index: PathBuf,
     pin: String,
     game_folders: Vec<PathBuf>,
+    approved: Approved,
 }
 
 impl Developer {
-    fn into_runner(self) -> Option<Runner> {
-        Some(Runner {
-            root: self.runner?,
-            index: self.index?,
-            pin: self.index_sha256?,
+    /// The runner that these arguments ask for, if any, or which option to correct.
+    fn read(args: Vec<OsString>) -> Result<Option<Runner>, Trouble> {
+        if let Ok(developer) = Self::try_parse_from(&args) {
+            return developer.into_runner();
+        }
+        // If the rest is a complete runner, only `--voice-program` can be wrong. A path without
+        // its quotes leaves several values behind the option, so they go with it.
+        let mut voice = false;
+        let rest = args.iter().filter(|arg| {
+            let arg = arg.as_encoded_bytes();
+            if arg.starts_with(b"--") {
+                voice = arg.starts_with(b"--voice-program");
+            }
+            !voice
+        });
+        match Self::try_parse_from(rest) {
+            Ok(Self {
+                runner: Some(_), ..
+            }) => Err(Trouble::VoiceProgram),
+            _ => Err(Trouble::Options),
+        }
+    }
+
+    fn into_runner(self) -> Result<Option<Runner>, Trouble> {
+        let (Some(root), Some(index), Some(pin)) = (self.runner, self.index, self.index_sha256)
+        else {
+            return Ok(None);
+        };
+        let approved = console::approve(&self.voice_programs).ok_or(Trouble::VoiceProgram)?;
+        Ok(Some(Runner {
+            root,
+            index,
+            pin,
             game_folders: self.game_folders,
-        })
+            approved,
+        }))
     }
 }
 
@@ -190,6 +224,7 @@ impl GameLink {
                         &runner.index,
                         &runner.pin,
                         runner.game_folders.clone(),
+                        &runner.approved,
                         flag.clone(),
                         typed,
                         &tray::VOICE_OFF,
@@ -245,7 +280,7 @@ mod tests {
     #[test]
     fn without_options_no_runner_starts() {
         let developer = Developer::try_parse_from(["boubou-desktop"]).unwrap();
-        assert_eq!(developer.into_runner(), None);
+        assert_eq!(developer.into_runner(), Ok(None));
     }
 
     fn refused(args: &[&str]) -> bool {
@@ -263,6 +298,7 @@ mod tests {
         assert!(refused(&["--index", "i"]));
         assert!(refused(&["--index-sha256", "d"]));
         assert!(refused(&["--game-folder", "g"]));
+        assert!(refused(&["--voice-program", "a=b"]));
     }
 
     #[test]
@@ -283,12 +319,69 @@ mod tests {
         .unwrap();
         assert_eq!(
             developer.into_runner(),
-            Some(Runner {
+            Ok(Some(Runner {
                 root: "r".into(),
                 index: "i".into(),
                 pin: "d".into(),
                 game_folders: vec!["g1".into(), "g2".into()],
-            })
+                approved: Approved::new(),
+            }))
         );
+    }
+
+    #[test]
+    fn a_wrong_voice_program_starts_no_runner() {
+        let read = |args: &[&str]| Developer::read(args.iter().map(OsString::from).collect());
+        let full = [
+            "boubou-desktop",
+            "--runner=r",
+            "--index=i",
+            "--index-sha256=d",
+        ];
+        let runner = |voice: &[&str]| read(&[&full, voice].concat());
+        let program = std::env::current_exe().unwrap();
+        let of = |id: &str| format!("--voice-program={id}={}", program.display());
+        let (reader, writer) = (of("com.example.reader"), of("com.example.writer"));
+        let approved = runner(&[&reader, &writer]).unwrap().unwrap().approved;
+        let real = program.canonicalize().unwrap();
+        for id in ["com.example.reader", "com.example.writer"] {
+            assert_eq!(approved[id], real);
+        }
+        assert_eq!(approved.len(), 2);
+
+        let windows = std::env::var("SystemRoot").unwrap();
+        let system = format!(r"--voice-program=com.example.reader={windows}\explorer.exe");
+        for wrong in [
+            &[&*reader, &*reader][..],
+            &[&of("Reader")],
+            &[&system],
+            &["--voice-program=com.example.reader"],
+            &["--voice-program="],
+            &["--voice-program"],
+            &["--voice-program", "--game-folder=g"],
+            // A path without its quotes.
+            &["--voice-program", r"a.b=C:\Program", r"Files\R\R.exe"],
+            &[
+                r"--voice-program=a.b=C:\My",
+                "-",
+                r"Apps\R.exe",
+                "--game-folder=g",
+            ],
+        ] {
+            assert_eq!(runner(wrong), Err(Trouble::VoiceProgram), "{wrong:?}");
+        }
+
+        // Here the other options are wrong, whatever the voice program is.
+        for wrong in [
+            &[&*reader, "--game-folder", r"C:\My", "Games"][..],
+            &[&reader, "--unknown"],
+            &["--game-folder"],
+        ] {
+            assert_eq!(runner(wrong), Err(Trouble::Options), "{wrong:?}");
+        }
+        for args in [&full[..1], &full[..3]] {
+            let args = [args, &["--voice-program", "a.b=C:", "R.exe"]].concat();
+            assert_eq!(read(&args), Err(Trouble::Options), "{args:?}");
+        }
     }
 }

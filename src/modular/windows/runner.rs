@@ -16,6 +16,7 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use cpal::StreamInstant;
 pub(crate) use process::random_hex;
+pub(in crate::windows) use process::windows_folder;
 use process::{Job, Process};
 use serde_json::Value;
 use socket::Reservation;

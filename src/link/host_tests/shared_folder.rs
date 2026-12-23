@@ -559,7 +559,7 @@ fn a_desktop_finds_an_app_later_and_the_next_one_waits_for_it() {
             assert!(all.contains(voice) && !all.contains(other), "{all}");
         };
         own(&host, READER, "alba");
-        assert_eq!(group.connected(), Some(("", Some(READER))));
+        assert_eq!(group.connected(), Some(App::Shared(READER)));
 
         // Only its silence hands the runner over.
         host.sent.clear();
@@ -573,7 +573,7 @@ fn a_desktop_finds_an_app_later_and_the_next_one_waits_for_it() {
         app(&writer, version, [status("m4j0y1rb", 4, ack), words]);
         desktop_until(&mut group, &mut host, &writer, |m| m["final"] == true);
         own(&host, "com.example.writer", "marius");
-        let writing = Some(("", Some("com.example.writer")));
+        let writing = Some(App::Shared("com.example.writer"));
         assert_eq!(group.connected(), writing);
         assert_eq!(host.restarts, [true, false, true]);
         let order: Vec<_> = (group.games.iter())
@@ -636,6 +636,116 @@ fn a_desktop_app_without_a_fresh_running_status_starts_no_runner() {
     assert!(old.host().is_empty() && host.restarts.is_empty());
 }
 
+/// A pass that offers voice to the apps for which `known` is true.
+fn voice_pass(group: &mut DesktopGroup, host: &mut Scripted, known: impl Fn(App) -> bool) {
+    group
+        .poll(|game, selected| {
+            if let Some(epoch) = selected {
+                game.activate_desktop(epoch, "test-runner-key", &known);
+                game.offer_desktop_voice(&known);
+            }
+            host.loading = selected.is_none();
+            game.tick_with(host, false)?;
+            Ok(None::<()>)
+        })
+        .unwrap();
+}
+
+/// As the Windows desktop does, `known` stands for the approved program in front.
+#[test]
+fn only_the_folder_of_an_approved_app_gives_it_what_the_approval_does() {
+    // The app's folder, the `game` it says, the version, whether it asks for the talk key, and
+    // whether it gets voice.
+    for (folder, game, version, asks, voice) in [
+        (READER, READER, 2, true, Some(true)),
+        (READER, READER, 2, false, Some(false)),
+        (READER, READER, 1, true, Some(false)),
+        (
+            "com.example.writer",
+            "com.example.writer",
+            2,
+            true,
+            Some(false),
+        ),
+        // Refused, so it never says anything about voice.
+        ("com.example.writer", READER, 2, true, None),
+    ] {
+        let home = Home::new();
+        let mailbox = home.add(folder);
+        let mut host = Scripted::default();
+        let known = |app: App| app == App::Shared(READER);
+        let mut group = DesktopGroup::new(home.watch(&[]), known);
+        let mut greeting = hello_as(game, "k3h9x0qa");
+        if asks {
+            greeting["talk_key"] = json!(true);
+        }
+        // Nothing reads these.
+        for field in ["app_id", "program", "programs", "apps", "voice_program"] {
+            greeting[field] = json!(format!("{READER}=C:\\Reader\\Reader.exe"));
+        }
+        app(&mailbox, version, [greeting]);
+        voice_pass(&mut group, &mut host, known);
+        app(&mailbox, version, [status("k3h9x0qa", 2, 0)]);
+        let case = format!("{folder} {game} v{version} {asks}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let welcome = loop {
+            voice_pass(&mut group, &mut host, known);
+            let mail = mailbox.host();
+            let done = |m: &&Value| m["t"] == "welcome" && m["error"]["code"] != "not_ready";
+            if let Some(welcome) = mail.iter().find(done) {
+                break welcome.clone();
+            }
+            assert!(Instant::now() < deadline, "{case}: {mail:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(welcome["voice"].as_bool(), voice, "{case}");
+        if voice.is_none() {
+            assert_eq!(welcome["error"]["code"], "update_mod", "{case}");
+            assert_eq!(group.selected_lease(), None, "{case}");
+            continue;
+        }
+        let ack = welcome["s"].as_u64().unwrap();
+        app(&mailbox, version, [status("k3h9x0qa", 3, ack)]);
+        while group.connected().is_none() {
+            assert!(Instant::now() < deadline, "{case}");
+            voice_pass(&mut group, &mut host, known);
+        }
+        assert_eq!(group.connected(), Some(App::Shared(folder)), "{case}");
+        let talks = group.games[0].talk_until().map(|(app, _)| app);
+        let expected = (voice == Some(true)).then_some(App::Shared(READER));
+        assert_eq!(talks, expected, "{case}");
+        // Its program still runs, so the runner waits for it.
+        away(&mut group.games[0], SILENT.as_millis() as u64 + 1_000);
+        voice_pass(&mut group, &mut host, known);
+        assert_eq!(group.selected_lease().is_some(), folder == READER, "{case}");
+    }
+}
+
+#[test]
+fn an_approved_app_is_let_go_sooner_once_its_program_has_ended() {
+    for (id, approved) in [(READER, true), ("com.example.writer", false)] {
+        let home = Home::new();
+        let mailbox = home.add(id);
+        let runs = Arc::new(AtomicBool::new(true));
+        let still = Arc::clone(&runs);
+        let running = move |app: App| app == App::Shared(READER) && still.load(Ordering::Relaxed);
+        let mut group = DesktopGroup::new(home.watch(&[]), running);
+        let mut host = Scripted::default();
+        let greeting = hello_as(id, "k3h9x0qa");
+        desktop_link(&mut group, &mut host, &mailbox, 2, greeting);
+        runs.store(false, Ordering::Relaxed);
+        away(&mut group.games[0], 2_500);
+        group_tick(&mut group, &mut host, false).unwrap();
+        assert_eq!(group.games[0].link.epoch.is_none(), approved, "{id}");
+        // Neither can come back for its runner.
+        away(&mut group.games[0], SILENT.as_millis() as u64);
+        for _ in 0..2 {
+            group_tick(&mut group, &mut host, false).unwrap();
+        }
+        assert_eq!(group.selected_lease(), None, "{id}");
+    }
+}
+
 #[test]
 fn an_app_in_the_shared_folder_is_never_a_known_game() {
     let game = "projectzomboid";
@@ -650,21 +760,9 @@ fn an_app_in_the_shared_folder_is_never_a_known_game() {
         };
         let mut host = Scripted::default();
         // As the Windows desktop does: its program is in front, and only its name counts.
-        let known = move |name: &str| name == game;
+        let known = move |app: App| app == App::Named(game);
         let mut group = DesktopGroup::new(home.watch(&[]), known);
-        let pass = |group: &mut DesktopGroup, host: &mut Scripted| {
-            group
-                .poll(|game, selected| {
-                    if let Some(epoch) = selected {
-                        game.activate_desktop(epoch, "test-runner-key", known);
-                        game.offer_desktop_voice(known);
-                    }
-                    host.loading = selected.is_none();
-                    game.tick_with(host, false)?;
-                    Ok(None::<()>)
-                })
-                .unwrap();
-        };
+        let pass = |group: &mut _, host: &mut _| voice_pass(group, host, known);
         let mut greeting = hello_as(game, "k3h9x0qa");
         greeting["talk_key"] = json!(true);
         app(&mailbox, 2, [greeting]);
@@ -688,9 +786,9 @@ fn an_app_in_the_shared_folder_is_never_a_known_game() {
             pass(&mut group, &mut host);
         }
         let expected = if shared {
-            ("", Some(game))
+            App::Shared(game)
         } else {
-            (game, None)
+            App::Named(game)
         };
         assert_eq!(group.connected(), Some(expected));
         if shared {

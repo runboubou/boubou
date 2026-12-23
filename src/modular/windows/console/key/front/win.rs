@@ -1,8 +1,12 @@
-//! Reads which program is in front (#181 §3.6), and whether a game's program runs.
+//! Reads which program is in front (#181 §3.6), and whether an app's program runs.
 //! One that cannot be read does not count, which leaves typing only.
 
-use super::{Grant, programs, runs};
+use super::{App, Approved, Grant, Image, Programs, approved};
+use crate::windows::runner::windows_folder;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::STILL_ACTIVE;
@@ -16,21 +20,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 /// The longest path Windows allows, in UTF-16 units with the terminating NUL.
 const LONGEST: usize = 32_768;
 
-/// What `raw::win::spawn` asks: whether `grant` lasts and its game is in front.
+/// What `raw::win::spawn` asks: whether `grant` lasts and its app is in front.
 pub(in crate::windows) fn allowed(grant: Arc<Grant>) -> impl FnMut() -> bool + Send + 'static {
     let mut last = None;
-    move || grant.allows(Instant::now(), || path(&mut last, in_front()))
+    move || grant.allows(Instant::now(), || image(&mut last, in_front()))
 }
 
-/// What `DesktopGroup` asks: whether a known program of a game runs. It keeps the one it
+/// What `DesktopGroup` asks: whether a known program of an app runs. It keeps the one it
 /// found, so it searches again only once that has ended.
-pub(in crate::windows) fn running() -> impl FnMut(&str) -> bool + Send + 'static {
+pub(in crate::windows) fn running(approved: Approved) -> impl FnMut(App) -> bool + Send + 'static {
     let mut last: Option<Process> = None;
-    move |game| {
-        let Some(programs) = programs(game) else {
+    move |app| {
+        let Some(programs) = Programs::of(app, &approved) else {
             return false;
         };
-        let counts = |process: &Process| runs(programs, &process.path) && process.runs();
+        let counts = |process: &Process| programs.count(&process.image) && process.runs();
         if !last.as_ref().is_some_and(counts) {
             last = processes()
                 .into_iter()
@@ -39,6 +43,14 @@ pub(in crate::windows) fn running() -> impl FnMut(&str) -> bool + Send + 'static
         }
         last.is_some()
     }
+}
+
+/// The programs that these `--voice-program` options approve, or `None` if one is wrong.
+pub(crate) fn approve(options: &[OsString]) -> Option<Approved> {
+    if options.is_empty() {
+        return Some(Approved::new());
+    }
+    approved::from_options(options, Path::new(&windows_folder().ok()?))
 }
 
 /// Every process, or none if Windows does not list them.
@@ -59,22 +71,22 @@ fn in_front() -> u32 {
     id
 }
 
-/// A process whose path has been read.
+/// A process whose program has been read.
 struct Process {
     id: u32,
-    path: String,
+    image: Image,
     /// While this is open, Windows gives `id` to no other process.
     handle: OwnedHandle,
 }
 
-/// The path of process `id`, if it can be read. `last` keeps the process asked
-/// about before, so each one is opened once while it stays in front. A failure
+/// The program of process `id`, if it can be read. `last` keeps the process asked
+/// about before, so each one is read once while it stays in front. A failure
 /// is not kept, and the next ask tries again.
-fn path(last: &mut Option<Process>, id: u32) -> Option<&str> {
+fn image(last: &mut Option<Process>, id: u32) -> Option<&Image> {
     if last.as_ref().is_none_or(|process| process.id != id) {
         *last = Process::open(id);
     }
-    last.as_ref().map(|process| process.path.as_str())
+    last.as_ref().map(|process| &process.image)
 }
 
 impl Process {
@@ -100,7 +112,7 @@ impl Process {
         };
         (read != 0).then(|| Self {
             id,
-            path: String::from_utf16_lossy(&path[..length as usize]),
+            image: Image::new(OsString::from_wide(&path[..length as usize])),
             handle,
         })
     }
@@ -116,6 +128,7 @@ impl Process {
 #[cfg(test)]
 mod tests {
     use super::super::super::{link, raw};
+    use super::super::approved::tests::Folder;
     use super::*;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -124,9 +137,10 @@ mod tests {
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     #[test]
-    fn the_path_is_read_once_for_each_process_in_turn() {
-        let ours = std::env::current_exe().unwrap();
-        let ours = ours.file_name().unwrap().to_str().unwrap();
+    fn the_program_is_read_once_for_each_process_in_turn() {
+        let real = |path: std::path::PathBuf| path.canonicalize().unwrap();
+        let ours = real(std::env::current_exe().unwrap());
+        let shell = real(std::env::var_os("ComSpec").unwrap().into());
         // It waits for a command, and ends when its input closes.
         let mut other = Command::new("cmd.exe")
             .creation_flags(CREATE_NO_WINDOW)
@@ -137,15 +151,18 @@ mod tests {
         let mut last = None;
         // Twice, so each is also read after the other and after a failure.
         for _ in 0..2 {
-            for (id, name) in [(std::process::id(), ours), (other.id(), "cmd.exe")] {
-                let first = path(&mut last, id).unwrap();
-                assert!(runs(&[name], first), "{first}");
+            for (id, program) in [(std::process::id(), &ours), (other.id(), &shell)] {
+                let first = image(&mut last, id).unwrap();
+                let counts = |program: &Path| Programs::At(program.into()).count(first);
+                assert!(counts(program), "{:?}", first.real());
+                assert!(!counts(if program == &ours { &shell } else { &ours }));
                 // The same text, not a second read of it.
-                let first = first.as_ptr();
-                assert_eq!(path(&mut last, id).unwrap().as_ptr(), first);
+                let first = first.path.as_os_str().as_encoded_bytes().as_ptr();
+                let again = image(&mut last, id).unwrap().path.as_os_str();
+                assert_eq!(again.as_encoded_bytes().as_ptr(), first);
             }
             // Never an ordinary process, and what no window in front gives.
-            assert_eq!(path(&mut last, 0), None);
+            assert!(image(&mut last, 0).is_none());
         }
         other.kill().unwrap();
         other.wait().unwrap();
@@ -158,8 +175,8 @@ mod tests {
         let program = folder.join("ProjectZomboid64.exe");
         // It waits for a command, and ends when its input closes.
         std::fs::copy(std::env::var_os("ComSpec").unwrap(), &program).unwrap();
-        let mut running = running();
-        assert!(!running("projectzomboid"));
+        let mut running = running(Approved::new());
+        assert!(!running(App::Named("projectzomboid")));
         // Twice, since the player can start the game again.
         for _ in 0..2 {
             let mut game = Command::new(&program)
@@ -169,15 +186,60 @@ mod tests {
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap();
-            assert!(running("projectzomboid"));
-            assert!(running("projectzomboid"), "the one it found before");
-            assert!(!running("example"), "a game with no known program");
-            assert!(running("projectzomboid"));
+            assert!(running(App::Named("projectzomboid")));
+            assert!(
+                running(App::Named("projectzomboid")),
+                "the one it found before"
+            );
+            assert!(
+                !running(App::Named("example")),
+                "a game with no known program"
+            );
+            assert!(running(App::Named("projectzomboid")));
             game.kill().unwrap();
             game.wait().unwrap();
-            assert!(!running("projectzomboid"));
+            assert!(!running(App::Named("projectzomboid")));
         }
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The approved path leads there through a junction, as a game library on another drive can.
+    #[test]
+    fn an_approved_program_runs_only_from_its_own_folder() {
+        let folder = Folder::new();
+        for name in ["real", "copy"] {
+            let path = folder.add(&format!("{name}/Reader.exe"));
+            std::fs::copy(std::env::var_os("ComSpec").unwrap(), path).unwrap();
+        }
+        let link = folder.0.join("link");
+        let made = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &folder.0.join("real")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut option = OsString::from("com.example.reader=");
+        option.push(link.join("reader.EXE"));
+        let mut running = running(approve(&[option]).unwrap());
+        for (name, counts) in [("copy", false), ("real", true), ("link", true)] {
+            // It waits for a command, and ends when its input closes.
+            let mut reader = Command::new(folder.0.join(name).join("Reader.exe"))
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let shared = running(App::Shared("com.example.reader"));
+            let named = running(App::Named("com.example.reader"));
+            reader.kill().unwrap();
+            reader.wait().unwrap();
+            assert_eq!((shared, named), (counts, false), "{name}");
+            assert!(!running(App::Shared("com.example.reader")), "{name}");
+        }
+        std::fs::remove_dir(link).unwrap();
     }
 
     /// The test machine does not have the game in front.
@@ -187,7 +249,7 @@ mod tests {
         let mut asked = allowed(Arc::clone(&grant));
         assert!(!asked());
         grant.set(Some((
-            "projectzomboid",
+            App::Named("projectzomboid"),
             Instant::now() + Duration::from_secs(60),
         )));
         assert!(!asked());

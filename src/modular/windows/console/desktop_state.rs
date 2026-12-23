@@ -1,6 +1,7 @@
 //! What the desktop app's menu says about the game link while it has a runner.
 
 use super::key::front::name;
+use crate::shared::link::app::App;
 use std::sync::{Mutex, PoisonError};
 
 /// The longest app ID that the menu shows in full, about as long as its other lines.
@@ -26,11 +27,13 @@ impl Showing {
         showing
     }
 
-    /// The name to look up of the connected game, if one is connected, and its ID if it is in the
-    /// shared folder.
-    pub(super) fn tell(&self, game: Option<(&str, Option<&str>)>) {
-        let state = game.map_or(State::Preparing, |(game, app_id)| {
-            State::Connected(app_id.map(shorten).or_else(|| name(game).map(Into::into)))
+    /// The connected app, if one is connected.
+    pub(super) fn tell(&self, app: Option<App>) {
+        let state = app.map_or(State::Preparing, |app| {
+            State::Connected(match app {
+                App::Shared(id) => Some(shorten(id)),
+                App::Named(game) => name(game).map(Into::into),
+            })
         });
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
     }
@@ -68,19 +71,22 @@ mod tests {
         assert_eq!(says(menu), Some(State::Preparing));
         let (full, long) = ("x".repeat(48), "x".repeat(64));
         let short = format!("{}…", "x".repeat(47));
-        for (game, app_id, name) in [
-            ("projectzomboid", None, Some("Project Zomboid")),
-            ("com.example.reader", None, None),
-            ("Project Zomboid", None, None),
-            ("", Some("com.example.reader"), Some("com.example.reader")),
+        for (app, name) in [
+            (App::Named("projectzomboid"), Some("Project Zomboid")),
+            (App::Named("com.example.reader"), None),
+            (App::Named("Project Zomboid"), None),
+            (
+                App::Shared("com.example.reader"),
+                Some("com.example.reader"),
+            ),
             // Any app can take this ID.
-            ("", Some("projectzomboid"), Some("projectzomboid")),
-            ("", Some(&*full), Some(&*full)),
-            ("", Some(&*long), Some(&*short)),
+            (App::Shared("projectzomboid"), Some("projectzomboid")),
+            (App::Shared(&full), Some(&*full)),
+            (App::Shared(&long), Some(&*short)),
         ] {
-            showing.tell(Some((game, app_id)));
+            showing.tell(Some(app));
             let connected = State::Connected(name.map(Into::into));
-            assert_eq!(says(menu), Some(connected), "{game} {app_id:?}");
+            assert_eq!(says(menu), Some(connected), "{app:?}");
             // Another save has to connect first.
             showing.tell(None);
             assert_eq!(says(menu), Some(State::Preparing));
@@ -90,7 +96,7 @@ mod tests {
     #[test]
     fn every_end_takes_the_state_out_of_the_menu() {
         let menu: Menu = Box::leak(Box::default());
-        for game in [None, Some(("", Some("com.example.reader")))] {
+        for game in [None, Some(App::Shared("com.example.reader"))] {
             let showing = Showing::new(menu);
             showing.tell(game);
             drop(showing);

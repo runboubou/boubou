@@ -48,6 +48,8 @@ PREPARING = ["BouBou\tPreparing", *QUIET[1:]]
 CONNECTED = ["BouBou\tConnected", *QUIET[1:]]
 WRONG_OPTIONS = ["Some start options are missing or wrong.",
                  "Use --runner, --index and --index-sha256 together."]
+WRONG_PROGRAM = ["BouBou cannot use a program given for voice.",
+                 "Use --voice-program <APP ID>=<PATH TO EXE>, once per app."]
 OCCUPIED = ["Another BouBou is answering games.", "Quit the other copy, then try again.",
             "Try again"]
 WRONG_FILES = ["BouBou could not verify its runner files.", "Reinstall them, then try again.",
@@ -424,6 +426,10 @@ def check_troubles(exe, data, env):
     index = pair / "index.json"
     matching = index.read_bytes()
     index.write_text("{}")
+    owner, window = launch(exe, env, "--runner", runner, "--index", index, "--index-sha256", "0" * 64,
+                           "--voice-program", "com.example.reader=Reader.exe")
+    explained(exe, env, owner, WRONG_PROGRAM)
+    close(owner, window)
     mailbox = game / "Lua/Someone"
     mailbox.mkdir(parents=True)
     options = ["--runner", runner, "--index", index, "--game-folder", game, "--index-sha256"]
@@ -563,7 +569,8 @@ def check_games(exe, data, env):
 
 def check_shared_folder(exe, apps, env, options):
     """An app that makes its folder while BouBou runs links, and another one waits for it."""
-    owner, window = launch(exe, env, *options)
+    # This approves nothing for the second app below, and the first does not ask for voice.
+    owner, window = launch(exe, env, *options, "--voice-program", f"com.example.reader={exe}")
     quiet(exe, env, owner, "without a shared folder")
 
     def connected(app_id):

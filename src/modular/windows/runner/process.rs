@@ -289,12 +289,16 @@ fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
-fn environment(work: &Path, decision: Option<&Path>) -> Result<Vec<u16>> {
+pub(in crate::windows) fn windows_folder() -> Result<OsString> {
     let mut root = [0; 260];
     // SAFETY: pass the buffer's capacity in UTF-16 code units.
     let len = unsafe { GetSystemWindowsDirectoryW(root.as_mut_ptr(), root.len() as u32) } as usize;
     ensure!(len > 0 && len < root.len(), "Cannot locate Windows.");
-    let root = OsString::from_wide(&root[..len]);
+    Ok(OsString::from_wide(&root[..len]))
+}
+
+fn environment(work: &Path, decision: Option<&Path>) -> Result<Vec<u16>> {
+    let root = windows_folder()?;
     let work = work.as_os_str();
     // Windows expects sorted, NUL-terminated entries and a final empty entry.
     let mut vars = BTreeMap::from([
