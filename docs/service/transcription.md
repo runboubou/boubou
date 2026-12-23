@@ -34,10 +34,10 @@ The first start downloads the existing published Linux runtime if it is not alre
 
 The service keeps running, and capabilities report `unavailable`. Requests that were active or waiting get `503 runner_unavailable`, so send them again later. Boubou ends what is left of the old runner, starts one replacement and takes requests again once it is ready. The log names each step.
 
-In a systemd unit for this service, add `OOMPolicy=continue`. By default, systemd stops the whole service when the kernel kills the runner to free memory. Leave it out of a unit for the full service. The language model there can be a process of its own, and Boubou does not notice when only that one is killed.
-
-The replacement needs as much memory as the first start, which is more than the service holds afterwards. If that memory is not free, the replacement fails and the service stays `unavailable` until you restart it, even once there is enough memory again. systemd still shows it as active, so also check `state` in [capabilities](../../API.md#discover-before-recording). Without `OOMPolicy=continue`, systemd restarts the service every 10 seconds until it fits, if the unit has `Restart=on-failure`.
+In a systemd unit for this service, add `OOMPolicy=continue`. By default, systemd stops the whole service when the kernel kills the runner to free memory. With `Restart=on-failure` it then starts the service again, and keeps trying until the model fits. Leave `OOMPolicy=continue` out of a unit for the full service. The language model there can be a process of its own, and Boubou does not notice when only that one is killed.
 
 If the old runner's processes do not exit, or the replacement does not become ready, the service stays `unavailable` and the log gives the reason. The service manager does not restart it, because Boubou is still running. Restart the service to try again.
+
+A replacement needs as much memory as the first start, which is more than the service holds afterwards. Without it, the replacement fails, and Boubou does not try again when memory is free. systemd still shows the service as active, so check `state` in [capabilities](../../API.md#discover-before-recording) too.
 
 Boubou also replaces a runner that has not finished about 10 seconds after its request ended, for example when a client gives up on a long recording on a Mac. On Linux, recognition stops after the part it is on, which rarely takes that long. A transcription ends with `504 runner_timeout` after 300 seconds, even if its client still waits, so a recognition that hangs also leads to a new runner.
