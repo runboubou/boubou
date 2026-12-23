@@ -5,7 +5,7 @@ import json
 import os
 import re
 import sys
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -745,6 +745,8 @@ SENTENCE_PAUSE_MS = 160
 
 def order_replies(unit, link_line=None):
     """Admit one reply at a time. Its model and voice can still stream together."""
+    import logging
+    import socket
     import threading
     from types import SimpleNamespace
 
@@ -779,6 +781,7 @@ def order_replies(unit, link_line=None):
     stop = stopped.set
     active = discarded = timer = None
     model_thread = None
+    connection = []  # The socket of the model request that model_thread is waiting for.
     working = 0
     policy = prepared = live_chat = None
     link_turn = summary = None
@@ -838,11 +841,19 @@ def order_replies(unit, link_line=None):
                 stop()
                 os._exit(1)
 
+    def stop_request():
+        # Only this ends a read that waits for the model's first byte.
+        for sock in connection:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
     def start_cleanup(key):
         nonlocal discarded, timer
         with changed:
             discarded = key
             stop_speech.set()
+            if key is not None and key == active:
+                stop_request()
             if key is not None and key == active and timer is None:
                 timer = threading.Timer(10, retire, (key,))
                 timer.daemon = True
@@ -1113,6 +1124,27 @@ def order_replies(unit, link_line=None):
             return send(*args, **kwargs)
         return guarded
 
+    def follow_request(prepare):
+        """Let a cancel end this request, even one that comes while it connects."""
+        def prepared(request):
+            nonlocal connection
+            if threading.current_thread() is model_thread:
+                own = connection = []
+
+                def connected(sock):
+                    with changed:
+                        own[:] = [] if sock is None else [sock]
+                        if cancelled():
+                            stop_request()
+
+                request.extensions["boubou_connected"] = connected
+            return prepare(request)
+        return current_request(prepared)
+
+    def report_failure(record):
+        # The pinned handler logs a request that a cancel ended as a failure.
+        return not (record.levelno == logging.ERROR and threading.current_thread() is model_thread and cancelled())
+
     def reply(request):
         nonlocal model_thread, policy, prepared, live_chat, finish_reason, automatic, mlx_overflow
         nonlocal link_turn
@@ -1183,6 +1215,8 @@ def order_replies(unit, link_line=None):
             for output in process(request):
                 if isinstance(output, EndOfResponse):
                     end = output
+                    if cancelled():
+                        end.error = None  # BouBou ended this request itself.
                     if end.error:
                         # The Responses handler can copy raw stream errors into this event.
                         if message := getattr(provider, "private_model_error", None):
@@ -1364,10 +1398,13 @@ def order_replies(unit, link_line=None):
         model._request = current_request(model._request)
         model._request_audio = current_request(model._request_audio)
         provider = model.client
-        provider._prepare_request = current_request(provider._prepare_request)
+        provider._prepare_request = follow_request(provider._prepare_request)
+        provider._sleep_for_retry = current_request(provider._sleep_for_retry)
         if model.stream and hasattr(model, "_streaming_client"):
             provider = model._streaming_client()
-            provider._prepare_request = current_request(provider._prepare_request)
+            provider._prepare_request = follow_request(provider._prepare_request)
+            provider._sleep_for_retry = current_request(provider._sleep_for_retry)
+        logging.getLogger("speech_to_speech.LLM.base_openai_compatible_language_model").addFilter(report_failure)
     speak = voice.process
     prompts.put, scope.cancel, stopped.set = put, interrupt, shutdown
     # A bounded queue can be full when BaseHandler tries its final write to

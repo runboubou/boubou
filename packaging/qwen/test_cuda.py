@@ -710,7 +710,7 @@ class ModelMetadata(unittest.TestCase):
 # Each invocation is a real child with its own listening socket. Record synthetic
 # requests outside its working directory so the test can check cleanup.
 SERVER = r'''
-import json, os, sys, time
+import json, os, select, sys, time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import UnixStreamServer
@@ -787,6 +787,11 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("stream"):
             if "drop reply" in str(body):
                 return
+            # A request joins turns without an answer in one item.
+            if "slow reply" in str(items[-1]) and "Next words" not in str(items[-1]):
+                # Like llama-server, stop working for a client that has left.
+                if select.select([self.connection], [], [], 1.5)[0]:
+                    return
             self.send_response_only(200)
             self.send_header("Content-Type", "text/event-stream")
             if "broken chunk" in str(body):
@@ -1080,7 +1085,7 @@ class Pipeline(Fixture):
                 self.assertEqual(list(speaker.process(end)), [AUDIO_RESPONSE_DONE])
                 if end.error:
                     self.assertNotIn("PRIVATE", end.error)
-                else:
+                elif not scope.is_stale(end.cancel_generation):
                     self.assertEqual(chunks[0].text, "Hi")
                 return end.error
 
@@ -1092,7 +1097,7 @@ class Pipeline(Fixture):
             with patch.object(model.client, "_sleep_for_retry", side_effect=lambda **kw: scope.cancel()) as retry:
                 self.assertTrue(run("drop reply", **isolated))
                 retry.assert_not_called()
-                self.assertTrue(run("drop reply"))
+                self.assertIsNone(run("drop reply"))  # Cancelled, not failed.
                 retry.assert_called_once()
             self.assertIsNone(run("Next reply", **isolated))
             model.cleanup()
@@ -1127,7 +1132,7 @@ class Context(Fixture):
                 self.assertEqual(model.client.context_tokens(), context)
                 model.cleanup()
 
-    def connect(self, mode="context", load=None, instructions=None, tracker=None, *, link=False):
+    def connect(self, mode="context", load=None, instructions=None, tracker=None, *, link=False, limit=20):
         from queue import Queue
         from threading import Event
         from unittest.mock import AsyncMock, Mock
@@ -1151,16 +1156,19 @@ class Context(Fixture):
         self.enterContext(cuda.local_model(self.record))
         self.model = ResponsesApiModelHandler(Event(), prompts, generated, setup_kwargs=dict(
             base_url=cuda.MODEL_URL, model_name="qwen", cancel_scope=scope, speculative_turns=tracker,
-            compact_history=True))
+            compact_history=True, request_timeout_s=limit))
         self.addCleanup(self.model.cleanup)
         self.addCleanup(self.finish_summary, self.state.runtime_config.chat)
         self.speaker = SimpleNamespace(queue_in=sentences, process=lambda item: iter((AUDIO_RESPONSE_DONE,)))
         self.processor = LMOutputProcessor(Event(), generated, sentences, setup_kwargs={"speculative_turns": tracker})
-        self.unit = SimpleNamespace(service=self.service, handlers=[self.model, self.processor, self.speaker],
-                                    text_prompt_queue=prompts, cancel_scope=scope)
+        self.unit = SimpleNamespace(index=0, service=self.service, text_prompt_queue=prompts, cancel_scope=scope,
+                                    handlers=[self.model, self.processor, self.speaker], input_queue=Queue(),
+                                    output_queue=Queue(), text_output_queue=Queue(), response_playing=Event(),
+                                    should_listen=Event())
         cuda.voice.order_replies(self.unit, SimpleNamespace(get=lambda: None) if link else None)
-        self.prompts, self.wire = prompts, AsyncMock()
-        self.unit.session = SimpleNamespace(session_id=self.session, transport=self.wire, released_at=None)
+        self.prompts, self.wire = prompts, AsyncMock(discard_pending_audio=Mock())
+        self.unit.session = SimpleNamespace(session_id=self.session, transport=self.wire, released_at=None,
+                                            pending_output_item=None, pending_text_output_items=[])
         negotiate = cuda.voice.actions.negotiate(websocket_router._dispatch_client_event, load or Mock(), link=link)
         self.route = negotiate if link else cuda.voice._order_preparations(
             cuda.voice.keep_startup_voice(cuda.voice.fit_context(negotiate)))
@@ -1642,6 +1650,76 @@ class Context(Fixture):
         self.assertEqual(self.events()[-1].response.status, "completed")
         self.assertEqual(self.link_history()[:2], ids)
         self.assertNotIn('"asked"', json.dumps(self.replies()[-1]))
+
+    def stop_silent_reply(self, stop):
+        """Stop a reply that still waits for the model's first byte. Return the seconds until the worker is free."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.link_items("A slow reply")
+        self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+        with ThreadPoolExecutor(1) as worker, self.assertNoLogs(level="ERROR"):
+            reply = worker.submit(lambda: list(self.model.process(self.prompts.get_nowait())))
+            while not self.replies():
+                time.sleep(0.01)
+            time.sleep(0.05)  # The request is written. The worker reads.
+            started = time.monotonic()
+            stop()
+            outputs = reply.result(5)
+            seconds = time.monotonic() - started
+        for end in outputs:
+            self.assertIsNone(end.error)
+            list(self.speaker.process(end))
+        self.assertEqual(len(self.replies()), 1)
+        return seconds
+
+    def test_a_cancel_ends_a_silent_request_and_the_next_reply_works(self):
+        for link in (True, False):
+            with self.subTest(link=link):
+                self.connect(link=link)
+                sent = []
+                self.assertLess(self.stop_silent_reply(lambda: sent.extend(self.send("response.cancel"))), 1)
+                self.assertEqual([(event.type, event.response.status) for event in sent],
+                                 [("response.done", "cancelled")])
+                self.link_items("Next words")
+                self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+                self.assertEqual(self.events()[-1].response.status, "completed")
+                self.assertEqual(len(self.replies()), 2)
+
+    def test_a_lost_connection_or_shutdown_ends_a_silent_request(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from speech_to_speech.api.openai_realtime import websocket_router
+
+        async def disconnect():
+            with patch.object(websocket_router, "_release_unit_after_drain", AsyncMock()):
+                websocket_router._release_session(self.unit, self.session)
+
+        for stop in (lambda: asyncio.run(disconnect()), lambda: self.model.stop_event.set()):
+            self.connect(link=True)
+            self.assertLess(self.stop_silent_reply(stop), 1)
+
+    def test_a_cancel_while_the_model_connects_sends_no_prompt(self):
+        import httpcore
+
+        self.connect(link=True)
+        self.model.client.context_tokens()  # Read once.
+        self.link_items("Hello")
+        connect = httpcore.SyncBackend.connect_unix_socket
+
+        def cancelled(*args, **kwargs):
+            stream = connect(*args, **kwargs)
+            if self.posts("/v1/responses/input_tokens"):  # The next request is the reply.
+                self.unit.cancel_scope.cancel()
+            return stream
+
+        self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+        with patch.object(httpcore.SyncBackend, "connect_unix_socket", cancelled):
+            end, = self.model.process(self.prompts.get_nowait())
+        self.assertIsNone(end.error)
+        self.assertEqual(self.replies(), [])
+        list(self.speaker.process(end))
+        self.service.finish_response(self.session)
+        self.link_reply()
 
     def test_link_ask_never_changes_the_history(self):
         self.connect(link=True)

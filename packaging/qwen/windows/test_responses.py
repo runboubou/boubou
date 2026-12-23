@@ -5,11 +5,15 @@ import logging
 import os
 import re
 import secrets
+import select
 import socket
 import subprocess
 import sys
+import time
 import traceback
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -84,6 +88,12 @@ class Fixture(BaseHTTPRequestHandler):
             mode = json.dumps({"object": "response.input_tokens", "input_tokens": len(json.dumps(body))}).encode()
         if mode in ("drop", "partial", "bad-status", "bad-chunk"):
             self.close_connection = True
+        if mode in ("slow", "lost"):
+            # Like llama-server, stop working for a client that has left.
+            if self.path == "/v1/responses" and (mode == "lost" or select.select([self.connection], [], [], 1.5)[0]):
+                self.close_connection = True
+                return
+            mode = (deltas("OK"), terminal()) if body.get("stream") else b'{"input_tokens":42}'
         if mode == "drop":  # The complete POST arrived, but the client gets no response.
             return
         if mode in ("bad-status", "bad-chunk"):
@@ -266,6 +276,61 @@ class ResponsesTest(unittest.TestCase):
             end, counts, sent = reply(f"{voice.CONTEXT_MARK} small", "And now?")
             self.assertEqual((end.error, counts), (None, 1))
             self.assertIn("words<24>", sent)
+
+    @contextmanager
+    def speech(self, *, link):
+        """The handler behind the runner's reply queue, with a read timeout of one second."""
+        import httpx
+        import voice
+        from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+        from speech_to_speech.pipeline.cancel_scope import CancelScope
+
+        prompts, generated, scope, config = Queue(), Queue(), CancelScope(), RuntimeConfig()
+        self.http.resume.set()
+        with boubou_responses.handler(self.server, Event(), prompts, generated, cancel_scope=scope) as model:
+            model.request_timeout = httpx.Timeout(1)
+            speaker = Mock(queue_in=Queue(), process=lambda item: iter((item,)))
+            unit = Mock(handlers=[model, Mock(queue_in=generated, queue_out=speaker.queue_in), speaker],
+                        text_prompt_queue=prompts, cancel_scope=scope)
+            voice.order_replies(unit, Mock(get=lambda: None) if link else None)
+            self.http.requests.clear()
+            self.http.mode = "slow"
+
+            def reply(**fields):
+                scope.new_response()
+                request = turn(config, **fields)
+                request.response_key = str(object())
+                prompts.put(request)
+                outputs = list(model.process(prompts.get_nowait()))
+                for end in outputs[-1:]:
+                    list(speaker.process(end))
+                return outputs
+
+            yield model, scope, reply
+        self.http.mode = 200
+
+    def sent(self):
+        return [path for path, _, _ in self.http.requests if path == "/v1/responses"]
+
+    def test_a_stop_ends_a_silent_request(self):
+        for link in (True, False):
+            for stop in ("cancel", "shutdown"):
+                with self.subTest(link=link, stop=stop), self.speech(link=link) as (model, scope, reply):
+                    with ThreadPoolExecutor(1) as worker:
+                        pending = worker.submit(reply)
+                        while not self.sent():
+                            time.sleep(0.01)
+                        time.sleep(0.05)  # The worker reads.
+                        started = time.monotonic()
+                        scope.cancel() if stop == "cancel" else model.stop_event.set()
+                        for end in pending.result(5):
+                            self.assertIsNone(end.error)
+                        self.assertLess(time.monotonic() - started, 1)
+                    self.assertEqual(len(self.sent()), 1)
+                    if stop == "cancel":
+                        self.http.mode = deltas("OK"), terminal()
+                        text, *_, end = reply()
+                        self.assertEqual((text.text, end.error, len(self.sent())), ("OK", None, 2))
 
     def test_limits_follow_the_resolved_turn_on_the_wire(self):
         from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig

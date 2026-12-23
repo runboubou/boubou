@@ -1081,7 +1081,7 @@ def check_provider(voice):
             with (patch.object(client._client, "send", side_effect=ReadError("Connection closed")) as send,
                   patch.object(client, "_sleep_for_retry", side_effect=lambda **kw: scope.cancel()) as retry):
                 end, = run()
-                assert end.error and send.call_count == retry.call_count == 1
+                assert not end.error and send.call_count == retry.call_count == 1  # Cancelled, not failed.
         finally:
             model.cleanup()
 

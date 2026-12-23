@@ -169,6 +169,16 @@ def negotiate(dispatch, load, *, link=False):
     return route
 
 
+def follow_connection(connected, event, info):
+    """From httpcore's trace, report the socket of one model request, and None just before it closes."""
+    if connected is None:
+        return
+    if event in ("connection.connect_unix_socket.complete", "connection.connect_tcp.complete"):
+        connected(info["return_value"].get_extra_info("socket"))
+    elif event == "http11.response_closed.started":
+        connected(None)
+
+
 def latest(config, context_mark, event_mark, turn_id, revision):
     """Snapshot the latest user item once. Events and tool outputs cannot become commands."""
     items = config.chat.copy().buffer
