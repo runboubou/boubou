@@ -72,13 +72,13 @@ pub(crate) enum Refusal {
     /// How far, in milliseconds, the nearest report was inside each check. A negative margin
     /// refused it, and so does zero for `previous`.
     Report {
-        /// From the end of the report's `up` to the earliest start of the press.
+        /// From the start of the report's `up` to the latest start of the press.
         lower: f64,
-        /// From the press to the start of the report's `at`.
+        /// From the earliest start of the press to the end of the report's `at`.
         upper: f64,
         /// From the press before, if any, to the start of the report's `up`.
         previous: Option<f64>,
-        /// What is left of the 500 ms that a report may cover.
+        /// What is left of the 500 ms from the earliest start to the end of the observation.
         age: f64,
     },
 }
