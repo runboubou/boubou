@@ -775,6 +775,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/responses/input_tokens":
             if record.name == "count-error":
                 return self.reply({"error": {"message": "PRIVATE"}}, 500)
+            if "slow count" in str(body) and select.select([self.connection], [], [], 1.5)[0]:
+                return
             # One token per code point of the canonical body, never per UTF-8 byte.
             tokens = len(json.dumps(body, ensure_ascii=False, sort_keys=True))
             return self.reply({"object": "response.input_tokens", "input_tokens": tokens})
@@ -841,6 +843,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n'
                                  b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n')
+            return
+        if "slow summary" in str(body) and select.select([self.connection], [], [], 1.5)[0]:
             return
         text = '{"user_summary":"asked","assistant_summary":"said"}'
         if self.path == "/v1/chat/completions":
@@ -1663,7 +1667,7 @@ class Context(Fixture):
             self.link_reply()
             self.link_reply(**self.ask("A slow reply"))
             self.model.compactor([self.user("Old words")])
-        # Counting and history summaries, which the host does not cancel, keep their own limits.
+        # Counting and history summaries, which have no deadline of the host, keep their own limits.
         self.assertEqual([call.args[0].extensions["timeout"]["read"] for call in send.call_args_list],
                          [5, None, 5, None, 1])
         self.assertEqual({call.args[0].extensions["timeout"]["connect"] for call in send.call_args_list}, {1, 5})
@@ -1686,15 +1690,17 @@ class Context(Fixture):
                          ["The packaged language model request failed."])
         self.assertEqual(len(self.replies()), 1)
 
-    def stop_silent_reply(self, stop):
-        """Stop a reply that still waits for the model's first byte. Return the seconds until the worker is free."""
+    def stop_silent_reply(self, stop, *, counting=False):
+        """Stop a reply that still waits for its count or the model's first byte.
+        Return the seconds until the worker is free."""
         from concurrent.futures import ThreadPoolExecutor
 
-        self.link_items("A slow reply")
+        sent = (lambda: self.posts("/v1/responses/input_tokens")) if counting else self.replies
+        self.link_items("A slow count" if counting else "A slow reply")
         self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
         with ThreadPoolExecutor(1) as worker, self.assertNoLogs(level="ERROR"):
             reply = worker.submit(lambda: list(self.model.process(self.prompts.get_nowait())))
-            while not self.replies():
+            while not sent():
                 time.sleep(0.01)
             time.sleep(0.05)  # The request is written. The worker reads.
             started = time.monotonic()
@@ -1704,21 +1710,44 @@ class Context(Fixture):
         for end in outputs:
             self.assertIsNone(end.error)
             list(self.speaker.process(end))
-        self.assertEqual(len(self.replies()), 1)
+        self.assertEqual(len(sent()), 1)
         return seconds
 
     def test_a_cancel_ends_a_silent_request_and_the_next_reply_works(self):
         for link in (True, False):
-            with self.subTest(link=link):
+            with self.subTest(link=link), patch("openai._base_client.SyncAPIClient._sleep_for_retry") as retry:
                 self.connect(link=link)
                 sent = []
                 self.assertLess(self.stop_silent_reply(lambda: sent.extend(self.send("response.cancel"))), 1)
                 self.assertEqual([(event.type, event.response.status) for event in sent],
                                  [("response.done", "cancelled")])
+                retry.assert_not_called()
                 self.link_items("Next words")
                 self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
                 self.assertEqual(self.events()[-1].response.status, "completed")
                 self.assertEqual(len(self.replies()), 2)
+
+    def test_a_cancel_ends_a_silent_count(self):
+        self.connect(link=True)
+        self.assertLess(self.stop_silent_reply(lambda: self.send("response.cancel"), counting=True), 1)
+        self.assertEqual(self.replies(), [])
+
+    def test_a_cancel_ends_a_summary_that_holds_the_model(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.connect(link=True)
+        with ThreadPoolExecutor(1) as worker:
+            summary = worker.submit(self.model.compactor, [self.user("A slow summary")])
+            while "A slow summary" not in str(self.posts("/v1/responses")):
+                time.sleep(0.01)
+            time.sleep(0.05)  # The worker reads.
+            self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello"))
+            self.accept("response.create", "response.created", response={"tools": [], "tool_choice": "none"})
+            started = time.monotonic()
+            self.send("response.cancel")
+            self.assertIsInstance(summary.exception(5), cuda.ModelError)
+            self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(self.model.compactor([self.user("Old words")]).user_summary, "asked")
 
     def test_a_lost_connection_or_shutdown_ends_a_silent_request(self):
         import asyncio

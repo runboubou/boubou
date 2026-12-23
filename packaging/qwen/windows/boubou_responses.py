@@ -348,6 +348,7 @@ def handler(server, stop_event, queue_in, queue_out, *, cancel_scope=None, specu
             def link_context(self, request, turn, options, choice, reserve):
                 # Count through the same authenticated child connection policy as generation.
                 client = self.client.with_options(timeout=5, max_retries=0)
+                client._prepare_request = self.client._prepare_request  # A cancel ends this request too.
                 tokens = client.responses.input_tokens.count(**request).input_tokens
                 if type(tokens) is not int or tokens < 0:
                     raise ValueError("Invalid Windows model token count")

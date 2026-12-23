@@ -88,9 +88,10 @@ class Fixture(BaseHTTPRequestHandler):
             mode = json.dumps({"object": "response.input_tokens", "input_tokens": len(json.dumps(body))}).encode()
         if mode in ("drop", "partial", "bad-status", "bad-chunk"):
             self.close_connection = True
-        if mode in ("slow", "lost"):
+        if mode in ("slow", "lost", "slow count"):
             # Like llama-server, stop working for a client that has left.
-            if self.path == "/v1/responses" and (mode == "lost" or select.select([self.connection], [], [], 1.5)[0]):
+            if self.path == ("/v1/responses/input_tokens" if mode == "slow count" else "/v1/responses") and (
+                    mode == "lost" or select.select([self.connection], [], [], 1.5)[0]):
                 self.close_connection = True
                 return
             mode = (deltas("OK"), terminal()) if body.get("stream") else b'{"input_tokens":42}'
@@ -342,6 +343,20 @@ class ResponsesTest(unittest.TestCase):
                         self.http.mode = deltas("OK"), terminal()
                         text, *_, end = reply()
                         self.assertEqual((text.text, end.error, len(self.sent())), ("OK", None, 2))
+
+    def test_a_cancel_ends_a_silent_count(self):
+        with self.speech(link=True) as (_, scope, reply), ThreadPoolExecutor(1) as worker:
+            self.http.mode = "slow count"
+            pending = worker.submit(reply)
+            while not self.http.requests:
+                time.sleep(0.01)
+            time.sleep(0.05)  # The worker reads.
+            started = time.monotonic()
+            scope.cancel()
+            for end in pending.result(5):
+                self.assertIsNone(end.error)
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertEqual([path for path, _, _ in self.http.requests], ["/v1/responses/input_tokens"])
 
     def test_limits_follow_the_resolved_turn_on_the_wire(self):
         from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig

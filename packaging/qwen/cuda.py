@@ -284,7 +284,9 @@ def local_model(model):
 
         def count_tokens(self, **request):
             """Count a Responses request as the server renders it for generation."""
-            reply = self.with_options(max_retries=0, timeout=voice.COUNT_SECONDS).responses.input_tokens.count(**request)
+            client = self.with_options(max_retries=0, timeout=voice.COUNT_SECONDS)
+            client._prepare_request = self._prepare_request  # A cancel ends this request too.
+            reply = client.responses.input_tokens.count(**request)
             tokens = getattr(reply, "input_tokens", None)
             if type(tokens) is not int or tokens < 0:
                 raise ModelError(self.private_model_error)

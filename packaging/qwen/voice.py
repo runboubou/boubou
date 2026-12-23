@@ -1255,10 +1255,10 @@ def order_replies(unit, link_line=None):
             model.cancel_scope = scope
         if not stopped.is_set():
             if end is None:
+                error = None if superseded(generation) else "The language model did not finish."
                 start_cleanup(key)
                 end = EndOfResponse(response_key=key, cancel_generation=generation,
-                                    turn_id=request.turn_id, turn_revision=request.turn_revision,
-                                    error="The language model did not finish.")
+                                    turn_id=request.turn_id, turn_revision=request.turn_revision, error=error)
             yield end
 
     def failure(item, message="Speech synthesis failed."):
@@ -1403,7 +1403,6 @@ def order_replies(unit, link_line=None):
         if model.stream and hasattr(model, "_streaming_client"):
             provider = model._streaming_client()
             provider._prepare_request = follow_request(provider._prepare_request)
-            provider._sleep_for_retry = current_request(provider._sleep_for_retry)
         logging.getLogger("speech_to_speech.LLM.base_openai_compatible_language_model").addFilter(report_failure)
         if link_line is not None and local:
             # The Link host gives every reply a deadline and cancels it then. History summaries keep the
