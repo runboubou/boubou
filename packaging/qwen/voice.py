@@ -702,7 +702,8 @@ def _public_mlx_token_limits(service):
         return finish(conn_id, status, reason, response_key=response_key, **kwargs)
 
     def keep_budget(request, budget):
-        """Return the request's budget and session limit, or the earlier ones if it repeats an interrupted reply."""
+        """Return the request's budget, session limit and context budget, or the earlier ones if it repeats an
+        interrupted reply."""
         budget = reissued.get() or budget
         for state in service._conns.values():
             if state.runtime_config is request.runtime_config:
@@ -805,6 +806,7 @@ def order_replies(unit, link_line=None):
     automatic = False
     mlx_overflow = None
     fill_context = False
+    chosen_budget = None
     mlx = getattr(model, "backend", None) == "mlx"
     keep_budget = _public_mlx_token_limits(unit.service) if mlx and link_line is None else None
     local = (mlx or
@@ -825,6 +827,7 @@ def order_replies(unit, link_line=None):
                 item._queued_generation = scope.generation
                 # Count and generate the same prompt, even if the session changes while this waits.
                 item._boubou_prompt_flags = flags_for_prompt(item.runtime_config.session, item.response)
+                item._boubou_context_budget = actions.context_budget(item.runtime_config, None)
                 handoff = _prepared_create.get()
                 assisted = (handoff is not None and handoff[0].runtime_config is item.runtime_config
                             and handoff[0].current_response_key == item.response_key)
@@ -846,8 +849,8 @@ def order_replies(unit, link_line=None):
                         item._boubou_automatic_session = item.runtime_config.session.model_copy(deep=True)
                 if mlx:
                     budget = (actions.mlx_budget(item.runtime_config, item.response, model.reply_ceiling),
-                              item.runtime_config.session.max_output_tokens)
-                    item._boubou_budget, session_limit = (
+                              item.runtime_config.session.max_output_tokens, item._boubou_context_budget)
+                    item._boubou_budget, session_limit, item._boubou_context_budget = (
                         keep_budget(item, budget) if keep_budget is not None else budget)
                     if not assisted:
                         # A function reply takes its own limit from the session's.
@@ -996,7 +999,7 @@ def order_replies(unit, link_line=None):
                 or model.cancel_scope.is_stale(model.cancel_scope.generation))
 
     def context_limits(config, response):
-        """What a Link session can choose from: the default budget, the largest one and the room that a reply takes."""
+        """What a session can choose from: the default budget, the largest one and the room that a reply takes."""
         if not mlx:
             context = (model if hasattr(model, "link_context") else model.client).context_tokens()
             return context, context, actions.limit(config, response)
@@ -1009,9 +1012,9 @@ def order_replies(unit, link_line=None):
 
     def mlx_capacity(config):
         """The most tokens that the prompt and reply can use together."""
-        if link_line is None:
-            return MLX_CONTEXT_TOKENS
-        return actions.context_budget(config, context_limits(config, None)[0])
+        if chosen_budget is not None:
+            return chosen_budget
+        return MLX_CONTEXT_TOKENS if link_line is None else context_limits(config, None)[0]
 
     def overflowed(message):
         nonlocal mlx_overflow
@@ -1029,6 +1032,7 @@ def order_replies(unit, link_line=None):
 
     def count_request(active_chat, turn, options):
         """The body, its measured context and the reply room, or None once the reply is cancelled."""
+        bounded = linked_responses or chosen_budget is not None
         if mlx:
             # Build the prompt that actions.mlx() or the pinned handler generates from this chat.
             body, reserve = actions.mlx_messages(active_chat.to_transformers_chat), model.gen_kwargs["max_new_tokens"]
@@ -1044,16 +1048,16 @@ def order_replies(unit, link_line=None):
             result, reserve = model.link_context(body, turn, options, policy[1], reserve)
         else:
             tokens, capacity = _count_context(model, body)
-            capacity = actions.context_budget(turn.runtime_config, capacity)
+            capacity = capacity if chosen_budget is None else chosen_budget
             result = tokens, capacity
-            if linked_responses and policy[1] not in ("assisted", "required"):
+            if bounded and policy[1] not in ("assisted", "required"):
                 # The Linux handler drops the reply limit. Use the same budget for
                 # admission and generation. An uncapped reply needs the default room
                 # and gets the rest of the budget.
                 reserve = (actions.requested_tokens(turn.runtime_config, turn.response)
                            or max(reserve, capacity - tokens))
                 options["max_output_tokens"] = reserve
-        if linked_responses and policy[1] in ("assisted", "required"):
+        if bounded and policy[1] in ("assisted", "required"):
             tokens, capacity = result
             reserve = actions.call_limit(turn.runtime_config, turn.response, capacity - tokens)
             options["max_output_tokens"] = reserve
@@ -1104,7 +1108,8 @@ def order_replies(unit, link_line=None):
         if cancelled():
             return
         body = None
-        if ((automatic or linked_responses or link_turn is not None)
+        # The model server does not know the session's budget. Count what the prompt leaves of it.
+        if ((automatic or linked_responses or link_turn is not None or chosen_budget is not None and not mlx)
                 and "serialize_fn" not in kwargs and "request_fn" not in kwargs):
             if mlx:
                 active_chat, *_, config, response = args
@@ -1184,7 +1189,7 @@ def order_replies(unit, link_line=None):
 
     def reply(request):
         nonlocal model_thread, policy, prepared, live_chat, finish_reason, automatic, mlx_overflow
-        nonlocal link_turn, fill_context, reading
+        nonlocal link_turn, fill_context, reading, chosen_budget
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
@@ -1225,6 +1230,7 @@ def order_replies(unit, link_line=None):
             session = getattr(request, "_boubou_automatic_session", None)
             automatic = session is not None
             link_turn = getattr(request, "_boubou_link_turn", None)
+            chosen_budget = request._boubou_context_budget
             if automatic:
                 del request._boubou_automatic_session
                 request.runtime_config = runtime.model_copy(update={"session": session})
@@ -1287,7 +1293,7 @@ def order_replies(unit, link_line=None):
             finish_reason = None
             if isolated:
                 provider.max_retries = retries
-            policy = prepared = live_chat = link_turn = None
+            policy = prepared = live_chat = link_turn = chosen_budget = None
             automatic = fill_context = False
             mlx_overflow = None
             model_thread = None
@@ -1468,8 +1474,9 @@ def order_replies(unit, link_line=None):
     if isinstance(processor, LMOutputProcessor):
         prepare, processor.process = processor.process, track(prepare_output)
     service = getattr(unit, "service", None)
-    if service is not None and link_line is not None and local:
+    if service is not None and (local if link_line is not None else _checked_model(unit) is model):
         service.context_limits = context_limits
+    if service is not None and link_line is not None and local:
         # A model in this process has no read timeout, and a cancel stops it between prompt steps or tokens.
         service.host_deadlines = True
     # An HTTP voice reads no exact lines.
@@ -1630,7 +1637,7 @@ def keep_startup_voice(dispatch):
 
 # Seconds the Linux runner waits for its model server to count the request an event leads to.
 COUNT_SECONDS = 5
-# Prompt and reply together on every Mac. A Link session can choose another budget.
+# Prompt and reply together on every Mac. A session can choose another budget.
 MLX_CONTEXT_TOKENS = 8192
 
 
@@ -1874,7 +1881,8 @@ def fit_context(dispatch):
     log = logging.getLogger(__name__)
     fields = {"session.update": "session", "conversation.item.create": "item", "response.create": "response"}
     # Session settings that shape the model request or the reply room.
-    SHAPES = {"instructions", "tools", "tool_choice", "max_output_tokens", "decision_model", "output_modalities"}
+    SHAPES = {"instructions", "tools", "tool_choice", "max_output_tokens", "decision_model", "output_modalities",
+              "context_budget"}
 
     def next_request(model, state, kind, raw, *, candidate=False, baseline=None):
         """The request the runner would send next if it applied this event, built on copies.
@@ -1985,10 +1993,11 @@ def fit_context(dispatch):
         reserve, _ = actions.mlx_budget(config, response, model.reply_ceiling)
         return messages, reserve
 
-    async def count(model, request):
+    async def count(model, request, config):
         try:
-            result = await asyncio.wait_for(asyncio.to_thread(_count_context, model, request), COUNT_SECONDS)
-            return result, None
+            tokens, context = await asyncio.wait_for(
+                asyncio.to_thread(_count_context, model, request), COUNT_SECONDS)
+            return (tokens, actions.context_budget(config, context)), None
         except Exception as error:
             return None, error
 
@@ -2087,7 +2096,7 @@ def fit_context(dispatch):
             if not await check_owner():
                 return
             body, reserve = checked_request(cfg, response)
-            result, _ = await count(model, body)
+            result, _ = await count(model, body, cfg)
             if not await check_owner():
                 return
             event = overflow(service, raw, "response", result, reserve)
@@ -2103,7 +2112,7 @@ def fit_context(dispatch):
             return
 
         body, reserve = checked_request(probe.runtime_config, probe.response, policy)
-        result, error = await count(model, body)
+        result, error = await count(model, body, cfg)
         if not await check_owner():
             return
         event = overflow(service, raw, "response", result, reserve)
@@ -2195,12 +2204,17 @@ def fit_context(dispatch):
                 log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
         if preview is not None:
             request, reserve = preview
-            result, error = await count(model, request)
+            result, error = await count(model, request, current.runtime_config)
             if ((item is not None and item.withdrawn)
                     or not _connection_current(unit, session_id, transport, owner, state)):
                 return
             if error is not None:
                 log.warning("Applied %s without a context check: %s", kind, type(error).__name__)
+            settings = raw[fields[kind]] if kind == "session.update" else {}
+            if result is not None and "context_budget" in settings:
+                total, _, refusal = actions.choose_budget(
+                    unit.service.context_limits, current.runtime_config, settings)
+                result = None if refusal else (result[0], total)  # Tool negotiation refuses it.
             event = overflow(unit.service, raw, fields[kind], result, reserve)
             if event is not None:
                 return await transport.send_events([event])

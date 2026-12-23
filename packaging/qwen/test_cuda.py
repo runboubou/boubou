@@ -1352,6 +1352,91 @@ class Context(Fixture):
                             self.accept("conversation.item.create", "conversation.item.created",
                                         item=self.user("Where?"))
 
+    def test_a_public_session_uses_exactly_the_budget_that_the_app_chose(self):
+        self.connect()
+        ask = {"conversation": "none", "output_modalities": ["text"]}
+        named = {"tools": [self.NOTE], "tool_choice": "required"}
+        chat = self.state.runtime_config.chat.copy(deep=True)
+        with patch.object(self.model.client, "count_tokens", return_value=900) as count, \
+             patch.object(self.model.client, "context_tokens", return_value=32768):
+            for budget, total in ((None, None), ({"total_tokens": 4000}, 4000), ({"total_tokens": 32768}, 32768),
+                                  ({}, None)):
+                self.state.runtime_config.session.max_output_tokens, count.return_value = None, 900
+                if budget is not None:
+                    receipt, = self.send("session.update", session={"type": "realtime", "context_budget": budget})
+                    self.assertEqual(receipt.context_budget_confirmed,
+                                     {"total_tokens": total or 32768, "maximum_tokens": 32768})
+                for extra in ({}, ask, named, "speech"):
+                    for limit, reserve in ((None, 256), (100, 100), ("inf", 256)):
+                        with self.subTest(budget=budget, extra=extra, limit=limit):
+                            self.state.runtime_config.chat = chat.copy(deep=True)
+                            self.state.runtime_config.session.max_output_tokens = limit
+                            most = (total or 32768) - reserve
+                            count.return_value = most + 1
+                            if extra == "speech":
+                                self.automatic("Where?")
+                                error, = (event.error for event in self.events() if event.type == "error")
+                                self.assertEqual(error.code, "input_too_long")
+                                count.return_value = most
+                                self.automatic("Where?")
+                            else:
+                                response = {"input": [self.user("Where?")], **extra}
+                                self.refuse("response.create", "response", response=response)
+                                count.return_value = most
+                                self.accept("response.create", "response.created", response=response)
+                            self.events()
+                            sent = self.posts("/v1/responses")[-1].get("max_output_tokens")
+                            fixed = limit if limit == 100 else 256 if extra is named and limit is None else None
+                            self.assertEqual(sent, fixed or total and reserve)
+            # Without a number, a reply can use what the prompt leaves of the budget.
+            self.state.runtime_config.session.max_output_tokens, count.return_value = None, 900
+            self.accept("session.update", "session.updated", session={
+                "type": "realtime", "context_budget": {"total_tokens": 4000}})
+            for later in (4000, 2000):  # A later update does not change a queued reply.
+                self.accept("response.create", "response.created", response={"input": [self.user("Where?")]})
+                self.accept("session.update", "session.updated", session={
+                    "type": "realtime", "context_budget": {"total_tokens": later}})
+                self.events()
+                self.assertEqual(self.posts("/v1/responses")[-1]["max_output_tokens"], 3100)
+            before = self.state.runtime_config.session.model_dump()
+            count.return_value = 1500
+            self.refuse("session.update", "session", session={
+                "type": "realtime", "context_budget": {"total_tokens": 1700}, "instructions": "must not stick"})
+            event, = self.send("session.update", session={
+                "type": "realtime", "context_budget": {"total_tokens": 32769}, "instructions": "must not stick"})
+            self.assertEqual((event.error.param, event.error.minimum, event.error.maximum),
+                             ("session.context_budget.total_tokens", 257, 32768))
+            self.assertEqual(self.state.runtime_config.session.model_dump(), before)
+            count.return_value = 20
+            for limit in (100, "100", 100.0):  # The runner reads all three as 100.
+                self.accept("session.update", "session.updated", session={
+                    "type": "realtime", "context_budget": {"total_tokens": 150}, "max_output_tokens": limit})
+                event, = self.send("session.update", session={
+                    "type": "realtime", "context_budget": {"total_tokens": 100}, "max_output_tokens": limit})
+                self.assertEqual((event.error.code, event.error.param), ("invalid_value", "session.max_output_tokens"))
+
+    def test_a_selected_reply_stays_within_the_budget_of_the_session(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        self.connect(load=Mock(return_value=decider))
+        self.accept("session.update", "session.updated", session={
+            "type": "realtime", "decision_model": "enabled", "context_budget": {"total_tokens": 4000}})
+        self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [self.NOTE]})
+        chat = self.state.runtime_config.chat.copy(deep=True)
+        with patch.object(self.model.client, "count_tokens", return_value=3000) as count:
+            for score, limit, sent in ((0.1, None, 1000), (0.1, "inf", 1000), (0.9, None, 256), (0.9, "inf", 1000)):
+                with self.subTest(score=score, limit=limit):
+                    self.state.runtime_config.chat = chat.copy(deep=True)
+                    decider.score.return_value = score, 0
+                    response = {"input": [self.user("Follow me")], **({"max_output_tokens": limit} if limit else {})}
+                    count.return_value = 3745
+                    self.refuse("response.create", "response", response=response)
+                    count.return_value = 3000
+                    self.accept("response.create", "response.created", response=response)
+                    self.events()
+                    self.assertEqual(self.posts("/v1/responses")[-1]["max_output_tokens"], sent)
+
     def test_link_computes_the_smallest_budget_from_the_reply_room(self):
         self.connect(link=True)
         for limit, total, minimum in ((None, 33002, 257), (None, 256, 257), (100, 1, 2), ("inf", 256, 257)):
@@ -3024,7 +3109,7 @@ class Context(Fixture):
         decider.score.side_effect = RuntimeError("PRIVATE score")
         self.connect(load=Mock(return_value=decider))
         self.accept("session.update", "session.updated", session={
-            "type": "realtime", "tools": [], "decision_model": "enabled"})
+            "type": "realtime", "tools": [], "decision_model": "enabled", "context_budget": {"total_tokens": 4000}})
         tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
         def response(text):
             return {"input": [self.user(text, "retry")], "tools": [tool],
@@ -3034,6 +3119,9 @@ class Context(Fixture):
         self.refuse("response.create", "response", response=response("a!" * 6000))
         self.assertEqual(len(self.posts("/v1/responses/input_tokens")), before + 1)
         self.assertEqual(decider.score.call_count, 1)
+        # The model's context holds this request. The session's budget does not.
+        with patch.object(self.model.client, "count_tokens", return_value=3873):
+            self.refuse("response.create", "response", response=response("Follow"))
         with self.assertLogs(level="WARNING"):
             (error,) = self.send("response.create", response=response("Follow"))
         self.assertEqual((error.error.code, error.error.event_id), ("decision_model_unavailable", "client"))
@@ -3043,14 +3131,14 @@ class Context(Fixture):
         self.assertEqual(error.error.code, "decision_model_unavailable")
         count.assert_called_once()
         self.assertNotIn("PRIVATE", str(error) + "".join(logs.output))
-        self.assertEqual(decider.score.call_count, 3)
+        self.assertEqual(decider.score.call_count, 4)
         self.assertTrue(self.prompts.empty())
         self.assertEqual(len(self.posts("/v1/responses")), 1)
         decider.score.side_effect = None
         decider.score.return_value = (0.1, 0)
         self.accept("response.create", "response.created", response=response("Follow"))
         self.assertEqual(self.events()[-1].response.status, "completed")
-        self.assertEqual(decider.score.call_count, 4)
+        self.assertEqual(decider.score.call_count, 5)
 
     def test_preparation_failures_log_only_exception_types(self):
         import asyncio

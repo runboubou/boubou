@@ -1,5 +1,6 @@
 """Exercise the pinned Windows Responses handler without model weights."""
 
+import asyncio
 import json
 import logging
 import os
@@ -19,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from queue import Queue
 from threading import Event, Thread
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import boubou_responses
@@ -315,6 +316,25 @@ class ResponsesTest(unittest.TestCase):
             reply.config = config
             yield model, scope, reply
         self.http.mode = 200
+
+    def test_a_public_session_cannot_choose_a_context_budget(self):
+        import voice
+        from speech_to_speech.api.openai_realtime import websocket_router
+        from speech_to_speech.api.openai_realtime.service import RealtimeService
+        from speech_to_speech.pipeline.cancel_scope import CancelScope
+
+        prompts, generated, scope = Queue(), Queue(), CancelScope()
+        service, wire = RealtimeService(text_prompt_queue=prompts), AsyncMock()
+        with boubou_responses.handler(self.server, Event(), prompts, generated, cancel_scope=scope) as model:
+            speaker = Mock(queue_in=Queue(), process=lambda item: iter((item,)))
+            unit = Mock(handlers=[model, Mock(queue_in=generated, queue_out=speaker.queue_in), speaker],
+                        service=service, text_prompt_queue=prompts, cancel_scope=scope)
+            voice.order_replies(unit, None)
+            route = voice.actions.negotiate(websocket_router._dispatch_client_event, Mock())
+            asyncio.run(route(unit, service.register(), {"type": "session.update", "session": {
+                "type": "realtime", "context_budget": {"total_tokens": 4000}}}, wire))
+        (refused,), = wire.send_events.await_args.args
+        self.assertEqual((refused.error.code, refused.error.param), ("unsupported_parameter", "session.context_budget"))
 
     def sent(self):
         return [path for path, _, _ in self.http.requests if path == "/v1/responses"]

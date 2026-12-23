@@ -6,6 +6,7 @@ import math
 import re
 import threading
 import weakref
+from contextlib import suppress
 from decimal import Decimal
 from fractions import Fraction
 from itertools import accumulate
@@ -104,32 +105,26 @@ def negotiate(dispatch, load, *, link=False):
             if confirmation in settings or confirmation in raw:
                 return await reject(confirmation, "Confirmation is server-only.")
         budget = cap = None
-        if field == "session" and "context_budget" in settings and not link:
-            return await reject("context_budget", "Omit context_budget.", "unsupported_parameter")
-        # A runner that cannot count requests leaves the budget and the reply limit unconfirmed.
-        if link and field == "session" and (context_limits := getattr(unit.service, "context_limits", None)):
-            asked = settings.get("max_output_tokens")
-            cap = asked if type(asked) is int and asked > 0 else None
+        # A runner that cannot count requests leaves the budget and the reply limit of a Link session unconfirmed.
+        context_limits = getattr(unit.service, "context_limits", None)
+        if "context_budget" in settings:
+            if not (link or context_limits):
+                return await reject("context_budget", "Omit context_budget.", "unsupported_parameter")
+            if field == "response":
+                return await reject("context_budget", "Choose the context budget on the session.")
+        asked = settings.get("max_output_tokens")
+        if field == "session" and context_limits:
+            if link and type(asked) is int and asked > 0:
+                cap = asked
             if "context_budget" in settings or cap is not None:
                 # The first read on Linux asks the model server.
-                default, maximum, room = await asyncio.to_thread(
-                    context_limits, cfg, SimpleNamespace(max_output_tokens=asked))
-                total = context_budget(cfg, default)
+                total, maximum, refusal = await asyncio.to_thread(choose_budget, context_limits, cfg, settings)
+                if refusal:
+                    param, message, least, most = refusal
+                    return await reject(param, message, minimum=least, maximum=most)
                 if "context_budget" in settings:
-                    asked = settings["context_budget"]
-                    total = asked.get("total_tokens", default) if isinstance(asked, dict) else None
-                    # A reply limit in the same update that does not fit the budget is itself at fault.
-                    room = room if cap is None else 1
-                    if type(total) is not int or not room < total <= maximum:
-                        return await reject("context_budget.total_tokens",
-                                            f"Choose a whole number of tokens from {room + 1} to {maximum}.",
-                                            minimum=room + 1, maximum=maximum)
                     budget = {"total_tokens": total, "maximum_tokens": maximum}
-                if cap is not None and (message := limit_error("session.max_output_tokens", cap, total)):
-                    return await reject("max_output_tokens", message, minimum=1, maximum=total - 1)
-        asked = settings.get("max_output_tokens")
-        if (link and field == "response" and type(asked) is int
-                and (context_limits := getattr(unit.service, "context_limits", None))):
+        if link and field == "response" and type(asked) is int and context_limits:
             # Refuse it here. Later it would look like a turn that does not fit, which leaves the history.
             default, *_ = await asyncio.to_thread(context_limits, cfg, None)
             total = context_budget(cfg, default)
@@ -714,8 +709,35 @@ def mlx_budget(config, response, default):
 
 
 def context_budget(config, default):
-    """The tokens that a prompt and its reply share: the Link session's own choice, or the runner's default."""
+    """The tokens that a prompt and its reply share: the session's own choice, or the runner's default."""
     return (getattr(config.session, "context_budget", None) or {}).get("total_tokens", default)
+
+
+def choose_budget(context_limits, config, settings):
+    """The context budget that a session.update leads to, the largest one, and None or why the update is
+    refused: the parameter, the message and the range."""
+    asked = settings.get("max_output_tokens")
+    if isinstance(asked, (str, float)):
+        with suppress(ValueError, OverflowError):  # "inf" is not a number of tokens.
+            asked = int(float(asked))  # The runner reads "100" and 100.0 as 100.
+    elif asked is None and "max_output_tokens" in settings:
+        asked = "inf"  # It takes the session's limit away. Both keep the same room.
+    default, maximum, room = context_limits(config, SimpleNamespace(max_output_tokens=asked))
+    cap = asked if type(asked) is int and asked > 0 else None
+    total = context_budget(config, default)
+    if "context_budget" in settings:
+        chosen = settings["context_budget"]
+        # Only an empty object asks for the default. A misspelled key must not.
+        total = chosen.get("total_tokens", None if chosen else default) if isinstance(chosen, dict) else None
+        # A reply limit in the same update that does not fit the budget is itself at fault.
+        room = room if cap is None else 1
+        if type(total) is not int or not room < total <= maximum:
+            return total, maximum, ("context_budget.total_tokens",
+                                    f"Choose a whole number of tokens from {room + 1} to {maximum}.",
+                                    room + 1, maximum)
+    if cap is not None and (message := limit_error("session.max_output_tokens", cap, total)):
+        return total, maximum, ("max_output_tokens", message, 1, total - 1)
+    return total, maximum, None
 
 
 def limit_error(param, asked, context):
