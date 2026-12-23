@@ -1166,20 +1166,27 @@ def order_replies(unit, link_line=None):
     return local
 
 
-def _number(value):
-    """The number that the runner's parser reads from a JSON value, or None. A boolean is not a number."""
+def _number(value, whole=False):
+    """The number that the runner's parser reads from a JSON value, or None. A boolean is not a number.
+    For a whole number the parser takes no exponent, bare decimal point or float from 2**63.
+    """
     if isinstance(value, str):
+        text = value.strip()
+        if not text.isascii() or whole and not re.fullmatch(r"[^.eE]+(\.0+)?", text):
+            return None
         for parse in (int, float):
             try:
                 return parse(value)
             except ValueError:
                 pass
+    if whole and isinstance(value, float) and value >= 2 ** 63:
+        return None
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 def _within(low, high=float("inf"), whole=False):
     def accepts(value):
-        number = _number(value)
+        number = _number(value, whole)
         return number is not None and low <= number <= high and (not whole or number % 1 == 0)
     return accepts
 
@@ -2129,12 +2136,15 @@ def apply_turn_detection():
     The runner decides from where a sound's audio starts whether it continues the last turn. Other
     padding must not change that, so the decision uses the start that the startup padding gives. The
     audio itself and its events keep the real start.
+
+    A sound too short to be speech stays available as padding for the next one.
     """
     import torch
     from speech_to_speech.VAD.vad_handler import VADHandler
     from speech_to_speech.VAD.vad_iterator import VADIterator
 
     setup, session_end, detect = VADHandler.setup, VADHandler.on_session_end, VADIterator.__call__
+    emit = VADHandler._process_realtime
 
     def set_padding(vad, samples):
         # Keep at least the startup padding until a sound starts, to know what it would have given.
@@ -2146,7 +2156,10 @@ def apply_turn_detection():
         vad._boubou_startup_padding = vad.iterator.speech_pad_samples
         set_padding(vad, vad._boubou_startup_padding)
         vad.iterator._boubou_vad = vad
-        vad._boubou_sounds = []  # Start and shift in ms of the current sound and of any it may join.
+        # Start and shift in ms of the current sound and of any held one it may join. Boubou leaves
+        # holding off (`short_segment_merge_ms` is 0), so there is only the current one.
+        vad._boubou_sounds = []
+        vad._boubou_cut = []  # Audio before the current sound that its padding leaves out.
         turns = vad.speculative_turns
         can_reopen = turns._can_reopen_locked
         turns._can_reopen_locked = lambda start_ms: can_reopen(decision_start(vad, start_ms))
@@ -2177,8 +2190,10 @@ def apply_turn_detection():
             vad, before = iterator._boubou_vad, iterator.prefix_buffer
             available = sum(map(len, before))
             kept = min(available, vad._boubou_padding)
+            vad._boubou_cut = []
             if kept < available:
-                iterator.prefix_buffer = [torch.cat(before)[available - kept:]]
+                cut, padding = torch.cat(before).split((available - kept, kept))
+                vad._boubou_cut, iterator.prefix_buffer = [cut], [padding]
             if vad._pending_short_segment is None:
                 vad._boubou_sounds.clear()
             rate = vad.sample_rate // 1000
@@ -2186,6 +2201,17 @@ def apply_turn_detection():
                 (vad._total_samples - len(chunk) - kept) // rate,
                 (kept - min(available, vad._boubou_startup_padding)) // rate))
         return spoken
+
+    def emit_or_keep(vad, spoken, *args):
+        accepted = False
+        for audio in emit(vad, spoken, *args):
+            accepted = accepted or audio.mode == "final"
+            yield audio
+        if spoken and not accepted and vad._pending_short_segment is None:
+            # The detector's buffer is empty here. It trims this to the padding with the next chunk.
+            rejected = [*vad._boubou_cut, *spoken]
+            vad.iterator._pre_speech_buffer.extend(rejected)
+            vad.iterator._pre_speech_samples = sum(map(len, rejected))
 
     def decision_start(vad, start_ms):
         # A start before the current sound belongs to the held sound it joins. Upstream's floats can be 1 ms off.
@@ -2198,7 +2224,7 @@ def apply_turn_detection():
         vad._boubou_sounds.clear()
 
     VADHandler.setup, VADHandler.on_session_end, VADIterator.__call__ = set_up, end_session, listen
-    VADHandler._apply_runtime_turn_detection = apply
+    VADHandler._apply_runtime_turn_detection, VADHandler._process_realtime = apply, emit_or_keep
 
 
 def end_input_on_request():

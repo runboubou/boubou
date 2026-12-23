@@ -266,9 +266,9 @@ By default Boubou detects when the user starts and stops speaking. Change it wit
 
 | Field | Accepts | Default | Effect |
 | --- | --- | --- | --- |
-| `threshold` | 0 to 1 | 0.6 | How sure the detector must be that a sound is speech |
+| `threshold` | 0 to 1 | 0.6 | How sure the detector must be that a sound is speech. At 0.15 or below, detected speech never ends by itself |
 | `silence_duration_ms` | Whole number, at least 0 | 64 | Minimum silence that ends speech |
-| `prefix_padding_ms` | Whole number, 0 to 30000 | 500 | Audio kept from before the detected start, if that much exists since the last speech |
+| `prefix_padding_ms` | Whole number, 0 to 30000 | 500 | Audio kept from before the detected start, if that much exists since the last turn's audio |
 
 The end-of-turn model can wait longer than `silence_duration_ms` when a sentence sounds unfinished. Padding only adds audio. It does not count as speech or change whether a sound continues the last turn.
 

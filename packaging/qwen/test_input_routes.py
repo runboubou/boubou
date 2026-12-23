@@ -80,7 +80,7 @@ class Runner:
         with patch.object(torch.hub, "load", return_value=(detector(), None)):
             self.vad = VADHandler(Event(), self.unit.input_queue, Queue(), setup_kwargs=dict(
                 should_listen=listen, speculative_turns=self.turns, text_output_queue=self.speech,
-                smart_turn=False, short_segment_merge_ms=7000, **options))
+                smart_turn=False, **{"short_segment_merge_ms": 7000, **options}))
 
     async def dispatch(self, event):
         await websocket_router._dispatch_client_event(self.unit, self.session, event, self.transport)
@@ -239,26 +239,42 @@ async def detection_padding():
         await runner.send(np.concatenate((before, loud[:4 * 512], np.zeros(8 * 512, dtype="<i2"))))
         assert runner.run()[0] == [], padding
 
+        # A click is rejected, but the padding of the speech after it can still reach back over it.
+        runner = Runner(LoudDetector, speech_pad_ms=500, short_segment_merge_ms=0)
+        await runner.dispatch(detection({"prefix_padding_ms": padding}))
+        ahead = np.concatenate((before, loud[:512], quiet[:8 * 512]))
+        pcm = np.concatenate((ahead, loud, np.zeros(8 * 512, dtype="<i2")))
+        await runner.send(pcm)
+        (turn,), wire = runner.run()
+        start = max(0, len(ahead) - (10000 * 16 if padding == 10000 else kept))
+        np.testing.assert_array_equal(np.round(turn.audio * 32768), pcm[start:len(ahead) + len(loud) + 3 * 512])
+        assert [event.audio_start_ms for event in wire if event.type == "input_audio_buffer.speech_started"] == [
+            start // 16], padding
+
 
 async def detection_padding_keeps_turn_decisions():
-    """The same pause continues a turn or starts one with any padding, also when it ends in a held short sound."""
-    async def revisions(padding, pause, short):
-        runner = Runner(speech_pad_ms=500)
+    """The same pause continues a turn or starts one with any padding, also after a short sound.
+    Boubou discards that sound. The runner can also hold it and join it to the next one."""
+    async def revisions(padding, pause, short, merge):
+        runner = Runner(speech_pad_ms=500, short_segment_merge_ms=merge)
         await runner.dispatch(detection({"prefix_padding_ms": padding}))
         await runner.append(1000, 16 * 512)
         await runner.append(0, pause * 512)
         if short:
             await runner.append(1000, 4 * 512)
-            await runner.append(0, 16 * 512)
+            await runner.append(0, 5 * 512)
         await runner.append(1000, 16 * 512)
         await runner.append(0, 8 * 512)
         turns, _ = runner.run()
         return turns[-1].turn_revision
 
     # The window is 7 s from the end of the turn to 500 ms before the next sound.
-    for short, (pause, continues) in product((False, True), ((225, 1), (236, 1), (239, 0), (400, 0))):
-        found = [await revisions(padding, pause, short) for padding in (None, 0, 900, 10000)]
-        assert found == [continues] * 4, (pause, short, found)
+    # A discarded sound and the silence after it, nine chunks, are part of the pause.
+    for merge, short, (pause, continues) in product(
+            (0, 7000), (False, True), ((225, 1), (236, 1), (239, 0), (400, 0))):
+        silence = pause - 9 if short and not merge else pause
+        found = [await revisions(padding, silence, short, merge) for padding in (None, 0, 900, 10000)]
+        assert found == [continues] * 4, (merge, pause, short, found)
 
 
 async def detection_refusals(voice):
@@ -278,9 +294,11 @@ async def detection_refusals(voice):
     assert (await update({"threshold": 0.3, "silence_duration_ms": 700, "prefix_padding_ms": 900})).type == \
         "session.updated"
     before = config.session.model_dump()
-    whole = -1, 0.5, "0.5", "-1", True, False, "nan", float("inf"), "x", [], {}
+    whole = (-1, 0.5, "0.5", "-1", True, False, "nan", float("inf"), "x", [], {},
+             "7e2", "700.", "\u0667", 1e19)  # The parser takes none of the last four.
     for field, expected, values in (
-            ("threshold", "a number from 0 to 1", (-1, -0.01, 1.01, "2", True, False, float("nan"), "nan", "x", [])),
+            ("threshold", "a number from 0 to 1", (-1, -0.01, 1.01, "2", True, False, float("nan"), "nan", "x", [],
+                                                      "\u0660")),
             ("silence_duration_ms", "a whole number of at least 0", whole),
             ("prefix_padding_ms", "a whole number from 0 to 30000", (*whole, 30001))):
         path = "session.audio.input.turn_detection." + field
