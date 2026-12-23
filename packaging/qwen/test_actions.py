@@ -310,7 +310,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
 
 
 class PublicSettings(unittest.IsolatedAsyncioTestCase):
-    """What a public Realtime socket does with audio settings, on either pin."""
+    """What a public Realtime socket does with its settings, on either pin."""
 
     setUp, dispatch = Controls.setUp, Controls.dispatch
 
@@ -320,9 +320,9 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
         # Only the macOS pin does.
         self.reads_interruption = hasattr(self.service, "session_min_interruption_words")
 
-    def assert_unsupported(self, event, param):
+    def assert_unsupported(self, event, param, code="unsupported_parameter"):
         self.assertEqual((event.type, event.error.type, event.error.code, event.error.param, event.error.event_id),
-                         ("error", "invalid_request_error", "unsupported_parameter", param, "control"))
+                         ("error", "invalid_request_error", code, param, "control"))
 
     async def test_a_setting_that_does_nothing_refuses_the_whole_update(self):
         await self.dispatch(decision_model="enabled", instructions="Original.",
@@ -400,6 +400,55 @@ class PublicSettings(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.dispatch(input_audio_format="g711_ulaw")).type, "session.updated")
         robot["output"]["voice"] = "Aiden"
         self.assert_unsupported(await self.dispatch(audio=robot), "session.audio.output.voice")
+
+    REPLY_SETTINGS = {
+        "temperature": ("unsupported_parameter", (0.2, 0, 1, "0.8", False)),
+        "truncation": ("unsupported_parameter", (
+            "disabled", "", {}, {"type": "retention_ratio", "retention_ratio": 0.8})),
+        "max_output_tokens": ("invalid_value", (0, -3, 0.5, "0", "-3", True, False))}
+
+    async def test_a_reply_setting_that_cannot_apply_refuses_the_whole_update(self):
+        await self.dispatch(instructions="Original.", max_output_tokens=50)
+        before, changes = self.cfg.session.model_dump(), {"instructions": "must not stick", "tools": [LOOKUP]}
+        for field, (code, values) in self.REPLY_SETTINGS.items():
+            for value in values:
+                with self.subTest(field, value=value):
+                    event = await self.dispatch(**changes, **{field: value})
+                    self.assert_unsupported(event, "session." + field, code)
+                    self.assertIn(f"session.{field} must be ", event.error.message)
+                    self.assertIn("omitted", event.error.message)
+                    self.assertEqual(self.cfg.session.model_dump(), before)
+        for value in (2.5, "x", [], "1e2"):  # The parser still refuses these.
+            event = await self.dispatch(**changes, max_output_tokens=value)
+            self.assertEqual((event.error.type, event.error.code), ("unknown_or_invalid_event", None))
+            self.assertEqual(self.cfg.session.model_dump(), before)
+        event = await self.dispatch(**changes)
+        self.assertEqual((event.type, event.session.instructions), ("session.updated", "must not stick"))
+
+        event = await self.dispatch(temperature=None, truncation="auto", max_output_tokens=None)
+        self.assertEqual((event.type, event.session.truncation), ("session.updated", "auto"))
+        self.assertEqual((await self.dispatch(truncation=None)).type, "session.updated")
+        for value, kept in ((1, 1), ("100", 100), ("inf", "inf")):
+            self.assertEqual((await self.dispatch(max_output_tokens=value)).type, "session.updated")
+            self.assertEqual(self.cfg.session.max_output_tokens, kept)
+
+    async def test_a_reply_setting_that_cannot_apply_starts_no_response(self):
+        prompts = self.unit.text_prompt_queue
+        for active in (False, True):
+            if active:
+                started = await self.dispatch("response.create", temperature=None, truncation=None,
+                                              max_output_tokens="100")
+                self.assertEqual((started.type, prompts.qsize()), ("response.created", 1))
+                self.assertEqual(prompts.queue[0].response.max_output_tokens, 100)
+            before = self.state.current_response_id, self.state.in_response, self.unit.cancel_scope.generation
+            for field, (code, values) in self.REPLY_SETTINGS.items():
+                for value in values + (("auto",) if field == "truncation" else ()):
+                    with self.subTest(field, value=value, active=active):
+                        event = await self.dispatch("response.create", **{field: value})
+                        self.assert_unsupported(event, "response." + field, code)
+                        self.assertEqual(prompts.qsize(), int(active))
+                        self.assertEqual((self.state.current_response_id, self.state.in_response,
+                                          self.unit.cancel_scope.generation), before)
 
     async def test_only_a_null_rate_returns_a_session_to_16_khz(self):
         for side in ("input", "output"):

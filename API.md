@@ -252,7 +252,7 @@ See the [Realtime mapping](docs/link.md#realtime-mapping) for app context, event
 
 Public Realtime clients cannot select a voice. Boubou uses the [built-in startup voice](#voice-access) by default. When the language changes, Kokoro can switch to that language's default speaker.
 
-You can set instructions, tools and [audio settings](#realtime-audio-settings). Omit `session.audio.output.voice` and `session.voice` in `session.update`, and `response.audio.output.voice` and `response.voice` in `response.create`. A `null` voice has the same effect as omitting it.
+You can set instructions, tools, [audio settings](#realtime-audio-settings) and [reply settings](#realtime-reply-settings). Omit `session.audio.output.voice` and `session.voice` in `session.update`, and `response.audio.output.voice` and `response.voice` in `response.create`. A `null` voice has the same effect as omitting it.
 
 Boubou rejects the entire event for a name, custom voice object or any other non-null voice value. No settings change and no new reply starts. The `error` event carries `unsupported_parameter` in `error.code`, the full field path in `error.param` and your `event_id` in `error.event_id` if you supplied a string. Requesting a transcription session returns `invalid_session_type` in `error.type` even if you specify a voice.
 
@@ -299,6 +299,27 @@ new RealtimeSession(agent, { config: { audio: { input: { turnDetection: { type: 
 
 In JavaScript, also leave out `voice` on the agent and in `config`.
 
+## Realtime reply settings
+
+These values are accepted, and so is leaving a field out or sending `null`:
+
+| Field | Accepts | `error.code` for other values |
+| --- | --- | --- |
+| `session.temperature`, `response.temperature` | Only `null` | `unsupported_parameter` |
+| `session.truncation` | `"auto"`, which is the same as leaving it out. Not `"disabled"` or a retention ratio | `unsupported_parameter` |
+| `response.truncation` | Only `null` | `unsupported_parameter` |
+| `session.max_output_tokens`, `response.max_output_tokens` | A whole number of at least 1, or `"inf"` | `invalid_value` for a number below 1 or a boolean |
+
+The `error` event carries the full path in `error.param` and your `event_id`. The whole event is refused: no setting changes, no new reply starts and an active reply continues. Any other wrong `max_output_tokens`, such as 2.5, returns `unknown_or_invalid_event` in `error.type` without a code or field.
+
+With `truncation: "auto"`, Boubou shortens a conversation by its number of user messages. Unlike OpenAI, it removes nothing to make a request fit:
+
+- On macOS and Linux, when a reply completes and the conversation has more than 30 user messages, the language model summarizes it in the background. The summary replaces everything before the latest user message, except function calls that still wait for a result. No event reports this.
+- If the summary fails, the history stays and Boubou tries again after the next reply.
+- On Windows there is no summary. When a reply completes, the oldest turns above 30 user messages are removed, without an event.
+- On every platform, above 60 user messages each new one removes the oldest turn, again without an event.
+- When the context is full on macOS or Linux, [events are refused and automatic replies fail](#realtime-context-limit) until you make room. The Windows runner does not check this yet.
+
 ## Automatic turn detection
 
 By default Boubou detects when the user starts and stops speaking. Change it with these fields of `session.audio.input.turn_detection`, next to `type: "server_vad"`. The defaults are those on macOS and Linux:
@@ -326,7 +347,7 @@ With `turn_detection: null`, you can send `response.create` right after `input_a
 - If a transcript is empty or fails, the reply still starts. It answers the conversation without that turn. To avoid that, wait for `conversation.item.input_audio_transcription.completed` and look at `transcript` before you ask for a reply.
 - `response.cancel` withdraws a held request. No event follows for that request, and you can send the next one. The committed words stay in the conversation.
 - Wait for the transcript before you add other items. An item added earlier comes before the spoken words in the conversation, so the model reads those words as the latest message.
-- A second `response.create` fails with `conversation_already_has_active_response`, as it does during a reply.
+- A second `response.create` fails with `conversation_already_has_active_response` in both `error.code` and `error.type`, as it does during a reply.
 - A request with `conversation: "none"` does not wait.
 
 A commit with less than 32 ms of audio returns an `error` with `input_audio_buffer_commit_empty` in both `error.code` and `error.type`. It keeps the audio, so you can add more and commit again.

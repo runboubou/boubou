@@ -522,6 +522,9 @@ def _public_mlx_token_limits(service):
     return snapshot
 
 
+ACTIVE_REPLY = "conversation_already_has_active_response"
+
+
 def name_refused_language(service):
     """Add the code and field that the pinned handler leaves out when it cannot take transcription.language."""
     update = service.handle_session_update
@@ -535,6 +538,19 @@ def name_refused_language(service):
         return refused
 
     service.handle_session_update = handle
+
+
+def name_active_reply(service):
+    """Repeat in `code` the type of the pinned handler's refusal of a second reply, where OpenAI clients look."""
+    create = service.handle_response_create
+
+    def handle(conn_id, event):
+        result = create(conn_id, event)
+        if result is not None and result.type == "error" and result.error.type == ACTIVE_REPLY:
+            result.error.code = ACTIVE_REPLY
+        return result
+
+    service.handle_response_create = handle
 
 
 def order_replies(unit, link_line=None):
@@ -1164,6 +1180,7 @@ def order_replies(unit, link_line=None):
         service.context_limits = context_limits
     if service is not None and link_line is None:
         name_refused_language(service)
+        name_active_reply(service)
     if service is not None and (link_line is not None or _checked_model(unit) is model):
         dispatch_pipeline = service.dispatch_pipeline_event
 
@@ -1208,6 +1225,12 @@ def _within(low, high=float("inf"), whole=False):
     return accepts
 
 
+def _reply_limit(value):
+    """Refuse a boolean and what the parser would read as a number below 1. It judges the rest itself."""
+    number = _number(value, whole=True)
+    return not isinstance(value, bool) and (number is None or number >= 1)
+
+
 def _only(*values):
     """Accept these JSON values alone. A boolean is not a number."""
     return lambda value: not isinstance(value, bool) and value in values
@@ -1220,6 +1243,9 @@ def _blank(value):
 # Settings checked before the runner parses an event: the full path, the test, what it accepts and the
 # error code. The first match is reported. An absent or null setting always passes.
 SETTING_RULES = (
+    ("session.temperature", _only(), "omitted", "unsupported_parameter"),
+    ("session.truncation", _only("auto"), '"auto" or omitted', "unsupported_parameter"),
+    ("session.max_output_tokens", _reply_limit, 'a whole number of at least 1, "inf" or omitted', "invalid_value"),
     ("session.audio.input.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
     ("session.audio.input.format.rate", _only(24000), "24000, or null for 16000", "unsupported_parameter"),
     ("session.audio.input.transcription.prompt", _blank, "blank or omitted", "unsupported_parameter"),
@@ -1239,6 +1265,9 @@ SETTING_RULES = (
     ("session.audio.output.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
     ("session.audio.output.format.rate", _only(24000), "24000, or null for 16000", "unsupported_parameter"),
     ("session.audio.output.speed", _only(1), "1 or omitted", "unsupported_parameter"),
+    ("response.temperature", _only(), "omitted", "unsupported_parameter"),
+    ("response.truncation", _only(), "omitted", "unsupported_parameter"),
+    ("response.max_output_tokens", _reply_limit, 'a whole number of at least 1, "inf" or omitted', "invalid_value"),
     ("response.audio.output.format.type", _only("audio/pcm"), '"audio/pcm"', "unsupported_parameter"),
     ("response.audio.output.format.rate", _only(24000), "24000, or omitted for the session's rate",
      "unsupported_parameter"),
@@ -1509,7 +1538,8 @@ def _order_preparations(dispatch):
                     if item.action == "overlap":
                         event = unit.service.make_error(
                             "Cannot create response while another response is in progress or pending.",
-                            "conversation_already_has_active_response")
+                            ACTIVE_REPLY)
+                        event.error.code = ACTIVE_REPLY
                         if isinstance(item.raw.get("event_id"), str):
                             event.error.event_id = item.raw["event_id"]
                         await transport.send_events([event])
