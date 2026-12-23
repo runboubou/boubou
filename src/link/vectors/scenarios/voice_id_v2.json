@@ -1,0 +1,101 @@
+{
+  "about": "Three apps ask for a voice one after the other. BouBou runs with a voice that no option names. The welcome says which voice speaks, only to the apps that ask.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The guide links, asks for a voice and wants to know which one speaks.",
+      "rewrite": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "com.example.guide", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {"kokoro": "AF_Bella"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "voice_id": true}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou opens the epoch.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "This run offers the voice, so the welcome has its ID.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "voice_id": "af_bella"}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The guide sees its voice, apart from the letter case.",
+      "handle": [1]
+    },
+    {
+      "ms": 3000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The guide has left, and a reader links. It names a file.",
+      "rewrite": [
+        {"v": 2, "e": "p8d2w6mf", "s": 1, "t": "hello", "game": "com.example.reader", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {"kokoro": "voices/mine.safetensors"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "voice_id": true}
+      ]
+    },
+    {
+      "ms": 3100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou opens the epoch.",
+      "handle": [1]
+    },
+    {
+      "ms": 3100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "BouBou takes only names that it offers. The startup voice speaks, and the welcome has its ID.",
+      "replace": [
+        {"v": 2, "e": "p8d2w6mf", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "voice_id": "default"}
+      ]
+    },
+    {
+      "ms": 3250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "Another ID than the request means that BouBou declined it.",
+      "handle": [1]
+    },
+    {
+      "ms": 6000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "A third app asks for a voice, but not for its ID.",
+      "rewrite": [
+        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "hello", "game": "com.example.classic", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {"kokoro": "af_bella"}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}}
+      ]
+    },
+    {
+      "ms": 6100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou opens the epoch.",
+      "handle": [1]
+    },
+    {
+      "ms": 6100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The welcome has no new field.",
+      "replace": [
+        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled"}
+      ]
+    },
+    {
+      "ms": 6250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The app reads the welcome that it knows.",
+      "handle": [1]
+    }
+  ]
+}

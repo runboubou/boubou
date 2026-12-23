@@ -1428,6 +1428,46 @@ def check_kokoro_languages(voice):
     assert say("Hello 你好，请开门。", key="speech-0")[1][0][:2] == english
 
 
+def check_session_voice():
+    """A session's voice speaks in every engine whose voices `Voices::for_apps` offers to an app."""
+    from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+    from speech_to_speech.pipeline.messages import TTSInput
+    from speech_to_speech.TTS.kitten_tts_handler import KittenTTSHandler
+    from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
+    from speech_to_speech.TTS.phonon_tts_handler import PhononTTSHandler
+    from speech_to_speech.TTS.qwen3_tts_handler import Qwen3TTSHandler
+
+    def line(name, language=None):
+        config = RuntimeConfig(session={"type": "realtime", "audio": {"output": {"voice": name}}})
+        # An exact line has no language and a reply has one.
+        return TTSInput(text="Hello.", runtime_config=config, tts_language_code=language)
+
+    qwen = Qwen3TTSHandler.__new__(Qwen3TTSHandler)
+    qwen.speaker, qwen.ref_audio, qwen._clear_cached_voice_reference = "Aiden", None, lambda: None
+    qwen._supported_speakers = lambda: ["aiden", "ono_anna"]
+    qwen._apply_session_voice_override("custom_voice", line("Ono_Anna").runtime_config)
+    assert qwen.speaker == "ono_anna"
+
+    kitten = KittenTTSHandler.__new__(KittenTTSHandler)
+    kitten.voice = "Bruno"
+    kitten.model = SimpleNamespace(voice_aliases={"Luna": "expr-voice-3-f"}, available_voices=["expr-voice-3-f"])
+    phonon = PhononTTSHandler.__new__(PhononTTSHandler)
+    phonon.voice, phonon.voices = None, ["Zoey", "Old Mortlake"]
+    for engine, name in ((kitten, "Luna"), (phonon, "Old Mortlake")):
+        assert engine._resolve_voice(line(name)) == name
+        assert engine._resolve_voice(line(None)) == engine.voice
+
+    kokoro, spoken = KokoroTTSHandler.__new__(KokoroTTSHandler), []
+    kokoro.backend, kokoro.voice, kokoro._initial_voice = "kokoro", "af_heart", "af_heart"
+    kokoro.lang_code = kokoro._initial_lang_code = "a"
+    kokoro._process_kokoro = lambda text, language, pinned_voice, tts_input: spoken.append(
+        kokoro._lang_and_voice_for(language, pinned_voice) if language else ("a", pinned_voice or kokoro.voice)) or ()
+    for item in (line("bf_emma"), line("bf_emma", "en"), line("bf_emma", "fr"), line(None, "en")):
+        list(kokoro._synthesize_input(item))
+    # A reply in another language gets that language's own voice.
+    assert spoken == [("a", "bf_emma"), ("a", "bf_emma"), ("f", "ff_siwis"), ("a", "af_heart")], spoken
+
+
 async def check_mlx_context(voice, handler, lookup):
     """An event that does not fit is refused before it changes anything. Every character is one token."""
     from speech_to_speech.LLM import language_model
@@ -3541,6 +3581,7 @@ if __name__ == "__main__":
     check_pocket_text(voice)
     check_kokoro_pause(voice)
     check_kokoro_languages(voice)
+    check_session_voice()
     asyncio.run(check_prompts(voice))
     for order in permutations(("results", "generation", "response.done")):
         asyncio.run(check_tool_followups({"call_a": "started"}, order))

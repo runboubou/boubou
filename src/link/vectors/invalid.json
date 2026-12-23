@@ -281,5 +281,6 @@
   {"why": "a v1 turn has no reply limit", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hello.", "state": {}, "offered": [], "max_output_tokens": 1500}},
   {"why": "a v1 event has no reply limit", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "event", "id": "g1", "gen": 0, "kind": "arrival", "facts": {}, "max_output_tokens": 1500}},
   {"why": "a v1 ask has no reply limit", "message": {"v": 1, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "Room 41.", "max_output_tokens": 1500}},
-  {"why": "rejected requires v2", "message": {"v": 1, "e": "k3h9x0qa", "s": 4, "t": "rejected", "message": 3, "rule": "a reply has too many characters"}}
+  {"why": "rejected requires v2", "message": {"v": 1, "e": "k3h9x0qa", "s": 4, "t": "rejected", "message": 3, "rule": "a reply has too many characters"}},
+  {"why": "a v1 welcome cannot report voice_id", "message": {"v": 1, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "voice_id": "bf_emma"}}
 ]

@@ -28,7 +28,7 @@ Start `to_boubou.txt` with a line like this and end it with LF.
 `game`, `game_version`, `mod_version`, `save`, `name` and `instructions` are non-empty strings. BouBou uses `name` for display and copies `instructions` to the session unchanged. Start another epoch to change them.
 
 - `tools` is an array, possibly empty. Each entry has a unique `name` matching `[A-Za-z0-9_-]{1,64}`, a non-empty one-line `description` and `parameters`, a JSON Schema with `"type":"object"`.
-- `voices` maps speech engines to voice names. Keys and values are non-empty strings. Use `{}` to keep the startup voice.
+- `voices` maps speech engines to voice names. Keys and values are non-empty strings. BouBou uses only a [voice that it offers](#choose-a-voice). Use `{}` to keep the startup voice.
 - `fallback` has two non-empty arrays of non-empty strings. BouBou cycles through each separately. A player's turn uses `no_answer` when the reply fails, stalls, or completes with no text and no action BouBou can forward or retry. A second refusal uses `refused`. An event reply never uses a fallback: when it fails, stalls or has nothing to say, BouBou ends it with a final `say` whose `text` is empty. The app neither shows nor saves the empty line, and treats any partial subtitle of that turn as unfinished. The follow-up after an action's result never asks again, since that could repeat the action: if it has nothing to say the turn keeps its last line, and if it fails or stalls it ends with an empty final `say`.
 
 BouBou sends the selected line as the turn's final `say`. The reading waits for any active response to end and for the runner to confirm outstanding results. BouBou reads the exact text in the same local voice as an ordinary reply. The line goes directly to speech synthesis, stays out of conversation history and triggers no model or tool call.
@@ -458,6 +458,30 @@ BouBou tells the model to keep spoken replies to one or two sentences unless the
 
 After the confirmation, BouBou leaves out only that rule in this epoch. The [token limit](#limit-the-length-of-replies) stays the same. Windows stops after 128 tokens by default, so also ask for a higher `max_output_tokens` if you want long passages there.
 
+### Choose a voice
+
+Name a voice in `voices` under the engine that speaks, which is the part before the colon in `boubou run kokoro:82m`. On Windows it is `pocket-tts`. ASCII letter case does not matter. The voice then speaks every reply, exact line and fallback line of the epoch. Kokoro has an exception, described below.
+
+| Engine | Voices |
+| --- | --- |
+| `qwen3-tts` | Its nine built-in speakers, such as `ryan` |
+| `kokoro`, `kitten-tts`, `phonon` | The names that `--voice` accepts, if they speak the language of the startup voice. Write a Phonon name with its spaces, such as `Old Mortlake`. |
+| Every other engine, and Windows | Only the startup voice |
+
+If the person started BouBou with a cloned voice or a recording, only that voice speaks. BouBou declines any other name and every path: the startup voice speaks, the rest of the session starts normally, and the local log has one line without your text.
+
+To learn which voice speaks, add `"voice_id":true` to a v2 `hello`. The successful `welcome` then has its ID in lowercase, like `id` in [`GET /audio/voices`](../API.md#voice-access):
+
+```json
+"voice_id":"af_bella"
+```
+
+- Compare it with your request without regard to letter case. Another ID means that BouBou declined the request.
+- `default` is the model's own voice when BouBou was started without a voice name. Pocket TTS and Qwen3-TTS have a name even then, such as `alba` or `aiden`.
+- `custom` is a voice that BouBou does not name, such as a clone.
+- When the player speaks another language, any Kokoro model can answer in that language's default voice, even if the reply is in English. `voice_id` stays the same.
+- If the field is missing, the host is older. It passes any name on to the engine, which can ignore it.
+
 ## Realtime mapping
 
 See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou/boubou/issues/168) for socket semantics and limits. File delivery, epochs, acknowledgements, generations and the request queue are specific to the mailbox.
@@ -475,7 +499,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | v2 `hello.long_reply` | Mailbox only. No session setting asks for it. On the private link, server-only top-level `long_reply_confirmed` in `session.updated` has the longest exact line that the runner reads. |
 | v2 `turn.tool_choice` or `status.review.tool_choice` | `response.create` sets the choice and the matching single function or empty tool list for this response. Explicit choices skip automatic scoring. Session settings stay unchanged. |
 | `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. Explicit requests with no eligible tools send `tools:[]` and `tool_choice:"none"` for one response, leaving session tools unchanged. |
-| `hello.voices`, `hello.fallback` and v2 `hello.silent_failure` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |
+| `hello.voices`, v2 `hello.voice_id`, `hello.fallback` and v2 `hello.silent_failure` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |
 | `state` | A separate user `input_text` starting with `[context, not said by the user]` followed by the JSON object or [app text](#decision-turns) |
 | `turn.input` or held speech | A user `message` with `input_text`, or input audio |
 | v2 `hello.app_reply` | The private link verifies `audio.input.turn_detection.create_response:false` before confirming support. When the app hands a spoken question back, BouBou sends `response.create` in the same conversation. |

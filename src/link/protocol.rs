@@ -111,6 +111,9 @@ pub struct Hello {
     /// Request a `rejected` for each message that BouBou reads and then drops.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejections: Option<bool>,
+    /// Request the ID of the voice that speaks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_id: Option<bool>,
 }
 
 /// Keeps an explicit null apart from an omitted field.
@@ -155,6 +158,7 @@ impl Hello {
             app_reply_length: None,
             long_reply: None,
             rejections: None,
+            voice_id: None,
         }
     }
 }
@@ -278,6 +282,9 @@ pub struct Welcome {
     pub long_reply: Option<LongReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejections: Option<bool>,
+    /// Only for an app that sent `voice_id`. Never a private name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_id: Option<String>,
 }
 
 /// How long an exact `reply` can be.
@@ -882,8 +889,9 @@ impl Message {
             object.remove("app_reply_length");
             object.remove("long_reply");
             object.remove("rejections");
+            object.remove("voice_id");
         }
-        for key in ["ask_timeout", "long_reply"] {
+        for key in ["ask_timeout", "long_reply", "voice_id"] {
             if hello && object.get(key).is_some_and(|flag| flag != true) {
                 return Err(Fault::at(key, "request this with true, otherwise omit it"));
             }
@@ -1111,9 +1119,14 @@ impl Message {
                         && welcome.exact_instructions.is_none()
                         && welcome.app_reply_length.is_none()
                         && welcome.long_reply.is_none()
-                        && welcome.rejections.is_none())
+                        && welcome.rejections.is_none()
+                        && welcome.voice_id.is_none())
                         || self.v == 2 && welcome.error.is_none(),
                     "only a successful v2 welcome can confirm capabilities",
+                )?;
+                rule(
+                    welcome.voice_id.as_deref() != Some(""),
+                    "voice_id names a voice",
                 )?;
                 rule(
                     welcome.turn_tool_choice.is_none()

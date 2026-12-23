@@ -82,16 +82,59 @@ pub(crate) enum Ready {
         model: String,
         tier: Tier,
         engine: String,
+        voices: AppVoices,
         /// Whether held speech reaches the game. Without it, only the app's own turns do.
         voice: bool,
     },
     Refuse(Refusal),
 }
 
+/// The voices an app can get in this run. Its own words never go further than `choose`.
+pub(crate) struct AppVoices {
+    /// The public ID of the voice that speaks unless the app chooses another.
+    pub startup: String,
+    /// The names an app can use, each with the engine's name for that voice.
+    pub others: Vec<(&'static str, String)>,
+}
+
+impl AppVoices {
+    /// Only the voice that the runner started with.
+    pub fn only(startup: &str) -> Self {
+        Self {
+            startup: startup.into(),
+            others: Vec::new(),
+        }
+    }
+
+    fn find(&self, asked: &str) -> Option<&(&'static str, String)> {
+        let mut others = self.others.iter();
+        others.find(|(name, _)| name.eq_ignore_ascii_case(asked))
+    }
+
+    /// The engine's name for the voice that the app asked for, `None` for the startup voice.
+    /// An error means that this run does not offer it.
+    fn choose(&self, asked: &str) -> Result<Option<&str>, ()> {
+        match self.find(asked).map(|(_, name)| name.as_str()) {
+            Some(name) if !name.eq_ignore_ascii_case(&self.startup) => Ok(Some(name)),
+            None if !asked.eq_ignore_ascii_case(&self.startup) => Err(()),
+            _ => Ok(None),
+        }
+    }
+
+    /// The public ID of the voice that speaks for an app that asked for this one, if any. An
+    /// accepted voice keeps the name that the app used, because another ID means declined.
+    pub(crate) fn speaking(&self, asked: Option<&String>) -> String {
+        asked
+            .and_then(|asked| self.find(asked))
+            .map_or_else(|| self.startup.clone(), |(name, _)| name.to_lowercase())
+    }
+}
+
 impl Ready {
-    /// A modular model: its language model, a tier by that model's size, and its speech engine.
+    /// A modular model: its language model, a tier by that model's size, its speech engine and
+    /// the voices that an app can get.
     #[cfg(unix)]
-    pub fn modular(id: &str) -> Self {
+    pub fn modular(id: &str, voices: AppVoices) -> Self {
         let model = crate::profiles::presets()
             .iter()
             .find(|preset| preset.id == id)
@@ -109,6 +152,7 @@ impl Ready {
             model,
             tier,
             engine,
+            voices,
             voice: true,
         }
     }
@@ -120,6 +164,7 @@ impl Ready {
             model: "Qwen3.5-4B".into(),
             tier: Tier::T1,
             engine: "pocket-tts".into(),
+            voices: AppVoices::only("alba"),
             voice,
         }
     }
@@ -414,14 +459,19 @@ fn linked_note(hello: &Hello) -> String {
     )
 }
 
-fn session_settings(hello: &Hello, engine: &str) -> Value {
+fn session_settings(hello: &Hello, engine: &str, voices: &AppVoices, out: &mut Out) -> Value {
     let mut session = json!({
         "type": "realtime",
         "instructions": hello.instructions,
         "tools": [],
     });
-    if let Some(voice) = hello.voices.get(engine) {
-        session["audio"] = json!({"output": {"voice": voice}});
+    match hello.voices.get(engine).map(|asked| voices.choose(asked)) {
+        Some(Ok(Some(voice))) => session["audio"] = json!({"output": {"voice": voice}}),
+        // Without the app's text, which can be a path or a private name.
+        Some(Err(())) => {
+            out.note("The app asked for a voice that this run does not offer.".into());
+        }
+        _ => {}
     }
     // Link interrupts at key-down and requests a reply after transcription.
     // A delayed speech event must neither cancel nor start a newer reply.
@@ -641,12 +691,14 @@ impl Link {
             app_reply_length: None,
             long_reply: None,
             rejections: None,
+            voice_id: None,
         };
         let session = if let (
             Ready::Talk {
                 model,
                 tier,
                 engine,
+                voices,
                 voice,
             },
             None,
@@ -654,7 +706,8 @@ impl Link {
         {
             (welcome.voice, welcome.text) = (Some(*voice), Some(true));
             (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
-            (!inherited).then(|| session_settings(&hello, engine))
+            welcome.voice_id = (hello.voice_id).map(|_| voices.speaking(hello.voices.get(engine)));
+            (!inherited).then(|| session_settings(&hello, engine, voices, &mut self.out))
         } else {
             None
         };
@@ -751,6 +804,7 @@ impl Link {
             first.text = None;
             first.model = None;
             first.tier = None;
+            first.voice_id = None;
             first.error = Some(Refusal::new(
                 Code::NotReady,
                 if inherited {
@@ -1230,18 +1284,21 @@ impl Epoch {
             model,
             tier,
             engine,
+            voices,
             voice,
         } = ready
         else {
             return;
         };
-        let session = session_settings(&self.hello, engine);
+        let session = session_settings(&self.hello, engine, voices, out);
         self.talking = true;
         self.promoting = true;
         let welcome = &mut self.welcome;
         welcome.error = None;
         (welcome.voice, welcome.text) = (Some(*voice), Some(true));
         (welcome.tier, welcome.model) = (Some(*tier), Some(model.clone()));
+        let asked = self.hello.voices.get(engine);
+        welcome.voice_id = self.hello.voice_id.map(|_| voices.speaking(asked));
         self.write(Write::Session, session, out, now);
     }
 

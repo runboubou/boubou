@@ -12,6 +12,7 @@ pub(crate) use chat::{Server, Session};
 
 use crate::{
     assets, library,
+    link::AppVoices,
     profiles::{self, Download},
     progress::{self, Step},
 };
@@ -1298,6 +1299,66 @@ impl Voices {
             readers: Vec::new(),
         }
     }
+
+    /// The voices that an app on the private link can choose. Qwen3-TTS, Kokoro, KittenTTS and
+    /// Phonon take a voice for one session. Every other engine keeps the one it started with.
+    pub(crate) fn for_apps(
+        &self,
+        id: &'static str,
+        explicit_language: bool,
+        pipeline: &[String],
+    ) -> AppVoices {
+        let model = profiles::Model::Modular(id);
+        let selected = self.selected.as_ref();
+        let listed = if model.library_voice(selected.map(|(name, _)| name.as_str())) {
+            None
+        } else {
+            let language = selected
+                .filter(|_| explicit_language)
+                .map(|(_, title)| *title);
+            public_voices(model, selected, language, pipeline, Path::new(""))
+        };
+        let listed: serde_json::Value = listed.map_or(json!(null), |list| {
+            serde_json::from_str(&list).expect("a voice list is JSON")
+        });
+        let startup = &listed["voices"][0];
+        // A clone, a recording and a voice that only pipeline options name have no language here.
+        let Some(language) = startup["languages"][0]["title"].as_str() else {
+            return AppVoices::only("custom");
+        };
+        let startup = match startup["id"].as_str() {
+            Some(name) if name != "default" => name,
+            _ => profiles::pocket(id).map_or("default", |(_, voice)| voice),
+        };
+        let catalog = profiles::catalog();
+        let names: Vec<&str> = match id.split(':').next() {
+            Some("qwen3-tts") => {
+                return AppVoices {
+                    startup: startup.into(),
+                    others: profiles::VOICES.map(|(name, _)| (name, name.into())).into(),
+                };
+            }
+            // This option changes the language of every Kokoro voice.
+            Some("kokoro") if pipeline_option(pipeline, "kokoro_lang_code").is_none() => {
+                catalog.kokoro.clone()
+            }
+            Some("kitten-tts") => profiles::KITTEN_VOICES
+                .iter()
+                .flat_map(|(name, id)| [*name, *id])
+                .collect(),
+            Some("phonon") => catalog.phonon.iter().map(|voice| voice.name).collect(),
+            _ => Vec::new(),
+        };
+        let offered = |name| {
+            let (found, voice) = model.voiced(Some(name), None, Path::new("")).ok()?;
+            let (voice, speaks) = voice?;
+            (found.id() == id && speaks == language).then_some((name, voice))
+        };
+        AppVoices {
+            startup: startup.into(),
+            others: names.into_iter().filter_map(offered).collect(),
+        }
+    }
 }
 
 fn pipeline_option<'a>(pipeline: &'a [String], name: &str) -> Option<&'a str> {
@@ -1987,7 +2048,10 @@ pub fn run(
     let patience = Duration::from_secs(if hub { 3600 } else { 300 });
     let mut first = command();
     let mut game = if let (None, Some(mailboxes)) = (door, mailboxes) {
-        let game = crate::link::Game::new(mailboxes, crate::link::Ready::modular(id))?;
+        let game = crate::link::Game::new(
+            mailboxes,
+            crate::link::Ready::modular(id, voices.for_apps(id, explicit_language, pipeline)),
+        )?;
         first.env("BOUBOU_LINK_KEY", &game.runner_key);
         Some(game)
     } else {
@@ -4092,6 +4156,111 @@ while True:
                 .contains("ryan")
         );
         assert!(!cache.exists());
+    }
+
+    #[test]
+    fn an_app_gets_only_voices_that_the_running_model_can_change_to() {
+        let cache = env::temp_dir().join(format!("boubou-app-voices-{}", std::process::id()));
+        library::keep(&cache.join("voices"), "sample", "en");
+        let voices = |id, voice, language, pipeline: &str| {
+            let (model, selected) = profiles::Model::Modular(id)
+                .voiced(voice, language, &cache)
+                .unwrap();
+            let args = shlex::split(pipeline).unwrap();
+            Voices::local(model.id(), selected, &cache).for_apps(
+                model.id(),
+                language.is_some(),
+                &args,
+            )
+        };
+        let small = "qwen3-tts:0.6b-customvoice";
+        let kitten = "kitten-tts:nano-0.8-int8";
+        for (id, voice, language, pipeline, startup, count) in [
+            (small, None, None, "", "aiden", 9),
+            (small, Some("ONO_ANNA"), None, "", "ono_anna", 9),
+            (small, Some("ryan"), Some("de"), "", "ryan", 9),
+            (small, None, None, "--qwen3_tts_speaker serena", "serena", 9),
+            // Only the voices of the language that the run speaks, British English included.
+            ("kokoro:82m", None, None, "", "default", 28),
+            ("kokoro:82m-9b", Some("bf_emma"), None, "", "bf_emma", 28),
+            ("kokoro:82m", Some("ef_dora"), None, "", "ef_dora", 3),
+            ("kokoro:82m-whisper", None, None, "", "default", 28),
+            (
+                "kokoro:82m",
+                None,
+                None,
+                "--kokoro_lang_code e",
+                "default",
+                0,
+            ),
+            // Each by its name and by its ID.
+            (kitten, None, None, "", "default", 16),
+            (
+                kitten,
+                Some("Kiki"),
+                None,
+                "--kitten-voice=Luna",
+                "luna",
+                16,
+            ),
+            ("phonon:31m-en", None, None, "", "default", 37),
+            // These speak with the voice they started with, whatever a session asks for.
+            ("pocket-tts:english_2026-10", None, None, "", "alba", 0),
+            ("pocket-tts:french_24l", None, None, "", "estelle", 0),
+            ("pocket-tts:french", Some("lola"), None, "", "lola", 0),
+            ("supertonic:3", Some("f2"), Some("fr"), "", "f2", 0),
+            ("mms-tts:eng", None, None, "", "default", 0),
+            // Neither a name nor a path of the person's own.
+            (small, Some("sample"), None, "", "custom", 0),
+            (
+                small,
+                None,
+                None,
+                "--qwen3_tts_ref_audio /a.wav",
+                "custom",
+                0,
+            ),
+            (small, None, None, "--qwen3_tts_speaker sample", "custom", 0),
+            (small, None, None, "--tts=kitten", "custom", 0),
+            (
+                "kokoro:82m",
+                None,
+                None,
+                "--kokoro_voice /a.pt",
+                "custom",
+                0,
+            ),
+            (
+                "pocket-tts:dutch",
+                None,
+                None,
+                "--pocket_tts_voice /a.wav",
+                "custom",
+                0,
+            ),
+        ] {
+            let voices = voices(id, voice, language, pipeline);
+            let case = format!("{id} {voice:?} {pipeline}");
+            assert_eq!(voices.startup, startup, "{case}");
+            assert_eq!(voices.others.len(), count, "{case}: {:?}", voices.others);
+        }
+        // The engine gets its own name for each.
+        let others = voices(kitten, None, None, "").others;
+        assert!(others.contains(&("Luna", "Luna".into())));
+        assert!(others.contains(&("expr-voice-3-f", "Luna".into())));
+        let others = voices("kitten-tts:mini-0.1", None, None, "").others;
+        assert!(others.contains(&("Luna", "expr-voice-3-f".into())));
+        // The app gets back the name it used, also for the voice that already speaks.
+        for id in [kitten, "kitten-tts:mini-0.1"] {
+            for startup in [None, Some("Luna")] {
+                let voices = voices(id, startup, None, "");
+                for asked in ["Luna", "EXPR-voice-3-f"] {
+                    let speaking = voices.speaking(Some(&asked.into()));
+                    assert_eq!(speaking, asked.to_lowercase(), "{id} {startup:?}");
+                }
+            }
+        }
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]

@@ -24,6 +24,12 @@ fn talk() -> Ready {
         model: "qwen3.5-9b".into(),
         tier: Tier::T3,
         engine: "kokoro".into(),
+        voices: AppVoices {
+            startup: "default".into(),
+            others: ["af_heart", "af_bella"]
+                .map(|name| (name, name.into()))
+                .into(),
+        },
         voice: true,
     }
 }
@@ -328,6 +334,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     hello["app_reply_length"] = json!(false);
     hello["long_reply"] = json!(false);
     hello["rejections"] = json!(false);
+    hello["voice_id"] = json!(false);
     hello["max_output_tokens"] = json!("60");
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     game.link.heartbeat(false, false);
@@ -348,6 +355,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(welcome.get("app_reply_length").is_none());
     assert!(welcome.get("long_reply").is_none());
     assert!(welcome.get("rejections").is_none());
+    assert!(welcome.get("voice_id").is_none());
     assert!(welcome.get("max_output_tokens").is_none());
     let status = mail.iter().find(|value| value["t"] == "status").unwrap();
     assert_eq!(status["v"], 1);
@@ -377,6 +385,63 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert_eq!(welcome["error"]["code"], "update_boubou");
     assert!(welcome.get("decision_model").is_none());
     assert!(game.runner.sessions.is_empty());
+}
+
+#[test]
+fn the_runner_and_the_welcome_get_only_a_voice_that_this_run_offers() {
+    for (asked, sent) in [
+        ("AF_Bella", Some("af_bella")),
+        ("af_heart", Some("af_heart")),
+        ("default", None),
+        ("/home/mara/voice.safetensors", None),
+        ("../af_bella", None),
+        ("af_bella,af_heart", None),
+        ("mara's clone", None),
+        // Lowercase only in Unicode, with a Kelvin sign.
+        ("af_\u{212a}ore", None),
+    ] {
+        for (waits, version, wants) in [
+            (false, 1, true),
+            (false, 2, false),
+            (false, 2, true),
+            (true, 2, true),
+        ] {
+            let mut hello = vectors("valid.json")[1].clone();
+            hello["v"] = json!(version);
+            if wants {
+                hello["voice_id"] = json!(true);
+            }
+            hello["voices"] = json!({"kokoro": asked, "pocket-tts": "af_heart"});
+            let ready = if waits { Ready::waiting() } else { talk() };
+            let mut game = Game::with_hello(ready, vec![], hello);
+            if waits {
+                game.link.ready = talk();
+                let epoch = game.link.epoch.as_mut().unwrap();
+                epoch.promote(&game.link.ready, &mut game.link.out, Instant::now());
+                game.step(0);
+            }
+            let [session] = game.runner.sessions.as_slice() else {
+                panic!("expected exactly one session update");
+            };
+            let voice = session["audio"].get("output");
+            let expected = sent.map(|sent| json!({"voice": sent}));
+            assert_eq!(voice, expected.as_ref(), "{asked}");
+            let mail = game.mail();
+            let ready = |m: &&Value| m["t"] == "welcome" && m["text"] == true;
+            let welcome = mail.iter().find(ready).expect("a successful welcome");
+            let id = (version == 2 && wants).then(|| json!(sent.unwrap_or("default")));
+            assert_eq!(welcome.get("voice_id"), id.as_ref(), "{asked}");
+            // The log has one line about a declined voice, without the app's text.
+            let log = game.link.out.log.iter();
+            let declined = log.filter(|line| line.contains("does not offer")).count();
+            let offered = sent.is_some() || asked == "default";
+            assert_eq!(declined, usize::from(!offered), "{asked}");
+            if !offered {
+                let written = json!([game.runner.sessions, game.link.out.log, game.mail()]);
+                assert!(!written.to_string().contains(asked), "{asked}");
+            }
+        }
+    }
 }
 
 /// One response of the model: the tools it must be offered, its text and its calls.
@@ -772,6 +837,7 @@ fn script(name: &str) -> Script {
             &["Follow me.", "Here is my whole diary.", "Which gate?"],
         ),
         "rewrite_past_16kb.json" => (vec![reply(ALL, "Staying.", &[])], &[], &["Wait here."]),
+        "voice_id_v2.json" => (vec![], &[], &[]),
         "silent_failure_v2.json" => (
             vec![text_reply(""), text_reply("Gate A.")],
             &[],
@@ -852,7 +918,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 25);
+    assert_eq!(names.len(), 26);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }

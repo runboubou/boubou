@@ -290,14 +290,16 @@ impl Game {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn activate_text(&mut self, profile: &str) {
+    pub(crate) fn activate_text(&mut self, profile: &'static str) {
         let Some(epoch) = &mut self.link.epoch else {
             return;
         };
         if epoch.version == 2 && epoch.hello.decision_model == Some(DecisionRequest::Enabled) {
             epoch.decision_gate = DecisionGate::WaitingForFiles;
         }
-        epoch.promote(&Ready::modular(profile), &mut self.link.out, Instant::now());
+        let voices = crate::modular::Voices::default().for_apps(profile, false, &[]);
+        let ready = Ready::modular(profile, voices);
+        epoch.promote(&ready, &mut self.link.out, Instant::now());
         // The desktop takes no held speech.
         epoch.welcome.voice = Some(false);
     }
