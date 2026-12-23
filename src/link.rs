@@ -2292,8 +2292,8 @@ impl Epoch {
         self.say(turn, r#gen, text, true);
     }
 
-    /// End a turn whose reply reached the app's token limit. Keep what the player already
-    /// heard, and let the app decide whether to ask for more.
+    /// End a turn whose reply reached its token limit. Keep what the player already heard, and
+    /// let an app that knows of such ends decide whether to ask for more.
     fn cut(&mut self, reply: ReplyTo, text: String, status: Option<DeliveryStatus>) {
         let status = if text.is_empty() {
             Some(DeliveryStatus::Failed)
@@ -2301,7 +2301,9 @@ impl Epoch {
             status
         };
         self.end(reply.turn, reply.r#gen, text, status);
-        if let Some(Body::Say(say)) = self.waiting.back_mut() {
+        if self.welcome.max_output_tokens.is_some()
+            && let Some(Body::Say(say)) = self.waiting.back_mut()
+        {
             say.incomplete = Some(true);
         }
     }
@@ -2694,8 +2696,10 @@ impl Epoch {
                     "input_too_long"
                 } else if status == "incomplete"
                     && matches_id
-                    && self.welcome.max_output_tokens.is_some()
                     && event["response"]["status_details"]["reason"] == "max_output_tokens"
+                    // Any other app gets the words, but no other sign of the cut.
+                    && (self.welcome.max_output_tokens.is_some()
+                        || matches!(response.target, Target::Reply(_)) && !response.text.is_empty())
                 {
                     "max_output_tokens"
                 } else {
@@ -2784,7 +2788,7 @@ impl Epoch {
             calls,
             ..
         } = response;
-        // Only for an app whose limit is confirmed. What the runner sent of it still counts.
+        // What the runner sent of a cut reply still counts.
         let cut = status == "max_output_tokens";
         out.silence |= status != "completed" && !cut && response.audio_started;
         let delivery = if status == "cancelled" {
