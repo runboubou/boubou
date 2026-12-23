@@ -882,7 +882,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
         result?;
         assert_eq!(out.text(), expected);
         turn();
-        pcm.splice(0..0, [5; 100]);
+        pcm.splice(0..0, [5; 2_880]);
     } else if name == "session-link" {
         // The typed line and the end of input wait until the game has gone.
         let (mut game, player, mut out) = waited.take().unwrap();
@@ -939,7 +939,7 @@ fn session_fixture(owner: &mut Owner, case: &Path, cancelled: Arc<AtomicBool>) -
             ensure!(Instant::now() < deadline, "Missing fixture end.");
             assert_eq!(talk.poll(owner, &mut speaker, Instant::now())?, None);
         }
-        pcm.extend([5; 100]);
+        pcm.extend([5; 2_880]);
     } else {
         let spoken = talk.speak(owner, &mut speaker, "Count to two.");
         if name == "session-crash" {
