@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import logging
 import re
 import runpy
 import subprocess
@@ -1395,6 +1396,17 @@ def check_kokoro_languages(voice):
             assert said and spoken == [(*chosen, text)], (start, text, spoken)
         said, spoken = exact("你好，请开门。")
         assert spoken == [(*chinese, "你好，请开门。")] and said[-1] == AUDIO_RESPONSE_DONE, (start, spoken)
+    # A few words of Chinese do not change an English voice, which leaves them out. An exact line fails instead.
+    for backend in ("mlx", "kokoro"):
+        say, exact = kokoro_unit(voice, backend)
+        with patch.object(logging.getLogger(voice["__name__"]), "warning") as warning:
+            assert say("Say 你好 to greet a friend.")[1] == [(*english, "Say   to greet a friend.")]
+            assert say("Say さようなら when you leave your friends at home.")[0] and warning.call_count == 1
+            said, spoken = exact("Come in and wait. Say 你好 to greet a friend. Then sit down.")
+            assert warning.call_count == 2 and "你好" not in str(warning.call_args_list)
+        assert spoken == [(*english, "Come in and wait.")], (backend, spoken)
+        assert isinstance(said[-2], ResponseFailedEvent) and said[-1] == AUDIO_RESPONSE_DONE, (backend, said)
+        assert say("Hello again.", key="next")[1] == [(*english, "Hello again.")]
     # An HTTP reading keeps the startup voice.
     say, exact = kokoro_unit(voice, "mlx")
     assert say("Hello 你好，请开门。", key="speech-0")[1][0][:2] == english

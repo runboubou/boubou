@@ -779,6 +779,13 @@ HAN = "\u3005-\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff
 KANA = "\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\uff66-\uff9f"
 
 
+def kokoro_text(code, text):
+    """Leave out the characters that Kokoro cannot read in a language: any other voice says only
+    "Chinese letter" for each Han character or kana, and the Chinese voice garbles kana."""
+    unread = {"j": "", "z": KANA}.get(code, HAN + KANA)
+    return re.sub(f"[{unread}]+", " ", text) if unread else text
+
+
 def kokoro_language(voice, text, language):
     """Choose the language for one sentence of Kokoro from its script, or keep the recognized `language`.
 
@@ -829,7 +836,8 @@ def order_replies(unit, link_line=None):
     # Clear while an MLX voice has a sentence but no sound yet.
     voice_started = threading.Event()
     voice_started.set()
-    kokoro = isinstance(voice, KokoroTTSHandler) and voice.backend == "mlx"
+    kokoro = isinstance(voice, KokoroTTSHandler)
+    trims = kokoro and voice.backend == "mlx"
     # The reply of the last sentence that made a sound.
     heard = None
     # The reply that reads the last exact line.
@@ -1415,7 +1423,7 @@ def order_replies(unit, link_line=None):
         if isinstance(item, TTSInput) and getattr(voice, "backend", None) == "mlx":
             voice_started.clear()
         # Kokoro on MLX trims the silence around each line. Put a pause between two of one reply.
-        pause = kokoro and key is not None and key == heard
+        pause = trims and key is not None and key == heard
         line = None
         spoken = False
         try:
@@ -1424,7 +1432,7 @@ def order_replies(unit, link_line=None):
                 spoken = True
                 if isinstance(output, np.ndarray) and output.size:
                     # The blocks of one line are views of the same array. A filled-up last block is a copy.
-                    if kokoro and output.base is not None:
+                    if trims and output.base is not None:
                         pause = pause or line is not None and output.base is not line
                         line = output.base
                     if pause:
@@ -1445,15 +1453,32 @@ def order_replies(unit, link_line=None):
             voice.cancel_scope = scope
 
     if kokoro:
-        read_sentence = voice._process_mlx
+        read_sentence, warned = getattr(voice, f"_process_{voice.backend}"), object()
 
-        def read_in_language(text, language=None, *, tts_input, **options):
-            # An HTTP reading has no session whose end restores the startup voice.
-            if not (tts_input.response_key or "").startswith("speech-"):
-                language = kokoro_language(voice, text, language)
-            return read_sentence(text, language, tts_input=tts_input, **options)
+        def read_script(text, language=None, *, tts_input, **options):
+            nonlocal warned
+            key = tts_input.response_key
+            # An HTTP reading has no session whose end restores the startup voice, and cannot say what it left out.
+            if not (key or "").startswith("speech-"):
+                if voice.backend == "mlx":
+                    language = kokoro_language(voice, text, language)
+                elif language in ("hi", "ja", "zh"):
+                    language = None  # The Linux runner has no voices for these.
+                code = voice._lang_and_voice_for(language)[0] if language else voice.lang_code
+                readable = kokoro_text(code, text)
+                if readable != text:
+                    if key != warned:
+                        logging.getLogger(__name__).warning(
+                            "Kokoro's voice cannot read the Chinese or Japanese characters of a reply.")
+                    warned = key
+                    if key is not None and key == reading:
+                        raise RuntimeError("The voice cannot read the whole text.")
+                    if not re.search(r"\w", readable):
+                        return
+                    text = readable
+            yield from read_sentence(text, language, tts_input=tts_input, **options)
 
-        voice._process_mlx = read_in_language
+        setattr(voice, f"_process_{voice.backend}", read_script)
     if isinstance(voice, PocketTTSHandler):
         finish_pocket_streams(voice, stop_speech, start_cleanup)
     if mlx:
@@ -3337,7 +3362,7 @@ SPEECH_RULES = (
 )
 
 
-def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle):
+def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle, readable=lambda text: True):
     import asyncio
     import math
     import struct
@@ -3456,6 +3481,8 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle):
                            "input_too_long", 413)
         if any("\ud800" <= c <= "\udfff" for c in text):
             return invalid("input", "Send input as valid Unicode text.", "invalid_input")
+        if not readable(text):
+            return invalid("input", "This voice cannot read Chinese or Japanese characters.", "invalid_input")
         wanted = fields.get("response_format", "wav")
         if not isinstance(wanted, str):
             return invalid("response_format", "Set response_format to wav or pcm.")
@@ -3822,8 +3849,13 @@ def read_aloud(*, whisper_model=None):
                     scope.reset()
                 turn.release()
 
+        def readable(text):
+            # Only Kokoro has this field.
+            code = getattr(voice, "_initial_lang_code", None)
+            return code is None or (left := kokoro_text(code, text)) == text or re.search(r"\w", left)
+
         register_speech(app, voices, pcm, invalid=invalid, departed=departed,
-                        wait_for_idle=lambda: wait_for_idle(unit))
+                        wait_for_idle=lambda: wait_for_idle(unit), readable=readable)
         register_idle(app, lambda: wait_for_idle(unit, speaking=lambda: mouth.unfinished is not None))
 
         decode = _transcription_decoder(invalid, soundfile, soxr, np)
