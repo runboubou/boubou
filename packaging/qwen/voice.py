@@ -3039,11 +3039,17 @@ def register_speech(app, voices, pcm, *, invalid, departed, wait_for_idle):
         # object selects a voice, whatever fields SDK metadata may contain.
         # json.loads would also detect UTF-16 and UTF-32.
         def finite(value):
-            if isinstance(value, float):
-                return math.isfinite(value)
-            if isinstance(value, tuple):
-                return all(finite(item) for _, item in value)
-            return not isinstance(value, list) or all(map(finite, value))
+            # A loop, because the parser accepts lists nested deeper than a recursive check can go.
+            left = [value]
+            while left:
+                value = left.pop()
+                if isinstance(value, float) and not math.isfinite(value):
+                    return False
+                if isinstance(value, tuple):
+                    left.extend(item for _, item in value)
+                elif isinstance(value, list):
+                    left.extend(value)
+            return True
 
         try:
             body = (await request.body()).decode("utf-8")

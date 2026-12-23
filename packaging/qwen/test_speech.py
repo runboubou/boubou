@@ -782,6 +782,9 @@ async def check(handler, names, folder, language):
     for key, value in (("speed", "NaN"), ("speed", "Infinity"), ("speed", "-Infinity"), ("speed", "1e999"),
                        ("metadata", '{"a":[1,{"b":-1e400}]}'), ("extra", "[NaN]")):
         await refused(key, raw=f'{{"input":"Hi.","{key}":{value}}}'.encode())
+    # Deeply nested values are read too, and refused only for their own problem.
+    await refused("extra", raw=b'{"input":"Hi.","extra":%sNaN%s}' % (b"[" * 800, b"]" * 800))
+    await refused("input", "invalid_input", raw=b'{"extra":%s%s}' % (b"[" * 800, b"]" * 800))
     await refused("input", "invalid_input", raw=b'{"response_format":"wav"}')
     for key, value in (("input", "Hi."), ("response_format", "wav"), ("stream", False), ("model", "boubou"),
                        ("speed", 1), ("instructions", "")):
