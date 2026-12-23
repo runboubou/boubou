@@ -341,6 +341,18 @@ From then on, the system message of a `response.create` with `conversation: "non
 
 Spoken replies and text replies in the conversation keep all their rules. See the [Realtime mapping](docs/link.md#realtime-mapping) for a request that also leaves out the history. The [local game link](docs/link.md#use-your-instructions-exactly) has the same setting.
 
+## Length of spoken replies
+
+On modular profiles, Boubou tells the model to keep spoken replies to one or two sentences unless the user asks for more. To decide the length in your own `instructions`, for example to have a whole passage read out, leave that rule out:
+
+```json
+{"type":"session.update","session":{"type":"realtime","app_reply_length":true}}
+```
+
+Wait for `"app_reply_length_confirmed":true` in `session.updated`. Older runners may echo the field without that receipt. The setting belongs to this session and to the replies requested after it. Request `false` to restore the default. Any other value returns `invalid_value` for `session.app_reply_length` and changes nothing.
+
+All other rules stay, and so does [`max_output_tokens`](#realtime-reply-settings), which can still cut a long reply. Without `instructions` of your own, Boubou's default ones ask for less than 20 words. The [local game link](docs/link.md#choose-how-long-spoken-replies-are) has the same setting.
+
 ## Automatic turn detection
 
 By default Boubou detects when the user starts and stops speaking. Change it with these fields of `session.audio.input.turn_detection`, next to `type: "server_vad"`. The defaults are those on macOS and Linux. On Windows, `silence_duration_ms` starts at 30000:
