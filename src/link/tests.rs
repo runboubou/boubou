@@ -5291,6 +5291,30 @@ fn a_silent_failure_keeps_a_refused_proposals_line_and_the_apps_own_lines() {
 }
 
 #[test]
+fn a_silent_failure_replaces_the_line_of_the_first_refused_proposal() {
+    for calls in [&[("c2", "missing", "{}")][..], &[]] {
+        let first = Reply {
+            text: "Let me try.",
+            calls: &[("c1", "missing", "{}")],
+            ..FOLLOW_CALL
+        };
+        let second = Reply {
+            calls,
+            ..FOLLOW_CALL
+        };
+        let replies = vec![first, second];
+        let mut game = Game::with_hello(talk(), replies, silent_hello(true));
+        game.turn("g1", 1, "Follow me.");
+        game.step(0);
+        assert_eq!(game.says(), ["Let me try."]);
+        game.step(0);
+        assert_eq!(game.says(), [""]);
+        assert_eq!(game.runner.responses, 2);
+        assert!(game.runner.readings.is_empty());
+    }
+}
+
+#[test]
 fn after_an_action_the_turn_keeps_its_last_line() {
     let only_call = Reply {
         tools: &[],

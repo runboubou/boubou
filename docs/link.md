@@ -35,7 +35,7 @@ BouBou sends the selected line as the turn's final `say`. The reading waits for 
 
 You can interrupt the reading like any other reply. If the link closes before playback, BouBou drops the reading. If local synthesis fails or is unavailable, the subtitle stays and BouBou makes no second attempt. Holds with no recognized words, cancelled replies, event replies, follow-ups after an action's result and failed `ask` requests get no fallback.
 
-To hear nothing instead of these lines, add `"silent_failure":true` to a v2 `hello` and check that the successful `welcome` also has it. A player's turn that would use a fallback then ends with one final `say` whose `text` is empty, as a failed event reply does. If BouBou refuses a second proposal that already came with a spoken line, that line stays the turn's last one.
+To hear nothing instead of these lines, add `"silent_failure":true` to a v2 `hello` and check that the successful `welcome` also has it. A player's turn that would use a fallback then ends with one final `say` whose `text` is empty, as a failed event reply does. If BouBou refuses a second proposal that already came with a spoken line, that line stays the turn's last one. A line spoken with the first refused proposal does not stay: if the second attempt says nothing, the empty `say` replaces it, as a fallback line would.
 
 With the request you can omit `fallback`. An older host ignores a greeting without it, so keep sending both lists if your app also links with older hosts. They read the lines and leave `silent_failure` out of the `welcome`. The lists must be valid whenever you send them. [Decision turns](#decision-turns) never use fallback lines and do not need this request.
 
