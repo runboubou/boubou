@@ -389,6 +389,27 @@ class ResponsesTest(unittest.TestCase):
                                 self.assertEqual((calls, bool(end.error)), (([], True) if used == 1192
                                                                             else ([arguments], False)))
 
+    def test_link_keeps_the_words_of_a_cut_answer_that_a_decision_chose(self):
+        from speech_to_speech.LLM.chat import make_user_message
+
+        cut = message('{"?":"Turn left. Then take the')
+        usage = {"input_tokens": 42, "output_tokens": 60, "total_tokens": 102}
+        for link in (True, False):
+            with self.speech(link=link) as (_, _, reply):
+                decider = Mock(threshold=0.5, score=Mock(return_value=(0.9, 0)))
+                reply.config._boubou_decider = lambda: decider
+                reply.config.session.decision_model = "enabled"
+                reply.config.session.max_output_tokens = 60
+                self.http.mode = b"", terminal(output=[cut], usage=usage)
+                for modality, text in (("audio", "Turn left."), ("text", "Turn left. Then take the")):
+                    with self.subTest(link=link, modality=modality):
+                        reply.config.chat.add_item(make_user_message("Which way?"))
+                        *chunks, end = reply(tools=[TOOL], tool_choice="auto", output_modalities=[modality])
+                        self.assertEqual((bool(end.error), end.status), (not link, "incomplete" if link else "completed"))
+                        if link:
+                            self.assertEqual(end.reason, "max_output_tokens")
+                            self.assertEqual("".join(getattr(chunk, "text", "") for chunk in chunks), text)
+
     def test_only_link_waits_longer_than_the_read_timeout(self):
         with self.speech(link=True) as (_, _, reply):
             for number, fields in enumerate((dict(output_modalities=["audio"]), ASK), 1):

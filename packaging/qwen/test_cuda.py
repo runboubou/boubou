@@ -830,6 +830,8 @@ class Handler(BaseHTTPRequestHandler):
                 text = "Hi" if record.name == "limited" else "Hi </l"
                 if "json_schema" in body:
                     text = json.dumps({"follow": {"note": "a" * 600}})
+                    if "Which way?" in str(items[-1]):
+                        text = '{"?":"Take the second' + (' street."}' if used == 600 else "")
                 item = {"type": "message", "id": "m", "role": "assistant", "status": "completed",
                         "content": [{"type": "output_text", "text": text, "annotations": []}]}
                 if body.get("tools"):
@@ -842,6 +844,10 @@ class Handler(BaseHTTPRequestHandler):
                 for event in ({"type": "response.output_item.done", "output_index": 0, "item": item},
                               {"type": "response.completed", "response": {
                                   "status": "completed", "output": [item], "usage": usage}}):
+                    if "Report the cut" in str(body) and used < 300 and "response" in event:
+                        event["type"] = "response.incomplete"
+                        event["response"].update(status="incomplete",
+                                                 incomplete_details={"reason": "max_output_tokens"})
                     self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
             else:
                 self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n'
@@ -1377,6 +1383,34 @@ class Context(Fixture):
                     self.assertEqual((done.type, done.response.status), ("response.done", status))
                     if status == "incomplete":
                         self.assertEqual(done.response.status_details.reason, "max_output_tokens")
+
+    def test_link_keeps_the_words_of_a_cut_answer_that_a_decision_chose(self):
+        from unittest.mock import Mock
+
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.9, 0)
+        for link, limit, asked, status, text in (
+                (True, 60, "Which way?", "incomplete", "Take the second"),
+                (True, 60, "Report the cut. Which way?", "incomplete", "Take the second"),
+                (True, 2000, "Which way?", "completed", "Take the second street."),
+                (True, 60, "Follow me", "failed", None),  # A cut action.
+                (True, None, "Which way?", "failed", None), (False, 60, "Which way?", "failed", None)):
+            with self.subTest(link=link, limit=limit, asked=asked):
+                self.connect("limited", load=Mock(return_value=decider), link=link)
+                self.accept("session.update", "session.updated", session={
+                    "type": "realtime", "tools": [], "decision_model": "enabled",
+                    **({"max_output_tokens": limit} if limit else {})})
+                self.accept("conversation.item.create", "conversation.item.created", item=self.user(asked))
+                self.accept("response.create", "response.created", response={
+                    "tools": [self.NOTE], "tool_choice": "auto"})
+                *events, done = self.events()
+                self.assertIn("json_schema", self.posts("/v1/responses")[-1])
+                self.assertEqual(done.response.status, status)
+                self.assertFalse([e for e in events if "function_call" in e.type])
+                if text:
+                    self.assertEqual("".join(e.delta for e in events if e.type.endswith("transcript.delta")), text)
+                if status == "incomplete":
+                    self.assertEqual(done.response.status_details.reason, "max_output_tokens")
 
     def link_items(self, *items):
         """Add input under client IDs, as the Rust host does. Return the IDs."""

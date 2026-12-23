@@ -888,6 +888,23 @@ class Decisions(unittest.TestCase):
                 parse(invalid)
 
 
+    def test_a_cut_spoken_answer_keeps_its_whole_characters(self):
+        asked = SimpleNamespace(session=SimpleNamespace(max_output_tokens=60))
+        cut = lambda text, choice="assisted", config=asked, link=True: actions.cut_answer(
+            text, choice, config, None, link)
+        for text, words in (('{"?":"Take the', "Take the"), ('{ "?" : "Say \\"hi\\', 'Say "hi'), ('{"?":"A\\u00', "A"),
+                            ('{"?":"Hi \\ud83d', "Hi"), ('{"?":"\\ud83d\\ude00', "\U0001f600"),
+                            ('{"?":"Hi </tool', "Hi"), ('{"?":"Done."}', "Done."), ('{"?":', ""), ('{"?', "")):
+            with self.subTest(text=text):
+                self.assertEqual(cut(text), words)
+        unlimited = SimpleNamespace(session=SimpleNamespace(max_output_tokens=None))
+        for refused in (lambda: cut('{"talk":{'), lambda: cut('{"'), lambda: cut('{"?":"<tool_call>'),
+                        lambda: cut('{"?":"Hi', "required"), lambda: cut('{"?":"Hi', config=unlimited),
+                        lambda: cut('{"?":"Hi', link=False)):
+            with self.assertRaises(ValueError):
+                refused()
+
+
 FENCE = "```python\n" + "".join(f'print("Line {n}. Then go on. Now!")\n' for n in range(12)) + "```"
 BOLD = "**" + "This goes on for a while. " * 16
 # Each text as its pieces, joined by a bar.

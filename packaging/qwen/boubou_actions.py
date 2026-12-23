@@ -644,6 +644,23 @@ def parse(text, tools, choice):
     return item
 
 
+# The start of a spoken decision, with whole JSON characters only.
+_SPOKEN_START = re.compile(r'\s*\{\s*"\?(?:"\s*:\s*"((?:[^"\\]|\\(?:u[0-9a-fA-F]{4}|[^u]))*))?')
+
+
+def cut_answer(text, choice, config, response, link):
+    """The words so far of a spoken decision that reached the limit of a Link app. Anything else fails.
+    An action must be whole, and only such an app can learn of a cut."""
+    start = _SPOKEN_START.match(text)
+    if not link or choice != "assisted" or start is None or requested_tokens(config, response) is None:
+        raise ValueError("Incomplete tool decision")
+    words = json.loads(f'"{start[1] or ""}"', strict=False)
+    if _MARKUP.search(words):
+        raise ValueError("Invalid spoken decision")
+    # The cut can leave half of a character pair or of a tag.
+    return re.sub(r"</?[a-z_]*\Z", "", words.encode("utf-8", "ignore").decode(), flags=re.I).strip()
+
+
 # Default room for a Realtime reply and the default limit of a required, named or selected function.
 REPLY_TOKENS = 256
 
@@ -812,7 +829,8 @@ def _private_request(model, items, tools, choice):
     }
 
 
-def responses(model, generate, tools, choice, cancelled, chat, original, turn, options, *, prepared_body=None, **kwargs):
+def responses(model, generate, tools, choice, cancelled, chat, original, turn, options, *, prepared_body=None,
+              link=False, **kwargs):
     """Use the upstream serializer, response ownership, audio processing and history rollback."""
     from speech_to_speech.LLM.base_openai_compatible_language_model import (
         AssistantMessage, ProviderResponseEnd, TextDelta, ToolCall, Usage,
@@ -843,22 +861,29 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
         for event in _checked_stream(stream, cap):
             if cancelled():
                 return
-            if event.type == "response.completed":
+            if event.type in ("response.completed", "response.incomplete"):
                 terminal = event.response
         if terminal is None or not terminal.usage:
             raise ValueError("Incomplete tool decision")
-        room = server.context_tokens() - terminal.usage.input_tokens
-        if terminal.usage.output_tokens >= (room if cap is None else min(cap, room)):
+        details = terminal.incomplete_details
+        if terminal.status == "incomplete" and (details is None or details.reason != "max_output_tokens"):
             raise ValueError("Incomplete tool decision")
+        room = server.context_tokens() - terminal.usage.input_tokens
+        cut = (terminal.status == "incomplete"
+               or terminal.usage.output_tokens >= (room if cap is None else min(cap, room)))
         if len(terminal.output) != 1 or terminal.output[0].type != "message":
             raise ValueError("Unexpected decision output")
         message = terminal.output[0]
         if len(message.content) != 1 or message.content[0].type != "output_text":
             raise ValueError("Missing decision text")
-        result = parse(message.content[0].text, tools, choice)
+        text = message.content[0].text
+        result = (cut_answer(text, choice, turn.runtime_config, turn.response, link) if cut
+                  else parse(text, tools, choice))
         if cancelled():
             return
-        if isinstance(result, str):
+        if cut:
+            yield TextDelta(text=result)
+        elif isinstance(result, str):
             part = message.content[0].model_copy(update={"text": result})
             reply = message.model_copy(update={"content": [part]})
             yield TextDelta(text=result)
@@ -866,7 +891,7 @@ def responses(model, generate, tools, choice, cancelled, chat, original, turn, o
         else:
             yield ToolCall(item=result, response_item=result)
         yield Usage(input_tokens=terminal.usage.input_tokens, output_tokens=terminal.usage.output_tokens)
-        yield ProviderResponseEnd()
+        yield ProviderResponseEnd(status="incomplete", reason="max_output_tokens") if cut else ProviderResponseEnd()
 
     def native_events(stream):
         # Wait for the terminal and the actual HTTP end before releasing a call.
@@ -1148,7 +1173,8 @@ def mlx_prompt(model, messages, tools, choice):
                                                enable_thinking=False) + MLX_PREFIX
 
 
-def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, config, response, *, check_context=None):
+def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, config, response, *, check_context=None,
+        link=False):
     """Keep MLX on the runner's own generation lock and use its ordinary output parts."""
     from speech_to_speech.LLM import language_model as lm
     from speech_to_speech.pipeline.messages import LLMResponseChunk
@@ -1226,10 +1252,14 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
                 finished = token.finish_reason == "stop"
         finally:
             model._finish_mlx_generation(iterator)
-    if not finished or len(pieces) >= cap:
-        raise ValueError("Incomplete tool decision")
     ctx.raw_generated_text = MLX_PREFIX + "".join(pieces)
-    result = parse(ctx.raw_generated_text, tools, choice)
+    if len(pieces) >= cap:
+        result = cut_answer(ctx.raw_generated_text, choice, config, response, link)
+        ctx._boubou_cut_off = True
+    elif finished:
+        result = parse(ctx.raw_generated_text, tools, choice)
+    else:
+        raise ValueError("Incomplete tool decision")
     if cancelled() or model._check_stop(gen, ctx):
         return
     if isinstance(result, str):

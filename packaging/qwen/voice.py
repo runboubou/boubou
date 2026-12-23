@@ -1092,6 +1092,7 @@ def order_replies(unit, link_line=None):
         return active_chat, counted
 
     def generate_if_current(*args, **kwargs):
+        nonlocal finish_reason
         # Prompt preparation can outlast the response it belongs to.
         if cancelled():
             return
@@ -1133,11 +1134,15 @@ def order_replies(unit, link_line=None):
                     _, (tokens, capacity), reserve = counted
                     # MLX does not stop at the end of the context.
                     model.gen_kwargs["max_new_tokens"] = max(reserve, capacity - tokens)
-                return (yield from actions.mlx(model, generate, tools, choice, cancelled, *args,
-                                               check_context=check_mlx_context, **kwargs))
+                result = yield from actions.mlx(model, generate, tools, choice, cancelled, *args,
+                                                check_context=check_mlx_context, link=link_line is not None, **kwargs)
+                if getattr(args[3], "_boubou_cut_off", False):
+                    finish_reason = "length"
+                return result
             if (local or automatic) and hasattr(model, "_tool_call"):
                 return (yield from actions.responses(model, generate, tools, choice, cancelled, *args,
-                                                     prepared_body=prepared.body if prepared else body, **kwargs))
+                                                     prepared_body=prepared.body if prepared else body,
+                                                     link=link_line is not None, **kwargs))
             if choice in ("assisted", "required"):
                 raise RuntimeError("The selected provider does not support action decisions")
         return (yield from generate(*args, **kwargs))

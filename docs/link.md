@@ -389,7 +389,7 @@ After the confirmation, BouBou tells the app about each reply that reached the l
 ```
 
 - The final `say` keeps the text so far. BouBou speaks that text and no fallback line. Windows leaves an unfinished last sentence out of a spoken reply, so its text can be empty. A `delivery` then says `failed`, otherwise how the playback ended.
-- BouBou sends no action from that reply. If the limit cuts off an action that the app or the decision model required, the reply fails as usual, without `incomplete`.
+- BouBou sends no action from that reply. If the limit cuts off a required action, or one that BouBou was preparing with the [decision model](#optional-decision-model), the reply fails as usual, without `incomplete`.
 - The model does not remember a cut reply in later turns. Put what matters in `state`.
 - An `ask` fails with `"reason":"max_output_tokens"`. BouBou discards its partial text.
 
