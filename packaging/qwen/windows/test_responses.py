@@ -394,8 +394,11 @@ class ResponsesTest(unittest.TestCase):
             check(turn(config, max_output_tokens=16), 16)
             check(turn(config, max_output_tokens=64), 64)
             check(turn(config, max_output_tokens="inf"), 128)
-            check(turn(config, max_output_tokens=4096, **ASK), 1024)
             check(turn(config), 32)
+            for number in (16, 2000):
+                check(turn(tools=[TOOL], max_output_tokens=number), number)
+                check(turn(max_output_tokens=number, output_modalities=["audio"]), number)
+                check(turn(max_output_tokens=number, **ASK), number)
 
     def test_missing_tool_validator_stops_startup(self):
         with patch.dict(sys.modules, {"jsonschema": None}), self.assertRaises(ImportError):

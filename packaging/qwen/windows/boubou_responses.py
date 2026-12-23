@@ -23,17 +23,19 @@ _PREFIX = re.compile(r"\b(?:mr|mrs|ms|dr|prof|st|e\.g|i\.e)$", re.IGNORECASE)
 
 
 def _output_limit(turn, options):
+    requested = getattr(turn.response, "max_output_tokens", None)
+    if requested is None:
+        requested = turn.runtime_config.session.max_output_tokens
+    if type(requested) is int:
+        return requested
+
     if options.get("tools") and options.get("tool_choice") != "none":
         limit = 256
     elif not turn.wants_audio and turn.response.conversation == "none":
         limit = 1024
     else:
         limit = 128
-
-    requested = getattr(turn.response, "max_output_tokens", None)
-    if requested is None:
-        requested = turn.runtime_config.session.max_output_tokens
-    return min(limit, requested) if type(requested) is int and requested > 0 else limit
+    return limit
 
 
 def _sentences(text, complete):

@@ -694,8 +694,8 @@ The handler sets `max_output_tokens` on each streamed request. T1 starts
 with 256 tokens when tools are available, 1,024 for tool-free text with
 `conversation="none"` (a Link `ask`) and 128 for other replies. An empty
 `tools` list or `tool_choice="none"` disables tools. The response limit
-overrides the session default. Smaller positive limits apply and `"inf"`
-uses the T1 cap.
+overrides the session default. Either number is sent unchanged, and `"inf"`
+uses the T1 default.
 
 T1 speaks up to two whole sentences and 160 Unicode code points per model
 reply, including the space between sentences. It streams the first sentence
