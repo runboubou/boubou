@@ -12,7 +12,6 @@ import wave
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from functools import partial
-from importlib.util import find_spec
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
@@ -1128,7 +1127,7 @@ if __name__ == "__main__":
             entry["configure_server"].__globals__["cloned"] = lookup
         entry["voice"].wait_for_speech(RUNNER_KEY)
         check_transcript()
-        if "local_kokoro_voices" in entry and find_spec("mlx"):
+        if "local_kokoro_voices" in entry:
             check_kokoro_voice(entry["local_kokoro_voices"], Path(directory, "kokoro"))
         asyncio.run(asyncio.wait_for(check_languages(entry["voice"].read_aloud), timeout=20))
 
