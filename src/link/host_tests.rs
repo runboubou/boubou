@@ -28,6 +28,8 @@ struct Scripted {
     sent: Vec<Value>,
     events: VecDeque<Value>,
     played: Vec<i16>,
+    /// How much had played when each reply ended.
+    finished: Vec<usize>,
     silenced: usize,
     shown: Vec<String>,
 }
@@ -117,6 +119,10 @@ impl Host for Scripted {
 
     fn play(&mut self, pcm: Vec<i16>) {
         self.played.extend(pcm);
+    }
+
+    fn finish(&mut self) {
+        self.finished.push(self.played.len());
     }
 
     fn silence(&mut self) -> Result<()> {
@@ -246,6 +252,15 @@ fn a_game_talks_and_a_new_epoch_gets_a_fresh_conversation() {
         (&json!("g1"), &json!("Hello."))
     );
     assert_eq!(host.played, [1, -2]);
+    assert_eq!(host.finished, [2], "the end follows the speech");
+    // The speaker also learns of an end that the link itself has no use for.
+    for status in ["incomplete", "cancelled", "failed"] {
+        host.events.push_back(
+            json!({"type": "response.done", "response": {"id": "old", "status": status}}),
+        );
+    }
+    game.tick_with(&mut host, false).unwrap();
+    assert_eq!(host.finished, [2; 4]);
     assert_eq!(host.shown.concat().matches("Hello.").count(), 1);
     // Without voice there is no key to press.
     assert!(!host.shown.concat().contains("to talk to the game"));

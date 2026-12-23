@@ -3022,6 +3022,8 @@ pub(crate) trait Host {
     /// Called only once all submitted samples have left the host queue.
     fn playback_outcome(&mut self) -> DeliveryStatus;
     fn play(&mut self, pcm: Vec<i16>);
+    /// The runner ended a reply, however it ended. Nothing more of it plays.
+    fn finish(&mut self);
     /// Drop the reply that is playing or waiting to play.
     fn silence(&mut self) -> Result<()>;
     fn show(&mut self, shown: Shown);
@@ -3459,6 +3461,9 @@ impl Game {
                         Self::runner_output(&self.writer, link, &event, Instant::now())
                     {
                         host.play(pcm);
+                    }
+                    if event["type"] == "response.done" {
+                        host.finish();
                     }
                 }
             }

@@ -185,6 +185,8 @@ impl Host for Loading {
 
     fn play(&mut self, _pcm: Vec<i16>) {}
 
+    fn finish(&mut self) {}
+
     fn playback_outcome(&mut self) -> DeliveryStatus {
         DeliveryStatus::Failed
     }
@@ -247,6 +249,10 @@ impl<S: Sink> Host for Desk<'_, S> {
 
     fn play(&mut self, pcm: Vec<i16>) {
         self.queue.push(pcm);
+    }
+
+    fn finish(&mut self) {
+        self.queue.finish();
     }
 
     fn silence(&mut self) -> Result<()> {

@@ -58,6 +58,10 @@ impl Host for Terminal<'_> {
         self.speaker.push(pcm);
     }
 
+    fn finish(&mut self) {
+        self.speaker.finish();
+    }
+
     fn silence(&mut self) -> Result<()> {
         self.speaker.clear(self.audio, self.panel)
     }
