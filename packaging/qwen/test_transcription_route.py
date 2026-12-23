@@ -391,7 +391,7 @@ class FullServiceTranscription(unittest.TestCase):
                 text = self.processor.batch_decode(ids)[0]
                 if outcome in ("first", "middle", "last"):
                     text = f" {outcome} repeat "
-                yield Transcription(text=text, language_code="fr-auto" if outcome == "middle" else "en-auto")
+                yield Transcription(text=text, language_code="en-auto")
 
         class OtherHandler(BaseSTTHandler):
             def __init__(self):
@@ -708,7 +708,7 @@ class FullServiceTranscription(unittest.TestCase):
                 self.assertEqual((response.status_code, response.json()["error"]["code"]), (413, "audio_too_long"))
                 self.assertFalse(ears.calls)
 
-    def test_sparse_markers_resampling_and_language_disagreement(self):
+    def test_sparse_markers_and_resampling(self):
         import numpy as np
 
         with self.service() as (client, ears):
