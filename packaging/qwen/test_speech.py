@@ -1135,6 +1135,24 @@ def check_own_voice(entry, folder):
             assert (event.response_key, event.cancel_generation) == ("reply", 3)
 
 
+def check_started_voice(entry, folder):
+    """The model and recording that pipeline options name speak, though the library holds a clone."""
+    script = entry["configure_server"].__globals__
+    voice = Qwen(Event(), Queue(), Queue(), ("english",))
+    voice.process, voice._mlx_ref_audio_cache = Mock(return_value=iter(())), {}
+    voice.model = SimpleNamespace(config=SimpleNamespace(tts_model_type="voice_design"))
+    voice.ref_audio, voice.ref_text = "mine.wav", "Mine."
+    start, stock = (voice.model, "mine.wav", "Mine."), object()
+    with patch.dict(script, OWN=None, CLONES=str(folder), CLONER="base", one_voice=Mock(),
+                    weights={"base": object(), "custom_voice": stock}), patch.object(server, "create_app", Mock()):
+        entry["configure_server"]()
+        server.create_app([SimpleNamespace(handlers=[voice])])
+        process = voice.process
+        for speaker, expected in ((None, start), ("Ryan", (stock, None, "Mine.")), (None, start)):
+            assert list(process(SimpleNamespace(speaker=speaker))) == []
+            assert (voice.model, voice.ref_audio, voice.ref_text) == expected, speaker
+
+
 if __name__ == "__main__":
     # `serve` names no voice, reader or folder. A folder alone must not give one to a visitor.
     with TemporaryDirectory() as directory, patch.dict(os.environ, BOUBOU_VOICES=directory):
@@ -1174,4 +1192,5 @@ if __name__ == "__main__":
             launch(Qwen, ["Ryan", "Vivian", "Serena"], "english", "german")
             lookup.assert_not_called()
             record(Path(directory), "private")
+            check_started_voice(entry, Path(directory))
             check_own_voice(entry, Path(directory))

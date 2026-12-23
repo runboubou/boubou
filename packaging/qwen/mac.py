@@ -216,6 +216,7 @@ def configure_server(*, whisper_model=None):
             return app
         speaker = OWN or reader._initial_speaker
         own, process = (speaker, reader.language), reader.process
+        start = reader.model, reader.ref_audio, reader.ref_text
         # A named speaker reads a text in the text's language, as the Whisper entries speak, unless
         # --language named one other than English: Qwen3-TTS's own guess garbles German, for one.
         reading = "auto" if str(reader.language).lower() in ("english", "auto") else reader.language
@@ -233,8 +234,12 @@ def configure_server(*, whisper_model=None):
                 clone = None
             else:
                 reader.speaker, reader.language = own
-                clone = own_voice() if OWN else None
-                if OWN and not clone:
+                if not OWN:
+                    # Pipeline options may name another model or recording. Those speak, not the stock voice.
+                    reader.model, reader.ref_audio, reader.ref_text = start
+                    return process(sentence)
+                clone = own_voice()
+                if not clone:
                     # Removed since the start. No other voice may speak for it.
                     return iter([ResponseFailedEvent(message=LOST, response_key=sentence.response_key,
                                                      cancel_generation=sentence.cancel_generation)])
