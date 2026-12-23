@@ -7,7 +7,7 @@ use crate::gaps::{Meter, fade};
 use std::collections::{TryReserveError, VecDeque};
 #[cfg(windows)]
 use {
-    crate::gaps::Stats,
+    crate::gaps::{Stats, Tail},
     cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
     std::sync::{
         Arc, Mutex, MutexGuard,
@@ -108,12 +108,13 @@ fn fatal(kind: cpal::ErrorKind) -> bool {
     )
 }
 
-/// Dropping it closes the stream. Audio already handed to WASAPI, at most one
+/// Dropping it closes the stream, after the fade of a stop. Audio already handed to WASAPI, at most one
 /// device buffer, still plays.
 #[cfg(windows)]
 // Tests run without an audio device, so none opens a stream.
 #[cfg_attr(test, allow(dead_code))]
 pub(in crate::windows) struct Speaker {
+    tail: Tail,
     _stream: cpal::Stream,
     queue: Arc<Mutex<Queue>>,
     lost: Arc<AtomicBool>,
@@ -155,6 +156,7 @@ impl Speaker {
             .play()
             .map_err(|_| PlaybackError::OutputUnavailable)?;
         Ok(Self {
+            tail: Tail::default(),
             _stream: stream,
             queue,
             lost,
@@ -177,7 +179,13 @@ impl Speaker {
 
     /// Discards queued speech that has not reached the device, but for a short fade.
     pub(in crate::windows) fn clear(&mut self) -> Result<(), PlaybackError> {
-        self.lock()?.clear();
+        let mut queue = self.lock()?;
+        queue.clear();
+        let fades = queue.fading > 0;
+        drop(queue);
+        if fades {
+            self.tail.begin();
+        }
         Ok(())
     }
 

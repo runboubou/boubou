@@ -118,6 +118,32 @@ pub(crate) fn fade(queue: &mut VecDeque<i16>) -> usize {
     length
 }
 
+/// Keeps a player open while a fade plays, so that closing it right after a stop does not click.
+/// It has to be the player's first field, because fields drop in order.
+#[cfg(any(not(target_os = "macos"), test))]
+#[derive(Default)]
+pub(crate) struct Tail(Option<Instant>);
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl Tail {
+    /// The longest device buffer, 120 ms for a Linux speaker chosen by name, then the fade.
+    const LENGTH: Duration = Duration::from_millis(150);
+
+    /// A stop has just begun its fade.
+    pub(crate) fn begin(&mut self) {
+        self.0 = Some(Instant::now() + Self::LENGTH);
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl Drop for Tail {
+    fn drop(&mut self) {
+        if let Some(silent) = self.0 {
+            std::thread::sleep(silent.saturating_duration_since(Instant::now()));
+        }
+    }
+}
+
 /// Follows the replies in a player's queue. The session adds and removes them. An audio callback
 /// only updates counts.
 pub(crate) struct Meter {
@@ -306,6 +332,15 @@ mod tests {
             }
             assert_eq!(queue.len(), expected);
         }
+    }
+
+    #[test]
+    fn a_player_that_closes_after_a_stop_waits_for_the_fade() {
+        let mut tail = Tail::default();
+        let stopped = Instant::now();
+        tail.begin();
+        drop(tail);
+        assert!(stopped.elapsed() >= Tail::LENGTH);
     }
 
     #[test]

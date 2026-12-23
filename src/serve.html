@@ -629,10 +629,11 @@
     }
     talk.stream?.getTracks().forEach((track) => track.stop());
     talk.awake?.release();
-    talk.playing.clear();
-    for (const context of [talk.microphone, talk.speaker]) {
-      if (context && context.state !== 'closed') context.close();
-    }
+    if (talk.playing.size) clear(talk, talk.epoch);
+    const close = (context) => context && context.state !== 'closed' && context.close();
+    close(talk.microphone);
+    // Not at once, because a stopped reply still fades out.
+    setTimeout(() => close(talk.speaker), 200);
     if (session !== talk) return;
     session = null;
     character.hush();

@@ -20,7 +20,7 @@ use std::{
 #[cfg(target_os = "linux")]
 use {
     super::CaptureFrame,
-    crate::gaps::Stats,
+    crate::gaps::{Stats, Tail},
     anyhow::Context,
     cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
     std::{
@@ -46,6 +46,7 @@ const CAPTURE_CHUNK: usize = CAPTURE_RATE as usize / 100;
 /// Owns the microphone and speaker streams; dropping it closes both.
 #[cfg(target_os = "linux")]
 pub struct Audio {
+    tail: Tail,
     _defaults: Vec<cpal::Stream>,
     chosen: Vec<Pinned>,
     playback: Arc<Mutex<Playback>>,
@@ -160,6 +161,7 @@ impl Audio {
             stream.play().context(*problem)?;
         }
         let audio = Self {
+            tail: Tail::default(),
             _defaults: defaults.into_iter().map(|(stream, _)| stream).collect(),
             chosen,
             playback,
@@ -184,7 +186,11 @@ impl Device for Audio {
 
     /// The device plays out at most its current buffer and the fade.
     fn clear(&mut self) -> Result<()> {
-        self.playback.lock().expect("audio playback lock").clear();
+        let mut playback = self.playback.lock().expect("audio playback lock");
+        playback.clear();
+        if playback.fading > 0 {
+            self.tail.begin();
+        }
         Ok(())
     }
 

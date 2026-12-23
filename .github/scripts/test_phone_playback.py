@@ -14,7 +14,9 @@ const RATE = 24000, log = { starts: [], stops: [], gaps: [], ramps: [] };
 let nodes = 0;
 const sample = (at) => Math.round(at * RATE);
 const document = { body: { dataset: {}, style: { setProperty() {} } } };
-const character = { speak() {}, hush() {} }, WebSocket = { OPEN: 1 }, setTimeout = () => {};
+const character = { speak() {}, hush() {} }, WebSocket = { OPEN: 1 }, timers = [];
+const setTimeout = (run, ms) => timers.push([run, ms]), show = () => {};
+let session;
 const speaker = {
   currentTime: 0,
   destination: 'speaker',
@@ -43,7 +45,7 @@ function arrive(ms) {
 class PhonePlayback(unittest.TestCase):
     def run_page(self, steps):
         page = PAGE.read_text("utf-8")
-        code = [re.search(rf"^  function {name}\(.*?^  }}$", page, re.S | re.M).group() for name in ("level", "play", "clear")]
+        code = [re.search(rf"^  function {name}\(.*?^  }}$", page, re.S | re.M).group() for name in ("level", "end", "play", "clear")]
         script = "\n".join([BROWSER, *code, steps, "console.log(JSON.stringify(log));"])
         done = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -70,6 +72,20 @@ class PhonePlayback(unittest.TestCase):
         self.assertEqual(log["starts"][2][0], 151 * 24)
         self.assertEqual(log["stops"], [110 * 24, 110 * 24, 111 * 24])
         self.assertEqual(log["ramps"], [[1, 1, 2400], [1, 0, 2640], [2, 1, 2424], [2, 0, 2664]])
+
+    def test_the_stop_button_fades_the_reply_before_it_closes_the_speaker(self):
+        log = self.run_page("""
+            log.closed = [];
+            speaker.close = () => log.closed.push(speaker.state = 'closed');
+            session = talk; talk.socket = null;
+            talk.playing.add({ stop: (at) => log.stops.push(sample(at)) });
+            talk.gain = speaker.createGain();
+            end(talk); end(talk);
+            log.early = log.closed.length;
+            for (const [run, ms] of timers) if (ms >= 100) run();
+        """)
+        self.assertEqual((log["ramps"], log["stops"]), ([[1, 1, 0], [1, 0, 240]], [240]))
+        self.assertEqual((log["early"], log["closed"]), (0, ["closed"]))
 
 
 if __name__ == "__main__":
