@@ -1,8 +1,9 @@
 """Run the Windows desktop owner: one per user, no console, one icon that survives an Explorer
 restart, Start with Windows on only at the first launch, a second launch that opens its menu, and
 it quits when asked. Action assistance stays off once it is turned off. When games get no answer, the menu says why and can try again. With a stand-in
-runner, the menu says how far a game is, a runner that fails can be replaced, and a game that asks
-for action assistance gets it once its files are verified."""
+runner, the menu says how far a game is, a runner that fails can be replaced, a game that asks
+for action assistance gets it once its files are verified, and apps in the shared folder link one
+after the other."""
 
 import ctypes
 import hashlib
@@ -15,7 +16,7 @@ import sys
 import threading
 import time
 import winreg
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -463,6 +464,14 @@ def check_troubles(exe, data, env):
     close(owner, window)
 
 
+def answered(game, words, heard=None):
+    """The stand-in replies with all that it has heard since it started."""
+    heard = heard or words
+    turn = game.type(words)
+    if (said := wait(lambda: game.reply(turn), f"the reply to {words!r}")) != heard:
+        raise AssertionError(f"The runner must have heard only {heard!r}, not {said!r}")
+
+
 def check_games(exe, data, env):
     """The menu says how far a game is, and Try again replaces a runner that failed in a turn."""
     # These games use the given folder itself. In `check_troubles`, they use a path below it.
@@ -476,14 +485,9 @@ def check_games(exe, data, env):
         for name, content in files.items()]}), encoding="utf-8")
     # Only debug builds read these. CI has no NVIDIA card and downloads no real decision files.
     env = dict(env, BOUBOU_TEST_CARD="1", BOUBOU_TEST_DECISION=str(work / "decision.json"))
-    owner, window = launch(exe, env, "--runner", work / "Moved 语音", "--index-sha256", pin,
-                           "--index", work / "pair/index.json", "--game-folder", mailbox)
-
-    def answered(game, words):
-        """The stand-in replies with all that it has heard since it started."""
-        turn = game.type(words)
-        if (said := wait(lambda: game.reply(turn), f"the reply to {words!r}")) != words:
-            raise AssertionError(f"The runner must have heard only {words!r}, not {said!r}")
+    options = ["--runner", work / "Moved 语音", "--index-sha256", pin,
+               "--index", work / "pair/index.json"]
+    owner, window = launch(exe, env, *options, "--game-folder", mailbox)
 
     with Game(mailbox, "c2v8s4ke").playing() as game:
         says(exe, env, owner, PREPARING)
@@ -553,13 +557,45 @@ def check_games(exe, data, env):
         wait((work / "loading").exists, "the next runner to load")
         close(owner, window)
 
+    (work / "loaded").touch()
+    check_shared_folder(exe, data / "apps", env, options)
+
+
+def check_shared_folder(exe, apps, env, options):
+    """An app that makes its folder while BouBou runs links, and another one waits for it."""
+    owner, window = launch(exe, env, *options)
+    quiet(exe, env, owner, "without a shared folder")
+
+    def app(app_id, epoch, **asks):
+        (apps / app_id).mkdir(parents=True)
+        return Game(apps / app_id, epoch, app_id, **asks)
+
+    with ExitStack() as reading:
+        reader = reading.enter_context(app("com.example.reader", "a4n7x2be").playing())
+        says(exe, env, owner, CONNECTED)
+        answered(reader, "First.")
+        # The ID is that of a game that BouBou knows, but here any app can take it.
+        with app("projectzomboid", "h9s3q6mz", version=2, talk_key=True).playing() as second:
+            wait(lambda: second.welcome().get("error", {}).get("fix") == "BouBou is in use.",
+                 "BouBou to tell the second app that it is in use")
+            answered(reader, "Again.", "First. Again.")
+            reading.close()
+            wait(lambda: second.welcome().get("text"), "the second app to link")
+            says(exe, env, owner, CONNECTED)
+            answered(second, "Mine.")
+            if second.welcome().get("voice") is not False:
+                raise AssertionError("An app in the shared folder must not get voice")
+    says(exe, env, owner, QUIET)
+    close(owner, window)
+
 
 def check(exe, data):
     if subsystem(exe) != IMAGE_SUBSYSTEM_WINDOWS_GUI:
         raise AssertionError("The desktop app must not open a console")
     if user32.FindWindowW(CLASS, None):
         raise AssertionError("Another desktop owner is already running")
-    env = dict(os.environ, LOCALAPPDATA=str(data))
+    # Only debug builds read the second one. It keeps the user's own shared folder out of the check.
+    env = dict(os.environ, LOCALAPPDATA=str(data), BOUBOU_TEST_APPS=str(data / "apps"))
 
     restore(RUN, "BouBou", None)
     restore(OWN, OFFERED, None)
@@ -648,7 +684,8 @@ def main():
     print("The desktop owner started once per user, turned Start with Windows on once, kept its"
           " icon, showed its menu to a second launch, said how far a game was and why games got no"
           " answer, tried again when asked, remembered the choice about action assistance,"
-          " gave a game assistance with verified files and quit when closed.")
+          " gave a game assistance with verified files, linked apps in the shared folder one after"
+          " the other and quit when closed.")
 
 
 if __name__ == "__main__":

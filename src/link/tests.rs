@@ -6174,7 +6174,7 @@ fn speech_with_no_words_leaves_the_next_turn_its_reply() {
 #[cfg(target_os = "macos")]
 fn desktop_request() -> (super::Game, Runner, Instant) {
     let root = TestMailbox::new();
-    let mut live = super::Game::waiting(root.folder("example")).unwrap();
+    let mut live = super::Game::new(vec![root.folder("example")], Ready::waiting()).unwrap();
     let now = Instant::now();
     let examples = vectors("v2.json");
     let message = |name: &str| format!("{}\n", examples[name]);
@@ -6310,7 +6310,7 @@ fn a_slow_optional_load_cannot_expire_the_chat_queued_behind_it() {
 fn desktop_promotes_only_live_text_sessions_after_the_runner_receipt() {
     for version in [1, 2] {
         let root = TestMailbox::new();
-        let mut live = super::Game::waiting(root.folder("example")).unwrap();
+        let mut live = super::Game::new(vec![root.folder("example")], Ready::waiting()).unwrap();
         let now = Instant::now();
         let mut hello = vectors("valid.json")[0].clone();
         hello["v"] = json!(version);

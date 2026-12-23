@@ -289,10 +289,8 @@ pub fn run(
             .to_owned(),
         root: data.join("desktop/qwen"),
     };
-    let mut games = link::folders(Vec::new())
-        .into_iter()
-        .map(Game::waiting)
-        .collect::<Result<Vec<_>>>()?;
+    let mut mailboxes = link::Mailboxes::new(Vec::new());
+    let mut games: Vec<Game> = Vec::new();
     let mut panel = Panel::new(true);
     let mut speaker = Speaker::new();
     let (_sender, captured) = mpsc::channel();
@@ -369,7 +367,8 @@ pub fn run(
                 }
             }
 
-            // Keep reading and acknowledging each mailbox even during a cold download or load.
+            // Keep finding, reading and acknowledging mailboxes even during a cold download or load.
+            link::desktop::find_games(&mut mailboxes, &mut games);
             for (index, game) in games.iter_mut().enumerate() {
                 let owns = selected.as_ref().is_some_and(|(i, _)| *i == index);
                 game.busy(selected.is_some() && !owns);
@@ -455,9 +454,10 @@ pub fn run(
                 let setup = requested;
                 setting_up = setup;
                 requested = false;
-                let key = games[eligible.map_or(0, |(index, _)| *index)]
-                    .runner_key
-                    .clone();
+                let key = match eligible {
+                    Some((index, _)) => games[*index].runner_key.clone(),
+                    None => link::runner_key()?,
+                };
                 job = Some(scope.spawn(move || {
                     install.prepare(stop, show, !setup)?;
                     check_cancel(stop)?;

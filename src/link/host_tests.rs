@@ -178,6 +178,15 @@ impl Drop for Mailbox {
     }
 }
 
+/// Windows refuses to move a folder while a file in it is open, as the writer's may be.
+fn move_folder(from: &Path, to: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Err(error) = fs::rename(from, to) {
+        assert!(Instant::now() < deadline, "{error}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn hello(epoch: &str) -> Value {
     json!({"v": 1, "e": epoch, "s": 1, "t": "hello", "game": "example", "game_version": "1",
         "mod_version": "1", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.",
@@ -476,7 +485,7 @@ fn an_older_runner_that_echoes_a_context_budget_confirms_nothing() {
 #[test]
 fn a_desktop_game_can_ask_again_after_its_context_budget_is_refused() {
     let mailbox = Mailbox::new();
-    let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| true).unwrap();
+    let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| true);
     let mut host = Scripted {
         maximum: Some(8192),
         ..Scripted::default()
@@ -553,7 +562,7 @@ fn desktop_guarded_promotion_retires_paused_stage_and_delivers_fresh_welcome() {
 
     for version in [1, 2] {
         let mailbox = Mailbox::new();
-        let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| false).unwrap();
+        let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| false);
         let mut host = Scripted::default();
         let mut waiting = Scripted {
             loading: true,
@@ -1106,8 +1115,7 @@ fn desktop_lease_tracks_same_folder_epochs_and_waits_for_retirement() {
         let b = Mailbox::new();
         let canonical_a = a.0.canonicalize().unwrap();
         let canonical_b = b.0.canonicalize().unwrap();
-        let mut group =
-            desktop::DesktopGroup::new(vec![a.0.join("."), b.0.clone()], |_| false).unwrap();
+        let mut group = desktop::DesktopGroup::new(vec![a.0.join("."), b.0.clone()], |_| false);
         let mut waiting = Scripted {
             loading: true,
             ..Scripted::default()
@@ -1168,7 +1176,7 @@ fn desktop_lease_tracks_same_folder_epochs_and_waits_for_retirement() {
 #[test]
 fn desktop_lease_rejects_a_new_refused_epoch() {
     let a = Mailbox::new();
-    let mut group = desktop::DesktopGroup::new(vec![a.0.clone()], |_| false).unwrap();
+    let mut group = desktop::DesktopGroup::new(vec![a.0.clone()], |_| false);
     let mut waiting = Scripted {
         loading: true,
         ..Scripted::default()
@@ -1197,7 +1205,7 @@ fn desktop_lease_rejects_a_new_refused_epoch() {
 #[test]
 fn a_game_that_pauses_before_it_gets_the_runner_holds_the_desktop() {
     let mailbox = Mailbox::new();
-    let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| false).unwrap();
+    let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| false);
     let mut host = Scripted::default();
     mailbox.app(&[hello("k3h9x0qa")]);
     group_tick(&mut group, &mut host, false).unwrap();
@@ -1225,7 +1233,7 @@ fn a_quiet_game_that_still_runs_keeps_the_runner_for_its_next_save() {
         let mailbox = Mailbox::new();
         let folder = mailbox.0.canonicalize().unwrap();
         let mut group =
-            desktop::DesktopGroup::new(vec![mailbox.0.clone()], |game| game == "example").unwrap();
+            desktop::DesktopGroup::new(vec![mailbox.0.clone()], |game| game == "example");
         let mut host = Scripted::default();
         app(&mailbox, version, [hello("k3h9x0qa")]);
         group_tick(&mut group, &mut host, false).unwrap();
@@ -1266,8 +1274,7 @@ fn a_kept_runner_is_released_when_nobody_can_come_back_for_it() {
         let runs = Arc::new(AtomicBool::new(true));
         let still = Arc::clone(&runs);
         let folders = vec![a.0.clone(), b.0.clone()];
-        let mut group =
-            desktop::DesktopGroup::new(folders, move |_| still.load(Ordering::Relaxed)).unwrap();
+        let mut group = desktop::DesktopGroup::new(folders, move |_| still.load(Ordering::Relaxed));
         let mut host = Scripted::default();
         let mut look = |group: &mut _, expire| group_tick(group, &mut host, expire).unwrap();
         a.app(&[hello("k3h9x0qa")]);
@@ -1326,8 +1333,7 @@ fn a_quiet_game_is_let_go_sooner_once_its_program_has_ended() {
         let still = Arc::clone(&running);
         let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], move |_| {
             still.load(Ordering::Relaxed)
-        })
-        .unwrap();
+        });
         let mut host = Scripted::default();
         for line in [hello("k3h9x0qa"), status("k3h9x0qa", 2, 0)] {
             mailbox.app(&[line]);
@@ -1385,8 +1391,7 @@ fn a_waiting_game_that_went_quiet_during_the_handoff_does_not_start_the_runner()
             (5_400, Some(3_600_000), false),
         ] {
             let (a, b) = (Mailbox::new(), Mailbox::new());
-            let mut group =
-                desktop::DesktopGroup::new(vec![a.0.clone(), b.0.clone()], |_| false).unwrap();
+            let mut group = desktop::DesktopGroup::new(vec![a.0.clone(), b.0.clone()], |_| false);
             let mut host = Scripted::default();
             let mut look = |group: &mut _, expire| group_tick(group, &mut host, expire).unwrap();
             for (mailbox, epoch) in [(&a, "k3h9x0qa"), (&b, "k3h9x0qb")] {
@@ -1477,8 +1482,7 @@ fn desktop_group_keeps_owner_and_hands_over_after_it_leaves() {
         let a = Mailbox::new();
         let b = Mailbox::new();
         let mut group =
-            desktop::DesktopGroup::new(vec![a.0.clone(), a.0.join("."), b.0.clone()], |_| false)
-                .unwrap();
+            desktop::DesktopGroup::new(vec![a.0.clone(), a.0.join("."), b.0.clone()], |_| false);
         let mut host = Scripted::default();
         let send = |mailbox: &Mailbox, mut value: Value| {
             value["v"] = json!(version);
@@ -1613,7 +1617,7 @@ fn quit_with_a_reply(
     }
     // The second folder has no game, so there is nothing to wait for.
     let folders = vec![mailbox.0.clone(), mailbox.0.join("unused")];
-    let mut group = desktop::DesktopGroup::new(folders, |_| false).unwrap();
+    let mut group = desktop::DesktopGroup::new(folders, |_| false);
     let mut game = Some(game);
     group
         .poll(|slot, _| {
@@ -1712,7 +1716,7 @@ fn a_desktop_retry_repeats_nothing_from_before_the_failure() {
     };
 
     // The runner stops in the middle of a reply.
-    let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| false).unwrap();
+    let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| false);
     let mut host = Scripted {
         hangs: true,
         ..Scripted::default()
@@ -1735,7 +1739,7 @@ fn a_desktop_retry_repeats_nothing_from_before_the_failure() {
     mailbox.app(&[status("k3h9x0qa", 4, 1), turn("k3h9x0qa", 5, "Between.")]);
 
     // All that the next attempt does with that epoch is to show the game a new boot.
-    let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| false).unwrap();
+    let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| false);
     let mut host = Scripted::default();
     tick_until(&mut group, &mut host, &|_, mail| boot(mail) != old);
     mailbox.app(&[status("k3h9x0qa", 6, 1), turn("k3h9x0qa", 7, "Between.")]);
@@ -1951,12 +1955,7 @@ fn another_game_links_once_the_epoch_of_the_first_ends() {
         let (a, b, mut game, mut host) = owned(false);
         if folder_gone {
             // The writer may still be busy in it, so it is moved and not removed.
-            // Windows refuses the move while a file in it is open.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while let Err(error) = fs::rename(&a.0, b.0.join("gone")) {
-                assert!(Instant::now() < deadline, "{error}");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            move_folder(&a.0, &b.0.join("gone"));
         }
         knock(&b);
         game.tick_with(&mut host, false).unwrap();
@@ -2797,7 +2796,7 @@ fn every_conversation_asks_anew_whether_its_game_gets_voice() {
 fn a_desktop_game_is_connected_from_its_answer_until_its_conversation_ends() {
     for version in [1, 2] {
         let mailbox = Mailbox::new();
-        let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| false).unwrap();
+        let mut group = desktop::DesktopGroup::new(vec![mailbox.0.clone()], |_| false);
         let mut host = Scripted::default();
         let mut until = |group: &mut desktop::DesktopGroup,
                          done: &dyn Fn(&desktop::DesktopGroup) -> bool| {

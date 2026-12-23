@@ -177,13 +177,16 @@ The desktop app can answer games with the same runner:
 This manually configured developer launch stays in the notification area and
 starts the runner, out of sight, when a game says hello. The game is told to
 wait while the runner loads, then links. Replies play on the default output.
-`--game-folder <FOLDER>` works as for `boubou run`. The ordinary tray launch
-without these runner arguments has no game host.
+The app watches the same folders as `boubou run`, with the
+[shared folder](../../../docs/link.md#the-shared-folder), and `--game-folder <FOLDER>`
+adds one here too. It answers one app at a time. Another one is told that BouBou
+is in use, and links after the first has left. The ordinary tray launch without
+these runner arguments has no game host.
 
 Open the app's menu to see how far a game is. It says **Preparing** while the
 runner loads and the game links, then **Connected** until the game leaves, even
 while the game is paused. Below that, it names a game that BouBou knows, such as
-Project Zomboid. An open menu does not update itself.
+Project Zomboid. It names no app in the shared folder. An open menu does not update itself.
 
 When a game goes silent for five seconds, the app ends its conversation and
 closes the microphone. If the app saw the game's program run and it has ended,
@@ -203,7 +206,7 @@ and Project Zomboid running as `ProjectZomboid64.exe` with current foreground
 permission. BouBou offers voice once that program has been in front. Started
 from a `.bat` file, the game runs as `java.exe`, which could be any Java
 program. You can type there, but the key does nothing and the game is not told
-that voice works.
+that voice works. The same goes for every app in the shared folder.
 
 The microphone opens after a press is confirmed. It then stays open between
 holds while you play, and Windows shows its microphone icon. An unconfirmed
@@ -357,7 +360,8 @@ the chosen card, and its menu says which one is missing. `boubou run` does not.
 Debug builds skip this search when `BOUBOU_TEST_CARD` is set, but still verify
 the files first. The [desktop check](../../../.github/scripts/check_windows_desktop.py)
 uses that to start a [stand-in service](../../../.github/scripts/stand_in_realtime.py)
-without an NVIDIA card.
+without an NVIDIA card. Debug builds also take the shared folder from
+`BOUBOU_TEST_APPS` if it is set, so the check uses one of its own.
 
 The ordinary tests exercise native enumeration without an NVIDIA requirement.
 The driver checks two synthetic inventories through the real handoff and
