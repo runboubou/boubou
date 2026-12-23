@@ -199,8 +199,10 @@ class ResponsesTest(unittest.TestCase):
             request = turn(tools=[TOOL], max_output_tokens=96, output_modalities=["audio"])
             config = request.runtime_config
             body, reserve = preview(model, config.chat, config, request.response, False, selected=([TOOL], "auto"))
-            current = Mock(wants_audio=True, response=request.response)
+            current = Mock(wants_audio=True, response=request.response, runtime_config=config)
             self.assertEqual(model.link_context(body, current, body, "auto", reserve), ((8120, 8192), 96))
+            config.session.context_budget = {"total_tokens": 4000}
+            self.assertEqual(model.link_context(body, current, body, "auto", reserve), ((8120, 4000), 96))
             path, headers, sent = self.http.requests[-1]
             self.assertEqual(path, "/v1/responses/input_tokens")
             self.assertEqual(headers["Authorization"], "Bearer " + self.server.api_key)
@@ -228,6 +230,7 @@ class ResponsesTest(unittest.TestCase):
             unit = Mock(handlers=[model, Mock(queue_in=generated, queue_out=speaker.queue_in), speaker],
                         text_prompt_queue=prompts, cancel_scope=scope)
             voice.order_replies(unit, Mock(get=lambda: None))
+            self.assertEqual(unit.service.context_limits(config, None), (8192, 8192, 256))
 
             def reply(*texts, **response):
                 """Return the end of the reply, the number of counts and the generated body, if any."""

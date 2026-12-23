@@ -320,6 +320,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     hello["event_reply"] = json!(true);
     hello["talk_key"] = json!(true);
     hello["tool_choice"] = json!(true);
+    hello["context_budget"] = json!({"total_tokens": 0});
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     game.link.heartbeat(false, false);
     let mail = game.mail();
@@ -341,6 +342,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert_eq!(session["tools"], json!([]));
     assert!(session.get("decision_model").is_none());
     assert!(session.get("decision_model_confirmed").is_none());
+    assert!(session.get("context_budget").is_none());
 
     hello["v"] = json!(4);
     hello["decision_model"] = json!({"future": true});

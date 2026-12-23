@@ -732,15 +732,25 @@ def order_replies(unit, link_line=None):
         return (stopped.is_set() or (active is not None and active == discarded)
                 or model.cancel_scope.is_stale(model.cancel_scope.generation))
 
-    def mlx_capacity():
-        """The most tokens that the prompt and reply can use together. Link gets the loaded model's own maximum."""
-        if link_line is None:
-            return MLX_CONTEXT_TOKENS
+    def context_limits(config, response):
+        """What a Link session can choose from: the default budget, the largest one and the room that a reply takes."""
+        if not mlx:
+            windows = hasattr(model, "link_context")
+            context = (model if windows else model.client).context_tokens()
+            room = actions.limit(config, response) if windows else (
+                actions.requested_tokens(config, response) or actions.REPLY_TOKENS)
+            return context, context, room
         text = getattr(model.model, "language_model", model.model)
         capacity = getattr(getattr(text, "args", None), "max_position_embeddings", None)
         if type(capacity) is not int or capacity <= 0:
             raise RuntimeError("The loaded text model did not report its context size.")
-        return capacity
+        return min(MLX_CONTEXT_TOKENS, capacity), capacity, max(1, model.reply_ceiling)
+
+    def mlx_capacity(config):
+        """The most tokens that the prompt and reply can use together."""
+        if link_line is None:
+            return MLX_CONTEXT_TOKENS
+        return actions.context_budget(config, context_limits(config, None)[0])
 
     def overflowed(message):
         nonlocal mlx_overflow
@@ -748,8 +758,8 @@ def order_replies(unit, link_line=None):
         mlx_overflow = message
         return _ContextOverflow(message)
 
-    def check_mlx_context(tokens, reserve):
-        if message := _context_overflow((tokens, mlx_capacity()), max(1, reserve)):
+    def check_mlx_context(config, tokens, reserve):
+        if message := _context_overflow((tokens, mlx_capacity(config)), max(1, reserve)):
             raise overflowed(message)
 
     # Link holds an inventory outside the model. Check only the final request,
@@ -765,7 +775,7 @@ def order_replies(unit, link_line=None):
                 body = actions.mlx_prompt(model, body, *policy)
                 reserve = actions.limit(turn.runtime_config, turn.response)
             tokens, _ = _count_context(model, body)
-            return None if cancelled() else (body, (tokens, mlx_capacity()), max(1, reserve))
+            return None if cancelled() else (body, (tokens, mlx_capacity(turn.runtime_config)), max(1, reserve))
         body, reserve = actions.preview(model, active_chat, turn.runtime_config, turn.response,
                                         is_out_of_band(turn.response), selected=policy)
         if cancelled():
@@ -773,12 +783,13 @@ def order_replies(unit, link_line=None):
         if linked_responses and hasattr(model, "link_context"):
             result, reserve = model.link_context(body, turn, options, policy[1], reserve)
         else:
-            result = _count_context(model, body)
+            tokens, capacity = _count_context(model, body)
+            capacity = actions.context_budget(turn.runtime_config, capacity)
+            result = tokens, capacity
             if linked_responses and policy[1] not in ("assisted", "required"):
                 # The Linux handler drops the reply limit. Use the same budget for
                 # admission and generation. An uncapped reply needs the default room
-                # and gets the remaining slot.
-                tokens, capacity = result
+                # and gets the rest of the budget.
                 reserve = (actions.requested_tokens(turn.runtime_config, turn.response)
                            or max(reserve, capacity - tokens))
                 options["max_output_tokens"] = reserve
@@ -1063,12 +1074,12 @@ def order_replies(unit, link_line=None):
     if mlx:
         consume = model._stream_tokens
 
-        def stream(tokens, generation, language, context, *args, **kwargs):
+        def stream(tokens, generation, language, context, config=None, *args, **kwargs):
             nonlocal finish_reason
             # The prompt and MLX lock are ready. Check before the lazy iterator
             # runs its first inference.
             if not model._check_stop(generation, context):
-                check_mlx_context(context.input_tokens, model.gen_kwargs["max_new_tokens"])
+                check_mlx_context(config, context.input_tokens, model.gen_kwargs["max_new_tokens"])
                 reason = None
 
                 def tracked():
@@ -1084,7 +1095,7 @@ def order_replies(unit, link_line=None):
                                 while not voice_started.wait(0.05) and not cancelled():
                                     pass
 
-                yield from consume(tracked(), generation, language, context, *args, **kwargs)
+                yield from consume(tracked(), generation, language, context, config, *args, **kwargs)
                 if not context.interrupted:
                     # The runner's own limit can cut a reply that sets none.
                     finish_reason = reason
@@ -1134,6 +1145,8 @@ def order_replies(unit, link_line=None):
     if isinstance(processor, LMOutputProcessor):
         prepare, processor.process = processor.process, track(prepare_output)
     service = getattr(unit, "service", None)
+    if service is not None and link_line is not None and local:
+        service.context_limits = context_limits
     if service is not None and (link_line is not None or _checked_model(unit) is model):
         dispatch_pipeline = service.dispatch_pipeline_event
 
@@ -1185,7 +1198,7 @@ def keep_startup_voice(dispatch):
 
 # Seconds the Linux runner waits for its model server to count the request an event leads to.
 COUNT_SECONDS = 5
-# Prompt and reply together on every Mac.
+# Prompt and reply together on every Mac. A Link session can choose another budget.
 MLX_CONTEXT_TOKENS = 8192
 
 
