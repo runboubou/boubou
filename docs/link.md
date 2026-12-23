@@ -2,7 +2,7 @@
 
 A local app can use the live conversation in `boubou run <modular-model>` through two files. The app supplies instructions, context and functions. BouBou runs the model and plays speech. The app decides which actions to carry out and what to remember. For sockets, see [Realtime](../API.md#browser-realtime) and the [mapping below](#realtime-mapping). The Windows [developer command](../packaging/qwen/windows/README.md#talk-to-the-installed-runner) and [desktop app](../packaging/qwen/windows/README.md#answer-games-from-the-desktop-app) link a game the same way.
 
-Use one of the relative mailbox paths that [mailboxes.json](../src/link/mailboxes.json) lists for your app's data folder. Repeat `--game-folder <folder>` to add data folders. An added folder can use any path in that file. BouBou uses the mailbox whose `to_boubou.txt` changed most recently. Give only trusted apps access to the folder. Both files can contain private text.
+Use one of the mailbox folders that [mailboxes.json](../src/link/mailboxes.json) lists, or any folder that is passed to BouBou with `--game-folder <folder>`. BouBou looks in that folder itself and at every relative path in that file, but no deeper. Repeat the option for more folders. BouBou uses the mailbox whose `to_boubou.txt` changed most recently. Give only trusted apps access to the folder. Both files can contain private text.
 
 ## Start a conversation
 
