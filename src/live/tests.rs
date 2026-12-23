@@ -5,7 +5,7 @@ use crate::{
 };
 
 #[derive(Default)]
-struct DeviceQueue(VecDeque<i16>, Meter);
+pub(crate) struct DeviceQueue(VecDeque<i16>, Meter);
 
 impl Device for DeviceQueue {
     fn enqueue(&mut self, pcm: &[i16]) -> Result<()> {
@@ -87,7 +87,7 @@ fn interruption_drops_both_the_scheduled_audio_and_the_unscheduled_tail() {
 }
 
 /// Plays what the device holds, then leaves it dry.
-fn play(device: &mut DeviceQueue, dry_ms: usize) {
+pub(crate) fn play(device: &mut DeviceQueue, dry_ms: usize) {
     let count = device.0.drain(..).count();
     device.1.played(count, dry_ms * 24);
 }
@@ -659,12 +659,12 @@ fn a_scripted_tap_sends_nothing_and_the_next_press_starts_a_new_turn() {
 
 #[test]
 fn the_loop_traces_one_line_for_each_reply_and_none_for_the_wait_between_them() {
-    let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
-    let device = std::rc::Rc::new(std::cell::RefCell::new(DeviceQueue::default()));
-
     /// The device of the loop, which the script plays.
-    struct Shared(std::rc::Rc<std::cell::RefCell<DeviceQueue>>);
-    impl Device for Shared {
+    struct Shared<'a>(
+        std::rc::Rc<std::cell::RefCell<DeviceQueue>>,
+        &'a std::cell::Cell<bool>,
+    );
+    impl Device for Shared<'_> {
         fn enqueue(&mut self, pcm: &[i16]) -> Result<()> {
             self.0.borrow_mut().enqueue(pcm)
         }
@@ -681,53 +681,61 @@ fn the_loop_traces_one_line_for_each_reply_and_none_for_the_wait_between_them() 
             self.0.borrow().pending_samples()
         }
         fn check_error(&self) -> Result<()> {
+            ensure!(!self.1.get(), "The browser disconnected.");
             Ok(())
         }
     }
 
     let speech = || Output::Audio(vec![1; PLAYBACK_CHUNK]);
-    let mut controls = script(|pass| {
-        play(&mut device.borrow_mut(), 50);
-        let outputs = &mut log.borrow_mut().outputs;
-        match pass {
-            0 | 1 => outputs.push_back(speech()),
-            2 => outputs.extend([speech(), Output::Done]),
-            // The runner heard someone while the speaker was dry, and mutes the end of this one.
-            4 => outputs.push_back(speech()),
-            5 => outputs.push_back(Output::SpeechStarted),
-            8 => outputs.push_back(speech()),
-            // Stopping ends the reply that still plays.
-            10 => return Some(Intent::Stop),
-            _ => {}
-        }
-        None
-    });
-    let (_frames, captured) = std::sync::mpsc::channel();
-    let lines = trace::traced(|| {
-        drive(
-            Model::liquid(&mut Chat(log.clone())),
-            &mut Shared(device.clone()),
-            &captured,
-            &AtomicBool::new(false),
-            false,
-            None,
-            &mut controls,
-        )
-        .unwrap();
-    });
-    let played: Vec<_> = lines
-        .iter()
-        .filter(|line| line.starts_with("playback."))
-        .collect();
-    assert_eq!(
-        played,
-        [
-            "playback.first ",
-            "playback.reply gaps=2 gap_ms=100 longest_ms=50 low_ms=0",
-            "playback.first ",
-            "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=100",
-            "playback.first ",
-            "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=100",
-        ]
-    );
+    // A stop, and a browser that left while a reply played.
+    for leaves in [false, true] {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
+        let device = std::rc::Rc::new(std::cell::RefCell::new(DeviceQueue::default()));
+        let left = std::cell::Cell::new(false);
+        let mut controls = script(|pass| {
+            play(&mut device.borrow_mut(), 50);
+            let outputs = &mut log.borrow_mut().outputs;
+            match pass {
+                0 | 1 => outputs.push_back(speech()),
+                2 => outputs.extend([speech(), Output::Done]),
+                // The runner heard someone while the speaker was dry, and mutes the end of this one.
+                4 => outputs.push_back(speech()),
+                5 => outputs.push_back(Output::SpeechStarted),
+                8 => outputs.push_back(speech()),
+                // Either way, the reply that still plays ends.
+                10 if leaves => left.set(true),
+                10 => return Some(Intent::Stop),
+                _ => {}
+            }
+            None
+        });
+        let (_frames, captured) = std::sync::mpsc::channel();
+        let lines = trace::traced(|| {
+            let result = drive(
+                Model::liquid(&mut Chat(log.clone())),
+                &mut Shared(device.clone(), &left),
+                &captured,
+                &AtomicBool::new(false),
+                false,
+                None,
+                &mut controls,
+            );
+            assert_eq!(result.is_err(), leaves);
+        });
+        let played: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("playback."))
+            .collect();
+        assert_eq!(
+            played,
+            [
+                "playback.first ",
+                "playback.reply gaps=2 gap_ms=100 longest_ms=50 low_ms=0",
+                "playback.first ",
+                "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=100",
+                "playback.first ",
+                "playback.reply gaps=0 gap_ms=0 longest_ms=0 low_ms=100",
+            ]
+        );
+    }
 }

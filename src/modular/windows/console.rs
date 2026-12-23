@@ -101,6 +101,22 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
     voice: &mut impl Voice,
     input: &Receiver<io::Result<String>>,
     out: &mut impl Write,
+    now: impl FnMut() -> Instant,
+) -> Result<()> {
+    let result = take_turns(guest, runner, sink, voice, input, out, now);
+    // An error, such as Ctrl+C, also ends the reply that still plays.
+    let cleared = sink.clear().map_err(playback);
+    gaps::report(|| sink.take_stats());
+    result.and(cleared)
+}
+
+fn take_turns<R: Holds, S: Sink>(
+    guest: &mut impl Guest<R, S>,
+    runner: &mut R,
+    sink: &mut S,
+    voice: &mut impl Voice,
+    input: &Receiver<io::Result<String>>,
+    out: &mut impl Write,
     mut now: impl FnMut() -> Instant,
 ) -> Result<()> {
     let mut talk = Conversation::new(now());
@@ -152,7 +168,6 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
             }
             Floor::Release => {
                 voice.discard(now());
-                queue.clear(sink)?;
                 return Ok(());
             }
         }
@@ -174,10 +189,7 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
                 }
                 // The error could repeat what was typed.
                 Ok(Err(_)) => bail!("Cannot read typed input."),
-                Err(TryRecvError::Disconnected) => {
-                    gaps::report(|| sink.take_stats());
-                    return Ok(());
-                }
+                Err(TryRecvError::Disconnected) => return Ok(()),
                 Err(TryRecvError::Empty) => {}
             }
         }

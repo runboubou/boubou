@@ -313,9 +313,15 @@ fn runner_errors_end_the_conversation_unchanged() {
         .events
         .extend(reply("a", &["One"], &[1; 10]).into_iter().take(3));
     runner.events.push_back(Err("The T1 runner stopped."));
-    let (result, out) = talk(&mut runner, &mut instant(), &typed(&["private-typed-text"]));
-    assert_eq!(result.unwrap_err().to_string(), "The T1 runner stopped.");
-    assert_eq!(out, "One");
+    let mut sink = instant();
+    let lines = crate::trace::traced(|| {
+        let (result, out) = talk(&mut runner, &mut sink, &typed(&["private-typed-text"]));
+        assert_eq!(result.unwrap_err().to_string(), "The T1 runner stopped.");
+        assert_eq!(out, "One");
+    });
+    // The reply it cut off still gets its line.
+    let last = lines.last().unwrap();
+    assert!(last.starts_with("playback.reply gaps=0 "), "{lines:?}");
 }
 
 #[test]

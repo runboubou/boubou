@@ -394,13 +394,40 @@ pub(super) fn converse(
 /// The shared live loop. It never touches the terminal: `controls` supplies every intent, and
 /// `stopped` ends it from anywhere.
 pub(crate) fn drive(
-    mut model: Model<'_>,
+    model: Model<'_>,
     audio: &mut dyn Device,
     captured: &Receiver<CaptureFrame>,
     stopped: &AtomicBool,
     manual: bool,
     mut owner: Option<&mut Game>,
     controls: &mut dyn Controls,
+) -> Result<()> {
+    let mut panel = Panel::new(manual);
+    let game = owner.as_deref_mut();
+    let result = take_turns(
+        model, audio, captured, stopped, manual, game, controls, &mut panel,
+    );
+    // An error, such as a browser that left, also ends the reply that still plays.
+    let cleared = audio.clear();
+    gaps::report(|| audio.take_stats());
+    result.and(cleared)?;
+    if let Some(game) = owner {
+        game.finish(None);
+    }
+    Ok(())
+}
+
+/// Runs the loop until it is stopped or fails. `drive` clears the audio.
+#[allow(clippy::too_many_arguments)]
+fn take_turns(
+    mut model: Model<'_>,
+    audio: &mut dyn Device,
+    captured: &Receiver<CaptureFrame>,
+    stopped: &AtomicBool,
+    manual: bool,
+    owner: Option<&mut Game>,
+    controls: &mut dyn Controls,
+    panel: &mut Panel,
 ) -> Result<()> {
     struct StopWriting<'a>(Option<&'a mut Game>);
 
@@ -412,7 +439,6 @@ pub(crate) fn drive(
         }
     }
 
-    let mut panel = Panel::new(manual);
     panel.note(Note::Intro);
     let mut input = Input::new(manual);
     let mut listening = Some(Instant::now());
@@ -422,7 +448,7 @@ pub(crate) fn drive(
         Model::Modular(..) => "Qwen",
     };
     // Join before the panel can block on stderr during error cleanup.
-    let mut writing = StopWriting(owner.as_deref_mut());
+    let mut writing = StopWriting(owner);
     let mut game = writing.0.as_deref_mut();
     while !stopped.load(Ordering::SeqCst) {
         audio.check_error()?;
@@ -435,7 +461,7 @@ pub(crate) fn drive(
                 Model::Liquid(..) => None,
             };
             let held = matches!(input, Input::Manual(Some(_)));
-            if game.tick(talk, manual, held, &mut speaker, audio, &mut panel, stopped)? {
+            if game.tick(talk, manual, held, &mut speaker, audio, panel, stopped)? {
                 // Frames queued before this handoff must not reach the next conversation.
                 if listening.is_some() {
                     listening = Some(Instant::now());
@@ -453,7 +479,7 @@ pub(crate) fn drive(
         }
         let linked = game.as_ref().is_some_and(|game| game.linked());
         let configuring = game.as_deref().is_some_and(Game::configuring);
-        if let Some(intent) = controls.next(&mut panel)? {
+        if let Some(intent) = controls.next(panel)? {
             match intent {
                 Intent::Stop => {
                     stopped.store(true, Ordering::SeqCst);
@@ -465,7 +491,7 @@ pub(crate) fn drive(
                         "pause.key",
                         format_args!("queued_samples={}", audio.pending_samples()),
                     );
-                    speaker.clear(audio, &mut panel)?;
+                    speaker.clear(audio, panel)?;
                     model.pause()?;
                     input = Input::new(manual);
                     trace("pause.latched", format_args!(""));
@@ -490,15 +516,7 @@ pub(crate) fn drive(
                         {
                             game.speech(now, session)?;
                         }
-                        push_to_talk(
-                            key,
-                            now,
-                            &mut input,
-                            &mut model,
-                            &mut speaker,
-                            audio,
-                            &mut panel,
-                        )?;
+                        push_to_talk(key, now, &mut input, &mut model, &mut speaker, audio, panel)?;
                     }
                 }
                 Intent::Pause => {}
@@ -511,14 +529,14 @@ pub(crate) fn drive(
                     if listening.is_some_and(|t| frame.captured_at >= t) =>
                 {
                     panel.mic(&frame.samples);
-                    input.frame(frame, &mut panel)?
+                    input.frame(frame, panel)?
                 }
                 Ok(CaptureFrame::Samples(_)) => None,
                 Ok(CaptureFrame::Discontinuity) => {
                     let ended = input.device_changed();
                     model.end_at_device_change(ended)?;
                     if ended {
-                        model.turn_ended(!speaker.playing(audio), &mut panel)?;
+                        model.turn_ended(!speaker.playing(audio), panel)?;
                         if let Some(game) = &mut game {
                             game.spoken(Instant::now());
                         }
@@ -537,12 +555,12 @@ pub(crate) fn drive(
                 continue;
             }
             if matches!(segment, Some(Segment::Start(_))) {
-                begin_turn(&mut model, &mut speaker, audio, &mut panel)?;
+                begin_turn(&mut model, &mut speaker, audio, panel)?;
             }
             let end = matches!(segment, Some(Segment::End(_)));
             model.capture(segment)?;
             if end {
-                model.turn_ended(!speaker.playing(audio), &mut panel)?;
+                model.turn_ended(!speaker.playing(audio), panel)?;
                 if let Some(game) = &mut game {
                     game.spoken(Instant::now());
                 }
@@ -562,9 +580,7 @@ pub(crate) fn drive(
                 Output::Heard(text) => panel.heard(&text),
                 Output::Text(text) => panel.reply(label, &text),
                 Output::Audio(pcm) => speaker.push(pcm),
-                Output::SpeechStarted if speaker.playing(audio) => {
-                    speaker.clear(audio, &mut panel)?
-                }
+                Output::SpeechStarted if speaker.playing(audio) => speaker.clear(audio, panel)?,
                 Output::Done => {
                     panel.reply_done();
                     speaker.finish();
@@ -573,15 +589,9 @@ pub(crate) fn drive(
                 Output::SpeechStarted | Output::Interrupted => speaker.finish(),
             }
         }
-        speaker.refill(audio, &mut panel, Instant::now())?;
-        model.submit(!input.active(), !speaker.playing(audio), &mut panel)?;
+        speaker.refill(audio, panel, Instant::now())?;
+        model.submit(!input.active(), !speaker.playing(audio), panel)?;
         panel.tick(audio.pending_samples());
-    }
-    drop(writing);
-    audio.clear()?;
-    gaps::report(|| audio.take_stats());
-    if let Some(game) = owner {
-        game.finish(None);
     }
     Ok(())
 }
@@ -644,4 +654,4 @@ fn begin_turn(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

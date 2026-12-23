@@ -4162,7 +4162,7 @@ fn live_stop_joins_the_writer_before_clearing_audio() {
         );
         assert_eq!(stopped.load(Ordering::SeqCst), !fail_check);
         assert_eq!(controls.calls, usize::from(!external && !fail_check));
-        assert_eq!(audio.clears, usize::from(!fail_check));
+        assert_eq!(audio.clears, 1);
         if let Some(failure) = failure {
             let expected = match failure {
                 Failure::Check => "test audio check failed",
