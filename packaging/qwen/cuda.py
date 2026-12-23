@@ -421,6 +421,14 @@ def parakeet_folder(root):
         yield work
 
 
+def give_back_load_memory():
+    """Return the more than 2 GiB that a finished Parakeet load freed, but glibc would keep, to the system."""
+    # Lower malloc thresholds do so too, but make recognition about 1.5 times as slow.
+    # Other C libraries lack this call.
+    with suppress(AttributeError):
+        ctypes.CDLL(None).malloc_trim(0)
+
+
 @contextmanager
 def parakeet_in_cache(root):
     """Make the pinned Parakeet loader unpack its weights in a parakeet_folder."""
@@ -489,10 +497,7 @@ def serve_transcription(cache, relative):
                     finally:
                         tempfile.tempdir = previous_tempdir
 
-            # The load frees about 2.4 GiB that glibc would keep. Other C libraries lack this call.
-            # Lower malloc thresholds free it too, but make recognition about 1.5 times as slow.
-            with suppress(AttributeError):
-                ctypes.CDLL(None).malloc_trim(0)
+            give_back_load_memory()
 
             def recognize(samples, left):
                 texts = []
