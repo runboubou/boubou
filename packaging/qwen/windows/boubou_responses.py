@@ -4,22 +4,16 @@ import json
 import re
 from contextlib import contextmanager
 from functools import partial
-from itertools import islice
 from types import FunctionType
 
 from boubou_actions import (
     _check_tool, _checked_stream, _decimal, _mark_cut, _speech_deltas, _unique_fields, _validate_parameters,
-    context_budget, follow_connection,
+    context_budget, follow_connection, speech_pieces, whole_sentences,
 )
 
 
 # On cards older than RTX 30, the driver compiles GPU code during the first request.
 _WARMUP_TIMEOUT = 300
-_SPOKEN_SENTENCES = 2
-_SPOKEN_CHARACTERS = 160
-_TOO_LONG = "The reply is too long to read aloud."
-_SENTENCE_END = re.compile(r"""([.!?。！？…]+)["')\]}]*""")
-_PREFIX = re.compile(r"\b(?:mr|mrs|ms|dr|prof|st|e\.g|i\.e)$", re.IGNORECASE)
 
 
 def _output_limit(turn, options, room=None):
@@ -41,34 +35,10 @@ def _output_limit(turn, options, room=None):
     return max(limit, room) if requested == "inf" else limit
 
 
-def _sentences(text, complete):
-    """Split cleaned T1 speech at stable boundaries, keeping the last fragment until item end."""
-    start = 0
-    for stop in _SENTENCE_END.finditer(text):
-        end = stop.end()
-        if end == len(text):
-            if not complete:  # More punctuation or a closing quote may follow.
-                break
-        elif stop[1] == ".":
-            if not text[end].isspace():  # Decimals and internal periods.
-                continue
-            # Punkt can reclassify a title as the next word streams in. Its
-            # news abbreviations also hide ordinary sentence ends like "ill."
-            before, after = text[start:stop.start()], text[end:].lstrip()
-            if _PREFIX.search(before):
-                continue
-            if re.search(r"\bNo$", before, re.IGNORECASE) and (not after or after[0].isdigit()):
-                continue
-            if re.search(r"\b(?:[A-Za-z]\.)+[A-Za-z]$", before) and (not after or after[0].islower()):
-                continue
-        elif stop[1] in ("…", "...") and not text[end:].lstrip().lstrip("'\"([")[:1].isupper():
-            continue
-        elif stop[1] == "?" and not (text[end].isspace() or text[end].isupper()):
-            continue
-        yield text[start:end].strip(), True
-        start = end
-    if complete and (tail := text[start:].strip()):
-        yield tail, False
+def _sentences(text, complete=False):
+    """The pieces of a reply that can be spoken now, and the rest."""
+    *ready, rest = speech_pieces(text, complete) or [""]
+    return ready, rest + text[len(text.rstrip()):]
 
 
 def _spoken_message(message, text):
@@ -118,71 +88,67 @@ def _speech_items(events):
 
 
 def _spoken_events(events):
-    """Keep the per-reply allowance across messages and validate the rest of the stream."""
+    """Speak whole sentences as they arrive, and give history the same words."""
     from speech_to_speech.LLM.base_openai_compatible_language_model import (
         AssistantMessage, ProviderResponseEnd, TextDelta, ToolCall,
     )
     from speech_to_speech.LLM.utils import remove_markdown, remove_unspeechable
 
-    pending = ""  # None when no further speech can fit.
-    spoken = []
-    deferred = []
-    saved = 0
+    pending = ""
+    tail = ""  # Ends no sentence, so it waits until the reply turns out not to be cut off there.
+    spoken = []  # What the current message says, including its tail.
     omitted = set()
 
-    def admit(complete):
-        nonlocal pending
-        if not pending:
-            return
-        # Clean the original item each time. A partial Markdown delimiter
-        # can disappear and change the word after a period, as in "No. **3**".
-        clean = remove_markdown(pending).lstrip()
-        if complete:
-            pending = ""
-        elif marker := re.search(r"`|(?<!\w)[*_](?!\s)|[+-]$", clean):
-            clean = clean[:marker.start()]
-        # Skip sentences already streamed from this item.
-        for sentence, punctuated in islice(_sentences(clean, complete), len(spoken) - saved, None):
-            if len(" ".join([*spoken, sentence])) > _SPOKEN_CHARACTERS:
-                if not spoken:
-                    spoken.append(_TOO_LONG)
-                    deferred.append(TextDelta(text=_TOO_LONG))
-                pending = None
-                return
-            spoken.append(sentence)
-            if deferred or not punctuated:
-                deferred.append(TextDelta(text=sentence))
-            else:
-                yield TextDelta(text=sentence)
-            if len(spoken) == _SPOKEN_SENTENCES:
-                pending = None
-                return
+    def clean(text):
+        cleaned = remove_markdown(text).strip()
+        if "**" in cleaned:  # The reply can be cut off before its bold text closes.
+            closed = remove_markdown(text.rstrip() + "**").strip()
+            if not closed.endswith("**"):
+                return closed
+        return cleaned
+
+    def speak(pieces):
+        for text in filter(None, map(clean, pieces)):
+            spoken.append(text)
+            yield TextDelta(text=text)
 
     for event in events:
         if isinstance(event, TextDelta):
-            # Keep cancellation observable even while discarding the tail.
-            yield TextDelta(text="")
-            if pending is not None:
-                pending += remove_unspeechable(event.text)
-                yield from admit(False)
+            # Keep cancellation observable while a sentence is incomplete.
+            # A later message shows that the earlier one was not cut off.
+            yield TextDelta(text=clean(tail))
+            tail = ""
+            ready, pending = _sentences(pending + remove_unspeechable(event.text))
+            yield from speak(ready)
             continue
+        ended = isinstance(event, ProviderResponseEnd)
+        cut = ended and event.status == "incomplete"
         # _iter_stream_events only releases calls after successful validation.
         # Their provisional history must already include the accepted speech.
-        confirmed = isinstance(event, ToolCall) or (
-            isinstance(event, ProviderResponseEnd) and event.status == "completed"
-        )
-        if isinstance(event, AssistantMessage) or confirmed:
-            yield from admit(True)
-            if len(spoken) > saved:
-                yield _spoken_message(None if confirmed else event, " ".join(spoken[saved:]))
-                saved = len(spoken)
+        confirmed = isinstance(event, ToolCall) or (ended and event.status == "completed")
+        if isinstance(event, AssistantMessage) or confirmed or cut:
+            if pending:
+                ready, tail = _sentences(pending, complete=True)
+                pending = ""
+                yield from speak(ready)
+                if whole_sentences(tail) == tail.strip():
+                    yield from speak([tail])
+                    tail = ""
+                elif text := clean(tail):
+                    spoken.append(text)
+            if cut:
+                yield TextDelta(text=clean(whole_sentences(tail)))
+            elif spoken:
+                yield _spoken_message(None if confirmed else event, " ".join(spoken))
+                spoken.clear()
             elif not confirmed:
                 omitted.add(event.id)
-            if not confirmed:
+            if isinstance(event, AssistantMessage):
                 continue
-            yield from deferred
-            deferred.clear()
-        if isinstance(event, ProviderResponseEnd) and event.history_item_order:
+            if confirmed:
+                yield TextDelta(text=clean(tail))
+            tail = ""
+        if ended and event.history_item_order:
             event.history_item_order = [i for i in event.history_item_order if i not in omitted]
         yield event
 

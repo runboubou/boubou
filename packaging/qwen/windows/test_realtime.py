@@ -26,8 +26,8 @@ PRIVATE = Path(sys.executable).with_name("python311._pth").is_file()
 # Leave room for cleanup inside run_case's 180-second subprocess deadline.
 STARTUP_TIMEOUT = 150
 LITERAL_READING = "Keep [/red] and [bold as written."
-RAW_REPLY = f"**Look up.** {LITERAL_READING} Never read this."
-SPOKEN_REPLY = f"Look up. {LITERAL_READING}"
+RAW_REPLY = f"**Look up.** {LITERAL_READING} Then come back."
+SPOKEN_REPLY = f"Look up. {LITERAL_READING} Then come back."
 EXACT = "  Réponds en français, texte brut.\n"
 LINK_READING = "private-fixture. One more. " + "Read this aloud. " * 10
 
@@ -609,7 +609,7 @@ def exercise(case, port):
         else:
             check_service(case, options)
             if case == "service":
-                assert readings == ["Look up.", LITERAL_READING, LINK_READING]
+                assert readings == [f"Look up. {LITERAL_READING}", "Then come back.", LINK_READING]
         with check.assertRaisesRegex(RuntimeError, "fresh runner"), boubou_realtime.application(**options):
             raise AssertionError("Reused the interpreter")
         assert process.poll() == 0

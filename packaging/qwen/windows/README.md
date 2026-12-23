@@ -701,13 +701,13 @@ request that does not fit together with this limit, or with the default for
 follows the [same rules](../../../API.md#realtime-context-limit) with a default
 of 256 tokens.
 
-T1 speaks up to two whole sentences and 160 Unicode code points per model
-reply, including the space between sentences. It streams the first sentence
-once its boundary is clear and accepts a short final line without punctuation.
-It drops a second sentence that would exceed the limit. If the first is too
-long, a successful reply says “The reply is too long to read aloud.”
-Captions and history match the spoken text. English punctuation rules can
-misread ambiguous abbreviations. These limits await hardware and play tests.
+T1 speaks a whole reply, split into sentences like on macOS and Linux. Each
+one is spoken as soon as it is complete. Captions and history match the spoken
+text. A reply that reaches its token limit speaks the whole sentences so far,
+leaves out the unfinished one and ends as `incomplete`. It also leaves out a
+last sentence like “It costs $3.”, because the number could go on. For short
+replies, ask for them in the instructions. The default of 128 tokens can be
+longer than two sentences.
 
 The handler checks the full response, counts all tokens and keeps tool
 arguments intact. `boubou.link.speak` reads the supplied line verbatim.

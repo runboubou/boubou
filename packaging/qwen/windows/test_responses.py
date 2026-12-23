@@ -485,33 +485,28 @@ class ResponsesTest(unittest.TestCase):
                 self.fail("Started without the tool validator")
         self.assertFalse(self.http.requests)
 
-    def test_speech_counts_whole_clean_sentences_and_unicode(self):
-        notice = "The reply is too long to read aloud."
-        wide = "𐐀雪" * 79
+    def test_every_sentence_is_spoken_and_stored(self):
+        # 300 code points each.
+        english, chinese = "We sat by the river and " * 12 + "then we ate.", "雪" * 299 + "。"
+        self.assertEqual((len(english), len(chinese)), (300, 300))
         with self.handler() as model:
             for raw, expected in (
                 ("  Right here  ", ["Right here"]),
-                ("First! Second line", ["First!", "Second line"]),
-                ("I need **one. Two. Three.** Fourth.", ["I need one.", "Two."]),
-                ("Dr. Lee said “It costs 3.14.” Then left. Later.", ['Dr. Lee said "It costs 3.14."', "Then left."]),
-                ("He went to St. Louis. I stayed. Later.", ["He went to St. Louis.", "I stayed."]),
-                ("Really?! OK. Not now.", ["Really?!", "OK."]),
-                ("I feel ill. Help me. Call now.", ["I feel ill.", "Help me."]),
-                ("Try plan B. Hurry. Run.", ["Try plan B.", "Hurry."]),
-                ("Wait until 2 p.m. The clinic opens then. Hurry.", ["Wait until 2 p.m.", "The clinic opens then."]),
-                ("The U.S. team won. More soon. Last.", ["The U.S. team won.", "More soon."]),
-                ("Room No. 3 is free. Go. Now.", ["Room No. 3 is free.", "Go."]),
-                ("Room No. **3** is free. Go. Now.", ["Room No. 3 is free.", "Go."]),
-                ("The U.S. _team_ won. More soon. Last.", ["The U.S. team won.", "More soon."]),
-                ("Wait… “Go!” He ran.", ["Wait…", '"Go!"']),
-                ("Hello.\u3000World.\u3000Beyond.", ["Hello.", "World."]),
-                ("雪。光！星？", ["雪。", "光！"]),
-                ("**" + wide + "a.** Done.", [wide + "a."]),
-                (wide + "ab", [wide + "ab"]),
-                (wide + "ab. Short.", [notice]),
-                ("雪" * 500, [notice]),
-                ("Yes.\n\t" + "é" * 154 + "! No.", ["Yes.", "é" * 154 + "!"]),
-                ("Yes. " + "é" * 155 + "! No.", ["Yes."]),
+                ("The gate is open. The sky is clear. We can go now.",
+                 ["The gate is open.", "The sky is clear.", "We can go now."]),
+                ("Okay. I will open the door. Then we go in.", ["Okay. I will open the door.", "Then we go in."]),
+                ("你好。请开门！真的吗？好的。", ["你好。请开门！", "真的吗？", "好的。"]),
+                ("1. Yes. 2. No. 3. Maybe so.", ["1. Yes. 2. No. 3. Maybe so."]),
+                ("I need **one. Two. Three.** Then we can go.", ["I need one. Two. Three.", "Then we can go."]),
+                ("Room No. **3** is free. The _team_ is there", ["Room No. 3 is free.", "The team is there"]),
+                ("Things to buy:\n- Milk and eggs.\n- Bread and butter", ["Things to buy:\nMilk and eggs.",
+                                                                       "Bread and butter"]),
+                ("Yes.\n#2 is free.", ["Yes.\n#2 is free."]),
+                ("The gate is open. It costs $3.", ["The gate is open.", "It costs $3."]),
+                ("Type `2 ** 3` in here.", ["Type 2 ** 3 in here."]),
+                ("Okay. " + "é" * 160 + " is long.", ["Okay. " + "é" * 160 + " is long."]),
+                (english + " Then we slept well.", [english, "Then we slept well."]),
+                (chinese + "然后回家。", [chinese, "然后回家。"]),
             ):
                 for parts in ((raw,), tuple(raw)):
                     with self.subTest(raw=raw[:12], deltas=len(parts)):
@@ -519,6 +514,7 @@ class ResponsesTest(unittest.TestCase):
                         *chunks, usage, end = model.process(turn(output_modalities=["audio"]))
                         self.assertEqual([c.text for c in chunks], expected)
                         self.assertEqual((usage.input_tokens, usage.output_tokens), (20, 8))
+                        self.assertEqual(end.status, "completed")
                         self.assertTrue(end.history.complete)
                         saved, = end.history.items
                         heard = " ".join(expected)
@@ -528,27 +524,17 @@ class ResponsesTest(unittest.TestCase):
 
     def test_first_sentence_streams_before_the_rest_of_the_response(self):
         with self.handler() as model:
-            self.http.mode = (deltas("**Look", " up.", "** The s"),
-                              deltas("ky is clear. Never read this.") + terminal())
+            self.http.mode = (deltas("**Look up", " there.", "** The s"),
+                              deltas("ky is clear.") + terminal())
             reply = model.process(turn(output_modalities=["audio"]))
             first = next(reply)
             self.http.resume.set()
             second, usage, end = reply
             self.assertTrue(self.http.unbuffered)
-            self.assertEqual((first.text, second.text), ("Look up.", "The sky is clear."))
+            self.assertEqual((first.text, second.text), ("Look up there.", "The sky is clear."))
             self.assertEqual(usage.output_tokens, 8)
-            self.assertEqual(end.history.items[0].content[0].text, "Look up. The sky is clear.")
+            self.assertEqual(end.history.items[0].content[0].text, "Look up there. The sky is clear.")
             self.assertEqual(len(self.http.requests), 2)
-
-    def test_partial_markdown_does_not_shorten_the_next_sentence(self):
-        # A trailing # looks like a heading until the number arrives.
-        with self.handler() as model:
-            for second, expected in (("#2 is free.", ["Yes.", "#2 is free."]), ("#2" + "é" * 153 + ".", ["Yes."])):
-                raw = "Yes.\n" + second
-                self.http.mode = deltas("Yes.\n#", second[1:]) + completed_calls(message(raw))
-                *chunks, _, end = model.process(turn(output_modalities=["audio"]))
-                self.assertEqual([c.text for c in chunks], expected)
-                self.assertEqual(end.history.items[0].content[0].text, " ".join(expected))
 
     def test_text_and_isolated_memory_keep_the_original_deltas(self):
         parts = ("**One. Two. Three.**\n", "雪🍎" * 100)
@@ -567,8 +553,8 @@ class ResponsesTest(unittest.TestCase):
     def test_speech_and_late_tools_survive_the_next_request(self):
         from openai.types.realtime.conversation_item import RealtimeConversationItemFunctionCallOutput
 
-        raw = "**Look up.** The sky is clear. Never read this."
-        heard = "Look up. The sky is clear."
+        raw = "**Look up there.** The sky is clear."
+        heard = "Look up there. The sky is clear."
         first = dict(CALL, arguments=' { "label": "' + "雪🍎" * 100 + '" } ')
         second = dict(CALL, id="fc_b", call_id="call_b", arguments='{"label":"red"}')
         counts = {"input_tokens": 130, "output_tokens": 255}
@@ -582,7 +568,7 @@ class ResponsesTest(unittest.TestCase):
             )
             request = turn(output_modalities=["audio"], tools=[TOOL])
             one, two, b, a, usage, end = model.process(request)
-            self.assertEqual((one.text, two.text), ("Look up.", "The sky is clear."))
+            self.assertEqual((one.text, two.text), ("Look up there.", "The sky is clear."))
             self.assertEqual((usage.input_tokens, usage.output_tokens), (130, 255))
             self.assertEqual(self.http.requests[-1][2]["max_output_tokens"], 256)
             self.assertTrue(end.history.complete)
@@ -610,13 +596,13 @@ class ResponsesTest(unittest.TestCase):
             self.assertEqual((ra["call_id"], rb["call_id"]), ("call_a", "call_b"))
             self.assertEqual(len(self.http.requests), 3)
 
-    def test_speech_budget_spans_messages_and_preserves_tool_positions(self):
+    def test_speech_spans_messages_and_preserves_tool_positions(self):
         from openai.types.realtime.conversation_item import RealtimeConversationItemFunctionCallOutput
 
         with self.handler() as model:
             for middle in ([], [CALL]):
                 with self.subTest(tool=bool(middle)):
-                    items = [message("Red."), *middle, dict(message("Green."), id="msg_b"),
+                    items = [message("Red."), *middle, dict(message("Green"), id="msg_b"),
                              dict(message("Blue."), id="msg_c")]
                     self.http.mode = b"".join(
                         (deltas(item["content"][0]["text"]) if item["type"] == "message" else b"")
@@ -624,7 +610,7 @@ class ResponsesTest(unittest.TestCase):
                     ) + terminal(output=items)
                     request = turn(output_modalities=["audio"], tools=[TOOL])
                     *chunks, _, end = model.process(request)
-                    self.assertEqual([c.text for c in chunks if c.text], ["Red.", "Green."])
+                    self.assertEqual([c.text for c in chunks if c.text], ["Red.", "Green", "Blue."])
                     end.history.write(end.response_key)
                     end.history.clean_up(end.response_key)
                     chat = request.runtime_config.chat
@@ -641,13 +627,14 @@ class ResponsesTest(unittest.TestCase):
                     if middle:
                         result = sent.pop(2)
                         self.assertEqual((result["type"], result["call_id"]), ("function_call_output", "call_a"))
-                    self.assertEqual(sent, items[:-1])
+                    self.assertEqual(sent, items)
 
     def test_overlapping_speech_uses_each_message_once_in_the_next_request(self):
         from openai.types.realtime.conversation_item import RealtimeConversationItemFunctionCallOutput
 
         with self.handler() as model:
-            for second, expected in (("Green. Blue.", ["Red.", "Green."]), ("雪" * 160 + ".", ["Red."])):
+            for second, expected in (("Green is good. Blue is too.", ["Red.", "Green is good.", "Blue is too."]),
+                                     ("雪" * 160 + ".", ["Red.", "雪" * 160 + "."])):
                 items = [message("Red."), CALL, dict(message(second), id="msg_b")]
 
                 def delta(index, text):
@@ -679,7 +666,7 @@ class ResponsesTest(unittest.TestCase):
                         first, call, result, *rest = self.http.requests[-1][2]["input"][1:]
                         self.assertEqual((first, call), (items[0], CALL))
                         self.assertEqual((result["type"], result["call_id"]), ("function_call_output", "call_a"))
-                        self.assertEqual(rest, [dict(message(s), id="msg_b") for s in expected[1:]])
+                        self.assertEqual(rest, [items[2]])
 
     def test_unclosed_overlapping_speech_does_not_release_a_call(self):
         items = [message("Red."), CALL, dict(message("Green."), id="msg_b")]
@@ -698,15 +685,23 @@ class ResponsesTest(unittest.TestCase):
         from speech_to_speech.pipeline.messages import LLMResponseChunk
 
         with self.handler() as model:
-            for raw, expected in (
-                ("First. Second! Third.", ["First.", "Second!"]),
-                ("First. unfinished", ["First."]),
-                ("雪" * 200 + ". Later.", []),
+            # What is heard at once, and what a token limit adds once it has cut the reply.
+            for raw, expected, rest in (
+                ("One is here. Two is here! Three is here. Fo", ["One is here.", "Two is here!", "Three is here."], []),
+                ("One is here. Two is here.", ["One is here."], ["Two is here."]),
+                ("One is here. Yes. No! Two is not", ["One is here."], ["Yes. No!"]),
+                ("One is here. Ask Dr.", ["One is here."], []),
+                ("One is here. It costs $3.", ["One is here."], []),
+                ("One is here. **Yes. No! Two", ["One is here."], ["Yes. No!"]),
+                ("雪。雪。雪", [], ["雪。雪。"]),
+                ("雪" * 300, [], []),
             ):
                 for tail, incomplete in (
                     (ITEM + COMPLETE + DONE, True),  # Exhausted the requested eight tokens.
                     (ITEM + terminal("incomplete", incomplete_details={"reason": "max_output_tokens"},
                                      usage=USAGE), True),
+                    (event("response.output_item.done", output_index=0, item=message(raw))
+                     + terminal("incomplete", incomplete_details={"reason": "max_output_tokens"}), True),
                     (ITEM + terminal(output=[CALL], usage={"output_tokens": 0}), False),
                     (ITEM + terminal("failed"), False),
                     (ITEM + COMPLETE + terminal("failed"), False),
@@ -719,29 +714,30 @@ class ResponsesTest(unittest.TestCase):
                                        max_output_tokens=8 if incomplete else 256)
                         chunks = self.assert_no_call(model, request, incomplete=incomplete)
                         texts = [c.text for c in chunks if isinstance(c, LLMResponseChunk)]
-                        self.assertEqual(texts, expected if expected or incomplete else [PROVIDER_FAILURE_FALLBACK])
                         if incomplete:
-                            self.assertEqual(chunks[-1].output_tokens, 8)
+                            self.assertEqual(texts, expected + rest)
+                        else:
+                            self.assertEqual(texts, expected or [PROVIDER_FAILURE_FALLBACK])
 
             # Even a complete-looking reply and call can precede a broken HTTP end.
-            raw = "First. unfinished"
+            raw = "One is here. Unfinished"
             self.http.mode = deltas(raw) + completed_calls(message(raw), CALL) + DONE
             self.http.cut = True
             chunks = self.assert_no_call(model, turn(output_modalities=["audio"], tools=[TOOL]))
-            self.assertEqual([c.text for c in chunks], ["First."])
+            self.assertEqual([c.text for c in chunks], ["One is here."])
 
-    def test_cancellation_after_two_sentences_releases_no_late_call(self):
+    def test_cancellation_stops_the_rest_and_releases_no_late_call(self):
         from speech_to_speech.pipeline.cancel_scope import CancelScope
 
         scope = CancelScope()
         with self.handler(cancel_scope=scope) as model:
-            self.http.mode = (deltas("First. Second. Third") + ITEM, deltas(" sentence.") + COMPLETE)
+            self.http.mode = (deltas("One is here. Two is here. Three is here. Four is") + ITEM,
+                              deltas(" here. Five is here.") + COMPLETE)
             reply = model.process(turn(output_modalities=["audio"], tools=[TOOL]))
-            self.assertEqual((next(reply).text, next(reply).text), ("First.", "Second."))
+            self.assertEqual([next(reply).text for _ in range(3)], ["One is here.", "Two is here.", "Three is here."])
             scope.cancel()
             self.http.resume.set()
             end, = reply
-            self.assertTrue(self.http.unbuffered)
             self.assertTrue(scope.is_stale(end.cancel_generation))
             self.assertFalse(end.history.items)
             scope.new_response()
