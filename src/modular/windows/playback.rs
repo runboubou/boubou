@@ -3,7 +3,7 @@
 //! SRC_DEFAULT_QUALITY, so the audio engine converts the rate and channels to the
 //! endpoint's mix format. The session volume and the default device stay unchanged.
 
-use crate::gaps::Meter;
+use crate::gaps::{Meter, fade};
 use std::collections::{TryReserveError, VecDeque};
 #[cfg(windows)]
 use {
@@ -54,6 +54,8 @@ impl std::error::Error for PlaybackError {}
 /// allocates while holding the lock.
 struct Queue {
     samples: VecDeque<i16>,
+    /// How many of them still fade out a stopped reply.
+    fading: usize,
     /// It cannot know when WASAPI got audio too late: cpal 0.18.2 does not report that.
     meter: Meter,
 }
@@ -64,6 +66,7 @@ impl Queue {
         samples.try_reserve_exact(MAX_QUEUED)?;
         Ok(Self {
             samples,
+            fading: 0,
             meter: Meter::default(),
         })
     }
@@ -79,14 +82,16 @@ impl Queue {
     }
 
     fn clear(&mut self) {
-        self.samples.clear();
+        self.fading = fade(&mut self.samples);
         self.meter.clear();
     }
 
     /// Fills a device buffer, padding with silence once speech runs out.
     fn fill(&mut self, pcm: &mut [i16]) {
         let speech = pcm.len().min(self.samples.len());
-        self.meter.played(speech, pcm.len() - speech);
+        let fading = speech.min(self.fading);
+        self.fading -= fading;
+        self.meter.played(speech - fading, pcm.len() - speech);
         for sample in pcm {
             *sample = self.samples.pop_front().unwrap_or(0);
         }
@@ -170,7 +175,7 @@ impl Speaker {
         self.lock().ok()?.meter.take()
     }
 
-    /// Discards queued speech that has not reached the device.
+    /// Discards queued speech that has not reached the device, but for a short fade.
     pub(in crate::windows) fn clear(&mut self) -> Result<(), PlaybackError> {
         self.lock()?.clear();
         Ok(())
@@ -178,7 +183,8 @@ impl Speaker {
 
     /// Samples waiting for the device, excluding its current buffer.
     pub(in crate::windows) fn pending_samples(&self) -> Result<usize, PlaybackError> {
-        Ok(self.lock()?.samples.len())
+        let queue = self.lock()?;
+        Ok(queue.samples.len() - queue.fading)
     }
 
     /// The session checks this while it waits, since a lost stream stops calling back.
@@ -211,6 +217,39 @@ mod tests {
         queue.fill(&mut device);
         assert_eq!(device, [4, 0, 0]);
         assert!(queue.samples.is_empty());
+    }
+
+    #[test]
+    fn a_stop_fades_out_and_leaves_the_next_reply_whole() {
+        let mut queue = Queue::new().unwrap();
+        queue.push(&[1_000; 4_800]).unwrap();
+        queue.fill(&mut [0; 480]);
+        queue.clear();
+        assert_eq!(queue.samples.len(), 240);
+        assert_eq!(queue.fading, 240, "none of it waits to be played");
+        // The next reply is there before the fade has played.
+        let mut device = [9; 100];
+        queue.fill(&mut device);
+        assert!(device.is_sorted_by(|a, b| a >= b) && device[0] > 990);
+        queue.push(&[7; 100]).unwrap();
+        assert_eq!(queue.samples.len() - queue.fading, 100);
+        let mut device = [9; 480];
+        queue.fill(&mut device[..140]);
+        let stats = std::iter::from_fn(|| queue.meter.take());
+        assert_eq!(stats.count(), 2, "only the stopped reply has played");
+        queue.fill(&mut device[140..]);
+        assert!(device[..140].is_sorted_by(|a, b| a >= b));
+        assert_eq!(
+            device[139..],
+            [vec![0], vec![7; 100], vec![0; 240]].concat()
+        );
+        assert_eq!((queue.samples.len(), queue.fading), (0, 0));
+        queue.meter.finish();
+        let stats: Vec<_> = std::iter::from_fn(|| queue.meter.take()).collect();
+        let Stats::Reply(next) = stats[1] else {
+            panic!("the next reply has ended");
+        };
+        assert_eq!((stats.len(), next.gaps, next.low), (2, 0, 100));
     }
 
     #[test]

@@ -106,6 +106,18 @@ impl std::fmt::Display for Reply {
     }
 }
 
+/// Cuts a player's queue to a fade of 10 ms, so that a stop does not click. The fade belongs to
+/// no reply. Returns its length.
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn fade(queue: &mut VecDeque<i16>) -> usize {
+    queue.truncate(10 * MS);
+    let length = queue.len();
+    for (left, sample) in (0..length).rev().zip(queue) {
+        *sample = (i32::from(*sample) * left as i32 / length as i32) as i16;
+    }
+    length
+}
+
 /// Follows the replies in a player's queue. The session adds and removes them. An audio callback
 /// only updates counts.
 pub(crate) struct Meter {
@@ -280,6 +292,20 @@ mod tests {
                 Stats::Reply(reply) => reply.to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_stop_keeps_ten_milliseconds_and_ramps_them_to_silence() {
+        for (queued, expected) in [(4_800, 240), (240, 240), (3, 3), (0, 0)] {
+            let mut queue: VecDeque<i16> = vec![i16::MIN; queued].into();
+            assert_eq!(fade(&mut queue), expected);
+            let step = 32_768.0 / expected as f64;
+            for (at, &sample) in queue.iter().enumerate() {
+                let ramp = step * (expected - 1 - at) as f64;
+                assert!((f64::from(sample) + ramp).abs() < 1.0, "{at}: {sample}");
+            }
+            assert_eq!(queue.len(), expected);
+        }
     }
 
     #[test]
