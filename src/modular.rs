@@ -3206,6 +3206,26 @@ while True:
             starts.lines().map(|pid| pid.parse().unwrap()).collect()
         }
 
+        /// Calls from the phone page, and returns once the runner has the conversation.
+        fn call(&self) -> tungstenite::WebSocket<std::net::TcpStream> {
+            let file = format!("talks-{}", self.starts().last().unwrap());
+            // Starting the runner was the first one.
+            let talks = || {
+                let file = fs::read_to_string(self.folder.join(&file));
+                file.unwrap_or_default().lines().count()
+            };
+            // The runner may record it only after Boubou counts as started.
+            self.until("started", || talks() > 0);
+            let before = talks();
+            let mut page = self.visit("/talk").unwrap();
+            self.until("talking", || talks() > before);
+            // Closed from here on if the conversation ends.
+            page.get_mut()
+                .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
+            page
+        }
+
         fn kill_runner(&self) {
             unsafe { libc::kill(*self.starts().last().unwrap(), libc::SIGKILL) };
         }
@@ -3417,33 +3437,15 @@ while True:
                 "rr",
                 |server, _| server.stop(),
                 |fake| {
-                    let call = || {
-                        let file = format!("talks-{}", fake.starts().last().unwrap());
-                        // Starting the runner was the first one.
-                        let talks = || {
-                            let file = fs::read_to_string(fake.folder.join(&file));
-                            file.unwrap_or_default().lines().count()
-                        };
-                        // The runner may record it only after Boubou counts as started.
-                        fake.until("started", || talks() > 0);
-                        let before = talks();
-                        let mut page = fake.visit("/talk").unwrap();
-                        fake.until("talking", || talks() > before);
-                        // Closed from here on if the conversation ends.
-                        page.get_mut()
-                            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
-                            .unwrap();
-                        page
-                    };
                     fake.until("idle", || fake.state() == "idle");
-                    let mut page = call();
+                    let mut page = fake.call();
                     // This runner closes the connection half a second before it exits.
                     fs::write(fake.folder.join("drop"), "").unwrap();
                     while page.read().is_ok() {}
                     fake.until("replaced", || {
                         fake.starts().len() == 2 && fake.state() == "idle"
                     });
-                    drop(call());
+                    drop(fake.call());
                     fake.until("idle", || fake.state() == "idle");
                     eprintln!("\nCalled again.");
                 },
