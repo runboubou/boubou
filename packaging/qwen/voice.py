@@ -786,6 +786,8 @@ def order_replies(unit, link_line=None):
         kokoro = isinstance(voice, KokoroTTSHandler)
     # The reply of the last sentence that made a sound.
     heard = None
+    # The reply that reads the last exact line.
+    reading = None
     enqueue, cancel = prompts.put, scope.cancel
     process, generate = model.process, model._generate
     stopped = model.stop_event
@@ -1179,13 +1181,16 @@ def order_replies(unit, link_line=None):
 
     def reply(request):
         nonlocal model_thread, policy, prepared, live_chat, finish_reason, automatic, mlx_overflow
-        nonlocal link_turn, fill_context
+        nonlocal link_turn, fill_context, reading
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
+            # A voice can stop at a length, so give it one short piece at a time.
+            pieces = actions.line_pieces(request.text)
             if acquire(request.response_key, request.cancel_generation):
-                model_thread = None
-                voice.queue_in.put(request)
+                model_thread, reading = None, request.response_key
+                for piece in pieces:
+                    voice.queue_in.put(request.model_copy(update={"text": piece}))
                 voice.queue_in.put(EndOfResponse(response_key=request.response_key,
                                                  cancel_generation=request.cancel_generation))
             return
@@ -1354,15 +1359,21 @@ def order_replies(unit, link_line=None):
             voice_started.clear()
         # Kokoro on MLX trims the silence around each sentence. Put a pause between two of one reply.
         pause = kokoro and key is not None and key == heard
+        spoken = False
         try:
             for output in speak(item):
                 voice_started.set()
+                spoken = True
                 if isinstance(output, np.ndarray) and output.size:
                     if pause:
                         silence = np.zeros(SPEECH_RATE // 1000 * SENTENCE_PAUSE_MS, output.dtype)
                         output = np.concatenate((silence, output))
                     pause, heard = False, key
                 yield output
+            # Some voices only log an error. Without this, an exact line would complete with a sentence missing.
+            if (not spoken and key is not None and key == reading and re.search(r"\w", item.text)
+                    and not interrupted(generation)):
+                raise RuntimeError("The voice made no sound.")
         except Exception:
             start_cleanup(key)
             yield failure(item)

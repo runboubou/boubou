@@ -1059,6 +1059,25 @@ class SpeechPieces(unittest.TestCase):
                 with self.subTest(text=text[-5:], complete=complete):
                     self.assertLess(time.process_time() - start, 3)  # The first one once took 40 seconds.
 
+    def test_an_exact_line_becomes_short_pieces_without_losing_a_character(self):
+        chinese = "图书馆九点开门。请先登记，然后上二楼。"
+        self.assertEqual(actions.line_pieces(chinese * 3), ["图书馆九点开门。", "请先登记，然后上二楼。"] * 3)
+        self.assertEqual(actions.line_pieces("  Room 41 is open. Dr. Kim is in, e.g. today. "),
+                         ["Room 41 is open.", "Dr. Kim is in, e.g. today."])
+        # A sentence too long for one utterance is cut at a pause, then at a space, then anywhere.
+        clause = "请带上你的票和一件外套，"
+        for text, first in ((clause * 341, clause * 8), ("over the bridge, " * 240, "over the bridge, " * 23),
+                            ("over the bridge " * 256, "over the bridge " * 25), ("你" * 4096, "你" * 100),
+                            ("😀" * 4096, "😀" * 100), ("x" * 4096, "x" * 400)):
+            pieces = actions.line_pieces(text)
+            with self.subTest(text=text[:12]):
+                self.assertEqual(pieces[0], first.rstrip())
+                self.assertEqual("".join("".join(pieces).split()), "".join(text.split()))
+                self.assertLessEqual(max(map(len, pieces)), 400)
+        # A sentence of 256 letters, the longest line without long_reply, stays whole.
+        plain = ("over the bridge, " * 16)[:255] + "."
+        self.assertEqual(actions.line_pieces(plain), [plain])
+
     def test_a_cut_off_text_keeps_its_whole_sentences(self):
         for text, whole in (
                 ("", ""), ("Go", ""), ("Okay. I will op", "Okay."), ("Okay. Yes. ", "Okay. Yes."), ("Ask Dr.", ""),

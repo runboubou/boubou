@@ -8,6 +8,7 @@ import threading
 import weakref
 from decimal import Decimal
 from fractions import Fraction
+from itertools import accumulate
 from types import SimpleNamespace
 from urllib.parse import unquote
 
@@ -1428,6 +1429,27 @@ def speech_pieces(text, complete=False):
         pieces.append(text[:end])
         text = text[end:].lstrip()
     return [*pieces, text.rstrip()] if text else pieces
+
+
+# The room of one utterance in Latin letters. A wide character, such as a Chinese one, takes as long
+# to say as about four. It stays below the length where a voice would leave out the rest.
+_LINE_ROOM = 400
+
+
+def line_pieces(text):
+    """Split an exact line into sentences, and a sentence too long for one utterance at its pauses."""
+    pieces = []
+    for piece in speech_pieces(text, complete=True):
+        while True:
+            used = accumulate(4 if char >= "\u2e80" else 1 for char in piece)
+            if (end := sum(room <= _LINE_ROOM for room in used)) == len(piece):
+                break
+            pauses = [*re.finditer(r"[,;:](?=\s)|[，、；：]", piece[:end])] or [*re.finditer(r"\s", piece[:end])]
+            end = pauses[-1].end() if pauses else end
+            pieces.append(piece[:end].rstrip())
+            piece = piece[end:].lstrip()
+        pieces.append(piece)
+    return pieces
 
 
 def _may_go_on(sentence, spaced):

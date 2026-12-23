@@ -2744,7 +2744,7 @@ async def check_interruptions(outcome):
             if text == "broken":
                 raise ValueError("Synthesis failed")
             pcm = torch.ones(512)
-            if text == "follow-up":
+            if "follow-up" in text:
                 self.decoder = Thread(target=self._decode_audio_worker, daemon=True)
                 self.decoder.start()
                 self._generate(stop=stop, latents_queue=Queue())
@@ -2779,8 +2779,10 @@ async def check_interruptions(outcome):
             if text == "slow":
                 assert release_decoder.wait(5)
                 log.append("voice returned")
-            if text == "Private failure.":
+            if text == "A private failure.":
                 raise ValueError(text)
+            if text in ("A silent error.", "..."):
+                return np.zeros(0, dtype=np.float32)
             return np.full(768, 0.25, dtype=np.float32)
 
         def _generate_chunks(self, text, voice):
@@ -2789,7 +2791,8 @@ async def check_interruptions(outcome):
     stop, listen, scope = Event(), Event(), CancelScope()
     # Exercise backpressure during streaming and shutdown.
     size = 1 if outcome in ("release", "shutdown", "timeout", "link cancel", "link disconnect") else 0
-    prompts, generated, sentences = Queue(), Queue(maxsize=size), Queue(maxsize=size)
+    # The runner queues every sentence of an exact line at once.
+    prompts, generated, sentences = Queue(), Queue(maxsize=size), Queue(maxsize=size * (1 + outcome.startswith("link")))
     options = {}
     if hasattr(pipeline_unit, "OutputSignal"):
         signal = options["output_signal"] = pipeline_unit.OutputSignal()
@@ -2965,12 +2968,26 @@ async def check_interruptions(outcome):
         def pcm(events):
             return b"".join(base64.b64decode(e["delta"]) for e in events if e["type"] == "response.output_audio.delta")
 
-        assert len(pcm(reading)) == 512 * 2 and pcm(reading) == pcm(normal)
+        # This voice makes the same sound for any text, so each sentence needs its own.
+        assert len(pcm(normal)) == 512 * 2 and pcm(reading) == pcm(normal) * 2
         assert line.strip() not in str(reading) and LINK_KEY not in str(reading)
         assert not any(e["type"].startswith("response.function_call") for e in reading)
-        failed = await done(await speak("failure", "Private failure."), "failed")
-        assert not pcm(failed) and "Private failure." not in str(failed)
-        assert log == ["model normal", ("normal", "Luna"), (line, "Luna"), ("Private failure.", "Luna")], log
+        spoken = ["Say that again?", "Ça va. [/red]"]
+        # A sentence that fails or makes no sound ends the line.
+        for problem in ("A private failure.", "A silent error."):
+            failed = await done(await speak("failure", f"Read this first. {problem} Then never this."), "failed")
+            assert pcm(failed) == pcm(normal) and "private failure" not in str(failed)
+            spoken += ["Read this first.", problem]
+        # Marks alone make no sound, and that is no failure.
+        silent = await done(await speak("marks", "..."), "completed")
+        assert not pcm(silent)
+        spoken.append("...")
+        long = "图书馆九点开门，请先登记。" * 315
+        assert len(long) == 4095
+        whole = await done(await speak("long", long), "completed")
+        assert pcm(whole) == pcm(normal) * 315
+        spoken += ["图书馆九点开门，请先登记。"] * 315
+        assert log == ["model normal", ("normal", "Luna"), *((text, "Luna") for text in spoken)], log
         assert chat.to_responses_api_chat() == history
         events = await done(await create("next"), "completed")
         assert pcm(events) == pcm(normal) and log[-2:] == ["model next", ("next", "Luna")]
@@ -3014,10 +3031,12 @@ async def check_interruptions(outcome):
         await send("conversation.item.create", item=dict(type="function_call_output", call_id="call_1", output="7"))
         await until("conversation.item.created")
         reading = outcome in ("link cancel", "link disconnect")
-        request = await speak("direct", "follow-up") if reading else await create("follow-up", tools=[])
+        # The runner still has the rest of the line when it is cancelled.
+        line = "Take the follow-up! Then never this."
+        request = await speak("direct", line) if reading else await create("follow-up", tools=[])
         await until("response.output_audio.delta")
         expected = ["model lookup"] + ([] if reading else ["model follow-up"])
-        assert log == expected + ["speech follow-up"], log
+        assert log == expected + ["speech Take the follow-up!" if reading else "speech follow-up"], log
         finish_model.set()
         if reading:
             await send("boubou.link.speak", key=LINK_KEY, event_id="busy", text="Never read.")
@@ -3176,6 +3195,7 @@ async def check_interruptions(outcome):
                 await asyncio.to_thread(thread.join, 3)
                 assert not thread.is_alive()
     assert "model discard" not in log and "model dequeued" not in log and "speech stale" not in log, log
+    assert "speech Then never this." not in log, log
     if outcome not in ("release", "link cancel"):
         assert "model remember" not in log, log
 
