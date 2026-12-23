@@ -69,6 +69,7 @@ const GETTING_READY: &str =
     "Wait for BouBou to finish getting ready. The first start can take a few minutes.";
 const STATE_MARK: &str = "[context, not said by the user]";
 const EVENT_MARK: &str = "[event, not said by the user]";
+const UNCONFIRMED: &str = "send this only while the latest welcome confirms it";
 const SPEAK: &str = "boubou.link.speak";
 const HOLD: &str = "boubou.link.hold";
 
@@ -254,6 +255,10 @@ struct Epoch {
     next: VecDeque<Next>,
     /// An app request waiting for speech, replies and tool results, with its deadline.
     ask: Option<(Ask, Instant)>,
+    /// The `s` of the newest `ask` that BouBou took on.
+    asked: u64,
+    /// What each prompt and its reply can use together, if the runner told.
+    context_tokens: Option<u64>,
     /// Outstanding actions and the speech count when they were sent.
     calls: HashMap<String, (ReplyTo, u64)>,
     /// The tools the session offers now.
@@ -359,7 +364,8 @@ impl Target {
 }
 
 enum Next {
-    Event(Event),
+    /// With its `s`.
+    Event(u64, Event),
     /// A reply to a turn, or a follow-up to a result, offering these tools.
     Reply(ReplyTo),
     Reading {
@@ -370,8 +376,18 @@ enum Next {
     },
 }
 
+/// What a `rejected` is about.
+enum Origin {
+    Message(u64),
+    /// Repeats every second, so only the newest one counts.
+    Status(u64),
+    Speech(String),
+}
+
 struct ReplyTo {
     turn: String,
+    /// The `s` of the app's `turn` or `event`. Held speech has none.
+    message: Option<u64>,
     r#gen: u64,
     /// State and words waiting for the preceding action's result.
     pending_input: Option<(String, String)>,
@@ -418,6 +434,9 @@ fn session_settings(hello: &Hello, engine: &str) -> Value {
     }
     if let Some(budget) = &hello.context_budget {
         session["context_budget"] = budget.clone();
+    } else if hello.rejections.is_some() {
+        // Keep the default, and learn it for a turn that does not fit.
+        session["context_budget"] = json!({});
     }
     if let Some(limit) = hello.max_output_tokens {
         session["max_output_tokens"] = json!(limit);
@@ -506,7 +525,7 @@ impl Link {
                 .map_or(REPLY_CHARACTERS, |long| long.maximum_characters);
             let message = match Message::parse_in_epoch(line, VERSION, version, longest) {
                 Ok(message) => message,
-                Err(rule) => {
+                Err(fault) => {
                     let from = envelope(line);
                     let inherited = from
                         .as_ref()
@@ -517,13 +536,21 @@ impl Link {
                     {
                         epoch.handled = s;
                         if !inherited {
-                            self.out.note(format!("Dropped the game's s {s}: {rule}"));
+                            self.out.note(format!("Dropped the game's s {s}: {fault}"));
+                            let status = serde_json::from_str::<Value>(line)
+                                .is_ok_and(|message| message["t"] == "status");
+                            let origin = if status {
+                                Origin::Status
+                            } else {
+                                Origin::Message
+                            };
+                            epoch.reject(origin(s), fault);
                         }
                     } else if !inherited && self.epoch.is_none() && self.unreadable != *line {
                         // Such as a hello that cannot open an epoch.
                         self.unreadable = line.to_string();
                         self.out
-                            .note(format!("Could not read the game's line: {rule}"));
+                            .note(format!("Could not read the game's line: {fault}"));
                     }
                     continue;
                 }
@@ -610,6 +637,7 @@ impl Link {
             exact_instructions: None,
             app_reply_length: None,
             long_reply: None,
+            rejections: None,
         };
         let session = if let (
             Ready::Talk {
@@ -699,6 +727,8 @@ impl Link {
             receipts: Vec::new(),
             next: VecDeque::new(),
             ask: None,
+            asked: 0,
+            context_tokens: None,
             calls: HashMap::new(),
             tools: Vec::new(),
             lines: [0; 2],
@@ -751,12 +781,25 @@ impl Link {
         let (Some(epoch), out) = (&mut self.epoch, &mut self.out) else {
             return;
         };
-        let talking = epoch.talking && !epoch.configuring();
         if !matches!(&message.body, Body::Key(_)) {
             epoch.expire_ask(out, now);
         }
+        if let Some(fault) = epoch.refuses(&message.body) {
+            out.note(format!(
+                "Ignored the game's s {}: {}",
+                message.s,
+                serde_json::to_value(&message.body).expect("bodies serialize")["t"]
+            ));
+            let origin = match &message.body {
+                // Nothing would come of it anyway.
+                Body::Event(event) if event.r#gen < epoch.r#gen => return,
+                Body::Status(_) => Origin::Status(message.s),
+                _ => Origin::Message(message.s),
+            };
+            return epoch.reject(origin, fault);
+        }
         match message.body {
-            Body::Status(status) if status.b.is_none() => {
+            Body::Status(status) => {
                 let r#gen = status.r#gen.unwrap_or_default();
                 epoch.see(r#gen, out, now);
                 epoch.heard = now;
@@ -803,7 +846,7 @@ impl Link {
                 if let Some(review) = status.review
                     && !game.paused
                 {
-                    epoch.review(review, r#gen, &game, out, now);
+                    epoch.review(message.s, review, r#gen, &game, out, now);
                 }
                 epoch.sent.retain(|message| message.s > game.ack);
                 epoch.game = Some(game);
@@ -822,45 +865,19 @@ impl Link {
                 }
             }
             Body::Cancel(cancel) => epoch.see(cancel.r#gen, out, now),
-            Body::Turn(turn) if talking => epoch.turn(turn, out, now),
-            Body::Event(event)
-                if talking
-                    && (event.reply.is_none() || epoch.welcome.event_reply.is_some())
-                    && (event.max_output_tokens.is_none()
-                        || epoch.welcome.max_output_tokens.is_some())
-                    && (event.offered.is_none()
-                        || epoch.welcome.decision_turns.is_some()
-                            && event.r#gen == epoch.r#gen
-                            && epoch.speaking.is_none()) =>
-            {
+            Body::Turn(turn) => epoch.turn(message.s, turn, out, now),
+            Body::Event(event) => {
                 epoch.see(event.r#gen, out, now);
                 let facts = epoch.context(&event.facts);
                 let input = format!("[{}] {facts}", event.kind);
                 out.shown.push(Shown::Input(input.clone()));
                 out.record(&event.id, input, now);
-                epoch.next.push_back(Next::Event(event));
+                epoch.next.push_back(Next::Event(message.s, event));
             }
-            Body::Result(outcome)
-                if talking
-                    && (outcome.status != Ending::Silent
-                        || epoch.welcome.decision_turns.is_some()) =>
-            {
-                epoch.result(outcome, out, now);
-            }
-            Body::Ask(ask)
-                if talking
-                    && (ask.timeout_ms.is_none() || epoch.welcome.ask_timeout.is_some())
-                    && (ask.max_output_tokens.is_none()
-                        || epoch.welcome.max_output_tokens.is_some()) =>
-            {
-                epoch.ask(ask, now);
-            }
+            Body::Result(outcome) => epoch.result(message.s, outcome, out, now),
+            Body::Ask(ask) => epoch.ask(message.s, ask, now),
             Body::Report(report) => self.out.report = Some(report),
-            body => out.note(format!(
-                "Ignored the game's s {}: {}",
-                message.s,
-                serde_json::to_value(&body).expect("bodies serialize")["t"]
-            )),
+            _ => {} // Refused above.
         }
     }
 
@@ -986,15 +1003,16 @@ impl Link {
                 epoch.hello.decision_turns = None;
             }
             if epoch.runner_session.is_none()
-                && let Some(asked) = &epoch.hello.context_budget
                 && let Ok(budget) = serde_json::from_value::<ContextBudget>(
                     event["context_budget_confirmed"].clone(),
                 )
-                && asked
-                    .get("total_tokens")
+                && (epoch.hello.context_budget.as_ref())
+                    .and_then(|asked| asked.get("total_tokens"))
                     .is_none_or(|total| *total == budget.total_tokens)
             {
-                epoch.welcome.context_budget = Some(budget);
+                epoch.context_tokens = Some(budget.total_tokens);
+                epoch.welcome.context_budget =
+                    epoch.hello.context_budget.is_some().then_some(budget);
             }
             // An older runner echoes the limit without promising to use it.
             if epoch.runner_session.is_none() && event["max_output_tokens_confirmed"] == true {
@@ -1297,6 +1315,7 @@ impl Epoch {
             .decision_turns
             .filter(|_| strategy == DecisionStatus::Disabled);
         self.welcome.silent_failure = self.hello.silent_failure;
+        self.welcome.rejections = self.hello.rejections;
         self.welcome.app_reply = self.hello.app_reply;
         self.welcome.review_offers = self.hello.review_offers.and(self.welcome.decision_turns);
         self.welcome.event_reply = self.hello.event_reply;
@@ -1453,7 +1472,119 @@ impl Epoch {
         self.write(Write::Item, function_output(call, output), out, now);
     }
 
-    /// Keep only the latest welcome, status and say per turn.
+    /// Why the app may not send this now, apart from a turn or review, which can be stale first.
+    fn refuses(&self, body: &Body) -> Option<Fault> {
+        let welcome = &self.welcome;
+        let unconfirmed = |field| Some(Fault::at(field, UNCONFIRMED));
+        let work = matches!(
+            body,
+            Body::Turn(_) | Body::Event(_) | Body::Result(_) | Body::Ask(_)
+        );
+        if work && (!self.talking || self.configuring()) {
+            return Some("send work only while the latest welcome is successful".into());
+        }
+        match body {
+            Body::Event(event) => {
+                if event.reply.is_some() && welcome.event_reply.is_none() {
+                    unconfirmed("reply")
+                } else if event.max_output_tokens.is_some() && welcome.max_output_tokens.is_none() {
+                    unconfirmed("max_output_tokens")
+                } else if event.offered.is_none() {
+                    None
+                } else if welcome.decision_turns.is_none() {
+                    unconfirmed("offered")
+                } else if event.r#gen != self.r#gen {
+                    let rule = "an event that offers tools has the current gen";
+                    Some(Fault::at("gen", rule))
+                } else {
+                    let rule = "an event cannot offer tools during held speech";
+                    self.speaking.as_ref().map(|_| Fault::at("offered", rule))
+                }
+            }
+            Body::Result(outcome)
+                if outcome.status == Ending::Silent && welcome.decision_turns.is_none() =>
+            {
+                unconfirmed("status")
+            }
+            Body::Ask(ask) if ask.timeout_ms.is_some() && welcome.ask_timeout.is_none() => {
+                unconfirmed("timeout_ms")
+            }
+            Body::Ask(ask)
+                if ask.max_output_tokens.is_some() && welcome.max_output_tokens.is_none() =>
+            {
+                unconfirmed("max_output_tokens")
+            }
+            Body::Key(_) if welcome.talk_key.is_none() => unconfirmed("t"),
+            Body::Status(status) if status.b.is_some() => {
+                Some(Fault::at("b", "only BouBou's status has b and mode"))
+            }
+            Body::Turn(_)
+            | Body::Result(_)
+            | Body::Ask(_)
+            | Body::Key(_)
+            | Body::Status(_)
+            | Body::Cancel(_)
+            | Body::Report(_) => None,
+            _ => Some(Fault::at("t", "only BouBou sends this type of message")),
+        }
+    }
+
+    /// Tells an app that asked for it why a message was dropped or a turn did not fit.
+    fn reject(&mut self, origin: Origin, fault: Fault) {
+        if self.welcome.rejections.is_none() {
+            return;
+        }
+        let status = matches!(origin, Origin::Status(_));
+        let (message, turn) = match origin {
+            Origin::Message(s) | Origin::Status(s) => (Some(s), None),
+            Origin::Speech(turn) => (None, Some(turn)),
+        };
+        self.queue(Body::Rejected(Rejected {
+            message,
+            turn,
+            field: fault.field.map(Into::into),
+            rule: fault.rule.into(),
+            minimum: fault.minimum,
+            maximum: fault.maximum,
+            status,
+        }));
+    }
+
+    /// The runner found no room for a turn. An `ask` says so itself, unless its own limit is at
+    /// fault, which only a rejection can name.
+    fn unfit(&mut self, target: &Target, error: &Value) {
+        let limit = error["param"] == "response.max_output_tokens";
+        let origin = match target {
+            Target::Reply(reply) => match reply.message {
+                Some(s) => Origin::Message(s),
+                None => Origin::Speech(reply.turn.clone()),
+            },
+            Target::Ask(_) if limit => Origin::Message(self.asked),
+            _ => return,
+        };
+        let fault = if limit {
+            let field = match origin {
+                Origin::Speech(_) => "review.max_output_tokens",
+                _ => "max_output_tokens",
+            };
+            Fault {
+                minimum: error["minimum"].as_u64(),
+                maximum: error["maximum"].as_u64(),
+                ..Fault::at(field, "max_output_tokens is below the context budget")
+            }
+        } else {
+            Fault {
+                maximum: self.context_tokens,
+                ..Fault::at(
+                    "context_budget.total_tokens",
+                    "a turn and its reply fit the context budget",
+                )
+            }
+        };
+        self.reject(origin, fault);
+    }
+
+    /// Keep only the latest welcome, status, rejected status and say per turn.
     fn queue(&mut self, body: Body) {
         #[cfg(any(windows, test))]
         if self.guarded_promotion && matches!(body, Body::Welcome(_)) {
@@ -1464,6 +1595,7 @@ impl Epoch {
                 old.turn == new.turn && (!old.done || self.welcome.decision_turns.is_none())
             }
             (Body::Status(_), Body::Status(_)) | (Body::Welcome(_), Body::Welcome(_)) => true,
+            (Body::Rejected(old), Body::Rejected(new)) => old.status && new.status,
             _ => false,
         };
         let guarded_welcome = self.guarded_promotion
@@ -1769,7 +1901,7 @@ impl Epoch {
             .is_some_and(|r| matches!(r.target, Target::Ask(_)))
     }
 
-    fn ask(&mut self, ask: Ask, now: Instant) {
+    fn ask(&mut self, s: u64, ask: Ask, now: Instant) {
         let limit = match &ask.timeout_ms {
             None => Some(REPLY_LIMIT),
             Some(ms) => ms
@@ -1790,6 +1922,7 @@ impl Epoch {
             self.queue(Body::Answer(Answer::failed(ask.id, Failure::Busy)));
         } else {
             self.ask = Some((ask, now + limit));
+            self.asked = s;
         }
     }
 
@@ -1883,32 +2016,39 @@ impl Epoch {
         reply: Option<String>,
         choice: Option<ToolChoice>,
         max_output_tokens: Option<u64>,
-    ) -> Option<Next> {
+    ) -> Result<Next, Fault> {
         if let Some(text) = reply {
-            return Some(Next::Reading {
+            return Ok(Next::Reading {
                 subtitle_for: Some(turn),
                 r#gen,
                 text,
             });
         }
-        if max_output_tokens.is_some() {
-            self.welcome.max_output_tokens?;
+        if max_output_tokens.is_some() && self.welcome.max_output_tokens.is_none() {
+            return Err(Fault::at("max_output_tokens", UNCONFIRMED));
         }
         // Narrow both the model request and the proposals we can forward, including a correction.
         if let Some(selection) = &choice {
-            self.welcome.tool_choice.or(self.welcome.turn_tool_choice)?;
+            if (self.welcome.tool_choice)
+                .or(self.welcome.turn_tool_choice)
+                .is_none()
+            {
+                return Err(Fault::at("tool_choice", UNCONFIRMED));
+            }
             match selection {
                 ToolChoice::None => tools.clear(),
                 ToolChoice::Function(name) => {
                     tools.retain(|offer| offer.name() == name);
                     if tools.is_empty() {
-                        return None;
+                        let rule = "choose a function that the turn offers";
+                        return Err(Fault::at("tool_choice", rule));
                     }
                 }
             }
         }
-        Some(Next::Reply(ReplyTo {
+        Ok(Next::Reply(ReplyTo {
             turn,
+            message: None,
             r#gen,
             pending_input: None,
             tools,
@@ -1921,23 +2061,31 @@ impl Epoch {
         }))
     }
 
-    fn turn(&mut self, turn: Turn, out: &mut Out, now: Instant) {
-        if turn.r#gen <= self.r#gen || (turn.reply.is_some() && self.welcome.app_reply.is_none()) {
+    fn turn(&mut self, s: u64, turn: Turn, out: &mut Out, now: Instant) {
+        if turn.r#gen <= self.r#gen {
             return;
+        }
+        if turn.reply.is_some() && self.welcome.app_reply.is_none() {
+            return self.reject(Origin::Message(s), Fault::at("reply", UNCONFIRMED));
         }
         // Consume the generation even if the chosen name is absent from this session.
         // A repeated turn without the invalid choice must not reopen automatic selection.
         self.see(turn.r#gen, out, now);
-        let Some(mut next) = self.answer(
+        let next = self.answer(
             turn.id.clone(),
             turn.r#gen,
             self.offered(&turn.offered),
             turn.reply,
             turn.tool_choice,
             turn.max_output_tokens,
-        ) else {
-            return;
+        );
+        let mut next = match next {
+            Ok(next) => next,
+            Err(fault) => return self.reject(Origin::Message(s), fault),
         };
+        if let Next::Reply(reply) = &mut next {
+            reply.message = Some(s);
+        }
         self.take_speech();
         out.shown.push(Shown::Input(turn.input.clone()));
         out.record(&turn.id, turn.input.clone(), now);
@@ -1993,7 +2141,7 @@ impl Epoch {
         // Interrupt app replies even when their events are still queued.
         // Keep ordinary events whose input has not reached the runner.
         self.next
-            .retain(|next| matches!(next, Next::Event(event) if event.reply.is_none() && event.offered.is_none()));
+            .retain(|next| matches!(next, Next::Event(_, event) if event.reply.is_none() && event.offered.is_none()));
         self.speeches += 1;
         let turn = format!("b{}", self.speeches);
         let tools = self
@@ -2088,12 +2236,16 @@ impl Epoch {
 
     fn review(
         &mut self,
+        s: u64,
         review: Review,
         r#gen: u64,
         game: &GameStatus,
         out: &mut Out,
         now: Instant,
     ) {
+        if self.welcome.app_reply.is_none() {
+            return self.reject(Origin::Status(s), Fault::at("review", UNCONFIRMED));
+        }
         if let Some(speech) = &self.speaking
             && speech.turn == review.turn
             && speech.r#gen == r#gen
@@ -2106,25 +2258,35 @@ impl Epoch {
             if tools.is_none() {
                 out.note(format!("Rejected the reviewed offers for {}", speech.turn));
             }
-            let next = tools.and_then(|tools| {
-                self.answer(
+            let rule = "a review keeps to the offers of its turn, with review_offers confirmed";
+            let offers = Fault::at("review.offered", rule);
+            let next = tools.ok_or(offers).and_then(|tools| {
+                let answer = self.answer(
                     speech.turn,
                     speech.r#gen,
                     tools,
                     review.reply,
                     review.tool_choice,
                     review.max_output_tokens,
-                )
+                );
+                answer.map_err(|fault| Fault {
+                    field: Some(match fault.field {
+                        Some("tool_choice") => "review.tool_choice",
+                        _ => "review.max_output_tokens",
+                    }),
+                    ..fault
+                })
             });
-            if !matches!(next, Some(Next::Reply(_))) {
+            if !matches!(next, Ok(Next::Reply(_))) {
                 self.discard_transcript(speech.item.expect("transcribed speech"), out, now);
             } else if self.welcome.decision_turns.is_some() {
                 let state = self.context(&game.state);
                 self.write_input(&state, None, out, now);
             }
             // No event may insert a new item ahead of the reviewed turn.
-            if let Some(next) = next {
-                self.next.push_front(next);
+            match next {
+                Ok(next) => self.next.push_front(next),
+                Err(fault) => self.reject(Origin::Status(s), fault),
             }
         }
     }
@@ -2196,8 +2358,13 @@ impl Epoch {
             .push(json!({"type": "response.create", "event_id": request, "response": response}));
     }
 
-    fn result(&mut self, outcome: Outcome, out: &mut Out, now: Instant) {
+    fn result(&mut self, s: u64, outcome: Outcome, out: &mut Out, now: Instant) {
         let Some((call, speeches)) = self.calls.remove(&outcome.call) else {
+            // Every later reply waits for the right one. Without any call, this one was settled.
+            if !self.calls.is_empty() {
+                let rule = "a result names a call that waits for one";
+                self.reject(Origin::Message(s), Fault::at("call", rule));
+            }
             return out.note(format!("A result for an unknown call {}", outcome.call));
         };
         let current = call.r#gen >= self.r#gen && speeches == self.speeches;
@@ -2402,7 +2569,7 @@ impl Epoch {
                 return;
             }
             let s = self.speaking.take().expect("transcribed speech");
-            if let Some(next) = self.answer(s.turn, s.r#gen, s.tools, None, None, None) {
+            if let Ok(next) = self.answer(s.turn, s.r#gen, s.tools, None, None, None) {
                 self.next.push_front(next);
             }
         }
@@ -2432,7 +2599,7 @@ impl Epoch {
                         .push(json!({"type": SPEAK, "event_id": request, "text": text}));
                     return;
                 }
-                Next::Event(event) if event.r#gen >= self.r#gen => {
+                Next::Event(s, event) if event.r#gen >= self.r#gen => {
                     let facts = self.context(&event.facts);
                     let mut item = format!("{EVENT_MARK} {} {facts}", event.kind);
                     if let Some(call) = &event.call {
@@ -2449,6 +2616,7 @@ impl Epoch {
                     }
                     self.next.push_front(Next::Reply(ReplyTo {
                         turn: event.id,
+                        message: Some(s),
                         r#gen: event.r#gen,
                         pending_input: None,
                         tools: self.offered(&event.offered.unwrap_or_default()),
@@ -2485,7 +2653,7 @@ impl Epoch {
                     }
                     return self.request(Target::Reply(reply), response, out, now + REPLY_LIMIT);
                 }
-                Next::Event(Event { id: turn, .. }) | Next::Reply(ReplyTo { turn, .. }) => {
+                Next::Event(_, Event { id: turn, .. }) | Next::Reply(ReplyTo { turn, .. }) => {
                     out.note(format!("Dropped the stale reply to {turn}"));
                 }
             }
@@ -2704,6 +2872,9 @@ impl Epoch {
                 } else {
                     "failed"
                 };
+                if status == "input_too_long" {
+                    self.unfit(&response.target, &event["error"]);
+                }
                 self.done(response, status, out, now);
             } else if !explained {
                 out.note("The runner reported an error.".into());
@@ -2751,6 +2922,10 @@ impl Epoch {
                 } else {
                     status
                 };
+                if status == "input_too_long" {
+                    let details = &event["response"]["status_details"];
+                    self.unfit(&response.target, &details["error"]);
+                }
                 self.done(response, status, out, now);
             }
             return None;

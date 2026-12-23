@@ -42,6 +42,7 @@ pub enum Body {
     Status(Status),
     Report(Report),
     Key(TalkKey),
+    Rejected(Rejected),
 }
 
 /// Readers ignore the fields a later version adds, so this one alone accepts unknown fields.
@@ -107,6 +108,9 @@ pub struct Hello {
     /// Request an exact `reply` of more than 256 characters.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub long_reply: Option<bool>,
+    /// Request a `rejected` for each message that BouBou reads and then drops.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejections: Option<bool>,
 }
 
 /// Keeps an explicit null apart from an omitted field.
@@ -150,6 +154,7 @@ impl Hello {
             exact_instructions: None,
             app_reply_length: None,
             long_reply: None,
+            rejections: None,
         }
     }
 }
@@ -271,6 +276,8 @@ pub struct Welcome {
     /// every sentence of a line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub long_reply: Option<LongReply>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejections: Option<bool>,
 }
 
 /// How long an exact `reply` can be.
@@ -648,6 +655,28 @@ pub struct TalkKey {
     pub at: u64,
 }
 
+/// Why BouBou dropped a message of the app, or could not fit its turn into the context.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rejected {
+    /// The `s` of the app's message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<u64>,
+    /// Names a speech turn, which has no message of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    pub rule: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<u64>,
+    /// The message was a status, which repeats. Not on the wire.
+    #[serde(skip)]
+    pub status: bool,
+}
+
 /// The rule that a message breaks. Only fixed text, so that it never quotes the message.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fault {
@@ -849,6 +878,7 @@ impl Message {
             object.remove("exact_instructions");
             object.remove("app_reply_length");
             object.remove("long_reply");
+            object.remove("rejections");
         }
         for key in ["ask_timeout", "long_reply"] {
             if hello && object.get(key).is_some_and(|flag| flag != true) {
@@ -880,6 +910,7 @@ impl Message {
             "turn_tool_choice",
             "exact_instructions",
             "app_reply_length",
+            "rejections",
         ] {
             if object.get(key).is_some_and(|flag| flag != true) {
                 return Err(Fault::at(
@@ -1076,7 +1107,8 @@ impl Message {
                         && welcome.ask_timeout.is_none()
                         && welcome.exact_instructions.is_none()
                         && welcome.app_reply_length.is_none()
-                        && welcome.long_reply.is_none())
+                        && welcome.long_reply.is_none()
+                        && welcome.rejections.is_none())
                         || self.v == 2 && welcome.error.is_none(),
                     "only a successful v2 welcome can confirm capabilities",
                 )?;
@@ -1366,6 +1398,22 @@ impl Message {
                 self.v == 2 && key.up >= 1 && key.at >= 1,
                 "a key report is v2, with both times from 1",
             ),
+            Body::Rejected(rejected) => {
+                let one_line = |text: &str| !text.is_empty() && !text.contains(['\r', '\n']);
+                rule(
+                    self.v == 2
+                        && match (rejected.message, &rejected.turn) {
+                            (Some(s), None) => s >= 1,
+                            (None, Some(turn)) => numbered(turn, &['b']),
+                            _ => false,
+                        },
+                    "a rejection is v2 and names one message or one speech turn",
+                )?;
+                rule(
+                    one_line(&rejected.rule) && rejected.field.as_deref().is_none_or(one_line),
+                    "a rejection has its rule on one line",
+                )
+            }
         }
     }
 }
