@@ -260,6 +260,22 @@ After `unsupported_parameter`, remove the voice fields and retry on the same con
 
 Separate [HTTP readings](#audio-posts) and the [local game link](docs/link.md#realtime-mapping) keep their own voice choices.
 
+## Automatic turn detection
+
+By default Boubou detects when the user starts and stops speaking. Change it with these fields of `session.audio.input.turn_detection`, next to `type: "server_vad"`. The defaults are those on macOS and Linux:
+
+| Field | Accepts | Default | Effect |
+| --- | --- | --- | --- |
+| `threshold` | 0 to 1 | 0.6 | How sure the detector must be that a sound is speech |
+| `silence_duration_ms` | Whole number, at least 0 | 64 | Minimum silence that ends speech |
+| `prefix_padding_ms` | Whole number, 0 to 30000 | 500 | Audio kept from before the detected start, if that much exists since the last speech |
+
+The end-of-turn model can wait longer than `silence_duration_ms` when a sentence sounds unfinished. Padding only adds audio. It does not count as speech or change whether a sound continues the last turn.
+
+A field that you leave out of a later update keeps its value. `null` restores its default. Changing to `turn_detection: null` and back to `server_vad` starts from the defaults, and so does a new session.
+
+A value that is not accepted returns an `error` with `invalid_value` in `error.code` and the full path in `error.param`. The whole event is refused and no setting changes. Correct the value and retry on the same connection.
+
 ## Letting the assistant speak first
 
 A `response.create` works before the first user message, for example with `instructions` that ask for a greeting. The same goes for a reply outside the conversation with an empty `input`. The Windows runner builds its requests with the same code as Linux, but this has not been tried there yet.
