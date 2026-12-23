@@ -313,7 +313,7 @@ These values are accepted, and so is leaving a field out or sending `null`:
 | `session.temperature`, `response.temperature` | Only `null` | `unsupported_parameter` |
 | `session.truncation` | `"auto"`, which is the same as leaving it out. Not `"disabled"` or a retention ratio | `unsupported_parameter` |
 | `response.truncation` | Only `null` | `unsupported_parameter` |
-| `session.max_output_tokens`, `response.max_output_tokens` | A whole number of at least 1, or `"inf"`. On macOS and Linux, the number must be smaller than the model's [context](#realtime-context-limit) | `invalid_value` for a number below 1, a number as large as the context or a boolean |
+| `session.max_output_tokens`, `response.max_output_tokens` | A whole number of at least 1, or `"inf"`. On macOS and Linux, the number must be smaller than the session's [context budget](#choose-the-context-budget) | `invalid_value` for a number below 1, a number as large as the budget or a boolean |
 
 The `error` event carries the full path in `error.param` and your `event_id`. The whole event is refused: no setting changes, no new reply starts and an active reply continues. Any other wrong `max_output_tokens`, such as 2.5, returns `unknown_or_invalid_event` in `error.type` without a code or field.
 
@@ -538,7 +538,7 @@ Wait for the server-only receipt in `session.updated`. Older runners may echo th
 | Linux | 32,768 | 32,768 |
 | Windows | 8,192 | None. The field returns `unsupported_parameter` for `session.context_budget` |
 
-Leave the field out to keep the session's budget. Send `"context_budget":{}` to restore the default. A new connection starts with the default.
+Leave the field out to keep the session's budget. Send `"context_budget":{}` to restore the default. A `response.create` cannot set it. A new connection starts with the default.
 
 Boubou uses the number exactly or refuses it. The smallest budget is one token more than the room kept for a reply: 1,025 on macOS and 257 on Linux without a numeric `max_output_tokens`. If the same update sets a number, the smallest is 2, and that number must be below the budget. Any other value returns `invalid_value` for `session.context_budget.total_tokens`, with the range in the message and in `error.minimum` and `error.maximum`. A budget too small for the conversation and the other settings in the update returns `input_too_long`. In both cases nothing in the update applies. Boubou never drops turns to fit a budget.
 

@@ -107,8 +107,11 @@ def negotiate(dispatch, load, *, link=False):
         budget = cap = None
         # A runner that cannot count requests leaves the budget and the reply limit of a Link session unconfirmed.
         context_limits = getattr(unit.service, "context_limits", None)
-        if field == "session" and "context_budget" in settings and not (link or context_limits):
-            return await reject("context_budget", "Omit context_budget.", "unsupported_parameter")
+        if "context_budget" in settings:
+            if not (link or context_limits):
+                return await reject("context_budget", "Omit context_budget.", "unsupported_parameter")
+            if field == "response":
+                return await reject("context_budget", "Choose the context budget on the session.")
         asked = settings.get("max_output_tokens")
         if field == "session" and context_limits:
             if link and type(asked) is int and asked > 0:
@@ -724,7 +727,8 @@ def choose_budget(context_limits, config, settings):
     total = context_budget(config, default)
     if "context_budget" in settings:
         chosen = settings["context_budget"]
-        total = chosen.get("total_tokens", default) if isinstance(chosen, dict) else None
+        # Only an empty object asks for the default. A misspelled key must not.
+        total = chosen.get("total_tokens", None if chosen else default) if isinstance(chosen, dict) else None
         # A reply limit in the same update that does not fit the budget is itself at fault.
         room = room if cap is None else 1
         if type(total) is not int or not room < total <= maximum:
