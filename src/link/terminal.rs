@@ -55,7 +55,7 @@ impl Host for Terminal<'_> {
     }
 
     fn play(&mut self, pcm: Vec<i16>) {
-        self.speaker.push(pcm);
+        self.speaker.push(pcm, None);
     }
 
     fn finish(&mut self) {
@@ -63,7 +63,7 @@ impl Host for Terminal<'_> {
     }
 
     fn silence(&mut self) -> Result<()> {
-        self.speaker.clear(self.audio, self.panel)
+        self.speaker.clear(self.audio, self.panel).map(drop)
     }
 
     fn show(&mut self, shown: Shown) {
