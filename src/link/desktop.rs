@@ -176,14 +176,6 @@ impl Game {
         .then_some(&epoch.e)
     }
 
-    pub(crate) fn reserved(&self) -> Option<&str> {
-        let epoch = self.link.epoch.as_ref()?;
-        (self.link.inherited.as_ref() != Some(&epoch.e)
-            && epoch.game.is_some()
-            && (epoch.talking || epoch.welcome.error.as_ref()?.code == Code::NotReady))
-            .then_some(&epoch.e)
-    }
-
     pub(crate) fn eligible(&self) -> bool {
         self.reserved().is_some()
             && self.link.epoch.as_ref().is_some_and(|epoch| {

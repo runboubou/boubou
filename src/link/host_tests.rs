@@ -1883,6 +1883,141 @@ fn session_setup_ends_during_a_pause_and_resuming_repeats_nothing() {
     }
 }
 
+/// Two mailboxes in one `Game`, with an app in the first that has the conversation, or was told to
+/// wait for the runner.
+fn owned(loading: bool) -> (Mailbox, Mailbox, Game, Scripted) {
+    let (a, b) = (Mailbox::new(), Mailbox::new());
+    let ready = if loading {
+        Ready::waiting()
+    } else {
+        Ready::t1(false)
+    };
+    let mut game = Game::new(vec![a.0.clone(), b.0.clone()], ready).unwrap();
+    let mut host = Scripted {
+        loading,
+        ..Scripted::default()
+    };
+    a.app(&[hello("k3h9x0qa")]);
+    let welcome = until(&mut game, &mut host, &a, |m| m["t"] == "welcome");
+    a.app(&[status("k3h9x0qa", 2, welcome["s"].as_u64().unwrap())]);
+    game.tick_with(&mut host, false).unwrap();
+    assert_eq!(game.reserved(), Some("k3h9x0qa"));
+    (a, b, game, host)
+}
+
+/// Writes B's hello again, so that its file is the newest.
+fn knock(b: &Mailbox) {
+    b.app(&[hello("m4j0y1rb")]);
+    b.date(1_000);
+}
+
+#[test]
+fn a_live_game_keeps_the_conversation_while_another_says_hello() {
+    for loading in [false, true] {
+        let (a, b, mut game, mut host) = owned(loading);
+        let restarts = host.restarts.clone();
+        let mut look = |game: &mut Game, ms| {
+            away(game, ms);
+            knock(&b);
+            game.tick_with(&mut host, false).unwrap();
+            assert_eq!(game.reserved(), Some("k3h9x0qa"), "loading: {loading}");
+            assert_eq!(host.restarts, restarts);
+            assert!(!a.host().is_empty() && b.host().is_empty());
+        };
+        // Both write every second, and the game is paused for a minute.
+        for s in 3..63 {
+            let mut paused = status("k3h9x0qa", s, 1);
+            paused["paused"] = json!(true);
+            a.app(&[paused]);
+            look(&mut game, 1_000);
+        }
+        // It stalls, and its file is missing for a moment.
+        look(&mut game, 3_000);
+        let file = a.0.join("to_boubou.txt");
+        fs::rename(&file, a.0.join("moved")).unwrap();
+        look(&mut game, 0);
+        fs::rename(a.0.join("moved"), &file).unwrap();
+        a.app(&[status("k3h9x0qa", 63, 1)]);
+        look(&mut game, 0);
+        assert!(game.eligible());
+    }
+}
+
+#[test]
+fn another_game_links_once_the_epoch_of_the_first_ends() {
+    for folder_gone in [false, true] {
+        let (a, b, mut game, mut host) = owned(false);
+        if folder_gone {
+            // The writer may still be busy in it, so it is moved and not removed.
+            fs::rename(&a.0, b.0.join("gone")).unwrap();
+        }
+        knock(&b);
+        game.tick_with(&mut host, false).unwrap();
+        assert_eq!(game.link.session(), Some("k3h9x0qa"));
+        away(&mut game, SILENT.as_millis() as u64);
+        until(&mut game, &mut host, &b, |m| {
+            m["t"] == "welcome" && m["e"] == "m4j0y1rb"
+        });
+        assert_eq!(game.link.session(), Some("m4j0y1rb"));
+        assert_eq!(host.restarts, [true, false, true]);
+    }
+}
+
+#[test]
+fn a_new_epoch_of_the_live_game_restarts_at_once_while_another_says_hello() {
+    let (a, b, mut game, mut host) = owned(false);
+    knock(&b);
+    a.app(&[hello("p8d2w6mf")]);
+    game.tick_with(&mut host, false).unwrap();
+    assert_eq!(game.link.session(), Some("p8d2w6mf"));
+    assert_eq!(host.restarts, [true, true]);
+}
+
+#[test]
+fn a_refused_game_does_not_keep_another_waiting() {
+    let (a, b) = (Mailbox::new(), Mailbox::new());
+    let mut host = Scripted::default();
+    let mut game = Game::new(vec![a.0.clone(), b.0.clone()], Ready::t1(false)).unwrap();
+    app(&a, VERSION + 2, [hello("k3h9x0qa")]);
+    let welcome = until(&mut game, &mut host, &a, |m| m["t"] == "welcome");
+    assert_eq!(welcome["error"]["code"], "update_boubou");
+    app(&a, VERSION, [status("k3h9x0qa", 2, 1)]);
+    game.tick_with(&mut host, false).unwrap();
+    assert!(game.link.epoch.as_ref().unwrap().game.is_some());
+    knock(&b);
+    until(&mut game, &mut host, &b, |m| m["text"] == true);
+    assert_eq!(game.link.session(), Some("m4j0y1rb"));
+}
+
+/// Both talked with an earlier BouBou, so each first sees the new boot and starts over.
+#[test]
+fn one_of_two_games_live_at_startup_becomes_the_lasting_owner() {
+    let (a, b) = (Mailbox::new(), Mailbox::new());
+    let mut host = Scripted::default();
+    let mut game = Game::new(vec![a.0.clone(), b.0.clone()], Ready::t1(false)).unwrap();
+    for (n, (mailbox, epoch)) in [(&a, "k3h9x0qa"), (&b, "k3h9x0qb")].into_iter().enumerate() {
+        mailbox.app(&[hello(epoch), status(epoch, 7, 5)]);
+        mailbox.date(1_000 * n as i64);
+        until(&mut game, &mut host, mailbox, |m| m["b"].is_string());
+        assert_eq!(game.reserved(), None);
+    }
+    a.app(&[hello("p8d2w6mf")]);
+    a.date(2_000);
+    until(&mut game, &mut host, &a, |m| m["text"] == true);
+    a.app(&[status("p8d2w6mf", 2, 1)]);
+    a.date(2_000);
+    game.tick_with(&mut host, false).unwrap();
+    for s in 3..8 {
+        b.app(&[status("k3h9x0qb", 5 + s, 5), hello("m4j0y1rb")]);
+        b.date(3_000);
+        game.tick_with(&mut host, false).unwrap();
+        a.app(&[status("p8d2w6mf", s, 1)]);
+        game.tick_with(&mut host, false).unwrap();
+        assert_eq!(game.reserved(), Some("p8d2w6mf"));
+    }
+    assert_eq!(host.restarts, [true]);
+}
+
 /// One left by a game that quit stays closed. One that only stood still goes on.
 #[test]
 fn an_old_file_opens_nothing_until_a_game_writes_to_it() {
