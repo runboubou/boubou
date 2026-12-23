@@ -201,6 +201,8 @@ struct Playback {
     epoch: u64,
     pending: usize,
     discarded: bool,
+    /// Samples that a route change dropped. Nothing has played since.
+    lost: usize,
     meter: Meter,
     pushed: Option<Instant>,
 }
@@ -219,6 +221,7 @@ impl Playback {
     fn acknowledge(&mut self, epoch: u64, count: usize) {
         if epoch == self.epoch {
             self.pending = self.pending.saturating_sub(count);
+            self.lost = 0;
             self.meter.played(count, 0);
         }
     }
@@ -234,6 +237,7 @@ impl Playback {
         self.epoch = self.epoch.wrapping_add(1);
         self.pending = 0;
         self.discarded = false;
+        self.lost = 0;
         self.meter.playing();
         self.meter.clear();
         self.epoch
@@ -278,8 +282,12 @@ impl NativeCapture {
 
     fn route_changed(&mut self, payload: &[u8], playback: &mut Playback) -> Result<CaptureFrame> {
         let (epoch, count) = playback_event(payload)?;
-        playback.discarded |= epoch == playback.epoch && count > 0;
+        let lost = playback.lost + count as usize;
         playback.acknowledge(epoch, count as usize);
+        if epoch == playback.epoch {
+            playback.discarded |= count > 0;
+            playback.lost = lost;
+        }
         *self = Self::default();
         Ok(CaptureFrame::Discontinuity)
     }
@@ -533,14 +541,14 @@ impl Device for Audio {
     /// Also stops the currently playing native buffer.
     fn clear(&mut self) -> Result<usize> {
         let mut state = self.playback.lock().expect("audio playback lock");
-        let queued = state.pending;
+        let (queued, lost) = (state.pending, state.lost);
         let epoch = state.clear();
         drop(state);
         crate::trace("playback.clear.send", format_args!("epoch={epoch}"));
         self.command(2, &epoch.to_le_bytes())
             .context("Could not interrupt audio playback")?;
         crate::trace("playback.clear.sent", format_args!("epoch={epoch}"));
-        Ok(unplayed(&self.cleared, epoch, queued))
+        Ok(lost + unplayed(&self.cleared, epoch, queued))
     }
 
     fn pending_samples(&self) -> usize {
@@ -940,6 +948,10 @@ mod tests {
         ));
         assert_eq!(playback.pending, 480, "new playback must remain pending");
         assert!(playback.discarded);
+        assert_eq!(playback.lost, 480, "nobody heard what the old route held");
+        playback.acknowledge(7, 240);
+        assert_eq!(playback.lost, 0, "what plays later moves the position on");
+        capture.route_changed(&event, &mut playback).unwrap();
         capture.near_end(6, &[0; 320]);
         assert!(
             !capture.gate.near_end(0.9),
@@ -950,6 +962,7 @@ mod tests {
         playback.pending = 240;
         capture.route_changed(&event, &mut playback).unwrap();
         assert!(!playback.discarded);
+        assert_eq!(playback.lost, 0);
         assert_eq!(
             playback.pending, 240,
             "a late route event cannot retire a newer epoch"
