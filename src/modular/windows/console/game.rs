@@ -284,8 +284,8 @@ impl Talk for Game {
     }
 
     fn press(&mut self, runner: &mut impl Runner, _sink: &mut impl Sink) -> Result<bool> {
-        // Marks the hold on the runner before any of its audio. The next pass follows at
-        // once and silences the reply.
+        // Marks the hold on the runner before any of its audio. `tick_game` silences the reply
+        // after this voice tick.
         self.speech_with(Instant::now(), |event| runner.send_event(event))?;
         Ok(false)
     }
@@ -419,6 +419,8 @@ fn tick_game<S: Sink>(
             } else {
                 voice.tick(game, desk.runner, desk.sink, Instant::now())?;
             }
+            // Before the console refills the speaker with the rest of a stopped reply.
+            game.silence(&mut desk)?;
         }
         if desktop {
             game.show_mic(voice.mic(Instant::now()));

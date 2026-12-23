@@ -2650,6 +2650,11 @@ fn held_speech_is_answered_after_its_release_and_a_tap_leaves_nothing_to_wait_fo
     assert!(host.shown.concat().contains(key));
     mailbox.app(&[status("k3h9x0qa", 2, 1)]);
 
+    // A press can silence its reply before the next tick, and only once.
+    let silenced = host.silenced;
+    game.silence(&mut host).unwrap();
+    assert_eq!(host.silenced, silenced);
+
     // Each press marks its hold with the launcher secret.
     let press = |game: &mut Game, host: &mut Scripted| {
         game.speech_with(Instant::now(), |event| host.send_event(event))
@@ -2664,6 +2669,10 @@ fn held_speech_is_answered_after_its_release_and_a_tap_leaves_nothing_to_wait_fo
         id
     };
     press(&mut game, &mut host);
+    game.silence(&mut host).unwrap();
+    assert_eq!(host.silenced, silenced + 1);
+    game.tick_with(&mut host, true).unwrap();
+    assert_eq!(host.silenced, silenced + 1);
     game.unspoken();
     assert!(game.link.epoch.as_ref().unwrap().speaking.is_none());
 
