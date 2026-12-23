@@ -41,6 +41,14 @@ mod gaps;
 mod trace;
 #[cfg(all(test, target_os = "linux"))]
 use trace::trace;
+#[cfg(all(test, target_os = "linux"))]
+#[allow(dead_code)]
+#[path = "../.."]
+mod shared {
+    pub(crate) mod link {
+        pub(crate) mod app;
+    }
+}
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

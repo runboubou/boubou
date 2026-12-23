@@ -71,15 +71,15 @@ pub(crate) struct DesktopGroup {
     pub(super) kept: Option<(usize, Instant)>,
     /// The last selected epoch, and whether its game's program ran when it was selected.
     seen: (String, bool),
-    /// Whether a program of the game with this name runs.
-    running: Box<dyn FnMut(&str) -> bool + Send>,
+    /// Whether a program of this app runs.
+    running: Box<dyn FnMut(App) -> bool + Send>,
 }
 
 #[cfg(any(windows, test))]
 impl DesktopGroup {
     pub(crate) fn new(
         mailboxes: impl Into<Mailboxes>,
-        running: impl FnMut(&str) -> bool + Send + 'static,
+        running: impl FnMut(App) -> bool + Send + 'static,
     ) -> Self {
         Self {
             mailboxes: mailboxes.into(),
@@ -99,13 +99,12 @@ impl DesktopGroup {
         if let Some((index, epoch, _)) = &self.selected {
             let link = &mut self.games[*index].link;
             if let Some(current) = link.epoch.as_ref().filter(|current| current.e == *epoch) {
-                let game = known_as(&link.app_id, &current.hello);
+                let app = App::of(link.app_id.as_deref(), &current.hello.game);
                 if self.seen.0 != *epoch {
-                    self.seen = (epoch.clone(), (self.running)(game));
+                    self.seen = (epoch.clone(), (self.running)(app));
                 }
                 // The game may run as another program than the one seen, so its status decides first.
-                link.ended =
-                    self.seen.1 && current.heard.elapsed() > STALE && !(self.running)(game);
+                link.ended = self.seen.1 && current.heard.elapsed() > STALE && !(self.running)(app);
             }
         }
         let selected = &self.selected;
@@ -137,7 +136,8 @@ impl DesktopGroup {
         }
         self.kept.take_if(|(index, until)| {
             let game = &self.games[*index];
-            let quiet = game.link.quiet.as_deref();
+            let link = &game.link;
+            let quiet = (link.quiet.as_deref()).map(|game| App::of(link.app_id.as_deref(), game));
             // Once it is back, it may stay paused for as long as it likes.
             game.live_epoch().is_none()
                 && (Instant::now() >= *until || !quiet.is_some_and(&mut self.running))
@@ -164,13 +164,12 @@ impl DesktopGroup {
         self.selected_lease().is_some() || self.games.iter().any(|game| game.reserved().is_some())
     }
 
-    /// The name to look up of the app that has answered its welcome, and its ID if it is in the
-    /// shared folder, until its conversation ends.
-    pub(crate) fn connected(&self) -> Option<(&str, Option<&str>)> {
+    /// The app that has answered its welcome, until its conversation ends.
+    pub(crate) fn connected(&self) -> Option<App<'_>> {
         let (index, _, answered) = self.selected.as_ref()?;
         let link = &self.games[*index].link;
         let epoch = link.epoch.as_ref()?;
-        answered.then(|| (known_as(&link.app_id, &epoch.hello), link.app_id.as_deref()))
+        answered.then(|| App::of(link.app_id.as_deref(), &epoch.hello.game))
     }
 
     #[cfg(windows)]
@@ -242,14 +241,14 @@ impl Game {
     }
 
     /// Opens the conversation of a game that was told to wait. `voice` says whether to offer held
-    /// speech to the game with this name. Each conversation asks anew, since the answer can change.
+    /// speech to this app. Each conversation asks anew, since the answer can change.
     /// A game that asks for assistance starts without it, until the host has verified the files.
     #[cfg(any(windows, test))]
     pub(crate) fn activate_desktop(
         &mut self,
         epoch: &str,
         key: &str,
-        voice: impl FnOnce(&str) -> bool,
+        voice: impl FnOnce(App) -> bool,
     ) {
         if self.reserved() != Some(epoch) || !self.eligible() {
             return;
@@ -270,7 +269,7 @@ impl Game {
         if current.version == 2 && current.hello.decision_model == Some(DecisionRequest::Enabled) {
             current.decision_gate = DecisionGate::WaitingForFiles;
         }
-        let offered = voice(known_as(&self.link.app_id, &current.hello));
+        let offered = voice(App::of(self.link.app_id.as_deref(), &current.hello.game));
         let voice = offered && current.version == 2 && current.hello.talk_key == Some(true);
         current.promote(&Ready::t1(voice), &mut self.link.out, Instant::now());
         current.confirm_talk_key(voice);
@@ -291,7 +290,7 @@ impl Game {
 
     /// Update the desktop offer without granting voice to an unsupported client.
     #[cfg(any(windows, test))]
-    pub(crate) fn offer_desktop_voice(&mut self, voice: impl FnOnce(&str) -> bool) {
+    pub(crate) fn offer_desktop_voice(&mut self, voice: impl FnOnce(App) -> bool) {
         self.update_voice(voice, true);
     }
 
@@ -313,10 +312,10 @@ impl Game {
     /// status was read. Without a newer status that time passes by itself, so another thread can
     /// keep the answer. `None` if the app's welcome offers no voice.
     #[cfg(any(windows, test))]
-    pub(crate) fn talk_until(&self) -> Option<(&str, Instant)> {
+    pub(crate) fn talk_until(&self) -> Option<(App<'_>, Instant)> {
         self.connected_app()?;
         let epoch = self.link.epoch.as_ref()?;
-        let app = known_as(&self.link.app_id, &epoch.hello);
+        let app = App::of(self.link.app_id.as_deref(), &epoch.hello.game);
         let status = epoch.game.as_ref()?;
         epoch
             .key_eligible(Instant::now())

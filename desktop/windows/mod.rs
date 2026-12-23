@@ -190,6 +190,7 @@ impl GameLink {
                         &runner.index,
                         &runner.pin,
                         runner.game_folders.clone(),
+                        &console::Approved::new(),
                         flag.clone(),
                         typed,
                         &tray::VOICE_OFF,

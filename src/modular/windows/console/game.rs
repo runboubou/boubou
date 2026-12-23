@@ -4,6 +4,7 @@
 use super::super::runner::{Cancelled, Owner};
 use super::super::turn::{Requirement, Runner, Sink, Talk, queue::Queue};
 use super::{Actions, Console, Floor, Guest, Output, Voice, plain};
+use crate::shared::link::app::App;
 use crate::shared::link::{DeliveryStatus, Game, Host, Ready, Shown, desktop::DesktopGroup};
 use crate::trace::Refusal;
 use anyhow::{Context, Result};
@@ -291,7 +292,7 @@ impl Talk for Game {
         self.unspoken();
     }
 
-    fn talk_until(&self) -> Option<(&str, Instant)> {
+    fn talk_until(&self) -> Option<(App<'_>, Instant)> {
         Self::talk_until(self)
     }
 }
@@ -337,7 +338,7 @@ impl Talk for ObservedGame<'_> {
         Talk::release(self.0);
     }
 
-    fn talk_until(&self) -> Option<(&str, Instant)> {
+    fn talk_until(&self) -> Option<(App<'_>, Instant)> {
         self.0.talk_until()
     }
 }

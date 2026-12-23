@@ -1248,7 +1248,7 @@ fn a_quiet_game_that_still_runs_keeps_the_runner_for_its_next_save() {
         let mailbox = Mailbox::new();
         let folder = mailbox.0.canonicalize().unwrap();
         let mut group =
-            desktop::DesktopGroup::new(vec![mailbox.0.clone()], |game| game == "example");
+            desktop::DesktopGroup::new(vec![mailbox.0.clone()], |app| app == App::Named("example"));
         let mut host = Scripted::default();
         app(&mailbox, version, [hello("k3h9x0qa")]);
         group_tick(&mut group, &mut host, false).unwrap();
@@ -2789,11 +2789,11 @@ fn every_conversation_asks_anew_whether_its_game_gets_voice() {
             }
             host.loading = false;
             let mut asked = Vec::new();
-            game.activate_desktop(epoch, "test-runner-key", |game| {
-                asked.push(game.to_owned());
+            game.activate_desktop(epoch, "test-runner-key", |app| {
+                asked.push(app == App::Named(name));
                 voice
             });
-            assert_eq!(asked, [name]);
+            assert_eq!(asked, [true]);
             let welcome = until(&mut game, &mut host, &mailbox, |m| {
                 m["e"] == epoch && m["text"] == true
             });
@@ -2847,12 +2847,12 @@ fn a_desktop_game_is_connected_from_its_answer_until_its_conversation_ends() {
             assert_eq!(group.connected(), None, "paused in its answer");
             app(&mailbox, version, [status(epoch, 4, s)]);
             until(&mut group, &|group| group.connected().is_some());
-            assert_eq!(group.connected(), Some(("example", None)));
+            assert_eq!(group.connected(), Some(App::Named("example")));
 
             // Neither a pause nor a newer welcome undoes the answer, nor three silent seconds.
             app(&mailbox, version, [pause(status(epoch, 5, s))]);
             until(&mut group, &paused);
-            assert_eq!(group.connected(), Some(("example", None)));
+            assert_eq!(group.connected(), Some(App::Named("example")));
             group
                 .poll(|game, _| {
                     let epoch = game.link.epoch.as_mut().unwrap();
@@ -2862,7 +2862,7 @@ fn a_desktop_game_is_connected_from_its_answer_until_its_conversation_ends() {
                 })
                 .unwrap();
             until(&mut group, &|_| welcomed(epoch, true, s));
-            assert_eq!(group.connected(), Some(("example", None)));
+            assert_eq!(group.connected(), Some(App::Named("example")));
         }
         group_tick(&mut group, &mut host, true).unwrap();
         assert_eq!(group.connected(), None, "silent for more than five seconds");
@@ -3216,7 +3216,7 @@ fn held_speech_waits_until_the_game_answers_the_ready_welcome() {
         let end = epoch.game.as_ref().unwrap().at + STALE;
         assert_eq!(
             game.talk_until(),
-            (version == 2).then_some(("example", end))
+            (version == 2).then_some((App::Named("example"), end))
         );
     }
 }
@@ -3228,7 +3228,7 @@ fn held_speech_lasts_until_the_latest_status_goes_stale_or_pauses() {
     let (_, first) = game.talk_until().unwrap();
     // A pass that reads no new status moves nothing.
     game.tick_with(&mut host, false).unwrap();
-    assert_eq!(game.talk_until(), Some(("example", first)));
+    assert_eq!(game.talk_until(), Some((App::Named("example"), first)));
     app(&mailbox, 2, [status("k3h9x0qa", 4, s)]);
     game.tick_with(&mut host, false).unwrap();
     assert!(game.talk_until().unwrap().1 > first);

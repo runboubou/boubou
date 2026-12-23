@@ -5,10 +5,11 @@
 use super::super::turn::{Holds, Output, Sink, Talk};
 use super::desktop_trouble::VoiceOff;
 use super::held::Voice;
-use super::key::front::{Grant, known};
+use super::key::front::{Approved, Grant};
 use super::key::{self, Link};
 use super::lazy::Lazy;
 use super::mic::{MicError, Microphone};
+use crate::shared::link::app::App;
 use anyhow::Result;
 use std::io;
 use std::mem;
@@ -35,7 +36,7 @@ pub(super) struct Speech<S = cpal::Stream> {
     voice: Option<Lazy<Open<S>, Check, S>>,
     /// The key thread, or why there is none.
     thread: Result<JoinHandle<()>, VoiceOff>,
-    /// The game of this conversation would get voice if it worked.
+    /// The app of this conversation would get voice if it worked.
     known: bool,
     /// What the menu says about voice.
     menu: &'static Mutex<Option<VoiceOff>>,
@@ -45,9 +46,11 @@ pub(super) struct Speech<S = cpal::Stream> {
 impl Speech {
     /// Starts the key thread. An accepted press opens the microphone. A process
     /// has one key thread at a time, so drop the last `Speech` first.
-    pub(super) fn start(menu: &'static Mutex<Option<VoiceOff>>) -> Self {
+    /// `approved` holds the programs that count for apps in the shared folder.
+    pub(super) fn start(menu: &'static Mutex<Option<VoiceOff>>, approved: Approved) -> Self {
         Self::new(
             menu,
+            approved,
             super::mic::consent::denied(),
             |link, grant| key::raw::win::spawn(link, key::front::win::allowed(grant)),
             Microphone::open_unless_denied,
@@ -62,13 +65,14 @@ impl<S> Speech<S> {
     /// gone. `open` runs at an accepted press while the microphone is closed.
     fn new(
         menu: &'static Mutex<Option<VoiceOff>>,
+        approved: Approved,
         denied: bool,
         spawn: impl FnOnce(Link, Arc<Grant>) -> io::Result<JoinHandle<()>>,
         mut open: impl FnMut() -> Result<Microphone<S>, MicError> + 'static,
         check: impl FnMut() -> Option<Result<(), MicError>> + 'static,
         clock: impl Fn() -> Instant + 'static,
     ) -> Self {
-        let grant = Arc::new(Grant::default());
+        let grant = Arc::new(Grant::new(approved));
         let (link, keys) = key::link();
         let thread = if denied {
             Err(VoiceOff::Denied)
@@ -159,17 +163,17 @@ impl<S> Voice for Speech<S> {
         self.grant.until()
     }
 
-    fn offers(&mut self, game: &str) -> bool {
-        self.known = known(game);
+    fn offers(&mut self, app: App) -> bool {
+        self.known = self.grant.knows(app);
         self.tell();
-        self.grant.look(Some((game, Instant::now() + LOOKING)));
+        self.grant.look(Some((app, Instant::now() + LOOKING)));
         // Until its program has been in front, it may be one whose key never counts (#620).
         self.known && self.grant.seen() && !self.stopped()
     }
 
-    fn offers_first(&mut self, game: &str) -> bool {
+    fn offers_first(&mut self, app: App) -> bool {
         self.grant.forget();
-        self.offers(game)
+        self.offers(app)
     }
 }
 

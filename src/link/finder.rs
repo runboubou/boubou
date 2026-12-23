@@ -1,6 +1,6 @@
 //! Finds the mailboxes to watch: fixed places, and the folders that apps create in
 //! `~/.boubou/apps`, each named after its app ID.
-use super::{HEARTBEAT, folders, is_recent};
+use super::{HEARTBEAT, app::is_app_id, folders, is_recent};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
@@ -230,45 +230,10 @@ fn name_in(apps: &Path, real: &Path, folder: &Path) -> Option<OsString> {
     (folder.file_name().filter(|_| parent == apps)).map(Into::into)
 }
 
-fn is_app_id(name: &str) -> bool {
-    name.len() <= 64
-        && name.split(['.', '_', '-']).all(|group| {
-            !group.is_empty()
-                && (group.bytes()).all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        })
-}
-
 #[cfg(test)]
 impl Mailboxes {
     /// Lets the next look list the shared folder at once.
     pub(super) fn expire(&mut self) {
         self.due = Instant::now();
-    }
-}
-
-#[test]
-fn an_app_id_is_groups_of_lowercase_letters_and_digits() {
-    for name in ["a", "com.example.reader", "my-app_2", "7", &"x".repeat(64)] {
-        assert!(is_app_id(name), "{name}");
-    }
-    for name in [
-        "",
-        ".",
-        "..",
-        ".a",
-        "a.",
-        "a..b",
-        "a.-b",
-        "-",
-        "A",
-        "Com.example",
-        "a b",
-        "a/b",
-        "é",
-        "a\n",
-        "\u{1b}[2J",
-        &"x".repeat(65),
-    ] {
-        assert!(!is_app_id(name), "{name:?}");
     }
 }

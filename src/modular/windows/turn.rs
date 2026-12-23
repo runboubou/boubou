@@ -7,6 +7,7 @@ use super::reply::{Reply, ReplyEvent};
 #[cfg(test)]
 use crate::gaps::Meter;
 use crate::gaps::Stats;
+use crate::shared::link::app::App;
 use crate::trace::Refusal;
 use anyhow::{Result, anyhow, ensure};
 use cpal::StreamInstant;
@@ -232,7 +233,7 @@ pub(in crate::windows) trait Talk {
     fn release(&mut self);
     /// The game that takes held speech now, and until when without a newer status. `None`
     /// keeps the talk key off. Only the desktop app asks.
-    fn talk_until(&self) -> Option<(&str, Instant)> {
+    fn talk_until(&self) -> Option<(App<'_>, Instant)> {
         None
     }
 }
