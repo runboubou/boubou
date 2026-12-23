@@ -17,6 +17,7 @@ import torch
 from openai.types.realtime import RealtimeConversationItemFunctionCall, RealtimeFunctionTool
 from speech_to_speech.api.openai_realtime import websocket_router
 from speech_to_speech.api.openai_realtime.service import RealtimeService
+from speech_to_speech.arguments_classes.vad_arguments import VADHandlerArguments
 from speech_to_speech.LLM.audio_input_notifier import AudioInputNotifier
 from speech_to_speech.LLM.chat import Chat, make_user_message
 from speech_to_speech.pipeline.cancel_scope import CancelScope
@@ -45,6 +46,13 @@ class Detector:
         pass
 
 
+class LoudDetector(Detector):
+    """Quiet PCM is background, so a test can tell which of it was kept."""
+
+    def __call__(self, samples, rate):
+        return (samples.abs().max() > 0.5).float()
+
+
 class Ears(BaseSTTHandler):
     """Speech recognition with scripted results."""
 
@@ -61,7 +69,7 @@ class Ears(BaseSTTHandler):
 class Runner:
     """One session of the runner's Realtime service and VAD, fed through its client events."""
 
-    def __init__(self):
+    def __init__(self, detector=Detector, **options):
         listen, self.turns = Event(), SpeculativeTurnTracker()
         listen.set()
         self.service = RealtimeService(speculative_turns=self.turns, text_prompt_queue=Queue())
@@ -69,16 +77,18 @@ class Runner:
         self.chat = self.service._state(self.session).runtime_config.chat
         self.unit = SimpleNamespace(service=self.service, input_queue=Queue(), cancel_scope=CancelScope())
         self.transport, self.speech = AsyncMock(), Queue()
-        with patch.object(torch.hub, "load", return_value=(Detector(), None)):
+        with patch.object(torch.hub, "load", return_value=(detector(), None)):
             self.vad = VADHandler(Event(), self.unit.input_queue, Queue(), setup_kwargs=dict(
                 should_listen=listen, speculative_turns=self.turns, text_output_queue=self.speech,
-                smart_turn=False, short_segment_merge_ms=7000))
+                vad="silero", smart_turn=False, **{"short_segment_merge_ms": 7000, **options}))
 
     async def dispatch(self, event):
         await websocket_router._dispatch_client_event(self.unit, self.session, event, self.transport)
 
     async def append(self, value, samples):
-        pcm = np.full(samples, value, dtype="<i2")
+        await self.send(np.full(samples, value, dtype="<i2"))
+
+    async def send(self, pcm):
         await self.dispatch({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm).decode()})
 
     def run(self):
@@ -165,6 +175,151 @@ async def push_to_talk():
     np.testing.assert_array_equal(turn.audio[turn.audio != 0], np.repeat([1000 / 32768, -1000 / 32768], 16 * 512))
     # The session's pause length outlives the release.
     assert runner.vad.iterator.min_silence_samples == 16000 * 30
+
+
+def detection(settings):
+    return {"type": "session.update", "session": {"type": "realtime", "audio": {"input": {
+        "turn_detection": settings if settings is None else {"type": "server_vad", **settings}}}}}
+
+
+async def detection_settings():
+    """All three settings reach the detector, and what a client takes back returns to the startup value."""
+    # The packaged command lines leave all three at these defaults, which API.md gives.
+    packaged = VADHandlerArguments()
+    runner = Runner(speech_pad_ms=packaged.speech_pad_ms, min_silence_ms=packaged.min_silence_ms, thresh=packaged.thresh)
+    iterator = runner.vad.iterator
+
+    async def applied(*updates):
+        for settings in updates:
+            await runner.dispatch(detection(settings))
+        await runner.append(0, 512)
+        runner.run()
+        # The detector holds at least the startup padding. The rest is cut when a sound starts.
+        return iterator.threshold, iterator.min_silence_samples, runner.vad._boubou_padding
+
+    startup = 0.6, 16 * 64, 16 * 500
+    chosen = {"threshold": 0.3, "silence_duration_ms": 700, "prefix_padding_ms": 900}
+    assert await applied() == startup
+    assert await applied(chosen) == (0.3, 16 * 700, 16 * 900)
+    assert await applied({"create_response": False}) == (0.3, 16 * 700, 16 * 900)  # Partial updates merge.
+    assert await applied({"threshold": None}) == (0.6, 16 * 700, 16 * 900)
+    assert await applied({"silence_duration_ms": None}) == (0.6, 16 * 64, 16 * 900)
+    assert await applied({"prefix_padding_ms": None}) == startup
+    assert await applied({"threshold": 0, "silence_duration_ms": 0, "prefix_padding_ms": 0}) == (0, 0, 0)
+    assert await applied(chosen, None, {}) == startup
+    assert await applied({"silence_duration_ms": 10 ** 400}) == (0.6, 16 * 10 ** 400, 16 * 500)
+    assert await applied(chosen) == (0.3, 16 * 700, 16 * 900)
+    runner.vad.on_session_end()
+    assert (iterator.threshold, iterator.min_silence_samples, iterator.speech_pad_samples) == startup
+    assert runner.vad._boubou_padding == startup[2]
+
+
+async def detection_padding():
+    """Exactly the chosen audio before a sound is kept. It is never repeated and never counts as speech."""
+    quiet = np.arange(-8000, 8000, dtype="<i2")  # One second of distinct samples.
+    loud = np.full(16 * 512, 20000, dtype="<i2")
+    for padding, kept in ((None, 8000), (0, 0), (30, 480), (900, 14400), (10000, 2 * 16384)):
+        runner = Runner(LoudDetector, speech_pad_ms=500)
+        await runner.dispatch(detection({"prefix_padding_ms": padding}))
+        before, pause = np.resize(quiet, 2 * 16384), quiet[:16 * 512]
+        pcm = np.concatenate((before, loud, pause, loud, np.zeros(8 * 512, dtype="<i2")))
+        await runner.send(pcm)
+        (turn,), wire = runner.run()  # The second sound continues the turn, so its audio has both.
+        # The 64 ms of silence that end a sound are three chunks.
+        end = len(before) + len(loud) + 3 * 512
+        expected = pcm[len(before) - kept:end]
+        started = next(event for event in wire if event.type == "input_audio_buffer.speech_started")
+        assert started.audio_start_ms == (len(before) - kept) // 16, (padding, started)
+        resumed = len(before) + len(loud) + len(pause)
+        continued = pcm[max(end, resumed - kept):resumed + len(loud) + 3 * 512]
+        np.testing.assert_array_equal(np.round(turn.audio * 32768), np.concatenate((expected, continued)))
+
+        runner = Runner(LoudDetector, speech_pad_ms=500)
+        await runner.dispatch(detection({"prefix_padding_ms": padding}))
+        await runner.send(np.concatenate((before, loud[:4 * 512], np.zeros(8 * 512, dtype="<i2"))))
+        assert runner.run()[0] == [], padding
+
+        # A click is rejected, but the padding of the speech after it can still reach back over it.
+        runner = Runner(LoudDetector, speech_pad_ms=500, short_segment_merge_ms=0)
+        await runner.dispatch(detection({"prefix_padding_ms": padding}))
+        ahead = np.concatenate((before, loud[:512], quiet[:8 * 512]))
+        pcm = np.concatenate((ahead, loud, np.zeros(8 * 512, dtype="<i2")))
+        await runner.send(pcm)
+        (turn,), wire = runner.run()
+        start = max(0, len(ahead) - (10000 * 16 if padding == 10000 else kept))
+        np.testing.assert_array_equal(np.round(turn.audio * 32768), pcm[start:len(ahead) + len(loud) + 3 * 512])
+        assert [event.audio_start_ms for event in wire if event.type == "input_audio_buffer.speech_started"] == [
+            start // 16], padding
+
+
+async def detection_padding_keeps_turn_decisions():
+    """The same pause continues a turn or starts one with any padding, also after a short sound.
+    Boubou discards that sound. The runner can also hold it and join it to the next one."""
+    async def revisions(padding, pause, short, merge):
+        runner = Runner(speech_pad_ms=500, short_segment_merge_ms=merge)
+        await runner.dispatch(detection({"prefix_padding_ms": padding}))
+        await runner.append(1000, 16 * 512)
+        await runner.append(0, pause * 512)
+        if short:
+            await runner.append(1000, 4 * 512)
+            await runner.append(0, 5 * 512)
+        await runner.append(1000, 16 * 512)
+        await runner.append(0, 8 * 512)
+        turns, _ = runner.run()
+        return turns[-1].turn_revision
+
+    # The window is 7 s from the end of the turn to 500 ms before the next sound.
+    # A discarded sound and the silence after it, nine chunks, are part of the pause.
+    for merge, short, (pause, continues) in product(
+            (0, 7000), (False, True), ((225, 1), (236, 1), (239, 0), (400, 0))):
+        silence = pause - 9 if short and not merge else pause
+        found = [await revisions(padding, silence, short, merge) for padding in (None, 0, 900, 10000)]
+        assert found == [continues] * 4, (merge, pause, short, found)
+
+
+async def detection_refusals(voice):
+    """A setting outside its range refuses the whole event and leaves the session as it was."""
+    runner = Runner()
+    config = runner.service._state(runner.session).runtime_config
+    route = voice["keep_startup_voice"](websocket_router._dispatch_client_event)
+
+    async def update(settings, **session):
+        event = dict(detection(settings), event_id="client")
+        event["session"].update(session)
+        runner.transport.send_events.reset_mock()
+        await route(runner.unit, runner.session, event, runner.transport)
+        (sent,), = (call.args[0] for call in runner.transport.send_events.await_args_list)
+        return sent
+
+    assert (await update({"threshold": 0.3, "silence_duration_ms": 700, "prefix_padding_ms": 900})).type == \
+        "session.updated"
+    before = config.session.model_dump()
+    whole = (-1, 0.5, "0.5", "-1", True, False, "nan", float("inf"), "x", [], {},
+             "7e2", "700.", "\u0667", 1e19)  # The parser takes none of the last four.
+    for field, expected, values in (
+            ("threshold", "a number from 0 to 1", (-1, -0.01, 1.01, "2", True, False, float("nan"), "nan", "x", [],
+                                                      "\u0660")),
+            ("silence_duration_ms", "a whole number of at least 0", whole),
+            ("prefix_padding_ms", "a whole number from 0 to 30000", (*whole, 30001))):
+        path = "session.audio.input.turn_detection." + field
+        for value in values:
+            sent = await update({field: value, "create_response": False}, instructions="Changed.")
+            assert sent.type == "error", (field, value, sent)
+            assert (sent.error.type, sent.error.code, sent.error.param, sent.error.event_id, sent.error.message) == (
+                "invalid_request_error", "invalid_value", path, "client", f"{path} must be {expected}."), sent
+            assert config.session.model_dump() == before, (field, value)
+    assert (await update({"threshold": -1}, voice="Luna")).error.code == "unsupported_parameter"
+    assert (await update({"threshold": -1}, type="transcription")).error.type == "invalid_session_type"
+
+    for settings in ({"threshold": 0, "silence_duration_ms": 0, "prefix_padding_ms": 0},
+                     {"threshold": 1, "silence_duration_ms": 10 ** 30, "prefix_padding_ms": 30000},
+                     {"threshold": "0.5", "silence_duration_ms": "700", "prefix_padding_ms": 900.0},
+                     dict.fromkeys(("threshold", "silence_duration_ms", "prefix_padding_ms"))):
+        sent = await update(settings)
+        assert sent.type == "session.updated", sent
+        stored = sent.session.audio.input.turn_detection
+        for field, value in settings.items():
+            assert getattr(stored, field) == {"0.5": 0.5, "700": 700}.get(value, value), (field, stored)
 
 
 async def link_holds():
@@ -2645,6 +2800,10 @@ if __name__ == "__main__":
     for soft_ended in (False, True):
         asyncio.run(check(soft_ended))
     asyncio.run(push_to_talk())
+    asyncio.run(detection_settings())
+    asyncio.run(detection_padding())
+    asyncio.run(detection_padding_keeps_turn_decisions())
+    asyncio.run(detection_refusals(voice))
     asyncio.run(manual_turns(voice))
     asyncio.run(mode_updates_only_on_change())
     asyncio.run(manual_filter_and_unregistered_session())

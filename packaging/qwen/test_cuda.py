@@ -1155,6 +1155,24 @@ class Context(Fixture):
 
         self.service.dispatch_pipeline_event(self.session, TranscriptionCompletedEvent(transcript=text))
 
+    def test_an_invalid_detection_setting_is_refused_before_counting(self):
+        self.connect()
+
+        def update(padding):
+            return self.send("session.update", session={"type": "realtime", "instructions": "Changed.", "audio": {
+                "input": {"turn_detection": {"type": "server_vad", "prefix_padding_ms": padding}}}})
+
+        before, counted = self.state.runtime_config.session.model_dump(), len(self.posts("/v1/responses/input_tokens"))
+        (event,) = update(30001)
+        self.assertEqual(
+            (event.type, event.error.type, event.error.code, event.error.param, event.error.event_id),
+            ("error", "invalid_request_error", "invalid_value",
+             "session.audio.input.turn_detection.prefix_padding_ms", "client"))
+        self.assertEqual(self.state.runtime_config.session.model_dump(), before)
+        self.assertEqual(len(self.posts("/v1/responses/input_tokens")), counted)
+        self.assertEqual([event.type for event in update(300)], ["session.updated"])
+        self.assertGreater(len(self.posts("/v1/responses/input_tokens")), counted)
+
     def test_link_checks_the_selected_request_and_recovers_after_an_overflow(self):
         self.connect(link=True)
         self.accept("conversation.item.create", "conversation.item.created", item=self.user("Where?"))

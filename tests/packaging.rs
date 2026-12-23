@@ -1340,7 +1340,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
                      "speech_to_speech.TTS", "speech_to_speech.TTS.qwen3_tts_handler",
                      "speech_to_speech.api.openai_realtime.handlers.audio",
                      "speech_to_speech.pipeline.speculative_turns", "speech_to_speech.VAD",
-                     "speech_to_speech.VAD.vad_handler"):
+                     "speech_to_speech.VAD.vad_handler", "speech_to_speech.VAD.vad_iterator", "torch"):
             sys.modules[name] = MagicMock()
         with TemporaryDirectory() as folder:
             cache = Path(folder)
