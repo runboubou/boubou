@@ -12,7 +12,7 @@ from concurrent.futures import Future
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from openai.types.realtime.conversation_item import (
     RealtimeConversationItemFunctionCall, RealtimeConversationItemFunctionCallOutput,
@@ -900,6 +900,61 @@ class Decisions(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 parse(invalid)
 
+    @mlx_pin
+    def test_mlx_decision_that_ended_by_itself_can_lack_only_closing_brackets(self):
+        from speech_to_speech.LLM import language_model as lm
+
+        save = {"type": "function", "name": "save", "parameters": {
+            "type": "object", "required": ["story"], "additionalProperties": False, "properties": {
+                "story": {"type": "string"}, "pages": {"type": "integer"}, "final": {"type": "boolean"},
+                "tags": {"type": "array", "items": {"type": "string"}}, "place": {"type": "object"}}}}
+
+        def decide(text, choice="assisted", *, reason="stop", cap=9000, cancelled=False):
+            """What mlx() makes of a generated text, one token per character."""
+            def tokens(*_, **options):
+                for at, char in enumerate(text[2:], 1):  # The runner writes the first two itself.
+                    yield SimpleNamespace(text=char, finish_reason=reason if at == len(text) - 2 else None)
+
+            model = SimpleNamespace(
+                model=None, _generation_lock=MagicMock(), gen_kwargs={"max_new_tokens": cap},
+                tokenizer=SimpleNamespace(apply_chat_template=lambda *_, **options: "", encode=list),
+                _check_stop=lambda *_: False, _finish_mlx_generation=lambda iterator: None)
+            ctx = SimpleNamespace(tools=[], printable_text="", turn_id=None, turn_revision=None)
+            chat = SimpleNamespace(to_transformers_chat=lambda: [{"role": "user", "content": "Save it."}])
+            with (patch.object(lm, "mlx_stream_generate", tokens, create=True),
+                  patch.object(lm, "MLXLockContext", MagicMock()), patch.object(actions, "mlx_keys")):
+                chunks = list(actions.mlx(model, None, [save], choice, lambda: cancelled, chat, None, None, ctx,
+                                          None, None))
+            self.assertEqual([call for chunk in chunks for call in chunk.tools], ctx.tools)
+            return [json.loads(call.arguments) for call in ctx.tools] or ctx.printable_text
+
+        story = 'The keeper wrote "{[" and \\ in his log.\n' * 60
+        whole = json.dumps({"save": {"story": story}})
+        for choice in ("assisted", "required"):
+            for text in (whole, whole[:-1], whole[:-1] + "\n", whole[:-2]):
+                with self.subTest(choice=choice, end=text[-3:]):
+                    self.assertEqual(decide(text, choice), [{"story": story}])
+        for end, value in ((',"tags":["a"', {"tags": ["a"]}), (',"tags":[]', {"tags": []}),
+                           (',"place":{"at":["sea"', {"place": {"at": ["sea"]}}), (',"final":true', {"final": True}),
+                           (',"pages":2}', {"pages": 2})):
+            with self.subTest(end=end):
+                self.assertEqual(decide('{"save":{"story":"x"' + end), [{"story": "x", **value}])
+        self.assertEqual(decide('{"?":"Which story?"'), "Which story?")
+
+        start = '{"save":{"story":"x"'
+        for bad in (whole[:-3], '{"save":{"story":"x\\"', '{"save":{"story":"x}', '{"save":{"story":',
+                    '{"save":{"story"', '{"save":{', '{"save":{}', '{"save"', '{"', start + ",",
+                    start + ',"final"', start + ',"final":', start + ',"final":tru', start + ',"pages":2',
+                    start + ',"pages":"2"', start + ',"tags":[', start + ',"tags":["a",', start + ',"tags":["a"}',
+                    start + ',"place":{', start + ',"other":"y"', start + ',"story":"y"',
+                    start + '},"save":{"story":"y"}', start + "} Done", start + "]", whole + "}",
+                    whole + whole[:-1], '{"other":{"story":"x"}', '{"?":"Which', '{"?":"<tool_call>"'):
+            with self.subTest(bad=bad[-30:]), self.assertRaises(ValueError):
+                decide(bad)
+        for options in ({"cap": len(whole) - 3}, {"reason": "length"}, {"reason": None}):
+            with self.subTest(options), self.assertRaises(ValueError):
+                decide(whole[:-1], **options)
+        self.assertEqual(decide(whole[:-1], cancelled=True), "")
 
     def test_a_cut_spoken_answer_keeps_its_whole_characters(self):
         asked = SimpleNamespace(session=SimpleNamespace(max_output_tokens=60))

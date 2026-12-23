@@ -658,6 +658,21 @@ def parse(text, tools, choice):
     return item
 
 
+def close_brackets(text):
+    """Add the closing brackets that an MLX decision left out before it ended by itself. The model servers
+    of the other runners do not let a decision end there. parse() still refuses everything else."""
+    # A number or an open bracket at the end does not show that its value is whole.
+    if not re.search(r'["\]}a-z]\s*\Z', text):
+        return text
+    missing = ""
+    for mark in re.findall(r'"(?:[^"\\]|\\.)*"?|[][{}]', text, re.S):
+        if mark in ("{", "["):
+            missing = ("}" if mark == "{" else "]") + missing
+        elif mark in ("}", "]"):
+            missing = missing[1:]
+    return text + missing
+
+
 # The start of a spoken decision, with whole JSON characters only.
 _SPOKEN_START = re.compile(r'\s*\{\s*"\?(?:"\s*:\s*"((?:[^"\\]|\\(?:u[0-9a-fA-F]{4}|[^u]))*))?')
 
@@ -1271,7 +1286,7 @@ def mlx(model, generate, tools, choice, cancelled, chat, language, gen, ctx, con
         result = cut_answer(ctx.raw_generated_text, choice, config, response, link)
         ctx._boubou_cut_off = True
     elif finished:
-        result = parse(ctx.raw_generated_text, tools, choice)
+        result = parse(close_brackets(ctx.raw_generated_text), tools, choice)
     else:
         raise ValueError("Incomplete tool decision")
     if cancelled() or model._check_stop(gen, ctx):
