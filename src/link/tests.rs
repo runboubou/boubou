@@ -680,6 +680,11 @@ fn script(name: &str) -> Script {
             &["Ça va? 你好 😀"],
         ),
         "rewrite_past_16kb.json" => (vec![reply(ALL, "Staying.", &[])], &[], &["Wait here."]),
+        "turn_tool_choice_v2.json" => (
+            vec![V2_CALL, reply(&[], "The gate is open.", &[])],
+            &[("c1", "started")],
+            &["Follow me.", "Is the gate open?"],
+        ),
         "second_call_refused.json" => (
             vec![
                 reply(
@@ -738,7 +743,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 18);
+    assert_eq!(names.len(), 19);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
@@ -783,6 +788,9 @@ fn replay(name: &str, scenario: &Value) {
         replies: script.replies.into(),
         ..Runner::default()
     };
+    if name == "turn_tool_choice_v2.json" {
+        runner.named.push_back("follow");
+    }
     let start = Instant::now();
     let mut link = None;
     let mut session = None;
