@@ -1,0 +1,103 @@
+{
+  "about": "A v2 game asks for longer exact replies. The confirmed maximum is 4,096 characters. A line of more than 256 is read and shown whole, and one above the maximum is dropped whole.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The game asks for exact replies of more than 256 characters.",
+      "rewrite": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "event_reply": true, "long_reply": true}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou handles the new hello, and the runner confirms the length.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The welcome confirms long_reply with the longest line.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "event_reply": true, "long_reply": {"maximum_characters": 4096}}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game reads the confirmation.",
+      "handle": [1]
+    },
+    {
+      "ms": 1000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the welcome and supply a line of 305 characters.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "event", "id": "g1", "gen": 0, "kind": "arrival", "facts": {}, "reply": "West wing, room 41: the reading room is open from nine to five. The lift is next to the cloakroom. 请先登记，然后上二楼。 图书馆九点开门。😀 Café tables are free after noon. Keep your ticket, because the guard at the bridge asks for it on the way back. The last ferry leaves at six from pier 2, so be there ten minutes early."}
+      ]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou gives the whole line to the voice.",
+      "handle": [2, 3]
+    },
+    {
+      "ms": 1600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The final say has the line unchanged.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "say", "turn": "g1", "gen": 0, "text": "West wing, room 41: the reading room is open from nine to five. The lift is next to the cloakroom. 请先登记，然后上二楼。 图书馆九点开门。😀 Café tables are free after noon. Keep your ticket, because the guard at the bridge asks for it on the way back. The last ferry leaves at six from pier 2, so be there ten minutes early.", "final": true}
+      ]
+    },
+    {
+      "ms": 1750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g1.",
+      "handle": [2]
+    },
+    {
+      "ms": 2000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the line. The next one has 4,097 characters, one too many.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "event", "id": "g2", "gen": 0, "kind": "arrival", "facts": {}, "reply": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+      ]
+    },
+    {
+      "ms": 2100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou drops the whole event. It neither cuts nor reads the line.",
+      "handle": [4]
+    },
+    {
+      "ms": 2600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "BouBou's status acknowledges the event all the same. No say follows.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "status", "ack": 5, "b": "m2p7r4tz", "mode": "idle"}
+      ]
+    },
+    {
+      "ms": 2750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game shows no subtitle for g2.",
+      "handle": [3]
+    }
+  ]
+}

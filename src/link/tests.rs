@@ -326,6 +326,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     hello["silent_failure"] = json!(true);
     hello["exact_instructions"] = json!(false);
     hello["app_reply_length"] = json!(false);
+    hello["long_reply"] = json!(false);
     hello["max_output_tokens"] = json!("60");
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     game.link.heartbeat(false, false);
@@ -344,6 +345,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(welcome.get("silent_failure").is_none());
     assert!(welcome.get("exact_instructions").is_none());
     assert!(welcome.get("app_reply_length").is_none());
+    assert!(welcome.get("long_reply").is_none());
     assert!(welcome.get("max_output_tokens").is_none());
     let status = mail.iter().find(|value| value["t"] == "status").unwrap();
     assert_eq!(status["v"], 1);
@@ -444,6 +446,10 @@ impl Runner {
                         json!({"type": "session.updated", "session": event["session"]});
                     // Whether or not the app asked for ask_timeout.
                     receipt["host_deadlines_confirmed"] = json!(true);
+                    // Whether or not the app asked for long_reply.
+                    if !self.unconfirmed {
+                        receipt["long_reply_confirmed"] = json!({"maximum_characters": 4096});
+                    }
                     if event["session"]["decision_turns"] == true && !self.unconfirmed {
                         receipt["decision_turns_confirmed"] = json!(true);
                     }
@@ -718,6 +724,7 @@ fn script(name: &str) -> Script {
         "assistance_unconfirmed_v2.json" => {
             (vec![reply(&[], "I'm here.", &[])], &[], &["Are you there?"])
         }
+        "long_reply_v2.json" => (vec![], &[], &[]),
         "max_output_tokens_v2.json" => (
             vec![
                 reply(&[], "The ferry leaves at nine from the", &[]),
@@ -811,7 +818,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 22);
+    assert_eq!(names.len(), 23);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
@@ -2388,6 +2395,94 @@ fn app_replies_wait_for_the_result_receipt_and_never_run_the_model_again() {
         assert_eq!(game.link.out.turns.back().unwrap().reply, line);
         assert_eq!(game.runner.played, [vec![1, -2]]);
         assert_eq!(game.runner.responses, 1);
+    }
+}
+
+/// A game that supplies `line` in one kind of message. `asked` and `confirmed` are about long_reply.
+fn supplied(kind: &str, line: &str, asked: bool, confirmed: bool) -> Game {
+    let mut hello = vectors("valid.json")[0].clone();
+    hello["v"] = json!(2);
+    hello["app_reply"] = json!(true);
+    hello["event_reply"] = json!(true);
+    if asked {
+        hello["long_reply"] = json!(true);
+    }
+    let mut game = Game {
+        link: Link::new("m2p7r4tz".into(), talk()),
+        runner: Runner {
+            replies: [FOLLOW_CALL].into(),
+            unconfirmed: !confirmed,
+            ..Runner::default()
+        },
+        file: format!("{hello}\n"),
+        s: 1,
+        now: Instant::now(),
+    };
+    game.step(0);
+    let expected = (asked && confirmed).then(|| json!({"maximum_characters": 4096}));
+    assert_eq!(game.mail()[0].get("long_reply"), expected.as_ref());
+    assert!(
+        !json!(game.runner.sessions)
+            .to_string()
+            .contains("long_reply")
+    );
+    game.status(0, false);
+    match kind {
+        "turn" => game.send(
+            json!({"t":"turn","id":"g1","gen":1,"input":"Read it.","state":{},
+                                   "offered":[],"reply":line}),
+        ),
+        "review" => {
+            game.speak(Some("Read it."));
+            let mut decision = review(&mut game);
+            decision["review"]["reply"] = json!(line);
+            game.send(decision);
+        }
+        "event" => game.send(
+            json!({"t":"event","id":"g1","gen":0,"kind":"arrival","facts":{},
+                                    "reply":line}),
+        ),
+        "result" => {
+            game.turn("g1", 1, "Follow me.");
+            game.step(0);
+            game.send(json!({"t":"result","call":"c1","status":"done","reply":line}));
+        }
+        _ => unreachable!(),
+    }
+    game.step(0);
+    game.step(0);
+    game
+}
+
+#[test]
+fn a_confirmed_long_reply_reaches_the_voice_and_the_caption_whole() {
+    let line = |length| -> String {
+        "Room 41 is open. 请先登记。😀"
+            .chars()
+            .cycle()
+            .take(length)
+            .collect()
+    };
+    for kind in ["turn", "review", "event", "result"] {
+        for line in [line(257), line(4096), "😀".repeat(4096)] {
+            let mut game = supplied(kind, &line, true, true);
+            assert_eq!(game.runner.readings, [&*line], "{kind}");
+            assert_eq!(game.says(), [&*line], "{kind}");
+            assert_eq!(game.runner.played, [vec![1, -2]], "{kind}");
+            assert_eq!(game.link.out.turns.back().unwrap().reply, line);
+        }
+        for (length, asked, confirmed) in [
+            (4097, true, true),
+            (257, true, false),
+            (257, false, true),
+            (257, false, false),
+        ] {
+            let mut game = supplied(kind, &line(length), asked, confirmed);
+            assert!(game.runner.readings.is_empty(), "{kind} {length}");
+            assert!(game.says().is_empty(), "{kind} {length}");
+        }
+        let mut game = supplied(kind, &line(256), false, false);
+        assert_eq!(game.says(), [line(256)], "{kind}");
     }
 }
 

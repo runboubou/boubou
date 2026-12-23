@@ -76,5 +76,7 @@
   {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "silent_failure": true},
   {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "silent_failure": true},
   {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "decision_turns": true, "silent_failure": true},
-  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "silent_failure": true}
+  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "silent_failure": true},
+  {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "long_reply": true},
+  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "long_reply": {"maximum_characters": 4096}}
 ]

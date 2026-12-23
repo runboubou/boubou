@@ -752,6 +752,8 @@ def name_active_reply(service):
 
 
 SENTENCE_PAUSE_MS = 160
+# The longest exact line that a Link host can send.
+LINE_CHARACTERS = 4096
 
 
 def order_replies(unit, link_line=None):
@@ -767,6 +769,7 @@ def order_replies(unit, link_line=None):
     from speech_to_speech.pipeline.messages import (
         AUDIO_RESPONSE_DONE, EndOfResponse, GenerateResponseRequest, LLMResponseChunk, TTSInput,
     )
+    from speech_to_speech.TTS.openai_compatible_handler import OpenAICompatibleTTSHandler
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
     from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
 
@@ -786,6 +789,8 @@ def order_replies(unit, link_line=None):
         kokoro = isinstance(voice, KokoroTTSHandler)
     # The reply of the last sentence that made a sound.
     heard = None
+    # The reply that reads the last exact line.
+    reading = None
     enqueue, cancel = prompts.put, scope.cancel
     process, generate = model.process, model._generate
     stopped = model.stop_event
@@ -1179,13 +1184,16 @@ def order_replies(unit, link_line=None):
 
     def reply(request):
         nonlocal model_thread, policy, prepared, live_chat, finish_reason, automatic, mlx_overflow
-        nonlocal link_turn, fill_context
+        nonlocal link_turn, fill_context, reading
         if link_line is not None and isinstance(request, TTSInput):
             # Wait on the worker, never on the socket loop. Skip the model and
             # its output processor entirely. The voice releases this same key.
+            # A voice can stop at a length, so give it one short piece at a time.
+            pieces = actions.line_pieces(request.text)
             if acquire(request.response_key, request.cancel_generation):
-                model_thread = None
-                voice.queue_in.put(request)
+                model_thread, reading = None, request.response_key
+                for piece in pieces:
+                    voice.queue_in.put(request.model_copy(update={"text": piece}))
                 voice.queue_in.put(EndOfResponse(response_key=request.response_key,
                                                  cancel_generation=request.cancel_generation))
             return
@@ -1354,15 +1362,22 @@ def order_replies(unit, link_line=None):
             voice_started.clear()
         # Kokoro on MLX trims the silence around each sentence. Put a pause between two of one reply.
         pause = kokoro and key is not None and key == heard
+        spoken = False
         try:
             for output in speak(item):
                 voice_started.set()
+                spoken = True
                 if isinstance(output, np.ndarray) and output.size:
                     if pause:
                         silence = np.zeros(SPEECH_RATE // 1000 * SENTENCE_PAUSE_MS, output.dtype)
                         output = np.concatenate((silence, output))
                     pause, heard = False, key
                 yield output
+            # Some voices only log an error, or stop at a length. Without this, an exact line would complete
+            # with words missing.
+            if (key is not None and key == reading and not interrupted(generation)
+                    and (getattr(voice, "_boubou_cut", False) or not spoken and re.search(r"\w", item.text))):
+                raise RuntimeError("The voice did not read the whole text.")
         except Exception:
             start_cleanup(key)
             yield failure(item)
@@ -1457,6 +1472,9 @@ def order_replies(unit, link_line=None):
         service.context_limits = context_limits
         # A model in this process has no read timeout, and a cancel stops it between prompt steps or tokens.
         service.host_deadlines = True
+    # An HTTP voice reads no exact lines.
+    if service is not None and link_line is not None and not isinstance(voice, OpenAICompatibleTTSHandler):
+        service.long_reply = {"maximum_characters": LINE_CHARACTERS}
     if service is not None and link_line is None:
         name_refused_language(service)
         name_active_reply(service)
@@ -3574,26 +3592,36 @@ def read_aloud(*, whisper_model=None):
                 finished = True
             return blocks
 
-        def complete(generate):
-            def blocks(timer, speech, label, max_tokens, **kwargs):
-                left = max_tokens
+        if qwen:
+            estimate, stream, max_tokens = voice._estimate_max_new_tokens, voice._stream, 0
 
-                def counted(**options):
+            def estimated(text):
+                nonlocal max_tokens
+                max_tokens = estimate(text)
+                return max_tokens
+
+            def complete(parts, *args, **kwargs):
+                left, voice._boubou_cut = max_tokens, False
+
+                def counted():
                     nonlocal left
-                    for part in speech(**options):
-                        left -= getattr(part, "token_count", 0)
+                    for part in parts:
+                        if voice.backend == "mlx":
+                            left -= getattr(part, "token_count", 0)
+                        else:
+                            # CUDA reports no count, only audio, of 12.5 tokens a second.
+                            audio, rate, _ = part
+                            left -= len(audio) * 12.5 / rate
                         yield part
 
-                yield from generate(timer, counted, label=label, max_tokens=max_tokens, **kwargs)
+                yield from stream(counted(), *args, **kwargs)
+                voice._boubou_cut = left < 0.5 and not getattr(voice.model, "ignores_max_tokens", False)
                 # Below the voice's own limit, the handler allows more tokens than the text should need.
-                if (left <= 0 and max_tokens >= voice.max_new_tokens
-                        and not getattr(voice.model, "ignores_max_tokens", False)):
+                # Only an exact line fails there.
+                if voice._boubou_cut and max_tokens >= voice.max_new_tokens:
                     raise RuntimeError("The voice reached its limit before the end of the text.")
-            return blocks
 
-        if qwen and hasattr(voice, "_stream_mlx_generation"):
-            voice._stream_mlx_generation = complete(voice._stream_mlx_generation)
-        if qwen:
+            voice._estimate_max_new_tokens, voice._stream = estimated, complete
             voice._process_custom_voice = confirm(voice._process_custom_voice)
             voice._process_voice_design = confirm(voice._process_voice_design)
             voice._process_voice_clone = confirm(voice._process_voice_clone)

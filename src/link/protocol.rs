@@ -11,6 +11,9 @@ use std::{
 /// The protocol version this side speaks.
 pub const VERSION: u64 = 2;
 
+/// The longest exact `reply` without a confirmed `long_reply`.
+pub const REPLY_CHARACTERS: usize = 256;
+
 /// Game facts: a flat object of strings, numbers and booleans.
 pub type Flat = BTreeMap<String, Value>;
 
@@ -101,6 +104,9 @@ pub struct Hello {
     /// Request that BouBou leaves out its own rule that spoken replies are brief.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply_length: Option<bool>,
+    /// Request an exact `reply` of more than 256 characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub long_reply: Option<bool>,
 }
 
 /// Keeps an explicit null apart from an omitted field.
@@ -143,6 +149,7 @@ impl Hello {
             ask_timeout: None,
             exact_instructions: None,
             app_reply_length: None,
+            long_reply: None,
         }
     }
 }
@@ -260,6 +267,18 @@ pub struct Welcome {
     /// Only after the runner has confirmed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_reply_length: Option<bool>,
+    /// Only for an app that sent `long_reply`, once the runner has confirmed that it reads
+    /// every sentence of a line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub long_reply: Option<LongReply>,
+}
+
+/// How long an exact `reply` can be.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LongReply {
+    /// In Unicode characters.
+    pub maximum_characters: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -636,11 +655,17 @@ impl Message {
     }
 
     pub fn parse_for(line: &str, version: u64) -> Result<Self, String> {
-        Self::parse_in_epoch(line, version, version)
+        Self::parse_in_epoch(line, version, version, REPLY_CHARACTERS)
     }
 
     /// Even during a v1 epoch, a new greeting negotiates with the host's current reader.
-    pub fn parse_in_epoch(line: &str, reader: u64, version: u64) -> Result<Self, String> {
+    /// An exact `reply` has at most `longest` characters.
+    pub fn parse_in_epoch(
+        line: &str,
+        reader: u64,
+        version: u64,
+        longest: usize,
+    ) -> Result<Self, String> {
         if !matches!(reader, 1 | 2) || !matches!(version, 1 | 2) {
             return Err("unsupported reader version".into());
         }
@@ -687,7 +712,7 @@ impl Message {
         if object.get("mic").is_some_and(|value| !value.is_object()) {
             return Err("mic must be an object, otherwise omit it".into());
         }
-        for key in ["context_budget", "ask_timeout"] {
+        for key in ["context_budget", "ask_timeout", "long_reply"] {
             if welcome && object.get(key).is_some_and(|v| !v.is_object()) {
                 return Err(format!("confirm {key} with an object, otherwise omit it"));
             }
@@ -711,9 +736,12 @@ impl Message {
             object.remove("ask_timeout");
             object.remove("exact_instructions");
             object.remove("app_reply_length");
+            object.remove("long_reply");
         }
-        if hello && object.get("ask_timeout").is_some_and(|flag| flag != true) {
-            return Err("request ask_timeout with true, otherwise omit it".into());
+        for key in ["ask_timeout", "long_reply"] {
+            if hello && object.get(key).is_some_and(|flag| flag != true) {
+                return Err(format!("request {key} with true, otherwise omit it"));
+            }
         }
         if object
             .get("max_output_tokens")
@@ -815,13 +843,13 @@ impl Message {
             }
         })?;
         let message = Self { v, e, s, body };
-        message.check(version)?;
+        message.check(version, longest)?;
         Ok(message)
     }
 
     /// Rules beyond the shapes the types enforce. Size errors need a reply, so the link
     /// checks the content limit after parsing.
-    fn check(&self, version: u64) -> Result<(), String> {
+    fn check(&self, version: u64, longest: usize) -> Result<(), String> {
         let rule = |holds: bool, rule: &str| if holds { Ok(()) } else { Err(rule.to_owned()) };
         rule(token(&self.e), "e is 8 to 16 characters from 0-9a-z")?;
         // A welcome with an error and a hello are read in every version.
@@ -922,7 +950,8 @@ impl Message {
                         && welcome.max_output_tokens.is_none()
                         && welcome.ask_timeout.is_none()
                         && welcome.exact_instructions.is_none()
-                        && welcome.app_reply_length.is_none())
+                        && welcome.app_reply_length.is_none()
+                        && welcome.long_reply.is_none())
                         || self.v == 2 && welcome.error.is_none(),
                     "only a successful v2 welcome can confirm capabilities",
                 )?;
@@ -993,7 +1022,7 @@ impl Message {
                         self.v == 2 && turn.offered.is_empty() && !turn.input.trim().is_empty(),
                         "a typed app reply requires a v2 input with words and no offers",
                     )?;
-                    reply_line(line)?;
+                    reply_line(line, longest)?;
                 }
                 flat(&turn.state)?;
                 offered(self.v, &turn.offered)
@@ -1035,7 +1064,7 @@ impl Message {
                         self.v == 2 && matches!(outcome.status, Ending::Done | Ending::Failed),
                         "only v2 done and failed results can supply a reply",
                     )?;
-                    reply_line(reply)?;
+                    reply_line(reply, longest)?;
                 }
                 let reason = outcome.reason.as_ref().map(|reason| !reason.is_empty());
                 match outcome.status {
@@ -1072,7 +1101,7 @@ impl Message {
                 }
                 if let Some(reply) = &event.reply {
                     rule(self.v == 2, "only v2 events can supply a reply")?;
-                    reply_line(reply)?;
+                    reply_line(reply, longest)?;
                 }
                 flat(&event.facts)
             }
@@ -1132,7 +1161,7 @@ impl Message {
                             review.tool_choice.is_none(),
                             "a review can answer or choose a tool",
                         )?;
-                        reply_line(line)?;
+                        reply_line(line, longest)?;
                     }
                 }
                 let boubou = [status.b.is_some(), status.mode.is_some()];
@@ -1245,14 +1274,16 @@ fn token(text: &str) -> bool {
     (8..=16).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z'))
 }
 
-fn reply_line(line: &str) -> Result<(), String> {
+fn reply_line(line: &str, longest: usize) -> Result<(), String> {
     if line.trim().is_empty()
-        || line.chars().count() > 256
+        || line.chars().count() > longest
         || line.contains(|c: char| {
             c.is_ascii_control() || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}')
         })
     {
-        return Err("a reply is one nonblank line of at most 256 characters".into());
+        return Err(format!(
+            "a reply is one nonblank line of at most {longest} characters"
+        ));
     }
     Ok(())
 }

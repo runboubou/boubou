@@ -29,7 +29,8 @@ LITERAL_READING = "Keep [/red] and [bold as written."
 RAW_REPLY = f"**Look up.** {LITERAL_READING} Then come back."
 SPOKEN_REPLY = f"Look up. {LITERAL_READING} Then come back."
 EXACT = "  Réponds en français, texte brut.\n"
-LINK_READING = "private-fixture. One more. " + "Read this aloud. " * 10
+LINK_PIECES = ["private-fixture. One more.", *["Read this aloud."] * 10]
+LINK_READING = " ".join(LINK_PIECES) + " "
 
 
 class RealtimeTest(unittest.TestCase):
@@ -232,7 +233,8 @@ def check_channel(address, key, link):
         ask["response"]["instructions"] = EXACT
         assert "".join(answer(ask, "response.output_text.delta")) == RAW_REPLY
         speak = {"type": "boubou.link.speak", "event_id": "line", "text": LINK_READING, "key": link}
-        answer(speak, readings=1)
+        # Pocket takes a line of several sentences as one input for each.
+        answer(speak, readings=len(LINK_PIECES))
 
 
 def check_service(case, options):
@@ -455,6 +457,7 @@ def check_application(runner, key, link):
                     assert directory == str(Path.cwd() / "Action 语音")
                     assert sys.platform != "win32" or device == "cpu"
                     assert event["type"] == "session.updated" and event["decision_model_confirmed"] is True
+                    assert event["long_reply_confirmed"] == {"maximum_characters": 4096}
                     assert event["session"]["decision_model"] == "enabled"
                 else:
                     loader.assert_not_called()
@@ -478,13 +481,15 @@ def check_application(runner, key, link):
                 item = unit.text_prompt_queue.get_nowait()
                 assert isinstance(item, TTSInput) and item.text == speak["text"]
                 assert not list(model.process(item))
-                assert tts.queue_in.get_nowait() is item
-                audio = read(item)
+                pieces = [tts.queue_in.get_nowait() for _ in LINK_PIECES]
+                assert [piece.text for piece in pieces] == LINK_PIECES
+                assert {piece.response_key for piece in pieces} == {item.response_key}
+                audio = b"".join(map(read, pieces))
                 assert list(tts.process(tts.queue_in.get_nowait())) == [AUDIO_RESPONSE_DONE]
                 events = unit.service.encode_audio_chunk(session, audio, item.response_key)
                 events += unit.service.finish_audio_output(session, item.response_key)
                 deltas = (e.delta for e in events if e.type == "response.output_audio.delta")
-                assert sum(len(base64.b64decode(delta)) for delta in deltas) == 1536 * 2
+                assert sum(len(base64.b64decode(delta)) for delta in deltas) == len(LINK_PIECES) * 1536 * 2
                 return
 
             read(TTSInput(text="private-fixture"))
@@ -613,7 +618,7 @@ def exercise(case, port):
         else:
             check_service(case, options)
             if case == "service":
-                assert readings == [f"Look up. {LITERAL_READING}", "Then come back.", LINK_READING]
+                assert readings == [f"Look up. {LITERAL_READING}", "Then come back.", *LINK_PIECES]
         with check.assertRaisesRegex(RuntimeError, "fresh runner"), boubou_realtime.application(**options):
             raise AssertionError("Reused the interpreter")
         assert process.poll() == 0

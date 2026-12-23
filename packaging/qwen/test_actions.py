@@ -328,6 +328,17 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         del self.service.host_deadlines
         self.assertFalse(hasattr(await self.dispatch(tools=[]), "host_deadlines_confirmed"))
 
+    async def test_only_link_confirms_how_long_an_exact_line_can_be(self):
+        limits = self.service.long_reply = {"maximum_characters": 4096}
+        self.assertFalse(hasattr(await self.dispatch(tools=[]), "long_reply_confirmed"))
+        self.route = actions.negotiate(websocket_router._dispatch_client_event, self.load, link=True)
+        for changes in (dict(tools=[]), dict(decision_turns=True)):
+            self.assertEqual((await self.dispatch(**changes)).model_dump()["long_reply_confirmed"], limits)
+        self.assertEqual((await self.dispatch(long_reply_confirmed=limits)).error.param,
+                         "session.long_reply_confirmed")
+        del self.service.long_reply
+        self.assertFalse(hasattr(await self.dispatch(tools=[]), "long_reply_confirmed"))
+
     async def test_timed_out_score_blocks_reloading_until_the_worker_finishes(self):
         from boubou_decision import Decider
 
@@ -1058,6 +1069,35 @@ class SpeechPieces(unittest.TestCase):
                 actions.speech_pieces(text, complete)
                 with self.subTest(text=text[-5:], complete=complete):
                     self.assertLess(time.process_time() - start, 3)  # The first one once took 40 seconds.
+
+    def test_an_exact_line_becomes_short_pieces_without_losing_a_character(self):
+        chinese = "图书馆九点开门。请先登记，然后上二楼。"
+        self.assertEqual(actions.line_pieces(chinese * 3), ["图书馆九点开门。", "请先登记，然后上二楼。"] * 3)
+        self.assertEqual(actions.line_pieces("  Room 41 is open. Dr. Kim is in, e.g. today. "),
+                         ["Room 41 is open.", "Dr. Kim is in, e.g. today."])
+        # A sentence too long for one utterance is cut at a pause, then at a space, then anywhere.
+        clause = "请带上你的票和一件外套，"
+        for text, first in ((clause * 341, clause * 8), ("over the bridge, " * 240, "over the bridge, " * 23),
+                            ("over the bridge " * 256, "over the bridge " * 25), ("你" * 4096, "你" * 100),
+                            ("😀" * 4096, "😀" * 100), ("x" * 4096, "x" * 400)):
+            pieces = actions.line_pieces(text)
+            with self.subTest(text=text[:12]):
+                self.assertEqual(pieces[0], first.rstrip())
+                self.assertEqual("".join("".join(pieces).split()), "".join(text.split()))
+                self.assertLessEqual(max(map(len, pieces)), 400)
+        # A digit takes as long to say as several letters, and a number keeps its own marks.
+        codes = "The door codes are " + "48213, " * 80
+        self.assertEqual("".join(actions.line_pieces(codes)).replace(" ", ""), codes.replace(" ", ""))
+        self.assertLessEqual(max(sum(map(str.isdigit, piece)) for piece in actions.line_pieces(codes)), 50)
+        lead = "图" * 40 + "，" + "图" * 40
+        for number in ("1，000", "10：30"):
+            self.assertEqual(actions.line_pieces(lead + number + "图" * 40 + "。"),
+                             ["图" * 40 + "，", "图" * 40 + number + "图" * 40 + "。"])
+        # The closing marks stay with the text before them.
+        self.assertEqual(actions.line_pieces("图" * 100 + "。”"), ["图" * 100 + "。”"])
+        # A sentence of 256 letters, the longest line without long_reply, stays whole.
+        plain = ("over the bridge, " * 16)[:255] + "."
+        self.assertEqual(actions.line_pieces(plain), [plain])
 
     def test_a_cut_off_text_keeps_its_whole_sentences(self):
         for text, whole in (

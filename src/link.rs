@@ -499,8 +499,12 @@ impl Link {
         }
         let mut acted = Vec::new();
         for (index, &line) in lines.iter().enumerate() {
-            let version = self.epoch.as_ref().map_or(VERSION, |epoch| epoch.version);
-            let message = match Message::parse_in_epoch(line, VERSION, version) {
+            let epoch = self.epoch.as_ref();
+            let version = epoch.map_or(VERSION, |epoch| epoch.version);
+            let longest = epoch
+                .and_then(|epoch| epoch.welcome.long_reply)
+                .map_or(REPLY_CHARACTERS, |long| long.maximum_characters);
+            let message = match Message::parse_in_epoch(line, VERSION, version, longest) {
                 Ok(message) => message,
                 Err(rule) => {
                     let from = envelope(line);
@@ -605,6 +609,7 @@ impl Link {
             ask_timeout: None,
             exact_instructions: None,
             app_reply_length: None,
+            long_reply: None,
         };
         let session = if let (
             Ready::Talk {
@@ -1008,6 +1013,11 @@ impl Link {
             }
             if epoch.runner_session.is_none() && event["app_reply_length_confirmed"] == true {
                 epoch.welcome.app_reply_length = epoch.hello.app_reply_length;
+            }
+            // An older runner can leave out all but the first sentence of a line.
+            if epoch.runner_session.is_none() && epoch.hello.long_reply.is_some() {
+                epoch.welcome.long_reply =
+                    serde_json::from_value(event["long_reply_confirmed"].clone()).ok();
             }
             if epoch.hello.app_reply.is_some() {
                 let detection = &session["audio"]["input"]["turn_detection"];
