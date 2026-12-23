@@ -490,6 +490,61 @@ class EarlyStop(unittest.TestCase):
         self.assertIs(signal.getsignal(signal.SIGTERM), previous)
 
 
+class SpeechFields(unittest.TestCase):
+    """The speech-only service, which checks a request in the same place as every other service."""
+
+    def setUp(self):
+        from starlette.testclient import TestClient
+
+        self.read = []
+
+        async def pcm(text, speaker):
+            self.read.append(text)
+            yield b"\0\0"
+
+        pocket = cuda.voice.local_module("pocket_speech")
+        with patch.object(pocket, "pcm_source", lambda *_: (pcm, lambda: True)):
+            app = pocket.private_app(b"key", None, None, cuda.voice)
+        self.client = TestClient(app, headers={"boubou-runner-key": "key", "content-type": "application/json"})
+
+    def post(self, field, value):
+        """Send the value as the JSON text it is given in."""
+        return self.client.post("/v1/audio/speech", content=f'{{"input":"Hello.","{field}":{value}}}'.encode())
+
+    def test_a_reading_control_that_does_nothing_is_refused_by_name(self):
+        hint = (("null", '""', '" \\t"', '"auto"'), ('"en"', '"Auto"', '"auto,en"'))
+        blank = (("null", '""', '" \\t"'), ('"happy"', '"auto"'))
+        unset = (("null",), ("0", "0.7", "1", '""'))
+        for field, (accepted, refused) in {
+            "language": hint, "lang_code": hint, "emotion": blank, "style": blank,
+            "sample_rate": (("null", "24000", "24000.0"), ("16000", "24000.5", '"24000"', "0")),
+            "volume": (("null", "1", "1.0"), ("0", "0.5", '"1"')),
+            "pitch": (("null", "0", "0.0", "-0.0"), ("1", "-2.5", '"0"', '""')),
+            "temperature": unset, "top_p": unset, "seed": unset,
+        }.items():
+            for value in accepted:
+                with self.subTest(field=field, value=value):
+                    self.assertEqual(self.post(field, value).status_code, 200)
+                    self.assertEqual(self.read.pop(), "Hello.")
+            wrong = ("true", "false", "[]", "[null]", "{}", '{"a":1}', "9" * 400, "[" * 800 + "]" * 800)
+            for value, code in [(value, "unsupported_parameter") for value in (*refused, *wrong)] + [
+                    (value, "invalid_request") for value in ("NaN", "Infinity", "1e999")]:
+                with self.subTest(field=field, value=value[:20]):
+                    reply = self.post(field, value)
+                    self.assertEqual(reply.status_code, 400)
+                    error = reply.json()["error"]
+                    self.assertEqual((error["type"], error["code"], error["param"]),
+                                     ("invalid_request_error", code, field))
+                    self.assertFalse(self.read)
+
+    def test_other_fields_are_still_ignored(self):
+        for field in ("metadata", "made_up"):
+            for value in ("null", '"loud"', "2", '{"language":"en"}'):
+                with self.subTest(field=field, value=value):
+                    self.assertEqual(self.post(field, value).status_code, 200)
+                    self.assertEqual(self.read.pop(), "Hello.")
+
+
 class Options(unittest.TestCase):
     def test_phonon_speaks_each_sentence_without_an_option_that_linux_lacks(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
