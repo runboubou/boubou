@@ -165,7 +165,7 @@ Use `reply` on a v2 `done` or `failed` result when the wording matters. A schedu
 {"v":2,"e":"k3x9m2p7","s":12,"t":"result","call":"c1","status":"done","reason":"Proposed 6 PM, awaiting confirmation.","reply":"Does 6 PM work for you?"}
 ```
 
-The app supplies one nonblank line of up to 256 Unicode characters, without ASCII control characters or line separators. Choose text that is safe to read aloud. The normal reason rules still apply. The tool result omits `reply`. After its receipt, a current turn gets one final `say` and the local voice reads that line without another model decision. An interruption stops playback. Failed synthesis leaves the subtitle in place. If `reply` is absent, the model answers as usual.
+The app supplies one nonblank line of up to 256 Unicode characters, or [more on request](#supply-a-longer-exact-reply), without ASCII control characters or line separators. Choose text that is safe to read aloud. The normal reason rules still apply. The tool result omits `reply`. After its receipt, a current turn gets one final `say` and the local voice reads that line without another model decision. An interruption stops playback. Failed synthesis leaves the subtitle in place. If `reply` is absent, the model answers as usual.
 
 This option does not require the decision model. It cannot start a turn, speak for an unknown call or control another session. v1 and Realtime clients keep their existing result formats.
 
@@ -178,6 +178,20 @@ To announce a verified outcome, request `"event_reply":true` in a v2 `hello`. In
 ```
 
 The event enters conversation history with its kind, facts and optional call ID. After the receipt, BouBou reads the supplied line under the [same limits and playback rules as a result](#an-exact-reply-to-a-result). The line stays out of model history. The local mailbox and a user-requested report can contain it. Omit `reply` for ordinary generation. BouBou drops an event carrying an invalid or unconfirmed reply.
+
+### Supply a longer exact reply
+
+To supply an exact `reply` of more than 256 characters, add `"long_reply":true` to a v2 `hello`. If the runner reads every sentence of a long line, the successful `welcome` has the longest one:
+
+```json
+"long_reply":{"maximum_characters":4096}
+```
+
+If the field is missing, the host or runner is older or the voice cannot do it, and the limit stays 256. After the confirmation, the maximum applies to the `reply` of a `turn`, an `event`, a `result` and a [`status.review`](#answer-a-question-from-the-app). Each still needs its own confirmation, such as `app_reply` or `event_reply`.
+
+The maximum counts Unicode characters. It has nothing to do with the [token limit](#limit-the-length-of-replies) or the [context budget](#choose-the-context-budget). BouBou never cuts a line. It drops a message with a longer one whole and reads nothing.
+
+BouBou reads the line sentence by sentence, and the final `say` has it unchanged. If the user interrupts it or a sentence fails, BouBou does not read the rest.
 
 ### Answer a question from the app
 
@@ -436,6 +450,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | v2 `hello.app_reply_length` | [`session.app_reply_length:true`](../API.md#length-of-spoken-replies) in the first `session.update`. Wait for server-only top-level `app_reply_length_confirmed:true` in `session.updated`. |
 | v2 `hello.context_budget` | Mailbox only. The private link sends it as `session.context_budget` in the first `session.update` and waits for server-only top-level `context_budget_confirmed` in `session.updated`. The public socket refuses it with `unsupported_parameter`. |
 | v2 `hello.max_output_tokens` | `session.max_output_tokens` in the first `session.update`. The private link waits for server-only top-level `max_output_tokens_confirmed:true` in `session.updated`, because older runners echo the value without checking it. The field of a single message is `response.max_output_tokens` in each `response.create` for it. `say.incomplete` is a `response.done` with status `incomplete` and reason `max_output_tokens`. |
+| v2 `hello.long_reply` | Mailbox only. No session setting asks for it. On the private link, server-only top-level `long_reply_confirmed` in `session.updated` has the longest exact line that the runner reads. |
 | v2 `turn.tool_choice` or `status.review.tool_choice` | `response.create` sets the choice and the matching single function or empty tool list for this response. Explicit choices skip automatic scoring. Session settings stay unchanged. |
 | `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. Explicit requests with no eligible tools send `tools:[]` and `tool_choice:"none"` for one response, leaving session tools unchanged. |
 | `hello.voices`, `hello.fallback` and v2 `hello.silent_failure` | Mailbox only. The public socket requires a [built-in startup voice](../API.md#voice-access). Socket clients handle failures themselves. |
