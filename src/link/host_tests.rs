@@ -178,6 +178,15 @@ impl Drop for Mailbox {
     }
 }
 
+/// Windows refuses to move a folder while a file in it is open, as the writer's may be.
+fn move_folder(from: &Path, to: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Err(error) = fs::rename(from, to) {
+        assert!(Instant::now() < deadline, "{error}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn hello(epoch: &str) -> Value {
     json!({"v": 1, "e": epoch, "s": 1, "t": "hello", "game": "example", "game_version": "1",
         "mod_version": "1", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.",
@@ -1946,12 +1955,7 @@ fn another_game_links_once_the_epoch_of_the_first_ends() {
         let (a, b, mut game, mut host) = owned(false);
         if folder_gone {
             // The writer may still be busy in it, so it is moved and not removed.
-            // Windows refuses the move while a file in it is open.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while let Err(error) = fs::rename(&a.0, b.0.join("gone")) {
-                assert!(Instant::now() < deadline, "{error}");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            move_folder(&a.0, &b.0.join("gone"));
         }
         knock(&b);
         game.tick_with(&mut host, false).unwrap();

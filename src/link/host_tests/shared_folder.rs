@@ -321,7 +321,7 @@ fn an_app_whose_folder_was_renamed_goes_by_the_new_name() {
     until(&mut game, &mut host, &old, welcomed("k3h9x0qa"));
 
     let new = home.apps().join(READER);
-    fs::rename(&old.0, &new).unwrap();
+    move_folder(&old.0, &new);
     link(&new, &old.0);
     away(&mut game, SILENT.as_millis() as u64);
     let new = Mailbox(new);
@@ -701,7 +701,7 @@ fn a_desktop_app_keeps_its_folder_until_it_leaves_even_if_that_was_renamed() {
     let ack = desktop_link(&mut group, &mut host, &old, 1, greeting);
 
     let new = Mailbox(home.apps().join(READER));
-    fs::rename(&old.0, &new.0).unwrap();
+    move_folder(&old.0, &new.0);
     link(&new.0, &old.0);
     for _ in 0..3 {
         desktop_pass(&mut group, &mut host);
@@ -823,7 +823,7 @@ fn a_desktop_game_with_a_write_on_its_way_keeps_its_folder() {
     assert_eq!(group.selected_lease(), None);
 
     let new = Mailbox(home.apps().join(READER));
-    fs::rename(&old.0, &new.0).unwrap();
+    move_folder(&old.0, &new.0);
     link(&new.0, &old.0);
     desktop_pass(&mut group, &mut host);
     assert_eq!(watching(&group), [true]);
