@@ -117,14 +117,16 @@ def check_voices(speak_at_24k):
 
     unit = SimpleNamespace(handlers=[])
     s2s_pipeline._build_pipeline_unit = lambda: unit
-    cases = [(name, native, build(name, kind, {"chunks": None, **settings}))
+    # Each voice in two pipelines, as with --num_pipelines 2.
+    cases = [(name, native, *(build(name, kind, {"chunks": None, **settings}) for _ in range(2)))
              for name, kind, native, settings in voices()]
     # The pins' own 16 kHz, before any handler is changed.
-    before = [len(speak(voice)) for _, _, voice in cases]
+    before = [len(speak(voice)) for _, _, voice, _ in cases]
     speak_at_24k()
-    for (name, native, voice), count in zip(cases, before):
-        unit.handlers = [SimpleNamespace(), voice]
-        assert s2s_pipeline._build_pipeline_unit() is unit
+    for (name, native, voice, second), count in zip(cases, before):
+        for handler in (voice, second):
+            unit.handlers = [SimpleNamespace(), handler]
+            assert s2s_pipeline._build_pipeline_unit() is unit
         speech = speak(voice)
         if name != "chatTTS":  # The Linux pin filled up every chunk of ChatTTS with silence.
             assert abs(len(speech) * 2 / 3 - count) <= 1, (name, len(speech), count)
@@ -132,13 +134,14 @@ def check_voices(speak_at_24k):
         for tone in TONES if native > 2 * max(TONES) else TONES[:1]:
             assert abs(20 * np.log10(level(speech, tone, RATE) / 0.3)) < 1, (name, tone, level(speech, tone, RATE))
         assert np.array_equal(speak(voice, "next"), speech), name
+        assert np.array_equal(speak(second), speech), name
 
     # The first sentence of a cancelled reply leaves nothing for the next reply.
     list(voice.process(TTSInput(text="Hello.", response_key="cancelled", cancel_generation=0)))
     assert np.array_equal(speak(voice, "after"), speech)
 
     # A runner that changed does not start.
-    for name, _, voice in cases[:-1]:
+    for name, _, voice, _ in cases[:-1]:
         module = sys.modules[type(voice).__module__]
         owner, target = {
             "pocket_tts": (voice, "sample_rate"), "qwen3_tts": (module, "PIPELINE_SR"),

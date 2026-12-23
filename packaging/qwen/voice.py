@@ -438,10 +438,11 @@ def _voice_at_24k(voice):
                                           and hasattr(module, "PIPELINE_SAMPLE_RATE")):
         _replace(module, "PIPELINE_SAMPLE_RATE", SPEECH_RATE)
     elif name in ("supertonic_tts_handler", "omnivoice_handler"):
-        blocks = getattr(module, "padded_waveform_blocks", None)
         # It converts to a fixed 16 kHz. With two thirds of the real rate, the same samples are 24 kHz.
-        _replace(module, "padded_waveform_blocks", lambda samples, rate, blocksize: blocks(
+        _replace(module, "padded_waveform_blocks", lambda samples, rate, blocksize: original(
             samples, round(rate * 16000 / SPEECH_RATE), blocksize))
+        # Not from `module`: another pipeline may have replaced it there already.
+        from speech_to_speech.TTS.pcm_blocks import padded_waveform_blocks as original
     elif name in ("kokoro_handler", "kitten_tts_handler"):
         from scipy import signal
 
