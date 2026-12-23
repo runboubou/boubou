@@ -118,7 +118,7 @@ impl Mailboxes {
         };
         // A folder in the shared one goes by its name there, even if it was given or its app was
         // renamed.
-        let mut watched = Vec::new();
+        let mut watched: Vec<Option<PathBuf>> = Vec::new();
         self.watched.retain_mut(|mailbox| {
             let real = mailbox.folder.canonicalize().ok();
             if let Some(real) = &real
