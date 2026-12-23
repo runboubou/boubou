@@ -856,7 +856,7 @@ async def check_prompts(voice):
              "--qwen3_tts_language", "french", "--qwen3-tts-language=german"]
     assert reply("supertonic:3", options, extra) == "Always reply in German."
     kokoro = reply("kokoro:82m-whisper", ["--tts", "kokoro"], ["--kokoro_lang_code", "e"])
-    assert kokoro.endswith(" Otherwise reply in English."), kokoro
+    assert kokoro == voice["KOKORO_RULE"] and kokoro.endswith(" Otherwise reply in English."), kokoro
     from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
     from speech_to_speech.TTS.kokoro_handler import KOKORO_NATIVE_LANGUAGES
     assert set(voice["KOKORO_LANGUAGES"].values()) == KOKORO_NATIVE_LANGUAGES
@@ -936,6 +936,64 @@ async def check_prompts(voice):
     assert model.inputs == [notes], model.inputs
     await check_reply("You are Mara.")
     assert model.inputs == ["Still here."], model.inputs
+
+
+async def check_kokoro_rule(voice):
+    """A message in a script that no Kokoro voice reads repeats the rule in the MLX prompt of its own turn."""
+    from speech_to_speech.LLM import language_model, text_prompt, voice_prompt
+
+    rule, korean = voice["KOKORO_RULE"], "한국의 수도에 대해 두 문장으로 알려 주세요."
+    asked = f"{korean}\n\nReply in English."
+
+    class PromptRecorder(language_model.BaseLanguageModelHandler):
+        def _load_model(self, *args):
+            pass
+
+        def _generate(self, chat, *args):
+            self.system, *self.messages = chat.to_transformers_chat()
+            items = chat.to_responses_api_chat()[1:]  # Other model servers get this form, with joined messages.
+            assert "\n".join(part["text"] for item in items for part in item["content"]) == "\n".join(
+                message["content"] for message in self.messages)
+            return iter(())
+
+    with patch.multiple(Chat, to_transformers_chat=Chat.to_transformers_chat,
+                        to_responses_api_chat=Chat.to_responses_api_chat):
+        for module, name in ((text_prompt, "build_text_system_prompt"), (voice_prompt, "build_voice_system_prompt")):
+            setattr(module, name, runpy.run_path(module.__file__)[name])
+        voice["set_reply_language"](rule)
+        with patch.multiple(language_model, build_text_system_prompt=text_prompt.build_text_system_prompt,
+                            build_voice_system_prompt=voice_prompt.build_voice_system_prompt):
+            runner = Runner()
+            model = PromptRecorder(Event(), Queue(), Queue(), setup_kwargs={"device": "cpu"})
+            await runner.dispatch({"type": "session.update", "session": {
+                "type": "realtime", "instructions": "You are Mara."}})
+
+            def reply():
+                done, = model.process(runner.service.text_prompt_queue.get_nowait())
+                assert not done.error, done
+                runner.service.finish_response(runner.session, response_key=done.response_key)
+                assert model.system["content"].count(rule) == 1 and "You are Mara." in model.system["content"]
+                return [message["content"] for message in model.messages]
+
+            async def typed(text=None, **response):
+                if text:
+                    await runner.dispatch({"type": "conversation.item.create", "item": {
+                        "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
+                await runner.dispatch({"type": "response.create", "response": response})
+                return reply()
+
+            assert await typed("Hola.") == ["Hola."]
+            system = model.system
+            assert await typed(korean) == ["Hola.", asked]
+            assert model.system == system
+            event = f"{voice['EVENT_MARK']} The door opened."
+            assert await typed(event) == ["Hola.", asked, event]
+            assert await typed("Thanks.") == ["Hola.", korean, event, "Thanks."]
+            assert (await typed(korean, output_modalities=["text"]))[-1] == asked
+            for text, other in ((korean, True), ("Привет!", True), ("What does 안녕하세요 mean?", False), ("你好。", False)):
+                runner.service.dispatch_pipeline_event(runner.session, TranscriptionCompletedEvent(transcript=text))
+                assert reply()[-1] == (f"{text}\n\nReply in English." if other else text), text
+            assert "Reply in English." not in str(runner.chat.buffer)
 
 
 async def check_tool_followups(results, order, *, followup=None):
@@ -3723,6 +3781,7 @@ if __name__ == "__main__":
     check_kokoro_languages(voice)
     check_session_voice()
     asyncio.run(check_prompts(voice))
+    asyncio.run(check_kokoro_rule(voice))
     for order in permutations(("results", "generation", "response.done")):
         asyncio.run(check_tool_followups({"call_a": "started"}, order))
         asyncio.run(check_tool_followups({"call_b": "cancelled"}, order))

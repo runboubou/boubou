@@ -148,6 +148,9 @@ TTS = {
 
 # Kokoro's language codes. A voice's name starts with the code of its language.
 KOKORO_LANGUAGES = {"a": "en", "b": "en", "e": "es", "f": "fr", "h": "hi", "i": "it", "j": "ja", "p": "pt", "z": "zh"}
+# No voice reads any other language.
+KOKORO_RULE = ("Reply in the language of the user's latest message if it is English, Spanish, French, Italian, "
+               "Portuguese, Hindi, Japanese or Chinese. Otherwise reply in English.")
 
 
 def multilingual_profile(model_id):
@@ -172,9 +175,7 @@ def reply_rule(model_id, options, extra=()):
             "pocket": "--pocket-tts-language", "omnivoice": "--omnivoice-language",
             "facebookMMS": "--tts-language", "kokoro": "--kokoro-lang-code"}.get(tts)
     if tts == "kokoro":
-        # No voice reads any other language.
-        follow = ("Reply in the language of the user's latest message if it is English, Spanish, French, Italian, "
-                  "Portuguese, Hindi, Japanese or Chinese. Otherwise reply in English.")
+        follow = KOKORO_RULE
     if flag and (selected := option(extra, flag)):
         selected = selected.lower()
         if selected in ("auto", "na"):
@@ -2688,6 +2689,46 @@ def set_reply_language(rule):
 
     voice_prompt.build_voice_system_prompt = with_language(voice_prompt.build_voice_system_prompt, spoken=True)
     text_prompt.build_text_system_prompt = with_language(text_prompt.build_text_system_prompt)
+    if rule == KOKORO_RULE:
+        repeat_kokoro_rule()
+
+
+def repeat_kokoro_rule():
+    """Ask for English right after a message in a script that no Kokoro voice reads, such as Korean. The
+    model can miss KOKORO_RULE, which comes before the whole conversation.
+
+    Only the prompt of a reply gets this, with both pins and for speech and text alike. The history keeps the
+    message as it was. The system message does not change, so the model server can reuse all before the message.
+    """
+    from speech_to_speech.LLM.chat import Chat
+
+    def letters(text):
+        return sum(map(str.isalpha, text))
+
+    def with_rule(serialize):
+        def messages(chat, *args, **kwargs):
+            system = chat.init_chat_message
+            if not system or not any(KOKORO_RULE in (part.text or "") for part in system.content):
+                return serialize(chat, *args, **kwargs)
+            chat = chat.copy()
+            for i, item in reversed(list(enumerate(chat.buffer))):
+                if getattr(item, "role", None) != "user":
+                    continue
+                words = [n for n, part in enumerate(item.content) if part.type == "input_text" and part.text]
+                text = " ".join(item.content[n].text for n in words)
+                if not text.strip() or text.startswith((CONTEXT_MARK, EVENT_MARK)):
+                    continue
+                if letters(kokoro_text(KOKORO_SCRIPTS, text)) * 2 < letters(text):
+                    content = list(item.content)
+                    last = content[words[-1]]
+                    content[words[-1]] = last.model_copy(update={"text": f"{last.text}\n\nReply in English."})
+                    chat.buffer[i] = item.model_copy(update={"content": content})
+                break
+            return serialize(chat, *args, **kwargs)
+        return messages
+
+    Chat.to_responses_api_chat = with_rule(Chat.to_responses_api_chat)
+    Chat.to_transformers_chat = with_rule(Chat.to_transformers_chat)
 
 
 def apply_turn_detection():
