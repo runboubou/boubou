@@ -587,6 +587,7 @@ impl Link {
             talk_key: None,
             mic_state: None,
             tool_choice: None,
+            turn_tool_choice: None,
             context_budget: None,
             ask_timeout: None,
         };
@@ -1260,6 +1261,10 @@ impl Epoch {
             .hello
             .tool_choice
             .filter(|_| strategy == DecisionStatus::Enabled);
+        self.welcome.turn_tool_choice = self
+            .hello
+            .turn_tool_choice
+            .filter(|_| strategy != DecisionStatus::Unavailable);
         self.queue(Body::Welcome(self.welcome.clone()));
     }
 
@@ -1844,7 +1849,7 @@ impl Epoch {
         }
         // Narrow both the model request and the proposals we can forward, including a correction.
         if let Some(selection) = &choice {
-            self.welcome.tool_choice?;
+            self.welcome.tool_choice.or(self.welcome.turn_tool_choice)?;
             match selection {
                 ToolChoice::None => tools.clear(),
                 ToolChoice::Function(name) => {

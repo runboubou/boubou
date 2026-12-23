@@ -1,0 +1,104 @@
+{
+  "about": "A v2 game chooses the tool of a turn without the decision model. One typed turn names a function and the next one allows none. Ordinary turns keep native selection.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The game opens an epoch. It asks to choose the tool of a turn, but not for the decision model.",
+      "rewrite": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "42.22.2", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "You are a ranger.", "tools": [{"name": "follow", "description": "Follow the player.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}, {"name": "wait", "description": "Wait here until told otherwise.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "turn_tool_choice": true}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou handles the new hello, and the runner confirms the session.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The welcome confirms turn_tool_choice with native selection.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "turn_tool_choice": true}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The game may now add tool_choice to a turn.",
+      "handle": [1]
+    },
+    {
+      "ms": 1000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Acknowledge the welcome. The player typed a clear order, so the turn names one of its offers.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {}, "offered": ["follow", "wait"]},
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Follow me.", "state": {}, "offered": ["follow", "wait"], "tool_choice": {"type": "function", "name": "follow"}}
+      ]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou gives the runner only follow, for this reply only.",
+      "handle": [2, 3]
+    },
+    {
+      "ms": 1800,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The model filled in the arguments. The game still decides about the call.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "act", "turn": "g1", "gen": 1, "call": "c1", "name": "follow", "args": {}}
+      ]
+    },
+    {
+      "ms": 1950,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The player can be followed, so the game starts.",
+      "handle": [2]
+    },
+    {
+      "ms": 2000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "Report the start. The next line is a question, so its turn allows no action.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": ["follow", "wait"]},
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "result", "call": "c1", "status": "started"},
+        {"v": 2, "e": "k3h9x0qa", "s": 6, "t": "turn", "id": "g2", "gen": 2, "input": "Is the gate open?", "state": {}, "offered": ["follow", "wait"], "tool_choice": "none"}
+      ]
+    },
+    {
+      "ms": 2100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou asks for a reply without tools.",
+      "handle": [4, 5, 6]
+    },
+    {
+      "ms": 2700,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The model answers in words.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "say", "turn": "g2", "gen": 2, "text": "The gate is open.", "final": true}
+      ]
+    },
+    {
+      "ms": 2850,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g2.",
+      "handle": [3]
+    }
+  ]
+}
