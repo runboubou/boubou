@@ -6,6 +6,7 @@ import re
 import runpy
 import sys
 from itertools import permutations, product
+from pathlib import Path
 from queue import Queue
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
@@ -31,6 +32,9 @@ from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
 from speech_to_speech.VAD.vad_handler import VADHandler
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import audio_receipts
 
 BOUNDARY = {"type": "boubou.input_audio_boundary"}
 LINK_KEY = "test-runner-key"
@@ -317,9 +321,24 @@ async def detection_refusals(voice):
                      dict.fromkeys(("threshold", "silence_duration_ms", "prefix_padding_ms"))):
         sent = await update(settings)
         assert sent.type == "session.updated", sent
-        stored = sent.session.audio.input.turn_detection
+        stored = config.session.audio.input.turn_detection
         for field, value in settings.items():
             assert getattr(stored, field) == {"0.5": 0.5, "700": 700}.get(value, value), (field, stored)
+
+
+def session_receipts(voice):
+    packaged = VADHandlerArguments()
+    runner = Runner(speech_pad_ms=packaged.speech_pad_ms, min_silence_ms=packaged.min_silence_ms, thresh=packaged.thresh)
+    route = voice["keep_startup_voice"](websocket_router._dispatch_client_event)
+
+    def update(audio):
+        runner.transport.send_events.reset_mock()
+        event = {"type": "session.update", "session": {"type": "realtime", "audio": audio}}
+        asyncio.run(route(runner.unit, runner.session, event, runner.transport))
+        (sent,), = (call.args[0] for call in runner.transport.send_events.await_args_list)
+        return sent
+
+    audio_receipts.check(runner.service, runner.session, runner.vad, update)
 
 
 async def link_holds():
@@ -2810,6 +2829,7 @@ if __name__ == "__main__":
     asyncio.run(detection_padding())
     asyncio.run(detection_padding_keeps_turn_decisions())
     asyncio.run(detection_refusals(voice))
+    session_receipts(voice)
     asyncio.run(manual_turns(voice))
     asyncio.run(mode_updates_only_on_change())
     asyncio.run(manual_filter_and_unregistered_session())

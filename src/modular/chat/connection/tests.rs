@@ -70,9 +70,22 @@ fn created(socket: &mut WebSocket<TcpStream>) {
     );
 }
 
+/// The runner repeats what was asked and adds the other settings in use.
 fn updated(update: &Value) -> Value {
+    let mut audio = update["session"]["audio"].clone();
+    audio["input"]["format"] = json!({"type":"audio/pcm","rate":null});
+    audio["output"]["speed"] = 1.into();
+    let detection = audio["input"]["turn_detection"].as_object_mut().unwrap();
+    for (key, value) in [
+        ("threshold", json!(0.6)),
+        ("silence_duration_ms", json!(64)),
+        ("prefix_padding_ms", json!(500)),
+        ("create_response", json!(true)),
+    ] {
+        detection.entry(key).or_insert(value);
+    }
     json!({"type":"session.updated","event_id":"second","session":{
-        "id":SESSION,"type":"realtime","audio":update["session"]["audio"]
+        "id":SESSION,"type":"realtime","audio":audio
     }})
 }
 

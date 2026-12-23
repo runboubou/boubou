@@ -2246,25 +2246,31 @@ def apply_turn_detection():
         turns = vad.speculative_turns
         can_reopen = turns._can_reopen_locked
         turns._can_reopen_locked = lambda start_ms: can_reopen(decision_start(vad, start_ms))
+        turns._boubou_detection = lambda detection: in_use(vad, detection)  # For the session's receipts.
+
+    def in_use(vad, detection):
+        """What the detector uses with a session's `turn_detection`: its threshold and whole milliseconds."""
+        if hasattr(detection, "model_dump"):
+            detection = detection.model_dump()
+        rate = vad.sample_rate // 1000
+        startup = {"threshold": vad._configured_threshold,
+                   "silence_duration_ms": int(vad._configured_min_silence_samples / rate),
+                   "prefix_padding_ms": vad._boubou_startup_padding // rate}
+        chosen = {name: _number((detection or {}).get(name)) for name in startup}
+        return {name: value if chosen[name] is None else chosen[name] for name, value in startup.items()}
 
     def apply(vad, config=None):
         audio = config.session.audio if config is not None else None
         if audio is None or audio.input is None:
             return
-        detection = audio.input.turn_detection
-        if hasattr(detection, "model_dump"):
-            detection = detection.model_dump()
-        chosen = tuple(_number((detection or {}).get(name)) for name in (
-            "threshold", "silence_duration_ms", "prefix_padding_ms"))
-        if chosen == vad._last_turn_detection:
+        settings = in_use(vad, audio.input.turn_detection)
+        if settings == vad._last_turn_detection:
             return  # Keep the values that finish() sets for a moment.
-        vad._last_turn_detection = chosen
-        threshold, silence, padding = chosen
+        vad._last_turn_detection = settings
         rate = vad.sample_rate // 1000  # Whole samples per ms, so no size overflows.
-        vad.iterator.threshold = vad._configured_threshold if threshold is None else threshold
-        vad.iterator.min_silence_samples = (
-            vad._configured_min_silence_samples if silence is None else rate * int(silence))
-        set_padding(vad, vad._boubou_startup_padding if padding is None else rate * int(padding))
+        vad.iterator.threshold = settings["threshold"]
+        vad.iterator.min_silence_samples = rate * int(settings["silence_duration_ms"])
+        set_padding(vad, rate * int(settings["prefix_padding_ms"]))
 
     def listen(iterator, chunk):
         waiting = not iterator.triggered
@@ -2310,6 +2316,51 @@ def apply_turn_detection():
     VADHandler._apply_runtime_turn_detection, VADHandler._process_realtime = apply, emit_or_keep
 
 
+def report_audio_settings():
+    """Show the audio settings in use, defaults included, in `session.created` and `session.updated`.
+
+    Only the outgoing copy is filled in. The stored session has to tell an explicit null from a field
+    that was never set. A null rate stands for 16000, which the OpenAI types do not allow.
+    """
+    from openai.types.realtime.realtime_audio_formats import AudioPCM
+    from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
+    from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+    from speech_to_speech.api.openai_realtime.service import RealtimeService
+
+    def filled(settings, **values):
+        return settings.model_copy(update=values)
+
+    def with_settings(build):
+        def receipt(service, session_id):
+            event = build(service, session_id)
+            config = service._state(session_id).runtime_config
+            audio = event.session.audio
+            detection = None
+            if not _manual_input(config):
+                detection = audio.input.turn_detection or ServerVad(type="server_vad")
+                # Some isolated unit fixtures have no detector.
+                in_use = getattr(service.speculative_turns, "_boubou_detection", lambda detection: {})
+                detection = filled(
+                    detection, **in_use(detection), create_response=config.create_response_enabled,
+                    interrupt_response=config.interrupt_response_enabled)
+            heard, spoken = (filled(side, format=filled(side.format or AudioPCM(), type="audio/pcm"))
+                             for side in (audio.input, audio.output))
+            event.session = filled(event.session, audio=filled(
+                audio, input=filled(heard, turn_detection=detection), output=filled(spoken, speed=1)))
+            return event
+        return receipt
+
+    merge = RuntimeConfig.apply_session_update
+
+    def merge_and_restore(config, update):
+        merge(config, update)
+        config.session = config.session  # Assigning it replaces a null `audio`, `input` or `output` with an empty one.
+
+    RuntimeConfig.apply_session_update = merge_and_restore
+    RealtimeService.build_session_created = with_settings(RealtimeService.build_session_created)
+    RealtimeService.build_session_updated = with_settings(RealtimeService.build_session_updated)
+
+
 def end_input_on_request():
     """End the input when Boubou sends `boubou.input_audio_boundary`: at a microphone change, and when
     push to talk is released. The speech heard so far becomes one turn at once, never stitched to
@@ -2343,6 +2394,7 @@ def end_input_on_request():
     from speech_to_speech.VAD.vad_handler import VADHandler
 
     apply_turn_detection()
+    report_audio_settings()
 
     class CommitEnd(PipelineEvent):
         """Follows a committed turn's audio through speech recognition, so it arrives after the transcript

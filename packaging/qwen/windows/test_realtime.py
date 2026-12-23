@@ -425,6 +425,8 @@ def check_application(runner, key, link):
             created = ws.receive_json()
             assert created["type"] == "session.created"
             assert created["session"].get("decision_model", "disabled") == "disabled"
+            detection = created["session"]["audio"]["input"]["turn_detection"]
+            assert (detection["type"], detection["silence_duration_ms"]) == ("server_vad", 30_000)
             session = unit.session.session_id
             state = unit.service._state(session)
             with patch.object(boubou_voice, "local_module") as loader:

@@ -489,7 +489,8 @@ impl Api {
                 });
             }
             result["realtime"] = json!({
-                "ready": ready, "sample_rate_hz": 24000, "tools": self.profile.tools,
+                "ready": ready, "sample_rate_hz": 24000, "default_sample_rate_hz": 16000,
+                "tools": self.profile.tools,
                 "decision_model": self.profile.decision_model, "turn_detection": ["server_vad"],
                 "item_retrieve": false, "item_truncate": false,
                 "max_message_bytes": MAX_MESSAGE

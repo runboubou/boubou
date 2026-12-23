@@ -2956,7 +2956,8 @@ class Context(Fixture):
         for owner, name in ((websocket_router, "_dispatch_client_event"), (VADHandler, "process"),
                             (VADHandler, "on_session_end"), (RealtimeService, "dispatch_pipeline_event"),
                             (RealtimeService, "unregister"), (RealtimeService, "handle_audio_commit"),
-                            (RuntimeConfig, "create_response_enabled"),
+                            (RealtimeService, "build_session_created"), (RealtimeService, "build_session_updated"),
+                            (RuntimeConfig, "create_response_enabled"), (RuntimeConfig, "apply_session_update"),
                             (TranscriptionNotifier, "process_pipeline_event"),
                             (AudioInputNotifier, "process_pipeline_event")):
             self.enterContext(patch.object(owner, name, getattr(owner, name)))
@@ -3008,6 +3009,26 @@ class Context(Fixture):
         self.accept("session.update", "session.updated", session={
             "type": "realtime", "audio": {"input": {"turn_detection": None}}})
         return record, transcribe
+
+    def test_a_session_reports_the_audio_settings_in_use(self):
+        from queue import Queue
+        from threading import Event
+        import audio_receipts
+        from speech_to_speech.arguments_classes.vad_arguments import VADHandlerArguments
+        from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+
+        detector, tracker, packaged = self.end_input_on_request(), SpeculativeTurnTracker(), VADHandlerArguments()
+        self.connect(tracker=tracker)
+        self.unit.input_queue = Queue()
+        vad = detector(Event(), self.unit.input_queue, Queue(), setup_kwargs=dict(
+            should_listen=Event(), speculative_turns=tracker, smart_turn=False, thresh=packaged.thresh,
+            min_silence_ms=packaged.min_silence_ms, speech_pad_ms=packaged.speech_pad_ms))
+
+        def update(audio):
+            (event,) = self.send("session.update", session={"type": "realtime", "audio": audio})
+            return event
+
+        audio_receipts.check(self.service, self.session, vad, update)
 
     def test_a_reply_waits_for_the_transcript_of_committed_speech(self):
         import asyncio
