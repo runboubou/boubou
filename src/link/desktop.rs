@@ -164,12 +164,13 @@ impl DesktopGroup {
         self.selected_lease().is_some() || self.games.iter().any(|game| game.reserved().is_some())
     }
 
-    /// The name to look up of the app that has answered its welcome, until its conversation ends.
-    pub(crate) fn connected(&self) -> Option<&str> {
+    /// The name to look up of the app that has answered its welcome, and its ID if it is in the
+    /// shared folder, until its conversation ends.
+    pub(crate) fn connected(&self) -> Option<(&str, Option<&str>)> {
         let (index, _, answered) = self.selected.as_ref()?;
         let link = &self.games[*index].link;
         let epoch = link.epoch.as_ref()?;
-        answered.then(|| known_as(&link.app_id, &epoch.hello))
+        answered.then(|| (known_as(&link.app_id, &epoch.hello), link.app_id.as_deref()))
     }
 
     #[cfg(windows)]

@@ -250,7 +250,7 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
 unsafe fn fill(
     menu: HMENU,
     trouble: Option<Trouble>,
-    state: Option<State>,
+    state: Option<&State>,
     voice_off: Option<VoiceOff>,
     actions: Option<Status>,
     startup: Startup,
@@ -320,7 +320,7 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             return;
         }
         let trouble = *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = *STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = STATE.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let voice_off = *VOICE_OFF.lock().unwrap_or_else(PoisonError::into_inner);
         // Read each time, so a change in Windows Startup apps shows at once.
         let keys = Keys::user();
@@ -328,7 +328,13 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         let assistance = ASSISTANCE.load(Ordering::Acquire);
         let actions = *ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
         fill(
-            menu, trouble, state, voice_off, actions, startup, assistance,
+            menu,
+            trouble,
+            state.as_ref(),
+            voice_off,
+            actions,
+            startup,
+            assistance,
         );
         // A notification-area menu must belong to the foreground window to close when the
         // person clicks elsewhere.
@@ -496,7 +502,7 @@ mod tests {
     /// row that nobody can choose.
     fn rows(
         trouble: Option<Trouble>,
-        state: Option<State>,
+        state: Option<&State>,
         voice_off: Option<VoiceOff>,
     ) -> Vec<(String, usize)> {
         rows_with(trouble, state, voice_off, None)
@@ -504,7 +510,7 @@ mod tests {
 
     fn rows_with(
         trouble: Option<Trouble>,
-        state: Option<State>,
+        state: Option<&State>,
         voice_off: Option<VoiceOff>,
         actions: Option<Status>,
     ) -> Vec<(String, usize)> {
@@ -592,20 +598,20 @@ mod tests {
             (State::Preparing, vec![row("BouBou\tPreparing", 0)]),
             (State::Connected(None), vec![row("BouBou\tConnected", 0)]),
             (
-                State::Connected(Some("Project Zomboid")),
+                State::Connected(Some("Project Zomboid".into())),
                 vec![row("BouBou\tConnected", 0), row("Project Zomboid", 0)],
             ),
         ] {
             let mut expected = rows(None, None, None);
             let below = said.len();
             expected.splice(..1, said);
-            assert_eq!(rows(None, Some(state), None), expected);
+            assert_eq!(rows(None, Some(&state), None), expected);
             // Why the game has no voice comes after its name.
             expected.splice(below..below, voice.clone());
-            assert_eq!(rows(None, Some(state), voice_off), expected);
+            assert_eq!(rows(None, Some(&state), voice_off), expected);
 
             assert_eq!(
-                rows(trouble, Some(state), voice_off),
+                rows(trouble, Some(&state), voice_off),
                 rows(trouble, None, None)
             );
         }
@@ -613,7 +619,8 @@ mod tests {
 
     #[test]
     fn the_menu_says_how_far_actions_are_only_for_a_connected_game() {
-        let connected = Some(State::Connected(Some("Project Zomboid")));
+        let connected = State::Connected(Some("Project Zomboid".into()));
+        let connected = Some(&connected);
         let voice_off = Some(VoiceOff::Missing);
         let total = 597_000_000;
         for actions in [
@@ -633,7 +640,7 @@ mod tests {
 
             for (trouble, state) in [
                 (None, None),
-                (None, Some(State::Preparing)),
+                (None, Some(&State::Preparing)),
                 (Some(Trouble::Failed), connected),
             ] {
                 assert_eq!(

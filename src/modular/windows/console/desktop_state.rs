@@ -3,13 +3,17 @@
 use super::key::front::name;
 use std::sync::{Mutex, PoisonError};
 
-/// Fixed words and names, so nothing that a game sends can show in the menu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The longest app ID that the menu shows in full, about as long as its other lines.
+const LONGEST: usize = 48;
+
+/// Fixed words and names, or the checked ID of an app in the shared folder. No other text that a
+/// game sends can show in the menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum State {
     /// The runner is loading for a game, that game has not answered yet, or it went quiet.
     Preparing,
-    /// The game has answered. Its name, if BouBou knows the game.
-    Connected(Option<&'static str>),
+    /// The game has answered. Its app ID, or its name if BouBou knows the game.
+    Connected(Option<String>),
 }
 
 /// Keeps a state in the menu until it is dropped.
@@ -22,9 +26,12 @@ impl Showing {
         showing
     }
 
-    /// `game` is what the connected game calls itself in its `hello`, if one is connected.
-    pub(super) fn tell(&self, game: Option<&str>) {
-        let state = game.map_or(State::Preparing, |game| State::Connected(name(game)));
+    /// The name to look up of the connected game, if one is connected, and its ID if it is in the
+    /// shared folder.
+    pub(super) fn tell(&self, game: Option<(&str, Option<&str>)>) {
+        let state = game.map_or(State::Preparing, |(game, app_id)| {
+            State::Connected(app_id.map(shorten).or_else(|| name(game).map(Into::into)))
+        });
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
     }
 }
@@ -35,6 +42,14 @@ impl Drop for Showing {
     }
 }
 
+/// An app ID is ASCII, so it can be cut anywhere.
+fn shorten(app_id: &str) -> String {
+    if app_id.len() <= LONGEST {
+        return app_id.into();
+    }
+    format!("{}…", &app_id[..LONGEST - 1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43,22 +58,29 @@ mod tests {
     type Menu = &'static Mutex<Option<State>>;
 
     fn says(menu: Menu) -> Option<State> {
-        *menu.lock().unwrap()
+        menu.lock().unwrap().clone()
     }
 
     #[test]
-    fn the_menu_names_only_a_game_that_boubou_knows() {
+    fn the_menu_names_only_a_game_that_boubou_knows_or_an_app_id() {
         let menu: Menu = Box::leak(Box::default());
         let showing = Showing::new(menu);
         assert_eq!(says(menu), Some(State::Preparing));
-        for (game, name) in [
-            ("projectzomboid", Some("Project Zomboid")),
-            ("example", None),
-            ("Project Zomboid", None),
-            ("", None),
+        let (full, long) = ("x".repeat(48), "x".repeat(64));
+        let short = format!("{}…", "x".repeat(47));
+        for (game, app_id, name) in [
+            ("projectzomboid", None, Some("Project Zomboid")),
+            ("com.example.reader", None, None),
+            ("Project Zomboid", None, None),
+            ("", Some("com.example.reader"), Some("com.example.reader")),
+            // Any app can take this ID.
+            ("", Some("projectzomboid"), Some("projectzomboid")),
+            ("", Some(&*full), Some(&*full)),
+            ("", Some(&*long), Some(&*short)),
         ] {
-            showing.tell(Some(game));
-            assert_eq!(says(menu), Some(State::Connected(name)), "{game}");
+            showing.tell(Some((game, app_id)));
+            let connected = State::Connected(name.map(Into::into));
+            assert_eq!(says(menu), Some(connected), "{game} {app_id:?}");
             // Another save has to connect first.
             showing.tell(None);
             assert_eq!(says(menu), Some(State::Preparing));
@@ -68,7 +90,7 @@ mod tests {
     #[test]
     fn every_end_takes_the_state_out_of_the_menu() {
         let menu: Menu = Box::leak(Box::default());
-        for game in [None, Some("projectzomboid")] {
+        for game in [None, Some(("", Some("com.example.reader")))] {
             let showing = Showing::new(menu);
             showing.tell(game);
             drop(showing);
