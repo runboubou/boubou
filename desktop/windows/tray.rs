@@ -382,8 +382,8 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             QUIT => {
                 PostMessageW(window, WM_CLOSE, 0, 0);
             }
-            START_WITH_WINDOWS => toggle_startup(window, &keys, startup),
             // Settings comes to the front. If it can't open, this ends like Escape.
+            START_WITH_WINDOWS if toggle_startup(window, &keys, startup) => {}
             MICROPHONE_SETTINGS if open_settings(window, "ms-settings:privacy-microphone") => {}
             // The dialog comes to the front, and gives the focus back when it closes.
             VOICE if change_voice(window, state, from, previous) => {}
@@ -429,16 +429,15 @@ fn change_voice(window: HWND, state: Option<State>, from: From, previous: HWND) 
     })
 }
 
-/// The menu shows the result the next time it opens. Windows settings keep a choice made there.
-fn toggle_startup(window: HWND, keys: &Keys, current: Startup) {
+/// The menu shows the result the next time it opens. Windows settings keep a choice made there,
+/// so BouBou opens them instead. `true` if they come to the front.
+fn toggle_startup(window: HWND, keys: &Keys, current: Startup) -> bool {
     let _ = match current {
         Startup::On => startup::turn_off(keys),
         Startup::Off => startup::command().and_then(|command| startup::turn_on(keys, &command)),
-        Startup::Disabled => {
-            open_settings(window, "ms-settings:startupapps");
-            Ok(())
-        }
+        Startup::Disabled => return open_settings(window, "ms-settings:startupapps"),
     };
+    false
 }
 
 /// Opens this page of Windows Settings. `false` if Windows could not.
