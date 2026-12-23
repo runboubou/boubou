@@ -337,7 +337,7 @@ On modular profiles, Boubou adds rules of its own to every system message, such 
 
 Wait for `"exact_instructions_confirmed":true` in `session.updated`. Older runners may echo the field without that receipt. The setting belongs to this session. Request `false` to restore the default. Any other value returns `invalid_value` for `session.exact_instructions` and changes nothing.
 
-From then on, the system message of a `response.create` with `conversation: "none"` and `output_modalities: ["text"]` is its `instructions`, character for character. The model's own chat template can still trim spaces at the ends. Without `instructions`, the reply uses the session's, also unchanged. A system message that starts `input` follows them. A later `session.update` of this setting does not affect a request that you already sent.
+From then on, the system message of a `response.create` with `conversation: "none"` and `output_modalities: ["text"]` is its `instructions`, character for character. The model's own chat template can still trim spaces at the ends. Without `instructions`, the reply uses the session's, also unchanged. A system message that starts `input`, or the conversation if you leave out `input`, follows them. A later `session.update` of this setting does not affect a request that you already sent.
 
 Spoken replies and text replies in the conversation keep all their rules. See the [Realtime mapping](docs/link.md#realtime-mapping) for a request that also leaves out the history. The [local game link](docs/link.md#use-your-instructions-exactly) has the same setting.
 
