@@ -44,7 +44,8 @@ A modular profile returns `model: "boubou"`, the current speech components and t
     "max_file_bytes": 26214400, "max_body_bytes": 27262976, "max_seconds": 600
   },
   "realtime": {
-    "ready": true, "sample_rate_hz": 24000, "tools": true, "decision_model": false,
+    "ready": true, "sample_rate_hz": 24000, "default_sample_rate_hz": 16000,
+    "tools": true, "decision_model": false,
     "turn_detection": ["server_vad"], "item_retrieve": false, "item_truncate": false,
     "max_message_bytes": 65536
   },
@@ -264,15 +265,19 @@ Separate [HTTP readings](#audio-posts) and the [local game link](docs/link.md#re
 
 Boubou refuses audio settings that it cannot apply. These are accepted, and so is leaving any of them out or sending `null`. In `session.update`, a field that you leave out keeps its earlier value:
 
-| Field | Accepts |
-| --- | --- |
-| `session.audio.input.format`, `session.audio.output.format`, `response.audio.output.format` | `{"type": "audio/pcm", "rate": 24000}`. Session audio is 16 kHz until you set a rate, and `"rate": null` returns to it. A response without a rate uses the session's. G.711 is not supported |
-| `session.audio.input.turn_detection.type` | `server_vad`, required whenever you send `turn_detection` settings. For [turns you end yourself](#requesting-a-reply-to-committed-speech), send `turn_detection: null` |
-| `session.audio.input.turn_detection.eagerness`, `idle_timeout_ms` | Only `null` |
-| `session.audio.input.turn_detection.min_interruption_words`, `false_interruption_timeout_ms` | macOS applies them: a whole number of at least 0 words, and a whole number of milliseconds above 0. Linux and Windows accept only 0 words and a `null` timeout |
-| `session.audio.input.noise_reduction` | Only `null` |
-| `session.audio.input.transcription` | Any `model`, which selects nothing. A `language` of `"auto"`, or a code that both the recognizer and the voice let a session choose. Parakeet, the recognizer on Linux, Windows and most macOS profiles, takes no code, not even for a language it transcribes, so leave `language` out unless you need it. A blank `prompt`, empty `keywords` and `languages`, and a `null` `delay` |
-| `session.audio.output.speed`, `response.audio.output.speed` | 1 |
+| Field | Accepts | Default |
+| --- | --- | --- |
+| `session.audio.input.format`, `session.audio.output.format`, `response.audio.output.format` | `{"type": "audio/pcm", "rate": 24000}`. G.711 is not supported | 16 kHz for the session. A response uses the session's rate |
+| `session.audio.input.turn_detection.type` | `server_vad`, required whenever you send `turn_detection` settings. For [turns you end yourself](#requesting-a-reply-to-committed-speech), send `turn_detection: null` | `server_vad` |
+| `session.audio.input.turn_detection.eagerness`, `idle_timeout_ms` | Only `null` | `null` |
+| `session.audio.input.turn_detection.min_interruption_words`, `false_interruption_timeout_ms` | macOS applies them: a whole number of at least 0 words, and a whole number of milliseconds above 0. Linux and Windows accept only 0 words and a `null` timeout | 0 words. 2000 on macOS, `null` elsewhere |
+| `session.audio.input.noise_reduction` | Only `null` | `null` |
+| `session.audio.input.transcription` | Any `model`, which selects nothing. A `language` of `"auto"`, or a code that both the recognizer and the voice let a session choose. Parakeet, the recognizer on Linux, Windows and most macOS profiles, takes no code, not even for a language it transcribes, so leave `language` out unless you need it. A blank `prompt`, empty `keywords` and `languages`, and a `null` `delay` | `null` |
+| `session.audio.output.speed`, `response.audio.output.speed` | 1 | 1 |
+
+Use 24 kHz, the rate that OpenAI clients expect: set `format` for both `input` and `output`, and check it in `session.updated` before you send audio. A session direction runs at 16 kHz while its `format` or `rate` is left out. To return to 16 kHz, send `"format": null` or `"rate": null`. A `format` without a `rate` keeps the earlier rate.
+
+`session.created` and `session.updated` report the format, speed and turn detection in use, including defaults that you did not set. `"rate": null` means 16 kHz, because OpenAI's types allow no other number than 24000. `"turn_detection": null` means that you end the turns yourself. You can send the reported `audio` object back in `session.update` without changing anything.
 
 Anything else returns an `error` with `unsupported_parameter` in `error.code`, the full path in `error.param` and your `event_id`. The whole event is refused: no setting changes, no new reply starts and an active reply continues. If several fields are unsupported, the error names one. Correct it and retry on the same connection.
 
@@ -322,13 +327,15 @@ With `truncation: "auto"`, Boubou shortens a conversation by its number of user 
 
 ## Automatic turn detection
 
-By default Boubou detects when the user starts and stops speaking. Change it with these fields of `session.audio.input.turn_detection`, next to `type: "server_vad"`. The defaults are those on macOS and Linux:
+By default Boubou detects when the user starts and stops speaking. Change it with these fields of `session.audio.input.turn_detection`, next to `type: "server_vad"`. The defaults are those on macOS and Linux. On Windows, `silence_duration_ms` starts at 30000:
 
 | Field | Accepts | Default | Effect |
 | --- | --- | --- | --- |
 | `threshold` | 0 to 1 | 0.6 | How sure the detector must be that a sound is speech. At 0.15 or below, detected speech never ends by itself |
 | `silence_duration_ms` | Whole number, at least 0 | 64 | Minimum silence that ends speech |
 | `prefix_padding_ms` | Whole number, 0 to 30000 | 500 | Audio kept from before the detected start, if that much exists since the last turn's audio |
+| `create_response` | `true` or `false` | `true` | Reply when the user stops speaking |
+| `interrupt_response` | `true` or `false` | `true` | Stop a reply when the user starts speaking |
 
 The end-of-turn model can wait longer than `silence_duration_ms` when a sentence sounds unfinished. Padding only adds audio. It does not count as speech or change whether a sound continues the last turn.
 
