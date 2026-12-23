@@ -24,8 +24,8 @@ struct Scripted {
     maximum: Option<u64>,
     /// Leaves the deadlines to the host. An older runner does not.
     patient: bool,
-    /// Leaves an app's own instructions alone. An older runner only echoes the setting.
-    exact: bool,
+    /// Confirms the settings that change the prompt. An older runner only echoes them.
+    prompts: bool,
     /// Each reply ends at its token limit.
     cuts: bool,
     playing: bool,
@@ -90,8 +90,10 @@ impl Host for Scripted {
                 if self.patient {
                     receipt["host_deadlines_confirmed"] = json!(true);
                 }
-                if self.exact && session["exact_instructions"] == true {
-                    receipt["exact_instructions_confirmed"] = json!(true);
+                for flag in ["exact_instructions", "app_reply_length"] {
+                    if self.prompts && session[flag] == true {
+                        receipt[format!("{flag}_confirmed")] = json!(true);
+                    }
                 }
                 if session["decision_turns"] == true {
                     receipt["decision_turns_confirmed"] = json!(true);
@@ -734,8 +736,13 @@ fn each_epoch_learns_from_its_own_runner_whether_it_can_set_an_ask_timeout() {
 }
 
 #[test]
-fn each_epoch_learns_from_its_own_runner_whether_its_instructions_stay_exact() {
-    for late in [false, true] {
+fn each_epoch_learns_from_its_own_runner_whether_it_changes_the_prompt() {
+    for (flag, late) in [
+        ("exact_instructions", false),
+        ("exact_instructions", true),
+        ("app_reply_length", false),
+        ("app_reply_length", true),
+    ] {
         let mailbox = Mailbox::new();
         let (mut game, mut host) = if late {
             waiting(&mailbox)
@@ -743,23 +750,23 @@ fn each_epoch_learns_from_its_own_runner_whether_its_instructions_stay_exact() {
             let game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
             (game, Scripted::default())
         };
-        for (epoch, asked, exact) in [
+        for (epoch, asked, confirms) in [
             ("k3h9x0q1", true, true),
             ("k3h9x0q2", false, true),
             ("k3h9x0q3", true, false),
             ("k3h9x0q4", true, true),
         ] {
-            host.exact = exact;
+            host.prompts = confirms;
             host.sent.clear();
             let mut greeting = v2(hello(epoch));
             if asked {
-                greeting["exact_instructions"] = json!(true);
+                greeting[flag] = json!(true);
             }
             mailbox.app(&[greeting]);
             if host.loading {
                 let wait = until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
                 assert_eq!(wait["error"]["code"], "not_ready");
-                assert!(wait.get("exact_instructions").is_none());
+                assert!(wait.get(flag).is_none());
                 mailbox.app(&[v2(status(epoch, 2, 1))]);
                 host.loading = false;
                 game.activate(Ready::t1(false));
@@ -768,14 +775,11 @@ fn each_epoch_learns_from_its_own_runner_whether_its_instructions_stay_exact() {
                 m["e"] == epoch && m["text"] == true
             });
             let expected = |yes: bool| yes.then_some(json!(true));
+            assert_eq!(host.sent[0]["session"].get(flag).cloned(), expected(asked));
             assert_eq!(
-                host.sent[0]["session"].get("exact_instructions").cloned(),
-                expected(asked)
-            );
-            assert_eq!(
-                welcome.get("exact_instructions").cloned(),
-                expected(asked && exact),
-                "{epoch}"
+                welcome.get(flag).cloned(),
+                expected(asked && confirms),
+                "{flag} {epoch}"
             );
             let instructions = "  Réponds en français, texte brut.\n";
             mailbox.app(&[
@@ -786,7 +790,7 @@ fn each_epoch_learns_from_its_own_runner_whether_its_instructions_stay_exact() {
             until(&mut game, &mut host, &mailbox, |m| m["id"] == "a");
             let ask = &host.sent.last().unwrap()["response"];
             assert_eq!(ask["instructions"], instructions);
-            assert!(ask.get("exact_instructions").is_none());
+            assert!(ask.get(flag).is_none());
         }
     }
 }

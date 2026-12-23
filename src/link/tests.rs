@@ -324,6 +324,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     hello["ask_timeout"] = json!(false);
     hello["turn_tool_choice"] = json!(false);
     hello["exact_instructions"] = json!(false);
+    hello["app_reply_length"] = json!(false);
     hello["max_output_tokens"] = json!("60");
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     game.link.heartbeat(false, false);
@@ -340,6 +341,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(welcome.get("ask_timeout").is_none());
     assert!(welcome.get("turn_tool_choice").is_none());
     assert!(welcome.get("exact_instructions").is_none());
+    assert!(welcome.get("app_reply_length").is_none());
     assert!(welcome.get("max_output_tokens").is_none());
     let status = mail.iter().find(|value| value["t"] == "status").unwrap();
     assert_eq!(status["v"], 1);
@@ -352,6 +354,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(session.get("decision_model_confirmed").is_none());
     assert!(session.get("context_budget").is_none());
     assert!(session.get("exact_instructions").is_none());
+    assert!(session.get("app_reply_length").is_none());
     assert!(session.get("max_output_tokens").is_none());
 
     hello["v"] = json!(4);

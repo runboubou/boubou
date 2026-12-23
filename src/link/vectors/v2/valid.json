@@ -70,5 +70,7 @@
   {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "event", "id": "g1", "gen": 0, "kind": "arrival", "facts": {}, "max_output_tokens": 1500},
   {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "Room 41.", "max_output_tokens": 1500},
   {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "Room 41.", "timeout_ms": 60000, "max_output_tokens": 1500},
-  {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "max_output_tokens": 1500}}
+  {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "max_output_tokens": 1500}},
+  {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "app_reply_length": true},
+  {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "app_reply_length": true}
 ]

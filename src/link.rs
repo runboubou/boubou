@@ -413,6 +413,9 @@ fn session_settings(hello: &Hello, engine: &str) -> Value {
     if hello.exact_instructions.is_some() {
         session["exact_instructions"] = json!(true);
     }
+    if hello.app_reply_length.is_some() {
+        session["app_reply_length"] = json!(true);
+    }
     if let Some(budget) = &hello.context_budget {
         session["context_budget"] = budget.clone();
     }
@@ -600,6 +603,7 @@ impl Link {
             max_output_tokens: None,
             ask_timeout: None,
             exact_instructions: None,
+            app_reply_length: None,
         };
         let session = if let (
             Ready::Talk {
@@ -997,9 +1001,12 @@ impl Link {
             {
                 epoch.welcome.ask_timeout = Some(ASK_TIMEOUT);
             }
-            // An older runner only echoes the setting.
+            // An older runner only echoes these settings.
             if epoch.runner_session.is_none() && event["exact_instructions_confirmed"] == true {
                 epoch.welcome.exact_instructions = epoch.hello.exact_instructions;
+            }
+            if epoch.runner_session.is_none() && event["app_reply_length_confirmed"] == true {
+                epoch.welcome.app_reply_length = epoch.hello.app_reply_length;
             }
             if epoch.hello.app_reply.is_some() {
                 let detection = &session["audio"]["input"]["turn_detection"];
