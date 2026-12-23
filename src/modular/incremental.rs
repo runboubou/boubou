@@ -182,6 +182,18 @@ fn assemble(
     offline: bool,
 ) -> Result<bool> {
     validate(&runner.entries, runner.size)?;
+    let (mut held, mut missing) = (Vec::new(), Vec::new());
+    for entry in &runner.entries {
+        if !matches!(entry.kind, Kind::File { .. }) {
+            continue;
+        }
+        match sources.iter().find(|source| holds(source, entry, true)) {
+            Some(source) => held.push((source, entry)),
+            // Refuse before copying anything: a runner takes gigabytes.
+            None if offline => return Ok(false),
+            None => missing.push(entry),
+        }
+    }
     if staging.exists() {
         fs::remove_dir_all(staging)?;
     }
@@ -192,20 +204,12 @@ fn assemble(
             fs::create_dir_all(staging.join(&entry.path))?;
         }
     }
-    let mut missing = Vec::new();
-    for entry in &runner.entries {
-        if !matches!(entry.kind, Kind::File { .. }) {
-            continue;
-        }
-        match sources.iter().find(|source| holds(source, entry, true)) {
-            // Copy rather than hard-link: permissions or later corruption must not alter an old runner.
-            Some(source) => {
-                fs::copy(source.join(&entry.path), staging.join(&entry.path))?;
-            }
-            None => missing.push(entry),
-        }
+    // Copy rather than hard-link: permissions or later corruption must not alter an old runner.
+    // The tree check below catches a file that changed since it was hashed.
+    for (source, entry) in held {
+        fs::copy(source.join(&entry.path), staging.join(&entry.path))?;
     }
-    if offline && !missing.is_empty() || !fetch(runner, &missing, staging)? {
+    if !fetch(runner, &missing, staging)? {
         return Ok(false);
     }
     for entry in &runner.entries {
@@ -586,6 +590,36 @@ mod tests {
             })?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn an_offline_install_copies_only_when_installed_runners_hold_every_file() -> Result<()> {
+        fixture(|root| {
+            let installed = root.join("runtimes/new/installed");
+            let other = root.join("runtimes/old/installed");
+            let expected = root.join("expected");
+            for dir in [&installed, &other, &expected] {
+                fs::create_dir_all(dir)?;
+                fs::write(dir.join("library"), b"library")?;
+                fs::write(dir.join("script"), b"script")?;
+            }
+            // The same size, so only the hash tells.
+            fs::write(installed.join("script"), b"damage")?;
+            fs::write(other.join("library"), b"damaged")?;
+            let (library, mut data) = member("library", b"library", 0);
+            let (script, part) = member("script", b"script", data.len() as u64);
+            data.extend(part);
+            let url = "http://127.0.0.1:1".into();
+            let runner = runner(vec![library, script], &data, url, &expected)?;
+            let staging = installed.with_extension("partial");
+            let damaged = std::slice::from_ref(&installed);
+            assert!(!assemble(&runner, damaged, &staging, &installed, true)?);
+            // `install` removes the staging folder, `assemble` would leave it.
+            assert!(!staging.exists());
+            assert!(install(&runner, root, &installed, true));
+            assert!(tree_matches(&installed, &runner.tree_sha256)?);
+            Ok(())
+        })
     }
 
     #[test]
