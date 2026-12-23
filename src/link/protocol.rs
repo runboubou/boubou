@@ -89,6 +89,9 @@ pub struct Hello {
     /// Request a deadline for each `ask`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_timeout: Option<bool>,
+    /// Request that the model gets nothing but the instructions of an `ask` as its system message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_instructions: Option<bool>,
 }
 
 /// Keeps an explicit null apart from an omitted field.
@@ -127,6 +130,7 @@ impl Hello {
             turn_tool_choice: None,
             context_budget: None,
             ask_timeout: None,
+            exact_instructions: None,
         }
     }
 }
@@ -233,6 +237,9 @@ pub struct Welcome {
     /// Only for an app that sent `ask_timeout`, once the runner has left the deadlines to the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_timeout: Option<AskTimeout>,
+    /// Only after the runner has confirmed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_instructions: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -662,6 +669,7 @@ impl Message {
             object.remove("turn_tool_choice");
             object.remove("context_budget");
             object.remove("ask_timeout");
+            object.remove("exact_instructions");
         }
         if hello && object.get("ask_timeout").is_some_and(|flag| flag != true) {
             return Err("request ask_timeout with true, otherwise omit it".into());
@@ -673,6 +681,7 @@ impl Message {
             "talk_key",
             "mic_state",
             "turn_tool_choice",
+            "exact_instructions",
         ] {
             if object.get(key).is_some_and(|flag| flag != true) {
                 return Err(format!(
@@ -841,7 +850,8 @@ impl Message {
                         && welcome.talk_key.is_none()
                         && welcome.turn_tool_choice.is_none()
                         && welcome.context_budget.is_none()
-                        && welcome.ask_timeout.is_none())
+                        && welcome.ask_timeout.is_none()
+                        && welcome.exact_instructions.is_none())
                         || self.v == 2 && welcome.error.is_none(),
                     "only a successful v2 welcome can confirm capabilities",
                 )?;
