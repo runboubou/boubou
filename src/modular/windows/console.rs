@@ -22,6 +22,7 @@ pub(in crate::windows) mod mic;
 pub(in crate::windows) mod packets;
 
 use super::turn::{Conversation, Holds, Output, STALL, Sink, playback, queue::Queue};
+use crate::gaps;
 use anyhow::{Result, bail, ensure};
 #[cfg(windows)]
 #[allow(unused_imports)] // Used only by the desktop app.
@@ -173,7 +174,10 @@ pub(in crate::windows) fn converse<R: Holds, S: Sink>(
                 }
                 // The error could repeat what was typed.
                 Ok(Err(_)) => bail!("Cannot read typed input."),
-                Err(TryRecvError::Disconnected) => return Ok(()),
+                Err(TryRecvError::Disconnected) => {
+                    gaps::report(|| sink.take_stats());
+                    return Ok(());
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }

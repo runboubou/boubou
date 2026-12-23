@@ -1,4 +1,5 @@
 use super::*;
+use crate::gaps::Stats;
 use crate::windows::capture::hold::{Delivery, Hold, Press, PressPermit, Recording};
 use crate::windows::playback::PlaybackError;
 use crate::windows::turn::{FakeSink, Runner, Script, Talk, queue::Queue, request};
@@ -108,6 +109,14 @@ impl Sink for Draining {
     fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
         self.0.set(self.0.get() + pcm.len());
         Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), PlaybackError> {
+        Ok(())
+    }
+
+    fn take_stats(&mut self) -> Option<Stats> {
+        None
     }
 
     fn clear(&mut self) -> Result<(), PlaybackError> {

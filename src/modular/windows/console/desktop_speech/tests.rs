@@ -6,6 +6,7 @@ use super::super::key::{Gate, POLL, Sample, watch};
 use super::super::packets::Capture;
 use super::super::{Console, Floor, Guest, converse};
 use super::*;
+use crate::gaps::Stats;
 use anyhow::bail;
 use cpal::{InputStreamTimestamp, StreamInstant};
 use std::cell::{Cell, RefCell};
@@ -177,6 +178,12 @@ impl std::ops::DerefMut for Speaker {
 impl Sink for Speaker {
     fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
         self.inner.enqueue(pcm)
+    }
+    fn finish(&mut self) -> Result<(), PlaybackError> {
+        self.inner.finish()
+    }
+    fn take_stats(&mut self) -> Option<Stats> {
+        self.inner.take_stats()
     }
     fn clear(&mut self) -> Result<(), PlaybackError> {
         if let Some(at) = self.clear_at.take() {

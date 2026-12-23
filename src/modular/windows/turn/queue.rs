@@ -2,6 +2,7 @@
 //! `Speaker::refill` in `src/live.rs`, which the Windows binary cannot include.
 
 use super::{Sink, playback};
+use crate::gaps;
 use anyhow::Result;
 use std::collections::VecDeque;
 
@@ -15,7 +16,8 @@ pub(super) const CHUNK: usize = 2_400;
 /// own queue, and they share the speaker.
 #[derive(Default)]
 pub(in crate::windows) struct Queue {
-    chunks: VecDeque<Vec<i16>>,
+    /// `None` is the end of a reply.
+    chunks: VecDeque<Option<Vec<i16>>>,
     /// Samples of the first chunk that the speaker already has.
     offset: usize,
     /// What the speaker still had to play after the last refill.
@@ -24,12 +26,18 @@ pub(in crate::windows) struct Queue {
 
 impl Queue {
     pub(in crate::windows) fn push(&mut self, pcm: Vec<i16>) {
-        self.chunks.push_back(pcm);
+        self.chunks.push_back(Some(pcm));
+    }
+
+    /// The reply has no more audio. The speaker learns it once it has all of it.
+    pub(in crate::windows) fn finish(&mut self) {
+        self.chunks.push_back(None);
     }
 
     /// Nothing waits here or in the speaker.
     pub(in crate::windows) fn idle(&self, sink: &impl Sink) -> Result<bool> {
-        Ok(self.chunks.is_empty() && sink.pending_samples().map_err(playback)? == 0)
+        Ok(!self.chunks.iter().any(Option::is_some)
+            && sink.pending_samples().map_err(playback)? == 0)
     }
 
     /// Drops everything that has not played. Returns whether there was any.
@@ -38,18 +46,26 @@ impl Queue {
         self.chunks.clear();
         self.offset = 0;
         sink.clear().map_err(playback)?;
+        gaps::report(|| sink.take_stats());
         Ok(cut)
     }
 
     /// Tops up the speaker. Returns whether it played or dropped anything since
     /// the last refill.
     pub(in crate::windows) fn refill(&mut self, sink: &mut impl Sink) -> Result<bool> {
+        gaps::report(|| sink.take_stats());
         let pending = sink.pending_samples().map_err(playback)?;
         let played = pending < self.scheduled;
         self.scheduled = pending;
-        while self.scheduled < AHEAD
-            && let Some(chunk) = self.chunks.front()
-        {
+        while let Some(chunk) = self.chunks.front() {
+            let Some(chunk) = chunk else {
+                sink.finish().map_err(playback)?;
+                self.chunks.pop_front();
+                continue;
+            };
+            if self.scheduled >= AHEAD {
+                break;
+            }
             let room = (AHEAD - self.scheduled).min(CHUNK);
             let end = (self.offset + room).min(chunk.len());
             sink.enqueue(&chunk[self.offset..end]).map_err(playback)?;

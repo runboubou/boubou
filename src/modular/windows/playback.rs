@@ -3,9 +3,11 @@
 //! SRC_DEFAULT_QUALITY, so the audio engine converts the rate and channels to the
 //! endpoint's mix format. The session volume and the default device stay unchanged.
 
+use crate::gaps::Meter;
 use std::collections::{TryReserveError, VecDeque};
 #[cfg(windows)]
 use {
+    crate::gaps::Stats,
     cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
     std::sync::{
         Arc, Mutex, MutexGuard,
@@ -50,28 +52,43 @@ impl std::error::Error for PlaybackError {}
 
 /// Owns its storage up front, so neither the device callback nor the session
 /// allocates while holding the lock.
-struct Queue(VecDeque<i16>);
+struct Queue {
+    samples: VecDeque<i16>,
+    /// It cannot know when WASAPI got audio too late: cpal 0.18.2 does not report that.
+    meter: Meter,
+}
 
 impl Queue {
     fn new() -> Result<Self, TryReserveError> {
         let mut samples = VecDeque::new();
         samples.try_reserve_exact(MAX_QUEUED)?;
-        Ok(Self(samples))
+        Ok(Self {
+            samples,
+            meter: Meter::default(),
+        })
     }
 
     /// Queues all of `pcm` or none of it.
     fn push(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
-        if pcm.len() > MAX_QUEUED - self.0.len() {
+        if pcm.len() > MAX_QUEUED - self.samples.len() {
             return Err(PlaybackError::QueueFull);
         }
-        self.0.extend(pcm);
+        self.samples.extend(pcm);
+        self.meter.push(pcm);
         Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.meter.clear();
     }
 
     /// Fills a device buffer, padding with silence once speech runs out.
     fn fill(&mut self, pcm: &mut [i16]) {
+        let speech = pcm.len().min(self.samples.len());
+        self.meter.played(speech, pcm.len() - speech);
         for sample in pcm {
-            *sample = self.0.pop_front().unwrap_or(0);
+            *sample = self.samples.pop_front().unwrap_or(0);
         }
     }
 }
@@ -142,15 +159,24 @@ impl Speaker {
         self.lock()?.push(pcm)
     }
 
+    pub(in crate::windows) fn finish(&mut self) -> Result<(), PlaybackError> {
+        self.lock()?.meter.finish();
+        Ok(())
+    }
+
+    pub(in crate::windows) fn take_stats(&mut self) -> Option<Stats> {
+        self.lock().ok()?.meter.take()
+    }
+
     /// Discards queued speech that has not reached the device.
     pub(in crate::windows) fn clear(&mut self) -> Result<(), PlaybackError> {
-        self.lock()?.0.clear();
+        self.lock()?.clear();
         Ok(())
     }
 
     /// Samples waiting for the device, excluding its current buffer.
     pub(in crate::windows) fn pending_samples(&self) -> Result<usize, PlaybackError> {
-        Ok(self.lock()?.0.len())
+        Ok(self.lock()?.samples.len())
     }
 
     /// The session checks this while it waits, since a lost stream stops calling back.
@@ -169,6 +195,7 @@ impl Speaker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gaps::Stats;
 
     #[test]
     fn queued_speech_plays_in_order_then_silence() {
@@ -177,24 +204,63 @@ mod tests {
         queue.push(&[4]).unwrap();
         let mut device = [9; 3];
         queue.fill(&mut device);
-        assert_eq!((device, queue.0.len()), ([1, 2, 3], 1));
+        assert_eq!((device, queue.samples.len()), ([1, 2, 3], 1));
         let mut device = [9; 3];
         queue.fill(&mut device);
         assert_eq!(device, [4, 0, 0]);
-        assert!(queue.0.is_empty());
+        assert!(queue.samples.is_empty());
+    }
+
+    #[test]
+    fn the_device_callback_counts_gaps_and_the_reserve() {
+        for (reserve, expected) in [
+            (0, "gaps=1 gap_ms=50 longest_ms=50 low_ms=0"),
+            (300, "gaps=0 gap_ms=0 longest_ms=0 low_ms=250"),
+        ] {
+            let mut queue = Queue::new().unwrap();
+            let play = |queue: &mut Queue, ms: usize| {
+                for _ in 0..ms / 10 {
+                    queue.fill(&mut [0; 240]);
+                }
+            };
+            play(&mut queue, 200);
+            queue.push(&vec![1; (100 + reserve) * 24]).unwrap();
+            play(&mut queue, 150);
+            assert_eq!(queue.meter.take(), Some(Stats::First));
+            queue.push(&[1; 100 * 24]).unwrap();
+            queue.meter.finish();
+            play(&mut queue, 600);
+            let Some(Stats::Reply(reply)) = queue.meter.take() else {
+                panic!("the reply has ended");
+            };
+            assert_eq!(reply.to_string(), expected);
+            assert_eq!(queue.meter.take(), None);
+
+            // A stop drops the rest and ends the reply.
+            queue.push(&[1; 100 * 24]).unwrap();
+            play(&mut queue, 20);
+            queue.clear();
+            play(&mut queue, 100);
+            assert!(queue.samples.is_empty());
+            assert_eq!(queue.meter.take(), Some(Stats::First));
+            let Some(Stats::Reply(reply)) = queue.meter.take() else {
+                panic!("the reply was stopped");
+            };
+            assert_eq!(reply.to_string(), "gaps=0 gap_ms=0 longest_ms=0 low_ms=100");
+        }
     }
 
     #[test]
     fn a_reply_past_thirty_seconds_is_refused_whole() {
         let mut queue = Queue::new().unwrap();
-        let capacity = queue.0.capacity();
+        let capacity = queue.samples.capacity();
         queue.push(&vec![1; MAX_QUEUED - 2]).unwrap();
         assert_eq!(queue.push(&[2; 3]), Err(PlaybackError::QueueFull));
-        assert_eq!(queue.0.len(), MAX_QUEUED - 2);
+        assert_eq!(queue.samples.len(), MAX_QUEUED - 2);
         queue.push(&[3; 2]).unwrap();
         assert_eq!(queue.push(&[4]), Err(PlaybackError::QueueFull));
         // A full queue never reallocates under the device callback's lock.
-        assert_eq!(queue.0.capacity(), capacity);
+        assert_eq!(queue.samples.capacity(), capacity);
         let mut device = vec![0; MAX_QUEUED];
         queue.fill(&mut device);
         assert_eq!(&device[MAX_QUEUED - 3..], [1, 3, 3]);

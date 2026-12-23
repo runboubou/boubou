@@ -6,6 +6,7 @@ use super::super::key::raw::{Keyboard, Message, Reader, Report};
 use super::super::key::{Gate, Key, Link, POLL, Sample, link};
 use super::super::packets::Capture;
 use super::*;
+use crate::gaps::Stats;
 use crate::trace::{self, Refusal};
 use cpal::{InputStreamTimestamp, StreamInstant};
 use serde_json::json;
@@ -71,6 +72,14 @@ struct Speaker(FakeSink, Rc<Fake>);
 impl Sink for Speaker {
     fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
         self.0.enqueue(pcm)
+    }
+
+    fn finish(&mut self) -> Result<(), PlaybackError> {
+        self.0.finish()
+    }
+
+    fn take_stats(&mut self) -> Option<Stats> {
+        self.0.take_stats()
     }
 
     fn clear(&mut self) -> Result<(), PlaybackError> {
