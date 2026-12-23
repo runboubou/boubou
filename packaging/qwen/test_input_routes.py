@@ -2318,8 +2318,9 @@ def check_mlx_limits(voice, handler, lookup):
                         reason = "length" if mode == "cut off" else "stop"
                         yield SimpleNamespace(text=written, finish_reason=reason)
                         return
-                    if mode == "long call":
-                        for index, text in enumerate(('lookup": {"note": "', *["a"] * 600, '"}}')):
+                    if mode in ("long call", "unclosed call"):
+                        end = '"}}' if mode == "long call" else '"}'
+                        for index, text in enumerate(('lookup": {"note": "', *["a"] * 600, end)):
                             yield SimpleNamespace(text=text, finish_reason="stop" if index == 601 else None)
                         return
                     assert 0 < max_tokens < 8192
@@ -2430,8 +2431,9 @@ def check_mlx_limits(voice, handler, lookup):
                 assert done.status_details.error.type == "input_too_long"
                 assert not done.output
             calls = [(item.name, item.arguments) for item in done.output or [] if item.type == "function_call"]
-            assert calls == {"text tool": [("lookup", "{}")],
-                             "long call": [("lookup", '{"note": "' + "a" * 600 + '"}')]}.get(mode, []), (mode, done)
+            long = [("lookup", '{"note": "' + "a" * 600 + '"}')]
+            assert calls == {"text tool": [("lookup", "{}")], "long call": long,
+                             "unclosed call": long}.get(mode, []), (mode, done)
             assert len(calls) == sum(event.type == "response.function_call_arguments.done" for event in events)
 
         return config, model, run
@@ -2481,7 +2483,8 @@ def check_mlx_limits(voice, handler, lookup):
         run(300, 0, limit=300, session_limit=7, tools=[lookup], tool_choice="required", modality="audio",
             status="failed", reissues=({"max_output_tokens": 2},))
         for limit, cap in ((2000, 2000), ("inf", 8191)):
-            run(cap, 0, limit=limit, tools=[note], tool_choice="required", mode="long call", status="completed")
+            for mode in ("long call", "unclosed call"):
+                run(cap, 0, limit=limit, tools=[note], tool_choice="required", mode=mode, status="completed")
         # A function reply that starts again keeps its limit too.
         for limit, cap in ((100, 100), (None, 256), (2000, 2000), ("inf", 8191)):
             run(cap, 0, session_limit=limit, tools=[lookup], tool_choice="required", modality="audio",
@@ -2520,8 +2523,12 @@ def check_mlx_limits(voice, handler, lookup):
     run(7, 7, session_limit=7, automatic=True)
     run(600, 600, session_limit=600, automatic=True)
     run(512, 1, mode="stop", automatic=True, status="completed")
-    # The decision model takes each message once, so a reply that starts again is in words.
     decider.score = lambda *args: (1.0, 0)
+    with patch.object(voice["actions"], "mlx_keys"):
+        config.chat.add_item(make_user_message("Write a long note."))
+        run(2000, 0, limit=2000, tools=[note], mode="unclosed call", status="completed")
+    config.chat.buffer.clear()
+    # The decision model takes each message once, so a reply that starts again is in words.
     run(100, 100, session_limit=100, automatic=True, reissues=({"max_output_tokens": 2},))
     _, model, link = wire(link=True)
     # Link follows the same limits. Its context holds 513 tokens here.
