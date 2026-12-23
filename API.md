@@ -275,13 +275,13 @@ Boubou refuses audio settings that it cannot apply. These are accepted, and so i
 | `session.audio.input.transcription` | Any `model`, which selects nothing. A `language` of `"auto"`, or a code that both the recognizer and the voice let a session choose. Parakeet, the recognizer on Linux, Windows and most macOS profiles, takes no code, not even for a language it transcribes, so leave `language` out unless you need it. A blank `prompt`, empty `keywords` and `languages`, and a `null` `delay` | `null` |
 | `session.audio.output.speed`, `response.audio.output.speed` | 1 | 1 |
 
-Use 24 kHz, the rate that OpenAI clients expect: set `format` for both `input` and `output`, and check it in `session.updated` before you send audio. A session direction runs at 16 kHz while its `format` or `rate` is left out. To return to 16 kHz, send `"format": null` or `"rate": null`. A `format` without a `rate` keeps the earlier rate.
-
-`session.created` and `session.updated` report the format, speed and turn detection in use, including defaults that you did not set. `"rate": null` means 16 kHz, because OpenAI's types allow no other number than 24000. `"turn_detection": null` means that you end the turns yourself. You can send the reported `audio` object back in `session.update` without changing anything.
-
 Anything else returns an `error` with `unsupported_parameter` in `error.code`, the full path in `error.param` and your `event_id`. The whole event is refused: no setting changes, no new reply starts and an active reply continues. If several fields are unsupported, the error names one. Correct it and retry on the same connection.
 
-Some mistakes are refused without `error.code` or `error.param`: an interruption value that macOS does not accept, `turn_detection` settings without a `type`, and text or a number where an object belongs.
+Some mistakes are refused without `error.code` or `error.param`: an interruption value that macOS does not accept, a `create_response` or `interrupt_response` that cannot be read as a boolean, such as `"maybe"`, `turn_detection` settings without a `type`, and text or a number where an object belongs.
+
+Use 24 kHz, the rate that OpenAI clients expect: set `format` for both `input` and `output`, and check it in `session.updated` before you send audio. A session direction runs at 16 kHz while its `format` or `rate` is left out. To return to 16 kHz, send `"format": null` or `"rate": null`. A `format` without a `rate` keeps the earlier rate.
+
+`session.created` and `session.updated` report the format, speed and turn detection in use, including defaults that you did not set. `min_interruption_words` and `false_interruption_timeout_ms` are left out until you set them. `"rate": null` means 16 kHz, because OpenAI's types allow no other number than 24000. `"turn_detection": null` means that you end the turns yourself. You can send the reported `audio` object back in `session.update` without changing anything.
 
 Boubou has no semantic turn detection. In place of `semantic_vad` and its `eagerness`, send `"turn_detection": {"type": "server_vad"}`.
 
@@ -341,7 +341,7 @@ The end-of-turn model can wait longer than `silence_duration_ms` when a sentence
 
 A field that you leave out of a later update keeps its value. `null` restores its default. Changing to `turn_detection: null` and back to `server_vad` starts from the defaults, and so does a new session.
 
-A value that is not accepted returns an `error` with `invalid_value` in `error.code` and the full path in `error.param`. The whole event is refused and no setting changes. Correct the value and retry on the same connection.
+A number that is not accepted returns an `error` with `invalid_value` in `error.code` and the full path in `error.param`. A wrong `create_response` or `interrupt_response` returns `unknown_or_invalid_event` in `error.type` without a code or field. Either way, the whole event is refused and no setting changes. Correct the value and retry on the same connection.
 
 ## Letting the assistant speak first
 
