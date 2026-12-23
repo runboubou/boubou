@@ -65,6 +65,11 @@ where
         }
     }
 
+    /// Whether the microphone is open.
+    pub(in crate::windows) fn captures(&self) -> bool {
+        self.warm.is_some()
+    }
+
     /// What to tell the player: why held speech is off, or why the last press did not
     /// work although the next one may.
     pub(in crate::windows) fn trouble(&self) -> Option<VoiceOff> {

@@ -3,7 +3,7 @@
 
 use super::super::runner::{Cancelled, Owner};
 use super::super::turn::{Requirement, Runner, Sink, Talk, queue::Queue};
-use super::{Actions, Console, Floor, Guest, Output, Voice, plain};
+use super::{Actions, Approvals, Console, Floor, Guest, Output, Voice, plain};
 use crate::shared::link::app::App;
 use crate::shared::link::{DeliveryStatus, Game, Host, Ready, Shown, desktop::DesktopGroup};
 use crate::trace::Refusal;
@@ -20,6 +20,7 @@ pub(in crate::windows) enum Games<'a> {
         lease: Option<std::path::PathBuf>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         actions: &'a mut Actions,
+        approvals: std::sync::Arc<Approvals>,
     },
 }
 
@@ -85,9 +86,13 @@ impl<S: Sink> Guest<Owner, S> for Games<'_> {
                 lease,
                 stop,
                 actions,
+                approvals,
             } => {
                 if stop.load(std::sync::atomic::Ordering::Acquire) {
                     return Ok(Floor::Release);
+                }
+                if approvals.take_changed() {
+                    group.look_again();
                 }
                 let result = group.poll(|game, selected| {
                     let Some(epoch) = selected else {
@@ -119,7 +124,8 @@ impl<S: Sink> Guest<Owner, S> for Games<'_> {
                     Ok(Floor::Release)
                 } else {
                     if let Some(showing) = &runner.showing {
-                        showing.tell(group.connected());
+                        let switch = group.asks_to_talk().and_then(|app| voice.switch(app));
+                        showing.tell(group.connected(), switch);
                     }
                     Ok(match result {
                         Some(Floor::Game) => Floor::Game,

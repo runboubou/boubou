@@ -711,6 +711,9 @@ fn only_the_folder_of_an_approved_app_gives_it_what_the_approval_does() {
             voice_pass(&mut group, &mut host, known);
         }
         assert_eq!(group.connected(), Some(App::Shared(folder)), "{case}");
+        // The desktop's menu has a switch for an app that asks, approved or not.
+        let switch = (version == 2 && asks).then_some(App::Shared(folder));
+        assert_eq!(group.asks_to_talk(), switch, "{case}");
         let talks = group.games[0].talk_until().map(|(app, _)| app);
         let expected = (voice == Some(true)).then_some(App::Shared(READER));
         assert_eq!(talks, expected, "{case}");
@@ -718,6 +721,76 @@ fn only_the_folder_of_an_approved_app_gives_it_what_the_approval_does() {
         away(&mut group.games[0], SILENT.as_millis() as u64 + 1_000);
         voice_pass(&mut group, &mut host, known);
         assert_eq!(group.selected_lease().is_some(), folder == READER, "{case}");
+        assert_eq!(group.asks_to_talk(), None, "{case}");
+    }
+}
+
+/// The person approves its program and withdraws that while the app goes on. `approved` also stands
+/// for the program in front.
+#[test]
+fn an_approval_reaches_an_app_and_leaves_it_in_the_same_conversation() {
+    let home = Home::new();
+    let mailbox = home.add(READER);
+    let mut host = Scripted::default();
+    let approved = Arc::new(AtomicBool::new(false));
+    let still = Arc::clone(&approved);
+    let known = move |app: App| app == App::Shared(READER) && still.load(Ordering::Relaxed);
+    let mut group = DesktopGroup::new(home.watch(&[]), known.clone());
+    let mut greeting = hello_as(READER, "k3h9x0qa");
+    greeting["talk_key"] = json!(true);
+    app(&mailbox, 2, [greeting]);
+    voice_pass(&mut group, &mut host, &known);
+    app(&mailbox, 2, [status("k3h9x0qa", 2, 0)]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut said, mut ack) = (2, 0);
+    for on in [false, true, false, true] {
+        approved.store(on, Ordering::Relaxed);
+        group.look_again();
+        ack = loop {
+            voice_pass(&mut group, &mut host, &known);
+            let mail = mailbox.host();
+            let newer = |m: &&Value| m["s"].as_u64() > Some(ack) && welcomed("k3h9x0qa")(m);
+            if let Some(welcome) = mail.iter().find(newer) {
+                assert_eq!(welcome["voice"], on);
+                break welcome["s"].as_u64().unwrap();
+            }
+            assert!(Instant::now() < deadline, "{mail:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        said += 1;
+        app(&mailbox, 2, [status("k3h9x0qa", said, ack)]);
+        while group.games[0].talk_until().is_some() != on || group.asks_to_talk().is_none() {
+            assert!(Instant::now() < deadline, "{on}");
+            voice_pass(&mut group, &mut host, &known);
+        }
+    }
+    // The link knows now that its program ran, so its end is enough.
+    approved.store(false, Ordering::Relaxed);
+    away(&mut group.games[0], 2_500);
+    voice_pass(&mut group, &mut host, &known);
+    assert!(group.games[0].link.epoch.is_none());
+}
+
+/// A program that is not approved any more has not ended.
+#[test]
+fn withdrawing_an_approval_ends_no_conversation() {
+    for looks_again in [true, false] {
+        let home = Home::new();
+        let mailbox = home.add(READER);
+        let approved = Arc::new(AtomicBool::new(true));
+        let still = Arc::clone(&approved);
+        let known = move |_: App| still.load(Ordering::Relaxed);
+        let mut group = DesktopGroup::new(home.watch(&[]), known);
+        let mut host = Scripted::default();
+        let greeting = hello_as(READER, "k3h9x0qa");
+        desktop_link(&mut group, &mut host, &mailbox, 2, greeting);
+        approved.store(false, Ordering::Relaxed);
+        if looks_again {
+            group.look_again();
+        }
+        away(&mut group.games[0], 2_500);
+        group_tick(&mut group, &mut host, false).unwrap();
+        assert_eq!(group.games[0].link.epoch.is_some(), looks_again);
     }
 }
 

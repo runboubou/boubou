@@ -13,8 +13,29 @@ const LONGEST: usize = 48;
 pub(crate) enum State {
     /// The runner is loading for a game, that game has not answered yet, or it went quiet.
     Preparing,
-    /// The game has answered. Its app ID, or its name if BouBou knows the game.
-    Connected(Option<String>),
+    /// The game has answered. Its app ID, or its name if BouBou knows the game, and the switch for
+    /// its voice, if it has one.
+    Connected(Option<String>, Option<Switch>),
+}
+
+/// Whether the app in the shared folder may have voice, as the person decides in the menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Switch {
+    pub(crate) app_id: String,
+    pub(crate) on: bool,
+    /// The person cannot change it now.
+    pub(crate) fixed: bool,
+}
+
+impl Switch {
+    /// The row in the menu. The dots say that a dialog follows.
+    pub(crate) fn label(&self) -> String {
+        let app_id = shorten(&self.app_id);
+        if self.on {
+            return format!("Voice in {app_id}");
+        }
+        format!("Voice in {}…", app_id.trim_end_matches('…'))
+    }
 }
 
 /// Keeps a state in the menu until it is dropped.
@@ -23,17 +44,18 @@ pub(in crate::windows) struct Showing(&'static Mutex<Option<State>>);
 impl Showing {
     pub(in crate::windows) fn new(menu: &'static Mutex<Option<State>>) -> Self {
         let showing = Self(menu);
-        showing.tell(None);
+        showing.tell(None, None);
         showing
     }
 
-    /// The connected app, if one is connected.
-    pub(super) fn tell(&self, app: Option<App>) {
+    /// The connected app, if one is connected, and the switch for its voice.
+    pub(super) fn tell(&self, app: Option<App>, switch: Option<Switch>) {
         let state = app.map_or(State::Preparing, |app| {
-            State::Connected(match app {
+            let name = match app {
                 App::Shared(id) => Some(shorten(id)),
                 App::Named(game) => name(game).map(Into::into),
-            })
+            };
+            State::Connected(name, switch)
         });
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
     }
@@ -84,12 +106,31 @@ mod tests {
             (App::Shared(&full), Some(&*full)),
             (App::Shared(&long), Some(&*short)),
         ] {
-            showing.tell(Some(app));
-            let connected = State::Connected(name.map(Into::into));
+            showing.tell(Some(app), None);
+            let connected = State::Connected(name.map(Into::into), None);
             assert_eq!(says(menu), Some(connected), "{app:?}");
             // Another save has to connect first.
-            showing.tell(None);
+            showing.tell(None, None);
             assert_eq!(says(menu), Some(State::Preparing));
+        }
+    }
+
+    #[test]
+    fn a_switch_names_its_app_and_says_whether_a_dialog_follows() {
+        let long = "x".repeat(64);
+        let cut = "x".repeat(47);
+        for (app_id, on, label) in [
+            ("com.example.reader", false, "Voice in com.example.reader…"),
+            ("com.example.reader", true, "Voice in com.example.reader"),
+            (&long, false, &*format!("Voice in {cut}…")),
+            (&long, true, &*format!("Voice in {cut}…")),
+        ] {
+            let switch = Switch {
+                app_id: app_id.into(),
+                on,
+                fixed: false,
+            };
+            assert_eq!(switch.label(), label);
         }
     }
 
@@ -98,13 +139,13 @@ mod tests {
         let menu: Menu = Box::leak(Box::default());
         for game in [None, Some(App::Shared("com.example.reader"))] {
             let showing = Showing::new(menu);
-            showing.tell(game);
+            showing.tell(game, None);
             drop(showing);
             assert_eq!(says(menu), None, "{game:?}");
 
             let panicked = catch_unwind(AssertUnwindSafe(|| {
                 let showing = Showing::new(menu);
-                showing.tell(game);
+                showing.tell(game, None);
                 panic!("expected by this test");
             }));
             assert!(panicked.is_err());

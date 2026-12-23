@@ -11,7 +11,7 @@ mod owner;
 mod startup;
 mod tray;
 
-use crate::windows::console::{self, Actions, Approved, Trouble};
+use crate::windows::console::{self, Actions, Approvals, Approved, Trouble};
 use clap::Parser;
 use owner::{Owner, data_folder};
 use std::{
@@ -216,6 +216,7 @@ impl GameLink {
         let thread = thread::Builder::new()
             .name("game link".into())
             .spawn(move || {
+                let approvals = Approvals::new(runner.approved, Approved::new()).into();
                 attempts::run(&tray::TROUBLE, &flag, Trouble::Failed, || {
                     // The desktop types no lines. `flag` alone ends the host.
                     let (_typing, typed) = mpsc::channel();
@@ -224,7 +225,7 @@ impl GameLink {
                         &runner.index,
                         &runner.pin,
                         runner.game_folders.clone(),
-                        &runner.approved,
+                        &approvals,
                         flag.clone(),
                         typed,
                         &tray::VOICE_OFF,

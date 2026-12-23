@@ -944,6 +944,7 @@ fn a_runner_that_ended_while_no_game_was_linked_is_released() {
         lease: None,
         stop: Default::default(),
         actions: &mut Actions::new(Default::default(), &OFF, &OFF, &MENU),
+        approvals: Default::default(),
     };
     let mut ended = crate::windows::runner::Owner::default();
     let none = &mut None::<Held<Scripted>>;

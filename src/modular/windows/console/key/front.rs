@@ -4,7 +4,8 @@
 //! typing only. The same programs tell whether an app that went quiet still runs.
 
 use crate::shared::link::app::App;
-pub(crate) use approved::Approved;
+use approved::Approval;
+pub(crate) use approved::{Approvals, Approved};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -57,20 +58,31 @@ impl Image {
 }
 
 /// The programs that count as an app. Windows ignores case in file names.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 enum Programs {
     /// Any program with one of these file names.
     Named(&'static [String]),
-    /// Only the program at this real path.
-    At(Arc<Path>),
+    /// Only the approved one, while the approval stands.
+    Approved(Arc<Approval>),
+}
+
+impl PartialEq for Programs {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Named(one), Self::Named(other)) => one == other,
+            // The same program approved again is a new approval.
+            (Self::Approved(one), Self::Approved(other)) => Arc::ptr_eq(one, other),
+            _ => false,
+        }
+    }
 }
 
 impl Programs {
     /// Those of `app`, if any are known. An app in the shared folder has only the one that the
     /// host approved for its ID, even if that ID is the `game` of a shipped app.
-    fn of(app: App, approved: &Approved) -> Option<Self> {
+    fn of(app: App, approvals: &Approvals) -> Option<Self> {
         match app {
-            App::Shared(id) => Some(Self::At(approved.get(id)?.as_path().into())),
+            App::Shared(id) => Some(Self::Approved(approvals.of(id)?)),
             App::Named(game) => Some(Self::Named(&known(game)?.programs)),
         }
     }
@@ -84,9 +96,14 @@ impl Programs {
                     .iter()
                     .any(|program| program.eq_ignore_ascii_case(name))
             }
-            Self::At(program) => image
-                .real()
-                .is_some_and(|real| real.as_os_str().eq_ignore_ascii_case(&**program)),
+            Self::Approved(approval) => image.real().is_some_and(|real| approval.covers(real)),
+        }
+    }
+
+    fn stand(&self) -> bool {
+        match self {
+            Self::Named(_) => true,
+            Self::Approved(approval) => approval.stands(),
         }
     }
 }
@@ -99,7 +116,7 @@ type Term = (Programs, Instant);
 /// every read of the key.
 #[derive(Default)]
 pub(in crate::windows) struct Grant {
-    approved: Approved,
+    approvals: Arc<Approvals>,
     state: Mutex<State>,
 }
 
@@ -109,25 +126,30 @@ struct State {
     /// The app whose program is looked for in front, to learn whether it can have
     /// held speech at all.
     look: Option<Term>,
-    /// That program has been in front.
-    seen: bool,
+    /// The programs of which one has been in front.
+    seen: Option<Programs>,
 }
 
 impl Grant {
-    pub(in crate::windows) fn new(approved: Approved) -> Self {
+    pub(in crate::windows) fn new(approvals: Arc<Approvals>) -> Self {
         Self {
-            approved,
+            approvals,
             state: Mutex::default(),
         }
     }
 
     /// Whether the talk key can ever count for `app`.
     pub(in crate::windows) fn knows(&self, app: App) -> bool {
-        Programs::of(app, &self.approved).is_some()
+        Programs::of(app, &self.approvals).is_some()
+    }
+
+    /// The approval of this app in the shared folder, if it has one.
+    pub(in crate::windows) fn approval(&self, app_id: &str) -> Option<Arc<Approval>> {
+        self.approvals.of(app_id)
     }
 
     fn term(&self, app: Option<(App, Instant)>) -> Option<Term> {
-        app.and_then(|(app, until)| Some((Programs::of(app, &self.approved)?, until)))
+        app.and_then(|(app, until)| Some((Programs::of(app, &self.approvals)?, until)))
     }
 
     /// Replaces the last grant with an app and the time until which it takes
@@ -144,21 +166,28 @@ impl Grant {
         }
     }
 
+    /// Whether the person has withdrawn the approval behind the last grant, even if they have
+    /// approved the app again.
+    pub(in crate::windows) fn withdrawn(&self) -> bool {
+        (self.state().talk.as_ref()).is_some_and(|(programs, _)| !programs.stand())
+    }
+
     /// Looks for a program of this app in front until the given time. `None`, or an
     /// app with no known program, stops that.
     pub(in crate::windows) fn look(&self, app: Option<(App, Instant)>) {
         self.state().look = self.term(app);
     }
 
-    /// Whether a program looked for has been in front since the last `forget`. A
+    /// Whether a program looked for now has been in front since the last `forget`. A
     /// game that runs as `java.exe` never gets there.
     pub(in crate::windows) fn seen(&self) -> bool {
-        self.state().seen
+        let state = self.state();
+        (state.look.as_ref()).is_some_and(|look| state.seen.as_ref() == Some(&look.0))
     }
 
     /// The next app may run as another program.
     pub(in crate::windows) fn forget(&self) {
-        self.state().seen = false;
+        self.state().seen = None;
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -178,11 +207,11 @@ impl Grant {
         clock: impl FnOnce() -> Instant,
     ) -> bool {
         let mut state = self.state();
-        let Some((_, until)) = state.talk.as_mut() else {
+        let Some((programs, until)) = state.talk.as_mut() else {
             return false;
         };
         let now = clock();
-        if now >= *until {
+        if now >= *until || !programs.stand() {
             return false;
         }
         *until = (*until).max(now + allowance);
@@ -199,7 +228,8 @@ impl Grant {
         // Copied, so the console never waits for the files.
         let State { talk, look, seen } = self.state().clone();
         let lasts = |term: &Term| now < term.1;
-        let (talk, look) = (talk.filter(lasts), look.filter(|look| !seen && lasts(look)));
+        let unseen = |look: &Term| seen.as_ref() != Some(&look.0) && lasts(look);
+        let (talk, look) = (talk.filter(lasts), look.filter(unseen));
         if talk.is_none() && look.is_none() {
             return false;
         }
@@ -210,12 +240,14 @@ impl Grant {
         let (talk, look) = (talk.filter(counts), look.filter(counts));
         // The console may have gone on to another app meanwhile.
         let mut state = self.state();
-        let stands = |found: Option<Term>, now: &Option<Term>| {
-            let both = found.zip(now.as_ref());
+        let stands = |found: &Option<Term>, now: &Option<Term>| {
+            let both = found.as_ref().zip(now.as_ref());
             both.is_some_and(|(found, now)| found.0 == now.0)
         };
-        state.seen |= stands(look, &state.look);
-        stands(talk, &state.talk)
+        if stands(&look, &state.look) {
+            state.seen = look.map(|(programs, _)| programs);
+        }
+        stands(&talk, &state.talk)
     }
 }
 

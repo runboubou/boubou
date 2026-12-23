@@ -262,7 +262,7 @@ unsafe fn fill(
         let name = wide(match (trouble, state) {
             (Some(_), _) => "BouBou\tNeeds attention",
             (None, Some(State::Preparing)) => "BouBou\tPreparing",
-            (None, Some(State::Connected(_))) => "BouBou\tConnected",
+            (None, Some(State::Connected(..))) => "BouBou\tConnected",
             (None, None) => "BouBou",
         });
         let quit = wide("Quit BouBou");
@@ -279,7 +279,7 @@ unsafe fn fill(
                 AppendMenuW(menu, MF_STRING, TRY_AGAIN, wide("Try again").as_ptr());
             }
         } else {
-            if let Some(State::Connected(Some(game))) = state {
+            if let Some(State::Connected(Some(game), _)) = state {
                 say(&[game]);
             }
             if let Some(voice_off) = voice_off {
@@ -289,7 +289,7 @@ unsafe fn fill(
                     AppendMenuW(menu, MF_STRING, MICROPHONE_SETTINGS, open.as_ptr());
                 }
             }
-            if let (Some(State::Connected(_)), Some(actions)) = (state, actions) {
+            if let (Some(State::Connected(..)), Some(actions)) = (state, actions) {
                 for line in actions.lines() {
                     say(&[&line]);
                 }
@@ -596,9 +596,12 @@ mod tests {
         ];
         for (state, said) in [
             (State::Preparing, vec![row("BouBou\tPreparing", 0)]),
-            (State::Connected(None), vec![row("BouBou\tConnected", 0)]),
             (
-                State::Connected(Some("Project Zomboid".into())),
+                State::Connected(None, None),
+                vec![row("BouBou\tConnected", 0)],
+            ),
+            (
+                State::Connected(Some("Project Zomboid".into()), None),
                 vec![row("BouBou\tConnected", 0), row("Project Zomboid", 0)],
             ),
         ] {
@@ -619,7 +622,7 @@ mod tests {
 
     #[test]
     fn the_menu_says_how_far_actions_are_only_for_a_connected_game() {
-        let connected = State::Connected(Some("Project Zomboid".into()));
+        let connected = State::Connected(Some("Project Zomboid".into()), None);
         let connected = Some(&connected);
         let voice_off = Some(VoiceOff::Missing);
         let total = 597_000_000;

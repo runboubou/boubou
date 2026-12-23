@@ -172,6 +172,20 @@ impl DesktopGroup {
         answered.then(|| App::of(link.app_id.as_deref(), &epoch.hello.game))
     }
 
+    /// The same app, if it asked for held speech.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn asks_to_talk(&self) -> Option<App<'_>> {
+        let epoch = self.games[self.selected.as_ref()?.0].link.epoch.as_ref()?;
+        let asks = epoch.version == 2 && epoch.hello.talk_key == Some(true);
+        self.connected().filter(|_| asks)
+    }
+
+    /// Other programs count as an app from now on, so whether one ran has to be asked again.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn look_again(&mut self) {
+        self.seen = Default::default();
+    }
+
     #[cfg(windows)]
     pub(crate) fn runner_failed(&mut self, now: Instant) {
         if let Some((index, ..)) = &self.selected {

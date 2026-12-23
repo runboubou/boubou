@@ -1,12 +1,13 @@
 //! Reads which program is in front (#181 §3.6), and whether an app's program runs.
 //! One that cannot be read does not count, which leaves typing only.
 
-use super::{App, Approved, Grant, Image, Programs, approved};
+use super::approved::{self, Refused};
+use super::{App, Approvals, Approved, Grant, Image, Programs};
 use crate::windows::runner::windows_folder;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::STILL_ACTIVE;
@@ -28,10 +29,12 @@ pub(in crate::windows) fn allowed(grant: Arc<Grant>) -> impl FnMut() -> bool + S
 
 /// What `DesktopGroup` asks: whether a known program of an app runs. It keeps the one it
 /// found, so it searches again only once that has ended.
-pub(in crate::windows) fn running(approved: Approved) -> impl FnMut(App) -> bool + Send + 'static {
+pub(in crate::windows) fn running(
+    approvals: Arc<Approvals>,
+) -> impl FnMut(App) -> bool + Send + 'static {
     let mut last: Option<Process> = None;
     move |app| {
-        let Some(programs) = Programs::of(app, &approved) else {
+        let Some(programs) = Programs::of(app, &approvals) else {
             return false;
         };
         let counts = |process: &Process| programs.count(&process.image) && process.runs();
@@ -51,6 +54,26 @@ pub(crate) fn approve(options: &[OsString]) -> Option<Approved> {
         return Some(Approved::new());
     }
     approved::from_options(options, Path::new(&windows_folder().ok()?))
+}
+
+/// Approves the program that the person chose for this app, and returns its real path.
+#[allow(dead_code)] // Called only by the desktop app.
+pub(crate) fn choose(
+    approvals: &Approvals,
+    app_id: &str,
+    program: &Path,
+) -> Result<PathBuf, Refused> {
+    let windows = windows_folder().map_err(|_| Refused::System)?;
+    approvals.approve(app_id, program, Path::new(&windows))
+}
+
+/// The stored approvals that still follow the rules.
+#[allow(dead_code)] // Called only by the desktop app.
+pub(crate) fn restore(stored: Vec<(String, PathBuf)>) -> Approved {
+    windows_folder().map_or_else(
+        |_| Approved::new(),
+        |windows| approved::from_stored(stored, Path::new(&windows)),
+    )
 }
 
 /// Every process, or none if Windows does not list them.
@@ -153,7 +176,10 @@ mod tests {
         for _ in 0..2 {
             for (id, program) in [(std::process::id(), &ours), (other.id(), &shell)] {
                 let first = image(&mut last, id).unwrap();
-                let counts = |program: &Path| Programs::At(program.into()).count(first);
+                let counts = |program: &PathBuf| {
+                    let real = first.real().unwrap().as_os_str();
+                    real.eq_ignore_ascii_case(program)
+                };
                 assert!(counts(program), "{:?}", first.real());
                 assert!(!counts(if program == &ours { &shell } else { &ours }));
                 // The same text, not a second read of it.
@@ -175,7 +201,7 @@ mod tests {
         let program = folder.join("ProjectZomboid64.exe");
         // It waits for a command, and ends when its input closes.
         std::fs::copy(std::env::var_os("ComSpec").unwrap(), &program).unwrap();
-        let mut running = running(Approved::new());
+        let mut running = running(Arc::default());
         assert!(!running(App::Named("projectzomboid")));
         // Twice, since the player can start the game again.
         for _ in 0..2 {
@@ -222,7 +248,10 @@ mod tests {
         assert!(made.success());
         let mut option = OsString::from("com.example.reader=");
         option.push(link.join("reader.EXE"));
-        let mut running = running(approve(&[option]).unwrap());
+        let mut running = running(Arc::new(Approvals::new(
+            approve(&[option]).unwrap(),
+            Approved::new(),
+        )));
         for (name, counts) in [("copy", false), ("real", true), ("link", true)] {
             // It waits for a command, and ends when its input closes.
             let mut reader = Command::new(folder.0.join(name).join("Reader.exe"))

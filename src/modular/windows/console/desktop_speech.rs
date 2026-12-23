@@ -3,9 +3,10 @@
 //! tells the menu why a game that would get voice has none.
 
 use super::super::turn::{Holds, Output, Sink, Talk};
+use super::desktop_state::Switch;
 use super::desktop_trouble::VoiceOff;
 use super::held::Voice;
-use super::key::front::{Approved, Grant};
+use super::key::front::{Approvals, Grant};
 use super::key::{self, Link};
 use super::lazy::Lazy;
 use super::mic::{MicError, Microphone};
@@ -46,11 +47,11 @@ pub(super) struct Speech<S = cpal::Stream> {
 impl Speech {
     /// Starts the key thread. An accepted press opens the microphone. A process
     /// has one key thread at a time, so drop the last `Speech` first.
-    /// `approved` holds the programs that count for apps in the shared folder.
-    pub(super) fn start(menu: &'static Mutex<Option<VoiceOff>>, approved: Approved) -> Self {
+    /// `approvals` holds the programs that count for apps in the shared folder.
+    pub(super) fn start(menu: &'static Mutex<Option<VoiceOff>>, approvals: Arc<Approvals>) -> Self {
         Self::new(
             menu,
-            approved,
+            approvals,
             super::mic::consent::denied(),
             |link, grant| key::raw::win::spawn(link, key::front::win::allowed(grant)),
             Microphone::open_unless_denied,
@@ -65,14 +66,14 @@ impl<S> Speech<S> {
     /// gone. `open` runs at an accepted press while the microphone is closed.
     fn new(
         menu: &'static Mutex<Option<VoiceOff>>,
-        approved: Approved,
+        approvals: Arc<Approvals>,
         denied: bool,
         spawn: impl FnOnce(Link, Arc<Grant>) -> io::Result<JoinHandle<()>>,
         mut open: impl FnMut() -> Result<Microphone<S>, MicError> + 'static,
         check: impl FnMut() -> Option<Result<(), MicError>> + 'static,
         clock: impl Fn() -> Instant + 'static,
     ) -> Self {
-        let grant = Arc::new(Grant::new(approved));
+        let grant = Arc::new(Grant::new(approvals));
         let (link, keys) = key::link();
         let thread = if denied {
             Err(VoiceOff::Denied)
@@ -127,7 +128,8 @@ impl<S> Voice for Speech<S> {
     ) -> Result<Option<Output>> {
         // Asked only now that the link has read the latest status. An answer from before a
         // slow open would have run out, and that would end the hold.
-        let Some(talk_until) = talk.talk_until() else {
+        let talk_until = talk.talk_until().filter(|_| !self.grant.withdrawn());
+        let Some(talk_until) = talk_until else {
             // The key may be up already, and its release would still send the hold.
             self.discard(now);
             talk.release();
@@ -169,6 +171,19 @@ impl<S> Voice for Speech<S> {
         self.grant.look(Some((app, Instant::now() + LOOKING)));
         // Until its program has been in front, it may be one whose key never counts (#620).
         self.known && self.grant.seen() && !self.stopped()
+    }
+
+    /// It stays on until the microphone is closed.
+    fn switch(&self, app: App) -> Option<Switch> {
+        let App::Shared(app_id) = app else {
+            return None;
+        };
+        let approval = self.grant.approval(app_id);
+        Some(Switch {
+            app_id: app_id.into(),
+            on: approval.is_some() || self.voice.as_ref().is_some_and(Lazy::captures),
+            fixed: approval.is_some_and(|approval| approval.given),
+        })
     }
 
     fn offers_first(&mut self, app: App) -> bool {

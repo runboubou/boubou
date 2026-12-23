@@ -141,12 +141,16 @@ fn a_look_finds_the_games_program_and_allows_nothing() {
 
 const READER: App = App::Shared("com.example.reader");
 
+fn stored<const N: usize>(programs: [(String, PathBuf); N]) -> Grant {
+    Grant::new(Approvals::new(Approved::new(), programs.into()).into())
+}
+
 /// A folder with a program that is approved for `READER`, and a grant for that.
 fn approved() -> (Folder, PathBuf, Grant) {
     let folder = Folder::new();
     let program = folder.add("Reader/Reader.exe");
     let real = program.canonicalize().unwrap();
-    let grant = Grant::new([("com.example.reader".into(), real)].into());
+    let grant = stored([("com.example.reader".into(), real)]);
     (folder, program, grant)
 }
 
@@ -207,7 +211,7 @@ fn the_case_of_an_approved_path_does_not_matter() {
     let folder = Folder::new();
     let program = folder.add("Reader.exe").canonicalize().unwrap();
     let renamed = program.with_file_name("READER.EXE");
-    let grant = Grant::new([("com.example.reader".into(), renamed)].into());
+    let grant = stored([("com.example.reader".into(), renamed)]);
     let now = Instant::now();
     grant.set(Some((READER, now + SECOND)));
     assert!(grant.allows(now, || front(program)));
@@ -218,13 +222,10 @@ fn a_program_read_for_the_last_app_says_nothing_about_the_next() {
     let (folder, program, _) = approved();
     let real = program.canonicalize().unwrap();
     let next = folder.add("Writer.exe").canonicalize().unwrap();
-    let grant = Grant::new(
-        [
-            ("com.example.reader".into(), real),
-            ("com.example.writer".into(), next),
-        ]
-        .into(),
-    );
+    let grant = stored([
+        ("com.example.reader".into(), real),
+        ("com.example.writer".into(), next),
+    ]);
     let now = Instant::now();
     let until = |app| Some((app, now + SECOND));
     grant.look(until(READER));
@@ -245,4 +246,36 @@ fn a_program_read_for_the_last_app_says_nothing_about_the_next() {
         front(&program)
     };
     assert!(!grant.allows(now, withdrawn));
+}
+
+/// The console sets nothing in between, as while a microphone opens.
+#[test]
+fn a_withdrawn_approval_stops_the_key_at_once() {
+    let (folder, program, grant) = approved();
+    let now = Instant::now();
+    let until = Some((READER, now + SECOND));
+    grant.set(until);
+    grant.look(until);
+    let allows = || grant.allows(now, || front(&program));
+    assert!(allows() && grant.seen() && grant.extend_if_live(SECOND, || now));
+    grant.approvals.withdraw("com.example.reader");
+    assert!(!grant.knows(READER) && !allows() && !grant.extend_if_live(SECOND, || now));
+
+    // The same program approved again is a new approval, which only the console can use.
+    let windows = folder.0.join("Windows");
+    std::fs::create_dir(&windows).unwrap();
+    let again = grant
+        .approvals
+        .approve("com.example.reader", &program, &windows);
+    assert!(again.is_ok() && !allows());
+    grant.set(until);
+    grant.look(until);
+    assert!(!grant.seen() && allows() && grant.seen());
+
+    // It goes while the key thread reads the program in front.
+    let gone = || {
+        grant.approvals.withdraw("com.example.reader");
+        front(&program)
+    };
+    assert!(!grant.allows(now, gone));
 }
