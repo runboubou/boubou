@@ -1,0 +1,430 @@
+{
+  "about": "Three apps use the same BouBou one after the other, and the first one comes back in between. Each welcome confirms only what that app asked for, and each app gets its own lines, limits and errors. An app in the shared folder has its own two files. Here one pair shows the whole order.",
+  "steps": [
+    {
+      "ms": 0,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The guide links. It asks for a small budget, short replies and rejections, and has fallback lines.",
+      "rewrite": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "com.example.guide", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Use short lines.", "tools": [{"name": "follow", "description": "Follow the visitor.", "parameters": {"type": "object", "properties": {}}}, {"name": "wait", "description": "Wait here.", "parameters": {"type": "object", "properties": {}}}], "voices": {}, "fallback": {"no_answer": ["What was that?", "Say that again?"], "refused": ["I can't do that right now."]}, "context_budget": {"total_tokens": 4000}, "max_output_tokens": 60, "rejections": true}
+      ]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou opens the epoch.",
+      "handle": [1]
+    },
+    {
+      "ms": 100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The welcome confirms these three settings and nothing else.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "context_budget": {"total_tokens": 4000, "maximum_tokens": 262144}, "max_output_tokens": 60, "rejections": true}
+      ]
+    },
+    {
+      "ms": 250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The guide reads what it may use.",
+      "handle": [1]
+    },
+    {
+      "ms": 1000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The guide sends the visitor's words, which the model cannot answer.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hm?", "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 1100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts a reply.",
+      "handle": [2, 3]
+    },
+    {
+      "ms": 1600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The turn ends with the guide's first line.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "say", "turn": "g1", "gen": 1, "text": "What was that?", "final": true}
+      ]
+    },
+    {
+      "ms": 1750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g1.",
+      "handle": [2]
+    },
+    {
+      "ms": 2000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The guide did not ask for ask_timeout. A timeout_ms is an error for it.",
+      "append": [
+        {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "k3h9x0qa", "s": 5, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41.", "timeout_ms": 60000}
+      ]
+    },
+    {
+      "ms": 2100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou drops the request.",
+      "handle": [4, 5]
+    },
+    {
+      "ms": 2100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The rejection names the field.",
+      "replace": [
+        {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "rejected", "message": 5, "field": "timeout_ms", "rule": "send this only while the latest welcome confirms it"}
+      ]
+    },
+    {
+      "ms": 2250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The guide reads which message was dropped.",
+      "handle": [3]
+    },
+    {
+      "ms": 3000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The guide has left, and a reader links with other settings. It wants silence when a reply fails.",
+      "rewrite": [
+        {"v": 2, "e": "p8d2w6mf", "s": 1, "t": "hello", "game": "com.example.reader", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Read in full.", "tools": [{"name": "page", "description": "Turn the page.", "parameters": {"type": "object", "properties": {}}}, {"name": "close", "description": "Close the book.", "parameters": {"type": "object", "properties": {}}}], "voices": {}, "context_budget": {"total_tokens": 33002}, "max_output_tokens": 2000, "exact_instructions": true, "app_reply_length": true, "ask_timeout": true, "turn_tool_choice": true, "silent_failure": true, "app_reply": true, "long_reply": true}
+      ]
+    },
+    {
+      "ms": 3100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou opens the epoch.",
+      "handle": [1]
+    },
+    {
+      "ms": 3100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The welcome confirms the reader's own settings. It has no rejections, which only the guide asked for.",
+      "replace": [
+        {"v": 2, "e": "p8d2w6mf", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "silent_failure": true, "app_reply": true, "turn_tool_choice": true, "context_budget": {"total_tokens": 33002, "maximum_tokens": 262144}, "max_output_tokens": 2000, "ask_timeout": {"default_ms": 30000, "maximum_ms": 2147483647}, "exact_instructions": true, "app_reply_length": true, "long_reply": {"maximum_characters": 4096}}
+      ]
+    },
+    {
+      "ms": 3250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The reader reads what it may use.",
+      "handle": [1]
+    },
+    {
+      "ms": 4000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The reader gives an isolated request 60 seconds.",
+      "append": [
+        {"v": 2, "e": "p8d2w6mf", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "p8d2w6mf", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41.", "timeout_ms": 60000}
+      ]
+    },
+    {
+      "ms": 4100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts the request.",
+      "handle": [2, 3]
+    },
+    {
+      "ms": 4600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The answer.",
+      "replace": [
+        {"v": 2, "e": "p8d2w6mf", "s": 2, "t": "answer", "id": "a1", "status": "done", "text": "41"}
+      ]
+    },
+    {
+      "ms": 4750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The reader uses the answer.",
+      "handle": [2]
+    },
+    {
+      "ms": 5000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The reader names the function for this turn and gives the reply its own limit.",
+      "append": [
+        {"v": 2, "e": "p8d2w6mf", "s": 4, "t": "status", "ack": 2, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "p8d2w6mf", "s": 5, "t": "turn", "id": "g1", "gen": 1, "input": "Next page.", "state": {}, "offered": ["page", "close"], "tool_choice": {"type": "function", "name": "page"}, "max_output_tokens": 1500}
+      ]
+    },
+    {
+      "ms": 5100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts a reply that has only this function.",
+      "handle": [4, 5]
+    },
+    {
+      "ms": 5600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The model calls it.",
+      "replace": [
+        {"v": 2, "e": "p8d2w6mf", "s": 3, "t": "act", "call": "c1", "turn": "g1", "gen": 1, "name": "page", "args": {}}
+      ]
+    },
+    {
+      "ms": 5750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The reader turns the page.",
+      "handle": [3]
+    },
+    {
+      "ms": 6000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The reader reports the result and supplies the exact words of the page.",
+      "append": [
+        {"v": 2, "e": "p8d2w6mf", "s": 6, "t": "status", "ack": 3, "gen": 1, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "p8d2w6mf", "s": 7, "t": "result", "call": "c1", "status": "done", "reply": "West wing, room 41: the reading room is open from nine to five. The lift is next to the cloakroom. Café tables are free after noon. Keep your ticket, because the guard at the bridge asks for it on the way back. The last ferry leaves at six from pier 2, so be there ten minutes early."}
+      ]
+    },
+    {
+      "ms": 6100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou gives the whole line to the voice.",
+      "handle": [6, 7]
+    },
+    {
+      "ms": 6600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The final say has more than 256 characters.",
+      "replace": [
+        {"v": 2, "e": "p8d2w6mf", "s": 4, "t": "say", "turn": "g1", "gen": 1, "text": "West wing, room 41: the reading room is open from nine to five. The lift is next to the cloakroom. Café tables are free after noon. Keep your ticket, because the guard at the bridge asks for it on the way back. The last ferry leaves at six from pier 2, so be there ten minutes early.", "final": true}
+      ]
+    },
+    {
+      "ms": 6750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g1.",
+      "handle": [4]
+    },
+    {
+      "ms": 7000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The model has no answer to the next words.",
+      "append": [
+        {"v": 2, "e": "p8d2w6mf", "s": 8, "t": "status", "ack": 4, "gen": 1, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "p8d2w6mf", "s": 9, "t": "turn", "id": "g2", "gen": 2, "input": "Hm?", "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 7100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts a reply.",
+      "handle": [8, 9]
+    },
+    {
+      "ms": 7600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The turn ends in silence, without a line of the guide.",
+      "replace": [
+        {"v": 2, "e": "p8d2w6mf", "s": 5, "t": "say", "turn": "g2", "gen": 2, "text": "", "final": true}
+      ]
+    },
+    {
+      "ms": 7750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The reader shows nothing.",
+      "handle": [5]
+    },
+    {
+      "ms": 8000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The reader has left, and the guide links again with the same hello. Only the epoch is new.",
+      "rewrite": [
+        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "hello", "game": "com.example.guide", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Use short lines.", "tools": [{"name": "follow", "description": "Follow the visitor.", "parameters": {"type": "object", "properties": {}}}, {"name": "wait", "description": "Wait here.", "parameters": {"type": "object", "properties": {}}}], "voices": {}, "fallback": {"no_answer": ["What was that?", "Say that again?"], "refused": ["I can't do that right now."]}, "context_budget": {"total_tokens": 4000}, "max_output_tokens": 60, "rejections": true}
+      ]
+    },
+    {
+      "ms": 8100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou opens the epoch.",
+      "handle": [1]
+    },
+    {
+      "ms": 8100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "Apart from the epoch, this is the guide's first welcome.",
+      "replace": [
+        {"v": 2, "e": "m4j0y1rb", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "context_budget": {"total_tokens": 4000, "maximum_tokens": 262144}, "max_output_tokens": 60, "rejections": true}
+      ]
+    },
+    {
+      "ms": 8250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The guide reads what it may use.",
+      "handle": [1]
+    },
+    {
+      "ms": 9000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The guide sends the same messages as before.",
+      "append": [
+        {"v": 2, "e": "m4j0y1rb", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "m4j0y1rb", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hm?", "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 9100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts a reply.",
+      "handle": [2, 3]
+    },
+    {
+      "ms": 9600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The guide's lines start over with the first one.",
+      "replace": [
+        {"v": 2, "e": "m4j0y1rb", "s": 2, "t": "say", "turn": "g1", "gen": 1, "text": "What was that?", "final": true}
+      ]
+    },
+    {
+      "ms": 9750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g1.",
+      "handle": [2]
+    },
+    {
+      "ms": 10000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The guide did not ask for ask_timeout. A timeout_ms is an error for it.",
+      "append": [
+        {"v": 2, "e": "m4j0y1rb", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": []},
+        {"v": 2, "e": "m4j0y1rb", "s": 5, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "West wing.\nRoom 41.", "timeout_ms": 60000}
+      ]
+    },
+    {
+      "ms": 10100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou drops the request.",
+      "handle": [4, 5]
+    },
+    {
+      "ms": 10100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The rejection names the field.",
+      "replace": [
+        {"v": 2, "e": "m4j0y1rb", "s": 3, "t": "rejected", "message": 5, "field": "timeout_ms", "rule": "send this only while the latest welcome confirms it"}
+      ]
+    },
+    {
+      "ms": 10250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The guide reads which message was dropped.",
+      "handle": [3]
+    },
+    {
+      "ms": 11000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "A third app links with v1 and none of the newer fields.",
+      "rewrite": [
+        {"v": 1, "e": "t7c5n3vz", "s": 1, "t": "hello", "game": "com.example.classic", "game_version": "1.0.0", "mod_version": "1.0.0", "save": "save-1", "name": "Mara", "instructions": "Speak briefly.", "tools": [{"name": "follow", "description": "Follow the visitor.", "parameters": {"type": "object", "properties": {}}}], "voices": {}, "fallback": {"no_answer": ["Pardon?"], "refused": ["Not now."]}}
+      ]
+    },
+    {
+      "ms": 11100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou opens the epoch.",
+      "handle": [1]
+    },
+    {
+      "ms": 11100,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The welcome has none of them either.",
+      "replace": [
+        {"v": 1, "e": "t7c5n3vz", "s": 1, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b"}
+      ]
+    },
+    {
+      "ms": 11250,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The app starts its heartbeat.",
+      "handle": [1]
+    },
+    {
+      "ms": 12000,
+      "side": "game",
+      "file": "to_boubou.txt",
+      "why": "The model has no answer to these words.",
+      "append": [
+        {"v": 1, "e": "t7c5n3vz", "s": 2, "t": "status", "ack": 1, "gen": 0, "paused": false, "state": {}, "offered": []},
+        {"v": 1, "e": "t7c5n3vz", "s": 3, "t": "turn", "id": "g1", "gen": 1, "input": "Hm?", "state": {}, "offered": []}
+      ]
+    },
+    {
+      "ms": 12100,
+      "side": "boubou",
+      "file": "to_boubou.txt",
+      "why": "BouBou starts a reply.",
+      "handle": [2, 3]
+    },
+    {
+      "ms": 12600,
+      "side": "boubou",
+      "file": "to_game.json",
+      "why": "The turn ends with this app's own line.",
+      "replace": [
+        {"v": 1, "e": "t7c5n3vz", "s": 2, "t": "say", "turn": "g1", "gen": 1, "text": "Pardon?", "final": true}
+      ]
+    },
+    {
+      "ms": 12750,
+      "side": "game",
+      "file": "to_game.json",
+      "why": "The final subtitle of g1.",
+      "handle": [2]
+    }
+  ]
+}

@@ -454,15 +454,17 @@ impl Runner {
                     if !self.unconfirmed {
                         receipt["long_reply_confirmed"] = json!({"maximum_characters": 4096});
                     }
-                    if event["session"]["decision_turns"] == true && !self.unconfirmed {
-                        receipt["decision_turns_confirmed"] = json!(true);
+                    for flag in ["decision_turns", "exact_instructions", "app_reply_length"] {
+                        if event["session"][flag] == true && !self.unconfirmed {
+                            receipt[format!("{flag}_confirmed")] = json!(true);
+                        }
                     }
                     if let Some(budget) = event["session"].get("context_budget")
                         && !self.unconfirmed
                     {
                         let total = budget.get("total_tokens").cloned().unwrap_or(json!(8192));
                         receipt["context_budget_confirmed"] =
-                            json!({"total_tokens": total, "maximum_tokens": 8192});
+                            json!({"total_tokens": total, "maximum_tokens": 262_144});
                     }
                     if let Some(limit) = event["session"].get("max_output_tokens") {
                         if limit.as_u64().unwrap() >= 8192 {
@@ -780,6 +782,18 @@ fn script(name: &str) -> Script {
             &[("c1", "started")],
             &["Follow me.", "Is the gate open?"],
         ),
+        "two_apps_v2.json" => (
+            vec![
+                text_reply(""),
+                text_reply("41"),
+                reply(&["page"], "", &[("c1", "page", "{}")]),
+                text_reply(""),
+                text_reply(""),
+                text_reply(""),
+            ],
+            &[("c1", "done")],
+            &["Hm?", "Next page.", "Hm?", "Hm?", "Hm?"],
+        ),
         "second_call_refused.json" => (
             vec![
                 reply(
@@ -838,7 +852,7 @@ fn scenarios_replay() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 24);
+    assert_eq!(names.len(), 25);
     for name in names {
         replay(&name, &vectors(&format!("scenarios/{name}")));
     }
@@ -885,6 +899,9 @@ fn replay(name: &str, scenario: &Value) {
     };
     if name == "turn_tool_choice_v2.json" {
         runner.named.push_back("follow");
+    }
+    if name == "two_apps_v2.json" {
+        runner.named.push_back("page");
     }
     let start = Instant::now();
     let mut link = None;
@@ -1001,6 +1018,15 @@ fn replay(name: &str, scenario: &Value) {
     if name == "message_max_output_tokens_v2.json" {
         let limits = [Some(1500), None, Some(100_000), Some(100_000), Some(200)];
         assert_eq!(runner.limits, limits);
+    } else if name == "two_apps_v2.json" {
+        assert_eq!(runner.limits, [None, None, Some(1500), None, None, None]);
+        let [guide, _, again, classic] = &runner.sessions[..] else {
+            panic!("{name}: each app opens one session");
+        };
+        assert_eq!(again, guide, "{name}");
+        let oldest = json!({"type": "realtime", "instructions": "Speak briefly.", "tools": [],
+            "audio": {"input": {"turn_detection": reviewed_detection()}}});
+        assert_eq!(*classic, oldest, "{name}");
     } else {
         assert!(runner.limits.iter().all(Option::is_none), "{name}");
     }
