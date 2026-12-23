@@ -82,6 +82,9 @@ pub struct Hello {
         skip_serializing_if = "Option::is_none"
     )]
     pub context_budget: Option<Value>,
+    /// Request a deadline for each `ask`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_timeout: Option<bool>,
 }
 
 /// Keeps an explicit null apart from an omitted field.
@@ -118,6 +121,7 @@ impl Hello {
             mic_state: None,
             tool_choice: None,
             context_budget: None,
+            ask_timeout: None,
         }
     }
 }
@@ -219,6 +223,9 @@ pub struct Welcome {
     /// Only for an app that sent `context_budget`, once the runner has confirmed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_budget: Option<ContextBudget>,
+    /// Only for an app that sent `ask_timeout`, once the runner has left the deadlines to the host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_timeout: Option<AskTimeout>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -228,6 +235,14 @@ pub struct ContextBudget {
     pub total_tokens: u64,
     /// The most that an app can ask for.
     pub maximum_tokens: u64,
+}
+
+/// What `ask.timeout_ms` can say.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskTimeout {
+    pub default_ms: u64,
+    pub maximum_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -439,14 +454,48 @@ pub struct Ask {
     pub id: String,
     pub instructions: String,
     pub input: String,
+    /// The total time for the answer. Any value reads, so that a bad one gets the range.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeout_ms: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Answer {
-    Done { id: String, text: String },
-    Cancelled { id: String },
-    Failed { id: String, reason: Failure },
+    Done {
+        id: String,
+        text: String,
+    },
+    Cancelled {
+        id: String,
+    },
+    Failed {
+        id: String,
+        reason: Failure,
+        /// The refused field and its range, only with `invalid`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        minimum: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        maximum: Option<u64>,
+    },
+}
+
+impl Answer {
+    pub fn failed(id: String, reason: Failure) -> Self {
+        Self::Failed {
+            id,
+            reason,
+            field: None,
+            minimum: None,
+            maximum: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -456,6 +505,8 @@ pub enum Failure {
     TooLong,
     Timeout,
     Error,
+    /// Only for an `ask` with a field that a welcome confirmed.
+    Invalid,
 }
 
 /// BouBou's heartbeat carries `b` and `mode`; the game's carries the rest.
@@ -584,8 +635,10 @@ impl Message {
         if object.get("mic").is_some_and(|value| !value.is_object()) {
             return Err("mic must be an object, otherwise omit it".into());
         }
-        if welcome && object.get("context_budget").is_some_and(|v| !v.is_object()) {
-            return Err("confirm context_budget with an object, otherwise omit it".into());
+        for key in ["context_budget", "ask_timeout"] {
+            if welcome && object.get(key).is_some_and(|v| !v.is_object()) {
+                return Err(format!("confirm {key} with an object, otherwise omit it"));
+            }
         }
         // Legacy greetings treat this as an extension.
         if hello && (reader == 1 || v == 1) {
@@ -600,6 +653,10 @@ impl Message {
             object.remove("mic_state");
             object.remove("tool_choice");
             object.remove("context_budget");
+            object.remove("ask_timeout");
+        }
+        if hello && object.get("ask_timeout").is_some_and(|flag| flag != true) {
+            return Err("request ask_timeout with true, otherwise omit it".into());
         }
         for key in [
             "decision_turns",
@@ -656,7 +713,11 @@ impl Message {
                     "provide decision_turns or a fallback object, and a list of tools".into(),
                 );
             }
-        } else if object.values().any(Value::is_null) {
+        } else if object
+            .iter()
+            // Only an ask has timeout_ms, and a bad one gets an answer.
+            .any(|(key, value)| value.is_null() && key != "timeout_ms")
+        {
             return Err("omit optional fields instead of sending null".into());
         } else if ["t", "tier", "mode", "status", "reason"]
             .iter()
@@ -769,7 +830,8 @@ impl Message {
                         && welcome.app_reply.is_none()
                         && welcome.event_reply.is_none()
                         && welcome.talk_key.is_none()
-                        && welcome.context_budget.is_none())
+                        && welcome.context_budget.is_none()
+                        && welcome.ask_timeout.is_none())
                         || self.v == 2 && welcome.error.is_none(),
                     "only a successful v2 welcome can confirm capabilities",
                 )?;
@@ -778,6 +840,12 @@ impl Message {
                         (1..=budget.maximum_tokens).contains(&budget.total_tokens)
                     }),
                     "a context budget is between 1 and its maximum",
+                )?;
+                rule(
+                    welcome.ask_timeout.is_none_or(|timeout| {
+                        (1..=timeout.maximum_ms).contains(&timeout.default_ms)
+                    }),
+                    "a default ask timeout is between 1 and its maximum",
                 )?;
                 if let Some(error) = &welcome.error {
                     let refused = error.code == Code::UnsupportedSetting;
@@ -907,13 +975,40 @@ impl Message {
                 }
                 flat(&event.facts)
             }
-            Body::Ask(ask) => rule(
-                !ask.id.is_empty() && !ask.instructions.is_empty() && !ask.input.is_empty(),
-                "ask needs a non-empty id, instructions and input",
-            ),
-            Body::Answer(
-                Answer::Done { id, .. } | Answer::Cancelled { id } | Answer::Failed { id, .. },
-            ) => rule(!id.is_empty(), "answer needs a non-empty id"),
+            Body::Ask(ask) => {
+                rule(
+                    !ask.id.is_empty() && !ask.instructions.is_empty() && !ask.input.is_empty(),
+                    "ask needs a non-empty id, instructions and input",
+                )?;
+                rule(
+                    self.v == 2 || ask.timeout_ms.is_none(),
+                    "only a v2 ask can set its timeout",
+                )
+            }
+            Body::Answer(answer) => {
+                let (Answer::Done { id, .. }
+                | Answer::Cancelled { id }
+                | Answer::Failed { id, .. }) = answer;
+                rule(!id.is_empty(), "answer needs a non-empty id")?;
+                if let Answer::Failed {
+                    reason,
+                    field,
+                    minimum,
+                    maximum,
+                    ..
+                } = answer
+                {
+                    let invalid = *reason == Failure::Invalid;
+                    rule(
+                        field.is_some() == invalid
+                            && minimum.is_some() == invalid
+                            && maximum.is_some() == invalid
+                            && (self.v == 2 || !invalid),
+                        "only a v2 invalid answer names a field and its range",
+                    )?;
+                }
+                Ok(())
+            }
             Body::Status(status) => {
                 if let Some(review) = &status.review {
                     rule(

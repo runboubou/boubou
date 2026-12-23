@@ -321,6 +321,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     hello["talk_key"] = json!(true);
     hello["tool_choice"] = json!(true);
     hello["context_budget"] = json!({"total_tokens": 0});
+    hello["ask_timeout"] = json!(false);
     let mut game = Game::with_hello(talk(), vec![], hello.clone());
     game.link.heartbeat(false, false);
     let mail = game.mail();
@@ -333,6 +334,7 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert!(welcome.get("event_reply").is_none());
     assert!(welcome.get("talk_key").is_none());
     assert!(welcome.get("tool_choice").is_none());
+    assert!(welcome.get("ask_timeout").is_none());
     let status = mail.iter().find(|value| value["t"] == "status").unwrap();
     assert_eq!(status["v"], 1);
 
@@ -416,6 +418,8 @@ impl Runner {
                     self.sessions.push(event["session"].clone());
                     let mut receipt =
                         json!({"type": "session.updated", "session": event["session"]});
+                    // Whether or not the app asked for ask_timeout.
+                    receipt["host_deadlines_confirmed"] = json!(true);
                     if event["session"]["decision_turns"] == true && !self.unconfirmed {
                         receipt["decision_turns_confirmed"] = json!(true);
                     }
@@ -2927,20 +2931,36 @@ fn ask_errors_and_unsuccessful_terminals_discard_partial_text() {
 
 #[test]
 fn the_ask_deadline_includes_queue_time_and_never_restarts_on_a_delta() {
-    for waiting in [false, true] {
+    // Without the welcome's word, with it, and with a time of the app's own.
+    let cases = [
+        (false, None, 30),
+        (true, None, 30),
+        (true, Some(5_000), 5),
+        (true, Some(60_000), 60),
+    ];
+    for (waiting, (confirmed, timeout, seconds)) in [false, true]
+        .map(|w| cases.map(|c| (w, c)))
+        .into_iter()
+        .flatten()
+    {
         let first = if waiting {
             FOLLOW_CALL
         } else {
             text_reply("Discard.")
         };
-        let mut game = Game::new(talk(), vec![first, text_reply("Fresh.")]);
+        let replies = vec![first, text_reply("Fresh.")];
+        let mut game = if confirmed {
+            timed(replies)
+        } else {
+            Game::new(talk(), replies)
+        };
         if waiting {
             game.turn("g1", 1, "Follow me.");
         }
-        game.ask("a");
+        game.send(timed_ask("a", timeout.map(Value::from)));
         let mut events = std::mem::take(&mut game.runner.events);
-        // Keep the game alive past the deadline. The runner is silent until 29.999 s.
-        for _ in 0..29 {
+        // Keep the game alive past the deadline. The runner is silent until its last millisecond.
+        for _ in 1..seconds {
             game.step(1_000);
             game.status(u64::from(waiting), false);
         }
@@ -2970,6 +2990,130 @@ fn the_ask_deadline_includes_queue_time_and_never_restarts_on_a_delta() {
         );
         assert!(game.says().is_empty());
     }
+}
+
+/// A game whose welcome lets it set the deadline of each ask.
+fn timed(replies: Vec<Reply>) -> Game {
+    let mut hello = vectors("valid.json")[0].clone();
+    hello["v"] = json!(2);
+    hello["ask_timeout"] = json!(true);
+    let mut game = Game::with_hello(talk(), replies, hello);
+    assert_eq!(
+        game.mail()[0]["ask_timeout"],
+        json!({"default_ms": 30_000, "maximum_ms": 2_147_483_647})
+    );
+    // The host keeps the deadline to itself.
+    assert!(game.runner.sessions[0].get("ask_timeout").is_none());
+    game.status(0, false);
+    game
+}
+
+fn timed_ask(id: &str, timeout: Option<Value>) -> Value {
+    let mut ask = ask(id);
+    if let Some(timeout) = timeout {
+        ask["timeout_ms"] = timeout;
+    }
+    ask
+}
+
+#[test]
+fn a_long_ask_can_finish_after_the_default_deadline_while_an_event_waits() {
+    for timeout in [60_000, ASK_TIMEOUT.maximum_ms] {
+        let mut game = timed(vec![text_reply("Slow."), text_reply("Welcome.")]);
+        game.send(timed_ask("a", Some(json!(timeout))));
+        assert_eq!(game.runner.asides.len(), 1);
+        assert!(game.runner.asides[0].get("timeout_ms").is_none());
+        game.runner.withheld = true;
+        game.send(json!({"t":"event","id":"g1","gen":0,"kind":"arrival","facts":{}}));
+        for _ in 0..40 {
+            game.step(1_000);
+            game.status(0, false);
+        }
+        assert!(game.answers().is_empty());
+        assert_eq!(game.runner.responses, 1, "the event waits for the ask");
+        game.runner.withheld = false;
+        game.step(0);
+        assert_eq!(
+            game.answers(),
+            [json!({"id":"a","status":"done","text":"Slow."})]
+        );
+        game.step(0);
+        game.step(0);
+        assert_eq!(game.says(), ["Welcome."]);
+        assert_eq!(game.runner.cancels, 0);
+    }
+}
+
+#[test]
+fn a_long_ask_still_yields_to_a_cancel_a_hold_and_a_silent_app() {
+    for end in ["cancel", "hold", "silence"] {
+        let mut game = timed(vec![text_reply("Discard.")]);
+        game.send(timed_ask("a", Some(json!(ASK_TIMEOUT.maximum_ms))));
+        game.runner.withheld = true;
+        for _ in 0..40 {
+            game.step(1_000);
+            game.status(0, false);
+        }
+        match end {
+            "cancel" => game.send(json!({"t":"cancel","gen":1})),
+            "hold" => {
+                game.link.speech(game.now);
+                game.runner.exchange(&mut game.link, game.now);
+            }
+            _ => game.step(5_001),
+        }
+        if end == "silence" {
+            assert!(game.link.session().is_none() && game.mail().is_empty());
+            continue;
+        }
+        assert_eq!(game.answers(), [json!({"id":"a","status":"cancelled"})]);
+        assert_eq!(game.runner.cancels, 1);
+        // A runner that ignores the cancel loses the link after the usual ten seconds.
+        for _ in 0..10 {
+            assert!(game.link.session().is_some());
+            game.step(1_000);
+            game.status(1, false);
+        }
+        assert!(game.link.session().is_none());
+    }
+}
+
+#[test]
+fn an_ask_timeout_out_of_range_gets_the_range_and_never_runs() {
+    let mut game = timed(vec![text_reply("Fresh.")]);
+    let timeouts = [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("5000"),
+        json!(null),
+        json!([5000]),
+        json!(2_147_483_648u64),
+        json!(1e30),
+    ];
+    let refused = |id: &str| {
+        json!({"id":id,"status":"failed","reason":"invalid","field":"timeout_ms",
+            "minimum":1,"maximum":2_147_483_647})
+    };
+    for (index, timeout) in timeouts.iter().enumerate() {
+        game.send(timed_ask(&index.to_string(), Some(timeout.clone())));
+        assert_eq!(
+            game.answers().last(),
+            Some(&refused(&index.to_string())),
+            "{timeout}"
+        );
+    }
+    let mail = game.mail();
+    let answer = mail.iter().find(|m| m["t"] == "answer").unwrap();
+    Message::parse_for(&answer.to_string(), 2).unwrap();
+    assert!(game.runner.asides.is_empty());
+    // Not even behind one that runs.
+    game.ask("a");
+    game.before_events(timed_ask("b", Some(json!(0))));
+    assert_eq!(game.answers().last(), Some(&refused("b")));
+    game.step(1);
+    assert_eq!(game.answers().last().unwrap()["text"], "Fresh.");
+    assert_eq!(game.answers().len(), timeouts.len() + 2);
 }
 
 #[test]

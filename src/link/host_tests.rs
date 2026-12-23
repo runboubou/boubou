@@ -22,6 +22,8 @@ struct Scripted {
     decides: bool,
     /// The largest context budget. Like an older runner, one without it only echoes the setting.
     maximum: Option<u64>,
+    /// Leaves the deadlines to the host. An older runner does not.
+    patient: bool,
     playing: bool,
     no_speaker: bool,
     restarts: Vec<bool>,
@@ -66,6 +68,9 @@ impl Host for Scripted {
                             "param": "session.context_budget.total_tokens",
                             "minimum": 257, "maximum": maximum}});
                     }
+                }
+                if self.patient {
+                    receipt["host_deadlines_confirmed"] = json!(true);
                 }
                 if session["decision_turns"] == true {
                     receipt["decision_turns_confirmed"] = json!(true);
@@ -533,6 +538,117 @@ fn a_desktop_game_can_ask_again_after_its_context_budget_is_refused() {
     let (welcome, leased) = answer("k3h9x0qb", 8192);
     assert_eq!(welcome["context_budget"]["total_tokens"], 8192);
     assert!(leased);
+}
+
+fn timeout_hello(epoch: &str) -> Value {
+    let mut hello = v2(hello(epoch));
+    hello["ask_timeout"] = json!(true);
+    hello
+}
+
+#[test]
+fn each_epoch_learns_from_its_own_runner_whether_it_can_set_an_ask_timeout() {
+    for late in [false, true] {
+        let mailbox = Mailbox::new();
+        let (mut game, mut host) = if late {
+            waiting(&mailbox)
+        } else {
+            let game = Game::new(vec![mailbox.0.clone()], Ready::t1(false)).unwrap();
+            (game, Scripted::default())
+        };
+        for (epoch, asked, patient) in [
+            ("k3h9x0q1", true, true),
+            ("k3h9x0q2", false, true),
+            ("k3h9x0q3", true, false),
+            ("k3h9x0q4", true, true),
+        ] {
+            host.patient = patient;
+            mailbox.app(&[if asked {
+                timeout_hello(epoch)
+            } else {
+                v2(hello(epoch))
+            }]);
+            if host.loading {
+                let wait = until(&mut game, &mut host, &mailbox, |m| m["t"] == "welcome");
+                assert_eq!(wait["error"]["code"], "not_ready");
+                assert!(wait.get("ask_timeout").is_none());
+                mailbox.app(&[v2(status(epoch, 2, 1))]);
+                host.loading = false;
+                game.activate(Ready::t1(false));
+            }
+            let welcome = until(&mut game, &mut host, &mailbox, |m| {
+                m["e"] == epoch && m["text"] == true
+            });
+            let confirmed = asked && patient;
+            assert_eq!(welcome.get("ask_timeout").is_some(), confirmed, "{epoch}");
+            let request = |s: u64, timeout: Option<u64>| {
+                let mut ask = json!({"v": 2, "e": epoch, "s": s, "t": "ask", "id": s.to_string(),
+                    "instructions": "Count.", "input": "Two."});
+                if let Some(timeout) = timeout {
+                    ask["timeout_ms"] = json!(timeout);
+                }
+                ask
+            };
+            mailbox.app(&[
+                v2(status(epoch, 3, welcome["s"].as_u64().unwrap())),
+                request(4, Some(60_000)),
+            ]);
+            until(&mut game, &mut host, &mailbox, |m| {
+                m["e"] == epoch && m["t"] == "status" && m["ack"] == 4
+            });
+            // Without the confirmation the host drops the request, as an older one does.
+            mailbox.app(&[request(5, None)]);
+            until(&mut game, &mut host, &mailbox, |m| m["id"] == "5");
+            let answers: Vec<_> = (mailbox.host().iter())
+                .filter(|m| m["t"] == "answer")
+                .map(|m| (m["id"].clone(), m["status"].clone()))
+                .collect();
+            let done = |id: &str| (json!(id), json!("done"));
+            if confirmed {
+                assert_eq!(answers, [done("4"), done("5")]);
+            } else {
+                assert_eq!(answers, [done("5")]);
+            }
+        }
+        assert!(!json!(host.sent).to_string().contains("timeout"));
+    }
+}
+
+#[test]
+fn a_desktop_app_that_joins_later_can_set_an_ask_timeout() {
+    let (a, b) = (Mailbox::new(), Mailbox::new());
+    // The program of the first app still runs, so its runner stays loaded.
+    let mut group = desktop::DesktopGroup::new(vec![a.0.clone(), b.0.clone()], |_| true);
+    let mut host = Scripted {
+        patient: true,
+        ..Scripted::default()
+    };
+    let mut s = 1;
+    let mut welcomed = |mailbox: &Mailbox, epoch: &str, hello: Value, expire: bool| {
+        mailbox.app(&[hello]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut leave = expire;
+        loop {
+            group_tick(&mut group, &mut host, leave).unwrap();
+            leave = false;
+            let mail = mailbox.host();
+            if let Some(found) = mail.iter().find(|m| m["text"] == true) {
+                assert_eq!(found["e"], epoch);
+                return found.clone();
+            }
+            for early in mail.iter().filter(|m| m["t"] == "welcome") {
+                assert!(early.get("ask_timeout").is_none(), "{early}");
+            }
+            assert!(Instant::now() < deadline, "{mail:?}");
+            s += 1;
+            mailbox.app(&[v2(status(epoch, s, 0))]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let first = welcomed(&a, "k3h9x0qa", v2(hello("k3h9x0qa")), false);
+    assert!(first.get("ask_timeout").is_none());
+    let second = welcomed(&b, "m4j0y1rb", timeout_hello("m4j0y1rb"), true);
+    assert_eq!(second["ask_timeout"]["maximum_ms"], 2_147_483_647);
 }
 
 fn waiting(mailbox: &Mailbox) -> (Game, Scripted) {
