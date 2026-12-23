@@ -3571,6 +3571,101 @@ async def check_interruptions(outcome):
         assert "model remember" not in log, log
 
 
+async def check_heard_position():
+    """After a stop, history ends where the client says that playback did, whatever the runner estimates."""
+    from speech_to_speech.api.openai_realtime.transports import WebSocketTransport
+    from speech_to_speech.LLM.chat import make_assistant_message
+
+    words = "one two three four five six seven eight nine ten"
+    now, wire = 0.0, []
+
+    def connect():
+        runner = Runner()
+        state = runner.service._state(runner.session)
+        runner.unit.__dict__.update(
+            session=None, output_queue=Queue(), text_output_queue=Queue(), text_prompt_queue=Queue(),
+            response_playing=Event(), output_signal=SimpleNamespace(notify_threadsafe=lambda: None))
+        runner.transport = WebSocketTransport(SimpleNamespace(application_state=None), clock=lambda: now)
+
+        async def record(events):
+            wire.extend(events)
+
+        runner.transport.send_events = record
+        return runner, state
+
+    async def speak(runner, state, key, *, done, text=words, out_of_band=False):
+        """Send two seconds of speech for ten words. Return the item."""
+        speech = np.full(2 * 24000, 1000, "<i2").tobytes()
+        runner.service.dispatch_pipeline_event(runner.session, AssistantOutputEvent(text=text, response_key=key))
+        await runner.transport.send_audio_chunk(runner.service, runner.session, speech, key)
+        item = state.pending_assistant_item_id
+        if done:
+            if not out_of_band:
+                message = make_assistant_message(text)
+                message.id = item  # As the model's stage keeps a complete reply.
+                runner.chat.add_item(message)
+            runner.service.finish_response(runner.session, response_key=key)
+        return item
+
+    async def stop(runner, item, ms):
+        await runner.dispatch({"type": "conversation.item.truncate", "event_id": "heard", "item_id": item,
+                               "content_index": 0, "audio_end_ms": ms})
+
+    def hear_speech(runner):
+        """What the send loop does when the user starts to speak."""
+        runner.service.dispatch_pipeline_event(runner.session, SpeechStartedEvent())
+        runner.service.truncate_unplayed_audio(runner.session, runner.transport.discard_pending_audio())
+
+    def history(runner):
+        return [item.content[0].text for item in runner.chat.buffer if item.role == "assistant"]
+
+    half = "one two three four five"
+    for done in (True, False):
+        # The client started 200 ms late, and says so before or after the runner cut the reply itself.
+        for first in ("client", "runner"):
+            runner, state = connect()
+            # A reply that plays whole. The runner learns from it how long words take.
+            await speak(runner, state, "earlier", done=True)
+            now += 5
+            item = await speak(runner, state, "reply", done=done)
+            now += 1.2
+            if first == "runner":
+                hear_speech(runner)
+            elif not done:
+                await runner.dispatch({"type": "response.cancel"})
+            await stop(runner, item, 1000)
+            assert history(runner) == [words, half], (done, first, history(runner))
+            # The rest of the estimate must not count for this reply again, nor for the next one.
+            now += 0.1
+            hear_speech(runner)
+            assert history(runner) == [words, half], (done, first, history(runner))
+            second = await speak(runner, state, "next", done=False)
+            now += 1.0
+            await runner.dispatch({"type": "response.cancel"})
+            assert history(runner) == [words, half, half], (done, first, history(runner))
+            # Nothing of a reply was heard, though the runner thought so.
+            await stop(runner, second, 0)
+            assert history(runner) == [words, half], (done, first, history(runner))
+
+    # Two replies wait in the player.
+    runner, state = connect()
+    items = [await speak(runner, state, key, done=True) for key in ("first", "second")]
+    now += 1.0
+    for item, ms in zip(items, (1000, 0)):
+        await stop(runner, item, ms)
+    assert history(runner) == [half], history(runner)
+
+    # Items that history does not hold: an exact line, one that is gone, and one of another session.
+    response = SimpleNamespace(conversation="none", output_modalities=["audio"], metadata=None, audio=None)
+    state.current_response_params = response
+    line = await speak(runner, state, "line", done=True, out_of_band=True, text="An exact line.")
+    await runner.dispatch({"type": "conversation.item.delete", "item_id": items[0]})
+    for item in (line, items[0], "item_unknown"):
+        await stop(runner, item, 500)
+    assert history(runner) == [], history(runner)
+    assert not [event for event in wire if event.type == "error"], wire
+
+
 if __name__ == "__main__":
     voice = runpy.run_path(sys.argv[1])
     voice["disable_tool_prefetch"]()
@@ -3613,9 +3708,11 @@ if __name__ == "__main__":
           patch.object(websocket_router, "create_app", websocket_router.create_app),
           patch.object(websocket_router, "_dispatch_client_event", websocket_router._dispatch_client_event)):
         voice["wait_for_speech"](b"a" * 64)
+        asyncio.run(check_heard_position())
         for outcome in ("public", "busy voice", "release", "timeout", "shutdown", "shutdown timeout", "compact"):
             asyncio.run(check_interruptions(outcome))
     voice["wait_for_speech"](b"a" * 64, link_key=LINK_KEY)
     asyncio.run(link_holds())
+    asyncio.run(check_heard_position())
     for outcome in ("link", "link cancel", "link disconnect"):
         asyncio.run(check_interruptions(outcome))

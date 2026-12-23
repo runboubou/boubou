@@ -2646,6 +2646,29 @@ class Context(Fixture):
         self.assertEqual(self.state.runtime_config.session.instructions, None)
         self.accept("conversation.item.delete", "conversation.item.deleted", item_id="s1")
 
+    def test_a_heard_position_changes_nothing(self):
+        from unittest.mock import AsyncMock
+
+        dispatch = AsyncMock()
+        self.assertIs(cuda.voice.trust_heard_position(dispatch), dispatch)
+        for link in (False, True):
+            with self.subTest(link=link):
+                self.connect(link=link)
+                chat = self.state.runtime_config.chat
+                said = {"type": "message", "role": "assistant", "id": "said",
+                        "content": [{"type": "output_text", "text": "One two three."}]}
+                for item in (self.user("Count."), said, self.user("Go on.")):
+                    self.accept("conversation.item.create", "conversation.item.created", item=item)
+                before = chat.to_responses_api_chat()
+                self.assertIn("One two three.", json.dumps(before))
+                self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
+                for replying in (True, False):  # Also while the next reply is generated.
+                    for item in ("said", "unknown"):
+                        self.accept("conversation.item.truncate", None, item_id=item, content_index=0, audio_end_ms=0)
+                    self.assertEqual(chat.to_responses_api_chat(), before)
+                    if replying:
+                        self.reply()
+
     def test_an_empty_chat_still_counts_instructions_and_tools(self):
         self.connect()
         config = self.state.runtime_config
