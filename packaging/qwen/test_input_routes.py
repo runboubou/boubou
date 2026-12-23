@@ -2308,6 +2308,10 @@ def check_mlx_limits(voice, handler, lookup):
         run(20, 0, limit=20, tools=[lookup], modality=modality, mode="cut off", written=call[:30])
     with patch.object(voice["actions"], "mlx_keys", return_value=lambda tokens, logits: logits):
         run(256, 0, limit=300, tools=[lookup], tool_choice="required", status="failed")
+        # A function reply that starts again keeps its limit too.
+        for limit, cap in ((100, 100), (None, 256), ("inf", 256)):
+            run(cap, 0, session_limit=limit, tools=[lookup], tool_choice="required", modality="audio",
+                status="failed", reissues=({"max_output_tokens": 2}, {"max_output_tokens": 3}))
     run(512, 1, mode="stop", status="completed")  # Same worker after cancellation and failure.
     run(7, 7, session_limit=7, automatic=True)
     run(7, 7, session_limit=7, queued_update=2, automatic=True)
@@ -2342,6 +2346,9 @@ def check_mlx_limits(voice, handler, lookup):
     run(7, 7, session_limit=7, automatic=True)
     run(600, 600, session_limit=600, automatic=True)
     run(512, 1, mode="stop", automatic=True, status="completed")
+    # The decision model takes each message once, so a reply that starts again is in words.
+    decider.score = lambda *args: (1.0, 0)
+    run(100, 100, session_limit=100, automatic=True, reissues=({"max_output_tokens": 2},))
     _, model, link = wire(link=True)
     # Link follows the same limits. Its context holds 513 tokens here.
     ask = dict(conversation="none", input=[], tools=[], tool_choice="none")

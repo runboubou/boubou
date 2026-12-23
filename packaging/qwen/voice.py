@@ -683,7 +683,7 @@ def _public_mlx_token_limits(service):
         return finish(conn_id, status, reason, response_key=response_key, **kwargs)
 
     def keep_budget(request, budget):
-        """Return the request's budget, or the earlier one if it repeats an interrupted reply."""
+        """Return the request's budget and session limit, or the earlier ones if it repeats an interrupted reply."""
         budget = reissued.get() or budget
         for state in service._conns.values():
             if state.runtime_config is request.runtime_config:
@@ -819,8 +819,13 @@ def order_replies(unit, link_line=None):
                                     for state in getattr(service, "_conns", {}).values())):
                         item._boubou_automatic_session = item.runtime_config.session.model_copy(deep=True)
                 if mlx:
-                    budget = actions.mlx_budget(item.runtime_config, item.response, model.reply_ceiling)
-                    item._boubou_budget = keep_budget(item, budget) if keep_budget is not None else budget
+                    budget = (actions.mlx_budget(item.runtime_config, item.response, model.reply_ceiling),
+                              item.runtime_config.session.max_output_tokens)
+                    item._boubou_budget, session_limit = (
+                        keep_budget(item, budget) if keep_budget is not None else budget)
+                    if not assisted:
+                        # A function reply takes its own limit from the session's.
+                        item._boubou_action = *item._boubou_action[:-1], session_limit
         enqueue(item, *args, **kwargs)
 
     def stale(generation):
