@@ -2638,7 +2638,7 @@ class Context(Fixture):
 
     def prompted(self):
         """Generate the queued reply and return its system message. The model gets the request that was counted."""
-        self.reply()
+        self.assertEqual(self.events()[-1].response.status, "completed")
         generated = self.replies()[-1]
         self.assertEqual(self.posts("/v1/responses/input_tokens")[-1], {
             key: value for key, value in generated.items() if key not in ("stream", "temperature", "max_output_tokens")})
@@ -2689,6 +2689,64 @@ class Context(Fixture):
             self.session = self.unit.session.session_id = self.service.register()
             self.state = self.service._state(self.session)
             self.assertEqual(system(ask), before[-1])
+
+    def test_app_reply_length_leaves_out_one_rule_of_spoken_replies(self):
+        from unittest.mock import Mock
+
+        self.keep_prompt_rules()
+        rule = cuda.voice.UPSTREAM_LENGTH_RULE
+        text = {"output_modalities": ["text"]}
+        lookup = {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+        decider = Mock(threshold=0.5)
+        decider.score.return_value = (0.1, 0)
+
+        def create(response):
+            self.accept("response.create", "response.created", response=response)
+
+        def speech(_):
+            self.automatic("Hello")
+
+        def choose(chosen):
+            (receipt,) = self.send("session.update", session={"type": "realtime", "app_reply_length": chosen})
+            self.assertIs(receipt.app_reply_length_confirmed, True)
+
+        spoken = [(create, {}), (create, {"tools": [lookup]}), (speech, None),
+                  (create, {"conversation": "none", "input": [self.user("Notes")]})]
+        written = [(create, text), (create, {**text, "conversation": "none", "input": [self.user("Notes")]})]
+        for link, assisted in ((False, False), (True, False), (False, True)):
+            with self.subTest(link=link, assisted=assisted):
+                self.connect(link=link, instructions="Tell a long story.", load=Mock(return_value=decider))
+                if assisted:
+                    self.accept("session.update", "session.updated", session={
+                        "type": "realtime", "tools": [], "decision_model": "enabled"})
+
+                def prompts(requests):
+                    result = []
+                    for ask, response in requests:
+                        self.accept("conversation.item.create", "conversation.item.created", item=self.user("port"))
+                        ask(response)
+                        result.append(self.prompted())
+                    return result
+
+                decider.score.reset_mock()
+                before, plain = prompts(spoken), prompts(written)
+                self.assertEqual(bool(decider.score.called), assisted)
+                self.assertEqual([prompt.count(rule) for prompt in before + plain], [1] * 4 + [0] * 2)
+                choose(True)
+                self.assertEqual(prompts(spoken), [prompt.replace(rule, "") for prompt in before])
+                self.assertEqual(prompts(written), plain)
+                # A queued request keeps the prompt that was counted.
+                for ask, response in (spoken[0], spoken[2]):
+                    for chosen in (False, True):
+                        ask(response)
+                        choose(chosen)
+                        self.assertEqual(rule in self.prompted(), chosen)
+                # The next connection starts without it.
+                self.service.unregister(self.session)
+                self.session = self.unit.session.session_id = self.service.register()
+                self.state = self.service._state(self.session)
+                create({})
+                self.assertIn(rule, self.prompted())
 
     def test_a_reply_beside_a_queued_isolated_one_keeps_its_own_prompt(self):
         from speech_to_speech.LLM.chat import make_user_message

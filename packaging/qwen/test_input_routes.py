@@ -835,6 +835,17 @@ def check_pocket_text(voice):
 
 
 async def check_prompts(voice):
+    from speech_to_speech.LLM import voice_prompt
+
+    pinned = voice_prompt.VOICE_SYSTEM_PROMPT_TAIL
+    for rule in (voice["UPSTREAM_LENGTH_RULE"], *voice["UPSTREAM_TOOL_RULES"]):
+        with patch.object(voice_prompt, "VOICE_SYSTEM_PROMPT_TAIL", pinned.replace(rule, "- Changed.\n")):
+            try:
+                voice["set_spoken_rules"]()
+            except RuntimeError as error:
+                assert rule.strip() in str(error), error
+            else:
+                raise AssertionError(f"a changed voice rule went unnoticed: {rule}")
     voice["set_spoken_rules"]()
     reply = voice["reply_rule"]
     options = ["--tts", "supertonic", "--supertonic_tts_lang", "en"]
@@ -1420,6 +1431,26 @@ async def check_mlx_context(voice, handler, lookup):
         assert [await system(**response) for response in others] == before[:-1]
         await send("session.update", session={"type": "realtime", "exact_instructions": False})
         assert [await system(**response) for response in (*others, isolated)] == before
+
+        # An app that sets the length of its replies loses one rule, only for speech.
+        rule = voice["UPSTREAM_LENGTH_RULE"]
+        assert [prompt.count(rule) for prompt in before] == [1, 0, 1, 1, 0]
+        receipt, = await send("session.update", session={"type": "realtime", "app_reply_length": True})
+        assert receipt.app_reply_length_confirmed is True
+        assert [await system(**response) for response in (*others, isolated)] == [
+            prompt.replace(rule, "") for prompt in before]
+        for response in ({}, {"conversation": "none"}):
+            await fits(await room(response), response)
+            assert generated[-1] == (7168, 1024)
+        # A queued reply keeps the prompt that was counted.
+        for chosen in (False, True):
+            history = config.chat.copy(deep=True)
+            await send("response.create", response={"input": [user("Notes")]})
+            await send("session.update", session={"type": "realtime", "app_reply_length": chosen})
+            finish()
+            assert (rule in sent[-1]) == chosen, sent[-1]
+            config.chat = history
+        await send("session.update", session={"type": "realtime", "app_reply_length": False})
         model.current_date = False
         for limit in (200, 2000):
             config.session.max_output_tokens = limit
