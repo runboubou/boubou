@@ -344,10 +344,16 @@ fn an_app_whose_folder_was_renamed_goes_by_the_new_name() {
 fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
     let home = Home::new();
     let mut host = Scripted::default();
-    let mut game = home.game(&[], Ready::t1(false));
-    for (id, epoch, voice) in [
-        (READER, "k3h9x0qa", "alba"),
-        ("com.example.writer", "m4j0y1rb", "marius"),
+    let mut ready = Ready::t1(false);
+    if let Ready::Talk { voices, .. } = &mut ready {
+        voices.others = ["marius", "jean"].map(|name| (name, name.into())).into();
+    }
+    let mut game = home.game(&[], ready);
+    // The third app asks for a voice that this run does not offer.
+    for (id, epoch, voice, sent) in [
+        (READER, "k3h9x0qa", "marius", Some("marius")),
+        ("com.example.writer", "m4j0y1rb", "jean", Some("jean")),
+        ("com.example.guide", "p8d2w6mf", "lola", None),
     ] {
         let mailbox = home.add(id);
         let mut greeting = hello_as(id, epoch);
@@ -368,7 +374,8 @@ fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
         });
         let first = &host.sent[0]["session"];
         assert_eq!(first["instructions"], format!("You are {id}."));
-        assert_eq!(first["audio"]["output"]["voice"], voice);
+        let output = sent.map(|voice| json!({"voice": voice}));
+        assert_eq!(first["audio"].get("output"), output.as_ref());
         let tools: Vec<_> = (host.sent.iter())
             .flat_map(|event| [&event["session"]["tools"], &event["response"]["tools"]])
             .filter_map(Value::as_array)
@@ -380,7 +387,7 @@ fn apps_that_talk_one_after_the_other_get_only_their_own_settings() {
         game.tick_with(&mut host, false).unwrap();
         assert!(game.link.epoch.is_none());
     }
-    assert_eq!(host.restarts, [true, false, true, false]);
+    assert_eq!(host.restarts, [true, false, true, false, true, false]);
 }
 
 /// When BouBou gives up on the app's unanswered `ask`.
@@ -874,7 +881,8 @@ fn a_desktop_finds_an_app_later_and_the_next_one_waits_for_it() {
         let own = |host: &Scripted, id: &str, voice: &str| {
             let session = &host.sent[0]["session"];
             assert_eq!(session["instructions"], format!("You are {id}."));
-            assert_eq!(session["audio"]["output"]["voice"], voice);
+            // The Windows runner has only the voice it started with.
+            assert!(session["audio"].get("output").is_none());
             let all = json!(host.sent).to_string();
             let other = if voice == "alba" { "marius" } else { "alba" };
             assert!(all.contains(voice) && !all.contains(other), "{all}");

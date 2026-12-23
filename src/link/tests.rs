@@ -24,6 +24,12 @@ fn talk() -> Ready {
         model: "qwen3.5-9b".into(),
         tier: Tier::T3,
         engine: "kokoro".into(),
+        voices: AppVoices {
+            startup: "default".into(),
+            others: ["af_heart", "af_bella"]
+                .map(|name| (name, name.into()))
+                .into(),
+        },
         voice: true,
     }
 }
@@ -377,6 +383,49 @@ fn the_host_keeps_v1_native_and_refuses_incompatible_greetings() {
     assert_eq!(welcome["error"]["code"], "update_boubou");
     assert!(welcome.get("decision_model").is_none());
     assert!(game.runner.sessions.is_empty());
+}
+
+#[test]
+fn the_runner_gets_only_a_voice_that_this_run_offers() {
+    for (asked, sent) in [
+        ("AF_Bella", Some("af_bella")),
+        ("af_heart", Some("af_heart")),
+        ("default", None),
+        ("/home/mara/voice.safetensors", None),
+        ("../af_bella", None),
+        ("af_bella,af_heart", None),
+        ("mara's clone", None),
+        // Lowercase only in Unicode, with a Kelvin sign.
+        ("af_\u{212a}ore", None),
+    ] {
+        for waits in [false, true] {
+            let mut hello = vectors("valid.json")[1].clone();
+            hello["voices"] = json!({"kokoro": asked, "pocket-tts": "af_heart"});
+            let ready = if waits { Ready::waiting() } else { talk() };
+            let mut game = Game::with_hello(ready, vec![], hello);
+            if waits {
+                game.link.ready = talk();
+                let epoch = game.link.epoch.as_mut().unwrap();
+                epoch.promote(&game.link.ready, &mut game.link.out, Instant::now());
+                game.runner.take(&mut game.link);
+            }
+            let [session] = game.runner.sessions.as_slice() else {
+                panic!("expected exactly one session update");
+            };
+            let voice = session["audio"].get("output");
+            let expected = sent.map(|sent| json!({"voice": sent}));
+            assert_eq!(voice, expected.as_ref(), "{asked}");
+            // The log has one line about a declined voice, without the app's text.
+            let log = game.link.out.log.iter();
+            let declined = log.filter(|line| line.contains("does not offer")).count();
+            let offered = sent.is_some() || asked == "default";
+            assert_eq!(declined, usize::from(!offered), "{asked}");
+            if !offered {
+                let written = json!([game.runner.sessions, game.link.out.log, game.mail()]);
+                assert!(!written.to_string().contains(asked), "{asked}");
+            }
+        }
+    }
 }
 
 /// One response of the model: the tools it must be offered, its text and its calls.
