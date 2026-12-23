@@ -370,7 +370,9 @@ The maximum is the model's limit, not a promise about speed or free memory. Long
 
 An action that the app or the decision model requires can use 256 tokens on every runner.
 
-When a reply reaches its limit, BouBou speaks the words so far to their end and sends them as the final `say`. It reads no fallback line. At a default limit, a reply without words fails, and so does one that BouBou was preparing with the [decision model](#optional-decision-model).
+When a reply reaches its limit, BouBou speaks the words so far to their end and sends them as the final `say`. It reads no fallback line and sends no action from that reply. The model does not remember a cut reply in later turns, so put what matters in `state`.
+
+At a default limit, a reply without words fails, and so does one that BouBou was preparing with the [decision model](#optional-decision-model).
 
 To choose another limit, add `"max_output_tokens":60` to a v2 `hello`. Any whole number from 1 can be sent. It counts for every reply of the epoch: to typed words, held speech, events and action results, and for each `ask`. A long limit takes room from the prompt, because BouBou keeps that many tokens free for the reply.
 
@@ -391,8 +393,7 @@ After the confirmation, BouBou marks each reply that reached the limit, even one
 ```
 
 - Windows leaves an unfinished last sentence out of a spoken reply, so its text can be empty. A `delivery` then says `failed`, otherwise how the playback ended.
-- BouBou sends no action from that reply. If the limit cuts off a required action, or one that BouBou was preparing with the [decision model](#optional-decision-model), the reply fails as usual, without `incomplete`.
-- The model does not remember a cut reply in later turns. Put what matters in `state`.
+- If the limit cuts off a required action, or one that BouBou was preparing with the [decision model](#optional-decision-model), the reply fails as usual, without `incomplete`.
 - An `ask` fails with `"reason":"max_output_tokens"`. BouBou discards its partial text.
 
 A limit is not a style. For short lines, also ask for them in `instructions`.
