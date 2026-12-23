@@ -327,6 +327,20 @@ With `truncation: "auto"`, Boubou shortens a conversation by its number of user 
 - On every platform, above 60 user messages each new one removes the oldest turn, again without an event.
 - When the context is full on macOS or Linux, [events are refused and automatic replies fail](#realtime-context-limit) until you make room. The Windows runner does not check this yet.
 
+## Exact instructions
+
+On modular profiles, Boubou adds rules of its own to every system message, such as the reply language. For a text reply outside the conversation you can turn that off, for example to get another language or only JSON:
+
+```json
+{"type":"session.update","session":{"type":"realtime","exact_instructions":true}}
+```
+
+Wait for `"exact_instructions_confirmed":true` in `session.updated`. Older runners may echo the field without that receipt. The setting belongs to this session. Request `false` to restore the default. Any other value returns `invalid_value` for `session.exact_instructions` and changes nothing.
+
+From then on, the system message of a `response.create` with `conversation: "none"` and `output_modalities: ["text"]` is its `instructions`, character for character. The model's own chat template can still trim spaces at the ends. Without `instructions`, the reply uses the session's, also unchanged. A system message that starts `input` follows them. A later `session.update` of this setting does not affect a request that you already sent.
+
+Spoken replies and text replies in the conversation keep all their rules. See the [Realtime mapping](docs/link.md#realtime-mapping) for a request that also leaves out the history. The [local game link](docs/link.md#use-your-instructions-exactly) has the same setting.
+
 ## Automatic turn detection
 
 By default Boubou detects when the user starts and stops speaking. Change it with these fields of `session.audio.input.turn_detection`, next to `type: "server_vad"`. The defaults are those on macOS and Linux. On Windows, `silence_duration_ms` starts at 30000:

@@ -312,6 +312,12 @@ BouBou refuses any other value at once, without starting the model:
 
 A long `ask` holds the model. Events at the current `gen` wait for all that time, and so does turning action assistance on. To let something go first, raise `gen` and send the `ask` again later. Keep sending `status` meanwhile: the link still closes after five seconds without one. Replies to turns and events keep their own 30-second limit.
 
+### Use your instructions exactly
+
+BouBou adds rules of its own to the `instructions` of an `ask`, such as the reply language. To turn that off, for example to get another language or only JSON, add `"exact_instructions":true` to a v2 `hello`. Rely on it only if the successful `welcome` also has `"exact_instructions":true`. If the field is missing, the host or runner is older and still adds its rules.
+
+After the confirmation, the system message of each `ask` in this epoch is its `instructions`, character for character. The model's own chat template can still trim spaces at the ends. Replies to turns and events keep all their rules.
+
 ### Content limit
 
 The app owns the catalogue and decides which tools to offer. Neither mailbox version imposes a tool count or charges the entire catalogue against the model context. A catalogue of 1,000 functions with three offered sends three definitions to the model. Older hosts may still reject large messages.
@@ -363,6 +369,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | `hello.instructions` | `session.update` with `session.instructions` |
 | v2 `hello.decision_model` | Explicit changes use `tools:[]` and `tool_choice:"auto"`. Wait for `session.updated` with both the matching `session.decision_model` and server-only top-level `decision_model_confirmed:true`. Older runners can echo arbitrary settings. |
 | v2 `hello.decision_turns` | [`session.decision_turns:true`](../API.md#decision-turns) in the first `session.update`. Wait for server-only top-level `decision_turns_confirmed:true` in `session.updated`. |
+| v2 `hello.exact_instructions` | [`session.exact_instructions:true`](../API.md#exact-instructions) in the first `session.update`. Wait for server-only top-level `exact_instructions_confirmed:true` in `session.updated`. |
 | v2 `hello.context_budget` | Mailbox only. The private link sends it as `session.context_budget` in the first `session.update` and waits for server-only top-level `context_budget_confirmed` in `session.updated`. The public socket refuses it with `unsupported_parameter`. |
 | v2 `turn.tool_choice` or `status.review.tool_choice` | `response.create` sets the choice and the matching single function or empty tool list for this response. Explicit choices skip automatic scoring. Session settings stay unchanged. |
 | `hello.tools` and the current `offered` | Selected `session.tools` entries add `"type":"function"`. Explicit requests with no eligible tools send `tools:[]` and `tool_choice:"none"` for one response, leaving session tools unchanged. |
@@ -379,7 +386,7 @@ See [sections 3.6 and 3.8 of the Realtime contract](https://github.com/runboubou
 | Reply and `ask` deadlines, v2 `hello.ask_timeout` and `ask.timeout_ms` | Mailbox only. The mailbox sends `response.cancel` when one passes. Server-only top-level `host_deadlines_confirmed:true` in `session.updated` means that the runner puts no read limit of its own on a reply and that a cancel stops the model. Without it, the `welcome` omits `ask_timeout`. Older Linux and Windows runners give up when the model is silent for 20 seconds. Public Realtime keeps that limit. |
 | `ask` and `answer` | An explicit text-only `response.create` outside the conversation, text deltas and `response.done` |
 
-The modular runner keeps its reply-language rule for speech and text. Spoken replies also keep the speaking rules, treat marked items as background and use the user's latest words to decide whether to call a tool, unless [decision turns](#decision-turns) are confirmed.
+The modular runner keeps its reply-language rule for speech and text, except for isolated text with confirmed [exact instructions](#use-your-instructions-exactly). Spoken replies also keep the speaking rules, treat marked items as background and use the user's latest words to decide whether to call a tool, unless [decision turns](#decision-turns) are confirmed.
 
 On a socket, wait for `session.updated`, each `conversation.item.created` receipt and the previous `response.done` before requesting a reply. To make an isolated request, send all six fields together.
 
