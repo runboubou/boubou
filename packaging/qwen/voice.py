@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+from bisect import bisect_left
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -1069,6 +1070,14 @@ def order_replies(unit, link_line=None):
         turns, current, waiting = link_turn
         older, *later = actions.older_turns(active_chat, turns, current, waiting, summary)
         dropped = set()
+
+        def history_size(number):
+            """The length of the history that the model gets without this many of the oldest turns."""
+            chat = active_chat.copy()
+            actions.forget(chat, {item.id for items in older[:number] for item in items})
+            return len(json.dumps(chat.to_transformers_chat() if mlx else chat.to_responses_api_chat(),
+                                  ensure_ascii=False, default=str))
+
         while message := _context_overflow(*counted[1:]):
             while not older and later:
                 older = later.pop(0)
@@ -1086,11 +1095,8 @@ def order_replies(unit, link_line=None):
                 body, (tokens, capacity), reserve = counted
                 excess = 1 - 0.75 * (capacity - reserve) / max(1, tokens)
                 excess *= len(json.dumps(body, ensure_ascii=False, default=str))
-                number = 0
-                while number < len(older) and excess > 0:
-                    excess -= sum(len(item.model_dump_json(exclude={"response_item"}, exclude_none=True))
-                                  for item in older[number])
-                    number += 1
+                target = history_size(0) - excess
+                number = bisect_left(range(len(older)), -target, key=lambda number: -history_size(number))
             dropped.update(item.id for items in older[:number] for item in items)
             older = older[number:]
             active_chat = active_chat.copy()

@@ -1988,6 +1988,18 @@ async def link_drops_the_oldest_whole_turns(link):
         cuts, first = cuts + cut, words[0]
         assert sum(getattr(item, "role", None) == "user" for item in link.config.chat.buffer) == 2 * len(words)
     assert 1 < cuts < 20, cuts
+    # A cut leaves about three quarters of the room, however short the turns are.
+    link = await link.another()
+    room = link.model.model.args.max_position_embeddings - link.REPLY
+    cuts = first = 0
+    for i in range(150):
+        await link.add(f"{link.STATE} state<{i}>", f"words<{i}>")
+        prompt = await link.reply()
+        kept = int(re.search(r"state<(\d+)>", prompt)[1])
+        if kept != first:
+            assert len(link.counted) == 3 and 0.65 < len(prompt) / room < 0.8, (i, len(prompt) / room)
+            cuts, first = cuts + 1, kept
+    assert cuts > 1, cuts
 
 
 async def link_forgets_only_a_turn_that_cannot_fit(link):
