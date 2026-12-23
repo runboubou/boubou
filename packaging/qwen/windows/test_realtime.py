@@ -98,6 +98,7 @@ class RealtimeTest(unittest.TestCase):
             self.assertEqual(context["content"][0]["text"], "[context, not said by the user] fixture")
             self.assertEqual(user["content"][0]["text"], "private-fixture")
         self.assertIn("Call a tool only when the user asks you", str(spoken["input"]))
+        self.assertIn("Keep replies brief by default", str(spoken["input"]))
 
     def test_link_speech_skips_the_model(self):
         warmup, = self.run_case("linked")
@@ -124,6 +125,7 @@ class RealtimeTest(unittest.TestCase):
             system = body["input"][0]["content"][0]["text"]
             self.assertIn(rules, system)
             self.assertEqual(system.count("Always reply in English."), 1)
+        self.assertNotIn("Keep replies brief by default", str(spoken["input"]))
         self.assertEqual([item["content"][0]["text"] for item in exact["input"]], [EXACT, "private-fixture"])
 
     def test_service_failures(self):
@@ -218,9 +220,11 @@ def check_channel(address, key, link):
         assert "".join(answer(ask, "response.output_text.delta")) == RAW_REPLY
         audio = {"output": {"format": {"type": "audio/pcm", "rate": 24000}}}
         ws.send(json.dumps({"type": "session.update", "session": {
-            "type": "realtime", "audio": audio, "exact_instructions": True}}))
+            "type": "realtime", "audio": audio, "exact_instructions": True, "app_reply_length": True}}))
         receipt = json.loads(ws.recv(5))
         assert receipt["type"] == "session.updated" and receipt["exact_instructions_confirmed"] is True
+        # The spoken reply below has three sentences. A runner that cuts them must not confirm this.
+        assert receipt["app_reply_length_confirmed"] is True
         spoken = {"type": "response.create", "response": {"input": [message], "output_modalities": ["audio"]}}
         assert "".join(answer(spoken, "response.output_audio_transcript.delta", readings=2)) == SPOKEN_REPLY
         followup = {"type": "response.create", "response": {"output_modalities": ["text"]}}

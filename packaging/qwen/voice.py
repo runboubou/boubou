@@ -56,6 +56,7 @@ class _PromptFlags(NamedTuple):
     # Session flags that change the system message of one request.
     decision_turns: bool = False
     exact_instructions: bool = False
+    app_reply_length: bool = False
 
 
 _prompt_flags = ContextVar("prompt_flags", default=_PromptFlags())
@@ -67,7 +68,8 @@ def flags_for_prompt(session, response):
 
     isolated_text = is_out_of_band(response) and not response_wants_audio(response)
     return _PromptFlags(getattr(session, "decision_turns", False),
-                        isolated_text and getattr(session, "exact_instructions", False))
+                        isolated_text and getattr(session, "exact_instructions", False),
+                        getattr(session, "app_reply_length", False))
 
 
 def pocket(voice):
@@ -817,7 +819,7 @@ def order_replies(unit, link_line=None):
             else:
                 item._queued_generation = scope.generation
                 # Count and generate the same prompt, even if the session changes while this waits.
-                item._boubou_exact = flags_for_prompt(item.runtime_config.session, item.response).exact_instructions
+                item._boubou_prompt_flags = flags_for_prompt(item.runtime_config.session, item.response)
                 handoff = _prepared_create.get()
                 assisted = (handoff is not None and handoff[0].runtime_config is item.runtime_config
                             and handoff[0].current_response_key == item.response_key)
@@ -1208,9 +1210,7 @@ def order_replies(unit, link_line=None):
         if isolated:
             retries, provider.max_retries = provider.max_retries, 0
         original_gen_kwargs = None
-        flags = flags_for_prompt(getattr(request, "_boubou_automatic_session", request.runtime_config.session),
-                                 request.response)
-        token = _prompt_flags.set(flags._replace(exact_instructions=getattr(request, "_boubou_exact", False)))
+        token = _prompt_flags.set(request._boubou_prompt_flags)
         try:
             runtime = request.runtime_config
             handoff = getattr(request, "_boubou_prepared", None)
@@ -2030,7 +2030,11 @@ def fit_context(dispatch):
             active, spoken = chat.copy(), response_wants_audio(response)
             if getattr(model, "backend", None) == "mlx":
                 return mlx_preview(model, active, config, response, instructions, spoken, selected)
-            model._apply_config(active, instructions, spoken)
+            token = _prompt_flags.set(flags_for_prompt(config.session, response))
+            try:
+                model._apply_config(active, instructions, spoken)
+            finally:
+                _prompt_flags.reset(token)
             return actions.preview(model, active, config, response, False, selected=selected)
 
         async def check_owner():
@@ -2432,6 +2436,9 @@ def wait_for_speech(runner_key, link_key=None, decision_dir=None):
     server.create_app = websocket_router.create_app = with_ordered_replies
 
 
+# Upstream's voice rule on the length of a reply. An app can leave it out with `app_reply_length`.
+UPSTREAM_LENGTH_RULE = ("- Keep replies brief by default: usually one spoken sentence, two if needed. "
+                        "Go longer only when asked.\n")
 # Upstream's voice rules on tool use. They make speech the default and physical actions sparing,
 # so with a game's actions as tools Qwen3.5-4B agreed to an action in words and called nothing,
 # about half the time.
@@ -2462,9 +2469,10 @@ def set_spoken_rules():
     from speech_to_speech.LLM import voice_prompt
 
     rules = voice_prompt.VOICE_SYSTEM_PROMPT_TAIL
-    for rule in UPSTREAM_TOOL_RULES:
+    for rule in (UPSTREAM_LENGTH_RULE, *UPSTREAM_TOOL_RULES):
         if rule not in rules:
             raise RuntimeError(f"The runner's voice rules changed and no longer hold: {rule.strip()}")
+    for rule in UPSTREAM_TOOL_RULES:
         rules = rules.replace(rule, "")
     voice_prompt.VOICE_SYSTEM_PROMPT_TAIL = rules + (
         f"- Messages that start with {CONTEXT_MARK} or {EVENT_MARK} "
@@ -2480,13 +2488,16 @@ def set_reply_language(rule):
 
     def with_language(build, *, spoken=False):
         def prompt(session_prompt, *, language_name=None, **kwargs):
-            if _prompt_flags.get().exact_instructions:
+            flags = _prompt_flags.get()
+            if flags.exact_instructions:
                 return session_prompt
             # Both builders strip the session prompt. Insert the app's original
             # text after formatting, leaving the tools and channel rules alone.
             template = build("{session_prompt}", language_name=language_name, **kwargs)
             if spoken:
-                tools = DECISION_TOOLS if _prompt_flags.get().decision_turns else USER_TOOLS
+                if flags.app_reply_length:
+                    template = template.replace(UPSTREAM_LENGTH_RULE, "")
+                tools = DECISION_TOOLS if flags.decision_turns else USER_TOOLS
                 template = f"{template.rstrip()}\n{tools}\n"
             text = template.replace("{session_prompt}", session_prompt, 1)
             return text if language_name else f"{text.rstrip()}\n- {rule}\n"

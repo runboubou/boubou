@@ -191,5 +191,8 @@
   {"why": "the reply limit of a review is at least 1", "message": {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "max_output_tokens": 0}}},
   {"why": "the reply limit of an ask is an integer", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "ask", "id": "a1", "instructions": "Reply with the room number only.", "input": "Room 41.", "max_output_tokens": "1500"}},
   {"why": "the reply limit of a review is not null", "message": {"v": 2, "e": "k3h9x0qa", "s": 4, "t": "status", "ack": 2, "gen": 1, "paused": false, "state": {}, "offered": [], "review": {"turn": "b1", "max_output_tokens": null}}},
-  {"why": "a result has no reply limit", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "result", "call": "c1", "status": "done", "max_output_tokens": 1500}}
+  {"why": "a result has no reply limit", "message": {"v": 2, "e": "k3h9x0qa", "s": 3, "t": "result", "call": "c1", "status": "done", "max_output_tokens": 1500}},
+  {"why": "app_reply_length is requested with true", "message": {"v": 2, "e": "k3h9x0qa", "s": 1, "t": "hello", "game": "example", "game_version": "1", "mod_version": "1", "save": "port", "name": "Mara", "instructions": "Guide visitors.", "tools": [], "voices": {}, "fallback": {"no_answer": ["Say that again?"], "refused": ["I can't do that right now."]}, "app_reply_length": false}},
+  {"why": "app_reply_length is confirmed with true", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "voice": true, "text": true, "tier": "T3", "model": "qwen3.5-9b", "decision_model": "disabled", "app_reply_length": false}},
+  {"why": "a pending welcome cannot confirm app_reply_length", "message": {"v": 2, "e": "k3h9x0qa", "s": 2, "t": "welcome", "b": "m2p7r4tz", "boubou": "0.9.0", "error": {"code": "not_ready", "fix": "Please wait."}, "app_reply_length": true}}
 ]

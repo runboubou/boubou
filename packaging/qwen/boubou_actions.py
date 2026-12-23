@@ -58,7 +58,7 @@ def handled(items):
 
 
 # Session settings that are true or false. The runner confirms each with <name>_confirmed.
-SESSION_FLAGS = "decision_turns", "exact_instructions"
+SESSION_FLAGS = "decision_turns", "exact_instructions", "app_reply_length"
 
 
 def negotiate(dispatch, load, *, link=False):

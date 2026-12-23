@@ -116,28 +116,29 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.dispatch(decision_turns=True, instructions="must not stick")).type, "error")
         self.assertNotEqual(self.cfg.session.instructions, "must not stick")
 
-    async def test_exact_instructions_are_a_confirmed_choice_of_one_session(self):
-        receipt = await self.dispatch(exact_instructions=True, decision_turns=True)
-        self.assertIs(receipt.model_dump()["exact_instructions_confirmed"], True)
-        self.assertIs(receipt.decision_turns_confirmed, True)
-        self.assertFalse(hasattr(await self.dispatch(tools=[]), "exact_instructions_confirmed"))
-        for asked in ("true", 1, 0, None, {}):
-            with self.subTest(asked):
-                error = (await self.dispatch(exact_instructions=asked, instructions="must not stick")).error
-                self.assertEqual((error.code, error.param, error.event_id),
-                                 ("invalid_value", "session.exact_instructions", "control"))
-        for kind, field in (("session.update", "session"), ("response.create", "response")):
-            error = (await self.dispatch(kind, exact_instructions_confirmed=True)).error
-            self.assertEqual(error.param, field + ".exact_instructions_confirmed")
-        error = (await self.dispatch("response.create", exact_instructions=True)).error
-        self.assertEqual((error.code, error.param), ("invalid_value", "response.exact_instructions"))
-        self.assertNotEqual(self.cfg.session.instructions, "must not stick")
-        self.assertIs(self.cfg.session.exact_instructions, True)
-        other = self.service._state(self.service.register()).runtime_config.session
-        self.assertFalse(getattr(other, "exact_instructions", False))
-        receipt = await self.dispatch(exact_instructions=False)
-        self.assertIs(receipt.exact_instructions_confirmed, True)
-        self.assertIs(self.cfg.session.exact_instructions, False)
+    async def test_prompt_settings_are_confirmed_choices_of_one_session(self):
+        for flag in ("exact_instructions", "app_reply_length"):
+            receipt = await self.dispatch(**{flag: True}, decision_turns=True)
+            self.assertIs(receipt.model_dump()[flag + "_confirmed"], True)
+            self.assertIs(receipt.decision_turns_confirmed, True)
+            self.assertFalse(hasattr(await self.dispatch(tools=[]), flag + "_confirmed"))
+            for asked in ("true", 1, 0, None, {}):
+                with self.subTest(flag=flag, asked=asked):
+                    error = (await self.dispatch(**{flag: asked}, instructions="must not stick")).error
+                    self.assertEqual((error.code, error.param, error.event_id),
+                                     ("invalid_value", "session." + flag, "control"))
+            for kind, field in (("session.update", "session"), ("response.create", "response")):
+                error = (await self.dispatch(kind, **{flag + "_confirmed": True})).error
+                self.assertEqual(error.param, f"{field}.{flag}_confirmed")
+            error = (await self.dispatch("response.create", **{flag: True})).error
+            self.assertEqual((error.code, error.param), ("invalid_value", "response." + flag))
+            self.assertNotEqual(self.cfg.session.instructions, "must not stick")
+            self.assertIs(getattr(self.cfg.session, flag), True)
+            other = self.service._state(self.service.register()).runtime_config.session
+            self.assertFalse(getattr(other, flag, False))
+            receipt = await self.dispatch(**{flag: False})
+            self.assertIs(getattr(receipt, flag + "_confirmed"), True)
+            self.assertIs(getattr(self.cfg.session, flag), False)
 
     async def test_only_the_connection_retains_the_model(self):
         import gc

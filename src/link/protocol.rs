@@ -95,6 +95,9 @@ pub struct Hello {
     /// Request that the model gets nothing but the instructions of an `ask` as its system message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact_instructions: Option<bool>,
+    /// Request that BouBou leaves out its own rule that spoken replies are brief.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_reply_length: Option<bool>,
 }
 
 /// Keeps an explicit null apart from an omitted field.
@@ -135,6 +138,7 @@ impl Hello {
             max_output_tokens: None,
             ask_timeout: None,
             exact_instructions: None,
+            app_reply_length: None,
         }
     }
 }
@@ -247,6 +251,9 @@ pub struct Welcome {
     /// Only after the runner has confirmed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact_instructions: Option<bool>,
+    /// Only after the runner has confirmed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_reply_length: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -696,6 +703,7 @@ impl Message {
             object.remove("max_output_tokens");
             object.remove("ask_timeout");
             object.remove("exact_instructions");
+            object.remove("app_reply_length");
         }
         if hello && object.get("ask_timeout").is_some_and(|flag| flag != true) {
             return Err("request ask_timeout with true, otherwise omit it".into());
@@ -714,6 +722,7 @@ impl Message {
             "mic_state",
             "turn_tool_choice",
             "exact_instructions",
+            "app_reply_length",
         ] {
             if object.get(key).is_some_and(|flag| flag != true) {
                 return Err(format!(
@@ -898,7 +907,8 @@ impl Message {
                         && welcome.context_budget.is_none()
                         && welcome.max_output_tokens.is_none()
                         && welcome.ask_timeout.is_none()
-                        && welcome.exact_instructions.is_none())
+                        && welcome.exact_instructions.is_none()
+                        && welcome.app_reply_length.is_none())
                         || self.v == 2 && welcome.error.is_none(),
                     "only a successful v2 welcome can confirm capabilities",
                 )?;
