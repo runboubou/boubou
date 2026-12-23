@@ -21,6 +21,14 @@ class DescriptionTooLong(ValueError):
                          f"model reads at most {limit}. Shorten the name or description.")
 
 
+class MessageTooLong(ValueError):
+    app_error = "invalid_value", "response.input"
+
+    def __init__(self, tokens, limit):
+        super().__init__(f"The latest message takes {tokens} tokens, but the decision model reads at most {limit}. "
+                         'Send a shorter message, or set tool_choice to one function or "none".')
+
+
 class Decider:
     """Score one turn with the pinned R2-S1 encoder. The first option is always private."""
 
@@ -82,8 +90,9 @@ class Decider:
         if not words.strip() or not tools:
             raise ValueError("Invalid action input")
         current = "user now: " + words
-        if len(self.tokenizer.encode(current).ids) > self.context_limit:
-            raise ValueError("Action input too long")
+        tokens = len(self.tokenizer.encode(current).ids)
+        if tokens > self.context_limit:
+            raise MessageTooLong(tokens, self.context_limit)
         context = [current]
         if history:
             context.append("earlier: " + " | ".join(role + ": " + text for role, text in history))

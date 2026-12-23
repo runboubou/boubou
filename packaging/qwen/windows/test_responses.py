@@ -443,6 +443,25 @@ class ResponsesTest(unittest.TestCase):
                             self.assertEqual(end.reason, "max_output_tokens")
                             self.assertEqual("".join(getattr(chunk, "text", "") for chunk in chunks), text)
 
+    def test_a_message_too_long_for_the_decision_model_fails_only_its_own_turn(self):
+        import voice
+        from speech_to_speech.LLM.chat import make_user_message
+
+        error = voice.local_module("boubou_decision").MessageTooLong(257, 256)
+        with self.speech(link=True) as (_, _, reply):
+            decider = Mock(threshold=0.5, score=Mock(side_effect=error))
+            reply.config._boubou_decider = lambda: decider
+            reply.config.session.decision_model = "enabled"
+            self.http.mode = deltas("OK"), terminal()
+            reply.config.chat.add_item(make_user_message("PRIVATE"))
+            end, = reply(tools=[TOOL], tool_choice="auto")
+            self.assertEqual((end.error, end._boubou_app_error), (str(error), ("invalid_value", "response.input")))
+            self.assertEqual((self.sent(), len(reply.config.chat.buffer)), ([], 1))
+            decider.score.side_effect, decider.score.return_value = None, (0.1, 0)
+            reply.config.chat.add_item(make_user_message("Hello."))
+            self.assertIsNone(reply(tools=[TOOL], tool_choice="auto")[-1].error)
+            self.assertEqual((len(self.sent()), decider.score.call_count), (1, 2))
+
     def test_only_link_waits_longer_than_the_read_timeout(self):
         with self.speech(link=True) as (_, _, reply):
             for number, fields in enumerate((dict(output_modalities=["audio"]), ASK), 1):

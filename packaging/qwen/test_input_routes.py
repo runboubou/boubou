@@ -1847,6 +1847,15 @@ async def check_mlx_context(voice, handler, lookup):
             error, = (event.error for event in refused if event.type == "error")
             assert (error.code, error.param) == ("invalid_value", "response.tools") and '"lookup"' in error.message
         config.chat, config._boubou_handled = before[0].copy(deep=True), dict(before[1])
+        decider.score.side_effect = voice["local_module"]("boubou_decision").MessageTooLong(257, 256)
+        refused, = await send("response.create", response={**asked, "tools": [lookup]})
+        assert (refused.type, refused.error.type) == ("error", "invalid_request_error")
+        assert config.chat.buffer == before[0].buffer and config._boubou_handled == before[1]
+        for refused in ([refused], heard("Look it up.") + finish("failed")):
+            error, = (event.error for event in refused if event.type == "error")
+            assert (error.code, error.param) == ("invalid_value", "response.input") and "at most 256" in error.message
+        assert config.chat.buffer[-1].role == "user"
+        config.chat, config._boubou_handled = before[0].copy(deep=True), dict(before[1])
         decider.score.side_effect = None
         assert config.chat.buffer == before[0].buffer and config._boubou_handled == before[1]
         assert prompts.empty() and not (state.in_response or state.response_pending)

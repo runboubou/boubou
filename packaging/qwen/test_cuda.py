@@ -3304,6 +3304,56 @@ class Context(Fixture):
                 self.assertEqual(self.events()[-1].response.status, "completed")
                 decider.score.assert_called_once()
 
+    def test_a_long_message_is_reported_to_the_app(self):
+        from unittest.mock import Mock
+
+        error = cuda.voice.local_module("boubou_decision").MessageTooLong(257, 256)
+        tool = {"type": "function", "name": "follow", "parameters": {"type": "object", "properties": {}}}
+        for reply in ("explicit", "automatic", "link"):
+            with self.subTest(reply):
+                decider = Mock(threshold=0.5)
+                decider.score.side_effect = error
+                self.connect(load=Mock(return_value=decider), link=reply == "link")
+                self.accept("session.update", "session.updated", session={
+                    "type": "realtime", "tools": [], "decision_model": "enabled"})
+                self.accept("session.update", "session.updated", session={"type": "realtime", "tools": [tool]})
+                chat = self.state.runtime_config.chat
+                if reply == "explicit":
+                    events = self.send("response.create", response={"input": [self.user("PRIVATE")]})
+                    kind = "invalid_request_error"
+                    self.assertEqual([event.type for event in events], ["error"])
+                    self.assertEqual((events[0].error.event_id, chat.buffer), ("client", []))
+                    self.accept("conversation.item.create", "conversation.item.created", item=self.user("PRIVATE"))
+                else:
+                    if reply == "link":
+                        self.accept("conversation.item.create", "conversation.item.created", item=self.user("PRIVATE"))
+                        self.accept("response.create", "response.created", response={})
+                    else:
+                        self.automatic("PRIVATE")
+                    events, kind = self.events(), "response_failed"
+                    self.assertEqual((events[-1].response.status, events[-1].response.output), ("failed", []))
+                    self.assertEqual([item.role for item in chat.buffer], ["user"])
+                shown, = (event.error for event in events if event.type == "error")
+                self.assertEqual((shown.type, shown.code, shown.param, shown.message),
+                                 (kind, "invalid_value", "response.input", str(error)))
+                self.assertEqual(len(self.posts("/v1/responses")), 1)  # Warm-up only.
+                # The message can still be answered without the decision model.
+                self.accept("response.create", "response.created", response={
+                    "tool_choice": "none", "output_modalities": ["text"]})
+                self.assertEqual(self.events()[-1].response.status, "completed")
+                self.assertIn("PRIVATE", json.dumps(self.posts("/v1/responses")[-1]))
+                decider.score.assert_called_once()
+                # The next short message is scored again.
+                decider.score.side_effect, decider.score.return_value = None, (0.1, 0)
+                self.accept("conversation.item.create", "conversation.item.created", item=self.user("Hello"))
+                self.accept("response.create", "response.created", response={"output_modalities": ["text"]})
+                self.assertEqual(self.events()[-1].response.status, "completed")
+                self.assertEqual(decider.score.call_count, 2)
+                self.accept("response.create", "response.created", response={
+                    "input": [self.user("PRIVATE")], "tool_choice": {"type": "function", "name": "follow"},
+                    "output_modalities": ["text"]})
+                self.assertEqual(decider.score.call_count, 2)
+
     def test_score_failure_preserves_provable_overflow_and_retry(self):
         from unittest.mock import Mock
 
