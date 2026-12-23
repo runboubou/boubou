@@ -1253,6 +1253,44 @@ def check_mlx_speech(voice, handler):
         assert reply()[-1] == AUDIO_RESPONSE_DONE and log[-1][0] == "spoken"
 
 
+def check_kokoro_pause(voice):
+    """Kokoro on MLX trims each sentence, so two sentences of one reply get a pause. PyTorch keeps the silence."""
+    from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, TTSInput
+    from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
+
+    class Kokoro(KokoroTTSHandler):
+        def setup(self, backend):
+            self.backend, self.blocksize, self.speed = backend, 512, 1.0
+            self.voice = self._initial_voice = "af_heart"
+            self.lang_code = self._initial_lang_code = "a"
+            self._pipeline = lambda text, **options: iter([SimpleNamespace(audio=sound(text)[None])])
+            self.pipeline = lambda text, **options: iter([("", "", sound(text))])
+
+    def sound(text):
+        return np.full(0 if text == "Silent." else 2400, 0.5, dtype=np.float32)
+
+    for backend, pause in (("mlx", 2560), ("kokoro", 0)):
+        scope, prompts, spoken = CancelScope(), Queue(), Queue()
+        speaker = Kokoro(Event(), spoken, Queue(), setup_kwargs=dict(backend=backend))
+        model = SimpleNamespace(queue_in=prompts, queue_out=Queue(), stop_event=Event(), process=None, _generate=None)
+        voice["order_replies"](SimpleNamespace(
+            handlers=[model, SimpleNamespace(queue_in=model.queue_out, queue_out=spoken), speaker],
+            text_prompt_queue=prompts, cancel_scope=scope))
+        alone = list(speaker.process(TTSInput(text="Hello.")))
+        for key, text, quiet in (("a", "Silent.", None), ("a", "One.", 0), ("a", "Two.", pause), ("a", "Silent.", None),
+                                 ("a", "Three.", pause), ("b", "One.", 0), (None, "One.", 0), (None, "Two.", 0)):
+            blocks = [block for block in speaker.process(TTSInput(text=text, response_key=key)) if len(block)]
+            if quiet is None:
+                assert not blocks, (backend, text)
+                continue
+            # The pause comes with the first sound. Alone it would let the model go on too early.
+            first, rest = blocks[0], blocks[1:]
+            assert not first[:quiet].any() and np.array_equal(first[quiet:], alone[0]), (backend, key, text)
+            assert np.array_equal(np.concatenate(rest), np.concatenate(alone[1:])), (backend, key, text)
+        end = list(speaker.process(EndOfResponse(response_key="b")))
+        assert end == [AUDIO_RESPONSE_DONE], end
+
+
 async def check_mlx_context(voice, handler, lookup):
     """An event that does not fit is refused before it changes anything. Every character is one token."""
     from speech_to_speech.LLM import language_model
@@ -2816,6 +2854,7 @@ if __name__ == "__main__":
     voice["end_input_on_request"]()
     check_marked_items(voice)
     check_pocket_text(voice)
+    check_kokoro_pause(voice)
     asyncio.run(check_prompts(voice))
     for order in permutations(("results", "generation", "response.done")):
         asyncio.run(check_tool_followups({"call_a": "started"}, order))

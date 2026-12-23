@@ -572,11 +572,15 @@ def name_active_reply(service):
     service.handle_response_create = handle
 
 
+SENTENCE_PAUSE_MS = 160
+
+
 def order_replies(unit, link_line=None):
     """Admit one reply at a time. Its model and voice can still stream together."""
     import threading
     from types import SimpleNamespace
 
+    import numpy as np
     from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
     from speech_to_speech.pipeline.events import ResponseFailedEvent
     from speech_to_speech.pipeline.messages import (
@@ -595,6 +599,12 @@ def order_replies(unit, link_line=None):
     # Clear while an MLX voice has a sentence but no sound yet.
     voice_started = threading.Event()
     voice_started.set()
+    kokoro = False
+    if getattr(voice, "backend", None) == "mlx":
+        from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
+        kokoro = isinstance(voice, KokoroTTSHandler)
+    # The reply of the last sentence that made a sound.
+    heard = None
     enqueue, cancel = prompts.put, scope.cancel
     process, generate = model.process, model._generate
     stopped = model.stop_event
@@ -1080,6 +1090,7 @@ def order_replies(unit, link_line=None):
             yield item
 
     def synthesize(item):
+        nonlocal heard
         key = item.response_key
         if isinstance(item, EndOfResponse):
             # Even a cancelled reply's end passes through the same FIFO after
@@ -1108,9 +1119,15 @@ def order_replies(unit, link_line=None):
             stop_speech.clear()
         if isinstance(item, TTSInput) and getattr(voice, "backend", None) == "mlx":
             voice_started.clear()
+        # Kokoro on MLX trims the silence around each sentence. Put a pause between two of one reply.
+        pause = kokoro and key is not None and key == heard
         try:
             for output in speak(item):
                 voice_started.set()
+                if isinstance(output, np.ndarray) and output.size:
+                    if pause:
+                        output = np.concatenate((np.zeros(16 * SENTENCE_PAUSE_MS, output.dtype), output))
+                    pause, heard = False, key
                 yield output
         except Exception:
             start_cleanup(key)
