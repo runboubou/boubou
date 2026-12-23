@@ -2830,6 +2830,41 @@ class Context(Fixture):
             self.state = self.service._state(self.session)
             self.assertEqual(system(ask), before[-1])
 
+    def test_link_keeps_the_settings_of_one_app_from_the_next(self):
+        self.keep_prompt_rules()
+        self.connect(link=True)
+        ask = {"conversation": "none", "output_modalities": ["text"], "input": [self.user("Notes")]}
+
+        def app(**settings):
+            """A new connection's complete receipt and the complete requests that the model gets."""
+            self.service.unregister(self.session)
+            self.session = self.unit.session.session_id = self.service.register()
+            self.state = self.service._state(self.session)
+            receipt, = self.send("session.update", session={"type": "realtime", **settings})
+            receipt = receipt.model_dump(exclude={"event_id": True, "session": {"id"}})
+            self.accept("conversation.item.create", "conversation.item.created", item=self.user("port"))
+            before = len(self.replies())
+            for response in ({}, ask, {"max_output_tokens": "inf"}):
+                self.accept("response.create", "response.created", response={
+                    "tools": [], "tool_choice": "none", **response})
+                self.prompted()
+            return receipt, self.replies()[before:]
+
+        classic = {"instructions": "Speak briefly."}
+        guide = {"instructions": "Use short lines.", "context_budget": {"total_tokens": 4000}, "max_output_tokens": 60}
+        reader = {"instructions": "Read in full.", "context_budget": {"total_tokens": 33_002},
+                  "max_output_tokens": 2000, "exact_instructions": True, "app_reply_length": True}
+        with patch.object(self.model.client, "context_tokens", return_value=262_144):
+            old, first, second = app(**classic), app(**guide), app(**reader)
+            for (receipt, sent), settings in ((old, classic), (first, guide), (second, reader)):
+                confirmed = {name.removesuffix("_confirmed") for name in receipt if name.endswith("_confirmed")}
+                self.assertEqual(confirmed - {"host_deadlines", "long_reply"}, settings.keys() - {"instructions"})
+                prompts = [request["input"][0]["content"][0]["text"] for request in sent]
+                self.assertEqual(prompts[1] == settings["instructions"], settings is reader)
+                self.assertEqual(cuda.voice.UPSTREAM_LENGTH_RULE in prompts[0], settings is not reader)
+            self.assertEqual(app(**guide), first)
+            self.assertEqual(app(**classic), old)
+
     def test_app_reply_length_leaves_out_one_rule_of_spoken_replies(self):
         from unittest.mock import Mock
 

@@ -26,8 +26,12 @@ struct Scripted {
     patient: bool,
     /// Confirms the settings that change the prompt. An older runner only echoes them.
     prompts: bool,
+    /// Reads exact lines of up to 4,096 characters. An older runner does not say so.
+    reads: bool,
     /// Each reply ends at its token limit.
     cuts: bool,
+    /// Each reply fails without a word.
+    fails: bool,
     playing: bool,
     no_speaker: bool,
     restarts: Vec<bool>,
@@ -90,6 +94,9 @@ impl Host for Scripted {
                 if self.patient {
                     receipt["host_deadlines_confirmed"] = json!(true);
                 }
+                if self.reads {
+                    receipt["long_reply_confirmed"] = json!({"maximum_characters": 4096});
+                }
                 for flag in ["exact_instructions", "app_reply_length"] {
                     if self.prompts && session[flag] == true {
                         receipt[format!("{flag}_confirmed")] = json!(true);
@@ -112,8 +119,16 @@ impl Host for Scripted {
                     "status_details": {"reason": "max_output_tokens"}})
                 };
                 let part = |kind, delta| json!({"type": kind, "response_id": "reply", "item_id": "said", "output_index": 0, "content_index": 0, "delta": delta});
-                self.events.extend([
+                self.events.push_back(
                     json!({"type": "response.created", "response": response("in_progress")}),
+                );
+                if self.fails {
+                    let failed = json!({"type": "response.done", "response": response("failed")});
+                    self.events.push_back(failed);
+                    self.sent.push(event);
+                    return Ok(());
+                }
+                self.events.extend([
                     part("response.output_audio_transcript.delta", "Hello."),
                     part(
                         "response.output_audio.delta",

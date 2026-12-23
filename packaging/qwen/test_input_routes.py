@@ -2310,6 +2310,36 @@ async def link_gives_each_session_exactly_its_own_budget(link):
             assert len(await request(kind, size)) == room, (budget, kind)
 
 
+async def link_keeps_the_settings_of_one_app_from_the_next(link):
+    link = WideLink(link.voice, type(link.model), link.lookup)
+
+    async def app(**settings):
+        """A new session's complete receipt, and the complete prompt and token limit of each reply."""
+        link.reconnect()
+        await link.send("session.update", "session.updated", session={"type": "realtime", **settings})
+        (receipt,), = link.wire.send_events.await_args.args
+        await link.add("port")
+        replies = []
+        for response in ({}, {"conversation": "none", "output_modalities": ["text"]}, {"max_output_tokens": "inf"}):
+            replies.append((await link.reply(**response), link.limit))
+        return receipt.model_dump(exclude={"event_id": True, "session": {"id"}}), replies
+
+    classic = {"instructions": "Speak briefly."}
+    guide = {"instructions": "Use short lines.", "context_budget": {"total_tokens": 4000}, "max_output_tokens": 60}
+    reader = {"instructions": "Read in full.", "context_budget": {"total_tokens": 33_002}, "max_output_tokens": 2000,
+              "exact_instructions": True, "app_reply_length": True}
+    old, first, second = await app(**classic), await app(**guide), await app(**reader)
+    for (receipt, replies), settings in ((old, classic), (first, guide), (second, reader)):
+        confirmed = {name.removesuffix("_confirmed") for name in receipt if name.endswith("_confirmed")}
+        assert confirmed - {"host_deadlines", "long_reply"} == settings.keys() - {"instructions"}, confirmed
+        exact = replies[1][0].startswith(f"<system>{settings['instructions']}<")
+        assert exact == (settings is reader), replies[1]
+        assert (link.voice["UPSTREAM_LENGTH_RULE"] in replies[0][0]) == (settings is not reader), replies[0]
+        assert replies[0][1] == settings.get("max_output_tokens", link.REPLY)
+    assert await app(**guide) == first
+    assert await app(**classic) == old
+
+
 async def link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model(link):
     link = WideLink(link.voice, type(link.model), link.lookup)
     for total in (1024, 262_145):
@@ -2409,7 +2439,7 @@ LINK_CASES = (link_keeps_every_turn_that_fits, link_drops_the_oldest_whole_turns
               link_keeps_a_call_with_its_result, link_answers_past_a_call_without_a_result, link_fits_a_forced_call,
               link_changes_nothing_after_a_cancel_or_a_failed_count, link_ask_never_changes_the_history,
               link_keeps_a_history_summary_longest, link_keeps_room_for_the_limit_that_was_asked_for,
-              link_gives_each_session_exactly_its_own_budget,
+              link_gives_each_session_exactly_its_own_budget, link_keeps_the_settings_of_one_app_from_the_next,
               link_refuses_a_budget_that_leaves_no_prompt_or_passes_the_model,
               link_uses_the_reply_limit_of_the_session,
               link_refuses_an_impossible_limit_of_one_message,
