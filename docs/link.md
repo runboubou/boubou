@@ -213,15 +213,17 @@ The final list can remove tools, restrict a declared string enum or reduce an ex
 
 ### Choose a tool for one turn
 
-An app that recognizes a clear request can narrow the model's choices. Include `"tool_choice":true`, `"app_reply":true` and `"decision_model":"enabled"` in a v2 `hello`. Wait for all three in the current successful `welcome`. If any is missing or assistance is lost, omit `tool_choice`. Older hosts can ignore the request.
+An app that recognizes a clear request can narrow the model's choices. Include `"turn_tool_choice":true` in a v2 `hello` and wait for it in the current successful `welcome`. It needs no other option. BouBou confirms it when `decision_model` is `disabled` or `enabled`, not when it is `unavailable`. If a later `welcome` leaves it out, omit `tool_choice` again. Older hosts ignore the request.
 
-Set `turn.tool_choice` for typing or `status.review.tool_choice` for [held speech](#answer-a-question-from-the-app). Omit it for ordinary selection, use `"none"` for conversation without actions, or name one function. Never combine a choice with `reply`.
+The earlier request, `"tool_choice":true`, still works only together with `"app_reply":true` and `"decision_model":"enabled"`. Wait for all three. Never send it without the other two, because BouBou then drops the whole greeting. An app can send both requests to support older hosts.
+
+Set `turn.tool_choice` for typing or, with `app_reply` confirmed too, `status.review.tool_choice` for [held speech](#answer-a-question-from-the-app). If you negotiated [narrower offers](#narrow-a-held-turn-after-transcription), keep the final list in the same review. Omit it for ordinary selection, use `"none"` for conversation without actions, or name one function. Never combine a choice with `reply`.
 
 ```json
 {"v":2,"e":"k3h9x0qa","s":2,"t":"turn","id":"g1","gen":1,"input":"Get a ticket for the next ferry.","state":{},"offered":["buy_ticket","look_up"],"tool_choice":{"type":"function","name":"buy_ticket"}}
 ```
 
-The name must be in `hello.tools` and the original offers. Speech uses the offers at the start of the hold, even if the reviewing status has different ones. BouBou rejects an invalid choice without trying another tool. The model receives the user's words and generates the arguments. Check the proposed action and arguments against the request and live permissions before acting. The same restriction applies to the one permitted correction. It ends with this turn.
+The name must be in `hello.tools` and the original offers. A function offered with [fewer values](#turns-and-actions) keeps that limit. Speech uses the offers at the start of the hold, even if the reviewing status has different ones. BouBou rejects an invalid choice without trying another tool. The model receives the user's words and generates the arguments. Check the proposed action and arguments against the request and live permissions before acting. The same restriction applies to the one permitted correction. It ends with this turn.
 
 ### Report the talk key
 
